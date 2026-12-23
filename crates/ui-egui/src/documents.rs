@@ -76,7 +76,7 @@ impl WordApp {
                         && e.document.is_some_and(|d| d == self.session.document_id() || self.session.documents().iter().any(|x| x.id == d))
             );
             let kept = keep.then(|| self.dialog.take()).flatten();
-            crate::dialogs::host::close_all(self, &ctx);
+            let _ = crate::dialogs::host::close_all(self, &ctx);
             if kept.is_some() {
                 self.dialog = kept;
             }

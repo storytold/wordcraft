@@ -107,11 +107,11 @@ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
 
 /// Cancels every open dialog, the top one first, lets their hooks take the cancelled results and forgets the ribbon's
 /// More Colors targets, so none outlives its dialog.
-pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
+pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) -> Result<(), String> {
     if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
         if let Err(e) = app.commit_vba_drafts() {
-            app.status(e);
-            return;
+            app.status(e.clone());
+            return Err(e);
         }
     }
     // A pending join confirmation belonged to the dialog being dropped; a later join must ask
@@ -134,6 +134,7 @@ pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
         app.canvas.focus_page_after_pass();
         ctx.request_repaint();
     }
+    Ok(())
 }
 
 /// Opens the About dialog on `tab`. A second About while one is open opens nothing: the first keeps the input.

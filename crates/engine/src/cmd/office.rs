@@ -92,6 +92,9 @@ enum Edit {
     Topology(Path, i64),
     /// Paragraph `from` merged into `at`; positions in `from` move to `at` with offsets translated.
     Merge { at: Path, at_start: usize, at_after: usize, from: Path, from_off: usize },
+    /// Paragraph `at` split at `at_off`; the suffix starts the new paragraph `new`, and later
+    /// paragraphs shift down.
+    Split { at: Path, at_off: usize, new: Path },
 }
 
 thread_local! {
@@ -120,6 +123,17 @@ fn note_topology(s: &Session, before: usize, at: &Path) {
 /// Moves a saved position through `edit`.
 fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
     if pos.story != StoryRef::Body {
+        return;
+    }
+    if let Edit::Split { at: split_at, at_off, new } = edit {
+        if pos.path == *split_at {
+            if pos.off >= *at_off {
+                pos.path = new.clone();
+                pos.off = pos.off.saturating_sub(*at_off);
+            }
+        } else {
+            shift_path(&mut pos.path, &Edit::InsertPara(new.clone()));
+        }
         return;
     }
     if let Edit::Merge { at, at_start, at_after, from, from_off } = edit
@@ -156,6 +170,13 @@ fn shift_path(path: &mut Path, edit: &Edit) -> bool {
         }
         return true;
     }
+    if let Edit::Split { at, new, .. } = edit {
+        if path == at {
+            return true;
+        }
+        shift_path(path, &Edit::InsertPara(new.clone()));
+        return true;
+    }
     if let Edit::Topology(at, delta) = edit {
         let single = if *delta < 0 { Edit::RemovePara(at.clone()) } else { Edit::InsertPara(at.clone()) };
         for _ in 0..delta.unsigned_abs() {
@@ -167,7 +188,7 @@ fn shift_path(path: &mut Path, edit: &Edit) -> bool {
         Edit::InsertPara(at) => (at, 1i64),
         Edit::RemovePara(at) => (at, -1i64),
         Edit::Reset | Edit::DeletePara(_) => return false,
-        Edit::Text(..) | Edit::Topology(..) | Edit::Merge { .. } => return true,
+        Edit::Text(..) | Edit::Topology(..) | Edit::Merge { .. } | Edit::Split { .. } => return true,
     };
     let n = at.0.len();
     if path.0.len() < n || path.0.get(..n - 1) != at.0.get(..n - 1) {
@@ -1298,8 +1319,13 @@ fn insert_break(s: &mut Session, at: &Pos, kind: &str) -> R<Value> {
     if matches!(kind, "page" | "textWrapping") && s.sel.focus.path == at.path {
         note(Edit::Text(at.path.clone(), at.off, (s.sel.focus.off as isize - at.off as isize).max(0)));
     } else if kind.starts_with("nextPage") || matches!(kind, "continuous" | "evenPage" | "oddPage") {
-        // A section break changes the section topology; earlier ids in this sync name nothing.
+        // A section break changes the section topology; earlier ids in this sync name nothing,
+        // but saved positions in the split paragraph and later ones still move predictably.
         note(Edit::Reset);
+        let new = s.sel.focus.path.clone();
+        if new != at.path {
+            note(Edit::Split { at: at.path.clone(), at_off: at.off, new });
+        }
     }
     Ok(Value::Null)
 }

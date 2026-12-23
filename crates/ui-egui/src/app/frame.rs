@@ -228,6 +228,10 @@ impl WordApp {
         zotero::show_question(self);
         // PLAN: assumed `updates_ui::run(app: &mut WordApp)` (shell-w13, sh.A20) opens the updater's dialogs on the host.
         updates_ui::run(self);
+        // The dialogs that keep their own window (the Developer ones, Add-ins, an add-in's
+        // dialog, Share). Draw them before hosted dialogs so an open Save Changes prompt keeps
+        // the top modal layer when a VBA editor is also open (#8297).
+        crate::office_dialog::show(self, ctx);
         crate::dialogs::host::prepare(self);
         let had_dialogs = !self.dialog_host.is_empty();
         self.dialog_host.run(ui);
@@ -236,9 +240,6 @@ impl WordApp {
         if moved(self) {
             return;
         }
-        // The dialogs that keep their own window (the Developer ones, Add-ins, an add-in's
-        // dialog, Share).
-        crate::office_dialog::show(self, ctx);
         // The add-in's task panes hide while the Backstage, an empty window, a screen mode
         // (Focus, Full Screen) or any modal dialog covers the page — rechecked after the dialogs
         // drew, so one opened this pass hides it too: their web views would sit over it.

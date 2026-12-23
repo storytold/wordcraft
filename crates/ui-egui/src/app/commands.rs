@@ -806,8 +806,10 @@ impl WordApp {
             }
             "ui.closeDialog" => {
                 // PLAN: assumed `dialogs::host::close_all(&mut WordApp, &Context)` (dg.A1).
-                if let Some(ctx) = self.ctx.clone() {
-                    dialogs::host::close_all(self, &ctx);
+                if let Some(ctx) = self.ctx.clone()
+                    && let Err(e) = dialogs::host::close_all(self, &ctx)
+                {
+                    return Some(Err(e));
                 }
                 json!({})
             }
