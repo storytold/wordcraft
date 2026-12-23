@@ -346,10 +346,8 @@ pub fn paint_remote(app: &WordApp, painter: &Painter, layout: &DocLayout, placem
         let Some(p) = doc.para(*story, path) else { continue };
         let fade = (1.0 - (now - at) / HIGHLIGHT_MS).clamp(0.0, 1.0) as f32;
         let (a, b) = (Pos { story: *story, path: path.clone(), off: 0 }, Pos { story: *story, path: path.clone(), off: p.text.len() });
-        for (pi, r) in layout.selection_rects(doc, &a, &b, hint).into_iter().take(200) {
-            if let Some(sr) = to_screen(pi, r.x - 4.0, r.y, 2.5, r.h) {
-                painter.rect_filled(sr, 1.0, Color32::from_rgba_unmultiplied(255, 176, 0, (200.0 * fade) as u8));
-            }
+        for sr in layout.selection_rects(doc, &a, &b, hint).into_iter().filter_map(|(pi, r)| to_screen(pi, r.x - 4.0, r.y, 2.5, r.h)).take(200) {
+            painter.rect_filled(sr, 1.0, Color32::from_rgba_unmultiplied(255, 176, 0, (200.0 * fade) as u8));
         }
     }
     let Some(room) = app.session.active_room() else { return };
@@ -361,10 +359,8 @@ pub fn paint_remote(app: &WordApp, painter: &Painter, layout: &DocLayout, placem
             && anchor.story == focus.story
         {
             let (a, b) = if anchor <= focus { (&anchor, &focus) } else { (&focus, &anchor) };
-            for (pi, r) in layout.selection_rects(doc, a, b, hint).into_iter().take(2_000) {
-                if let Some(sr) = to_screen(pi, r.x, r.y, r.w, r.h) {
-                    painter.rect_filled(sr, 0.0, c.gamma_multiply(0.18));
-                }
+            for sr in layout.selection_rects(doc, a, b, hint).into_iter().filter_map(|(pi, r)| to_screen(pi, r.x, r.y, r.w, r.h)).take(2_000) {
+                painter.rect_filled(sr, 0.0, c.gamma_multiply(0.18));
             }
         }
         let Some(caret) = layout.caret_on(&focus, hint) else { continue };

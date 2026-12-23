@@ -974,6 +974,10 @@ async fn the_page_transport_posts_and_takes_replies() {
 #[wasm_bindgen_test]
 async fn a_sync_the_host_never_answers_times_out() {
     setup();
+    // Let setup's own settings load finish before replacing the transport, so only the second
+    // readiness promise corresponds to the non-answering host.
+    let initial = call_js(&global("Office"), "onReady", &[]).dyn_into::<Promise>().unwrap();
+    let _ = JsFuture::from(initial).await;
     // `__craftOffice.post` takes the request and answers none of them.
     let post = Closure::<dyn Fn(String)>::new(|_request: String| {});
     let host = js_sys::Object::new();

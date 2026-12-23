@@ -84,11 +84,8 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, 
         q.push_back(p);
         return;
     }
-    let over = |q: &VecDeque<Pushed>, bytes: usize| {
-        let payload = q.iter().filter(|x| !protected(x)).count();
-        payload > 0 && (payload >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES)
-    };
-    while over(q, *bytes) {
+    let mut payload = q.iter().filter(|x| !protected(x)).count();
+    while payload > 0 && (payload >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
         // Byte/count pressure from one producer must never evict another plugin's messages.
         let victim = q.iter().position(|x| x.plugin == p.plugin && !protected(x));
         let Some(i) = victim else {
@@ -103,6 +100,7 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, 
             return;
         };
         if let Some(old) = q.remove(i) {
+            payload -= 1;
             *bytes = bytes.saturating_sub(queued_size(&old));
             if matches!(&old.incoming, Incoming::Message(v) if v.get("method").and_then(Json::as_str).is_some_and(|m| m.starts_with("collab/"))) {
                 let pair = (old.plugin, old.generation);

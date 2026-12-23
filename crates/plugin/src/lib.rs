@@ -1134,9 +1134,17 @@ pub fn read_manifest(path: &Path) -> Result<(Manifest, PathBuf), String> {
 
 /// Adds a parsed manifest, replacing a plugin with the same id (tests and [`load`]).
 pub fn add(manifest: Manifest, dir: PathBuf) -> Arc<Plugin> {
-    remove(&manifest.id);
     let plugin = Arc::new(Plugin::new(manifest, dir));
-    lock(loaded()).push(plugin.clone());
+    let old = {
+        let mut all = lock(loaded());
+        let old = all.iter().position(|p| p.manifest.id == plugin.manifest.id).map(|i| all.remove(i));
+        all.push(plugin.clone());
+        old
+    };
+    if let Some(old) = old {
+        old.enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        old.stop();
+    }
     log::info!("plugin {} {} loaded from {}", plugin.manifest.id, plugin.manifest.version, plugin.dir.display());
     // Its requirements, and those of the add-ins that need it, are resolved again.
     refresh();
