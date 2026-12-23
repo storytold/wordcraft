@@ -230,7 +230,11 @@ impl Component for EquationFrameControl<'_> {
 /// Draws the frame of the equation being edited. Returns the strip's bottom left corner when its click
 /// asks for the equation menu in this pass; the caller opens the menu.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) -> Option<Pos2> {
-    let m = app.session.math.clone()?;
+    let Some(m) = app.session.math.clone() else {
+        // Editing ended mid-drag: the grip is gone and won't see the release.
+        app.canvas.eq_grip = None;
+        return None;
+    };
     let shown = layout.equation_box(&m.at, app.session.page_hint).and_then(|bx| body.pages.iter().find(|p| p.page == bx.page).map(|page| (bx, page)));
     let Some((bx, page)) = shown else {
         // The equation's page scrolled out of view mid-drag: the grip no longer sees the release,
