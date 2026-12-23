@@ -26,12 +26,8 @@ pub(crate) struct FrameRun {
     pub(crate) x: f32,
     pub(crate) w: f32,
     pub(crate) bottom: f32,
-    pub(crate) end: ParaEnd,
+    pub(crate) end: super::flow::PrevGap,
 }
-
-/// How a paragraph ends, for the space between it and the next: its style, whether it has
-/// contextual spacing, its space after, whether that is automatic, and whether it has a list label.
-pub(crate) type ParaEnd = (String, bool, f32, bool, bool);
 
 #[derive(Clone)]
 pub(crate) struct PageBuilder<'a> {
@@ -63,7 +59,7 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) orig_bottom: f32,
     /// The paragraph above: its style, contextual spacing, space after, whether that is automatic
     /// and whether it is a list item.
-    pub(crate) prev: Option<ParaEnd>,
+    pub(crate) prev: Option<(String, bool, f32, bool, bool)>,
     /// The previous paragraph ended with a page break (its mark stayed with the break): the next
     /// paragraph, first on the new page, gets no space before (Word).
     pub(crate) after_break_mark: bool,
