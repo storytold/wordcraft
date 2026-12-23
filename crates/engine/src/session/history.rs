@@ -16,6 +16,7 @@ impl Session {
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
             column: self.column.clone(),
+            formatting_only: false,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -42,6 +43,7 @@ impl Session {
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
             column: None,
+            formatting_only: false,
         });
     }
 
@@ -114,7 +116,8 @@ impl Session {
                 let mut current = self.doc.clone();
                 current.chat = doc.chat.clone();
                 let formatting_changed = self.pending != pending;
-                let changed = (self.rev != rev && current != doc) || formatting_changed;
+                let doc_changed = self.rev != rev && current != doc;
+                let changed = doc_changed || formatting_changed;
                 if self.document_id != document_before {
                     // The closure switched documents: the new document keeps its own history;
                     // never install the previous document's snapshot in it (#8297).
@@ -124,7 +127,15 @@ impl Session {
                     self.typing_open = false;
                     if changed {
                         self.redo.clear();
-                        self.push_undo_state(Undo { label: label.to_string(), doc, sel, pending, pending_at, column });
+                        self.push_undo_state(Undo {
+                            label: label.to_string(),
+                            doc,
+                            sel,
+                            pending,
+                            pending_at,
+                            column,
+                            formatting_only: formatting_changed && !doc_changed,
+                        });
                     } else {
                         self.redo = redo;
                         self.typing_open = typing;
@@ -275,6 +286,9 @@ impl Session {
 
     fn formatting_available(&self, redo: bool) -> bool {
         let Some(u) = (if redo { self.redo.last() } else { self.history.last() }) else { return false };
+        if u.formatting_only {
+            return true;
+        }
         let mut current = self.doc.clone();
         current.chat = u.doc.chat.clone();
         current == u.doc && (u.pending != self.pending || u.sel != self.sel)
@@ -341,20 +355,51 @@ impl Session {
         done
     }
 
-    /// Undoes a newest formatting-only step (pending format/selection changed, document same).
+    /// Undoes a newest formatting-only step without replacing the shared document (peer edits
+    /// made since the step must stay).
     pub(crate) fn undo_formatting_only(&mut self) -> bool {
         if !self.formatting_available(false) {
             return false;
         }
-        self.undo()
+        let Some(u) = self.history.last() else { return false };
+        if !u.formatting_only {
+            return self.undo();
+        }
+        let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
+        let cur = Undo {
+            label: u.label.clone(),
+            doc: self.doc.clone(),
+            sel: std::mem::replace(&mut self.sel, u.sel),
+            pending: std::mem::replace(&mut self.pending, u.pending),
+            pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            column: std::mem::replace(&mut self.column, u.column),
+            formatting_only: true,
+        };
+        self.redo.push(Arc::new(cur));
+        true
     }
 
-    /// Redoes a newest formatting-only step.
+    /// Redoes a newest formatting-only step without replacing the shared document.
     pub(crate) fn redo_formatting_only(&mut self) -> bool {
         if !self.formatting_available(true) {
             return false;
         }
-        self.redo()
+        let Some(u) = self.redo.last() else { return false };
+        if !u.formatting_only {
+            return self.redo();
+        }
+        let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
+        let cur = Undo {
+            label: u.label.clone(),
+            doc: self.doc.clone(),
+            sel: std::mem::replace(&mut self.sel, u.sel),
+            pending: std::mem::replace(&mut self.pending, u.pending),
+            pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            column: std::mem::replace(&mut self.column, u.column),
+            formatting_only: true,
+        };
+        self.history.push(Arc::new(cur));
+        true
     }
 
     /// Undoes the newest step: closes typing, records an AutoCorrect exception when the undone step
@@ -376,6 +421,7 @@ impl Session {
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
+            formatting_only: u.formatting_only,
         };
         // The chat isn't part of undo: it stays as it is now.
         self.doc.chat = cur.doc.chat.clone();
@@ -405,6 +451,7 @@ impl Session {
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
+            formatting_only: u.formatting_only,
         };
         self.doc.chat = cur.doc.chat.clone();
         self.history.push(Arc::new(cur));

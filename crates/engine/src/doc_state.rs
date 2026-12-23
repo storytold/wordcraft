@@ -152,6 +152,8 @@ pub(super) struct Undo {
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
+    /// This step changed only pending caret formatting, not the document.
+    pub(super) formatting_only: bool,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).
