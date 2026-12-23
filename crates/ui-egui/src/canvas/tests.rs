@@ -19,6 +19,73 @@ fn rest_for_tip(h: &mut H) {
 mod markup;
 mod overlays;
 
+/// #11264: the caret and the IME window belong on the display pixel containing the insertion point.
+#[test]
+fn page_caret_uses_the_insertion_pixel_at_fractional_scale() {
+    let mut h = page_text_window();
+    let scale = h.ctx.pixels_per_point();
+    for off in 1..=12 {
+        let pos = Pos::body(0, off);
+        h.state_mut().run("caret.set", json!({"pos":pos})).unwrap();
+        h.run_steps(2);
+        let (at, _) = caret_screen(h.state_mut()).unwrap();
+        let ime = h.output().platform_output.ime.as_ref().unwrap().cursor_rect;
+        let error = (ime.left() - at.x).abs() * scale;
+        assert!(error <= 0.501, "offset {off} displaced by {error} pixels");
+    }
+}
+
+const PAGE_TEXT: &str = "Bright windows along the avenue";
+
+fn page_text_window() -> H {
+    let doc = wordcraft_doc::Document::from_text(PAGE_TEXT);
+    let mut app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    app.run("ui.caretAnimation", json!({"value":false})).unwrap();
+    let mut h = crate::test_harness::builder_with(|| {
+        use craft::host::target::{Os, Runtime};
+        let mut spec = crate::test_harness::install_spec();
+        spec.shell_info = spec.shell_info.os(Os::Windows).runtime(Runtime::Native);
+        spec
+    })
+    .with_size(vec2(1200.0, 800.0))
+    .with_pixels_per_point(1.25)
+    .build_eframe(|_| app);
+    h.run_steps(6);
+    h
+}
+
+/// #11264: a mouse reports a pixel index. Find two glyphs whose midpoint falls between that
+/// pixel's left edge and centre, so using the edge would put either end one character early.
+#[test]
+fn page_caret_and_drag_use_the_ibeam_pixel_centre() {
+    use crate::table_resize::tests::button;
+    let mut h = page_text_window();
+    let scale = h.ctx.pixels_per_point();
+    let layout = h.state_mut().session.layout();
+    let mut cases = Vec::new();
+    for off in 1..PAGE_TEXT.len() {
+        let left = layout.caret(&Pos::body(0, off - 1)).unwrap();
+        let right = layout.caret(&Pos::body(0, off)).unwrap();
+        let mid = screen(&mut h, (left.x + right.x) * 0.5, left.top + left.height * 0.5) * scale;
+        if (0.01..0.49).contains(&mid.x.fract()) {
+            cases.push((mid.floor() / scale, Pos::body(0, off)));
+        }
+    }
+    let (from, start) = cases.first().unwrap();
+    let (to, end) = cases.last().unwrap();
+    assert!(to.x - from.x > 10.0);
+    h.event(egui::Event::PointerMoved(*from));
+    button(&h, *from, true);
+    h.step();
+    assert_eq!(h.state().session.sel.focus, *start);
+    h.event(egui::Event::PointerMoved(*to));
+    h.step();
+    button(&h, *to, false);
+    h.run_steps(2);
+    assert_eq!(h.state().session.sel.anchor, *start);
+    assert_eq!(h.state().session.sel.focus, *end);
+}
+
 /// A double-click in the body while editing a header closes the header and ends the gesture.
 #[test]
 fn double_clicking_body_while_editing_header_clears_drag_state() {

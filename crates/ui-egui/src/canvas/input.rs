@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use craft::behavior::CursorIcon;
 use craft::behavior::cursor::{Cursor, PaintedCursor};
 use craft::behavior::value::CancelReason;
+use craft::behavior::{CursorIcon, PointerKind};
 use craft::host::target::{Os, Runtime, ShellInfo};
 use craft::pages::ui::{PageBody, PlacedPage};
 use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPath, ToolPointer};
@@ -109,18 +109,24 @@ struct PagePointer<'a> {
     page: usize,
     x: f32,
     y: f32,
+    /// Page coordinates for text insertion. Other targets use the original (x, y).
+    text: (f32, f32),
     story: StoryRef,
     clicks: u8,
 }
 
 /// The page under `p` and the point on it. With Hide White Space the pages' rects overlap in the margins it hides: a
 /// point there belongs to the page whose shown band is nearest, so a click just past one page's text is still on it.
-fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
+fn page_under(pages: &[PlacedPage], p: Pos2) -> Option<&PlacedPage> {
     let away = |pl: &PlacedPage| {
         let y = p.y - pl.rect.min.y;
         (pl.band.0 - y).max(0.0).max(y - pl.band.1)
     };
-    let placed = pages.iter().filter(|pl| pl.rect.contains(p)).min_by(|a, b| away(a).total_cmp(&away(b)))?;
+    pages.iter().filter(|pl| pl.rect.contains(p)).min_by(|a, b| away(a).total_cmp(&away(b)))
+}
+
+fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
+    let placed = page_under(pages, p)?;
     let at = placed.to_page(p);
     Some((placed.page, at.x as f32, at.y as f32))
 }
@@ -135,9 +141,37 @@ impl<'a> PageTextTool<'a> {
         PageTextTool { app, layout, body, text_cursor, link_key }
     }
 
-    fn pointer_at(&self, pos: Pos2, clicks: u32) -> Option<(usize, f32, f32, u8)> {
-        let (page, x, y) = page_of(self.body.pages, pos)?;
-        Some((page, x, y, clicks.min(3) as u8))
+    /// Windows reports the address of the mouse pixel. The painted I-beam runs through its
+    /// centre. Convert only integral device samples, preserving subpixel input and other cursors.
+    fn text_point(&self, pointer: &ToolPointer, cx: &ToolContext<'_>) -> Pos2 {
+        let p = pointer.pos;
+        if pointer.kind != PointerKind::Mouse
+            || !matches!(self.text_cursor, Cursor::Painted(PaintedCursor::IBeam))
+            || pointer.mods.cmd
+            || pointer.mods.alt
+            || self.app.session.painter.is_some()
+        {
+            return p;
+        }
+        let Some(space) = cx.space() else { return p };
+        let scale = space.pixels_per_point;
+        let pixel = (p * scale).round();
+        if pixel / scale == p { (pixel + egui::vec2(0.5, 0.5)) / scale } else { p }
+    }
+
+    fn pointer_at<'b>(&self, layout: &'b DocLayout, pointer: &ToolPointer, cx: &ToolContext<'_>) -> Option<PagePointer<'b>> {
+        let placed = page_under(self.body.pages, pointer.pos)?;
+        let at = placed.to_page(pointer.pos);
+        let text = placed.to_page(self.text_point(pointer, cx));
+        Some(PagePointer {
+            layout,
+            page: placed.page,
+            x: at.x as f32,
+            y: at.y as f32,
+            text: (text.x as f32, text.y as f32),
+            story: self.app.session.sel.focus.story,
+            clicks: pointer.clicks.min(3) as u8,
+        })
     }
 
     fn hf_zone(&self, page: usize, y: f32) -> Option<(Option<StoryRef>, bool)> {
@@ -274,18 +308,16 @@ impl CanvasTool for PageTextTool<'_> {
             }
         }
         let ended = || if over_text { ToolAction::Claimed } else { ToolAction::Done };
-        let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) else {
+        let Some(pp) = self.pointer_at(&layout, pointer, cx) else {
             return if over_text { ToolAction::Claimed } else { ToolAction::Ignored };
         };
-        let story = self.app.session.sel.focus.story;
-        let pp = PagePointer { layout: &layout, page, x, y, story, clicks };
         let m = pointer.mods;
         let mods = egui::Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd };
         if skip_equation_or_outline(self.app, &pp) {
             return ended();
         }
-        let hf_zone = self.hf_zone(page, y);
-        let hf_enter = enters_header_footer(self.app, story, hf_zone);
+        let hf_zone = self.hf_zone(pp.page, pp.y);
+        let hf_enter = enters_header_footer(self.app, pp.story, hf_zone);
         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.
@@ -304,8 +336,13 @@ impl CanvasTool for PageTextTool<'_> {
         }
         // Past the viewport's edge the pointer hits where it would be inside the view, so the host's
         // edge autoscroll keeps growing the selection under a stationary pointer (#688).
-        let p = cx.rect.clamp(pointer.pos);
-        self.drag_select(p);
+        let canvas = &self.app.canvas;
+        let p = if canvas.column_drag.is_some() || canvas.unit_drag.as_ref().is_some_and(|d| d.from_bar) {
+            pointer.pos
+        } else {
+            self.text_point(pointer, cx)
+        };
+        self.drag_select(cx.rect.clamp(p));
     }
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
@@ -320,9 +357,7 @@ impl CanvasTool for PageTextTool<'_> {
                 return;
             }
         }
-        if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
-            let story = self.app.session.sel.focus.story;
-            let pp = PagePointer { layout: &layout, page, x, y, story, clicks };
+        if let Some(pp) = self.pointer_at(&layout, pointer, cx) {
             let completed = handle_completed_click(self.app, &pp);
             self.app.canvas.dragging = false;
             self.app.canvas.column_drag = None;
@@ -486,7 +521,7 @@ fn handle_primary_press(
         let id = if header { "insert.editHeader" } else { "insert.editFooter" };
         if app.run(id, json!({ "page": page })).is_ok() {
             let to = app.session.sel.focus.story;
-            if let Some(pos) = app.session.layout().hit(page, x, y, to) {
+            if let Some(pos) = app.session.layout().hit(page, pointer.text.0, pointer.text.1, to) {
                 app.session.set_selection(wordcraft_engine::Selection::caret(pos));
             }
             app.session.set_page_hint(page);
@@ -548,7 +583,7 @@ fn handle_primary_press(
         app.canvas.dragging = true;
         return true;
     }
-    let Some(pos) = layout.hit(page, x, y, story) else { return true };
+    let Some(pos) = layout.hit(page, pointer.text.0, pointer.text.1, story) else { return true };
     // Ctrl/⌘+click follows a hyperlink.
     if mods.command
         && let Some(link) = link_under(app, layout, page, x, y, &pos)
@@ -655,7 +690,7 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
         {
             let id = if header { "insert.editHeader" } else { "insert.editFooter" };
             if app.run(id, json!({ "page": page })).is_ok()
-                && let Some(pos) = app.session.layout().hit(page, x, y, app.session.sel.focus.story)
+                && let Some(pos) = app.session.layout().hit(page, pointer.text.0, pointer.text.1, app.session.sel.focus.story)
             {
                 app.session.set_selection(wordcraft_engine::Selection::caret(pos));
             }
@@ -663,7 +698,7 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
         }
         if double_click_leaves(app, story) && hf_zone.is_none() {
             let _ = app.run("insert.closeHeader", json!({}));
-            if let Some(pos) = layout.hit(page, x, y, StoryRef::Body) {
+            if let Some(pos) = layout.hit(page, pointer.text.0, pointer.text.1, StoryRef::Body) {
                 app.session.set_selection(wordcraft_engine::Selection::caret(pos));
             }
             return true;
@@ -692,7 +727,7 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
 
 /// A press the equation or the outline takes whole.
 fn skip_equation_or_outline(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool {
-    let PagePointer { layout, page, x, y, story, clicks } = *pointer;
+    let PagePointer { layout, page, x, y, story, clicks, .. } = *pointer;
     // Inside an equation, clicks place the caret in it (and double-clicks don't select words).
     if clicks >= 2 && layout.equation_hit(page, x, y, story).is_some() {
         return true;
