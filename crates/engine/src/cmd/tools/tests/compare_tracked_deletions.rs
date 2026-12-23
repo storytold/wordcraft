@@ -131,6 +131,34 @@ fn an_issue_ignored_once_moves_with_its_text_when_compare_accepts_a_deletion() {
     assert_eq!((issue(9), issue(14)), (Value::Null, json!("wrld")));
 }
 
+/// Where the original's text still stands in a comparison, an issue ignored once in it stays
+/// unmarked: in a paragraph left as it was, in one changed before the word, in a table and in a
+/// footnote. The same word in inserted text is marked.
+#[test]
+fn an_issue_ignored_once_stays_unmarked_in_text_that_compare_keeps() {
+    let mut s = session_with_note("This helo and wrld too.\nThe helo and wrld there.", "A helo and wrld note", false);
+    let note = StoryRef::Part(*s.doc.parts.keys().next().unwrap());
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.run("text.insert", &json!({"text": "A helo and wrld cell"})).unwrap();
+    let mut rev = s.doc.clone();
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().insert_text(4, "big ", &CharProps::default()).unwrap();
+    rev.body.insert(0, para_block(Paragraph::with_text("New helo here.", CharProps::default())));
+    for story in [StoryRef::Body, note] {
+        for path in s.doc.para_paths(story) {
+            if let Some(off) = s.doc.para(story, &path).unwrap().text.find("helo") {
+                s.sel = Selection::caret(Pos { story, path, off });
+                s.run("review.ignoreOnce", &json!({})).unwrap();
+            }
+        }
+    }
+    let (mut s, _) = compare_docs(&s.doc, &rev, "ignored-once");
+    let issues = s.run("review.issues", &json!({})).unwrap();
+    assert_eq!(issues.as_array().unwrap().iter().map(|i| &i["text"]).collect::<Vec<_>>(), ["helo", "wrld", "wrld", "wrld"]);
+    s.sel = Selection::caret(s.doc.start_of(note));
+    assert_eq!(s.run("review.spelling", &json!({})).unwrap()["text"], "wrld");
+}
+
 #[test]
 fn combine_preserves_preexisting_pending_deletions_in_base() {
     let mut base = Document::from_text("North\nReview deletion\nSouth");

@@ -174,6 +174,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         s.doc.body = out;
+        keep_ignored_issues(&mut s.doc, StoryRef::Body, &old, ins);
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
         }
@@ -216,7 +217,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
 }
 
 /// Calls `f` on every paragraph inside `blocks` (walking nested tables iteratively to full depth).
-fn for_each_para(blocks: &[Arc<Block>], mut f: impl FnMut(&Paragraph)) {
+fn for_each_para<'a>(blocks: &'a [Arc<Block>], mut f: impl FnMut(&'a Paragraph)) {
     let mut stack: Vec<&Block> = blocks.iter().rev().map(|b| &**b).collect();
     while let Some(blk) = stack.pop() {
         match blk {
@@ -952,6 +953,7 @@ fn diff_notes(
         if let Some(part) = doc.parts.get_mut(&orig_id) {
             part.blocks = note_out;
         }
+        keep_ignored_issues(doc, StoryRef::Part(orig_id), &orig_blocks, ctx.ins);
     }
     let surviving_notes = if ctx.preserve_del.is_some() && !notes.inserted.is_empty() {
         notes_with_reject_surviving_refs(doc)
@@ -990,6 +992,33 @@ fn diff_notes(
                     }))
                 })
                 .collect();
+        }
+    }
+}
+
+/// Leaves the issues ignored once in `old`, the original's blocks of `story`, ignored in the
+/// comparison that now stands in their place: apart from paragraphs that are inserted whole, it
+/// has those of `old` in order, each with its text and the insertions (`ins`). Where the text
+/// differs otherwise, as in letter case that isn't compared, the issues are checked again.
+fn keep_ignored_issues(doc: &mut Document, story: StoryRef, old: &[Arc<Block>], ins: u32) {
+    let mut originals = Vec::new();
+    for_each_para(old, |p| originals.push(p));
+    let mut paths = doc.para_paths(story);
+    paths.retain(|path| doc.para(story, path).is_some_and(|p| p.mark.ins != Some(ins)));
+    for (original, path) in originals.into_iter().zip(&paths).filter(|(p, _)| !p.ignored_issues.is_empty()) {
+        let Ok(p) = doc.para_mut(story, path) else { continue };
+        let runs: Vec<_> = p.run_ranges().map(|(range, c)| (range, c.ins == Some(ins))).collect();
+        let mut text = String::new();
+        p.ignored_issues = original.ignored_issues.clone();
+        for (range, inserted) in runs {
+            if inserted {
+                p.move_ignored_issues(range.start, 0, range.len());
+            } else {
+                text.push_str(p.text.get(range).unwrap_or_default());
+            }
+        }
+        if text != original.text {
+            p.ignored_issues.clear();
         }
     }
 }
