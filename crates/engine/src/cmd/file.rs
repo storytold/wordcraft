@@ -286,7 +286,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         s.password = password.map(crate::io::Password::new);
     }
     // Bytes passed in are in no file that is known here, so Undo back to them stays unsaved. In the
-    // browser, where they are the user's file, the app marks them saved.
+    // browser the user's files come as bytes too, and the app marks those saved.
     if disk_stamp.is_some() {
         s.mark_saved(None);
     }

@@ -3419,7 +3419,7 @@ fn web_picker_save_ending_after_the_document_changed_leaves_the_new_one_alone() 
     }
 }
 
-/// A file `name` of one word as the page sends it, in an app whose saves the browser holds.
+/// A file `name` of one word that the user opened, in an app whose saves the browser holds.
 fn web_file(name: &str) -> (WordApp, WebSaves) {
     let files = Arc::new(ScriptedFiles::held().in_browser());
     let mut a = app_with_files(files.clone());
@@ -3428,9 +3428,14 @@ fn web_file(name: &str) -> (WordApp, WebSaves) {
 }
 
 fn open_web_file(a: &mut WordApp, name: &str) {
+    a.run("file.open", web_file_params(name, None)).unwrap();
+}
+
+/// What `file.open` takes for a file `name` of one word: its bytes.
+fn web_file_params(name: &str, password: Option<&str>) -> Value {
     let doc = wordcraft_doc::Document::from_text("Opened");
-    let bytes = wordcraft_engine::io::save_bytes_with(name, &doc, None, &Default::default()).unwrap();
-    a.execute("file.open", json!({"path": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes_with(name, &doc, password, &Default::default()).unwrap();
+    json!({"path": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})
 }
 
 /// #10653 in the browser: Undo back to the file that was opened, or to what a save wrote there.
@@ -3475,6 +3480,47 @@ fn undo_to_bytes_opened_on_the_desktop_stays_unsaved() {
     a.execute("text.insert", json!({"text": "New "})).unwrap();
     a.execute("edit.undo", json!({})).unwrap();
     assert!(a.execute("file.closeDocument", json!({})).is_err(), "Close asks");
+}
+
+/// Bytes that a script on the page passes to `file.open` are in no file that the app knows either:
+/// for the document shown and, with `doc`, for one behind it.
+#[test]
+fn web_undo_to_bytes_a_script_opened_stays_unsaved() {
+    for behind in [false, true] {
+        let mut a = app_with_files(Arc::new(ScriptedFiles::held().in_browser()));
+        a.execute("text.insert", json!({"text": "Mine"})).unwrap();
+        let mut request = json!({"command": "file.open", "params": web_file_params("novel.docx", None)});
+        if behind {
+            request["doc"] = json!(a.session.document_id());
+            a.execute("file.new", json!({})).unwrap();
+        }
+        let (req, _reply) = ControlRequest::new("engine.execute", request);
+        let Reply::Done(v) = control::handle(&mut a, &crate::test_harness::context(), &req) else { panic!("file.open replies at once") };
+        a.run("view.switchWindows", json!({"id": v["result"]["id"]})).unwrap();
+        assert_eq!(body_text(&a), "Opened");
+        a.execute("text.insert", json!({"text": "New "})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        a.run("file.close", json!({})).unwrap();
+        assert_eq!(prompt(&a), Some("saveChanges"), "behind the document shown: {behind}");
+    }
+}
+
+/// A protected file that the user opens in the browser is as much the user's as any other.
+#[test]
+fn web_undo_in_a_file_that_asked_for_its_password_leaves_nothing_to_save() {
+    let mut h = harness(app_with_files(Arc::new(ScriptedFiles::held().in_browser())));
+    h.state_mut().run("file.open", web_file_params("novel.docx", Some("sesame"))).unwrap();
+    h.run_steps(3);
+    assert_eq!(prompt(h.state()), Some("password"));
+    h.event(egui::Event::Text("sesame".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let a = h.state_mut();
+    assert_eq!(body_text(a), "Opened");
+    a.execute("text.insert", json!({"text": "New "})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(!a.session.dirty);
 }
 
 /// The browser's file can't be looked at again. Once it may hold something else than the document
