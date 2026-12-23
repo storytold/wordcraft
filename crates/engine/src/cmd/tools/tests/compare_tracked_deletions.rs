@@ -111,23 +111,24 @@ fn compare_does_not_resurrect_preexisting_tracked_deletion_in_revised() {
 }
 
 /// A header isn't compared, but its deletions are accepted: the word ignored once in it stays the
-/// unmarked one, not the word that comes to stand in its place.
+/// unmarked one, not the word that comes to stand in its place. The deletion here also joins its
+/// paragraph to the one before.
 #[test]
 fn an_issue_ignored_once_moves_with_its_text_when_compare_accepts_a_deletion() {
     let mut s = Session::new(Document::from_text("Same."));
     s.run("insert.editHeader", &json!({"page": 0})).unwrap();
-    s.run("text.insert", &json!({"text": "The this helo wrld there"})).unwrap();
-    let at = |off: usize| Pos { off, ..s.sel.focus.clone() };
-    let (this, helo) = (at(4), at(9));
+    s.run("text.insert", &json!({"text": "The page \nthis helo wrld there", "paragraphs": true})).unwrap();
+    let at = |i: usize, off: usize| Pos { path: wordcraft_doc::Path::top(i), off, ..s.sel.focus.clone() };
+    let (end, helo) = (at(0, 9), at(1, 5));
     s.sel = Selection::caret(helo.clone());
     s.run("review.ignoreOnce", &json!({})).unwrap();
     s.run("review.trackChanges", &json!({"value": true})).unwrap();
-    s.sel = Selection { anchor: this.clone(), focus: helo.clone() };
+    s.sel = Selection { anchor: end.clone(), focus: helo };
     s.run("text.delete", &json!({})).unwrap();
     s.run("review.compare", &json!({"text": "Same."})).unwrap();
-    assert_eq!(s.doc.plain_text(this.story), "The helo wrld there");
-    let mut issue = |at: &Pos| s.run("review.suggestions", &json!({"pos": at})).unwrap()["text"].clone();
-    assert_eq!((issue(&this), issue(&helo)), (Value::Null, json!("wrld")));
+    assert_eq!(s.doc.plain_text(end.story), "The page helo wrld there");
+    let mut issue = |off: usize| s.run("review.suggestions", &json!({"pos": Pos { off, ..end.clone() }})).unwrap()["text"].clone();
+    assert_eq!((issue(9), issue(14)), (Value::Null, json!("wrld")));
 }
 
 #[test]

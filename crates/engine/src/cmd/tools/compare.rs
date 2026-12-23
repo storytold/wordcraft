@@ -368,7 +368,8 @@ fn absorb_into_following_section(
 
 /// Coalesces a maximal chain of consecutive paragraphs `chain[0..n]` where every paragraph before
 /// `n - 1` has `mark.del.is_some()` and `chain[n - 1]` is the surviving target paragraph. Each
-/// surviving paragraph's text, runs, and objects are copied once rather than repeatedly re-cloned.
+/// surviving paragraph's text, runs, objects, and ignored issues are copied once rather than
+/// repeatedly re-cloned.
 fn merge_deleted_mark_chain(
     chain: Vec<Arc<Block>>,
     out_rev: &mut [Arc<Block>],
@@ -419,6 +420,8 @@ fn merge_deleted_mark_chain(
     merged.objects.reserve(total_objs.saturating_sub(merged.objects.len()));
     for blk in iter {
         if let Block::Para(p) = Arc::try_unwrap(blk).unwrap_or_else(|a| (*a).clone()) {
+            let at = merged.len();
+            merged.ignored_issues.extend(p.ignored_issues.into_iter().map(|(a, b, grammar)| (a + at, b + at, grammar)));
             merged.text.push_str(&p.text);
             merged.runs.extend(p.runs);
             merged.objects.extend(p.objects);
