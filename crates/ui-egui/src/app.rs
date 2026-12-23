@@ -490,6 +490,7 @@ impl WordApp {
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
+        crate::keys::tick_paste_request(self, &ctx);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active

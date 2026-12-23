@@ -1671,6 +1671,202 @@ fn mod_shift_v_and_rebound_paste_variants_deliver_pasted_when_clipboard_unavaila
     assert_eq!(body(h.state()), "plain merged");
 }
 
+/// A focused page whose system clipboard cannot be opened, with `app`'s document, and
+/// `edit.pasteMerge` / `edit.pasteText` on Mod+Alt+M / Mod+Alt+J.
+fn unavailable_clipboard_harness(mut app: WordApp) -> H {
+    for (id, chord) in [("edit.pasteMerge", "Mod+Alt+M"), ("edit.pasteText", "Mod+Alt+J")] {
+        app.session.keymap_mut().insert(craft::keymap::CommandRef::new(id).key(), vec![chord.to_string()]);
+    }
+    let spec = || crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard());
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..8 {
+        crate::test_harness::frame(&mut h);
+        if h.state().canvas.focused(&ctx) {
+            break;
+        }
+    }
+    assert!(h.state().canvas.focused(&ctx));
+    h
+}
+
+/// The command the last edit came from: the reply text alone does not tell ordinary Paste from
+/// Keep Text Only when the system clipboard cannot be opened.
+fn last_edit(h: &H) -> Option<&str> {
+    h.state().session.undo_label()
+}
+
+/// How many pastes the last frame asked the platform for.
+fn paste_requests(h: &H) -> usize {
+    h.output().viewport_output.values().flat_map(|v| &v.commands).filter(|c| matches!(c, egui::ViewportCommand::RequestPaste)).count()
+}
+
+/// One batch with `events`, then a frame that runs what its keys fired; the pastes asked for.
+fn batch_and_run(h: &mut H, events: Vec<egui::Event>) -> usize {
+    batch_frame(h, events);
+    let first = paste_requests(h);
+    crate::test_harness::frame(h);
+    first + paste_requests(h)
+}
+
+/// A Mod+Alt press of `key` (`batch_and_run`).
+fn paste_chord(h: &mut H, key: Key) -> usize {
+    let held = Modifiers { alt: true, ..mod_held() };
+    batch_and_run(h, vec![egui::Event::ModifiersChanged(held), key_event(key, true, held)])
+}
+
+/// The platform's reply, or an ordinary Ctrl+V: a paste event with no key.
+fn paste_event(h: &mut H, text: &str) {
+    batch_and_run(h, vec![egui::Event::ModifiersChanged(Modifiers::NONE), egui::Event::Paste(text.into())]);
+}
+
+/// Moves input time forward in one frame.
+fn pass_time(h: &mut H, seconds: f64) {
+    let now = h.ctx.input(|i| i.time);
+    h.input_mut().time = Some(now + seconds);
+    crate::test_harness::frame(h);
+    h.input_mut().time = None;
+}
+
+/// #10255: a request the platform never answers is forgotten, so a later paste is ordinary Paste.
+#[test]
+fn an_unanswered_paste_request_expires() {
+    let mut h = unavailable_clipboard_harness(new_app());
+    assert_eq!(paste_chord(&mut h, Key::J), 1);
+    pass_time(&mut h, 10.0);
+    paste_event(&mut h, "word");
+    assert_eq!(body(h.state()), "word");
+    assert_eq!(last_edit(&h), Some("Paste"), "ordinary Paste, not Keep Text Only");
+
+    // The same inside an equation, where ordinary Paste types into it.
+    let mut h = unavailable_clipboard_harness(new_app());
+    run(&mut h, "insert.equation", json!({"linear": "abc"}));
+    assert_eq!(paste_chord(&mut h, Key::J), 1);
+    pass_time(&mut h, 10.0);
+    paste_event(&mut h, "xyz");
+    assert!(h.state().session.math.is_some(), "the equation stays open");
+    assert_eq!(linear(&mut h), "abcxyz");
+}
+
+/// #10255: a pointer press, a focus change or another shortcut drops the waiting command.
+#[test]
+fn moving_on_drops_a_waiting_paste_command() {
+    for how in ["press", "focus", "shortcut", "stops being the target"] {
+        let mut h = unavailable_clipboard_harness(new_app());
+        if how != "shortcut" {
+            assert_eq!(paste_chord(&mut h, Key::J), 1);
+        }
+        match how {
+            "press" => {
+                let at = h.ctx.content_rect().center();
+                for pressed in [true, false] {
+                    let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    batch_and_run(&mut h, vec![egui::Event::PointerMoved(at), button]);
+                }
+            }
+            "focus" => {
+                batch_and_run(&mut h, vec![egui::Event::WindowFocused(false)]);
+                batch_and_run(&mut h, vec![egui::Event::WindowFocused(true)]);
+            }
+            "shortcut" => {
+                // Pressed in the frame that asks, so only the command it fires drops the wait.
+                let held = Modifiers { alt: true, ..mod_held() };
+                batch_frame(&mut h, vec![egui::Event::ModifiersChanged(held), key_event(Key::J, true, held)]);
+                let other = vec![egui::Event::ModifiersChanged(mod_held()), key_event(Key::E, true, mod_held())];
+                assert_eq!(batch_and_run(&mut h, other), 1);
+            }
+            _ => {
+                run(&mut h, "ui.backstage", json!({"value": true}));
+                crate::test_harness::frames(&mut h, 2);
+                run(&mut h, "ui.backstage", json!({"value": false}));
+                let ctx = h.ctx.clone();
+                h.state_mut().canvas.focus_page(&ctx);
+                crate::test_harness::frames(&mut h, 4);
+            }
+        }
+        paste_event(&mut h, "word");
+        assert_eq!(body(h.state()), "word", "{how}");
+        assert_eq!(last_edit(&h), Some("Paste"), "{how}: ordinary Paste, not Keep Text Only");
+    }
+}
+
+/// #10255: two commands fired before the reply ask once and insert once, the last one winning.
+#[test]
+fn firing_again_before_the_reply_asks_for_one_paste() {
+    let held = Modifiers { alt: true, ..mod_held() };
+    for same_batch in [true, false] {
+        let mut h = unavailable_clipboard_harness(new_app());
+        let merge = vec![egui::Event::ModifiersChanged(held), key_event(Key::M, true, held)];
+        let text = vec![key_event(Key::J, true, held)];
+        let asked = if same_batch {
+            batch_and_run(&mut h, merge.into_iter().chain(text).collect())
+        } else {
+            // The second shortcut is pressed before the first request has gone out.
+            batch_frame(&mut h, merge);
+            let first = paste_requests(&h);
+            first + batch_and_run(&mut h, text)
+        };
+        assert_eq!(asked, 1, "same_batch={same_batch}");
+        assert_eq!(h.state().canvas.paste_request.as_ref().map(|r| r.variant), Some("edit.pasteText"), "same_batch={same_batch}");
+        paste_event(&mut h, "once");
+        assert_eq!(body(h.state()), "once", "same_batch={same_batch}");
+    }
+
+    // A key press after the request made the platform drop it, so the next command asks again.
+    let mut h = unavailable_clipboard_harness(new_app());
+    assert_eq!(paste_chord(&mut h, Key::M), 1);
+    let at = h.ctx.content_rect().center();
+    let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    batch_and_run(&mut h, vec![egui::Event::PointerMoved(at), button.clone()]);
+    batch_and_run(
+        &mut h,
+        vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+    );
+    assert_eq!(paste_chord(&mut h, Key::J), 1);
+    paste_event(&mut h, "once");
+    assert_eq!(body(h.state()), "once");
+}
+
+/// #5616 with #10255: a paste command waiting for its reply does not let the paste paired with a
+/// formatting Mod+Shift+V insert anything; and a command asked for after Mod+Shift+V gets its own
+/// reply.
+#[test]
+fn paste_formatting_and_a_waiting_paste_command_keep_their_own_paste_events() {
+    let chord = Modifiers { shift: true, ..mod_held() };
+    let held = Modifiers { alt: true, ..mod_held() };
+    let mut h = unavailable_clipboard_harness(copied_bold_app());
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(held), key_event(Key::M, true, held)]);
+    // Released by the time the browser's paste arrives, so the event is a paste and not a chord.
+    let paired = vec![egui::Event::ModifiersChanged(Modifiers::NONE), key_event(Key::V, true, chord), egui::Event::Paste("zzz".into())];
+    batch_and_run(&mut h, paired);
+    assert_eq!(body(h.state()), "source target", "Paste Formatting inserts no clipboard content");
+
+    let mut h = unavailable_clipboard_harness(copied_bold_app());
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    batch_and_run(&mut h, vec![egui::Event::ModifiersChanged(chord), key_event(Key::V, true, chord)]);
+    assert!(h.state().canvas.ignore_next_paste);
+    let ctx = h.ctx.clone();
+    let mut fired = craft::ui::runtime::frame::FrameOutput::default();
+    fired.fired.push(craft::ui::runtime::commands::Fired::new(
+        craft::ui::runtime::commands::CommandRef::new("edit.pasteText"),
+        craft::ui::runtime::commands::FireSource::Pointer,
+        craft::ui::runtime::commands::FirePhase::Press,
+        0.0,
+    ));
+    h.state_mut().run_fired(&ctx, &fired);
+    paste_event(&mut h, "own");
+    assert_eq!(body(h.state()), "source own");
+}
+
 /// #10307: Ctrl+Space clears direct character formatting on Windows instead of being swallowed by
 /// the canvas's momentary Zoom In (`Cmd+Space`).
 #[test]

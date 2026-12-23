@@ -421,6 +421,15 @@ impl WordApp {
                 self.canvas.ignore_next_paste = false;
                 self.canvas.paste_wait_since = None;
             }
+            let paste_variant = match id {
+                "edit.pasteText" => Some("edit.pasteText"),
+                "edit.pasteMerge" => Some("edit.pasteMerge"),
+                _ => None,
+            };
+            // Another shortcut moves on from a paste still waiting for its reply.
+            if from_key && paste_variant.is_none() {
+                self.canvas.paste_request = None;
+            }
             let no_explicit_payload =
                 |p: &Value| p.as_object().is_some_and(|o| !["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)));
             if let Some(pasted) = &fired.pasted
@@ -430,7 +439,7 @@ impl WordApp {
             {
                 if let Some(text) = pasted.text.as_deref().filter(|t| !t.is_empty()) {
                     o.insert("text".into(), json!(text));
-                } else if matches!(id, "edit.pasteText" | "edit.pasteMerge") {
+                } else {
                     // Preserve an empty platform paste response so Keep Text Only / Merge Formatting
                     // do not fall back to a stale internal `s.clipboard`.
                     o.insert("text".into(), json!(""));
@@ -438,20 +447,14 @@ impl WordApp {
             }
             // The system clipboard cannot be opened (Linux Wayland/Flatpak without `data-control`
             // or X11): ask the platform for the paste and complete this command when its event
-            // arrives (`pending_paste_variant`), instead of reading a stale internal copy (#10255).
-            let paste_variant = match id {
-                "edit.pasteText" => Some("edit.pasteText"),
-                "edit.pasteMerge" => Some("edit.pasteMerge"),
-                _ => None,
-            };
+            // arrives (`paste_request`), instead of reading a stale internal copy (#10255).
             if fired.source != FireSource::Automation
                 && fired.pasted.is_none()
                 && let Some(variant) = paste_variant
                 && no_explicit_payload(&params)
                 && crate::system_clipboard::is_unavailable(ctx)
             {
-                self.canvas.pending_paste_variant = Some(variant);
-                ctx.send_viewport_cmd_to(self.active_viewport(), egui::ViewportCommand::RequestPaste);
+                self.request_paste_for(ctx, variant);
                 if !from_key && !id.starts_with("ui.") {
                     self.canvas.focus_page(ctx);
                 }
@@ -494,6 +497,23 @@ impl WordApp {
         }
         self.canvas.paste_event_consumed_same_frame = false;
         self.canvas.mod_shift_v_pressed = false;
+    }
+
+    /// Asks the platform for a paste that `variant` will complete. While a request is still
+    /// unanswered only the command changes, so one reply is inserted once.
+    fn request_paste_for(&mut self, ctx: &egui::Context, variant: &'static str) {
+        // The reply is this command's, not the pair of an earlier Mod+Shift+V.
+        self.canvas.ignore_next_paste = false;
+        self.canvas.paste_wait_since = None;
+        let now = ctx.input(|i| i.time);
+        if let Some(request) = self.canvas.paste_request.as_mut()
+            && !crate::keys::paste_request_expired(request, now)
+        {
+            request.variant = variant;
+            return;
+        }
+        self.canvas.paste_request = Some(crate::canvas::PasteRequest { variant, since: now, fresh: true, page_seen: false });
+        ctx.send_viewport_cmd_to(self.active_viewport(), egui::ViewportCommand::RequestPaste);
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format

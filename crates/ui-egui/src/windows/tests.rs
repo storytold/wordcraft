@@ -1555,6 +1555,44 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     assert_eq!(a.window_count(), 1);
 }
 
+/// #10255: with a windowless root the paste is asked of the document's window, whose own pass
+/// takes the reply or drops the request.
+#[test]
+fn a_requested_paste_goes_to_the_document_window_under_a_windowless_root() {
+    let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
+        .windowless_root()
+        .clipboard(crate::system_clipboard::testing::unavailable_clipboard());
+    let mut rig = Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() };
+    let mut a = app("Draft ");
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT);
+    rig.focus(child);
+    rig.frames(&mut a, 4);
+    a.run("caret.docEnd", json!({})).unwrap();
+
+    let mut fired = craft::ui::runtime::frame::FrameOutput::default();
+    fired.fired.push(craft::ui::runtime::commands::Fired::new(
+        craft::ui::runtime::commands::CommandRef::new("edit.pasteText"),
+        craft::ui::runtime::commands::FireSource::Pointer,
+        craft::ui::runtime::commands::FirePhase::Press,
+        0.0,
+    ));
+    let ctx = rig.ctx();
+    a.run_fired(&ctx, &fired);
+    rig.frame(&mut a);
+    assert!(rig.sent(child, &ViewportCommand::RequestPaste));
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::RequestPaste));
+    rig.frame(&mut a);
+    assert!(a.canvas.paste_request.is_some(), "waiting");
+
+    // A press in the document's window, which the root never sees, drops the wait.
+    let at = egui::pos2(200.0, 200.0);
+    let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    rig.frame_events(&mut a, Vec::new(), vec![egui::Event::PointerMoved(at), press]);
+    assert!(a.canvas.paste_request.is_none());
+}
+
 /// #10142: releases from separate ribbon passes can share a single app command drain.
 #[test]
 fn queued_format_painter_clicks_keep_their_originating_windows() {

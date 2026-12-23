@@ -4503,6 +4503,20 @@ fn pasted_picture_inserts_only_when_the_page_is_the_edit_target() {
     assert_eq!(object_count(h.state_mut()), 2);
 }
 
+/// #10255: a late paste that lands while the page is not the paste target settles the request.
+#[test]
+fn a_late_paste_elsewhere_settles_a_waiting_paste_command() {
+    let mut h = paste_harness(app());
+    h.state_mut().run("ui.dialog", json!({"name": "find"})).unwrap();
+    h.run_steps(2);
+    let since = h.ctx.input(|i| i.time);
+    h.state_mut().canvas.paste_request = Some(crate::canvas::PasteRequest { variant: "edit.pasteText", since, fresh: true, page_seen: false });
+    offer_paste(&h.ctx, png_bytes([1, 2, 3, 255]));
+    h.step();
+    assert!(h.state().canvas.paste_request.is_none());
+    assert_eq!(object_count(h.state_mut()), 0);
+}
+
 fn paste_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
     use craft::platform::clipboard::Clipboard;
     let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(LatePaste::default()));

@@ -9,6 +9,7 @@ use super::ime::{
     note_automatic_change,
 };
 use super::{Key, Modifiers, WordApp, json};
+use crate::canvas::PasteRequest;
 
 /// What a refused or interrupted IME replacement still has to drop from the same input list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +134,54 @@ pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
+/// How long the reply to a `RequestPaste` is waited for. egui-winit's Wayland paste gives up after
+/// its `DELIVERY_BUDGET` of 3 s and then sends no event at all; the rest is room for the frame
+/// that delivers a reply.
+const PASTE_REQUEST_WAIT: f64 = 5.0;
+
+/// Whether `request` is too old for a reply to still be its own.
+pub(crate) fn paste_request_expired(request: &PasteRequest, now: f64) -> bool {
+    now - request.since > PASTE_REQUEST_WAIT
+}
+
+/// Forgets a requested paste the platform will not answer any more (#10255). egui-winit drops a
+/// pending Wayland read, without an event, on a key or pointer press, an input-method commit, a
+/// window focus change and a move of the keyboard focus. Runs in each window's own pass, before
+/// the page takes its input. Input of the frame that asked is older than the request.
+pub(crate) fn tick_paste_request(app: &mut WordApp, ctx: &egui::Context) {
+    if app.canvas.paste_request.is_none() {
+        return;
+    }
+    let target = app.page_is_paste_target(ctx);
+    let (now, moved_on) = ctx.input(|i| {
+        let moved_on = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                    | egui::Event::WindowFocused(_)
+            )
+        });
+        (i.time, moved_on)
+    });
+    let Some(request) = app.canvas.paste_request.as_mut() else { return };
+    let fresh = std::mem::take(&mut request.fresh);
+    // The page may still be taking the focus back from the menu that asked.
+    let left_page = request.page_seen && !target;
+    request.page_seen |= target;
+    if (moved_on && !fresh) || left_page || paste_request_expired(request, now) {
+        app.canvas.paste_request = None;
+    }
+}
+
+/// The command a paste event completes, once. A request past its wait is dropped here too, so it
+/// is never used even if no frame ran since.
+pub(crate) fn take_paste_variant(app: &mut WordApp, ctx: &egui::Context) -> Option<&'static str> {
+    let now = ctx.input(|i| i.time);
+    app.canvas.paste_request.take().filter(|request| !paste_request_expired(request, now)).map(|request| request.variant)
+}
+
 /// Whether a Mod+Shift+V key press event arrived in `ctx` this frame.
 pub(crate) fn mod_shift_v_key_pressed(ctx: &egui::Context) -> bool {
     let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
@@ -156,9 +205,6 @@ fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
 /// keystroke: ignored before an equation or document paste can take it (#5616).
 fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> bool {
     if !matches!(e, EditorInput::Edit(EditCommand::Paste)) {
-        return false;
-    }
-    if app.canvas.pending_paste_variant.is_some() {
         return false;
     }
     if std::mem::take(&mut app.canvas.ignore_next_paste) {
@@ -341,7 +387,7 @@ fn equation_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &E
             true
         }
         EditorInput::Edit(EditCommand::Paste) => {
-            if let Some(variant) = app.canvas.pending_paste_variant.take() {
+            if let Some(variant) = take_paste_variant(app, ctx) {
                 let _ = app.run(variant, json!({"text": pass.pasted.as_deref().unwrap_or_default()}));
                 return true;
             }
@@ -653,7 +699,7 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted
             }
         }
         EditCommand::Paste => {
-            if let Some(variant) = app.canvas.pending_paste_variant.take() {
+            if let Some(variant) = take_paste_variant(app, ctx) {
                 // An empty platform response records `""`, so the variant reports an empty
                 // clipboard instead of pasting a stale internal copy (#10255).
                 let _ = app.run(variant, json!({"text": pasted.unwrap_or_default()}));
