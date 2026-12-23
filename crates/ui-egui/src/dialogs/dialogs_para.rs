@@ -130,6 +130,16 @@ struct ParagraphSortForm {
     descending: bool,
     /// The selection that the dialog opened over; OK sorts no other.
     selection: Selection,
+    /// A stamp of the text selected then ([`text_stamp`]): the same positions can hold other paragraphs after an edit.
+    text: u64,
+}
+
+/// A stamp of `text`, equal for equal text within one run.
+fn text_stamp(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl WordForm for ParagraphSortForm {
@@ -149,9 +159,10 @@ impl WordForm for ParagraphSortForm {
         true
     }
 
-    /// The page takes no input behind the dialog, but an agent or Read Aloud can still move the selection.
+    /// The page takes no input behind the dialog, but an agent or Read Aloud can still move the selection, and an agent
+    /// can edit the text under it.
     fn check(&self, app: &WordApp) -> Result<(), Label> {
-        if self.selection == app.session.sel {
+        if self.selection == app.session.sel && self.text == text_stamp(&app.session.selected_text()) {
             return Ok(());
         }
         Err(word(tl!("The selection changed while this dialog was open. Cancel, select the paragraphs and sort again.")))
@@ -167,7 +178,7 @@ impl WordForm for ParagraphSortForm {
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let tab = match name {
         "paragraphSort" => {
-            let form = ParagraphSortForm { descending: false, selection: app.session.sel.clone() };
+            let form = ParagraphSortForm { descending: false, selection: app.session.sel.clone(), text: text_stamp(&app.session.selected_text()) };
             return Some(open_form(app, parent, form));
         }
         "tabs" => {
@@ -727,6 +738,28 @@ mod tests {
         h.state_mut().execute("select.range", lines(0, 2)).expect("the first three lines are selected again");
         confirm(&mut h, id);
         assert_eq!(body(&h), "Cedar\nBirch\nAlder\nPine\nWillow");
+    }
+
+    /// The same positions can hold other paragraphs after an edit behind the dialog: OK then sorts nothing.
+    #[test]
+    fn sort_paragraphs_refuses_text_edited_under_the_selection() {
+        let body = |h: &egui_kittest::Harness<'static, WordApp>| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        let text = "Alder\nBirch\nCedar\nPine\nWillow";
+        let mut h = harness(app_with(text));
+        h.state_mut()
+            .execute("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 2, "off": 5}}))
+            .expect("the first three lines are selected");
+        let id = crate::dialogs::open(h.state_mut(), "paragraphSort", &json!({})).expect("Sort Paragraphs opens");
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "descending", json!(true)).expect("the order is a field");
+
+        h.state_mut().execute("edit.replaceAll", json!({"text": "Alder", "with": "Alder^pZulu"})).expect("an agent adds a paragraph");
+        let edited = body(&h);
+        assert_ne!(edited, text, "the text changed");
+        confirm(&mut h, id);
+        assert_eq!(body(&h), edited, "no line moves");
+        assert!(!h.state().dialog_host.is_empty(), "the dialog stays open");
     }
 
     /// #320: OK in Borders and Shading applies a box border with the chosen style, colour and
