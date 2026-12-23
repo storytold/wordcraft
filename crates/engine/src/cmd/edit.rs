@@ -316,9 +316,9 @@ fn spike(s: &mut Session, _: &Value) -> CmdResult {
 fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
     let mut frag = s.building_blocks.get(SPIKE).cloned().ok_or_else(|| CmdError::Disabled("edit.insertSpike: the Spike is empty".into()))?;
     s.remap_pasted_radio_forms(&mut frag)?;
-    super::paste::insert(s, frag)?;
+    let omitted = super::paste::insert(s, frag)?;
     s.building_blocks.remove(SPIKE);
-    sel_result(s)
+    super::paste::paste_result(s, omitted)
 }
 
 /// Paste keeps the source formatting: our own copy while the system clipboard still holds it,
@@ -336,34 +336,37 @@ fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted) -> CmdResult {
         return sel_result(s);
     }
     super::column::delete_cell_segments(s)?;
-    match pasted {
-        super::paste::Pasted::Fragment(frag) => {
-            super::paste::insert_spaced(s, frag)?;
+    let omitted = match pasted {
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_spaced(s, frag)?,
+        super::paste::Pasted::Text(text) => {
+            super::paste::insert_text(s, &text)?;
+            0
         }
-        super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
-    }
-    sel_result(s)
+    };
+    super::paste::paste_result(s, omitted)
 }
 
 /// Paste as Nested Table: like Paste, but a copied table goes inside the cell the caret is in
 /// instead of laying its rows or cells over the table (#6739).
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
-    match super::paste::paste_content(s, v)? {
-        super::paste::Pasted::Fragment(frag) => {
-            super::paste::insert_as_is_spaced(s, frag)?;
+    let omitted = match super::paste::paste_content(s, v)? {
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_as_is_spaced(s, frag)?,
+        super::paste::Pasted::Text(text) => {
+            super::paste::insert_text(s, &text)?;
+            0
         }
-        super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
-    }
-    sel_result(s)
+    };
+    super::paste::paste_result(s, omitted)
 }
 
 /// Merge Formatting: the pasted text takes the destination's formatting, keeping its emphasis.
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
-    if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
-        super::paste::insert_as_is_spaced(s, frag)?;
+    if super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
+        return sel_result(s);
     }
-    sel_result(s)
+    let omitted = super::paste::insert_as_is_spaced(s, frag)?;
+    super::paste::paste_result(s, omitted)
 }
 
 /// Most items the Clipboard pane keeps.
@@ -493,6 +496,7 @@ fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
+    let mut omitted = 0;
     let multiple = all.len() > 1;
     for (i, mut f) in all.into_iter().enumerate() {
         if multiple {
@@ -501,15 +505,15 @@ fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
             // previous item or insert rows ahead of it. Only the first item meets the text
             // already there (and gets the space it may need); the rest follow each other as copied.
             if i == 0 {
-                super::paste::insert_as_is_spaced(s, f)?;
+                omitted += super::paste::insert_as_is_spaced(s, f)?;
             } else {
-                super::paste::insert_as_is(s, f)?;
+                omitted += super::paste::insert_as_is(s, f)?;
             }
         } else {
             return paste_clip(s, f);
         }
     }
-    sel_result(s)
+    super::paste::paste_result(s, omitted)
 }
 
 fn paste_text(s: &mut Session, v: &Value) -> CmdResult {
