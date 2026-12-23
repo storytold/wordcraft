@@ -276,6 +276,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
+    s.display_path_only = p::str(v, "data").is_some();
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
@@ -401,6 +402,7 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
     if let Some(source) = s.path.as_deref()
+        && !s.display_path_only
         && crate::io::copy_aliases_source(source, output).map_err(CmdError::Params)?
     {
         return Err(CmdError::Params("An export copy cannot replace the working document".into()));
@@ -514,10 +516,6 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         result["metricFontNotices"] = json!(notices);
     }
     if as_copy {
-        // A copy over the document's own file is the file now: what AutoSave checks against.
-        if s.path.as_deref() == Some(path.as_path()) {
-            s.disk_stamp = Some(stamp);
-        }
         result["copy"] = json!(true);
         return Ok(result);
     }
@@ -528,6 +526,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     if own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()) {
         s.path = Some(path.clone());
+        s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
         s.dirty = false;
