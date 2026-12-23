@@ -314,6 +314,41 @@ fn status_bar_zoom_slider_drags_continuously() {
     assert!(zooms[2] > zooms[1], "third drag move should keep zooming in, got {zooms:?}");
 }
 
+/// Off-grid zoom (e.g. from wheel or pinch zoom) must not cancel a slider drag when the first
+/// drag move rounds to the same whole percent that `view.zoom` already holds.
+#[test]
+fn status_bar_zoom_slider_drags_continuously_from_off_grid_zoom() {
+    use egui::accesskit::Role;
+    let mut h = harness(new_app());
+    // Set an off-grid zoom (10.4%) that rounds to the session's 10% (`0.1`), so `sync_view` keeps 0.104.
+    let _ = h.state_mut().run("view.zoom", serde_json::json!({"value": 10.0}));
+    h.state_mut().canvas.view.zoom = 0.104;
+    crate::test_harness::frames(&mut h, 2);
+
+    let rect = h.get_by_role_and_label(Role::Slider, "Zoom").rect();
+    let start = egui::pos2(rect.min.x + 2.0, rect.center().y);
+    h.event(egui::Event::PointerMoved(start));
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    crate::test_harness::frames(&mut h, 2);
+
+    let mut zooms = Vec::new();
+    for step in [1.0_f32, 10.0, 20.0] {
+        h.event(egui::Event::PointerMoved(start + egui::vec2(step, 0.0)));
+        crate::test_harness::frames(&mut h, 2);
+        zooms.push(h.state().canvas.zoom());
+    }
+    h.event(egui::Event::PointerButton {
+        pos: start + egui::vec2(20.0, 0.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    crate::test_harness::frames(&mut h, 2);
+
+    assert!(zooms[1] > zooms[0], "second drag move should keep zooming in from off-grid zoom, got {zooms:?}");
+    assert!(zooms[2] > zooms[1], "third drag move should keep zooming in from off-grid zoom, got {zooms:?}");
+}
+
 /// The status bar's view buttons are icons, as the old app's (Read Mode, Print Layout, Web Layout in that order),
 /// each named by its view and the current view pressed.
 #[test]

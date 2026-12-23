@@ -283,7 +283,7 @@ fn controls(app: &mut WordApp, ui: &mut Ui, fit: usize) -> Option<egui::Rect> {
                 step(app, false);
             }
             if fit < 1 {
-                let mut value = current;
+                let mut value = percent / 100.0;
                 let range = if reading { 0.75..=1.5 } else { 0.1..=5.0 };
                 let name = if reading { tl!("Text Size") } else { tl!("Zoom") };
                 let slider = Slider::new(Bind::bound(&mut value), range)
