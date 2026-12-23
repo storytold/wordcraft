@@ -257,7 +257,8 @@ fn cell_shading(table: &wordcraft_doc::Table, cells: impl IntoIterator<Item = (u
 /// Returns the colour already stored in `params` at the JSON pointer `at` first (used for targets
 /// such as gradient stops, so a non-null colour at `at` overrides reading the document). Otherwise
 /// reads from what its command changes: `para.shading` reads the selected text's shading when the
-/// selection is text within one paragraph, else the paragraphs'; `shape.effects` reads shapes only.
+/// selection is text within one paragraph, else in a table the selected cells', else the paragraphs';
+/// `shape.effects` reads shapes only.
 /// `None` when it has none, is Automatic, differs across the selection, or cannot be read (a
 /// picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
@@ -278,6 +279,12 @@ fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
         // The command shades the selected text, not its paragraph, when the selection is text within one.
         "para.shading" if wordcraft_engine::cmd::para::shades_text(s) => {
             wordcraft_engine::cmd::format::cached_state(s).get("shading").and_then(Value::as_str).and_then(parse)
+        }
+        // In a table the command shades the selected cells (#7873), unless told to shade the paragraphs.
+        "para.shading" if params.get("paragraph").and_then(Value::as_bool) != Some(true) && wordcraft_engine::cmd::para::shades_cells(s) => {
+            let (tp, _, _) = s.sel.focus.path.cell()?;
+            let table = s.doc.table(s.sel.focus.story, &tp)?;
+            cell_shading(table, wordcraft_engine::cmd::table::selected_cells(s))
         }
         "para.shading" => agree(
             wordcraft_engine::cmd::selected_paths(s)
@@ -482,6 +489,7 @@ fn split_with(
     label: Label,
     icon: IconSpec<'static>,
     main: CommandRef,
+    selected: bool,
     mut body: impl FnMut(&mut Ui, &mut WordApp, &mut BodyCx<'_>) -> (ColorPick, bool),
 ) -> ColorPick {
     let mut inner: Option<(Option<Rgb>, craft::behavior::Preview<Option<Rgb>>, bool)> = None;
@@ -497,6 +505,7 @@ fn split_with(
     .label(label)
     .arrow_label(arrow_name)
     .icon(icon)
+    .selected(selected)
     .show(ui);
     let open = inner.is_some();
     let (picked, swatch_preview, empty_hovered) = inner.unwrap_or((None, craft::behavior::Preview::Unchanged, false));
@@ -520,7 +529,7 @@ fn color_split(ui: &mut Ui, app: &mut WordApp, label: Label, target: Target, abo
         }
         _ => CommandRef::new(cmd.clone()),
     };
-    split_with(ui, app, label, icon, main, |ui, app, cx| {
+    split_with(ui, app, label, icon, main, false, |ui, app, cx| {
         let mut empty_hovered = false;
         match above {
             Above::Nothing => {}
@@ -584,9 +593,17 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
         .marks(|i: &usize| CellMarks::default().edge(shown.get(*i).is_some_and(|(_, c)| in_effect == Some(Some(*c)))))
         .show_all(ui);
     let mut picked = None;
+    // In highlighter mode the pen takes the colour picked (#6461); at a caret that is all a pick
+    // does, so nothing is left to colour what is typed after the mode is off.
+    let pen_only = app.canvas.highlighter.is_some() && app.session.sel.is_collapsed();
     if let Some((h, c)) = out.selected.and_then(|i| shown.get(i)) {
         app.canvas.last_highlight = h.ooxml().to_string();
-        let _ = app.run("format.highlight", json!({"color": h.ooxml()}));
+        if app.canvas.highlighter.is_some() {
+            app.canvas.highlighter = Some(h.ooxml().to_string());
+        }
+        if !pen_only {
+            let _ = app.run("format.highlight", json!({"color": h.ooxml()}));
+        }
         picked = Some(*c);
         cx.request_close();
     }
@@ -597,27 +614,54 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
         craft::behavior::Preview::Ended => craft::behavior::Preview::Ended,
         _ => craft::behavior::Preview::Unchanged,
     };
-    let none = CommandRef::with_params("format.highlight", json!({"color": "none"}));
+    let none = if pen_only {
+        CommandRef::with_params("ui.highlighter", json!({"color": "none", "value": true}))
+    } else {
+        CommandRef::with_params("format.highlight", json!({"color": "none"}))
+    };
     let no_color = MenuItem::new(tl!("No Color").to_string()).command(none).check(in_effect == Some(None)).show(ui);
     if no_color.ran {
         app.canvas.last_highlight = "none".into();
+        if app.canvas.highlighter.is_some() {
+            app.canvas.highlighter = Some("none".into());
+        }
         cx.request_close();
     }
     let empty_hovered = no_color.response.hovered() && !no_color.ran;
     (ColorPick { response: out.response, picked, preview, hover: Hover::default() }, empty_hovered)
 }
 
-/// Text Highlight Color: the highlight grid under the arrow; the main part applies the remembered
-/// highlight.
-pub fn highlight_split(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>) -> ColorPick {
+/// The highlight colour a name means, by the names `format.highlight` takes: OOXML (`cyan`), the
+/// display name (`Turquoise`) or the variant (`BrightGreen`).
+pub(crate) fn highlight_named(name: &str) -> Option<wordcraft_doc::props::Highlight> {
+    let bare = |s: &str| s.replace(['-', ' ', '%'], "");
+    wordcraft_doc::props::Highlight::ALL.iter().copied().find(|h| {
+        h.ooxml().eq_ignore_ascii_case(name) || bare(h.name()).eq_ignore_ascii_case(&bare(name)) || format!("{h:?}").eq_ignore_ascii_case(name)
+    })
+}
+
+fn highlight_split_with(ui: &mut Ui, app: &mut WordApp, label: Label, cmd: &str, selected: bool) -> ColorPick {
     let (icon_name, bar, ooxml) = highlight_button_appearance(&app.canvas.last_highlight);
     // PLAN: assumed `for_command("format.highlightNoColor")` names the No Color icon (ribbon-w13 icons).
     let mut icon = crate::icons::for_command(if icon_name == "highlightNoColor" { "format.highlightNoColor" } else { "format.highlight" });
     if let Some(c) = bar {
         icon = icon.with_mark(IconMark::bar(DataColor::new(c)));
     }
-    let main = CommandRef::with_params("format.highlight", json!({"color": ooxml}));
-    split_with(ui, app, label.into(), icon, main, highlight_body)
+    let main = CommandRef::with_params(cmd, json!({"color": ooxml}));
+    split_with(ui, app, label, icon, main, selected, highlight_body)
+}
+
+/// Text Highlight Color: the highlight grid under the arrow; the main part applies the remembered
+/// highlight.
+pub fn highlight_split(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>) -> ColorPick {
+    highlight_split_with(ui, app, label.into(), "format.highlight", false)
+}
+
+/// Home › Text Highlight Color: with text selected the main part highlights it; with a caret it
+/// turns highlighter mode on (`ui.highlighter`, #6461).
+pub fn highlighter_split(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>) -> ColorPick {
+    let on = app.canvas.highlighter.is_some();
+    highlight_split_with(ui, app, label.into(), "ui.highlighter", on)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -922,6 +966,18 @@ mod tests {
         assert_eq!(current_of(&mut app, &shading), None, "the text has no shading, whatever its paragraph has");
         let _ = app.session.run("format.shading", &json!({"color": "112233"}));
         assert_eq!(current_of(&mut app, &shading), Some(Rgb(0x11, 0x22, 0x33)), "the selected run's shading");
+    }
+
+    /// In a table cell Shading shades the cell, so Current reads the cell and not its paragraph (#7873).
+    #[test]
+    fn shading_in_a_table_cell_reads_the_cells_shading() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.session.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        let shading = Target::cmd("para.shading");
+        assert_eq!(current_of(&mut app, &shading), None, "no shading yet");
+        app.session.run("para.shading", &json!({"color": "112233"})).unwrap();
+        assert_eq!(current_of(&mut app, &shading), Some(Rgb(0x11, 0x22, 0x33)), "the caret's cell");
+        assert_eq!(current_of(&mut app, &shading), current_of(&mut app, &Target::cmd("table.shading")), "as Table Design's Shading reads it");
     }
 
     /// A ragged table's missing cells do not blank Current when the real cells agree (#7984).

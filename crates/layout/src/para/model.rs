@@ -19,7 +19,7 @@ impl<'a> SymbolRun<'a> {
     }
 
     /// The character drawn for `c`.
-    pub(super) fn show(&self, c: char) -> char {
+    pub(super) fn show(&self, db: &wordcraft_fonts::FontDb, c: char) -> char {
         if self.installed {
             if self.face.covers(c) {
                 return c;
@@ -40,7 +40,7 @@ impl<'a> SymbolRun<'a> {
             '\u{2B9A}' => Some('\u{27A2}'),
             _ => None,
         };
-        let has = |ch: char| self.face.covers(ch) || wordcraft_fonts::FontDb::global().fallback_for(ch, self.face.id()).is_some();
+        let has = |ch: char| self.face.covers(ch) || db.fallback_for(ch, self.face.id()).is_some();
         match alt {
             Some(a) if !has(u) && has(a) => a,
             _ => u,
@@ -52,12 +52,12 @@ impl<'a> SymbolRun<'a> {
 /// its font isn't installed (or lacks it) and it isn't a symbol-font code with a Unicode
 /// equivalent. Private-use codes mean something different in every font, so another face's
 /// glyph there is an unrelated icon, not a bullet.
-pub(super) fn undrawable_bullet(text: &str, lvl: &Level, rc: &ResolvedChar) -> bool {
+pub(super) fn undrawable_bullet(db: &wordcraft_fonts::FontDb, text: &str, lvl: &Level, rc: &ResolvedChar) -> bool {
     let private = |c: char| matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
     lvl.format == NumFormat::Bullet
         && text.chars().any(|c| {
             private(c) && wordcraft_doc::symbol_fonts::symbol_char(&rc.font, c).is_none() && {
-                let r = wordcraft_fonts::word::resolve(&rc.font, rc.bold, rc.italic);
+                let r = wordcraft_fonts::word::resolve_in(db, &rc.font, rc.bold, rc.italic);
                 r.substituted || !r.face.covers(c)
             }
         })
@@ -86,11 +86,17 @@ impl StyleRun {
     /// or subscript's line at the full font size and leaves out its raise or drop; only a
     /// `w:position` raise or lowering counts (Word for Mac: an 11pt subscript beside 11pt text
     /// keeps the 12.675pt line, and a line of 24pt subscript is as tall as plain 24pt text).
+    /// The shift moves both edges: a wholly shifted line is no taller than plain text while the
+    /// lowering stays within the text's ascent and the raise within its descent, and only unshifted
+    /// text beside it keeps the room the shift leaves (docxide-pdf `shifted-text-position`).
+    /// shortcut: on a `w:textAlignment="top"` line Word grows by the drop less the font's external
+    /// leading (docxide-pdf `czech_municipal_grant_form`); add that once layout uses the text
+    /// alignment DOCX now keeps (`ParaProps::text_alignment`, #5498; laid out by #4864).
     pub fn line_extent(&self) -> (f32, f32) {
         let draw = self.rc.draw_size();
         let k = if draw > 0.0 { self.rc.size / draw } else { 1.0 };
         let raise = self.rc.position;
-        let (mut a, mut d) = (self.ascent * k + raise.max(0.0), self.descent * k + (-raise).max(0.0));
+        let (mut a, mut d) = self.shifted(self.ascent * k, self.descent * k);
         // Emphasis marks sit above the characters (or below), and the line makes room for them
         // (see `display::lines::emphasis_mark`).
         let size = if self.rc.size.is_finite() { self.rc.size.clamp(0.0, 1638.0) } else { 0.0 };
@@ -100,6 +106,12 @@ impl StyleRun {
             _ => a = a.max(size * 1.32 + raise.max(0.0)),
         }
         (a, d)
+    }
+
+    /// `asc` and `desc` moved by the run's `w:position` raise (negative: lowering).
+    pub fn shifted(&self, asc: f32, desc: f32) -> (f32, f32) {
+        let raise = self.rc.position;
+        ((asc + raise).max(0.0), (desc - raise).max(0.0))
     }
 }
 
@@ -145,15 +157,15 @@ pub struct Cluster {
     pub obj_h: f32,
     /// Depth below the baseline for objects (equations), points.
     pub obj_d: f32,
+    /// Tallest individual component height inside a merged atomic text cluster, points (0 = use `a + d`).
+    pub(crate) run_h: f32,
     /// The cluster is a decimal separator (decimal tabs align on it).
     pub dot: bool,
     /// The kerning between this cluster and the next (part of `adv`, usually negative): a line
     /// that ends between them lays the cluster out without it.
     pub kern: f32,
-    /// Index into the paragraph’s core-font notice table (zero means none).
-    pub(crate) metric_notice: u32,
-    /// Bitmask into `ParaLayout::substituted` for missing fonts used by this cluster (#9533).
-    pub(crate) substituted_mask: u64,
+    /// Inline substitution mask or index into the paragraph's font notice table.
+    pub(crate) font_notice: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,8 +325,7 @@ impl Line {
 /// The list label drawn on the first text line (after an opening page break, if any).
 #[derive(Clone, Debug)]
 pub struct Label {
-    pub(crate) metric_notice: u32,
-    pub(crate) substituted_mask: u64,
+    pub(crate) font_notice: u32,
     pub text: String,
     /// Maximum line ascent of every shaped font in the label, including its leading.
     pub ascent: f32,
@@ -413,8 +424,8 @@ pub struct ParaEnv<'a> {
     pub read_line_spacing: Option<f32>,
     /// The section's document grid (`Grid::default()`: none).
     pub grid: Grid,
-    /// Shrink inline drawings wider than the line to fit it: in text boxes, which don't clip what
-    /// runs past their sides. Elsewhere such a drawing keeps its size and the page edge clips it.
+    /// Shrink inline drawings wider than the line to fit it in text boxes or reading columns.
+    /// Elsewhere such a drawing keeps its size and the page edge clips it.
     pub fit_objects: bool,
     /// Heights of the paragraph's inline text boxes that resize to fit their text, by object
     /// index: they take these instead of their saved heights.

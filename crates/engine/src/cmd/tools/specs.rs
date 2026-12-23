@@ -3,12 +3,13 @@ use super::actions::{
     spreadsheet_rows,
 };
 use super::autocorrect::autocorrect_options;
-use super::compare::{COMPARE_PARAMS, compare};
+use super::compare::{COMBINE_PARAMS, COMPARE_PARAMS, combine, compare};
 use super::inspect::{accessibility, inspect_doc};
 use super::{
     Block, CharProps, CmdError, CommandSpec, InlineObject, NumRef, Paragraph, Selection, StoryRef, Value, delete_selection, json, p, para_block,
     sel_result,
 };
+use crate::cmd::table_style::table_style_id;
 use std::sync::Arc;
 
 /// Builds the tools, review, file and insertion command table: Repeat and macros; AutoCorrect,
@@ -16,6 +17,9 @@ use std::sync::Arc;
 /// versions, recovery, templates and autosave; compatibility, sharing, Quick Parts, fields,
 /// signatures, objects and spreadsheets; header/footer, table and numbering settings; language,
 /// markup, editor and selection commands; and design and view options.
+/// Why Link to Previous is refused in the first section.
+const FIRST_SECTION_HAS_NO_PREVIOUS: &str = "the first section has no section before it to link to";
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, _| {
@@ -63,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"query"?: string} → {matches: [{id, label, location, shortcut}]} (every word of the query in the label, location or id; at most 50); no query opens the Search box"#)
             .pure(),
         CommandSpec::new("review.compare", "Compare", "Review › Compare", compare).params(COMPARE_PARAMS),
-        CommandSpec::new("review.combine", "Combine", "Review › Compare", compare).params(COMPARE_PARAMS),
+        CommandSpec::new("review.combine", "Combine", "Review › Compare", combine).params(COMBINE_PARAMS),
         CommandSpec::new("file.accessibility", "Check Accessibility", "Review › Accessibility", accessibility).pure(),
         CommandSpec::new("file.inspect", "Inspect Document", "File › Info", inspect_doc)
             .params(r#"{"remove"?: ["comments", "revisions", "properties", "hidden", "headers"]} → {found: {comments, revisions, properties, hiddenText, hiddenCount, hidden: [{story: "body|header|footer|footnote|endnote|comment|textBox", part?, text}] (at most 1000), truncated, unsupported: [{story, object: "table|opaque", ..}] (hidden text not inspected: table styles, verbatim objects), headers}, removed, residual: [..] (hidden text a removal couldn't reach), removedNotes: [{kind, part, text}] (notes whose hidden reference was removed)}; whole hidden paragraphs go with their marks; the removals are refused while the document tracks changes"#),
@@ -120,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"save"?: label, "restore"?: index}"#)
         .pure(),
         CommandSpec::new("file.recover", "Recover Unsaved Documents", "File › Info", |s, v| s.recover(v))
-        .params(r#"{"restore"?: recoveryId, "discard"?: recoveryId, "refresh"?: true}; desktop only; returns {enabled,busy,documents,error}; restore loads asynchronously without a file path"#)
+        .params(r#"{"restore"?: recoveryId, "discard"?: recoveryId, "reclaimBackups"?: true, "refresh"?: true}; desktop only; returns {enabled,busy,documents,retainedBackupCount,error}; restore loads asynchronously without a file path"#)
         .pure(),
         CommandSpec::new("file.newFromTemplate", "New from Template", "File › New", crate::cmd::file::new_from_template)
             .params(
@@ -222,7 +226,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("insert.spreadsheet", "Spreadsheet Table", "Insert › Tables", |s, v| {
             let rows = spreadsheet_rows(v)?;
             let cols = rows.iter().map(Vec::len).max().unwrap_or(1).clamp(1, 63);
-            let style = p::str(v, "style").unwrap_or("GridTable1Light");
+            let style = p::str(v, "style").map(str::to_owned).or_else(|| table_style_id(s, "GridTable1Light"));
             s.run("insert.table", &json!({"rows": rows.len().max(1), "cols": cols, "style": style}))?;
             let Some((tp, _, _)) = s.sel.focus.path.cell() else { return sel_result(s) };
             let t = s.doc.table_mut(s.sel.focus.story, &tp)?;
@@ -240,9 +244,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             sel_result(s)
         })
-        .params(r#"{"csv"?: string, "values"?: [[cell, …], …] (rows of equal length, at most 1000 rows × 63 columns; wins over csv), "header"?: bool (first row repeats on each page), "style"?: table style name (default GridTable1Light)}"#),
+        .params(r#"{"csv"?: string, "values"?: [[cell, …], …] (rows of equal length, at most 1000 rows × 63 columns; wins over csv), "header"?: bool (first row repeats on each page), "style"?: table style name (GridTable1Light if present, otherwise the standard insert-table style)}"#),
         CommandSpec::new("layout.linkToPrevious", "Link to Previous", "Header & Footer › Navigation", |s, v| {
             let header = p::bool(v, "footer").map(|f| !f).unwrap_or(true);
+            // The first section has nothing before it to link to; clearing its own would drop them.
+            if crate::cmd::page::hf_section_of_focus(s) == 0 {
+                return Err(CmdError::Disabled(FIRST_SECTION_HAS_NO_PREVIOUS.into()));
+            }
             let block = crate::cmd::page::section_end_of_focus(s);
             let sect = s.doc.section_mut(block);
             if header {
@@ -253,7 +261,14 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"linked": true}))
         })
         .key(crate::cmd::non_mac("Alt+Shift+R"))
-        .params(r#"{"footer"?: bool}"#),
+        // Greyed out (and refused before Repeat or a macro records it) in a one-section document and
+        // with the caret in the first section's body. In a header or footer the section depends on
+        // the page layout, so the command itself decides there.
+        .when(|s| {
+            let in_first_body = s.sel.focus.story == StoryRef::Body && crate::cmd::page::section_index_of_focus(s) == 0;
+            (s.doc.sections().len() < 2 || in_first_body).then_some(FIRST_SECTION_HAS_NO_PREVIOUS)
+        })
+        .params(r#"{"footer"?: bool} (refused in the first section, which has none before it)"#),
         CommandSpec::new("hf.next", "Next Section", "Header & Footer › Navigation", |s, _| hf_nav(s, 1)).pure(),
         CommandSpec::new("hf.previous", "Previous Section", "Header & Footer › Navigation", |s, _| hf_nav(s, -1)).pure(),
         CommandSpec::new("hf.position", "Header/Footer Position", "Header & Footer › Position", |s, v| {
@@ -357,7 +372,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
         CommandSpec::new("review.editor", "Editor", "Home › Editor", |s, v| s.run("review.spelling", v)).pure(),
-        CommandSpec::new("select.similar", "Select Text with Similar Formatting", "Home › Editing › Select", select_similar).pure(),
+        CommandSpec::new("select.similar", "Select Text with Similar Formatting", "Home › Editing › Select", select_similar)
+            .params(r#"{} → {"runs": n, "ranges": [{"anchor": Pos, "focus": Pos}, …] (at most 500, in document order), "truncated": bool (more runs matched than ranges returned; runs counts them all)}; selects only the first matching run in the current story; ranges refer to the original document; use select.range on each range, applying destructive edits in reverse document order"#)
+            .pure(),
         CommandSpec::new("select.extend", "Extend Selection", "Editing › Selection", |s, _| {
             // F8 grows the selection: word → sentence → paragraph → document.
             let (a, b) = s.sel.ordered();
@@ -386,6 +403,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("view.vertical", "Vertical", "View › Page Movement", |s, _| {
             s.view.multi_page = false;
+            s.view.single_column = true;
             s.view.fit.clear();
             Ok(json!({"pageMovement": "vertical"}))
         })
