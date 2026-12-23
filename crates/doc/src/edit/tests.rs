@@ -1943,8 +1943,8 @@ fn split_paragraph_keeps_the_drop_cap_on_the_first_paragraph_only() {
 
 /// #6900: `adopt_lists` maps another document's list references onto this document's lists: a
 /// list with the same definition takes this document's id, one this document lacks is copied in
-/// with a fresh id (its definition reused when there is one), and a reference to no list of the
-/// other document names none. Paragraphs in tables are mapped too.
+/// with a fresh id (its definition shared only with the lists that share it in the other document),
+/// and a reference to no list of the other document names none. Paragraphs in tables are mapped too.
 #[test]
 fn adopted_list_references_name_lists_of_this_document() {
     use crate::numbering::{ListKind, Numbering};

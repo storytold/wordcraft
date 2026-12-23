@@ -4071,7 +4071,7 @@ fn compare_revised_only_style_shares_remapped_body_list() {
     let _ = std::fs::remove_file(rev_path);
 }
 
-/// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
+/// A revised-only style takes the list its table paragraph was given, and a list only a style uses stays apart.
 #[test]
 fn compare_revised_only_style_reuses_list_of_table_paragraph() {
     use wordcraft_doc::numbering::ListKind;
@@ -4119,6 +4119,38 @@ fn compare_revised_only_style_reuses_list_of_table_paragraph() {
 
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
+}
+
+/// Only the first of the styles that share an id is imported, so a list only a later one names is
+/// not copied: the result would hold a list nothing refers to.
+#[test]
+fn compare_copies_no_list_for_a_repeated_style_id() {
+    use wordcraft_doc::numbering::ListKind;
+    let mut revised = Document::from_text("Orig");
+    let (first, repeated) = {
+        let n = Arc::make_mut(&mut revised.numbering);
+        (n.add_list(ListKind::Bullet), n.add_list(ListKind::Numbered))
+    };
+    for num in [first, repeated] {
+        Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+            id: "Twice".into(),
+            name: "Twice".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-rev-twice-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::from_text("Orig"));
+    let lists = s.doc.numbering.nums.len();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let style = s.doc.styles.get("Twice").and_then(|st| st.para.numbering).map(|n| n.num).expect("the first style keeps its list");
+    assert_eq!(s.doc.numbering.nums.len(), lists + 1, "a list was copied for the style that is not imported");
+    assert!(s.doc.numbering.nums.iter().any(|n| n.id == style));
+
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

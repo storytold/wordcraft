@@ -2211,10 +2211,10 @@ impl Document {
     /// (the same levels, start overrides and level overrides, as two versions of one document
     /// have) takes this document's list, the one of the same id first, so their numbers
     /// continue; each list here is taken once at most, so two lists of `src` keep counting
-    /// apart. Any other is copied here with free ids of its own, its definition reused when this
-    /// document has it. A reference to a list `src` doesn't have, or to one whose definition it
-    /// lacks, names none (`0`), as it showed no numbers there. Every paragraph is changed, in
-    /// tables too, and the old numbering of a tracked paragraph change with it.
+    /// apart. Any other is copied here with free ids of its own; its definition is shared here only
+    /// with the lists that share it in `src`. A reference to a list `src` doesn't have, or to one
+    /// whose definition it lacks, names none (`0`), as it showed no numbers there. Every paragraph
+    /// is changed, in tables too, and the old numbering of a tracked paragraph change with it.
     pub fn adopt_lists(&mut self, src: &crate::numbering::Numbering, blocks: &mut [Arc<Block>]) {
         self.adopt_lists_with(src, blocks, &std::collections::BTreeSet::new(), &BTreeMap::new());
     }

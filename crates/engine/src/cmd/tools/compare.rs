@@ -159,11 +159,15 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
     // Revised-only styles name lists too: they are planned with the paragraphs' lists so two
-    // distinct lists never merge, and the lists already shared stay reserved.
+    // distinct lists never merge, and the lists already shared stay reserved. Of the styles that
+    // share an id only the first is imported (`import_revised_styles`), so only its list counts.
     let mut style_nums = std::collections::BTreeSet::new();
     if !is_text {
-        for st in revised.styles.styles.iter().filter(|st| !st.numbering_from_base && !s.doc.styles.styles.iter().any(|o| o.id == st.id)) {
-            style_nums.extend(st.para.numbering.map(|n| n.num).filter(|n| *n != 0));
+        let mut seen = std::collections::HashSet::new();
+        for st in revised.styles.styles.iter().filter(|st| seen.insert(st.id.as_str())) {
+            if !st.numbering_from_base && !s.doc.styles.styles.iter().any(|o| o.id == st.id) {
+                style_nums.extend(st.para.numbering.map(|n| n.num).filter(|n| *n != 0));
+            }
         }
     }
     adopt_and_record_lists(&mut s.doc, &revised.numbering, &mut new, &style_nums, &mut maps);
