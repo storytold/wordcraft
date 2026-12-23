@@ -434,6 +434,14 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         fmt_revisions::resolve_containers(&mut part.blocks, accept, 0);
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
+    // The header/footer flags Compare changed (#5837). Sections carry their own values, so a
+    // rejected break takes its value with it; this comes after the sections' format changes so
+    // that their `title_page` doesn't overwrite the restored one.
+    if accept {
+        s.doc.clear_compare_hf();
+    } else {
+        s.doc.restore_compare_hf();
+    }
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
             fmt_revisions::resolve_style(st, accept);

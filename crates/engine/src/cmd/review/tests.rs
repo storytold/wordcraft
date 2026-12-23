@@ -2578,3 +2578,51 @@ fn rejecting_a_section_format_change_keeps_the_compare_title_page() {
     crate::cmd::fmt_revisions::resolve_section(&mut s, false);
     assert_eq!(s.compare_title_page.0, Some(true));
 }
+
+/// Two sections and odd/even headers as Compare would leave them: all turned on, the record and
+/// the section tags holding the earlier "off". No tracked change of any other kind.
+fn compared_header_flags() -> Session {
+    let mut s = Session::new(Document::from_text("One\nTwo"));
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 3}})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    let first = s.doc.sections()[0].0;
+    for sect in [first, usize::MAX] {
+        let sect = s.doc.section_mut(sect);
+        (sect.title_page, sect.compare_title_page.0) = (true, Some(false));
+    }
+    s.doc.settings.even_odd_headers = true;
+    s.doc.compare_hf = Some(wordcraft_doc::CompareHfFlags { title_page: vec![(Some(0), false), (None, false)], even_odd: Some(false) });
+    s
+}
+
+fn header_flags(s: &Session) -> (Vec<bool>, bool) {
+    (s.doc.sections().iter().map(|(_, x)| x.title_page).collect(), s.doc.settings.even_odd_headers)
+}
+
+/// #5837: Reject All puts the flags back, over a section format change's own older value, in one
+/// undo step.
+#[test]
+fn reject_all_restores_the_compare_header_flags() {
+    let mut s = compared_header_flags();
+    let old = wordcraft_doc::SectionProps { title_page: true, ..s.doc.last_section.clone() };
+    s.doc.last_section.fmt_change = Some(Box::new(wordcraft_doc::props::PropChange { rev: 0, old }));
+    let record = s.doc.compare_hf.clone();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(header_flags(&s), (vec![false, false], false));
+    assert!(s.doc.compare_hf.is_none());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(header_flags(&s), (vec![true, true], true));
+    assert_eq!(s.doc.compare_hf, record);
+    assert!(s.doc.sections().iter().all(|(_, x)| x.compare_title_page.0 == Some(false)));
+}
+
+/// #5837: Accept All keeps the flags and forgets the earlier ones.
+#[test]
+fn accept_all_keeps_the_compare_header_flags() {
+    let mut s = compared_header_flags();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(header_flags(&s), (vec![true, true], true));
+    assert!(s.doc.compare_hf.is_none() && !s.doc.has_live_compare_title_page());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.compare_hf.is_some() && s.doc.has_live_compare_title_page());
+}
