@@ -103,6 +103,9 @@ impl LiveIo {
             match a {
                 Action::Connect(url) => self.connect(&url),
                 Action::Send(bytes) => {
+                    if self.socket.as_ref().is_some_and(|s| s.ws.buffered_amount() == 0) {
+                        self.buffered_document = false;
+                    }
                     let sent = match &self.socket {
                         Some(s) if s.ws.ready_state() == web_sys::WebSocket::OPEN => match s.ws.send_with_u8_array(&bytes) {
                             Ok(()) => true,
@@ -126,6 +129,7 @@ impl LiveIo {
                     }
                 }
                 Action::Disconnect(code, reason) => {
+                    self.buffered_document = false;
                     if let Some(s) = self.socket.take() {
                         s.detach(code, &reason);
                     }
@@ -204,6 +208,7 @@ impl LiveIo {
         ws.set_onopen(Some(open.as_ref().unchecked_ref()));
         ws.set_onmessage(Some(message.as_ref().unchecked_ref()));
         ws.set_onclose(Some(close.as_ref().unchecked_ref()));
+        self.buffered_document = false;
         self.socket = Some(Socket { ws, _open: open, _message: message, _close: close });
     }
 }

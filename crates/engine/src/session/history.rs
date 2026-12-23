@@ -352,6 +352,15 @@ impl Session {
         current == u.doc && (u.pending != self.pending || u.sel != self.sel)
     }
 
+    /// Whether the newest undo checkpoint already records `doc` (ignoring chat), so a grouped
+    /// command can avoid pushing a duplicate checkpoint for the same pre-command state.
+    pub(crate) fn last_checkpoint_matches(&self, doc: &Document) -> bool {
+        let Some(u) = self.history.last() else { return false };
+        let mut d = u.doc.clone();
+        d.chat = doc.chat.clone();
+        &d == doc
+    }
+
     pub fn undo_label(&self) -> Option<&str> {
         self.history.last().map(|u| u.label.as_str())
     }

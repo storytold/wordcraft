@@ -1593,7 +1593,9 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
                         }
                         CollabError::TooLarge(_) => {
                             too_large(r);
-                            r.refresh_on_refusal = true;
+                            if !sync2 {
+                                r.refresh_on_refusal = true;
+                            }
                         }
                         e => r.message = Some(e.to_string()),
                     }

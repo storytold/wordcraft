@@ -148,6 +148,7 @@ mod native {
         /// A request of the app's is waiting for its answer: the plugin's own requests go to it
         /// (protocol 1.1 `host/…`), not to the push queue.
         in_request: std::sync::Arc<AtomicBool>,
+        active_request: std::sync::Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl Connection {
@@ -187,7 +188,9 @@ mod native {
             let (inbox, from_plugin) = channel::<Result<Json, String>>();
             let rid = id.clone();
             let in_request: std::sync::Arc<AtomicBool> = Default::default();
+            let active_request: std::sync::Arc<std::sync::atomic::AtomicU64> = Default::default();
             let busy = in_request.clone();
+            let active = active_request.clone();
             let marker = generation;
             // Protocol 2: standard output is read all the time. Answers to the app's requests go
             // to the request waiting for them; what the plugin says on its own goes to the push
@@ -231,10 +234,14 @@ mod native {
                                 // before any following `host/…` line is read, so messages after it
                                 // go to the push queue rather than being stranded in the inbox.
                                 if method.is_none() && msg.get("id").is_some() {
-                                    if !busy.swap(false, Ordering::SeqCst) {
-                                        log::debug!("plugin {rid}: dropped an unsolicited response");
+                                    let id = msg.get("id").and_then(Json::as_u64);
+                                    let expected = active.load(Ordering::SeqCst);
+                                    if !busy.load(Ordering::SeqCst) || expected == 0 || id != Some(expected) {
+                                        log::debug!("plugin {rid}: dropped an unsolicited or stale response");
                                         continue;
                                     }
+                                    active.store(0, Ordering::SeqCst);
+                                    busy.store(false, Ordering::SeqCst);
                                     if inbox.send(Ok(msg)).is_err() {
                                         break;
                                     }
@@ -313,7 +320,7 @@ mod native {
                 let _ = child.wait();
                 return Err("can't start the plugin's I/O threads".into());
             }
-            Ok(Connection { id, generation, stderr_tail, child, to_plugin, from_plugin, next_id: 1, in_request })
+            Ok(Connection { id, generation, stderr_tail, child, to_plugin, from_plugin, next_id: 1, in_request, active_request })
         }
 
         pub fn request(&mut self, method: &str, params: Json, timeout: Duration) -> Result<Json, RequestError> {
@@ -339,6 +346,7 @@ mod native {
         ) -> Result<Json, RequestError> {
             self.in_request.store(true, Ordering::SeqCst);
             let r = self.request_inner(method, params, timeout, hard, host);
+            self.active_request.store(0, Ordering::SeqCst);
             self.in_request.store(false, Ordering::SeqCst);
             r
         }
@@ -362,6 +370,7 @@ mod native {
         ) -> Result<Json, RequestError> {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
+            self.active_request.store(id, Ordering::SeqCst);
             let mut bytes = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
                 .map_err(|e| RequestError::fatal(format!("encoding the request: {e}")))?;
             bytes.push(b'\n');

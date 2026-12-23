@@ -629,8 +629,18 @@ impl Replica {
         const MAX_SEEN: usize = 4096;
         if self.seen.insert(hash) {
             self.seen_order.push_back(hash);
-            while self.seen_order.len() > MAX_SEEN {
-                if let Some(old) = self.seen_order.pop_front() {
+            let mut scanned = 0;
+            while self.seen_order.len() > MAX_SEEN && scanned < self.seen_order.len() {
+                scanned += 1;
+                let Some(old) = self.seen_order.pop_front() else { break };
+                let held = self.held.iter().any(|(h, _)| {
+                    let mut hasher = DefaultHasher::new();
+                    h.hash(&mut hasher);
+                    hasher.finish() == old
+                });
+                if held {
+                    self.seen_order.push_back(old);
+                } else {
                     self.seen.remove(&old);
                 }
             }

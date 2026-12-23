@@ -560,9 +560,10 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
         let before = s.document_id();
         let before_rev = s.rev();
         let is_switch = switches(id);
-        if is_switch && i + 1 == reply.commands.len() && s.document_id() == home && s.rev() != start_rev {
+        if is_switch && i + 1 == reply.commands.len() && s.document_id() == home && s.rev() != start_rev && !s.last_checkpoint_matches(&start_doc) {
             // Host edits made by earlier commands belong to the document being left: record
-            // their undo snapshot before the final switch moves history to the new document.
+            // their undo snapshot before the final switch moves history to the new document,
+            // unless an earlier reply command already recorded that state.
             s.push_undo("Run Add-in Command", start_doc.clone(), start_sel.clone());
         }
         if let Err(e) = s.run(id, &params) {

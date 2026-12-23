@@ -208,7 +208,9 @@ pub fn zip_manifest(zip_bytes: &[u8]) -> Result<Manifest, String> {
 pub fn stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     let (mut zip, manifest, prefix) = open_zip(zip_bytes)?;
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let staging = root.join(format!(".installing-{}-{}", manifest.id, std::process::id()));
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = root.join(format!(".installing-{}-{}-{}", manifest.id, std::process::id(), seq));
     let _ = std::fs::remove_dir_all(&staging);
     let unpacked = (|| -> Result<(), String> {
         let mut total = 0u64;

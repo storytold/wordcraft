@@ -315,14 +315,15 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
 
 /// Unsaved module drafts carried by an editor: new module name and source.
 pub(crate) fn dirty_sources(e: &Editor) -> Vec<(String, String)> {
+    let current = e.dirty.then(|| e.modules.get(e.current).map(|(name, _, _)| name.clone())).flatten();
     let mut out = Vec::new();
-    if e.dirty
-        && let Some((name, _, _)) = e.modules.get(e.current)
-    {
+    if let Some(name) = &current {
         out.push((name.clone(), e.text.clone()));
     }
     for (name, source) in &e.parked {
-        out.push((name.clone(), source.clone()));
+        if current.as_deref() != Some(name.as_str()) {
+            out.push((name.clone(), source.clone()));
+        }
     }
     out
 }
