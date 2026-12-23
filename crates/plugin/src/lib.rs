@@ -1417,11 +1417,17 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let is_plugin = |p: &Path| p.join(MANIFEST).is_file() || p.join(office::MANIFEST_FILE).is_file();
     for root in roots {
-        if !root.exists() {
+        if !root.exists()
+            && let Some(parent) = root.parent()
+            && let Some(_swap) = crate::install::swap_lock(parent)
+        {
             restore_direct_root(&root, &is_plugin);
         }
         if is_plugin(&root) {
-            if root.join(crate::install::PENDING_CONSENT).exists() {
+            if root.join(crate::install::PENDING_CONSENT).exists()
+                && let Some(parent) = root.parent()
+                && let Some(_swap) = crate::install::swap_lock(parent)
+            {
                 restore_direct_root(&root, &is_plugin);
             }
             if !root.join(crate::install::PENDING_CONSENT).exists() {

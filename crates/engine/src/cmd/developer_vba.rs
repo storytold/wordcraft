@@ -110,6 +110,9 @@ pub fn host_call(s: &mut Session, plugin: &str, method: &str, params: &Value) ->
             Ok(json!({"base64": bytes}))
         }
         "host/vbaProject/set" => {
+            if crate::cmd::protect::enforced(&s.doc) {
+                return Err(fail("stop protection before changing the VBA project".into()));
+            }
             if s.collab.room.as_ref().is_some_and(|r| r.view_only) {
                 return Err(fail("this live session is view only: its project can't be changed".into()));
             }
@@ -558,7 +561,18 @@ mod tests {
         let mut s = Session::new(wordcraft_doc::Document::new());
         s.doc.settings.protection = Some("readOnly".into());
         s.recording = Some((String::new(), vec![("text.insert".into(), json!({"text": "hi"}))]));
-        assert!(s.run("developer.recordMacro", &json!({"stop": true})).is_err());
+        let err = s.run("developer.recordMacro", &json!({"stop": true})).unwrap_err();
+        assert!(matches!(err, CmdError::Disabled(_)), "protection refusal must be Disabled, got {err:?}");
+        assert!(err.to_string().contains("protected"), "{err}");
         assert!(s.recording.is_some(), "the recording stays for a retry after protection is stopped");
+    }
+
+    #[test]
+    fn protected_document_refuses_vba_project_writes_through_host() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.doc.settings.protection = Some("readOnly".into());
+        let err = host_call(&mut s, "test", "host/vbaProject/set", &json!({"base64": "AAAA"})).unwrap_err();
+        assert!(err.message.contains("protection"), "{err:?}");
+        assert!(!s.doc.passthrough.contains_key(wordcraft_docx::VBA_PROJECT_PART));
     }
 }

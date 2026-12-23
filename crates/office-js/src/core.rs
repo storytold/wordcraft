@@ -530,7 +530,10 @@ impl Ctx {
                 }
             }
             let (old, last) = baselines.remove(&kp).unwrap_or((None, 0));
-            let surviving = self.pending_writes.get(&kp).and_then(|p| p.iter().max_by_key(|(s, _)| *s).map(|(s, v)| (*s, v.clone())));
+            let surviving = self.pending_writes.get(&kp).and_then(|p| {
+                let confirmed = self.confirmed_at.get(&kp).copied();
+                p.iter().filter(|(s, _)| confirmed.is_none_or(|c| *s > c)).max_by_key(|(s, _)| *s).map(|(s, v)| (*s, v.clone()))
+            });
             let confirmed = self.baseline.get(&kp).cloned().unwrap_or(old);
             let (target, owner) = match surviving {
                 Some((s, v)) => (Some(v), Some(s)),
@@ -672,7 +675,7 @@ impl Ctx {
             }
         }
         if touched {
-            for (k, prop, stamp, ..) in &pending.optimistic {
+            for (k, prop, stamp, _old, value) in &pending.optimistic {
                 let kp = (k.clone(), prop.clone());
                 if let Some(pending) = self.pending_writes.get_mut(&kp) {
                     pending.retain(|(s, _)| s != stamp);
@@ -681,7 +684,7 @@ impl Ctx {
                     }
                 }
                 if self.confirmed_at.get(&kp).is_none_or(|s| *stamp >= *s) {
-                    self.baseline.remove(&kp);
+                    self.baseline.insert(kp.clone(), Some(value.clone()));
                     self.confirmed_at.insert(kp, *stamp);
                 }
             }
@@ -1165,6 +1168,24 @@ mod tests {
         assert_eq!(c.get(&at, "bold"), Some(&json!(true)));
         assert!(c.apply(older, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), Some(&json!(false)), "both writes failed, getter returns loaded baseline");
+    }
+
+    #[test]
+    fn rejecting_new_write_restores_confirmed_value_over_older_pending_write() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(false));
+        let (_, loaded) = c.take();
+        c.apply(loaded, &json!({"results": []})).unwrap();
+        c.set(&at, "bold", json!(false)); // A: stays unanswered
+        let (_, _older) = c.take();
+        c.set(&at, "bold", json!(true)); // B: confirmed
+        let (_, middle) = c.take();
+        c.apply(middle, &json!({"results": []})).unwrap();
+        c.set(&at, "bold", json!(false)); // C: rejects
+        let (_, newer) = c.take();
+        assert!(c.apply(newer, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "confirmed B wins over older unanswered A");
     }
 
     #[test]

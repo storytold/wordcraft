@@ -259,6 +259,23 @@ mod install {
     }
 
     #[test]
+    fn publish_staged_refuses_when_another_writer_holds_the_swap_lock() {
+        let scratch = Scratch::new("publish-contention");
+        let root = scratch.path().to_path_buf();
+        let live = root.join("acme.lock");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("plugin.json"), manifest("acme.lock")).unwrap();
+        let new = br#"{"id":"acme.lock","name":"New","run":{"command":"run.sh"}}"#.to_vec();
+        let staging = crate::install::stage(&zip(&[("plugin.json", &new, 0o644)]), &root).unwrap();
+        let held = crate::install::swap_lock(&root).expect("test holds the swap lock");
+        let err = crate::install::publish_staged(&staging).unwrap_err();
+        assert!(err.contains("another install is being published"), "{err}");
+        assert!(staging.join("plugin.json").is_file(), "staging survives a refused publication");
+        assert!(!std::fs::read_to_string(live.join("plugin.json")).unwrap().contains("\"New\""));
+        drop(held);
+    }
+
+    #[test]
     fn publish_commits_consent_under_lock_so_discovery_keeps_the_candidate() {
         let scratch = Scratch::new("publish-consent");
         let root = scratch.path().to_path_buf();

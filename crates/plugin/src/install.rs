@@ -319,11 +319,23 @@ pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
         }
         return Err(format!("{}: {e}", target.display()));
     }
-    let _ = std::fs::remove_dir_all(&discard);
     // Commit consent while the swap lock is still held: a concurrent recovery that sees the
     // target without its pending marker must never restore the predecessor before this process
-    // loads the approved candidate.
-    clear_pending_consent(&target)?;
+    // loads the approved candidate. Keep `discard` until this succeeds so a failure can restore
+    // the immediate predecessor under the same lock.
+    if let Err(e) = clear_pending_consent(&target) {
+        let _ = std::fs::remove_dir_all(&target);
+        if discard.exists() {
+            let _ = std::fs::rename(&discard, &target);
+        } else {
+            let _ = std::fs::rename(&old, &target);
+        }
+        if had_target {
+            let _ = crate::load(&target);
+        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&discard);
     Ok(target)
 }
 

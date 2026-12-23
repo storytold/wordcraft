@@ -977,9 +977,13 @@ fn write_checked_source(
                 format!("{}: {e}", path.display())
             });
         }
-        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let name = path.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        let temp = dir.join(format!(".{name}.noreplace-{}-{seq}", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         use std::io::Write as _;
@@ -988,11 +992,18 @@ fn write_checked_source(
             Ok(meta) => meta,
             Err(e) => {
                 drop(file);
-                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&temp);
                 return Err(format!("{}: {e}", path.display()));
             }
         };
-        return Ok(FileStamp::of(&meta));
+        drop(file);
+        let published = std::fs::hard_link(&temp, path);
+        let _ = std::fs::remove_file(&temp);
+        match published {
+            Ok(()) => return Ok(FileStamp::of(&meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
     }
     match safe_save::write_checked(path, bytes, check) {
         Ok(meta) => Ok(FileStamp::of(&meta)),
