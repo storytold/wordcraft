@@ -391,29 +391,24 @@ fn split_args(
     // After `--` nothing is an option's operand: a non-Unicode name there is a document to open,
     // not a folder for `--plugin` (#8297).
     let mut ended = false;
+    let mut expects_control_value = false;
     for (i, a) in raw.enumerate() {
+        let control_value = expects_control_value;
+        expects_control_value = false;
         match a.into_string() {
-            Ok(a)
-                if !ended
-                    && a != "--"
-                    && a.starts_with('-')
-                    && args.last().is_some_and(|p| p == "--plugin")
-                    && !matches!(
-                        args.get(args.len().wrapping_sub(2)).map(String::as_str),
-                        Some("--control" | "--control-token" | "--control-token-file")
-                    ) =>
-            {
+            Ok(a) if control_value => {
+                // The operand of --control/--control-token/--control-token-file, even when it
+                // looks like another option or a `--` filename (#8297).
+                args.push(a);
+            }
+            Ok(a) if !ended && matches!(a.as_str(), "--control" | "--control-token" | "--control-token-file") => {
+                expects_control_value = true;
+                args.push(a);
+            }
+            Ok(a) if !ended && a != "--" && a.starts_with('-') && args.last().is_some_and(|p| p == "--plugin") => {
                 return Err((i + 1, format!("--plugin needs a folder, not {a}"), false));
             }
-            Ok(a)
-                if !ended
-                    && a != "--"
-                    && args.last().is_some_and(|p| p == "--plugin")
-                    && !matches!(
-                        args.get(args.len().wrapping_sub(2)).map(String::as_str),
-                        Some("--control" | "--control-token" | "--control-token-file")
-                    ) =>
-            {
+            Ok(a) if !ended && args.last().is_some_and(|p| p == "--plugin") => {
                 // Keep Unicode and non-Unicode plugin folders in one ordered list, so loading
                 // order does not depend on whether a path was text (#8297).
                 args.pop();
@@ -423,7 +418,7 @@ fn split_args(
                 ended |= a == "--";
                 args.push(a);
             }
-            Err(a) if !ended && args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
+            Err(a) if control_value => {
                 return Err((i + 1, a.to_string_lossy().into_owned(), true));
             }
             // The folder `--plugin` names: kept as one, and the flag goes too, so it doesn't
