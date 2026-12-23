@@ -591,7 +591,7 @@ fn table_borders(t: &Table, style: Option<&TableStyleProps>) -> Borders {
 
 /// The borders the layout draws for cell `ci` of row `ri`, before a right-to-left table mirrors
 /// them: the cell's own, then its row's table property exceptions, then the table style's
-/// conditional parts it is in, then the table's outer or inside borders. Home › Borders toggles
+/// conditional parts it is in, then the table's outer or inside borders. Home â€º Borders toggles
 /// on these, so a line the table style shows counts as shown (#7874). For many cells of one
 /// table, [`CellBorders`] resolves the table's part once.
 pub fn cell_borders(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Borders {
@@ -1097,7 +1097,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             let margins = [row_top, m[1], row_bottom, m[3]];
             let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
             let region = region_of(t, style.as_ref(), ri, g, span, ncols);
-            // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
+            // Conditional formatting, later parts winning (ECMA-376 Â§17.7.6): whole table, column
             // bands, row bands, first/last column, header/total row, corner cells.
             if let Some(st) = &style
                 && !cell_text.iter().any(|(r, _)| *r == region)
@@ -1208,7 +1208,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 } else {
                     collapsed = false;
                     // Nor does the mark's own line after a closing line break, with the space
-                    // after (Word: "text<w:br/>¶" rows are as tall as their text, 0 or 12pt after).
+                    // after (Word: "text<w:br/>Â¶" rows are as tall as their text, 0 or 12pt after).
                     if let Some(top) = mark_top.filter(|_| cell.props.hide_mark) {
                         height = top;
                         // The paragraph's text still has its space before.
@@ -2314,15 +2314,19 @@ pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout>
     let raise = |c: &CellPart| -> Option<(f32, f32, f32)> {
         // A cell that doesn't fit runs from its top whatever its alignment.
         let dy = c.align.as_ref().map_or(0.0, |al| al.dy);
+        let content = row.items.get(c.content.clone())?;
         // Each line's top, how far below the limit it ends and the space before it.
         let line = |it: &Placed| {
             let (para, l0, _, y) = text_lines(it)?;
             let room = if l0 == 0 { para_room(row, it)[0] } else { 0.0 };
             Some((y - dy, crate::item_bottom(y - dy, para, l0, l0 + 1)? - limit, room))
         };
-        let lines = || row.items.get(c.content.clone()).unwrap_or(&[]).iter().filter_map(line);
+        // Mostly the first line fits; every line's space is looked up only when it doesn't.
+        let top = |it: &Placed| text_lines(it).map(|(.., y)| y);
+        let (it, _) = content.iter().filter_map(|it| top(it).map(|y| (it, y))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let first = line(it).filter(|(_, over, _)| *over > 0.01)?;
+        let lines = || content.iter().filter_map(line);
         let highest = |a: &(f32, f32, f32), b: &(f32, f32, f32)| a.0.total_cmp(&b.0);
-        let first = lines().min_by(highest).filter(|(_, over, _)| *over > 0.01)?;
         // Of the first lines in nested cells beside each other, one that then fits. One that doesn't
         // is left for the next page if it fits higher up.
         let higher = |(y, over, room): &(f32, f32, f32)| y - room > c.top + 0.01 && over + limit - y <= limit - c.top;
@@ -2754,7 +2758,7 @@ fn region_of(t: &Table, style: Option<&TableStyleProps>, ri: usize, g: usize, sp
 }
 
 /// The table style's text formatting in `region`: each part's character formatting and paragraph
-/// alignment over the last, lowest precedence first (ECMA-376 §17.7.6).
+/// alignment over the last, lowest precedence first (ECMA-376 Â§17.7.6).
 fn region_text(st: &TableStyleProps, region: Region) -> CellText {
     let mut chr = wordcraft_doc::CharProps::default();
     let mut para = st.para.clone();
