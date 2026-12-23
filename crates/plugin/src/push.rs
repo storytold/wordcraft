@@ -78,17 +78,22 @@ pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
 fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, u64)>, p: Pushed) {
     let size = queued_size(&p);
     let protected = |p: &Pushed| !matches!(p.incoming, Incoming::Message(_));
-    while !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES) {
-        if q.front().is_some_and(protected) {
-            if q.iter().all(protected) {
-                break;
+    let over = |q: &VecDeque<Pushed>, bytes: usize| q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES;
+    while over(q, *bytes) {
+        // Byte/count pressure from one producer must never evict another plugin's messages.
+        let victim = q.iter().position(|x| x.plugin == p.plugin && !protected(x));
+        let Some(i) = victim else {
+            // No same-plugin message to evict: drop the incoming message instead of another producer's.
+            log::warn!("plugin {}: the app isn't taking pushed messages; this message was dropped", p.plugin);
+            if matches!(&p.incoming, Incoming::Message(v) if v.get("method").and_then(Json::as_str).is_some_and(|m| m.starts_with("collab/"))) {
+                let pair = (p.plugin.clone(), p.generation);
+                if !lost.contains(&pair) {
+                    lost.push(pair);
+                }
             }
-            if let Some(p) = q.pop_front() {
-                q.push_back(p);
-            }
-            continue;
-        }
-        if let Some(old) = q.pop_front() {
+            return;
+        };
+        if let Some(old) = q.remove(i) {
             *bytes = bytes.saturating_sub(queued_size(&old));
             if matches!(&old.incoming, Incoming::Message(v) if v.get("method").and_then(Json::as_str).is_some_and(|m| m.starts_with("collab/"))) {
                 let pair = (old.plugin, old.generation);
@@ -97,7 +102,7 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, 
                 }
             }
         }
-        log::warn!("plugin {}: the app isn't taking pushed messages; the oldest was dropped", p.plugin);
+        log::warn!("plugin {}: the app isn't taking pushed messages; one of its oldest was dropped", p.plugin);
     }
     q.push_back(p);
     *bytes = bytes.saturating_add(size);

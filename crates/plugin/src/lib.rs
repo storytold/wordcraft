@@ -418,6 +418,8 @@ pub struct Plugin {
     last_exited: AtomicU64,
     /// Startup rollback restored the replaced files; reload the registration from them.
     rollback_reload: AtomicBool,
+    /// This plugin was loaded over a replaced backup and owns settling that update.
+    update_backup: bool,
 }
 
 thread_local! {
@@ -434,6 +436,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Plugin {
     fn new(manifest: Manifest, dir: PathBuf) -> Plugin {
+        let update_backup = crate::install::update_backup_exists(&dir);
         Plugin {
             manifest,
             state: Mutex::new((State::Idle, 0)),
@@ -445,6 +448,7 @@ impl Plugin {
             failed: AtomicBool::new(false),
             last_exited: AtomicU64::new(0),
             rollback_reload: AtomicBool::new(false),
+            update_backup,
         }
     }
 
@@ -667,7 +671,7 @@ impl Plugin {
     fn start(&self, failures: &mut u32) -> Result<Connection, String> {
         let mut conn = Connection::start(&self.manifest, &self.dir).inspect_err(|_| {
             *failures += 1;
-            if crate::install::settle_update(&self.dir, false) {
+            if self.update_backup && crate::install::settle_update(&self.dir, false) {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }
         })?;
@@ -694,13 +698,15 @@ impl Plugin {
         let mut no_host = |_: &str, _: &Json| Err(HostError { code: -32601, message: "not available during initialize".into(), data: Json::Null });
         if let Err(e) = conn.request_bounded("initialize", init, INIT_TIMEOUT, true, &mut no_host) {
             *failures += 1;
-            if crate::install::settle_update(&self.dir, false) {
+            if self.update_backup && crate::install::settle_update(&self.dir, false) {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }
             return Err(e.message);
         }
-        // First executable startup proof succeeded: the replaced version can now be removed.
-        crate::install::settle_update(&self.dir, true);
+        // First executable startup proof succeeded: only this loaded update may settle its backup.
+        if self.update_backup {
+            crate::install::settle_update(&self.dir, true);
+        }
         Ok(conn)
     }
 

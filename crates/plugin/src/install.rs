@@ -305,6 +305,12 @@ fn backup_path(root: &Path, id: &str) -> Option<PathBuf> {
     })
 }
 
+/// Whether an update backup exists for the plugin folder `dir`.
+pub fn update_backup_exists(dir: &Path) -> bool {
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
+    backup_path(root, &name.to_string_lossy()).is_some()
+}
+
 /// Settles the copy an update replaced: after a successful load remove it, after a failed one
 /// put it back (#8297). The process's staging name is derived from the loaded folder.
 pub fn settle_update(dir: &Path, loaded: bool) -> bool {
