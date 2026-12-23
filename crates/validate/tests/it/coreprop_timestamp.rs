@@ -1389,3 +1389,237 @@ fn f9_overflow_notes_once_and_preserves_independent_coverage_loss() {
     assert!(!r_15000.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
     assert!(!r_15000.checks_run.contains(&"COREPROP-TIMESTAMP"));
 }
+
+/// Extract one named member's raw bytes from a `.docx` ZIP archive.
+fn read_zip_member(archive_bytes: &[u8], target_name: &str) -> Vec<u8> {
+    let mut reader = zip::ZipArchive::new(Cursor::new(archive_bytes)).expect("valid zip");
+    let mut file = reader.by_name(target_name).unwrap_or_else(|e| panic!("member {target_name}: {e}"));
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).expect("read entry");
+    buf
+}
+
+/// Rewrite one named member and append extra members inside a raw `.docx` ZIP archive.
+fn rewrite_zip_and_add_members(
+    archive_bytes: &[u8],
+    target_name: &str,
+    mut transform: impl FnMut(Vec<u8>) -> Vec<u8>,
+    extra: &[(&str, &[u8])],
+) -> Vec<u8> {
+    let mut reader = zip::ZipArchive::new(Cursor::new(archive_bytes)).expect("valid zip");
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut replaced = false;
+    for i in 0..reader.len() {
+        let mut file = reader.by_index(i).expect("zip entry");
+        let name = file.name().to_string();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).expect("read entry");
+        if name == target_name {
+            buf = transform(buf);
+            replaced = true;
+        }
+        writer.start_file(&name, opts).expect("start file");
+        writer.write_all(&buf).expect("write file");
+    }
+    assert!(replaced, "member {target_name} not found in archive");
+    for &(name, bytes) in extra {
+        writer.start_file(name, opts).expect("start extra file");
+        writer.write_all(bytes).expect("write extra file");
+    }
+    writer.finish().expect("finish zip").into_inner()
+}
+
+#[test]
+fn n1_f7_case_variant_external_target_mode_withholds_selection() {
+    let f30 = include_bytes!("../../corpus/calibration/30-coreprop-timestamp-control.docx");
+    let f31 = include_bytes!("../../corpus/calibration/31-coreprop-modified-frac10-z.docx");
+    let clean_core = read_zip_member(f30, "docProps/core.xml");
+
+    // Review N1 competing-target construction on calibration 31: keep 31's original internal core
+    // edge, copy 30's clean core XML to docProps/other.xml, and append a second package core
+    // relationship with fresh ID `extra` and the given TargetMode attribute.
+    let with_competing_edge = |mode_attr: &str| {
+        rewrite_zip_and_add_members(
+            f31,
+            "_rels/.rels",
+            |bytes| {
+                let xml = String::from_utf8(bytes).expect("utf-8 _rels/.rels");
+                let extra_rel = format!(r#"<Relationship Id="extra" Type="{REL_CORE_PROPS}" Target="docProps/other.xml"{mode_attr}/>"#);
+                assert!(xml.contains("</Relationships>"), "expected closing tag in _rels/.rels: {xml}");
+                xml.replace("</Relationships>", &format!("{extra_rel}</Relationships>")).into_bytes()
+            },
+            &[("docProps/other.xml", &clean_core)],
+        )
+    };
+
+    // Case variants of External and all other invalid spellings must leave selection unestablished
+    // (Incomplete + unknown-selection coverage note, no COREPROP-TIMESTAMP finding, no checks_run).
+    for (label, attr) in [
+        ("competing TargetMode=external", r#" TargetMode="external""#),
+        ("competing TargetMode=EXTERNAL", r#" TargetMode="EXTERNAL""#),
+        ("competing TargetMode=eXtErNaL", r#" TargetMode="eXtErNaL""#),
+        ("competing TargetMode=Unknown", r#" TargetMode="Unknown""#),
+        ("competing TargetMode=empty", r#" TargetMode="""#),
+        ("competing TargetMode=internal", r#" TargetMode="internal""#),
+    ] {
+        let report = validate_bytes(&with_competing_edge(attr));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("TargetMode")),
+            "{label}: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    // Control: exact `TargetMode="External"` (and entity-encoded `Ext&#101;rnal`) legitimately
+    // leaves 31's internal core edge usable and retains the complete Observed `fraction` Fail.
+    for (label, attr) in [
+        ("competing exact TargetMode=External", r#" TargetMode="External""#),
+        ("competing entity TargetMode=Ext&#101;rnal", r#" TargetMode="Ext&#101;rnal""#),
+    ] {
+        let report = validate_bytes(&with_competing_edge(attr));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/fraction:"), "{label}: {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+    }
+
+    // Single-edge form on calibration 31: invalid case variants of External must withhold rather
+    // than silently Pass without a coverage note.
+    let with_sole_mode = |mode_attr: &str| {
+        rewrite_zip_member(f31, "_rels/.rels", |bytes| {
+            let xml = String::from_utf8(bytes).expect("utf-8 _rels/.rels");
+            let needle = r#"Target="docProps/core.xml""#;
+            assert!(xml.contains(needle), "expected core relationship in fixture 31 _rels/.rels: {xml}");
+            xml.replace(needle, &format!(r#"{needle}{mode_attr}"#)).into_bytes()
+        })
+    };
+
+    for (label, attr) in [
+        ("sole TargetMode=external", r#" TargetMode="external""#),
+        ("sole TargetMode=EXTERNAL", r#" TargetMode="EXTERNAL""#),
+        ("sole TargetMode=Unknown", r#" TargetMode="Unknown""#),
+        ("sole TargetMode=empty", r#" TargetMode="""#),
+        ("sole TargetMode=internal", r#" TargetMode="internal""#),
+    ] {
+        let report = validate_bytes(&with_sole_mode(attr));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("TargetMode")),
+            "{label}: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    // Single-edge controls: exact `External` passes without running the rule; omitted mode, exact
+    // `Internal`, and `Int&#101;rnal` retain the complete Fail on 31.
+    let exact_ext = validate_bytes(&with_sole_mode(r#" TargetMode="External""#));
+    assert_eq!(exact_ext.verdict, Verdict::Pass, "sole exact External: {exact_ext:?}");
+    assert!(!has(&exact_ext, "COREPROP-TIMESTAMP"), "{:?}", exact_ext.findings);
+    assert!(!exact_ext.checks_run.contains(&"COREPROP-TIMESTAMP"), "{exact_ext:?}");
+    assert!(exact_ext.coverage_notes.is_empty(), "{:?}", exact_ext.coverage_notes);
+
+    for (label, attr) in [
+        ("sole omitted TargetMode", ""),
+        ("sole TargetMode=Internal", r#" TargetMode="Internal""#),
+        ("sole entity TargetMode=Int&#101;rnal", r#" TargetMode="Int&#101;rnal""#),
+    ] {
+        let report = validate_bytes(&with_sole_mode(attr));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/fraction:"), "{label}: {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+    }
+
+    // Opaque non-XML-typed target with case-variant TargetMode="external" must not be XML-classified.
+    let mut opaque = Doc::minimal();
+    opaque.add_with_override("docProps/core.bin", "application/octet-stream", b"not xml <<<".to_vec());
+    let root_rels = rels_xml(&format!(
+        concat!(
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.bin" TargetMode="external"/>"#,
+        ),
+        REL_CORE_PROPS = REL_CORE_PROPS,
+    ));
+    opaque.set("_rels/.rels", root_rels);
+    let opaque_report = validate(&opaque);
+    assert_eq!(opaque_report.verdict, Verdict::Incomplete, "{opaque_report:?}");
+    assert!(!has(&opaque_report, "XML-MALFORMED"), "{:?}", opaque_report.findings);
+    assert!(!has(&opaque_report, "COREPROP-TIMESTAMP"), "{:?}", opaque_report.findings);
+    assert!(!opaque_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{opaque_report:?}");
+}
+
+#[test]
+fn n2_f6_nested_unresolved_entity_defeats_timestamp_grading() {
+    let make_doctype_core = |modified_inner: &str| {
+        format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "dcterms:W3CDTF">]>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            modified_inner
+        )
+    };
+
+    // Unresolved general entity reference at any depth inside the active timestamp element must
+    // suppress structural grading (nested-child, overlong, or any other), retain the unresolved
+    // reference coverage note, withhold checks_run, and keep XML-DOCTYPE separate and unchanged.
+    for (label, inner) in [
+        ("depth-1 nested child entity", "<dc:title>&t;</dc:title>".to_string()),
+        ("depth-2 nested child entity", "<dc:title><dc:subject>&t;</dc:subject></dc:title>".to_string()),
+        ("depth-2 after empty sibling", "<dc:title><dc:subject/>&t;</dc:title>".to_string()),
+        ("300 digits + depth-1 child entity", format!("{}<dc:title>&t;</dc:title>", "1".repeat(300))),
+        ("depth-1 child entity + 300 digits", format!("<dc:title>&t;</dc:title>{}", "1".repeat(300))),
+        // Fix1 F6 controls must stay withheld:
+        ("entity alone", "&t;".to_string()),
+        ("entity + nested child", "&t;<dc:title/>".to_string()),
+        ("nested child + entity", "<dc:title/>&t;".to_string()),
+        ("entity + 257 digits", format!("&t;{}", "1".repeat(257))),
+        ("entity + 300 digits", format!("&t;{}", "1".repeat(300))),
+        ("300 digits + entity", format!("{}&t;", "1".repeat(300))),
+    ] {
+        let report = validate(&doc_with_core_xml(&make_doctype_core(&inner)));
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: must not emit COREPROP-TIMESTAMP: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: must withhold checks_run: {report:?}");
+        assert!(has(&report, "XML-DOCTYPE"), "{label}: independent DOCTYPE finding must remain: {:?}", report.findings);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unresolved entity")),
+            "{label}: expected unresolved-entity note, got {:?}",
+            report.coverage_notes
+        );
+    }
+
+    // Controls: nested children with no unresolved reference (empty child, resolved numeric char
+    // ref `&#50;`, or resolved predefined XML entity `&lt;`) must retain the Observed nested-child
+    // refusal alongside XML-DOCTYPE and NOT emit an unresolved-entity note.
+    for (label, inner) in [
+        ("empty nested child", "<dc:title/>"),
+        ("nested child with numeric char ref", "<dc:title>&#50;</dc:title>"),
+        ("nested child with predefined entity", "<dc:title>&lt;</dc:title>"),
+    ] {
+        let report = validate(&doc_with_core_xml(&make_doctype_core(inner)));
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/nested-child:"), "{label}: {:?}", f.message);
+        assert!(has(&report, "XML-DOCTYPE"), "{label}: independent DOCTYPE finding must remain: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: DOCTYPE subset still withholds checks_run");
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("unresolved entity")),
+            "{label}: resolved reference must not report unresolved entity: {:?}",
+            report.coverage_notes
+        );
+    }
+}

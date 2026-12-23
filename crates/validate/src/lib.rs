@@ -13713,4 +13713,55 @@ mod round8_fallback_contributor_tests {
         assert_eq!(g1_empty.budget(), "depth");
         assert_eq!(g1_paired.budget(), "depth");
     }
+
+    /// N2/F6: `parse_coreprops_timestamps` must flag `unresolved_entity` for any non-predefined
+    /// general entity reference inside the active timestamp at any child nesting depth while
+    /// keeping `value`, `byte_len`, and `truncated` strictly restricted to direct text.
+    #[test]
+    fn parse_coreprops_timestamps_tracks_nested_unresolved_entity_without_widening_byte_count() {
+        let wrap = |inner: &str| {
+            format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "dcterms:W3CDTF">]>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                    r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#,
+                    r#"</cp:coreProperties>"#,
+                ),
+                inner
+            )
+        };
+
+        for inner in [
+            "<dc:title>&t;</dc:title>".to_string(),
+            "<dc:title><dc:subject>&t;</dc:subject></dc:title>".to_string(),
+            format!("abc<dc:title>{}&lt;&#50;&t;</dc:title>de", "9".repeat(300)),
+        ] {
+            let xml = wrap(&inner);
+            let mut guard = scan::ParseGuard::new(1000, 32);
+            let (ts, _) = scan::parse_coreprops_timestamps(&xml, 16, &mut guard).expect("well-formed");
+            assert_eq!(ts.len(), 1);
+            assert!(ts[0].has_child, "{inner}");
+            assert!(ts[0].unresolved_entity, "{inner}");
+            let expected_direct = if inner.starts_with("abc") { "abcde" } else { "" };
+            assert_eq!(ts[0].value, expected_direct, "child text must not leak into direct capture: {inner}");
+            assert_eq!(ts[0].byte_len, expected_direct.len(), "child text must not widen byte_len: {inner}");
+            assert!(!ts[0].truncated, "child text must not trigger truncation: {inner}");
+        }
+
+        // Control: resolved references inside a nested child do not set unresolved_entity and do
+        // not widen direct byte_len.
+        let xml = wrap(&format!("abc<dc:title>{}&lt;&#50;</dc:title>de", "9".repeat(300)));
+        let mut guard = scan::ParseGuard::new(1000, 32);
+        let (ts, _) = scan::parse_coreprops_timestamps(&xml, 16, &mut guard).expect("well-formed");
+        assert_eq!(ts.len(), 1);
+        assert!(ts[0].has_child);
+        assert!(!ts[0].unresolved_entity);
+        assert_eq!(ts[0].value, "abcde");
+        assert_eq!(ts[0].byte_len, 5);
+        assert!(!ts[0].truncated);
+    }
 }

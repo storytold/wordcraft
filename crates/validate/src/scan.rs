@@ -6432,7 +6432,7 @@ pub(crate) struct CoreTimestamp {
     pub overflow_all_ascii_digits: bool,
     /// True if the element contained a nested child element (`Start` or `Empty`).
     pub has_child: bool,
-    /// True if the element contained an unresolvable general entity reference.
+    /// True if the element contained an unresolvable general entity reference at any depth.
     pub unresolved_entity: bool,
 }
 
@@ -6869,6 +6869,8 @@ fn append_core_timestamp_bytes(active: &mut Option<CoreTimestamp>, child_depth: 
 
 /// Resolve and append a character or predefined XML entity reference inside an active core-property timestamp.
 /// Character references are validated everywhere in the document so illegal code points cannot claim completion.
+/// Unresolved general entity references are recorded at any nesting depth inside the active timestamp while text
+/// capture and byte counting remain restricted to direct text (`child_depth == 0`).
 fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: usize, e: &quick_xml::events::BytesRef<'_>) -> Option<()> {
     match e.resolve_char_ref() {
         Ok(Some(ch)) => {
@@ -6881,14 +6883,19 @@ fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: us
             }
         }
         Ok(None) => {
-            if let Some(ts) = active.as_mut().filter(|_| child_depth == 0) {
-                match e.as_ref() {
-                    b"lt" => append_bounded_timestamp(ts, "<"),
-                    b"gt" => append_bounded_timestamp(ts, ">"),
-                    b"amp" => append_bounded_timestamp(ts, "&"),
-                    b"quot" => append_bounded_timestamp(ts, "\""),
-                    b"apos" => append_bounded_timestamp(ts, "'"),
-                    _ => ts.unresolved_entity = true,
+            if let Some(ts) = active.as_mut() {
+                let predefined = match e.as_ref() {
+                    b"lt" => Some("<"),
+                    b"gt" => Some(">"),
+                    b"amp" => Some("&"),
+                    b"quot" => Some("\""),
+                    b"apos" => Some("'"),
+                    _ => None,
+                };
+                match predefined {
+                    Some(text) if child_depth == 0 => append_bounded_timestamp(ts, text),
+                    Some(_) => {}
+                    None => ts.unresolved_entity = true,
                 }
             }
         }

@@ -252,14 +252,15 @@ impl RelationKind {
     }
 }
 
-/// Explicit or defaulted `TargetMode` on an OPC `<Relationship>` element (ECMA-376 Part 2 §9.3).
+/// Explicit or defaulted `TargetMode` on an OPC `<Relationship>` element (ECMA-376 Part 2 §9.3,
+/// Annex D.4 `ST_TargetMode`: exact case-sensitive spellings `Internal` and `External`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetMode {
-    /// Omitted `TargetMode` or explicit `TargetMode="Internal"`.
+    /// Omitted `TargetMode` or exact `TargetMode="Internal"`.
     Internal,
-    /// Explicit `TargetMode="External"` (case-insensitive).
+    /// Exact `TargetMode="External"`.
     External,
-    /// Present `TargetMode` attribute with an unrecognized or empty value.
+    /// Present `TargetMode` attribute with any other spelling (empty, case variant, or unrecognized).
     Invalid,
 }
 
@@ -2841,12 +2842,15 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let target_mode = match attr_plain(e, b"TargetMode").as_deref() {
+    let raw_target_mode = attr_plain(e, b"TargetMode");
+    let target_mode = match raw_target_mode.as_deref() {
         None | Some("Internal") => TargetMode::Internal,
-        Some(m) if m.eq_ignore_ascii_case("External") => TargetMode::External,
+        Some("External") => TargetMode::External,
         Some(_) => TargetMode::Invalid,
     };
-    let external = target_mode == TargetMode::External;
+    // Preserve the legacy case-insensitive external Boolean for unrelated callers while keeping
+    // `target_mode` strictly aligned with ECMA-376 `ST_TargetMode`.
+    let external = raw_target_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let (target_abs, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
         Some((abs, spelled)) => (Some(abs), Some(spelled)),
         None => (None, None),

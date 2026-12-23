@@ -785,10 +785,12 @@ and unit-qualified coordinate measures are preserved.
   owners (`roots_ambiguous`); case-colliding `_rels/.rels` or target entries resolve to
   `Ambiguous` rather than picking by ZIP order (and package-level `main_ambiguous` and
   `entry_point_profile` both aggregate across all case-colliding `_rels/.rels` entries so
-  profile-gate and competing-root decisions are ZIP-order-independent); an unrecognized or
-  explicitly empty `TargetMode` on a package core-properties relationship resolves to `Unknown`
-  (withholding the grade and marking `Incomplete`; omitted `TargetMode` and explicit
-  `TargetMode="Internal"` remain usable); malformed `_rels/.rels`, incomplete package relationship inventories
+  profile-gate and competing-root decisions are ZIP-order-independent); any `TargetMode` other than
+  omitted, exact `TargetMode="Internal"`, or exact `TargetMode="External"` on a package
+  core-properties relationship (including empty values and case variants such as `external`,
+  `EXTERNAL`, or `internal`) resolves to `Unknown` (withholding the grade and marking `Incomplete`;
+  omitted `TargetMode` and exact `TargetMode="Internal"` remain usable, while exact
+  `TargetMode="External"` legitimately marks a non-internal edge); malformed `_rels/.rels`, incomplete package relationship inventories
   (`!inventory_complete`, such as a dropped `<Relationship>` missing `Id`), and malformed core
   XML (including `]]>` in character data, misplaced or malformed XML declarations, illegal PIs
   or comments, illegal XML characters/char refs, and malformed/duplicate/unresolved attributes)
@@ -798,10 +800,11 @@ and unit-qualified coordinate measures are preserved.
   `cp:coreProperties` carrying `xsi:type` resolved to `{http://purl.org/dc/terms/}W3CDTF`. Element
   text is read verbatim without trimming or whitespace normalisation. Out-of-scope carriers
   (`cp:lastPrinted`, untyped `dcterms:modified`, non-`W3CDTF` `xsi:type`, `w:date`, `vt:filetime`,
-  `dateUtc`) are skipped silently. Unresolved general entity references take precedence for this
-  rule on both carriers (no `nested-child` or `overlong` structural Error is emitted from text
-  that could not be resolved; independent DOCTYPE findings remain separate and completion is
-  withheld). On `dcterms:modified`, nested child elements (`[G83–85]`) and capture-truncated
+  `dateUtc`) are skipped silently. Unresolved general entity references anywhere inside an active
+  timestamp element (in direct text or at any nested-child depth, without widening direct-text byte
+  counting into children) take precedence for this rule on both carriers (no `nested-child`,
+  `overlong`, or other structural Error is emitted for that timestamp; independent DOCTYPE findings
+  remain separate and completion is withheld). On `dcterms:modified`, nested child elements (`[G83–85]`) and capture-truncated
   values matching one of the two measured over-length shapes (`[G82]`: 300 ASCII digits; `[G86]`:
   canonical UTC prefix + 260 trailing ASCII digits, identified from bounded streaming facts) emit
   `Observed` `nested-child` / `overlong` Errors. Any other value lost to the scanner's 256-byte
