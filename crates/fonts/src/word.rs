@@ -296,15 +296,20 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
 /// 1.7 em), so a form would lay out differently on each computer. The two values are tuned against
 /// measurements of a proprietary word processor's output of one of our own documents.
 pub fn check_box_font_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
-    // The font's English and Japanese names. Japanese documents use the second.
+    // The font's English and Japanese names. Japanese documents use the second. A charset name
+    // (`MS Gothic Cyr`) stands for the font itself.
     const NAMES: [&str; 2] = ["MS Gothic", "ＭＳ ゴシック"];
-    if !NAMES.iter().any(|name| family.trim().eq_ignore_ascii_case(name)) {
+    let family = family.trim();
+    let base = charset_base_family(family);
+    if !NAMES.iter().any(|name| base.eq_ignore_ascii_case(name)) {
         return None;
     }
-    // A document can embed another face under either name (the font table's alternate can map one
-    // to the other): one that isn't one em tall keeps its line.
+    // Another face can have the run's name or either of these (the font table's alternate can map
+    // one to the other), embedded in the document or installed: one that isn't one em tall keeps
+    // its line.
     let face = &resolved.face;
-    (!NAMES.iter().any(|name| face.named(name)) || one_em(line_metrics(face), face.upem)).then_some((1.01, 0.29))
+    let named = face.named(family) || NAMES.iter().any(|name| face.named(name));
+    (!named || one_em(line_metrics(face), face.upem)).then_some((1.01, 0.29))
 }
 
 /// Is a line's (ascent, descent) one `upem` em tall?
@@ -1166,6 +1171,10 @@ mod tests {
         assert_eq!(check_box_font_line("MS Gothic", &embedded), None);
         // By the Japanese name too, when a font table alternate maps it to the embedded face.
         assert_eq!(check_box_font_line("ＭＳ ゴシック", &embedded), None);
+        // And a face embedded under a charset name, which has no other of the font's names.
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "MS Gothic Cyr".to_owned())]), 1);
+        let embedded = resolve_with_db(&db, "MS Gothic Cyr", false, false);
+        assert_eq!(check_box_font_line("MS Gothic Cyr", &embedded), None);
     }
 
     #[test]

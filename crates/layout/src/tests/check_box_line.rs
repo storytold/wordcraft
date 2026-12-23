@@ -128,12 +128,15 @@ fn east_asian_text_in_the_boxs_own_font_shares_its_line() {
 }
 
 #[test]
-fn the_boxs_font_has_the_same_line_by_its_japanese_name() {
+fn the_boxs_font_has_the_same_line_by_its_other_names() {
     crate::test_fonts();
     let height = |db: &FontDb, font: &str| first_line(db, &Paragraph::with_text("☐", chars(font))).height;
     let want = height(&with_ms_gothic("MS Gothic"), "MS Gothic");
-    for (db, case) in [(with_ms_gothic("ＭＳ ゴシック"), "installed"), (FontDb::test_fonts(), "missing")] {
-        let got = height(&db, "ＭＳ ゴシック");
-        assert!((got - want).abs() < 0.01, "{case}: a line of {got} pt, {want} pt by the English name");
+    // Its Japanese name, and a charset name, which stands for the font itself.
+    for (font, installed) in [("ＭＳ ゴシック", "ＭＳ ゴシック"), ("MS Gothic Cyr", "MS Gothic")] {
+        for (db, case) in [(with_ms_gothic(installed), "installed"), (FontDb::test_fonts(), "missing")] {
+            let got = height(&db, font);
+            assert!((got - want).abs() < 0.01, "{font}, {case}: a line of {got} pt, {want} pt as MS Gothic");
+        }
     }
 }
