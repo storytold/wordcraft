@@ -345,6 +345,23 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
         }
         let mut committed = false;
         let mut save = |e: &mut Editor, name: String, source: String| -> Result<(), String> {
+            let mut read = json!({});
+            if let Some(plugin) = &e.plugin {
+                read["plugin"] = json!(plugin);
+            }
+            let current = app
+                .session
+                .run("developer.modules", &read)
+                .map_err(|err| err.to_string())?
+                .get("modules")
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find(|m| m.get("name").and_then(Value::as_str) == Some(name.as_str())))
+                .and_then(|m| m.get("source").and_then(Value::as_str))
+                .map(str::to_string);
+            let baseline = e.modules.iter().find(|(n, _, _)| n == &name).map(|(_, _, src)| src.clone());
+            if current != baseline {
+                return Err(format!("module {name} changed outside this editor; reopen or reload it before saving"));
+            }
             let mut params = json!({"name": name, "source": source});
             if let Some(plugin) = &e.plugin {
                 params["plugin"] = json!(plugin);

@@ -479,6 +479,10 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"recording": true}));
     }
     let Some((_, steps)) = s.recording.clone() else { return Ok(json!({"recording": false})) };
+    if wordcraft_plugin::macro_plugins().is_empty() {
+        s.recording = None;
+        return Ok(json!({"recording": false, "cancelled": true}));
+    }
     let steps: Vec<Value> =
         steps.into_iter().filter(|(id, _)| !id.starts_with("developer.")).map(|(id, p)| json!({"command": id, "params": p})).collect();
     let (plugin, _) = macro_plugin(v)?;

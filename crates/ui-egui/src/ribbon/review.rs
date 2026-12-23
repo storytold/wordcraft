@@ -195,7 +195,7 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
 /// Developer › Controls: content controls.
 pub(super) fn developer(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     // VBA macros, once an add-in that runs them (craft-vba) is loaded.
-    if crate::dialogs_developer::visible() {
+    if crate::dialogs_developer::visible() || app.session.recording.is_some() {
         let recording = app.session.recording.is_some();
         row.group(RibbonGroup::new("Code", tl!("Code").to_string(), crate::icons::spec("macros")), |ui| {
             ui.horizontal(|ui| {
