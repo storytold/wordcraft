@@ -154,7 +154,16 @@ pub fn start() {
                                 HostRequest::Close => wordcraft_web::live::Event::Close,
                             })
                         }));
-                        LiveShell { io: live_io::LiveIo::new(events), live: None, config, started: false, unsent, retained, refused }
+                        LiveShell {
+                            io: live_io::LiveIo::new(events),
+                            live: None,
+                            config,
+                            started: false,
+                            unsent,
+                            retained,
+                            refused,
+                            pending_save: false,
+                        }
                     });
                     // Pasted pictures wait apart from dropped files; the app inserts one only when the page is the edit target (#1349).
                     app.autosave = false;
@@ -245,6 +254,8 @@ struct LiveShell {
     retained: Rc<Cell<bool>>,
     /// The room refused the local edit: the dirty document holds work nobody else has.
     refused: Rc<Cell<bool>>,
+    /// A Save arrived while the live configuration was still pending.
+    pending_save: bool,
 }
 
 impl LiveShell {
@@ -266,7 +277,7 @@ impl LiveShell {
         }
     }
 
-    fn run(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
+    fn run(&mut self, app: &mut WordApp, mut events: Vec<wordcraft_web::live::Event>) {
         use wordcraft_web::live::{Config, Event, Live, Phase};
         let now = js_sys::Date::now().max(0.0) as u64;
         if self.live.is_none() {
@@ -279,8 +290,16 @@ impl LiveShell {
                     self.config = Config::from_json(m.get("config").unwrap_or(&serde_json::Value::Null));
                 }
             }
+            if events.iter().any(|e| matches!(e, Event::Save)) {
+                self.pending_save = true;
+            }
             match &self.config {
-                Ok(c) => self.live = Some(Live::new(c.clone())),
+                Ok(c) => {
+                    self.live = Some(Live::new(c.clone()));
+                    if std::mem::take(&mut self.pending_save) {
+                        events.push(Event::Save);
+                    }
+                }
                 Err(e) => {
                     if !self.started {
                         self.started = true;

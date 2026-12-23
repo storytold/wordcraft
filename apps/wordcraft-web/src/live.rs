@@ -497,6 +497,8 @@ pub struct Live {
     transport_unsent: bool,
     /// Revision acknowledged by a save while transport frames were still buffered.
     saved_rev: Option<u64>,
+    /// Room and document that started the seed fetch, to reject a stale response.
+    fetch_origin: Option<(String, u64)>,
     loaded: bool,
     /// The reason in a permission-denied message, for the close that follows it.
     denied: Option<String>,
@@ -531,6 +533,7 @@ impl Live {
             save_rev: None,
             transport_unsent: false,
             saved_rev: None,
+            fetch_origin: None,
             loaded: false,
             denied: None,
             close_warned: false,
@@ -569,7 +572,7 @@ impl Live {
             return self.fail(s, &e);
         }
         if self.cfg.seed {
-            self.fetch();
+            self.fetch(s);
         } else {
             self.phase = Phase::Waiting;
             self.connect();
@@ -1010,7 +1013,7 @@ impl Live {
         } else if !self.seeding && seed && !seeded && self.phase == Phase::Waiting {
             // We hold the seed lease after all: load the file into this connection.
             self.welcomed = true;
-            self.fetch();
+            self.fetch(s);
         }
         self.welcomed = true;
         if seeded && self.seeding {
@@ -1043,6 +1046,10 @@ impl Live {
             // The file in Nextcloud has every shared edit; a refused room's local-only edits
             // are not there, so keep the document dirty.
             s.dirty = false;
+        } else if modified {
+            // The room reports shared/modified state (including on initial join): reflect it in
+            // the document's dirty state, protected by queued/refused work above.
+            s.dirty = true;
         }
         if self.modified != Some(modified) {
             self.modified = Some(modified);
@@ -1088,7 +1095,8 @@ impl Live {
 
     // ------------------------------------------------------------------------------ seeding
 
-    fn fetch(&mut self) {
+    fn fetch(&mut self, s: &Session) {
+        self.fetch_origin = s.active_room().map(|r| (r.room.clone(), s.document_id()));
         self.phase = Phase::Fetching;
         self.out.push(Action::Fetch { url: self.cfg.file.clone(), token: self.cfg.token.clone() });
     }
@@ -1096,6 +1104,14 @@ impl Live {
     /// The file arrived: it becomes the document and seeds the room (`collab.share`).
     fn file(&mut self, s: &mut Session, r: Result<Vec<u8>, String>) {
         if self.phase != Phase::Fetching {
+            return;
+        }
+        let Some((room, doc)) = self.fetch_origin.take() else {
+            self.phase = Phase::Closed;
+            return;
+        };
+        if s.document_id() != doc || s.active_room().is_none_or(|r| r.room != room) {
+            self.phase = Phase::Closed;
             return;
         }
         let opened = r.and_then(|bytes| {
@@ -1149,7 +1165,7 @@ impl Live {
                 self.prepare_at = None;
                 self.prepare_attempts = 0;
                 self.disconnect(1000, "reseed");
-                self.fetch();
+                self.fetch(s);
             }
             Ok(_) => {
                 // Someone else has the lease or seeded the room: this client needs no retry.

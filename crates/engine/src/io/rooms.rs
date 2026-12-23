@@ -172,7 +172,9 @@ fn drop_lease_inner(dir: &Path, name: &str, owner: u64) -> bool {
 pub fn read_leased(dir: &Path, name: &str, lease: u64, ttl_ms: u64) -> Option<String> {
     with_lock(dir, name, || {
         let text = read(dir, name);
-        if let Err(e) = renew_lease_locked(dir, name, lease, ttl_ms) {
+        if text.is_some()
+            && let Err(e) = renew_lease_locked(dir, name, lease, ttl_ms)
+        {
             log::warn!("recovery: could not renew the restoration lease for {name}: {e}");
         }
         text
