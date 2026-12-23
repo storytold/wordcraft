@@ -945,13 +945,13 @@ impl Live {
             }
             "save" => self.save_request(s, v),
             "saved" => {
-                let save_req = self.save_rev.take();
-                let had_save_req = save_req.is_some();
-                let newer = save_req.is_some_and(|r| s.rev() != r);
                 let Some(server_modified) = modified_field("modified") else {
                     log::warn!("craft-live: ignored a saved message with a non-Boolean `modified`");
                     return;
                 };
+                let save_req = self.save_rev.take();
+                let had_save_req = save_req.is_some();
+                let newer = save_req.is_some_and(|r| s.rev() != r);
                 let queued_document = self.queue.iter().any(|b| matches!(Frame::decode(b), Some(Frame::Update(_))));
                 let kept = self.document_unsent || queued_document || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some()));
                 let modified = server_modified || newer;

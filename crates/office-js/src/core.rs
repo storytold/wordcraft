@@ -298,7 +298,12 @@ impl Ctx {
     /// Queues setting a property; the new value is known at once.
     pub fn set(&mut self, path: &[Json], prop: &str, value: Json) {
         let k = key(path);
-        let old = self.baseline.get(&(k.clone(), prop.to_string())).cloned().unwrap_or_else(|| self.cache.get(&k).and_then(|m| m.get(prop)).cloned());
+        let kp = (k.clone(), prop.to_string());
+        let old = if self.set_at.contains_key(&kp) {
+            self.cache.get(&k).and_then(|m| m.get(prop)).cloned()
+        } else {
+            self.baseline.get(&kp).cloned().unwrap_or_else(|| self.cache.get(&k).and_then(|m| m.get(prop)).cloned())
+        };
         let stamp = self.stamp + 1;
         let mut action = json!({"op": "set", "path": path, "prop": prop, "value": value.clone(), "__stamp": stamp});
         if let Some(old) = old {
@@ -1012,5 +1017,19 @@ mod tests {
         assert!(c.apply(first, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn an_earlier_successful_write_is_the_rollback_baseline_for_a_later_rejection() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.keep_items(&at, &json!({"bold": false}).as_object().unwrap().clone(), None, 1);
+        c.set(&at, "bold", json!(true));
+        let (_, first) = c.take();
+        c.set(&at, "bold", json!(false));
+        let (_, second) = c.take();
+        c.apply(first, &json!({"results": []})).unwrap();
+        assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "the confirmed first write survives");
     }
 }

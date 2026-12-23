@@ -127,7 +127,7 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
     }
     if let Edit::Split { at: split_at, at_off, new } = edit {
         if pos.path == *split_at {
-            if pos.off >= *at_off {
+            if pos.off > *at_off || (at_end && pos.off == *at_off) {
                 pos.path = new.clone();
                 pos.off = pos.off.saturating_sub(*at_off);
             }

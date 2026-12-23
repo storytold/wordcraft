@@ -290,9 +290,23 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
         return Err(format!("{}: {e}", target.display()));
     }
     let _ = std::fs::remove_dir_all(&discard);
+    // Until the UI commits the install decision, restart discovery must not register this
+    // candidate as a live add-in.
+    if let Err(e) = std::fs::write(target.join(PENDING_CONSENT), b"") {
+        let _ = std::fs::remove_dir_all(&target);
+        return Err(format!("{}: {e}", target.display()));
+    }
     // The version it replaces stays beside it until the new one loads: `settle_update` clears it
     // when the load worked and puts it back when it did not (#8297).
     Ok(target)
+}
+
+/// Marker inside a freshly unpacked candidate until the UI commits the install decision.
+pub const PENDING_CONSENT: &str = ".pending-consent";
+
+/// Removes the pending-consent marker after the UI commits loading the candidate.
+pub fn clear_pending_consent(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(PENDING_CONSENT));
 }
 
 /// The `.replaced-<id>-<pid>` backup for `id`, matching the complete plugin id and any process.

@@ -310,7 +310,6 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
     }
     e.text = e.modules.get(e.current).map(|(_, _, s)| s.clone()).unwrap_or_default();
     e.document = Some(app.session.document_id());
-    e.plugin = plugin.map(str::to_string);
     e
 }
 

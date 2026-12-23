@@ -297,6 +297,7 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
     }
     let mut open = true;
     let mut action = Action::None;
+    let keyboard = app.dialog_host.open_dialogs().is_empty();
     let title = d.title();
     let id = egui::Id::unique(("plugin-dialog", &d.plugin));
     let window = egui::Window::new(RichText::new(title)).id(id).collapsible(false).resizable(false);
@@ -305,7 +306,7 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
     let shown = crate::office_dialog::place_dialog(ctx, id, window).open(&mut open).show(ctx, |ui| {
         ui.set_min_width(if wide { 640.0 } else { 380.0 });
         ui.set_max_width(if wide { 760.0 } else { 560.0 });
-        action = body(ui, &mut d);
+        action = body(ui, &mut d, keyboard);
     });
     if let Some(shown) = &shown {
         crate::office_dialog::count_dialog_frame(ctx, id);
@@ -358,7 +359,7 @@ fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
 }
 
 /// The dialog's content and buttons.
-fn body(ui: &mut Ui, d: &mut PluginDialog) -> Action {
+fn body(ui: &mut Ui, d: &mut PluginDialog, keyboard: bool) -> Action {
     let t = Tokens::get(ui.ctx());
     let mut action = Action::None;
     // The Colors dialog and the file picker are on the framework's host now: any overlay that
@@ -416,7 +417,7 @@ fn body(ui: &mut Ui, d: &mut PluginDialog) -> Action {
             }
         });
     });
-    if !colors_open {
+    if keyboard && !colors_open {
         cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
         // Enter is OK, except in a multi-line text or with nothing to run yet.
         ok |= !in_multiline && d.ok_enabled() && ui.input(|i| i.key_pressed(egui::Key::Enter));

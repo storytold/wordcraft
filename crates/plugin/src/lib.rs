@@ -1377,6 +1377,7 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             // An install interrupted between staging and its swap leaves `.installing-…` or
             // `.replaced-…` beside the plugins; they are not for normal autoload to register.
             .filter(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".installing-") || n.starts_with(".replaced-")))
+            .filter(|p| !p.join(crate::install::PENDING_CONSENT).exists())
             .collect();
         dirs.sort();
         out.extend(dirs);

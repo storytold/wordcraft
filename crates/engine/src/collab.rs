@@ -794,6 +794,12 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             Ok(Some(update)) => {
                 did += 1;
                 send_update(&r, &update);
+                if undo {
+                    if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
+                        apply_refreshed(s, &mut r, out, false);
+                    }
+                    s.retire_checkpoint_after_shared_undo(1);
+                }
                 if undo && s.formatting_redo_available() {
                     r.redo_shared_first = true;
                 }
@@ -816,9 +822,6 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             Ok(Some(out)) => apply_refreshed(s, &mut r, out, false),
             Ok(None) => {}
             Err(e) => result = Err(e),
-        }
-        if undo && did > local_did {
-            s.retire_checkpoint_after_shared_undo(did - local_did);
         }
     }
     r.pinned = None;
@@ -1203,7 +1206,7 @@ impl Session {
         let Some(dir) = self.collab.recovery_dir.clone() else { return };
         // An encrypted room's full state is not written in the clear: recovery would make a
         // readable copy of the document the user protected (#8297).
-        if self.collab.room.as_ref().is_some_and(|r| r.key.is_some() || r.refused.is_some()) {
+        if self.collab.room.as_ref().is_some_and(|r| r.key.is_some() || r.refused.is_some() || r.view_only) {
             // An encrypted room is never written in the clear; a refused room's local-only,
             // size-rejected state must not seed recovery either (#8297).
             return;

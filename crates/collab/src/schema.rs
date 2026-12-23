@@ -326,7 +326,11 @@ fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F) -> bool 
                     let XmlOut::Text(t) = c else { continue };
                     for d in t.diff(txn, YChange::identity) {
                         match d.insert {
-                            Out::Any(Any::String(s)) if s.contains(OBJ) => return true,
+                            Out::Any(Any::String(s)) => {
+                                if s.contains(OBJ) {
+                                    return true;
+                                }
+                            }
                             Out::Any(other) if from_json::<InlineObject>(to_json(&other)).is_none() => return true,
                             _ => {}
                         }

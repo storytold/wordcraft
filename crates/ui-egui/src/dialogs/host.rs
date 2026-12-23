@@ -113,6 +113,11 @@ pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) -> Result<(), String> 
             app.status(e.clone());
             return Err(e);
         }
+        if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
+            let e = "a Visual Basic editor with unsaved drafts belongs to another document; switch to that document to save or close it".to_string();
+            app.status(e.clone());
+            return Err(e);
+        }
     }
     // A pending join confirmation belonged to the dialog being dropped; a later join must ask
     // again (#8297).

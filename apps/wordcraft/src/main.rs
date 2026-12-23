@@ -392,9 +392,12 @@ fn split_args(
     // not a folder for `--plugin` (#8297).
     let mut ended = false;
     let mut expects_control_value = false;
+    let mut expects_plugin_folder = false;
     for (i, a) in raw.enumerate() {
         let control_value = expects_control_value;
+        let plugin_folder = expects_plugin_folder;
         expects_control_value = false;
+        expects_plugin_folder = false;
         match a.into_string() {
             Ok(a) if control_value => {
                 // The operand of --control/--control-token/--control-token-file, even when it
@@ -405,14 +408,20 @@ fn split_args(
                 expects_control_value = true;
                 args.push(a);
             }
-            Ok(a) if !ended && a != "--" && a.starts_with('-') && args.last().is_some_and(|p| p == "--plugin") => {
+            Ok(a) if plugin_folder && !ended && a == "--" => {
+                // A separator is not a plugin folder: keep it for the option parser.
+                ended = true;
+                args.push(a);
+            }
+            Ok(a) if plugin_folder && !ended && a.starts_with('-') => {
                 return Err((i + 1, format!("--plugin needs a folder, not {a}"), false));
             }
-            Ok(a) if !ended && args.last().is_some_and(|p| p == "--plugin") => {
-                // Keep Unicode and non-Unicode plugin folders in one ordered list, so loading
-                // order does not depend on whether a path was text (#8297).
-                args.pop();
+            Ok(a) if plugin_folder && !ended => {
                 plugins.push(a.into());
+            }
+            Ok(a) if !ended && a == "--plugin" => {
+                expects_plugin_folder = true;
+                args.push(a);
             }
             Ok(a) => {
                 ended |= a == "--";
@@ -421,10 +430,7 @@ fn split_args(
             Err(a) if control_value => {
                 return Err((i + 1, a.to_string_lossy().into_owned(), true));
             }
-            // The folder `--plugin` names: kept as one, and the flag goes too, so it doesn't
-            // take the next argument instead.
-            Err(a) if !ended && args.last().is_some_and(|p| p == "--plugin") => {
-                args.pop();
+            Err(a) if plugin_folder && !ended => {
                 plugins.push(a.into());
             }
             Err(a) => files.push(a.into()),

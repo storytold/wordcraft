@@ -949,6 +949,7 @@ fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileSta
     write_checked_source(path, bytes, unchanged, None)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_checked_source(
     path: &std::path::Path,
     bytes: &[u8],
