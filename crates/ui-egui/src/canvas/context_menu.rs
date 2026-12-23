@@ -49,12 +49,16 @@ fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Option<Pos> {
         return None;
     }
     let at = super::pos_from_screen(app, p)?;
-    // The selection's end is also where the next word starts (a double-click takes the space after
-    // a word): a point on the end is for the selected text before it, so step back one character.
+    // The selection's end is also where the next word starts (a double-click takes the spaces after
+    // a word): a point on the end is for the selected text before it, so step back one character
+    // and then over the spaces before that, to the end of the word, but not out of the selection.
     if at == to
-        && let Some(prev) = app.session.doc.para_at(&at).and_then(|para| para.text.get(..at.off)).and_then(|before| before.char_indices().next_back())
+        && let Some(before) = app.session.doc.para_at(&at).and_then(|para| para.text.get(..at.off))
+        && let Some((prev, _)) = before.char_indices().next_back()
     {
-        return Some(Pos { off: prev.0, ..at });
+        let floor = if from.story == at.story && from.path == at.path { from.off } else { 0 };
+        let end = if before.get(prev..) == Some(" ") { before.get(..prev).unwrap_or("").trim_end_matches(' ').len().max(floor) } else { prev };
+        return Some(Pos { off: end, ..at });
     }
     Some(at)
 }
@@ -196,10 +200,17 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         for sgt in sugg {
             if MenuItem::new(sgt.clone()).show(ui).ran {
                 // The command changes the issue at the caret.
-                if let Some(at) = app.canvas.context_click.clone() {
-                    app.session.set_selection(wordcraft_engine::Selection::caret(at));
+                let before = app.session.sel.clone();
+                let moved = app
+                    .canvas
+                    .context_click
+                    .clone()
+                    .inspect(|at| app.session.set_selection(wordcraft_engine::Selection::caret(at.clone())))
+                    .is_some();
+                // A refused edit leaves the selection as the menu found it.
+                if app.run("review.applySuggestion", json!({"text": sgt})).is_err() && moved {
+                    app.session.set_selection(before);
                 }
-                let _ = app.run("review.applySuggestion", json!({"text": sgt}));
                 refocus_canvas(app, ui);
             }
         }
@@ -228,8 +239,12 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
                     let at = app.canvas.context_click.as_ref().unwrap_or(&app.session.sel.focus);
                     if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session, at) {
+                        let before = app.session.sel.clone();
                         app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });
-                        let _ = app.run("text.insert", json!({"text": w, "raw": true}));
+                        // A refused edit leaves the selection as the menu found it.
+                        if app.run("text.insert", json!({"text": w, "raw": true})).is_err() {
+                            app.session.set_selection(before);
+                        }
                         refocus_canvas(app, ui);
                     }
                 }

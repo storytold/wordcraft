@@ -1468,6 +1468,36 @@ fn the_right_half_of_a_double_clicked_trailing_space_is_for_the_selected_word() 
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine big dog.");
 }
 
+/// A double-click selects every space after the word: the right half of the last of two spaces is
+/// still for the selected word.
+#[test]
+fn the_right_half_of_two_selected_trailing_spaces_is_for_the_selected_word() {
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A good  big dog.")), Default::default());
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    let word = caret_point(&mut h, &Pos::body(0, 4));
+    double_click_at(&mut h, word);
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 8), "the selection ends at the next word");
+    let end = caret_point(&mut h, &Pos::body(0, 8));
+    right_click(&mut h, end - egui::vec2(3.0, 0.0));
+    pick(&mut h, &["Synonyms", "fine"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine  big dog.");
+}
+
+/// A suggestion the engine refuses (a read-only document) leaves the selection as it was.
+#[test]
+fn a_refused_suggestion_keeps_the_selection() {
+    let mut h = text_window("The helo and wrld there.");
+    let sel = wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) };
+    h.state_mut().session.set_selection(sel.clone());
+    steps(&mut h, 2);
+    let at = caret_point(&mut h, &Pos::body(0, 15));
+    right_click(&mut h, at);
+    h.state_mut().session.doc.settings.protection = Some("readOnly".into());
+    pick(&mut h, &["world"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "The helo and wrld there.", "the text is protected");
+    assert_eq!(h.state().session.sel, sel, "and the selection is as it was");
+}
+
 /// With just the caret in a cell, right-click › Delete › Delete Table removes the table, in
 /// one undo step (#1198: the menu offered only Delete Cells there).
 #[test]
