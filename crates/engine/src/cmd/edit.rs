@@ -617,44 +617,20 @@ fn after_char(hay: &str, i: usize) -> usize {
     hay.get(i..).and_then(|t| t.chars().next()).map_or(i + 1, |c| i + c.len_utf8())
 }
 
-/// Where the search goes on after a match: past it, or one character on when it is empty or part of a longer word.
-fn next_search_start(hay: &str, span: &std::ops::Range<usize>, part_of_longer: bool) -> usize {
-    if part_of_longer {
-        after_char(hay, span.start)
-    } else if span.is_empty() {
-        after_char(hay, span.end)
-    } else {
-        span.end
-    }
-}
-
-/// What the maqaf rule makes of a match.
-enum MaqafRule {
-    /// The match stands.
-    Keep,
-    /// The match ends beside a maqaf, but the pattern also matches up to this other end.
-    OtherEnd(std::ops::Range<usize>),
-    /// The match is part of a longer word.
-    Skip,
+/// Where the search goes on after a match: past it, or one character on when it is empty.
+fn next_search_start(hay: &str, span: &std::ops::Range<usize>) -> usize {
+    if span.is_empty() { after_char(hay, span.end) } else { span.end }
 }
 
 /// A match that must start a word may not follow a maqaf, nor may one that must end a word precede one.
-/// A start beside a maqaf rules out every match there; a bad end may have another end at the same start.
-/// `limit` is where the search range ends.
-fn maqaf_rule(hay: &str, span: &std::ops::Range<usize>, c: &find_pattern::Compiled, retry: Option<&mut EndRetry>, limit: usize) -> MaqafRule {
+fn maqaf_joined(hay: &str, span: &std::ops::Range<usize>, c: &find_pattern::Compiled) -> bool {
     let start_joined = c.word_start && hay.get(..span.start).is_some_and(|t| t.ends_with(find_pattern::MAQAF));
     let end_joined = c.word_end && hay.get(span.end..).is_some_and(|t| t.starts_with(find_pattern::MAQAF));
-    if !(start_joined || end_joined) || span.is_empty() {
-        return MaqafRule::Keep;
-    }
-    match retry.filter(|_| !start_joined).and_then(|r| r.find(hay, span.start, limit)) {
-        Some(other) => MaqafRule::OtherEnd(other),
-        None => MaqafRule::Skip,
-    }
+    !span.is_empty() && (start_joined || end_joined)
 }
 
 /// The range a replacement's group `n` stands for: group 0 is the match as taken, `span`, and the
-/// others are the first `own` groups of `caps` (the pattern's own, without [`EndRetry`]'s tail).
+/// others are the first `own` groups of `caps` (the pattern's own, without [`MaqafSearch`]'s tail).
 fn group_range(
     caps: &regex_automata::util::captures::Captures,
     n: usize,
@@ -668,40 +644,77 @@ fn group_range(
     }
 }
 
-/// The search pattern followed by the character after the match, which must not be a maqaf. It
-/// finds the other end of a match the maqaf rule rejected, such as `אב־גד` for `אב|אב־גד`.
-struct EndRetry {
-    re: regex_automata::meta::Regex,
-    caps: regex_automata::util::captures::Captures,
+/// The search pattern with the maqaf rule built in. From a match the rule rejects, one pass finds
+/// the next one it allows, such as `אב־גד` for `אב|אב־גד`. Asking again at each later character
+/// would scan the same text once for every rejected match.
+struct MaqafSearch {
+    /// The pattern, then, when a match must end a word, the character after it, which is no maqaf.
+    plain: regex_automata::meta::Regex,
+    /// When a match must start a word: the character before it, which is no maqaf, then `plain`.
+    headed: Option<regex_automata::meta::Regex>,
+    word_end: bool,
 }
 
-impl EndRetry {
-    /// None when the pattern is too large with the tail: a rejected match then counts as part of a longer word.
-    fn new(c: &find_pattern::Compiled, multi_line: bool) -> Option<Self> {
+impl MaqafSearch {
+    fn new(c: &find_pattern::Compiled, multi_line: bool) -> Result<Self, CmdError> {
         use regex_automata::{meta, util::syntax};
+        let not_maqaf = format!("[^{}]", find_pattern::MAQAF);
         // The tail's group has no name, which could clash with one in the query. It is the last group.
-        let pattern = format!("{}(?:([^{}])|\\z)", c.pattern, find_pattern::MAQAF);
-        let re = meta::Regex::builder()
-            .syntax(syntax::Config::new().case_insensitive(c.case_insensitive).multi_line(multi_line))
-            .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
-            .build(&pattern)
-            .ok()?;
-        let caps = re.create_captures();
-        Some(Self { re, caps })
+        let tail = if c.word_end { format!("(?:({not_maqaf})|\\z)") } else { String::new() };
+        let build = |pattern: String| {
+            meta::Regex::builder()
+                .syntax(syntax::Config::new().case_insensitive(c.case_insensitive).multi_line(multi_line))
+                // Twice the pattern's own limit, so the characters around it always fit.
+                .configure(meta::Config::new().nfa_size_limit(Some(2 << 20)))
+                .build(&pattern)
+                .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))
+        };
+        let plain = build(format!("{}{tail}", c.pattern))?;
+        let headed = c.word_start.then(|| build(format!("{not_maqaf}{}{tail}", c.pattern))).transpose()?;
+        Ok(Self { plain, headed, word_end: c.word_end })
     }
 
-    /// The match that starts at `start` and ends at or before `end` with a word edge not before a maqaf.
-    /// Its groups stay in `self.caps`.
-    fn find(&mut self, hay: &str, start: usize, end: usize) -> Option<std::ops::Range<usize>> {
+    /// The text [`Self::find`] reads for matches that end by `end`. The pattern's `\z` must stand for
+    /// the end of the text only, not let a match run one character past `end` to reach it.
+    fn text(hay: &str, end: usize) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        if end < hay.len() && after_char(hay, end) == hay.len() { Cow::Owned(format!("{hay}\0")) } else { Cow::Borrowed(hay) }
+    }
+
+    /// The first match the rule allows that starts at or after `from` and ends by `end`, with its
+    /// groups. `hay` is [`Self::text`] for `end`.
+    fn find(&self, hay: &str, from: usize, end: usize) -> Option<(std::ops::Range<usize>, regex_automata::util::captures::Captures)> {
+        use regex_automata::{Anchored, Input};
         // The character just past `end` is the one that must not be a maqaf.
-        let limit = hay.get(end..).and_then(|t| t.chars().next()).map_or(end, |c| end + c.len_utf8());
-        let input = regex_automata::Input::new(hay).range(start..limit).anchored(regex_automata::Anchored::Yes);
-        self.re.search_captures(&input, &mut self.caps);
-        let m = self.caps.get_match()?;
-        let last = self.re.group_info().group_len(regex_automata::PatternID::ZERO).checked_sub(1);
-        let tail = last.and_then(|i| self.caps.get_group(i));
-        let found = start..tail.map_or(m.end(), |g| g.start);
-        (found.end > start && found.end <= end).then_some(found)
+        let limit = if self.word_end && end < hay.len() { after_char(hay, end) } else { end };
+        let search = |re: &regex_automata::meta::Regex, start: usize, anchored: Anchored| {
+            let mut caps = re.create_captures();
+            re.search_captures(&Input::new(hay).range(start..limit).anchored(anchored), &mut caps);
+            caps.get_match().map(|m| (m.range(), caps))
+        };
+        let (m, caps) = match &self.headed {
+            None => search(&self.plain, from, Anchored::No)?,
+            Some(headed) => match hay.get(..from).and_then(|t| t.chars().next_back()) {
+                // The match starts after the one character `headed` reads first.
+                Some(before) => {
+                    let (m, caps) = search(headed, from - before.len_utf8(), Anchored::No)?;
+                    (after_char(hay, m.start)..m.end, caps)
+                }
+                // Nothing stands before the start of the text, so `headed` cannot match there.
+                None => match search(&self.plain, from, Anchored::Yes) {
+                    Some(found) => found,
+                    None => {
+                        let (m, caps) = search(headed, from, Anchored::No)?;
+                        (after_char(hay, m.start)..m.end, caps)
+                    }
+                },
+            },
+        };
+        // The tail's character is not part of the match.
+        let last = caps.group_info().group_len(regex_automata::PatternID::ZERO).checked_sub(1);
+        let tail = last.filter(|_| self.word_end).and_then(|i| caps.get_group(i));
+        let found = m.start..tail.map_or(m.end, |g| g.start);
+        Some((found, caps))
     }
 }
 
@@ -721,7 +734,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
         .build(&c.pattern)
         .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))?;
-    let mut end_retry = c.word_end.then(|| EndRetry::new(&c, opts.regex)).flatten();
+    let maqaf = (c.word_start || c.word_end).then(|| MaqafSearch::new(&c, opts.regex)).transpose()?;
     let pieces = with_rep.then(|| {
         let index = |name: &str| re.group_info().to_index(regex_automata::PatternID::ZERO, name);
         find_pattern::resolve_names(find_pattern::parse_replace(&f.replace, &opts), &index)
@@ -813,30 +826,29 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 continue;
             }
             let mut input = Input::new(&hay).range(from..cut);
+            let maqaf_text = MaqafSearch::text(&hay, cut);
             from = cut;
             loop {
                 re.search_captures(&input, &mut caps);
                 let Some(m) = caps.get_match() else { break };
                 let mut span = m.range();
-                // The groups of the match: those of `end_retry` when its other end was taken.
-                let mut other_end = false;
-                let rule = maqaf_rule(&hay, &span, &c, end_retry.as_mut(), input.end());
-                let part_of_longer = matches!(rule, MaqafRule::Skip);
-                if let MaqafRule::OtherEnd(other) = rule {
-                    span = other;
-                    other_end = true;
+                // The groups of the match found instead of one the maqaf rule rejects.
+                let mut other = None;
+                if let Some(maqaf) = maqaf.as_ref().filter(|_| maqaf_joined(&hay, &span, &c)) {
+                    let Some((found, groups)) = maqaf.find(&maqaf_text, span.start, cut) else { break };
+                    span = found;
+                    other = Some(groups);
                 }
-                // Step past an empty match so the search moves on. A match that is part of a longer
-                // word may still be overlapped by another, so retry one character on.
-                let next = next_search_start(&hay, &span, part_of_longer);
+                // Step past an empty match so the search moves on.
+                let next = next_search_start(&hay, &span);
                 if next > input.end() {
                     break;
                 }
                 input.set_start(next);
-                if part_of_longer || span.is_empty() {
+                if span.is_empty() {
                     continue;
                 }
-                let groups = end_retry.as_ref().filter(|_| other_end).map_or(&caps, |r| &r.caps);
+                let groups = other.as_ref().unwrap_or(&caps);
                 let own_groups = re.group_info().group_len(regex_automata::PatternID::ZERO);
                 let (Some(a), Some(b)) = (pos_of(span.start, false), pos_of(span.end, true)) else { continue };
                 // A protected match neither uses a replacement slot nor changes the text
