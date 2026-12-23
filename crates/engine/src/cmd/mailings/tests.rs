@@ -102,6 +102,54 @@ fn finishing_a_merge_to_a_file_is_not_an_edit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #11786: every way of writing a protected document to a .docx keeps its password.
+/// `file.saveTemplate` is left out: PR #10120 fixes it separately.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn every_writer_keeps_the_password() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-password-writers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Document::from_text("Secret"));
+    s.run("mailings.recipients", &json!({"rows": [{"Name": "Ada"}]})).unwrap();
+    s.run("file.encrypt", &json!({"password": "fixture-pw"})).unwrap();
+    for (command, file, copy) in [
+        ("file.save", "save.docx", false),
+        ("file.saveAs", "save-as.docx", false),
+        ("file.save", "copy.docx", true),
+        ("mailings.finish", "merge.docx", false),
+    ] {
+        let path = dir.join(file);
+        s.run(command, &json!({"path": path.to_string_lossy(), "copy": copy})).unwrap();
+        assert!(wordcraft_docx::is_encrypted(&std::fs::read(&path).unwrap()), "{file} is in the clear");
+        let (doc, _) = crate::io::open_path_with(&path, Some("fixture-pw")).unwrap();
+        assert_eq!(doc.plain_text(StoryRef::Body), "Secret", "{file}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #11786: a merge of a protected document to a format that can't be encrypted is refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finishing_a_protected_merge_to_an_unencryptable_format_is_refused() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-merge-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Document::from_text("Secret"));
+    s.run("mailings.recipients", &json!({"rows": [{"Name": "Ada"}]})).unwrap();
+    s.run("file.encrypt", &json!({"password": "fixture-pw"})).unwrap();
+    for file in ["merge.rtf", "merge.txt"] {
+        let path = dir.join(file);
+        let r = s.run("mailings.finish", &json!({"path": path.to_string_lossy()}));
+        assert!(matches!(r, Err(CmdError::Params(_))), "{file}: {r:?}");
+        assert!(!path.exists(), "{file} was written");
+    }
+    // Without a password, a text file is still a fine place for the merge.
+    s.password = None;
+    let path = dir.join("plain.txt");
+    s.run("mailings.finish", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn csv_delimiter_reads_complete_header_record() {
     for sep in [',', ';', '\t'] {
