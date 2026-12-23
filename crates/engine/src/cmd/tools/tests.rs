@@ -1778,10 +1778,76 @@ fn compare_keeps_pending_deletions_on_a_matched_paragraph() {
     res.unwrap();
 
     let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
-    assert!(p.runs.iter().any(|r| r.props.del.is_some()), "the pending deletion is kept");
+    let del = p.runs.iter().find_map(|r| r.props.del).expect("the pending deletion is kept");
+    let rev = s.doc.revisions.get(del as usize).expect("the deletion's revision is in the result");
+    assert_eq!((rev.kind, rev.author.as_str()), (RevisionKind::Delete, "Other"), "the deletion stays its original author's");
     let mut accepted = Session::new(s.doc.clone());
     accepted.run("review.acceptAll", &json!({})).unwrap();
     assert_eq!(accepted.doc.plain_text(StoryRef::Body), "Hello world.");
+}
+
+/// The revised document's pending insertions and deletions keep their authors in the result, once
+/// per revision, in matched paragraphs and matched table cells alike; an id its list doesn't have
+/// falls back to Compare's own revision instead of dangling.
+#[test]
+fn compare_imports_the_revisions_of_kept_pending_changes_once_each() {
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let build = |dangling: bool| {
+        let mut d = Document::from_text("Hello brave world.");
+        d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Other", ""));
+        d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Third", ""));
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.format("Hello ".len(), "Hello brave".len(), &|c| c.del = Some(0)).unwrap();
+        p.format("Hello brave ".len(), "Hello brave wor".len(), &|c| c.del = Some(0)).unwrap();
+        p.format("Hello brave wor".len(), "Hello brave world".len(), &|c| c.ins = Some(if dangling { 9 } else { 1 })).unwrap();
+        let mut cell = Cell::with_text("Cell text");
+        if let Some(Block::Para(cp)) = cell.blocks.first_mut().map(Arc::make_mut) {
+            cp.format(0, 4, &|c| c.del = Some(0)).unwrap();
+        }
+        let t = Table { grid: vec![100.0], rows: vec![Row { cells: vec![cell], ..Default::default() }], ..Default::default() };
+        d.body.push(Arc::new(Block::Table(t)));
+        d.body.push(para_block(Paragraph::new()));
+        d
+    };
+    let mut orig = build(false);
+    orig.revisions.clear();
+    for b in &mut orig.body {
+        if let Block::Para(p) = Arc::make_mut(b) {
+            let len = p.len();
+            p.format(0, len, &|c| {
+                c.ins = None;
+                c.del = None;
+            })
+            .unwrap();
+        }
+    }
+    if let Some(Block::Table(t)) = orig.body.get_mut(1).map(Arc::make_mut)
+        && let Some(Block::Para(cp)) = t.rows[0].cells[0].blocks.first_mut().map(Arc::make_mut)
+    {
+        let len = cp.len();
+        cp.format(0, len, &|c| c.del = None).unwrap();
+    }
+    let author_of = |s: &Session, id: u32| s.doc.revisions.get(id as usize).map(|r| (r.kind, r.author.clone()));
+
+    let (s, _) = compare_saved_json("import_revs", orig.clone(), &build(false), json!({"author": "Comparer"}));
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let dels: Vec<u32> = p.runs.iter().filter_map(|r| r.props.del).collect();
+    let inss: Vec<u32> = p.runs.iter().filter_map(|r| r.props.ins).collect();
+    assert!(!dels.is_empty() && dels.iter().all(|&d| author_of(&s, d) == Some((RevisionKind::Delete, "Other".into()))));
+    assert!(!inss.is_empty() && inss.iter().all(|&i| author_of(&s, i) == Some((RevisionKind::Insert, "Third".into()))));
+    let other = s.doc.revisions.iter().filter(|r| r.author == "Other").count();
+    assert_eq!(other, 1, "one entry per revised revision, however many runs carry it");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let cell_del =
+        t.rows[0].cells[0].blocks[0].as_para().unwrap().runs.iter().find_map(|r| r.props.del).expect("the cell's pending deletion is kept");
+    assert_eq!(author_of(&s, cell_del), Some((RevisionKind::Delete, "Other".into())), "a matched table cell's too");
+    assert_eq!(dels[0], cell_del, "the same revised revision is the same result revision everywhere");
+
+    let (s, _) = compare_saved_json("import_revs_dangling", orig, &build(true), json!({"author": "Comparer"}));
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for id in p.runs.iter().flat_map(|r| r.props.ins.into_iter().chain(r.props.del)) {
+        assert!(s.doc.revisions.get(id as usize).is_some(), "no pending change names a revision the result lacks");
+    }
 }
 
 #[test]
@@ -1841,15 +1907,18 @@ fn compare_strips_source_revisions_when_keeping_a_revised_field_instruction() {
         .collect();
     assert_eq!(field_info, vec![(revised_instr.to_string(), "Done".to_string())]);
 
+    // The kept marks belong to the revised document's author, not to Compare.
+    let author_of = |id: Option<u32>| id.and_then(|i| s.doc.revisions.get(i as usize)).map(|r| (r.kind, r.author.clone()));
+    assert_eq!(author_of(p.runs.iter().find_map(|r| r.props.ins)), Some((RevisionKind::Insert, "Other".to_string())));
+    assert_eq!(author_of(p.runs.iter().find_map(|r| r.props.del)), Some((RevisionKind::Delete, "Other".to_string())));
+
     let mut accepted = Session::new(s.doc.clone());
     s.run("review.rejectAll", &json!({})).unwrap();
     accepted.run("review.acceptAll", &json!({})).unwrap();
     // The kept insertion and deletion resolve as pending revisions: Accept All drops the deleted
     // text and Reject All the inserted text. Either way the revised field instruction stays.
-    let accepted_text = accepted.doc.plain_text(StoryRef::Body);
-    assert!(accepted_text.starts_with("Status: ") && !accepted_text.contains("today"), "{accepted_text}");
-    let rejected_text = s.doc.plain_text(StoryRef::Body);
-    assert!(rejected_text.contains("today") && !rejected_text.contains("Status"), "{rejected_text}");
+    assert_eq!(accepted.doc.plain_text(StoryRef::Body), "Status: Done");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Done today.");
     for (label, doc) in [("rejectAll", &s.doc), ("acceptAll", &accepted.doc)] {
         let resolved_p = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
         let resolved_fields: Vec<(String, String)> = resolved_p
@@ -4278,6 +4347,20 @@ fn compare_a_reference_only_paragraph_section_change_records_nothing() {
     assert_eq!(p.section.as_deref().and_then(|x| x.headers.default), Some(original_id), "the result keeps the ORIGINAL header reference");
     assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.", "the result shows the original header, not the revised one");
     assert!(!s.doc.revisions.iter().any(|r| r.kind == RevisionKind::Format), "a reference-only difference records no formatting revision");
+}
+
+/// The original's header reference stays on a matched paragraph's embedded section even when no
+/// formatting is compared, so the revised document's own story ids never leak in.
+#[test]
+fn compare_without_formatting_keeps_a_matched_paragraphs_original_section_references() {
+    let (original, original_id) = para_section_doc(72.0, "Original header.");
+    let (revised, _) = para_section_doc(72.0, "Revised header.");
+    let (s, r) = compare_saved("parasectref_nofmt", original, &revised, json!({"formatting": false}));
+    assert_eq!(r["changes"], 0, "{r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let reference = p.section.as_deref().and_then(|x| x.headers.default);
+    assert_eq!(reference, Some(original_id), "the result keeps the ORIGINAL header reference");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.");
 }
 
 /// A body paragraph's embedded section with a reference plus a margin change: exactly one

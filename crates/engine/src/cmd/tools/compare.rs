@@ -46,6 +46,89 @@ struct DiffCtx<'a> {
     table_fallbacks: &'a mut usize,
     changes: usize,
     plain_revised: bool,
+    /// The revised document's revisions, imported into the result as the pending insertions and
+    /// deletions that stay on adopted revised content refer to them.
+    revised_revisions: &'a mut RevisedRevisions,
+}
+
+/// The revised document's revision list and which of its entries the result already holds. Its
+/// pending insertions and deletions stay on the content Compare adopts; each id they carry names an
+/// entry of the revised document's list, not the result's, so the entry comes along (once per id)
+/// and the id is rewritten to its place in the result. An id the revised list doesn't have
+/// falls back to Compare's own insertion or deletion, so no mark dangles.
+struct RevisedRevisions {
+    list: Vec<wordcraft_doc::Revision>,
+    imported: BTreeMap<u32, u32>,
+    /// Compare's own insertion and deletion revisions in the result.
+    fallback: (u32, u32),
+}
+
+impl RevisedRevisions {
+    fn id(&mut self, doc: &mut Document, id: u32, fallback: u32) -> u32 {
+        if let Some(&n) = self.imported.get(&id) {
+            return n;
+        }
+        let Some(rev) = self.list.get(id as usize) else { return fallback };
+        doc.revisions.push(rev.clone());
+        let n = u32::try_from(doc.revisions.len() - 1).unwrap_or(u32::MAX);
+        self.imported.insert(id, n);
+        n
+    }
+
+    fn props(&mut self, doc: &mut Document, c: &mut CharProps) -> bool {
+        let mut changed = false;
+        if let Some(i) = c.ins {
+            let n = self.id(doc, i, self.fallback.0);
+            changed |= n != i;
+            c.ins = Some(n);
+        }
+        if let Some(i) = c.del {
+            let n = self.id(doc, i, self.fallback.1);
+            changed |= n != i;
+            c.del = Some(n);
+        }
+        changed
+    }
+
+    /// Re-point the pending insertions and deletions on `p`'s runs and paragraph mark.
+    fn para(&mut self, doc: &mut Document, p: &mut Paragraph) {
+        let mut changed = false;
+        for r in &mut p.runs {
+            changed |= self.props(doc, &mut r.props);
+        }
+        changed |= self.props(doc, &mut p.mark);
+        if changed {
+            p.normalize();
+            p.touch();
+        }
+    }
+
+    /// As [`Self::para`], for every paragraph in `b` (a table's cells, at any depth).
+    fn block(&mut self, doc: &mut Document, b: &mut Arc<Block>) {
+        let pending = |c: &CharProps| c.ins.is_some() || c.del.is_some();
+        let mut seen = vec![&**b];
+        let mut any = false;
+        while let Some(cur) = seen.pop() {
+            match cur {
+                Block::Para(p) => any |= p.mark.ins.is_some() || p.mark.del.is_some() || p.runs.iter().any(|r| pending(&r.props)),
+                Block::Table(t) => seen.extend(t.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter().map(|x| &**x))),
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut stack = vec![Arc::make_mut(b)];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Block::Para(p) => self.para(doc, p),
+                Block::Table(t) => {
+                    for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                        stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Changed paragraphs longer than this (in characters) are compared word by word even at
@@ -106,6 +189,11 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
     let old: Vec<Arc<Block>> = s.doc.body.clone();
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
+    let ins = (s.doc.revisions.len() - 1) as u32;
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
+    let del = (s.doc.revisions.len() - 1) as u32;
+    let mut revised_revisions = RevisedRevisions { list: std::mem::take(&mut revised.revisions), imported: BTreeMap::new(), fallback: (ins, del) };
     let mut new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
@@ -114,6 +202,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
                 clear_block_revisions(b);
+                revised_revisions.block(&mut s.doc, b);
                 remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
@@ -129,10 +218,6 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
     s.doc.adopt_lists(&revised.numbering, &mut new);
-    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
-    let ins = (s.doc.revisions.len() - 1) as u32;
-    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
-    let del = (s.doc.revisions.len() - 1) as u32;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
     let (out, mut changes) = {
@@ -147,6 +232,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             table_fallbacks: &mut table_fallbacks,
             changes: 0,
             plain_revised,
+            revised_revisions: &mut revised_revisions,
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         if compare_notes {
@@ -433,10 +519,12 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
-                        // `revised.revisions` is not imported into `doc.revisions`, so the source's
-                        // formatting records must be cleared before formatting comparison or output.
-                        // Its pending insertions and deletions stay: the text is its own.
+                        // The source's formatting records index its own revision list, which is not
+                        // the result's: they are cleared before formatting comparison or output. Its
+                        // pending insertions and deletions stay, with their revisions imported.
                         clear_para_revisions(&mut p);
+                        ctx.revised_revisions.para(doc, &mut p);
+                        keep_section_refs(pa, &mut p);
                         if ctx.opts.formatting && pa.text == pb.text {
                             let baseline = p.clone();
                             let before = doc.revisions.len();
@@ -453,6 +541,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     let mut kept = x.clone();
                     if b.is_some() {
                         clear_block_revisions(&mut kept);
+                        ctx.revised_revisions.block(doc, &mut kept);
                     }
                     out.push(kept);
                 }
@@ -1366,6 +1455,10 @@ fn diff_matched_table(
             // own changes are tracked on the kept revised table.
             let mut t = (*bb).clone();
             clear_block_revisions(&mut t);
+            ctx.revised_revisions.block(doc, &mut t);
+            if block_has_section(&t, depth) {
+                keep_section_refs_block(ab, Arc::make_mut(&mut t), depth);
+            }
             if ctx.opts.formatting {
                 let baseline = t.clone();
                 let before = doc.revisions.len();
@@ -1379,6 +1472,7 @@ fn diff_matched_table(
             let mut kept = x.clone();
             if b.is_some() {
                 clear_block_revisions(&mut kept);
+                ctx.revised_revisions.block(doc, &mut kept);
             }
             out.push(kept);
         }
@@ -2113,6 +2207,45 @@ fn para_changed_ignoring_refs(after: &Paragraph, before: &Paragraph) -> bool {
         after != before
     } else {
         para_without_section_refs(after) != para_without_section_refs(before)
+    }
+}
+
+/// An adopted revised paragraph keeps the original's header and footer references on its embedded
+/// section: they are content, not formatting, and the revised document's ids name its own stories.
+/// This holds whether or not formatting is compared. A section on only one side stays as it is.
+fn keep_section_refs(old: &Paragraph, new: &mut Paragraph) {
+    if let (Some(o), Some(n)) = (old.section.as_deref(), new.section.as_deref_mut())
+        && (n.headers != o.headers || n.footers != o.footers)
+    {
+        n.headers = o.headers;
+        n.footers = o.footers;
+        new.touch();
+    }
+}
+
+/// [`keep_section_refs`] for the paragraphs of an adopted revised table that line up with the
+/// original's (the same rows, cells and blocks, at any depth).
+fn keep_section_refs_block(old: &Block, new: &mut Block, depth: usize) {
+    match (old, new) {
+        (Block::Para(o), Block::Para(n)) => keep_section_refs(o, n),
+        (Block::Table(o), Block::Table(n)) if depth < MAX_DEPTH && o.rows.len() == n.rows.len() => {
+            for (ro, rn) in o.rows.iter().zip(&mut n.rows) {
+                if ro.cells.len() != rn.cells.len() {
+                    continue;
+                }
+                for (co, cn) in ro.cells.iter().zip(&mut rn.cells) {
+                    if co.blocks.len() != cn.blocks.len() {
+                        continue;
+                    }
+                    for (bo, bn) in co.blocks.iter().zip(&mut cn.blocks) {
+                        if block_has_section(bn, depth + 1) {
+                            keep_section_refs_block(bo, Arc::make_mut(bn), depth + 1);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

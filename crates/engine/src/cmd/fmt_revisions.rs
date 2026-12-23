@@ -163,8 +163,8 @@ impl Recorder<'_> {
         while let (Some((x, pb)), Some((y, pa))) = (rb.get(i), ra.get(j)) {
             let (from, to) = (x.start.max(y.start), x.end.min(y.end));
             // Formatting text the author is inserting themselves changes the insertion, as in Word.
-            // In Compare mode a run's `ins` is the revised document's own pending insertion and
-            // indexes that document's revision list, so it is never the comparing author's.
+            // In Compare mode a run's `ins` is the revised document's own pending insertion (its
+            // revision comes along with its own author), so it is never the comparing author's.
             let own_insert = !self.clear_prior && pa.ins.and_then(|i| self.revisions.get(i as usize)).is_some_and(|r| r.author == self.author);
             if from < to
                 && !own_insert
