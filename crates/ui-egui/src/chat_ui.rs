@@ -70,7 +70,13 @@ pub fn mentions(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    text.match_indices('@').any(|(i, _)| at_word(text, i) && text.get(i + 1..).is_some_and(|rest| prefix_len_ignore_case(rest, name).is_some()))
+    text.match_indices('@').any(|(i, _)| {
+        at_word(text, i)
+            && text.get(i + 1..).is_some_and(|rest| {
+                prefix_len_ignore_case(rest, name)
+                    .is_some_and(|len| rest.get(len..).and_then(|tail| tail.chars().next()).is_none_or(|c| !c.is_alphanumeric() && c != '_'))
+            })
+    })
 }
 
 /// The source byte length of `prefix` at the start of `s`, compared letter for letter in any

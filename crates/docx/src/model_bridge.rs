@@ -548,7 +548,7 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     }
     let chosen = ribbons.iter().find(|t| doc.passthrough.get(t.as_str()).is_some_and(|b| crate::custom_ui::is_v14(b))).or_else(|| ribbons.first());
     let Some(chosen) = chosen else { return };
-    if own_rels(chosen) {
+    if ribbons.iter().any(|p| own_rels(p)) {
         return;
     }
     let ribbon = match doc.passthrough.get(chosen.as_str()) {

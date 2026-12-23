@@ -173,6 +173,8 @@ impl Session {
         copy.path = self.path.clone();
         copy.file_name = self.file_name.clone();
         copy.author = self.author.clone();
+        copy.temporary_document = self.temporary_document;
+        copy.live_config_pending = self.live_config_pending;
         copy.last_highlight = self.last_highlight;
         copy.system_region = self.system_region.clone();
         copy.editing_lang = self.editing_lang.clone();

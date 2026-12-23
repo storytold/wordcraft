@@ -144,6 +144,12 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
             pos.off = if pos.off < *from_off { *at_start } else { *at_after + (pos.off - *from_off) };
         } else if pos.path == *at && pos.off >= *at_start {
             pos.off = *at_start;
+        } else if pos.path.0.len() == at.0.len()
+            && pos.path.0.get(..at.0.len() - 1) == at.0.get(..at.0.len() - 1)
+            && pos.path.0.last().zip(from.0.last()).is_some_and(|(p, f)| p > at.0.last().unwrap_or(p) && p < f)
+        {
+            pos.path = at.clone();
+            pos.off = *at_start;
         }
     }
     if let Edit::Text(path, off, delta) = edit

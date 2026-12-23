@@ -495,6 +495,7 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let start_doc = s.document_id();
     let baseline_doc = s.doc.clone();
     let baseline_sel = s.sel.clone();
+    let command_undo_mark = s.undo_mark();
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
     let mut params = v.get("params").cloned().filter(|x| !x.is_null()).unwrap_or_else(|| json!({}));
@@ -552,7 +553,6 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let recording = s.recording.take();
     let last = s.last_command.clone();
     let home = s.document_id();
-    let reply_undo_mark = s.undo_mark();
     let mut failure = None;
     let mut switched = false;
     for (i, (id, params)) in reply.commands.iter().enumerate() {

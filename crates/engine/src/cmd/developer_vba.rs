@@ -40,9 +40,11 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"name": string, "source": string, "plugin"?: id}: adds or replaces a code module (saved with the document as .docm)"#)
             .pure(),
         CommandSpec::new("developer.deleteModule", "Remove Module", LOC, delete_module).params(r#"{"name": string, "plugin"?: id}"#).pure(),
-        CommandSpec::new("developer.recordMacro", "Record Macro", LOC, record_macro),
-        CommandSpec::new("developer.cancelRecording", "Cancel Recording", LOC, cancel_recording)
+        CommandSpec::new("developer.recordMacro", "Record Macro", LOC, record_macro)
             .params(r#"{"stop"?: bool, "module"?: "Module1"} → {"recording"} or, when stopping, {"module", "source", "steps"}: records what you do as a VBA macro"#)
+            .pure(),
+        CommandSpec::new("developer.cancelRecording", "Cancel Recording", LOC, cancel_recording)
+            .params(r#"{} → {"recording": false, "cancelled": true}: drops a recording without a macro provider"#)
             .pure(),
         CommandSpec::new("developer.ribbon", "Ribbon Buttons", LOC, ribbon)
             .params(r#"{} → {"tabs": [{"tab", "id", "builtin", "label", "groups": [{"id", "label", "buttons": [{"id", "label", "macro", "image", "large", "screentip", "tag"}]}]}], "editable"}: the document's own ribbon buttons"#)

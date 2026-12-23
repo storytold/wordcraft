@@ -1135,6 +1135,9 @@ pub fn read_manifest(path: &Path) -> Result<(Manifest, PathBuf), String> {
 /// Adds a parsed manifest, replacing a plugin with the same id (tests and [`load`]).
 pub fn add(manifest: Manifest, dir: PathBuf) -> Arc<Plugin> {
     let plugin = Arc::new(Plugin::new(manifest, dir));
+    if retired_disabled().lock().is_ok_and(|set| set.contains(&plugin.manifest.id)) {
+        plugin.enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     let old = {
         let mut all = lock(loaded());
         let old = all.iter().position(|p| p.manifest.id == plugin.manifest.id).map(|i| all.remove(i));
@@ -1325,8 +1328,14 @@ pub fn set_enabled(id: &str, on: bool) -> Result<bool, String> {
         *lock(&plugin.state) = (State::Idle, 0);
         plugin.failed.store(false, Ordering::Relaxed);
         plugin.enabled.store(true, Ordering::Relaxed);
+        if let Ok(mut set) = retired_disabled().lock() {
+            set.remove(id);
+        }
     } else {
         plugin.enabled.store(false, Ordering::Relaxed);
+        if let Ok(mut set) = retired_disabled().lock() {
+            set.insert(id.to_string());
+        }
         plugin.stop();
     }
     log::info!("plugin {id} turned {}", if on { "on" } else { "off" });
@@ -1345,6 +1354,11 @@ pub fn unload(id: &str) -> bool {
     removed
 }
 
+fn retired_disabled() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
 /// Takes a plugin out of the list and stops it (no resolution).
 fn remove(id: &str) -> bool {
     let plugin = {
@@ -1354,6 +1368,14 @@ fn remove(id: &str) -> bool {
     };
     // A queued event worker may still hold this instance: make sure it cannot start the
     // removed plugin's process again after unload returns.
+    let enabled = plugin.enabled();
+    if let Ok(mut set) = retired_disabled().lock() {
+        if enabled {
+            set.remove(id);
+        } else {
+            set.insert(id.to_string());
+        }
+    }
     plugin.enabled.store(false, std::sync::atomic::Ordering::Relaxed);
     plugin.stop();
     true

@@ -122,6 +122,7 @@ impl Session {
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
         let pending_move = self.pending_move.clone();
+        let join_anchor_before = self.join_anchor;
         let document_before = self.document_id;
         let (rev, dirty) = (self.rev, self.dirty);
         self.typing_open = false;
@@ -163,6 +164,7 @@ impl Session {
             }
             Err(_) => {
                 crate::cmd::office::restore_settings_snapshot(settings_before, &settings_docs);
+                self.join_anchor = join_anchor_before;
                 let switched_back = self.document_id == document_before || self.switch_document(document_before).is_ok();
                 let active_id = self.document_id;
                 if switched_back {
