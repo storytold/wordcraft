@@ -653,6 +653,21 @@ fn maqaf_rule(hay: &str, span: &std::ops::Range<usize>, c: &find_pattern::Compil
     }
 }
 
+/// The range a replacement's group `n` stands for: group 0 is the match as taken, `span`, and the
+/// others are the first `own` groups of `caps` (the pattern's own, without [`EndRetry`]'s tail).
+fn group_range(
+    caps: &regex_automata::util::captures::Captures,
+    n: usize,
+    own: usize,
+    span: &std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    match n {
+        0 => Some(span.clone()),
+        _ if n < own => caps.get_group(n).map(|g| g.range()),
+        _ => None,
+    }
+}
+
 /// The search pattern followed by the character after the match, which must not be a maqaf. It
 /// finds the other end of a match the maqaf rule rejected, such as `אב־גד` for `אב|אב־גד`.
 struct EndRetry {
@@ -661,12 +676,11 @@ struct EndRetry {
 }
 
 impl EndRetry {
-    const NEXT_GROUP: &'static str = "maqaf_next__";
-
     /// None when the pattern is too large with the tail: a rejected match then counts as part of a longer word.
     fn new(c: &find_pattern::Compiled, multi_line: bool) -> Option<Self> {
         use regex_automata::{meta, util::syntax};
-        let pattern = format!("{}(?:(?P<{}>[^{}])|\\z)", c.pattern, Self::NEXT_GROUP, find_pattern::MAQAF);
+        // The tail's group has no name, which could clash with one in the query. It is the last group.
+        let pattern = format!("{}(?:([^{}])|\\z)", c.pattern, find_pattern::MAQAF);
         let re = meta::Regex::builder()
             .syntax(syntax::Config::new().case_insensitive(c.case_insensitive).multi_line(multi_line))
             .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
@@ -684,7 +698,8 @@ impl EndRetry {
         let input = regex_automata::Input::new(hay).range(start..limit).anchored(regex_automata::Anchored::Yes);
         self.re.search_captures(&input, &mut self.caps);
         let m = self.caps.get_match()?;
-        let tail = self.re.group_info().to_index(regex_automata::PatternID::ZERO, Self::NEXT_GROUP).and_then(|i| self.caps.get_group(i));
+        let last = self.re.group_info().group_len(regex_automata::PatternID::ZERO).checked_sub(1);
+        let tail = last.and_then(|i| self.caps.get_group(i));
         let found = start..tail.map_or(m.end(), |g| g.start);
         (found.end > start && found.end <= end).then_some(found)
     }
@@ -822,6 +837,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     continue;
                 }
                 let groups = end_retry.as_ref().filter(|_| other_end).map_or(&caps, |r| &r.caps);
+                let own_groups = re.group_info().group_len(regex_automata::PatternID::ZERO);
                 let (Some(a), Some(b)) = (pos_of(span.start, false), pos_of(span.end, true)) else { continue };
                 // A protected match neither uses a replacement slot nor changes the text
                 // that determines the curl of the next quote.
@@ -841,7 +857,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     let captured = |range| {
                         if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
                     };
-                    let group = |n: usize| groups.get_group(n).map(|g| captured(g.range()).into_owned());
+                    let group = |n: usize| group_range(groups, n, own_groups, &span).map(|r| captured(r).into_owned());
                     find_pattern::expand(pc, &captured(span.clone()), &group, &s.clipboard_text, quotes)
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
