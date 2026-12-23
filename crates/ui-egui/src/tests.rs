@@ -2458,7 +2458,10 @@ fn the_default_app_button_shows_only_with_the_hosts_hook() {
         a.run("ui.backstage", json!({"value": true, "page": "options"})).unwrap();
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
         h.run_steps(4);
-        assert!(h.query_by_label("Show the community button in the title bar").is_some(), "hook {hook}: the Options page rendered");
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Show the community button in the title bar").is_some(),
+            "hook {hook}: the Options page rendered"
+        );
         assert_eq!(h.query_all_by_label_contains(LABEL).count(), hook as usize, "hook {hook}: one caption on the button");
         if hook {
             h.get_by_role_and_label(egui::accesskit::Role::Button, LABEL).click();
@@ -2691,6 +2694,57 @@ fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
 
     let linux = hover_font_size(Os::Linux);
     assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
+}
+
+/// #8983: the painted I-beam of #7757 is every text field's on a native Windows shell, not only the ribbon's: the
+/// title bar's search, a dialog's field and the mini toolbar's boxes too. Other shells keep the system text cursor.
+#[test]
+fn text_fields_outside_the_ribbon_show_a_painted_ibeam_on_windows() {
+    use craft::behavior::cursor::{Cursor, PaintedCursor};
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    type H = egui_kittest::Harness<'static, WordApp>;
+    /// The lowest text input whose value `is` accepts: the mini toolbar's, as the ribbon's twin is above it.
+    fn lowest(h: &H, is: fn(&str) -> bool) -> egui::Rect {
+        let found: Vec<_> = h.get_all_by_role(Role::TextInput).filter(|n| n.value().is_some_and(|v| is(&v))).map(|n| n.rect()).collect();
+        assert!(found.len() > 1, "the ribbon and the mini toolbar both show the box: {found:?}");
+        found.into_iter().max_by(|a, b| a.top().total_cmp(&b.top())).expect("a box")
+    }
+    fn select(a: &mut WordApp) {
+        a.run("text.insert", json!({"text": "Some text"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+    }
+    type Field = (&'static str, fn(&mut WordApp), fn(&H) -> egui::Rect);
+    let fields: [Field; 4] = [
+        ("the title bar's search", |_| {}, |h| h.get_by_label("Search commands and help").rect()),
+        ("the Link dialog's address", |a| drop(a.run("ui.dialog", json!({"name": "link"})).unwrap()), |h| h.get_by_label("Address:").rect()),
+        ("the mini toolbar's font box", select, |h| lowest(h, |v| v.chars().any(char::is_alphabetic))),
+        ("the mini toolbar's size box", select, |h| lowest(h, |v| v.trim().parse::<f64>().is_ok())),
+    ];
+    for (name, open, field) in fields {
+        let hovered = |os: Os| {
+            let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+            let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+            let mut a = app();
+            // The font box is disabled while the system's fonts load.
+            a.font_catalog = Some(crate::test_harness::fixed_catalog());
+            open(&mut a);
+            let mut h: H = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+            h.run_steps(4);
+            let at = field(&h).center();
+            h.hover_at(at);
+            h.run_steps(2);
+            h
+        };
+        let win = hovered(Os::Windows);
+        assert_eq!(craft::ui::runtime::cursor::current(&win.ctx), Some(Cursor::Painted(PaintedCursor::IBeam)), "{name} on Windows");
+        assert_ne!(win.output().platform_output.cursor_icon, egui::CursorIcon::Text, "{name}: no system I-beam on Windows");
+        for os in [Os::Linux, Os::Mac] {
+            assert_eq!(hovered(os).output().platform_output.cursor_icon, egui::CursorIcon::Text, "{name} on {os:?}");
+        }
+    }
 }
 
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the
@@ -3252,6 +3306,27 @@ fn web_save_that_writes_a_document_shown_behind_another_saves_it() {
             a.settle_saves();
         }
         assert!(!a.document_unsaved_by_id(saved), "a save wrote the file, answered first: {write_answered_first}");
+    }
+}
+
+/// A Save that ends while another document is shown leaves the shape picked in that document's
+/// drawing canvas picked: Delete takes the shape and not the whole canvas (#11742).
+#[test]
+fn web_save_that_ends_behind_another_document_keeps_its_picked_canvas_shape() {
+    for ended in [Ended::Saved, Ended::Cancelled] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        a.execute("file.new", json!({})).unwrap();
+        a.execute("insert.canvas", json!({})).unwrap();
+        for kind in ["rectangle", "ellipse"] {
+            a.execute("insert.shape", json!({"kind": kind})).unwrap();
+        }
+        a.execute("select.member", json!({"index": 0})).unwrap();
+        saves.finish(saves.last(), ended.clone());
+        a.settle_saves();
+        a.execute("text.delete", json!({})).unwrap();
+        let left = a.session.run("canvas.member", &json!({}));
+        assert!(matches!(&left, Ok(v) if v["members"].as_array().is_some_and(|m| m.len() == 1)), "{ended:?}: {left:?}");
     }
 }
 

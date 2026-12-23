@@ -84,6 +84,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             recovery_slot,
             also_selected,
+            member,
             column,
             column_mode,
             widened,
@@ -173,7 +174,7 @@ impl Session {
             math_latex: false,
             math_normal_text: false,
             also_selected,
-            member: None,
+            member,
             edit_after: None,
             prefs: Prefs::default(),
             system_region: Default::default(),
