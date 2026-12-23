@@ -220,6 +220,9 @@ fn error_text(status: u16, body: &[u8]) -> String {
 /// One HTTP request with the session's bearer token: the status and the body.
 async fn http(method: &str, url: &str, token: &str, headers: &[(&str, &str)], body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>), String> {
     let rest = url.strip_prefix("http://").and_then(|rest| rest.split(['/', '?']).next()).unwrap_or("");
+    if rest.contains('@') {
+        return Err("craft-live: refusing to send the session token to a URL with userinfo".into());
+    }
     let host = if rest.starts_with('[') { rest.split(']').next().map(|h| format!("{h}]")) } else { rest.split(':').next().map(str::to_string) };
     let loopback = host.as_deref() == Some("127.0.0.1") || host.as_deref() == Some("localhost") || host.as_deref() == Some("[::1]");
     if !url.starts_with("https://") && !loopback {
@@ -229,6 +232,9 @@ async fn http(method: &str, url: &str, token: &str, headers: &[(&str, &str)], bo
     let window = web_sys::window().ok_or("no window")?;
     let init = web_sys::RequestInit::new();
     init.set_method(method);
+    // Responses carry document data under a bearer token: never reuse a cached response across
+    // token changes or requests.
+    init.set_cache(web_sys::RequestCache::NoStore);
     // One deadline covers both the request and reading its body; a stalled server cannot leave a
     // save or seed-preparation wait forever (#8297).
     let signal = web_sys::AbortSignal::timeout_with_u32(60_000);
