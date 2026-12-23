@@ -203,9 +203,9 @@ pub fn zip_manifest(zip_bytes: &[u8]) -> Result<Manifest, String> {
     open_zip(zip_bytes).map(|(_, m, _)| m)
 }
 
-/// Unpacks the plugin in a zip into `root/<id>/` and returns that folder. The plugin is the
-/// shallowest folder holding `plugin.json` (a GitHub source zip wraps everything in one folder).
-pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
+/// Unpacks the plugin zip into a hidden staging folder under `root`, writes the pending-consent
+/// marker, and returns `(staging, manifest_id)` without touching any live install.
+pub fn stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     let (mut zip, manifest, prefix) = open_zip(zip_bytes)?;
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let staging = root.join(format!(".installing-{}-{}", manifest.id, std::process::id()));
@@ -249,7 +249,6 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
             #[cfg(unix)]
             if let Some(mode) = f.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
-                // Keep programs runnable; nothing more than rwxr-xr-x.
                 let mode = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
                 let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));
             }
@@ -260,8 +259,8 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
-    // Mark the staged candidate before touching the live install: a failure here leaves the
-    // previous version in place.
+    // Create the marker in staging before any live-install swap; a marker-write failure leaves
+    // the previous version untouched.
     let marker = staging.join(PENDING_CONSENT);
     if marker.is_dir() {
         let _ = std::fs::remove_dir_all(&marker);
@@ -272,7 +271,13 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("{}: {e}", marker.display()));
     }
-    // Swap it in for an earlier install of the same plugin.
+    Ok(staging)
+}
+
+/// Publishes a staged candidate into `root/<id>/`, moving any earlier install to its backup.
+pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
+    let (manifest, _) = crate::read_manifest(staging)?;
+    let root = staging.parent().ok_or_else(|| format!("{}: no parent folder", staging.display()))?;
     let target = root.join(&manifest.id);
     let old = backup_path(root, &manifest.id).unwrap_or_else(|| root.join(format!(".replaced-{}-{}", manifest.id, std::process::id())));
     let discard = root.join(format!(".discard-{}-{}", manifest.id, std::process::id()));
@@ -281,30 +286,34 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
         if let Some(existing) = existing
             && existing.id != manifest.id
         {
-            let _ = std::fs::remove_dir_all(&staging);
             return Err(format!("{} already holds plugin {} (not {})", target.display(), existing.id, manifest.id));
         }
         let _ = std::fs::remove_dir_all(&discard);
         if old.exists() {
-            // Keep the last proven backup; an untested current install is moved aside.
             std::fs::rename(&target, &discard).map_err(|e| format!("{}: {e}", target.display()))?;
         } else {
             std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
         }
     }
-    if let Err(e) = std::fs::rename(&staging, &target) {
+    if let Err(e) = std::fs::rename(staging, &target) {
         if discard.exists() {
             let _ = std::fs::rename(&discard, &target);
         } else {
             let _ = std::fs::rename(&old, &target);
         }
-        let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("{}: {e}", target.display()));
     }
     let _ = std::fs::remove_dir_all(&discard);
-    // The version it replaces stays beside it until the new one loads: `settle_update` clears it
-    // when the load worked and puts it back when it did not (#8297).
     Ok(target)
+}
+
+/// Unpacks the plugin in a zip into `root/<id>/` and publishes it immediately (approved engine
+/// installs; callers clear the pending consent marker after their decision).
+pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
+    let staging = stage(zip_bytes, root)?;
+    publish_staged(&staging).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&staging);
+    })
 }
 
 /// Marker inside a freshly unpacked candidate until the UI commits the install decision.
@@ -372,15 +381,27 @@ pub struct Fetched {
 }
 
 impl Fetched {
+    /// Stages the candidate in a hidden folder under `root` without touching any live install;
+    /// call [`publish_staged`] after the consent decision commits.
+    pub fn stage(&self, root: &Path) -> Result<PathBuf, String> {
+        let staging = stage(&self.bytes, root)?;
+        if let Err(e) = std::fs::write(staging.join(SOURCE_FILE), serde_json::to_vec_pretty(&self.source).unwrap_or_default()) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("{}: {e}", staging.display()));
+        }
+        Ok(staging)
+    }
+
     /// Unpacks it into `root/<id>/` (replacing an earlier install) and records where it came from.
     pub fn unpack(&self, root: &Path) -> Result<PathBuf, String> {
-        let dir = unpack(&self.bytes, root)?;
-        if let Err(e) = std::fs::write(dir.join(SOURCE_FILE), serde_json::to_vec_pretty(&self.source).unwrap_or_default()) {
-            let _ = std::fs::remove_dir_all(&dir);
-            settle_update(&dir, false);
-            return Err(format!("{}: {e}", dir.display()));
+        let staging = self.stage(root)?;
+        match publish_staged(&staging) {
+            Ok(dir) => Ok(dir),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                Err(e)
+            }
         }
-        Ok(dir)
     }
 }
 

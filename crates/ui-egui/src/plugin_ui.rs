@@ -295,9 +295,8 @@ pub fn start_install(app: &mut WordApp, url: &str) {
         if !conflicts.is_empty() {
             return Ok(Done::Conflicts(Box::new(fetched), conflicts));
         }
-        let dir = fetched.unpack(&root)?;
-        let replaced = replaced_backup(&dir).is_some();
-        Ok(Done::Unpacked { dir, confirmed: Vec::new(), fetched: Some(Box::new(fetched)), replaced })
+        let dir = fetched.stage(&root)?;
+        Ok(Done::Unpacked { dir, confirmed: Vec::new(), fetched: Some(Box::new(fetched)), replaced: false })
     });
 }
 
@@ -328,7 +327,7 @@ pub fn install_offer(app: &mut WordApp) {
                     if let Some(c) = wordcraft_plugin::conflicts(&fetched.manifest).first() {
                         return Err(c.message.clone());
                     }
-                    Ok((fetched.unpack(&root)?, fetched.release.clone()))
+                    Ok((fetched.stage(&root)?, fetched.release.clone()))
                 })();
                 (m.id, r)
             })
@@ -601,7 +600,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
             app.plugin_install.confirm_update = Some((*fetched, text, conflicts));
         }
-        Ok(Done::Unpacked { dir, confirmed, fetched, replaced }) => {
+        Ok(Done::Unpacked { dir, confirmed, fetched, .. }) => {
             // Recheck at load, not just when the prompt was shown: another dependent can be
             // activated while the download unpacks, and `force` would bypass its conflict (#8297).
             let current: Vec<wordcraft_plugin::requires::Conflict> =
@@ -610,19 +609,23 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             if !new.is_empty()
                 && let Some(fetched) = fetched
             {
-                if replaced {
-                    settle_update(&dir, false);
-                } else {
-                    // A first install has no backup. Remove the candidate rather than leaving a
-                    // directory that the next desktop start would discover and register (#8297).
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
+                // The candidate is still staged outside the live install folder: removing it
+                // leaves any earlier install untouched and nothing discoverable (#8297).
+                let _ = std::fs::remove_dir_all(&dir);
                 let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
                 let why: Vec<String> = new.iter().map(|c| c.message.clone()).collect();
                 let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
                 app.plugin_install.confirm_update = Some((*fetched, text, current));
                 return;
             }
+            let dir = match wordcraft_plugin::install::publish_staged(&dir) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    app.plugin_install.outcome = Some(Err(e));
+                    return;
+                }
+            };
             let force = !confirmed.is_empty();
             let outcome =
                 load_unpacked(app, &dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
@@ -639,7 +642,10 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
         Ok(Done::Requirements(list)) => {
             let (mut done, mut failed, mut ids) = (Vec::new(), Vec::new(), Vec::new());
             for (id, r) in list {
-                match r.and_then(|(dir, release)| {
+                match r.and_then(|(staged, release)| {
+                    let dir = wordcraft_plugin::install::publish_staged(&staged).inspect_err(|_| {
+                        let _ = std::fs::remove_dir_all(&staged);
+                    })?;
                     let out = load_unpacked(app, &dir, false).map(|info| (info, release));
                     if out.is_err() {
                         settle_update(&dir, false);
@@ -739,9 +745,8 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
                     let new = newly_blocked(&current, &confirmed);
                     if new.is_empty() {
                         spawn(app, move || {
-                            let dir = fetched.unpack(&root)?;
-                            let replaced = replaced_backup(&dir).is_some();
-                            Ok(Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)), replaced })
+                            let dir = fetched.stage(&root)?;
+                            Ok(Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)), replaced: false })
                         });
                     } else {
                         let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);

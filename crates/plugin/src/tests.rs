@@ -259,6 +259,28 @@ mod install {
     }
 
     #[test]
+    fn staged_install_does_not_touch_the_live_plugin_until_published() {
+        let scratch = Scratch::new("stage-live");
+        let root = scratch.path().to_path_buf();
+        let live = root.join("acme.fin");
+        std::fs::create_dir_all(&live).unwrap();
+        let old = manifest("acme.fin");
+        std::fs::write(live.join("plugin.json"), &old).unwrap();
+        std::fs::write(live.join("run.sh"), "old").unwrap();
+        let new = br#"{"id":"acme.fin","name":"New","run":{"command":"run.sh"}}"#.to_vec();
+        let staging = crate::install::stage(&zip(&[("plugin.json", &new, 0o644), ("run.sh", b"new", 0o755)]), &root).unwrap();
+        assert!(staging.join(crate::install::PENDING_CONSENT).is_file());
+        assert_eq!(std::fs::read_to_string(live.join("run.sh")).unwrap(), "old", "live install is untouched before consent");
+        let published = crate::install::publish_staged(&staging).unwrap();
+        assert_eq!(published, live);
+        assert_eq!(std::fs::read_to_string(live.join("run.sh")).unwrap(), "new");
+        assert!(
+            root.join(".replaced-acme.fin-").exists()
+                || std::fs::read_dir(&root).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".replaced-acme.fin-"))
+        );
+    }
+
+    #[test]
     fn a_failed_first_use_start_restores_the_replaced_plugin() {
         let scratch = Scratch::new("swap-start-fail");
         let root = scratch.path().to_path_buf();
