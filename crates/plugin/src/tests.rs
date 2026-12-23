@@ -253,7 +253,12 @@ mod install {
         assert!(!dir.join("stale.txt").exists() && !dir.join("lib").exists());
         // No staging folder is left behind; the copy it replaced is kept beside it until the new
         // one loads, so a load that fails can put it back (#8297).
-        let names: Vec<String> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".install-swap.lock")
+            .collect();
         assert_eq!(names.len(), 2, "the new copy and the one it replaced: {names:?}");
         assert!(names.iter().any(|n| n.starts_with(".replaced-acme.fin-")), "{names:?}");
     }
@@ -325,6 +330,7 @@ mod install {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::write(target.join("plugin.json"), br#"{"id":"t.swapfail","name":"New","run":{"command":"/nonexistent-wordcraft-plugin"}}"#).unwrap();
+        std::fs::write(target.join(".publication"), "test-pub\t.replaced-t.swapfail-999999").unwrap();
         std::fs::write(backup.join("plugin.json"), br#"{"id":"t.swapfail","name":"Old","run":{"command":"/nonexistent-old"}}"#).unwrap();
         let p = crate::load(&target).unwrap();
         assert!(p.ensure_running().is_err());
@@ -334,6 +340,23 @@ mod install {
         assert!(text.contains("\"Old\""), "restored the working version: {text}");
         assert_eq!(crate::get("t.swapfail").map(|p| p.manifest.name.clone()), Some("Old".into()), "registration reloaded from restored files");
         let _ = crate::unload("t.swapfail");
+    }
+
+    #[test]
+    fn settlement_is_bound_to_the_exact_publication_token() {
+        let scratch = Scratch::new("settle-token");
+        let root = scratch.path().to_path_buf();
+        let target = root.join("t.token");
+        let backup = root.join(".replaced-t.token-1234");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(target.join("plugin.json"), manifest("t.token")).unwrap();
+        std::fs::write(target.join(".publication"), "publication-1\t.replaced-t.token-1234").unwrap();
+        std::fs::write(backup.join("plugin.json"), manifest("t.token")).unwrap();
+        assert!(!crate::install::settle_update(&target, true, Some("publication-2")));
+        assert!(backup.exists(), "a successor publication is not settled by an older token");
+        assert!(!crate::install::settle_update(&target, true, Some("publication-1")));
+        assert!(!backup.exists(), "the matching publication settles its own backup");
     }
 
     #[test]

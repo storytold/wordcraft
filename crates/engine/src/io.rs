@@ -949,33 +949,29 @@ fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileSta
     write_checked_source(path, bytes, unchanged, None, false)
 }
 
+/// Publishes a fully written staging file at `path` only if no destination exists. Linux/Apple
+/// use the OS no-replace rename; other platforms fall back to an atomic hard link.
 #[cfg(not(target_arch = "wasm32"))]
-fn same_file_identity(path: &std::path::Path, file: &std::fs::File) -> bool {
-    #[cfg(unix)]
+fn publish_no_replace(temp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
     {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(path), file.metadata()) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-            _ => false,
+        use rustix::fs::RenameFlags;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let dir = std::fs::File::open(parent)?;
+        let (Some(temp_name), Some(path_name)) = (temp.file_name(), path.file_name()) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "file path has no name"));
+        };
+        match rustix::fs::renameat_with(&dir, temp_name, &dir, path_name, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == rustix::io::Errno::EXIST => return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            Err(e) if e == rustix::io::Errno::INVAL || e == rustix::io::Errno::NOSYS => {}
+            Err(e) => return Err(e.into()),
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        match (std::fs::metadata(path), file.metadata()) {
-            (Ok(a), Ok(b)) => {
-                a.volume_serial_number().is_some()
-                    && a.volume_serial_number() == b.volume_serial_number()
-                    && a.file_index().is_some()
-                    && a.file_index() == b.file_index()
-            }
-            _ => false,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (path, file);
-        false
+    match std::fs::hard_link(temp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) => Err(e),
     }
 }
 
@@ -1026,15 +1022,16 @@ fn write_checked_source(
             }
         };
         drop(file);
-        let published = std::fs::hard_link(&temp, path);
+        let published = publish_no_replace(&temp, path);
         let _ = std::fs::remove_file(&temp);
         match published {
             Ok(()) => return Ok(FileStamp::of(&meta)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
             Err(_) => {
-                // Filesystems without hard links (exFAT/FAT32) still get a no-replace save by
-                // reserving the destination with create_new; cleanup only unlinks the file whose
-                // identity matches this handle, never a competing replacement.
+                // Last resort on filesystems without atomic no-replace rename or hard links
+                // (some exFAT/FAT32 mounts): reserve the destination exclusively. If writing
+                // fails, leave the incomplete file rather than risk unlinking a competing
+                // writer's replacement, and tell the user cleanup is required.
                 let mut direct = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
                     Ok(f) => f,
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
@@ -1044,12 +1041,10 @@ fn write_checked_source(
                 match written {
                     Ok(meta) => return Ok(FileStamp::of(&meta)),
                     Err(e) => {
-                        let owned = same_file_identity(path, &direct);
-                        drop(direct);
-                        if owned {
-                            let _ = std::fs::remove_file(path);
-                        }
-                        return Err(format!("{}: {e}", path.display()));
+                        return Err(format!(
+                            "{}: {e}; the incomplete file was left at this path and must be removed before retrying",
+                            path.display()
+                        ));
                     }
                 }
             }

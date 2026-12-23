@@ -421,6 +421,7 @@ pub struct Plugin {
     rollback_reload: AtomicBool,
     /// This plugin was loaded over a replaced backup and owns settling that update.
     update_backup: bool,
+    publication: Option<String>,
 }
 
 thread_local! {
@@ -438,6 +439,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Plugin {
     fn new(manifest: Manifest, dir: PathBuf) -> Plugin {
         let update_backup = crate::install::update_backup_exists(&dir);
+        let publication = crate::install::publication_token(&dir);
         Plugin {
             manifest,
             state: Mutex::new((State::Idle, 0)),
@@ -451,6 +453,7 @@ impl Plugin {
             failure_counted: AtomicU64::new(0),
             rollback_reload: AtomicBool::new(false),
             update_backup,
+            publication,
         }
     }
 
@@ -699,10 +702,13 @@ impl Plugin {
 
     /// Starts the process and sends `initialize`. A failure counts.
     fn start(&self, failures: &mut u32, deadline: Option<std::time::Instant>) -> Result<Connection, String> {
-        let candidate = self.update_backup && self.is_update_candidate();
+        let candidate = self.update_backup
+            && self.publication.is_some()
+            && self.is_update_candidate()
+            && crate::install::publication_token(&self.dir) == self.publication;
         let mut conn = Connection::start(&self.manifest, &self.dir).inspect_err(|_| {
             *failures += 1;
-            if candidate && crate::install::settle_update(&self.dir, false) {
+            if candidate && crate::install::settle_update(&self.dir, false, self.publication.as_deref()) {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }
         })?;
@@ -741,7 +747,7 @@ impl Plugin {
         if let Err(e) = conn.request_bounded("initialize", init, init_timeout, true, &mut no_host) {
             *failures += 1;
             conn.shutdown();
-            if candidate && crate::install::settle_update(&self.dir, false) {
+            if candidate && crate::install::settle_update(&self.dir, false, self.publication.as_deref()) {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }
             return Err(e.message);
@@ -749,7 +755,7 @@ impl Plugin {
         // First executable startup proof succeeded: only this loaded update candidate may settle
         // its backup; an old registration starting after unpack must leave it for the candidate.
         if candidate {
-            crate::install::settle_update(&self.dir, true);
+            crate::install::settle_update(&self.dir, true, self.publication.as_deref());
         }
         Ok(conn)
     }
@@ -1440,7 +1446,7 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
         // Only the lock owner may recover a swap; a missing target beside a backup may simply be
         // the middle of another process's two renames.
-        let swap_guard = crate::install::swap_lock(&root);
+        let swap_guard = crate::install::swap_lock_wait(&root, std::time::Duration::from_secs(2));
         for e in entries.flatten() {
             if swap_guard.is_none() {
                 break;

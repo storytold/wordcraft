@@ -145,10 +145,11 @@ pub fn install_fetched(
 ) -> CmdResult {
     check_conflicts(&fetched.manifest, force)?;
     let dir = fetched.unpack(root).map_err(CmdError::Failed)?;
+    let token = wordcraft_plugin::install::publication_token(&dir);
     wordcraft_plugin::install::clear_pending_consent(&dir).map_err(CmdError::Failed)?;
     let loaded = load_from(s, &dir);
     if loaded.is_err() {
-        wordcraft_plugin::install::settle_update(&dir, false);
+        wordcraft_plugin::install::settle_update(&dir, false, token.as_deref());
         if dir.join("plugin.json").is_file() {
             let _ = wordcraft_plugin::load(&dir);
         }
@@ -206,10 +207,11 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
                 }
                 check_conflicts(got, force).map_err(|e| e.to_string())?;
                 let dir = fetched.unpack(root)?;
+                let token = wordcraft_plugin::install::publication_token(&dir);
                 wordcraft_plugin::install::clear_pending_consent(&dir)?;
                 let loaded = load_from(s, &dir).map_err(|e| e.to_string());
                 if loaded.is_err() {
-                    wordcraft_plugin::install::settle_update(&dir, false);
+                    wordcraft_plugin::install::settle_update(&dir, false, token.as_deref());
                 }
                 loaded?;
                 Ok(json!({"id": m.id, "name": got.name, "version": got.version, "release": fetched.release}))

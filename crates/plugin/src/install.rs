@@ -319,11 +319,18 @@ pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
         }
         return Err(format!("{}: {e}", target.display()));
     }
-    // Commit consent while the swap lock is still held: a concurrent recovery that sees the
-    // target without its pending marker must never restore the predecessor before this process
-    // loads the approved candidate. Keep `discard` until this succeeds so a failure can restore
-    // the immediate predecessor under the same lock.
-    if let Err(e) = clear_pending_consent(&target) {
+    // Commit consent and bind the live folder to this exact publication while the swap lock is
+    // still held: a concurrent recovery that sees the target without its pending marker must
+    // never restore the predecessor before this process loads the approved candidate. Keep
+    // `discard` until this succeeds so a failure can restore the immediate predecessor.
+    static PUB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = format!("{}-{seq}", std::process::id());
+    let backup_name = old.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let commit = std::fs::write(target.join(PUBLICATION), format!("{token}\t{backup_name}"))
+        .map_err(|e| format!("{}: {e}", target.join(PUBLICATION).display()))
+        .and_then(|()| clear_pending_consent(&target));
+    if let Err(e) = commit {
         let _ = std::fs::remove_dir_all(&target);
         if discard.exists() {
             let _ = std::fs::rename(&discard, &target);
@@ -351,6 +358,22 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
 /// Marker inside a freshly unpacked candidate until the UI commits the install decision.
 pub const PENDING_CONSENT: &str = ".pending-consent";
 
+/// Identifies the publication transaction that produced the live folder, binding settlement to
+/// the exact publication instead of any backup with the same plugin id.
+const PUBLICATION: &str = ".publication";
+
+/// Reads `(token, backup file name)` from a published folder's publication marker.
+pub fn read_publication(dir: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(dir.join(PUBLICATION)).ok()?;
+    let (token, backup) = text.trim().split_once('\t')?;
+    (!token.is_empty() && !backup.is_empty()).then(|| (token.to_string(), backup.to_string()))
+}
+
+/// The publication token written into a freshly published live folder.
+pub fn publication_token(dir: &Path) -> Option<String> {
+    read_publication(dir).map(|(token, _)| token)
+}
+
 /// Removes the pending-consent marker after the install decision commits loading the candidate.
 pub fn clear_pending_consent(dir: &Path) -> Result<(), String> {
     match std::fs::remove_file(dir.join(PENDING_CONSENT)) {
@@ -365,6 +388,20 @@ pub fn clear_pending_consent(dir: &Path) -> Result<(), String> {
 pub(crate) fn swap_lock(root: &Path) -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new().create(true).write(true).open(root.join(".install-swap.lock")).ok()?;
     file.try_lock().ok().map(|()| file)
+}
+
+/// Acquires the install-root swap lock, waiting a bounded time for a concurrent publisher.
+pub(crate) fn swap_lock_wait(root: &Path, budget: std::time::Duration) -> Option<std::fs::File> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(file) = swap_lock(root) {
+            return Some(file);
+        }
+        if start.elapsed() >= budget {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// The `.replaced-<id>-<pid>` backup for `id`, matching the complete plugin id and any process.
@@ -384,10 +421,19 @@ pub fn update_backup_exists(dir: &Path) -> bool {
 }
 
 /// Settles the copy an update replaced: after a successful load remove it, after a failed one
-/// put it back (#8297). The process's staging name is derived from the loaded folder.
-pub fn settle_update(dir: &Path, loaded: bool) -> bool {
-    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
-    let Some(old) = backup_path(root, &name.to_string_lossy()) else { return false };
+/// put it back (#8297). Binds settlement to the exact publication token under the swap lock, so a
+/// successor publication is never discarded or overwritten.
+pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
+    let (Some(root), Some(_name)) = (dir.parent(), dir.file_name()) else { return false };
+    let Some(_swap) = swap_lock(root) else { return false };
+    let Some((current, backup)) = read_publication(dir) else { return false };
+    if token != Some(current.as_str()) {
+        return false;
+    }
+    let old = root.join(backup);
+    if !old.exists() {
+        return false;
+    }
     if loaded {
         let _ = std::fs::remove_dir_all(&old);
         false

@@ -574,10 +574,8 @@ fn replaced_backup(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// An update's load: a version that works clears what `unpack` set aside, and one that fails puts
 /// the version it replaced back, so a broken update never leaves the add-in gone (#8297).
-fn settle_update(dir: &std::path::Path, loaded: bool) -> bool {
-    // Use the exact `.replaced-{id}-{pid}` path `unpack` created, not a prefix scan that can
-    // pick an earlier process's stale backup.
-    wordcraft_plugin::install::settle_update(dir, loaded)
+fn settle_update(dir: &std::path::Path, loaded: bool, token: Option<&str>) -> bool {
+    wordcraft_plugin::install::settle_update(dir, loaded, token)
 }
 
 /// Picks up a finished download and loads the add-in (every frame; nothing to do most of them).
@@ -627,10 +625,11 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
                 }
             };
             let force = !confirmed.is_empty();
+            let token = wordcraft_plugin::install::publication_token(&dir);
             let outcome =
                 load_unpacked(app, &dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
             if outcome.is_err() {
-                if settle_update(&dir, false) {
+                if settle_update(&dir, false, token.as_deref()) {
                     let _ = wordcraft_plugin::load(&dir);
                 }
             }
@@ -648,8 +647,9 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
                     let dir = wordcraft_plugin::install::publish_staged(&staged).inspect_err(|_| {
                         let _ = std::fs::remove_dir_all(&staged);
                     })?;
+                    let token = wordcraft_plugin::install::publication_token(&dir);
                     let out = load_unpacked(app, &dir, false).map(|info| (info, release));
-                    if out.is_err() && settle_update(&dir, false) {
+                    if out.is_err() && settle_update(&dir, false, token.as_deref()) {
                         let _ = wordcraft_plugin::load(&dir);
                     }
                     out
