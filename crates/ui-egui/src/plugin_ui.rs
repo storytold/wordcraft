@@ -491,7 +491,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) -> Result<(), 
                     Err(e) => {
                         // The reply's edits committed before this open failed; undo them so a
                         // retry of the retained dialog does not duplicate them.
-                        if result.get("edited").and_then(Value::as_bool) == Some(true) {
+                        if result.get("undoable").and_then(Value::as_bool) == Some(true) {
                             let _ = app.run("edit.undo", json!({}));
                         }
                         app.status(e.clone());

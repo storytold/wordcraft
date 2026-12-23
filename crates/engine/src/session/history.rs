@@ -375,6 +375,7 @@ impl Session {
             column: std::mem::replace(&mut self.column, u.column),
             formatting_only: true,
         };
+        self.clamp_selection();
         self.redo.push(Arc::new(cur));
         true
     }
@@ -398,6 +399,7 @@ impl Session {
             column: std::mem::replace(&mut self.column, u.column),
             formatting_only: true,
         };
+        self.clamp_selection();
         self.history.push(Arc::new(cur));
         true
     }

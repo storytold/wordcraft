@@ -37,8 +37,8 @@ const MAX_HELD: usize = 1_000;
 /// Roots besides `body` and `meta`, each with its own observer.
 const MAP_ROOTS: [&str; 10] = ["headers", "footers", "notes", "textBoxes", "comments", "styles", "numbering", "settings", "media", "files"];
 /// The document-wide values in `settings`.
-const SETTINGS_KEYS: [&str; 9] =
-    ["settings", "lastSection", "core", "sources", "customProps", "revisions", "footnoteSeparators", "endnoteSeparators", "ribbon"];
+const SETTINGS_KEYS: [&str; 10] =
+    ["settings", "lastSection", "core", "sources", "customProps", "revisions", "footnoteSeparators", "endnoteSeparators", "ribbon", "glossary"];
 /// The key of the style sheet's defaults in `styles`.
 const STYLE_DEFAULTS: &str = "@defaults";
 
@@ -1114,6 +1114,8 @@ fn read_roots<T: ReadTxn>(txn: &T, d: &mut Document, base: Option<&Document>, ro
                 set_settings_value(d, key, v);
             } else if key == "ribbon" && r.contains_key(txn, key) {
                 d.ribbon = None;
+            } else if key == "glossary" && r.contains_key(txn, key) {
+                d.glossary.clear();
             }
         }
     }

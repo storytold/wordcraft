@@ -520,8 +520,12 @@ impl Ctx {
                         }
                     }
                 }
+                let mut baselines: HashMap<(String, String), (Option<Json>, u64)> = HashMap::new();
                 for (k, prop, stamp, old) in pending.optimistic {
-                    if self.set_at.get(&(k.clone(), prop.clone())) == Some(&stamp) {
+                    baselines.entry((k, prop)).and_modify(|(_, last)| *last = stamp).or_insert((old, stamp));
+                }
+                for ((k, prop), (old, last)) in baselines {
+                    if self.set_at.get(&(k.clone(), prop.clone())) == Some(&last) {
                         self.set_at.remove(&(k.clone(), prop.clone()));
                         if let Some(old) = old {
                             self.cache.entry(k).or_default().insert(prop, old);
@@ -966,5 +970,16 @@ mod tests {
         let (_, pending) = c.take();
         assert!(c.apply(pending, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), None, "rejected write is discarded");
+
+        // Two writes of the same property in one rejected batch restore the batch-entry value.
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(false));
+        let (_, pending) = c.take();
+        c.apply(pending, &json!({"results": []})).unwrap();
+        c.set(&at, "bold", json!(true));
+        c.set(&at, "bold", json!(false));
+        let (_, pending) = c.take();
+        assert!(c.apply(pending, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(false)));
     }
 }

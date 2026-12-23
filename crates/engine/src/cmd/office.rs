@@ -368,7 +368,7 @@ pub(crate) fn run_actions(
         // An object made earlier in the same sync is named by that action's result.
         let a = with_results(a, &results);
         let pending_before = s.pending.clone();
-        let pending_at_before = s.pending_at.clone();
+        let mut pending_at_before = s.pending_at.clone();
         let r = run_action(s, addin, perm, &a);
         match r {
             Ok((v, keep_selection)) => {
@@ -377,9 +377,13 @@ pub(crate) fn run_actions(
                     let edits = EDITS.with(|e| e.borrow().1.clone());
                     let collapsed = user_sel.anchor == user_sel.focus;
                     let anchor_start = user_sel.anchor <= user_sel.focus;
-                    for edit in &edits[reconciled..] {
+                    let pending_edits = edits[reconciled..].to_vec();
+                    for edit in &pending_edits {
                         shift_pos(&mut user_sel.anchor, &edit.1, collapsed || anchor_start);
                         shift_pos(&mut user_sel.focus, &edit.1, collapsed || !anchor_start);
+                        if let Some(at) = pending_at_before.as_mut() {
+                            shift_pos(at, &edit.1, false);
+                        }
                     }
                     reconciled = edits.len();
                 }
@@ -1186,7 +1190,6 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     if text.is_empty() {
         if at != to {
             run(s, "text.delete", json!({}))?;
-            note_topology(s, paras_before, &at.path);
         }
     } else {
         // The paste path skips a field end before inserting: record the edit where the text

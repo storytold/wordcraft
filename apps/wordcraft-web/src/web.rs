@@ -162,6 +162,7 @@ pub fn start() {
                             started: false,
                             unsent,
                             retained,
+                            doc_dirty,
                             refused,
                             pending_save: false,
                         }
