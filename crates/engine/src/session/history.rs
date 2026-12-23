@@ -284,6 +284,14 @@ impl Session {
         !self.redo.is_empty()
     }
 
+    pub(crate) fn formatting_undo_available(&self) -> bool {
+        self.formatting_available(false)
+    }
+
+    pub(crate) fn formatting_redo_available(&self) -> bool {
+        self.formatting_available(true)
+    }
+
     fn formatting_available(&self, redo: bool) -> bool {
         let Some(u) = (if redo { self.redo.last() } else { self.history.last() }) else { return false };
         if u.formatting_only {

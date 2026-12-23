@@ -143,6 +143,9 @@ pub struct Room {
     synced_rev: u64,
     /// The selection as Yjs relative positions, while remote changes are applied.
     pinned: Option<(Vec<u8>, Vec<u8>)>,
+    /// A shared Undo moved a content action to redo while a local formatting redo waited:
+    /// shared redo must run first to preserve action order.
+    redo_shared_first: bool,
     outbox: RefCell<Vec<Json>>,
     in_memory: bool,
     /// Status-bar messages not shown yet ([`Session::collab_take_notices`]).
@@ -498,6 +501,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         exited_at: None,
         synced_rev: s.rev(),
         pinned: None,
+        redo_shared_first: false,
         outbox: Default::default(),
         in_memory,
         notices: vec![],
@@ -758,12 +762,14 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
     // belong to the local history; undo/redo them without touching the shared replica, consuming
     // up to the requested count before any shared steps.
     let mut local_did = 0u64;
-    for _ in 0..steps {
-        let done = if undo { s.undo_formatting_only() } else { s.redo_formatting_only() };
-        if !done {
-            break;
+    if undo || !r.redo_shared_first {
+        for _ in 0..steps {
+            let done = if undo { s.undo_formatting_only() } else { s.redo_formatting_only() };
+            if !done {
+                break;
+            }
+            local_did += 1;
         }
-        local_did += 1;
     }
     if local_did > 0 && local_did == steps {
         r.pinned = None;
@@ -787,6 +793,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             Ok(Some(update)) => {
                 did += 1;
                 send_update(&r, &update);
+                if undo && s.formatting_redo_available() {
+                    r.redo_shared_first = true;
+                }
             }
             Ok(None) => break,
             Err(e) => {
@@ -797,6 +806,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                 break;
             }
         }
+    }
+    if !undo && r.redo_shared_first && !r.replica.can_redo() {
+        r.redo_shared_first = false;
     }
     if did > 0 {
         match r.replica.refresh(&s.doc) {
