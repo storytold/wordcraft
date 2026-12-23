@@ -39,7 +39,7 @@ Ordinary Find and Replace treat a keyboard apostrophe (`'`) as a straight or typ
 
 ## Finding whole words beside a maqaf (#11813)
 
-The Hebrew maqaf (`־`, U+05BE) joins two words into one, so a whole-word, prefix or suffix search doesn't take it as a word edge: `אב` is not found in `אב־גד`, while the joined word itself is. An ordinary hyphen still separates words. Pinned by `crates/engine/src/tests/find_maqaf.rs`.
+The Hebrew maqaf (`־`, U+05BE) joins two words into one, so a whole-word, prefix or suffix search doesn't take it as a word edge: `אב` is not found in `אב־גד`, while the joined word itself is, also for a regular expression that lists half of it first (`אב|אב־גד`). An ordinary hyphen still separates words. Pinned by `crates/engine/src/tests/find_maqaf.rs`.
 
 ## Replacing with a typed quote (#7307)
 

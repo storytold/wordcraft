@@ -612,6 +612,84 @@ fn in_editable_region(ranges: &mut std::iter::Peekable<std::slice::Iter<'_, (Pos
     ranges.peek().is_some_and(|(start, _)| start <= a)
 }
 
+/// The offset after the character at `i`.
+fn after_char(hay: &str, i: usize) -> usize {
+    hay.get(i..).and_then(|t| t.chars().next()).map_or(i + 1, |c| i + c.len_utf8())
+}
+
+/// Where the search goes on after a match: past it, or one character on when it is empty or part of a longer word.
+fn next_search_start(hay: &str, span: &std::ops::Range<usize>, part_of_longer: bool) -> usize {
+    if part_of_longer {
+        after_char(hay, span.start)
+    } else if span.is_empty() {
+        after_char(hay, span.end)
+    } else {
+        span.end
+    }
+}
+
+/// What the maqaf rule makes of a match.
+enum MaqafRule {
+    /// The match stands.
+    Keep,
+    /// The match ends beside a maqaf, but the pattern also matches up to this other end.
+    OtherEnd(std::ops::Range<usize>),
+    /// The match is part of a longer word.
+    Skip,
+}
+
+/// A match that must start a word may not follow a maqaf, nor may one that must end a word precede one.
+/// A start beside a maqaf rules out every match there; a bad end may have another end at the same start.
+/// `limit` is where the search range ends.
+fn maqaf_rule(hay: &str, span: &std::ops::Range<usize>, c: &find_pattern::Compiled, retry: Option<&mut EndRetry>, limit: usize) -> MaqafRule {
+    let start_joined = c.word_start && hay.get(..span.start).is_some_and(|t| t.ends_with(find_pattern::MAQAF));
+    let end_joined = c.word_end && hay.get(span.end..).is_some_and(|t| t.starts_with(find_pattern::MAQAF));
+    if !(start_joined || end_joined) || span.is_empty() {
+        return MaqafRule::Keep;
+    }
+    match retry.filter(|_| !start_joined).and_then(|r| r.find(hay, span.start, limit)) {
+        Some(other) => MaqafRule::OtherEnd(other),
+        None => MaqafRule::Skip,
+    }
+}
+
+/// The search pattern followed by the character after the match, which must not be a maqaf. It
+/// finds the other end of a match the maqaf rule rejected, such as `אב־גד` for `אב|אב־גד`.
+struct EndRetry {
+    re: regex_automata::meta::Regex,
+    caps: regex_automata::util::captures::Captures,
+}
+
+impl EndRetry {
+    const NEXT_GROUP: &'static str = "maqaf_next__";
+
+    /// None when the pattern is too large with the tail: a rejected match then counts as part of a longer word.
+    fn new(c: &find_pattern::Compiled, multi_line: bool) -> Option<Self> {
+        use regex_automata::{meta, util::syntax};
+        let pattern = format!("{}(?:(?P<{}>[^{}])|\\z)", c.pattern, Self::NEXT_GROUP, find_pattern::MAQAF);
+        let re = meta::Regex::builder()
+            .syntax(syntax::Config::new().case_insensitive(c.case_insensitive).multi_line(multi_line))
+            .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
+            .build(&pattern)
+            .ok()?;
+        let caps = re.create_captures();
+        Some(Self { re, caps })
+    }
+
+    /// The match that starts at `start` and ends at or before `end` with a word edge not before a maqaf.
+    /// Its groups stay in `self.caps`.
+    fn find(&mut self, hay: &str, start: usize, end: usize) -> Option<std::ops::Range<usize>> {
+        // The character just past `end` is the one that must not be a maqaf.
+        let limit = hay.get(end..).and_then(|t| t.chars().next()).map_or(end, |c| end + c.len_utf8());
+        let input = regex_automata::Input::new(hay).range(start..limit).anchored(regex_automata::Anchored::Yes);
+        self.re.search_captures(&input, &mut self.caps);
+        let m = self.caps.get_match()?;
+        let tail = self.re.group_info().to_index(regex_automata::PatternID::ZERO, Self::NEXT_GROUP).and_then(|i| self.caps.get_group(i));
+        let found = start..tail.map_or(m.end(), |g| g.start);
+        (found.end > start && found.end <= end).then_some(found)
+    }
+}
+
 /// Replace All curls a typed quote by the previous replacement when two matches touch.
 /// Single Replace uses the text as it is, since it changes only the selected match (#7307).
 fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<Vec<Found>, CmdError> {
@@ -628,6 +706,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
         .build(&c.pattern)
         .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))?;
+    let mut end_retry = c.word_end.then(|| EndRetry::new(&c, opts.regex)).flatten();
     let pieces = with_rep.then(|| {
         let index = |name: &str| re.group_info().to_index(regex_automata::PatternID::ZERO, name);
         find_pattern::resolve_names(find_pattern::parse_replace(&f.replace, &opts), &index)
@@ -723,42 +802,38 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
             loop {
                 re.search_captures(&input, &mut caps);
                 let Some(m) = caps.get_match() else { break };
-                let joined = (c.word_start && hay.get(..m.start()).is_some_and(|t| t.ends_with(find_pattern::MAQAF)))
-                    || (c.word_end && hay.get(m.end()..).is_some_and(|t| t.starts_with(find_pattern::MAQAF)));
-                if joined && !m.is_empty() {
-                    // Part of a longer word. A match may still overlap this one, so retry one character on.
-                    let retry = m.start() + hay.get(m.start()..).and_then(|t| t.chars().next()).map_or(1, char::len_utf8);
-                    if retry > input.end() {
-                        break;
-                    }
-                    input.set_start(retry);
-                    continue;
+                let mut span = m.range();
+                // The groups of the match: those of `end_retry` when its other end was taken.
+                let mut other_end = false;
+                let rule = maqaf_rule(&hay, &span, &c, end_retry.as_mut(), input.end());
+                let part_of_longer = matches!(rule, MaqafRule::Skip);
+                if let MaqafRule::OtherEnd(other) = rule {
+                    span = other;
+                    other_end = true;
                 }
-                // Step past an empty match so the search moves on.
-                let next = if m.is_empty() {
-                    hay.get(m.end()..).and_then(|t| t.chars().next()).map_or(m.end() + 1, |c| m.end() + c.len_utf8())
-                } else {
-                    m.end()
-                };
+                // Step past an empty match so the search moves on. A match that is part of a longer
+                // word may still be overlapped by another, so retry one character on.
+                let next = next_search_start(&hay, &span, part_of_longer);
                 if next > input.end() {
                     break;
                 }
                 input.set_start(next);
-                if m.is_empty() {
+                if part_of_longer || span.is_empty() {
                     continue;
                 }
-                let (Some(a), Some(b)) = (pos_of(m.start(), false), pos_of(m.end(), true)) else { continue };
+                let groups = end_retry.as_ref().filter(|_| other_end).map_or(&caps, |r| &r.caps);
+                let (Some(a), Some(b)) = (pos_of(span.start, false), pos_of(span.end, true)) else { continue };
                 // A protected match neither uses a replacement slot nor changes the text
                 // that determines the curl of the next quote.
                 if regions.as_mut().is_some_and(|ranges| !in_editable_region(ranges, &a, &b)) {
                     continue;
                 }
-                let found = hay.get(m.range()).unwrap_or("");
+                let found = hay.get(span.clone()).unwrap_or("");
                 // A quote curls by the character in front of the match as it will read.
                 // A section mark starts a paragraph.
                 let before = match last {
-                    Some((end, c)) if end == m.start() => c,
-                    _ => hay.get(..m.start()).and_then(|t| t.chars().next_back()),
+                    Some((end, c)) if end == span.start => c,
+                    _ => hay.get(..span.start).and_then(|t| t.chars().next_back()),
                 }
                 .filter(|c| *c != find_pattern::SECT_MARK);
                 let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
@@ -766,8 +841,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     let captured = |range| {
                         if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
                     };
-                    let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
-                    find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
+                    let group = |n: usize| groups.get_group(n).map(|g| captured(g.range()).into_owned());
+                    find_pattern::expand(pc, &captured(span.clone()), &group, &s.clipboard_text, quotes)
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
@@ -778,7 +853,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     if out.len() >= limit {
                         return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
                     }
-                    last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
+                    last = Some((span.end, rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                 }
                 out.push(Found { a, b, rep, keep });
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
