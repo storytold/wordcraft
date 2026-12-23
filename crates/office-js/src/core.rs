@@ -448,6 +448,27 @@ impl Ctx {
         }
     }
 
+    /// Restores the pre-batch value for optimistic sets that still own the cache entry.
+    fn rollback_optimistic(&mut self, optimistic: Vec<(String, String, u64, Option<Json>)>) {
+        let mut baselines: HashMap<(String, String), (Option<Json>, u64)> = HashMap::new();
+        for (k, prop, stamp, old) in optimistic {
+            baselines.entry((k, prop)).and_modify(|(_, last)| *last = stamp).or_insert((old, stamp));
+        }
+        for ((k, prop), (old, last)) in baselines {
+            if self.set_at.get(&(k.clone(), prop.clone())) == Some(&last) {
+                self.set_at.remove(&(k.clone(), prop.clone()));
+                if let Some(old) = old {
+                    self.cache.entry(k).or_default().insert(prop, old);
+                } else if let Some(map) = self.cache.get_mut(&k) {
+                    map.remove(&prop);
+                    if map.is_empty() {
+                        self.cache.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+
     /// A sync that never reached the host: release its in-flight pins so a retry can queue them.
     pub fn abandon(&mut self, pending: Pending) {
         let mut repin = Vec::new();
@@ -472,6 +493,7 @@ impl Ctx {
                 x.action = Some(i);
             }
         }
+        self.rollback_optimistic(pending.optimistic);
     }
 
     fn keep_items(&mut self, path: &[Json], props: &Map<String, Json>, named: Option<Named>, stamp: u64) {
@@ -520,23 +542,7 @@ impl Ctx {
                         }
                     }
                 }
-                let mut baselines: HashMap<(String, String), (Option<Json>, u64)> = HashMap::new();
-                for (k, prop, stamp, old) in pending.optimistic {
-                    baselines.entry((k, prop)).and_modify(|(_, last)| *last = stamp).or_insert((old, stamp));
-                }
-                for ((k, prop), (old, last)) in baselines {
-                    if self.set_at.get(&(k.clone(), prop.clone())) == Some(&last) {
-                        self.set_at.remove(&(k.clone(), prop.clone()));
-                        if let Some(old) = old {
-                            self.cache.entry(k).or_default().insert(prop, old);
-                        } else if let Some(map) = self.cache.get_mut(&k) {
-                            map.remove(&prop);
-                            if map.is_empty() {
-                                self.cache.remove(&k);
-                            }
-                        }
-                    }
-                }
+                self.rollback_optimistic(pending.optimistic);
                 return Err(e);
             }
         };

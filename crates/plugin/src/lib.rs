@@ -638,6 +638,13 @@ impl Plugin {
             Ok(v) => Ok(v),
             Err(e) if e.fatal => {
                 // The connection is gone or out of step: stop the process and start afresh next time.
+                let generation = match state {
+                    State::Running(conn) => conn.generation(),
+                    _ => 0,
+                };
+                if generation != 0 {
+                    self.last_exited.store(generation, Ordering::Relaxed);
+                }
                 *failures += 1;
                 log::warn!("plugin {}: {} (failure {failures} of {MAX_FAILURES})", self.manifest.id, e.message);
                 *state =

@@ -263,6 +263,7 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     // Swap it in for an earlier install of the same plugin.
     let target = root.join(&manifest.id);
     let old = root.join(format!(".replaced-{}-{}", manifest.id, std::process::id()));
+    let discard = root.join(format!(".discard-{}-{}", manifest.id, std::process::id()));
     if target.exists() {
         let existing = std::fs::read_to_string(target.join("plugin.json")).ok().and_then(|t| Manifest::parse(&t).ok());
         if let Some(existing) = existing
@@ -271,14 +272,24 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(format!("{} already holds plugin {} (not {})", target.display(), existing.id, manifest.id));
         }
-        let _ = std::fs::remove_dir_all(&old);
-        std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+        let _ = std::fs::remove_dir_all(&discard);
+        if old.exists() {
+            // Keep the last proven backup; an untested current install is moved aside.
+            std::fs::rename(&target, &discard).map_err(|e| format!("{}: {e}", target.display()))?;
+        } else {
+            std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+        }
     }
     if let Err(e) = std::fs::rename(&staging, &target) {
-        let _ = std::fs::rename(&old, &target);
+        if discard.exists() {
+            let _ = std::fs::rename(&discard, &target);
+        } else {
+            let _ = std::fs::rename(&old, &target);
+        }
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("{}: {e}", target.display()));
     }
+    let _ = std::fs::remove_dir_all(&discard);
     // The version it replaces stays beside it until the new one loads: `settle_update` clears it
     // when the load worked and puts it back when it did not (#8297).
     Ok(target)
