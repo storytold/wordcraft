@@ -48,7 +48,7 @@ pub(super) fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce() -> i
 /// refuse it with `ENOTSUP` #6155, `EINVAL`, or `ENOTTY`), this falls back to a plain `fsync`,
 /// as Apple's own `removefile` and SQLite do. Plain `fsync` flushes to the drive controller but
 /// does not guarantee disk cache durability; any other error is returned as it is.
-fn sync_file(file: &File) -> io::Result<()> {
+pub(super) fn sync_file(file: &File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     let plain = || rustix::fs::fsync(file).map_err(io::Error::from);
     #[cfg(not(target_vendor = "apple"))]

@@ -259,6 +259,25 @@ mod install {
     }
 
     #[test]
+    fn publish_commits_consent_under_lock_so_discovery_keeps_the_candidate() {
+        let scratch = Scratch::new("publish-consent");
+        let root = scratch.path().to_path_buf();
+        let live = root.join("acme.pub");
+        std::fs::create_dir_all(&live).unwrap();
+        let old = manifest("acme.pub");
+        std::fs::write(live.join("plugin.json"), &old).unwrap();
+        let new = br#"{"id":"acme.pub","name":"New","run":{"command":"run.sh"}}"#.to_vec();
+        let staging = crate::install::stage(&zip(&[("plugin.json", &new, 0o644)]), &root).unwrap();
+        assert!(staging.join(crate::install::PENDING_CONSENT).is_file());
+        let published = crate::install::publish_staged(&staging).unwrap();
+        assert_eq!(published, live);
+        assert!(!live.join(crate::install::PENDING_CONSENT).exists(), "publication commits consent before releasing the swap lock");
+        let found = crate::discover_folders(&[], &[root.clone()]);
+        assert!(found.contains(&live));
+        assert!(std::fs::read_to_string(live.join("plugin.json")).unwrap().contains("\"New\""), "discovery keeps the approved candidate");
+    }
+
+    #[test]
     fn staged_install_does_not_touch_the_live_plugin_until_published() {
         let scratch = Scratch::new("stage-live");
         let root = scratch.path().to_path_buf();

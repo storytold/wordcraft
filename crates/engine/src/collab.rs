@@ -830,6 +830,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             if local_next {
                 if s.redo_formatting_only() {
                     r.redo_order.pop_back();
+                    if r.replica.is_ready() {
+                        r.pinned = r.replica.sticky(&s.sel.anchor).zip(r.replica.sticky(&s.sel.focus));
+                    }
                     did += 1;
                     continue;
                 }
@@ -854,6 +857,11 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                         }
                     }
                     s.retire_checkpoint_after_shared_undo(1);
+                } else if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
+                    apply_refreshed(s, &mut r, out, false);
+                    if r.replica.is_ready() {
+                        r.pinned = r.replica.sticky(&s.sel.anchor).zip(r.replica.sticky(&s.sel.focus));
+                    }
                 }
             }
             Ok(None) => {

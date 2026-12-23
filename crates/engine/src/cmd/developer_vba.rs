@@ -488,6 +488,9 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"recording": true}));
     }
     let Some((_, steps)) = s.recording.clone() else { return Ok(json!({"recording": false})) };
+    if crate::cmd::protect::check_before(s, "developer.saveModule", &json!({}))? {
+        return Err(CmdError::Disabled("developer.recordMacro: stop protection before exporting the recorded macro".into()));
+    }
     let steps: Vec<Value> =
         steps.into_iter().filter(|(id, _)| !id.starts_with("developer.")).map(|(id, p)| json!({"command": id, "params": p})).collect();
     let (plugin, _) = macro_plugin(v)?;
@@ -544,4 +547,18 @@ fn macro_security(s: &mut Session, v: &Value) -> CmdResult {
         s.prefs.macro_security = level.to_string();
     }
     Ok(json!({"level": s.prefs.macro_security}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_document_refuses_recording_export_and_keeps_recording() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.doc.settings.protection = Some("readOnly".into());
+        s.recording = Some((String::new(), vec![("text.insert".into(), json!({"text": "hi"}))]));
+        assert!(s.run("developer.recordMacro", &json!({"stop": true})).is_err());
+        assert!(s.recording.is_some(), "the recording stays for a retry after protection is stopped");
+    }
 }

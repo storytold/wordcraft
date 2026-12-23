@@ -135,7 +135,7 @@ impl Host {
             log::warn!("Office add-ins: no office-js library next to the app (build it with `cargo xtask office-js`)");
             inner.missing_library_logged = true;
         }
-        inner.views.retain(|_, v| !v.closed);
+        inner.views.retain(|_, v| !v.closed.get());
         for (key, view) in inner.views.iter_mut() {
             let scale = view.scale.max(0.01);
             let bounds = Rect {
@@ -149,6 +149,7 @@ impl Host {
                 let nav_allowed = view.allowed.clone();
                 let trusted_page = view.page.clone();
                 let closed = view.closed.clone();
+                let nav_closed = closed.clone();
                 let scripts = view.scripts.clone();
                 let nav_inbox = inbox.clone();
                 let nav_key = key.clone();
@@ -164,7 +165,7 @@ impl Host {
                     // As in Office: the pane stays on the add-in's origin and its `<AppDomains>`
                     // (the page there gets the document); any other link opens in the browser.
                     .with_navigation_handler(move |url| {
-                        if closed.get() {
+                        if nav_closed.get() {
                             return true;
                         }
                         if url == "about:blank" || office_pane::origin_allowed(&url, &nav_allowed.borrow()) {
@@ -216,7 +217,7 @@ impl Host {
                     Ok(w) => view.webview = Some(w),
                     Err(e) => {
                         log::warn!("Office add-in pane {key}: {e}");
-                        view.closed = true;
+                        view.closed.set(true);
                         continue;
                     }
                 }

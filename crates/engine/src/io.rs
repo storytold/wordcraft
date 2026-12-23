@@ -983,8 +983,16 @@ fn write_checked_source(
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         use std::io::Write as _;
-        file.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        return file.metadata().map(|m| FileStamp::of(&m)).map_err(|e| format!("{}: {e}", path.display()));
+        let written = file.write_all(bytes).and_then(|()| safe_save::sync_file(&file)).and_then(|()| file.metadata());
+        let meta = match written {
+            Ok(meta) => meta,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(format!("{}: {e}", path.display()));
+            }
+        };
+        return Ok(FileStamp::of(&meta));
     }
     match safe_save::write_checked(path, bytes, check) {
         Ok(meta) => Ok(FileStamp::of(&meta)),

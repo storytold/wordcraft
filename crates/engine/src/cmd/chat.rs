@@ -84,6 +84,9 @@ fn new_id(chat: &Chat) -> String {
 /// Applies a chat edit: through the room in a live session, to the document's chat otherwise.
 /// Marks the document modified (not an undo step). The messages a clear removed.
 fn apply(s: &mut Session, op: ChatOp) -> Result<usize, CmdError> {
+    if s.doc.passthrough.keys().any(|k| k.trim_start_matches('/').eq_ignore_ascii_case(wordcraft_doc::chat::PART_NAME)) {
+        return Err(CmdError::Disabled("chat is shared with another relationship in this document and can't be changed".into()));
+    }
     let removed = match crate::collab::chat_op(s, &op) {
         Some(r) => {
             let (removed, chat) = r?;
@@ -158,5 +161,19 @@ fn export(s: &mut Session, prm: &Value) -> CmdResult {
             Ok(json!({"format": "json", "text": serde_json::to_string_pretty(&j).unwrap_or_default(), "chat": j}))
         }
         other => Err(bad(format!("`format` is \"text\" or \"json\", not {other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_shared_chat_part_rejects_mutations_before_changing_document() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.doc.passthrough.insert(wordcraft_doc::chat::PART_NAME.to_string(), std::sync::Arc::new(b"{\"messages\":[]}".to_vec()));
+        assert!(s.run("chat.send", &json!({"text": "hi"})).is_err());
+        assert!(s.run("chat.clear", &json!({})).is_err());
+        assert!(s.doc.chat.is_empty(), "rejected mutations leave the model chat empty and saveable");
     }
 }

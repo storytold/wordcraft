@@ -530,12 +530,23 @@ impl Ctx {
                 }
             }
             let (old, last) = baselines.remove(&kp).unwrap_or((None, 0));
-            let surviving = self.pending_writes.get(&kp).and_then(|p| p.iter().max_by_key(|(s, _)| *s).map(|(_, v)| v.clone()));
-            let target = surviving.or_else(|| self.baseline.get(&kp).cloned().unwrap_or(old));
+            let surviving = self.pending_writes.get(&kp).and_then(|p| p.iter().max_by_key(|(s, _)| *s).map(|(s, v)| (*s, v.clone())));
+            let confirmed = self.baseline.get(&kp).cloned().unwrap_or(old);
+            let (target, owner) = match surviving {
+                Some((s, v)) => (Some(v), Some(s)),
+                None => (confirmed.clone(), None),
+            };
             if self.set_at.get(&kp) == Some(&last) {
-                self.set_at.remove(&kp);
-                if let Some(old) = target.clone() {
-                    self.cache.entry(k.clone()).or_default().insert(prop.clone(), old);
+                match owner {
+                    Some(s) => {
+                        self.set_at.insert(kp.clone(), s);
+                    }
+                    None => {
+                        self.set_at.remove(&kp);
+                    }
+                }
+                if let Some(value) = target.clone() {
+                    self.cache.entry(k.clone()).or_default().insert(prop.clone(), value);
                 } else if let Some(map) = self.cache.get_mut(&k) {
                     map.remove(&prop);
                     if map.is_empty() {
@@ -543,7 +554,9 @@ impl Ctx {
                     }
                 }
             }
-            self.baseline.insert(kp, target);
+            if owner.is_none() {
+                self.baseline.insert(kp, confirmed);
+            }
         }
     }
 
@@ -1135,6 +1148,23 @@ mod tests {
         assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "older pending write remains visible");
         c.apply(older, &json!({"results": []})).unwrap();
         assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "older write success keeps its value");
+    }
+
+    #[test]
+    fn rejecting_older_write_after_newer_rejection_restores_loaded_baseline() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(false));
+        let (_, loaded) = c.take();
+        c.apply(loaded, &json!({"results": []})).unwrap();
+        c.set(&at, "bold", json!(true));
+        let (_, older) = c.take();
+        c.set(&at, "bold", json!(false));
+        let (_, newer) = c.take();
+        assert!(c.apply(newer, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(true)));
+        assert!(c.apply(older, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(false)), "both writes failed, getter returns loaded baseline");
     }
 
     #[test]

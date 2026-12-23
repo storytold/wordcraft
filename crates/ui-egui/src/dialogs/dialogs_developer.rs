@@ -755,31 +755,42 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             let source = format!("Attribute VB_Name = \"{name}\"\r\n");
             if elsewhere {
                 crossed(e);
-            } else if current_modules(app, e).is_ok_and(|ms| ms.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name))) {
-                e.error = Some(format!("module {name} already exists; reopen the editor to refresh the module list"));
             } else {
-                let mut params = json!({"name": name, "source": source});
-                if let Some(plugin) = &e.plugin {
-                    params["plugin"] = json!(plugin);
-                }
-                match app.run("developer.saveModule", params) {
-                    Ok(_) => {
-                        // The open module's unsaved text stays with it, as switching does (#8297).
-                        if e.dirty
-                            && let Some(m) = e.modules.get(e.current)
-                        {
-                            let open = m.0.clone();
-                            e.parked.retain(|(n, _)| *n != open);
-                            e.parked.push((open, e.text.clone()));
-                        }
-                        e.modules.push((name, "standard".into(), source.clone()));
-                        e.current = e.modules.len() - 1;
-                        e.text = source;
-                        e.dirty = false;
-                        e.error = None;
-                        e.new_module.clear();
+                let insert = match current_modules(app, e) {
+                    Err(err) => {
+                        e.error = Some(err);
+                        false
                     }
-                    Err(err) => e.error = Some(err),
+                    Ok(ms) if ms.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) => {
+                        e.error = Some(format!("module {name} already exists; reopen the editor to refresh the module list"));
+                        false
+                    }
+                    Ok(_) => true,
+                };
+                if insert {
+                    let mut params = json!({"name": name, "source": source});
+                    if let Some(plugin) = &e.plugin {
+                        params["plugin"] = json!(plugin);
+                    }
+                    match app.run("developer.saveModule", params) {
+                        Ok(_) => {
+                            // The open module's unsaved text stays with it, as switching does (#8297).
+                            if e.dirty
+                                && let Some(m) = e.modules.get(e.current)
+                            {
+                                let open = m.0.clone();
+                                e.parked.retain(|(n, _)| *n != open);
+                                e.parked.push((open, e.text.clone()));
+                            }
+                            e.modules.push((name, "standard".into(), source.clone()));
+                            e.current = e.modules.len() - 1;
+                            e.text = source;
+                            e.dirty = false;
+                            e.error = None;
+                            e.new_module.clear();
+                        }
+                        Err(err) => e.error = Some(err),
+                    }
                 }
             }
         }
