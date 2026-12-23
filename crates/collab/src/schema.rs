@@ -337,6 +337,7 @@ fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F, depth: u
                                 }
                             }
                             Out::Any(other) if from_json::<InlineObject>(to_json(&other)).is_none() => return true,
+                            Out::Any(_) => {}
                             _ => return true,
                         }
                     }

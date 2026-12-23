@@ -1051,9 +1051,7 @@ impl Live {
             self.fetch(s);
         }
         self.welcomed = true;
-        if std::mem::take(&mut self.save_when_ready) {
-            self.save_now();
-        }
+        let deferred_save = std::mem::take(&mut self.save_when_ready);
         if seeded && self.seeding {
             self.seeding = false;
             if !self.cfg.view
@@ -1068,6 +1066,9 @@ impl Live {
         }
         for msg in std::mem::take(&mut self.pending_save_results) {
             self.out.push(Action::Send(Frame::Control(msg).encode()));
+        }
+        if deferred_save {
+            self.save_now();
         }
         self.queued_bytes = 0;
         self.engine_status(s, "online");
@@ -1335,7 +1336,7 @@ impl Live {
             self.out.push(Action::Status(tl!("This document is view only").to_string()));
             return;
         }
-        if matches!(self.phase, Phase::Closed | Phase::Expired) {
+        if matches!(self.phase, Phase::Closed | Phase::Expired | Phase::Failed) {
             self.out.push(Action::Status(tl!("This live session has ended: use File > Save As to keep this document").to_string()));
             return;
         }

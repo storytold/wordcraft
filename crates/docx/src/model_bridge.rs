@@ -503,15 +503,16 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     }
     let manifest = doc.passthrough.get(EMBEDDED_PARTS).cloned();
     let referenced_elsewhere = |part: &str, ribbon_rel: bool| {
+        let own = |rel: &str| if ribbon_rel { crate::custom_ui::is_ribbon_rel(rel) } else { rel == wordcraft_doc::chat::RELATIONSHIP };
         let manifest_hit = manifest.as_deref().is_some_and(|m| {
             String::from_utf8_lossy(m).lines().any(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
-                f.len() >= 5 && f[0] == "R" && f[4] == part && !(ribbon_rel && crate::custom_ui::is_ribbon_rel(f[3]))
+                f.len() >= 5 && f[0] == "R" && f[4] == part && !own(f[3])
             })
         });
         let roots_hit = String::from_utf8_lossy(&roots).lines().any(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            f.len() >= 3 && f[0] == "P" && f[2] == part && !(ribbon_rel && crate::custom_ui::is_ribbon_rel(f[1]))
+            f.len() >= 3 && f[0] == "P" && f[2] == part && !own(f[1])
         });
         manifest_hit || roots_hit
     };

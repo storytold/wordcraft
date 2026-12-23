@@ -208,11 +208,20 @@ pub(super) fn developer(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .label(tl!("Macros").to_string())
                         .icon(crate::icons::spec("macros"))
                         .show(ui);
-                    let label = if recording { tl!("Stop Recording").to_string() } else { tl!("Record Macro").to_string() };
-                    Button::command(CommandRef::with_params("developer.recordMacro", json!({"stop": recording})))
-                        .label(label)
-                        .icon(crate::icons::spec("macros"))
-                        .show(ui);
+                    let visible = crate::dialogs_developer::visible();
+                    let label = if recording && !visible {
+                        tl!("Cancel Recording").to_string()
+                    } else if recording {
+                        tl!("Stop Recording").to_string()
+                    } else {
+                        tl!("Record Macro").to_string()
+                    };
+                    let command = if recording && !visible {
+                        CommandRef::new("developer.cancelRecording")
+                    } else {
+                        CommandRef::with_params("developer.recordMacro", json!({"stop": recording}))
+                    };
+                    Button::command(command).label(label).icon(crate::icons::spec("macros")).show(ui);
                 });
                 Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                     Button::command(CommandRef::with_params("ui.dialog", json!({"name": "macroSecurity"})))

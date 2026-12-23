@@ -149,6 +149,9 @@ pub fn install_fetched(
     let loaded = load_from(s, &dir);
     if loaded.is_err() {
         wordcraft_plugin::install::settle_update(&dir, false);
+        if dir.join("plugin.json").is_file() {
+            let _ = wordcraft_plugin::load(&dir);
+        }
     }
     let mut info = loaded?;
     let plugin = fetched.manifest.id.clone();
@@ -549,6 +552,7 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let recording = s.recording.take();
     let last = s.last_command.clone();
     let home = s.document_id();
+    let reply_undo_mark = s.undo_mark();
     let mut failure = None;
     let mut switched = false;
     for (i, (id, params)) in reply.commands.iter().enumerate() {

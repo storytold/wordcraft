@@ -283,18 +283,28 @@ pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
     let target = root.join(&manifest.id);
     let old = backup_path(root, &manifest.id).unwrap_or_else(|| root.join(format!(".replaced-{}-{}", manifest.id, std::process::id())));
     let discard = root.join(format!(".discard-{}-{}", manifest.id, std::process::id()));
-    if target.exists() {
+    let had_target = target.exists();
+    if had_target {
         let existing = std::fs::read_to_string(target.join("plugin.json")).ok().and_then(|t| Manifest::parse(&t).ok());
         if let Some(existing) = existing
             && existing.id != manifest.id
         {
             return Err(format!("{} already holds plugin {} (not {})", target.display(), existing.id, manifest.id));
         }
+        // Retire the predecessor registration before the live folder changes identity, so a
+        // concurrent start cannot mix the old manifest with replacement files.
+        crate::unload(&manifest.id);
         let _ = std::fs::remove_dir_all(&discard);
         if old.exists() {
-            std::fs::rename(&target, &discard).map_err(|e| format!("{}: {e}", target.display()))?;
-        } else {
-            std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+            if let Err(e) = std::fs::rename(&target, &discard) {
+                if had_target {
+                    let _ = crate::load(&target);
+                }
+                return Err(format!("{}: {e}", target.display()));
+            }
+        } else if let Err(e) = std::fs::rename(&target, &old) {
+            let _ = crate::load(&target);
+            return Err(format!("{}: {e}", target.display()));
         }
     }
     if let Err(e) = std::fs::rename(staging, &target) {
@@ -302,6 +312,9 @@ pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
             let _ = std::fs::rename(&discard, &target);
         } else {
             let _ = std::fs::rename(&old, &target);
+        }
+        if had_target {
+            let _ = crate::load(&target);
         }
         return Err(format!("{}: {e}", target.display()));
     }

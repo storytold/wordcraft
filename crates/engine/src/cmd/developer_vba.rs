@@ -40,7 +40,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"name": string, "source": string, "plugin"?: id}: adds or replaces a code module (saved with the document as .docm)"#)
             .pure(),
         CommandSpec::new("developer.deleteModule", "Remove Module", LOC, delete_module).params(r#"{"name": string, "plugin"?: id}"#).pure(),
-        CommandSpec::new("developer.recordMacro", "Record Macro", LOC, record_macro)
+        CommandSpec::new("developer.recordMacro", "Record Macro", LOC, record_macro),
+        CommandSpec::new("developer.cancelRecording", "Cancel Recording", LOC, cancel_recording)
             .params(r#"{"stop"?: bool, "module"?: "Module1"} → {"recording"} or, when stopping, {"module", "source", "steps"}: records what you do as a VBA macro"#)
             .pure(),
         CommandSpec::new("developer.ribbon", "Ribbon Buttons", LOC, ribbon)
@@ -469,6 +470,12 @@ fn delete_module(s: &mut Session, v: &Value) -> CmdResult {
     call(s, "Remove Module", &plugin, "macros/deleteModule", json!({"name": name}))
 }
 
+/// Drops a recording without needing a macro provider to export it.
+fn cancel_recording(s: &mut Session, _v: &Value) -> CmdResult {
+    s.recording = None;
+    Ok(json!({"recording": false, "cancelled": true}))
+}
+
 /// Record Macro: WordCraft records the commands (as View › Macros does); stopping has the add-in
 /// write them as VBA at the end of the module (Module1 by default), as Word records it.
 fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
@@ -479,10 +486,6 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"recording": true}));
     }
     let Some((_, steps)) = s.recording.clone() else { return Ok(json!({"recording": false})) };
-    if wordcraft_plugin::macro_plugins().is_empty() {
-        s.recording = None;
-        return Ok(json!({"recording": false, "cancelled": true}));
-    }
     let steps: Vec<Value> =
         steps.into_iter().filter(|(id, _)| !id.starts_with("developer.")).map(|(id, p)| json!({"command": id, "params": p})).collect();
     let (plugin, _) = macro_plugin(v)?;

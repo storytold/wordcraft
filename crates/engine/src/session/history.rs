@@ -384,6 +384,15 @@ impl Session {
         (self.history.len() as u64).saturating_add(self.undo_evicted)
     }
 
+    /// Drops the steps recorded since `mark`, keeping only the history at the mark.
+    pub(crate) fn drop_undo_since(&mut self, mark: u64) {
+        if mark >= self.undo_evicted {
+            let keep = usize::try_from(mark - self.undo_evicted).unwrap_or(usize::MAX);
+            self.history.truncate(keep);
+            self.typing_open = false;
+        }
+    }
+
     /// Makes the steps recorded since `mark` one undo step, the first: a drag that applied its
     /// value as it went (a slider in a pane) undoes in one go.
     pub fn merge_undo_since(&mut self, mark: u64) {

@@ -359,7 +359,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
                 .and_then(|m| m.get("source").and_then(Value::as_str))
                 .map(str::to_string);
             let baseline = e.modules.iter().find(|(n, _, _)| n == &name).map(|(_, _, src)| src.clone());
-            if current != baseline {
+            if current != baseline && current.as_deref() != Some(source.as_str()) {
                 return Err(format!("module {name} changed outside this editor; reopen or reload it before saving"));
             }
             let mut params = json!({"name": name, "source": source});
