@@ -1317,7 +1317,9 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
             // move the saved selection only by the bytes actually removed (#8297).
             note(Edit::Reset);
             if !same_path {
-                note(Edit::Merge { at: a.path.clone(), at_start: a.off, at_after: a.off, from: b.path.clone(), from_off: b.off });
+                if paths(s).len() < paras_before {
+                    note(Edit::Merge { at: a.path.clone(), at_start: a.off, at_after: a.off, from: b.path.clone(), from_off: b.off });
+                }
                 note_topology(s, paras_before, &a.path);
             }
             if same_path {

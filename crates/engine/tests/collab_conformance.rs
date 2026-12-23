@@ -170,7 +170,7 @@ fn substitute(v: &Json, vars: &BTreeMap<String, Json>) -> Json {
 fn decoded_chat(updates: &[Vec<u8>]) -> Json {
     let mut r = Replica::new(77);
     for u in updates {
-        let _ = r.apply_update(u);
+        r.apply_update(u).unwrap_or_else(|e| panic!("a recorded update must apply: {e}"));
     }
     r.chat_now().to_json()
 }
@@ -179,7 +179,7 @@ fn decoded_chat(updates: &[Vec<u8>]) -> Json {
 fn decoded(updates: &[Vec<u8>]) -> Json {
     let mut r = Replica::new(77);
     for u in updates {
-        let _ = r.apply_update(u);
+        r.apply_update(u).unwrap_or_else(|e| panic!("a recorded update must apply: {e}"));
     }
     match r.refresh(&Document::new()) {
         Ok(Some(out)) => model_of(&r.title().unwrap_or_default(), Some(&out.doc)),

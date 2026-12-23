@@ -488,7 +488,7 @@ impl Plugin {
 
     /// Starts the required add-ins that aren't running yet, before this one starts (they start
     /// first). Nothing to do when this one is already running or busy.
-    fn start_requirements(&self) -> Result<(), String> {
+    fn start_requirements(&self, deadline: Option<std::time::Instant>) -> Result<(), String> {
         if self.manifest.requires.addins.is_empty() || !self.enabled() {
             return Ok(());
         }
@@ -501,11 +501,14 @@ impl Plugin {
             return Ok(());
         }
         for r in self.manifest.requires.required() {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(format!("plugin {}: the request timed out waiting for its requirements", self.manifest.id));
+            }
             let Some(dep) = get(&r.id) else { continue };
             if dep.manifest.office.is_some() || BUSY.with(|b| b.borrow().contains(&dep.manifest.id)) {
                 continue;
             }
-            dep.ensure_running().map_err(|e| format!("{} needs {}, which couldn't start: {e}", self.manifest.id, dep.manifest.name))?;
+            dep.ensure_running_by(deadline).map_err(|e| format!("{} needs {}, which couldn't start: {e}", self.manifest.id, dep.manifest.name))?;
         }
         Ok(())
     }
@@ -538,7 +541,7 @@ impl Plugin {
             return Err(format!("plugin {} is busy", self.manifest.id));
         }
         self.check_blocked()?;
-        self.start_requirements()?;
+        self.start_requirements(deadline)?;
         let was_failed = self.failed();
         BUSY.with(|b| b.borrow_mut().push(self.manifest.id.clone()));
         let r = self.request_inner(method, params, timeout, hard, deadline, host);
@@ -630,7 +633,7 @@ impl Plugin {
                 }
                 return Err(msg);
             }
-            match self.start(failures) {
+            match self.start(failures, deadline) {
                 Ok(conn) => {
                     *lock(&self.notifier) = conn.sender();
                     *state = State::Running(conn);
@@ -688,7 +691,7 @@ impl Plugin {
     }
 
     /// Starts the process and sends `initialize`. A failure counts.
-    fn start(&self, failures: &mut u32) -> Result<Connection, String> {
+    fn start(&self, failures: &mut u32, deadline: Option<std::time::Instant>) -> Result<Connection, String> {
         let mut conn = Connection::start(&self.manifest, &self.dir).inspect_err(|_| {
             *failures += 1;
             if self.update_backup && crate::install::settle_update(&self.dir, false) {
@@ -715,8 +718,19 @@ impl Plugin {
                 "id": p.manifest.id, "version": p.manifest.version, "enabled": p.active() && !p.failed(),
             })).collect::<Vec<_>>(),
         });
+        let init_timeout = match deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    conn.shutdown();
+                    return Err(format!("plugin {}: the request timed out during startup", self.manifest.id));
+                }
+                INIT_TIMEOUT.min(left)
+            }
+            None => INIT_TIMEOUT,
+        };
         let mut no_host = |_: &str, _: &Json| Err(HostError { code: -32601, message: "not available during initialize".into(), data: Json::Null });
-        if let Err(e) = conn.request_bounded("initialize", init, INIT_TIMEOUT, true, &mut no_host) {
+        if let Err(e) = conn.request_bounded("initialize", init, init_timeout, true, &mut no_host) {
             *failures += 1;
             conn.shutdown();
             if self.update_backup && crate::install::settle_update(&self.dir, false) {
@@ -761,14 +775,17 @@ impl Plugin {
     /// Starts the process when it isn't running (protocol 2: a transport runs while it's in a
     /// room, not only during calls).
     pub fn ensure_running(&self) -> Result<(), String> {
+        self.ensure_running_by(None)
+    }
+
+    fn ensure_running_by(&self, deadline: Option<std::time::Instant>) -> Result<(), String> {
         if self.manifest.office.is_some() {
             return Err(format!("{} is an Office add-in: it runs in its task pane", self.manifest.id));
         }
         self.check_blocked()?;
-        self.start_requirements()?;
+        self.start_requirements(deadline)?;
         let was_failed = self.failed();
-        let r = self.ensure_running_inner();
-        // A blocker recorded while startup held the state lock could not stop the new process.
+        let r = self.ensure_running_inner(deadline);
         self.stop_if_blocked();
         if let Err(e) = self.check_blocked() {
             return Err(e);
@@ -780,7 +797,7 @@ impl Plugin {
         r
     }
 
-    fn ensure_running_inner(&self) -> Result<(), String> {
+    fn ensure_running_inner(&self, deadline: Option<std::time::Instant>) -> Result<(), String> {
         let mut guard = lock(&self.state);
         if !self.enabled() {
             return Err(format!("plugin {} is turned off", self.manifest.id));
@@ -789,7 +806,7 @@ impl Plugin {
         match state {
             State::Running(_) => Ok(()),
             State::Failed(why) => Err(why.clone()),
-            State::Idle => match self.start(failures) {
+            State::Idle => match self.start(failures, deadline) {
                 Ok(conn) => {
                     *lock(&self.notifier) = conn.sender();
                     *state = State::Running(conn);

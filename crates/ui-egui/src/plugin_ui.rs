@@ -558,7 +558,11 @@ fn replaced_backup(dir: &std::path::Path) -> Option<std::path::PathBuf> {
         return None;
     };
     let prefix = format!(".replaced-{id}-");
-    std::fs::read_dir(root).ok()?.flatten().find(|e| e.file_name().to_string_lossy().starts_with(&prefix)).map(|e| e.path())
+    std::fs::read_dir(root).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.strip_prefix(&prefix).filter(|pid| !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit())).map(|_| e.path())
+    })
 }
 
 /// An update's load: a version that works clears what `unpack` set aside, and one that fails puts

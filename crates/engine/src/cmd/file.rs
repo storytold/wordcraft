@@ -459,7 +459,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let path = crate::io::macro_enabled_path(&s.doc, &asked).unwrap_or(path);
     // The stamp checked above belongs to the file the save was asked for; a redirected
     // macro-enabled sibling must not be required to match it (#8297).
+    let source_unchanged = if path == asked { None } else { unchanged };
     let unchanged = if path == asked { unchanged } else { None };
+    let source = source_unchanged.map(|stamp| (asked.as_path(), stamp));
     let renamed = (path != asked).then(|| asked.to_string_lossy().into_owned());
     // Whoever asked agreed to replace the name they gave, not the macro-enabled one: another
     // file already there under that name is left alone. This comes before the password is
@@ -524,14 +526,14 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let mut metric_font_notices = None;
     let written = match &exact {
-        Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
+        Some(text) => crate::io::save_text_path_checked_source(&path, text, unchanged, source),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
-            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged, source).map(|(stamp, notices)| {
                 metric_font_notices = Some(notices);
                 stamp
             })
         }
-        None => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
+        None => crate::io::save_path_checked_source(&path, doc, password, &opts, unchanged, source),
     };
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     if written.is_err() || as_copy {
