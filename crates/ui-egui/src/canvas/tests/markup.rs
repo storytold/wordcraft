@@ -1419,6 +1419,82 @@ fn a_right_click_on_a_selected_issue_is_for_that_issue() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A sentense sentence.");
 }
 
+/// The menu stays open while its bar gives the page the keyboard back, and while an agent works in
+/// the document. The rows for the word clicked stay when it is formatted, and go when its text or
+/// its mark does: a suggestion picked then would change other text.
+#[test]
+fn the_rows_for_the_word_clicked_go_when_it_does() {
+    // Ignored last: that lasts for the whole process, so the word is this test's own.
+    let changes: [(&str, fn(&mut H)); 2] = [
+        ("typed over", |h| h.event(egui::Event::Text("x".into()))),
+        ("ignored", |h| assert!(h.state_mut().run("review.ignoreAll", json!({"word": "zqecho"})).is_ok())),
+    ];
+    for (name, change) in changes {
+        let mut h = text_window("The zqecho there.");
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 16) });
+        steps(&mut h, 2);
+        let at = caret_point(&mut h, &Pos::body(0, 6));
+        right_click(&mut h, at);
+        pick(&mut h, &["Bold"]);
+        assert!(menu_entry(&h, "Ignore All").is_some(), "{name}: Bold leaves the rows");
+        change(&mut h);
+        steps(&mut h, 3);
+        assert!(menu_entry(&h, "Ignore All").is_none(), "{name}: the rows are gone");
+        assert!(menu_entry(&h, "Keep Text Only").is_some(), "{name}: the menu is still open");
+    }
+}
+
+/// With nothing selected the rows are for the word at the caret, and a chosen one acts on the word
+/// that is there by then: they stay when the word is formatted, and go when it is typed into.
+#[test]
+fn the_rows_for_the_word_at_the_caret_go_when_it_is_typed_into() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    pick(&mut h, &["Bold"]);
+    assert_menu(&h, &["Ignore All"], true);
+    h.event(egui::Event::Text("x".into()));
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], false);
+    assert_menu(&h, &["Keep Text Only"], true);
+}
+
+/// The same word elsewhere has the same synonyms, but it is another word: Synonyms stays while the
+/// caret is in the word that it was for, and goes when an agent moves the caret to the other one.
+#[test]
+fn the_synonyms_go_when_the_caret_goes_to_the_same_word_elsewhere() {
+    let mut h = text_window("A good dog and a good cat.");
+    let at = caret_point(&mut h, &Pos::body(0, 3));
+    right_click(&mut h, at);
+    for (off, there) in [(5, true), (19, false)] {
+        h.state_mut().run("caret.set", json!({"pos": Pos::body(0, off)})).unwrap();
+        steps(&mut h, 3);
+        assert_menu(&h, &["Synonyms"], there);
+    }
+    assert_menu(&h, &["Keep Text Only"], true);
+}
+
+/// The rows of the menu from the keyboard go when an agent moves the caret out of the word. The
+/// first of them had the keyboard, which stays in the menu, and Escape gives it back to the page.
+#[test]
+fn the_keyboards_menu_keeps_the_keyboard_when_its_rows_go() {
+    let mut h = text_window("The helo and wrld there.");
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 6)})).unwrap();
+    steps(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], true);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], false);
+    assert!(h.query_all_by_role(egui::accesskit::Role::MenuItem).any(|n| n.is_focused()), "another row has the keyboard");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    h.event(egui::Event::Text("y".into()));
+    steps(&mut h, 2);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "The helo and wrld there.y");
+}
+
 /// The menu from the keyboard has no pointer: in a selection it is for the word at the caret, also
 /// after a right click on another word of it.
 #[test]

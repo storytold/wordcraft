@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use craft::keymap::CommandRef;
 use craft::ui::contract::overlay::Anchor;
@@ -32,6 +33,28 @@ pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
     });
     app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({"word": word})).ok().and_then(|v| v.get("synonyms").cloned());
     app.canvas.context_click = clicked;
+    app.canvas.context_basis = (Arc::downgrade(&app.session.layout()), app.session.sel.clone());
+}
+
+/// Takes each row out of the open menu that is no longer for the word it was looked up for: the word or its mark has
+/// changed, or the caret, which the rows follow when no place was clicked, is in another word. The menu stays open while
+/// its bar gives the page the keyboard back and while an agent works in the document, and an old row would change
+/// whatever is there now.
+fn drop_stale_rows(app: &mut WordApp, ui: &Ui) {
+    let (layout, sel) = &app.canvas.context_basis;
+    if layout.ptr_eq(&Arc::downgrade(&app.session.layout())) && *sel == app.session.sel {
+        return;
+    }
+    let clicked = app.canvas.context_click.clone();
+    // An issue has its place in it, but the same word elsewhere has the same synonyms.
+    let word = |at| wordcraft_engine::cmd::review::thesaurus_word(&app.session, at);
+    let elsewhere = clicked.is_none() && word(&sel.focus) != word(&app.session.sel.focus);
+    let (issue, synonyms) = (app.canvas.context_issue.take(), app.canvas.context_synonyms.take());
+    context_suggestions(app, clicked);
+    app.canvas.context_issue.take_if(|now| issue.as_ref() != Some(now));
+    app.canvas.context_synonyms.take_if(|now| elsewhere || synonyms.as_ref() != Some(now));
+    // If the keyboard was on a row that has gone, `show` gives it another in the next pass.
+    ui.ctx().request_repaint();
 }
 
 /// What a right click at a point is for, with a selection.
@@ -124,6 +147,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
             }
             open = true;
         }
+        None if open => drop_stale_rows(app, ui),
         None => {}
     }
     if !open || app.modal_open() {
@@ -153,7 +177,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         let menu = if bar_visible { menu.companion(&mut bar) } else { menu };
         let _ = menu.show(ui, |ui, _cx| {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                rows(&mut app, ui);
+                // The keyboard was on a row that has gone: the first one left gets it. An opening menu takes it by itself.
+                if ask.is_none() && !craft::ui::runtime::focus::has_any(ui.ctx()) {
+                    let ctx = ui.ctx().clone();
+                    craft::ui::runtime::focus::request_first_in(&ctx, || rows(&mut app, ui));
+                } else {
+                    rows(&mut app, ui);
+                }
             }
         });
     }
