@@ -315,11 +315,7 @@ pub fn update_backup_exists(dir: &Path) -> bool {
 /// put it back (#8297). The process's staging name is derived from the loaded folder.
 pub fn settle_update(dir: &Path, loaded: bool) -> bool {
     let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
-    let prefix = format!(".replaced-{}-", name.to_string_lossy());
-    let old = std::fs::read_dir(root)
-        .ok()
-        .and_then(|entries| entries.flatten().find(|e| e.file_name().to_string_lossy().starts_with(&prefix)).map(|e| e.path()));
-    let Some(old) = old else { return false };
+    let Some(old) = backup_path(root, &name.to_string_lossy()) else { return false };
     if loaded {
         let _ = std::fs::remove_dir_all(&old);
         false

@@ -78,7 +78,13 @@ pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
 fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, u64)>, p: Pushed) {
     let size = queued_size(&p);
     let protected = |p: &Pushed| !matches!(p.incoming, Incoming::Message(_));
-    let over = |q: &VecDeque<Pushed>, bytes: usize| q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES;
+    if protected(&p) {
+        // Lifecycle/control markers are never dropped under payload pressure.
+        q.push_back(p);
+        *bytes = bytes.saturating_add(size);
+        return;
+    }
+    let over = |q: &VecDeque<Pushed>, bytes: usize| !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES);
     while over(q, *bytes) {
         // Byte/count pressure from one producer must never evict another plugin's messages.
         let victim = q.iter().position(|x| x.plugin == p.plugin && !protected(x));

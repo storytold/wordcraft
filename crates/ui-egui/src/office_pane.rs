@@ -113,8 +113,14 @@ pub fn origin(url: &str) -> Option<String> {
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h).to_ascii_lowercase();
-    let default = if scheme == "https" { ":443" } else { ":80" };
-    let host_port = host_port.strip_suffix(default).unwrap_or(&host_port);
+    let host_port = match host_port.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => match port.parse::<u16>().ok() {
+            Some(n) if n == if scheme == "https" { 443 } else { 80 } => host.to_string(),
+            Some(n) => format!("{host}:{n}"),
+            None => host_port,
+        },
+        _ => host_port,
+    };
     if host_port.is_empty() {
         return None;
     }
