@@ -690,11 +690,19 @@ impl Plugin {
         }
     }
 
+    /// Whether the folder on disk still holds exactly the manifest this registration loaded.
+    /// Only that registration may settle an update backup (an old registration can start after
+    /// unpack but before the candidate loads).
+    fn is_update_candidate(&self) -> bool {
+        crate::read_manifest(&self.dir).is_ok_and(|(m, _)| m == self.manifest)
+    }
+
     /// Starts the process and sends `initialize`. A failure counts.
     fn start(&self, failures: &mut u32, deadline: Option<std::time::Instant>) -> Result<Connection, String> {
+        let candidate = self.update_backup && self.is_update_candidate();
         let mut conn = Connection::start(&self.manifest, &self.dir).inspect_err(|_| {
             *failures += 1;
-            if self.update_backup && crate::install::settle_update(&self.dir, false) {
+            if candidate && crate::install::settle_update(&self.dir, false) {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }
         })?;
@@ -733,13 +741,14 @@ impl Plugin {
         if let Err(e) = conn.request_bounded("initialize", init, init_timeout, true, &mut no_host) {
             *failures += 1;
             conn.shutdown();
-            if self.update_backup && crate::install::settle_update(&self.dir, false) {
+            if candidate && crate::install::settle_update(&self.dir, false) {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }
             return Err(e.message);
         }
-        // First executable startup proof succeeded: only this loaded update may settle its backup.
-        if self.update_backup {
+        // First executable startup proof succeeded: only this loaded update candidate may settle
+        // its backup; an old registration starting after unpack must leave it for the candidate.
+        if candidate {
             crate::install::settle_update(&self.dir, true);
         }
         Ok(conn)
