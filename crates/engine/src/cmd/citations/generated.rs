@@ -225,10 +225,9 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         if let Some((instr, start, last, end)) = wrapped_list(s, i) {
             if instr.starts_with("INDEX") {
                 index_leader = crate::cmd::index::wrapped_entry_leader(s, i, start, last, end);
-            } else {
-                wrapped_anchor = save_wrapped_entry_pos(&s.sel.anchor, i, start, last, end);
-                wrapped_focus = save_wrapped_entry_pos(&s.sel.focus, i, start, last, end);
             }
+            wrapped_anchor = save_wrapped_entry_pos(&s.sel.anchor, i, start, last, end);
+            wrapped_focus = save_wrapped_entry_pos(&s.sel.focus, i, start, last, end);
             // The entries between its first and last paragraphs go.
             for _ in i.saturating_add(1)..last {
                 s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
@@ -239,6 +238,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             // same) loses what is up to and through the field end, and goes when nothing is left
             // of it and it ends no section.
             let first_end = if last > i {
+                move_past_field_end(s, i + 1, end, i + 1);
                 let q = s.doc.para_mut(StoryRef::Body, &Path::top(i + 1))?;
                 q.delete(0, end)?;
                 if q.is_empty() && q.section.is_none() {
@@ -264,6 +264,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                 let rest = p.split_off(field)?;
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(rest))?;
                 shift_sel_body_block(s, i + 1, 1);
+                move_past_field_end(s, i, end, i + 1);
             }
             // Another list's field before it would be the paragraph's list on later updates (and
             // have its shown list cleared with this one's): the list gets a paragraph of its own,
@@ -290,12 +291,22 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             continue;
         };
         add_entry_style(s);
+        let (relocated_anchor, relocated_focus) = s
+            .doc
+            .body
+            .get(i)
+            .and_then(|b| b.as_para())
+            .and_then(|p| relocated_wrapped_sel.take_if(|(rev, _, _)| *rev == p.rev))
+            .map_or((None, None), |(_, a, f)| (a, f));
+        let (wrapped_anchor, wrapped_focus) = (wrapped_anchor.or(relocated_anchor), wrapped_focus.or(relocated_focus));
         if kind.starts_with("INDEX") {
             let index_leader = index_leader.or_else(|| {
                 let rev = s.doc.body.get(i)?.as_para()?.rev;
                 relocated_index_leader.take_if(|(relocated, _)| *relocated == rev).map(|(_, leader)| leader)
             });
-            crate::cmd::index::rebuild_from(s, i, index_leader, kind)?;
+            let count = crate::cmd::index::rebuild_from(s, i, index_leader, kind)?;
+            restore_entry_pos(&s.doc, &mut s.sel.anchor, wrapped_anchor, i, count);
+            restore_entry_pos(&s.doc, &mut s.sel.focus, wrapped_focus, i, count);
             i += 1;
             continue;
         }
@@ -331,16 +342,9 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
             .or(saved_leader)
             .unwrap_or(TabLeader::Dot);
-        let (relocated_anchor, relocated_focus) = s
-            .doc
-            .body
-            .get(i)
-            .and_then(|b| b.as_para())
-            .and_then(|p| relocated_wrapped_sel.take_if(|(rev, _, _)| *rev == p.rev))
-            .map_or((None, None), |(_, a, f)| (a, f));
         let old_count = s.doc.body[i + 1..].iter().take_while(|b| b.as_para().is_some_and(is_list_entry)).count();
-        let saved_anchor = wrapped_anchor.or(relocated_anchor).or_else(|| save_entry_pos(&s.sel.anchor, i, old_count));
-        let saved_focus = wrapped_focus.or(relocated_focus).or_else(|| save_entry_pos(&s.sel.focus, i, old_count));
+        let saved_anchor = wrapped_anchor.or_else(|| save_entry_pos(&s.sel.anchor, i, old_count));
+        let saved_focus = wrapped_focus.or_else(|| save_entry_pos(&s.sel.focus, i, old_count));
         for _ in 0..old_count {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
             shift_sel_body_block(s, i + 1, -1);
@@ -418,6 +422,16 @@ pub(in crate::cmd) fn shift_sel_body_block(s: &mut Session, at: usize, delta: is
     shift(&mut s.sel.focus);
 }
 
+/// Moves the selection's ends in body block `from` past byte `end`, where a wrapped list's field
+/// ended, with the text there: it is now at the start of body block `to`.
+fn move_past_field_end(s: &mut Session, from: usize, end: usize, to: usize) {
+    for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
+        if pos.story == StoryRef::Body && pos.path == Path::top(from) && pos.off > end {
+            *pos = Pos { story: StoryRef::Body, path: Path::top(to), off: pos.off - end };
+        }
+    }
+}
+
 /// If `pos` is inside the wrapped list entries spanning `first..=last` (between `start` and
 /// `end`), returns `(entry_index, off)` so it can be restored after the wrapped list is rebuilt.
 fn save_wrapped_entry_pos(pos: &Pos, first: usize, start: usize, last: usize, end: usize) -> Option<(usize, usize)> {
@@ -440,7 +454,7 @@ fn save_wrapped_entry_pos(pos: &Pos, first: usize, start: usize, last: usize, en
 
 /// If `pos` is inside the contiguous list entries starting at `list_block + 1` (of length
 /// `old_count`), returns `(entry_index, off)` so it can be restored after the rebuild.
-fn save_entry_pos(pos: &Pos, list_block: usize, old_count: usize) -> Option<(usize, usize)> {
+pub(in crate::cmd) fn save_entry_pos(pos: &Pos, list_block: usize, old_count: usize) -> Option<(usize, usize)> {
     if pos.story == StoryRef::Body
         && let Some(&top) = pos.path.0.first()
     {
@@ -454,7 +468,13 @@ fn save_entry_pos(pos: &Pos, list_block: usize, old_count: usize) -> Option<(usi
 
 /// Restores a selection endpoint saved by `save_entry_pos` into the rebuilt list entries
 /// (or the list field paragraph if `new_count == 0`), clamping both entry index and offset.
-fn restore_entry_pos(doc: &wordcraft_doc::Document, pos: &mut Pos, saved: Option<(usize, usize)>, list_block: usize, new_count: usize) {
+pub(in crate::cmd) fn restore_entry_pos(
+    doc: &wordcraft_doc::Document,
+    pos: &mut Pos,
+    saved: Option<(usize, usize)>,
+    list_block: usize,
+    new_count: usize,
+) {
     let Some((entry_idx, off)) = saved else { return };
     let target_idx = if new_count > 0 { list_block + 1 + entry_idx.min(new_count - 1) } else { list_block };
     let path = Path::top(target_idx);

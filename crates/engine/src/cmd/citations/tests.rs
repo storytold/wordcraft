@@ -1281,6 +1281,96 @@ fn update_index_preserves_caret_below_wrapped_index() {
     assert_eq!(s.sel.focus.off, 6);
 }
 
+/// Wraps body blocks `first..=last` in a complex field, as a list from Word is held: it starts at
+/// the start of `first` and ends after byte `end` of `last`.
+fn wrap_in_field(s: &mut Session, instr: &str, first: usize, (last, end): (usize, usize)) {
+    let props = wordcraft_doc::CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(last)).unwrap().insert_object(end, InlineObject::FieldEnd, &props).unwrap();
+    let start = InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false };
+    s.doc.para_mut(StoryRef::Body, &Path::top(first)).unwrap().insert_object(0, start, &props).unwrap();
+}
+
+/// The text of the paragraph the caret is in, and what follows the caret there.
+fn at_caret(s: &Session) -> (String, String) {
+    let p = s.doc.para(StoryRef::Body, &s.sel.focus.path).unwrap();
+    (p.plain_text(), p.text[s.sel.focus.off..].to_string())
+}
+
+#[test]
+fn updating_an_index_keeps_a_caret_inside_its_entries() {
+    // The index in the middle of the document, and as its last block with columns of its own.
+    for (text, columns) in [("Kilns and glazes\nIdx\nBelow the index", 1), ("Kilns and glazes\nIdx", 2)] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+        for word in ["Kilns", "glazes"] {
+            s.run("select.text", &json!({"text": word})).unwrap();
+            s.run("references.markEntry", &json!({})).unwrap();
+        }
+        s.run("select.text", &json!({"text": "Idx"})).unwrap();
+        s.run("references.index", &json!({"columns": columns})).unwrap();
+        let entry = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| is_list_entry(p) && p.text.starts_with("Kilns"))).unwrap();
+        for cmd in ["references.updateIndex", "references.updateFields"] {
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(entry), off: 3 });
+            s.run(cmd, &json!({})).unwrap();
+            let (para, rest) = at_caret(&s);
+            assert!(para.starts_with("Kilns") && rest.starts_with("ns"), "{cmd}, {columns} columns: caret in {para:?} before {rest:?}");
+        }
+    }
+}
+
+#[test]
+fn updating_a_wrapped_index_keeps_a_caret_inside_its_entries() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Old 1\nOld 2\nOld 3\nBelow the index\nKilns and glazes"));
+    for word in ["Kilns", "glazes"] {
+        s.run("select.text", &json!({"text": word})).unwrap();
+        s.run("references.markEntry", &json!({})).unwrap();
+    }
+    wrap_in_field(&mut s, "INDEX", 0, (2, 5));
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(1), off: 3 });
+    s.run("references.updateFields", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &s.sel.focus.path).unwrap();
+    assert!(is_list_entry(p), "caret left the index for {:?}", p.plain_text());
+    assert_eq!(s.sel.focus.off, 3);
+}
+
+#[test]
+fn updating_a_wrapped_list_keeps_a_caret_in_the_text_after_its_field_end() {
+    // The field ends in a paragraph below its first, and in its first.
+    for (text, last) in [("Old 1\nOld 2 and the rest\nPic", 1), ("Old 2 and the rest\nPic", 0)] {
+        for instr in [r#"TOC \c "Figure" \h"#, "INDEX"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+            s.run("select.text", &json!({"text": "Pic"})).unwrap();
+            s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+            s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+            s.run("references.markEntry", &json!({})).unwrap();
+            wrap_in_field(&mut s, instr, 0, (last, 5));
+            let off = s.doc.para(StoryRef::Body, &Path::top(last)).unwrap().text.find("the rest").unwrap();
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(last), off });
+            s.run("references.updateFields", &json!({})).unwrap();
+            assert_eq!(at_caret(&s), (" and the rest".to_string(), "the rest".to_string()), "{instr}, field end in block {last}");
+        }
+    }
+}
+
+#[test]
+fn a_cross_reference_reuses_its_bookmark_after_a_table_of_figures() {
+    for show in ["text", "number"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\nSee "));
+        s.run("select.text", &json!({"text": "Pic"})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+        let refer = |s: &mut Session| {
+            s.run("caret.docEnd", &json!({})).unwrap();
+            s.run("insert.crossReference", &json!({"to": "figure", "target": "Figure 1: Kiln", "show": show})).unwrap();
+        };
+        refer(&mut s);
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+        refer(&mut s);
+        let names: Vec<String> = s.doc.bookmarks().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names.iter().filter(|n| n.starts_with("_Ref")).count(), 1, "{show}: {names:?}");
+        assert_eq!(names.iter().filter(|n| n.starts_with("_Toc")).count(), 1, "{show}: {names:?}");
+    }
+}
+
 #[test]
 fn update_fields_updates_toc_and_tof_in_both_orders() {
     use crate::cmd::references::{page_at, page_formats};
