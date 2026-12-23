@@ -155,6 +155,11 @@ mod native {
             return Err(io::Error::other("The output changed during publication. The displaced file was retained for recovery."));
         }
         if !matches() || !selected() {
+            // Selection checks may have raced a replacement. Do not move
+            // a known successor out of the public name during rollback.
+            if !owns(target, owned) {
+                return Err(io::Error::other("The output changed before rollback. The displaced file was retained for recovery."));
+            }
             exchange()?;
             return Err(io::Error::other("The confirmed output changed during publication"));
         }
@@ -174,6 +179,9 @@ mod native {
     fn withdraw_link(target: &Path, private: &Path, owned: (u64, u64)) -> io::Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         let move_exclusive = |from: &Path, to: &Path| renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from);
+        if !owns(target, owned) {
+            return Ok(());
+        }
         move_exclusive(target, private)?;
         if owns(private, owned) {
             return fs::remove_file(private);
@@ -204,6 +212,17 @@ mod native {
         captured: Option<&Captured>,
         before_commit: impl FnOnce(&Path) -> io::Result<()>,
         before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<fs::Metadata> {
+        publish_with_hooks(path, bytes, captured, before_commit, before_publish, || {})
+    }
+
+    fn publish_with_hooks(
+        path: &Path,
+        bytes: &[u8],
+        captured: Option<&Captured>,
+        before_commit: impl FnOnce(&Path) -> io::Result<()>,
+        before_publish: impl FnOnce() -> io::Result<()>,
+        after_publish: impl FnOnce(),
     ) -> io::Result<fs::Metadata> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().ok_or_else(|| io::Error::other("A document filename is required"))?;
@@ -287,7 +306,10 @@ mod native {
             } else {
                 fs::rename(&temporary, &target)?;
             }
-            Ok(file.metadata().unwrap_or(prepared))
+            after_publish();
+            // An in-place edit after publication belongs to another writer.
+            // AutoSave must compare against the bytes we prepared.
+            Ok(prepared)
         })();
         if owns(&temporary, owned) {
             let _ = fs::remove_file(&temporary);
@@ -641,6 +663,52 @@ mod native {
                     assert_eq!(fs::read(target).unwrap(), b"successor");
                 }
             }
+        }
+
+        #[test]
+        fn confirmed_save_stamp_excludes_edits_after_publication() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let captured = capture(&path).unwrap();
+            let prepared = publish_with_hooks(
+                &path,
+                b"ours",
+                Some(&captured),
+                |_| Ok(()),
+                || Ok(()),
+                || {
+                    fs::write(&path, b"another writer").unwrap();
+                },
+            )
+            .unwrap();
+            assert_eq!(prepared.len(), 4);
+            assert_ne!(super::super::super::file_stamp(&path), Some(super::super::super::FileStamp::of(&prepared)));
+        }
+
+        #[test]
+        fn failed_selection_does_not_exchange_a_successor_back_into_staging() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let stage = root.path("staging");
+            fs::write(&path, b"old").unwrap();
+            let captured = capture(&path).unwrap();
+            fs::write(&stage, b"new").unwrap();
+            let id = identity(&fs::metadata(&stage).unwrap());
+            let result = exchange_checked(
+                &stage,
+                &path,
+                id,
+                captured.entry.as_ref().unwrap(),
+                || {
+                    fs::rename(&path, root.path("ours")).unwrap();
+                    fs::write(&path, b"successor").unwrap();
+                    false
+                },
+                |p| fs::remove_file(p),
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(path).unwrap(), b"successor");
+            assert_eq!(fs::read(stage).unwrap(), b"old");
         }
 
         #[test]

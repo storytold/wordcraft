@@ -254,19 +254,29 @@ pub(crate) fn open_save_format_loss(
         && let Some(close) = &mut app.closing
         && close.window == app.windows.shown()
     {
-        close.format_prompt = Some(id);
+        close.format_prompt = app.dialog_host.open_serial(id).map(|serial| (id, serial));
     }
     id
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+    // A replacement reuses its window-local ID and queues a cancellation
+    // for the old opening. Only settle the opening that owns this close.
+    let opening = app
+        .closing
+        .as_ref()
+        .filter(|close| close.window == app.windows.shown())
+        .and_then(|close| close.format_prompt)
+        .filter(|(prompt, _)| *prompt == id);
+    let result = match opening {
+        Some((_, serial)) => app.dialog_host.take_by_open_serial::<Keyed<StandardPrompt>>(serial),
+        None => app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id),
+    };
+    let Some(result) = result else {
         return Settle::Keep;
     };
-    // Dialog IDs are local to a window. A standalone answer must leave an
-    // unrelated close intact, even if both hosts assigned the same ID.
-    let owns_close = app.closing.as_ref().is_some_and(|close| close.window == app.windows.shown() && close.format_prompt == Some(id));
+    let owns_close = opening.is_some();
     if let DialogResult::Ok(mut answer) = result
         && let Some(pending) = answer.take_tag::<SaveFormatLoss>()
     {

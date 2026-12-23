@@ -1826,6 +1826,32 @@ fn format_prompt_only_controls_its_own_close() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn replacement_format_prompt_ignores_the_previous_openings_cancel() {
+    let dir = scratch("format-reopened");
+    let path = dir.join("converted.odt");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    app.run("file.close", json!({})).unwrap();
+    let open = |app: &mut crate::WordApp| {
+        let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+        crate::dialogs::prompts::open_save_format_loss(app, AfterSave::Closing, output, false)
+    };
+    let id = open(&mut app);
+    let first = app.dialog_host.open_serial(id).unwrap();
+    assert_eq!(open(&mut app), id);
+    assert_ne!(app.dialog_host.open_serial(id), Some(first));
+    let context = egui::Context::default();
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(app.closing.is_some());
+    app.dialog_host.cancel_by_id(&context, id);
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(app.closing.is_none());
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn standalone_format_prompt_cannot_consume_another_windows_close_marker() {
     for confirm in [true, false] {
         let dir = scratch(&format!("format-owner-{confirm}"));
@@ -1838,7 +1864,8 @@ fn standalone_format_prompt_cannot_consume_another_windows_close_marker() {
         // Reproduce a parked window's host assigning the same local ID.
         let close = app.closing.as_mut().unwrap();
         close.window = close.window.wrapping_add(1);
-        close.format_prompt = Some(id);
+        let marker = (id, app.dialog_host.open_serial(id).unwrap());
+        close.format_prompt = Some(marker);
         let context = egui::Context::default();
         if confirm {
             app.dialog_host.confirm_by_id(&context, id);
@@ -1846,7 +1873,7 @@ fn standalone_format_prompt_cannot_consume_another_windows_close_marker() {
             app.dialog_host.cancel_by_id(&context, id);
         }
         crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
-        assert_eq!(app.closing.as_ref().and_then(|c| c.format_prompt), Some(id));
+        assert_eq!(app.closing.as_ref().and_then(|c| c.format_prompt), Some(marker));
         assert_eq!(path.exists(), confirm);
         std::fs::remove_dir_all(dir).unwrap();
     }

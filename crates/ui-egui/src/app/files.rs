@@ -25,7 +25,7 @@ pub(crate) struct Closing {
     pub prompt: Option<DialogId>,
     /// Only this format warning may resume or cancel this close.
     #[cfg(target_os = "linux")]
-    pub format_prompt: Option<DialogId>,
+    pub format_prompt: Option<(DialogId, u64)>,
 }
 
 impl WordApp {
