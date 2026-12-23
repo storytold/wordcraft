@@ -1,8 +1,8 @@
-use super::cells::{cell, selected_cells};
+use super::cells::{cell, grid_cols, selected_cells};
 use super::clear::{cell_prefix, guard_delete, text_spans};
 use super::layout::{fix_caret, sync_cell_widths};
 use super::{Block, CmdError, CmdResult, Paragraph, Pos, Selection, Session, Value, json, p, sel_result};
-use wordcraft_doc::Path;
+use wordcraft_doc::{Path, Table};
 
 /// Insert Above / Below: rows like the caret's, as many as the selection spans; the caret goes into the first.
 pub(in crate::cmd) fn row(s: &mut Session, below: bool) -> CmdResult {
@@ -144,6 +144,25 @@ pub(in crate::cmd) fn delete_table_at(s: &mut Session, tp: &Path) -> CmdResult {
     sel_result(s)
 }
 
+/// The rectangle of the grid the `cells` (row, cell) make: its first and last row, its first and last
+/// grid column, and its first cell's index. `None` when they don't have the same edges in every row,
+/// or when a vertically merged cell reaches out of the rows: merging would take in or cut other cells.
+fn merge_rect(t: &Table, cells: &[(usize, usize)]) -> Option<((usize, usize), (usize, usize), usize)> {
+    let mut rows = std::collections::BTreeMap::new();
+    for &(r, c) in cells.iter().filter(|&&(r, c)| t.rows.get(r).is_some_and(|row| c < row.cells.len())) {
+        let (first, last) = rows.entry(r).or_insert((c, c));
+        (*first, *last) = (c.min(*first), c.max(*last));
+    }
+    let ((&r0, &top), (&r1, &bottom)) = (rows.first_key_value()?, rows.last_key_value()?);
+    let edges = |r: usize, (first, last): (usize, usize)| (grid_cols(t, r, first).0, grid_cols(t, r, last).1);
+    let cols = edges(r0, top);
+    let whole = |r: usize, (first, last): (usize, usize)| {
+        (first..=last).all(|c| t.vertical_extent(r, c).is_some_and(|(start, count)| start >= r0 && start + count <= r1 + 1))
+    };
+    let even = rows.len() == r1 - r0 + 1 && rows.iter().all(|(&r, &ends)| edges(r, ends) == cols);
+    (even && whole(r0, top) && whole(r1, bottom)).then_some(((r0, r1), cols, top.0))
+}
+
 pub(super) fn merge(s: &mut Session, _: &Value) -> CmdResult {
     let (tp, _, _) = cell(s)?;
     let cells = selected_cells(s);
@@ -151,12 +170,9 @@ pub(super) fn merge(s: &mut Session, _: &Value) -> CmdResult {
         return Err(CmdError::Failed("select two or more cells to merge".into()));
     }
     let story = s.sel.focus.story;
-    let (r0, r1) = (cells.iter().map(|x| x.0).min().unwrap_or(0), cells.iter().map(|x| x.0).max().unwrap_or(0));
     let t = s.doc.table_mut(story, &tp)?;
-    let c0 = cells.iter().map(|x| x.1).min().unwrap_or(0);
-    let c1 = cells.iter().map(|x| x.1).max().unwrap_or(0);
-    let g0 = t.grid_col(r0, c0);
-    let g1 = t.grid_col(r0, c1) + t.rows.get(r0).and_then(|r| r.cells.get(c1)).map(|c| c.span()).unwrap_or(1) - 1;
+    let ((r0, r1), (g0, g1), c0) =
+        merge_rect(t, &cells).ok_or_else(|| CmdError::Disabled("the selected cells don't make a rectangle of whole cells".into()))?;
     t.merge(r0, r1, g0, g1);
     fix_caret(s, &tp, r0, c0)
 }

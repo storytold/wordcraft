@@ -31,6 +31,7 @@ mod paste_line_breaks;
 mod paste_table_in_cell;
 mod revision_checks;
 mod similar;
+mod table_merge;
 mod table_sort;
 mod typing;
 mod unbold_pasted;
