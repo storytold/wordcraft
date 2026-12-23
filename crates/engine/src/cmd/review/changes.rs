@@ -63,21 +63,23 @@ fn resolve_runs(
     Ok(resolved)
 }
 
-/// What rejecting the numbering change of the paragraph at `path` would restore, if it has one.
+/// Status shown when a rejected numbering change has to be kept.
+const LIST_NOT_RESTORED: &str =
+    "A tracked list change could not be rejected: the file does not say which list the paragraph was in, so it keeps its current list.";
+
+/// What rejecting the numbering change in a paragraph's `props` would restore, if it has one.
 /// `index` caches the list-definition index: it is built on first use and kept for the whole
 /// command (rejecting never edits the numbering definitions).
 fn restored_numbering(
-    s: &Session,
-    story: StoryRef,
-    path: &wordcraft_doc::Path,
+    props: &wordcraft_doc::ParaProps,
+    styles: &wordcraft_doc::styles::StyleSheet,
+    numbering: &wordcraft_doc::numbering::Numbering,
     index: &mut Option<OriginalIndex>,
 ) -> Option<Option<wordcraft_doc::props::NumRef>> {
-    let p = s.doc.para(story, path)?;
-    let nc = p.props.num_change.as_deref()?;
+    let nc = props.num_change.as_deref()?;
     // A list the paragraph's style supplies, with the direct list taken away.
-    let style_has_list =
-        s.doc.styles.resolve_para(&wordcraft_doc::ParaProps { numbering: None, ..p.props.clone() }).numbering.is_some_and(|n| n.num != 0);
-    fmt_revisions::restored_numbering(nc, index.get_or_insert_with(|| s.doc.numbering.original_index()), style_has_list)
+    let style_has_list = styles.resolve_para(&wordcraft_doc::ParaProps { numbering: None, ..props.clone() }).numbering.is_some_and(|n| n.num != 0);
+    fmt_revisions::restored_numbering(nc, index.get_or_insert_with(|| numbering.original_index()), style_has_list)
 }
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
@@ -93,12 +95,14 @@ fn resolve_para(
     index: &mut Option<OriginalIndex>,
 ) -> Result<Option<usize>, CmdError> {
     let accept = resolution.accepts();
-    let restored = if props && !accept { restored_numbering(s, story, path, index) } else { None };
+    let restored = if props && !accept {
+        s.doc.para(story, path).and_then(|p| restored_numbering(&p.props, &s.doc.styles, &s.doc.numbering, index))
+    } else {
+        None
+    };
     let para = s.doc.para_mut(story, path)?;
     if !resolve_runs(para, from, to, props, resolution, restored)? {
-        s.status =
-            "A tracked list change could not be rejected: the file does not say which list the paragraph was in, so it keeps its current list."
-                .into();
+        s.status = LIST_NOT_RESTORED.into();
     }
     if !mark {
         return Ok(None);
@@ -373,13 +377,22 @@ pub fn move_changes(s: &Session) -> Vec<(Pos, String, bool)> {
 }
 
 /// Accept or reject the tracked text and paragraph marks of the top-level paragraphs in a block
-/// list that is not a story (a note separator).
-fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, resolution: Resolution<'_>) -> Result<(), CmdError> {
+/// list that is not a story (a note separator). Returns `false` when a rejected numbering change
+/// could not be restored and was kept.
+fn resolve_loose_blocks(
+    blocks: &mut wordcraft_doc::Blocks,
+    resolution: Resolution<'_>,
+    styles: &wordcraft_doc::styles::StyleSheet,
+    numbering: &wordcraft_doc::numbering::Numbering,
+    index: &mut Option<OriginalIndex>,
+) -> Result<bool, CmdError> {
     let accept = resolution.accepts();
+    let mut resolved = true;
     for b in blocks.iter_mut() {
         let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) else { continue };
         let len = p.len();
-        resolve_runs(p, 0, len, true, resolution, None)?;
+        let restored = if accept { None } else { restored_numbering(&p.props, styles, numbering, index) };
+        resolved &= resolve_runs(p, 0, len, true, resolution, restored)?;
         if p.mark.fmt_change.is_some() || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
             fmt_revisions::resolve_char(&mut p.mark, accept);
             if let Some(sec) = p.section.as_deref_mut() {
@@ -392,7 +405,7 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, resolution: Resoluti
         p.touch();
     }
     fmt_revisions::resolve_containers(blocks, accept, 0);
-    Ok(())
+    Ok(resolved)
 }
 
 /// Byte offset after resolving the runs in the endpoint's original paragraph.
@@ -466,6 +479,16 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             }
         }
     }
+    // The note separators are block lists of their own, not stories; they must not keep ids of
+    // revisions that are about to be dropped. Before the style definitions are resolved, so their
+    // paragraphs see the same styles as those of the stories did.
+    for sep in [&mut s.doc.footnote_separators, &mut s.doc.endnote_separators] {
+        for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
+            if !resolve_loose_blocks(blocks, resolution, &s.doc.styles, &s.doc.numbering, &mut index)? {
+                s.status = LIST_NOT_RESTORED.into();
+            }
+        }
+    }
     // Tables, rows, cells, sections and style definitions.
     fmt_revisions::resolve_containers(&mut s.doc.body, accept, 0);
     for part in s.doc.parts.values_mut() {
@@ -475,13 +498,6 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
             fmt_revisions::resolve_style(st, accept);
-        }
-    }
-    // The note separators are block lists of their own, not stories; they must not keep ids of
-    // revisions that are about to be dropped.
-    for sep in [&mut s.doc.footnote_separators, &mut s.doc.endnote_separators] {
-        for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
-            resolve_loose_blocks(blocks, resolution)?;
         }
     }
     // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or

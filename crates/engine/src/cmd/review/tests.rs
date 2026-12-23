@@ -2662,6 +2662,78 @@ mod numbering_changes {
         assert!(p.props.num_change.is_some(), "the record stays");
     }
 
+    /// Moves a copy of the body paragraph, list and tracked change included, into a footnote
+    /// (or endnote) separator. The body keeps only the text.
+    fn into_separator(d: &mut Document, endnote: bool) {
+        let path = wordcraft_doc::Path::top(0);
+        let p = d.para(StoryRef::Body, &path).unwrap().clone();
+        let body = d.para_mut(StoryRef::Body, &path).unwrap();
+        body.props = Default::default();
+        let sep = if endnote { &mut d.endnote_separators } else { &mut d.footnote_separators };
+        sep.separator = Some(vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))]);
+    }
+
+    fn separator_props(s: &Session, endnote: bool) -> &wordcraft_doc::ParaProps {
+        let sep = if endnote { &s.doc.endnote_separators } else { &s.doc.footnote_separators };
+        &sep.separator.as_ref().unwrap()[0].as_para().unwrap().props
+    }
+
+    #[test]
+    fn rejecting_restores_a_note_separators_list_and_accepting_keeps_the_current_one() {
+        for endnote in [false, true] {
+            for command in ["review.rejectAll", "review.acceptAll"] {
+                let (mut d, n, b) = doc_with(None);
+                let now = Some(NumRef { num: n, level: 0 });
+                d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now;
+                with_change(&mut d, BULLET_L0, "Alice");
+                into_separator(&mut d, endnote);
+                let mut s = Session::new(d);
+                s.run(command, &json!({})).unwrap();
+                let want = if command == "review.rejectAll" { Some(NumRef { num: b, level: 0 }) } else { now };
+                let p = separator_props(&s, endnote);
+                assert_eq!(p.numbering, want, "{endnote} / {command}");
+                assert!(p.num_change.is_none(), "{endnote} / {command}: the record is resolved");
+                assert!(s.doc.revisions.is_empty(), "{endnote} / {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_separators_unidentified_original_keeps_the_list_and_a_valid_record() {
+        for endnote in [false, true] {
+            let (mut d, n, _) = doc_with(None);
+            let now = Some(NumRef { num: n, level: 0 });
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now;
+            // An unused entry ahead of the record's, so keeping it means renumbering it.
+            rev(&mut d, "Nobody");
+            with_change(&mut d, "garbage", "Alice");
+            into_separator(&mut d, endnote);
+            let mut s = Session::new(d);
+            s.run("review.rejectAll", &json!({})).unwrap();
+            let p = separator_props(&s, endnote);
+            assert_eq!(p.numbering, now, "{endnote}: the current list stays");
+            let kept = p.num_change.as_deref().expect("the change is not dropped silently");
+            assert_eq!(s.doc.revisions[kept.rev as usize].author, "Alice", "{endnote}");
+            assert!(s.status.contains("could not be rejected"), "{endnote}: {}", s.status);
+        }
+    }
+
+    #[test]
+    fn rejecting_a_note_separators_list_added_over_a_style_list_suppresses_it() {
+        let (mut d, n, _) = doc_with(None);
+        let mut st = Style { id: "Listy".into(), name: "Listy".into(), ..Default::default() };
+        st.para.numbering = Some(NumRef { num: n, level: 0 });
+        std::sync::Arc::make_mut(&mut d.styles).upsert(st);
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Listy".into());
+        p.props.numbering = Some(NumRef { num: n, level: 1 });
+        with_change(&mut d, "", "Alice");
+        into_separator(&mut d, false);
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(separator_props(&s, false).numbering, Some(NumRef { num: 0, level: 0 }));
+    }
+
     /// One `w:pPrChange` (Alice) and one `w:numberingChange` (Bob) on a paragraph, with the
     /// revisions in either order: saved and reopened, resolving gives the same result, and the
     /// change list credits each to its own author.
