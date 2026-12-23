@@ -136,7 +136,7 @@ Weights and evidence per area: [docs/target-app-parity.md](docs/target-app-parit
 | Korean | ko | partial (interface catalog; proofing unavailable) | 100% (2,463 entries) |
 | Vietnamese | vi | partial (#1434) | ~95% |
 
-Also shipped in `crates/ui-egui/src/i18n.rs` (`LANGUAGES`, 30 offered UI languages incl. English; 38 locales with `wordcraft.tsv` at `craft-i18n.rev` `02f5956`): Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian (`sr`, `sr-latn`, #250), Russian (`ru`), Polish (`pl`), Bulgarian (`bg`), Swedish (`sv`), Slovenian (`sl`), Estonian (`et`), Italian (`it`, #594), Czech (`cs`), Turkish (`tr`), Hungarian (`hu`), Croatian (`hr`, #1271), Dutch (`nl`), Danish (`da`), Romanian (`ro`), and Bosnian (`bs`).
+Also shipped in `crates/ui-egui/src/i18n.rs` (`LANGUAGES`, 35 offered UI languages incl. English; 44 locales with `wordcraft.tsv` at `craft-i18n.rev` `2ec83380`): Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian (`sr`, `sr-latn`, #250), Russian (`ru`), Polish (`pl`), Bulgarian (`bg`), Swedish (`sv`), Slovenian (`sl`), Estonian (`et`), Italian (`it`, #594), Czech (`cs`), Turkish (`tr`), Hungarian (`hu`), Croatian (`hr`, #1271), Dutch (`nl`), Danish (`da`), Romanian (`ro`), Bosnian (`bs`), Bengali (`bn`), Marathi (`mr`), Telugu (`te`), Malayalam (`ml`) and Odia (`or`).
 Proofing: English, Polish, Portuguese, Italian, Croatian, Turkish, Russian, Czech, Indonesian and Spanish (built-in / installed system dictionaries, chosen per run from its language), plus Bulgarian and German hyphenation only, and downloadable Language packs for other languages. Word ships
 30 interface languages and proofing for ~50. Detail: [docs/localization-parity.md](docs/localization-parity.md).
 
@@ -152,6 +152,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-12-24: Six Indian interface languages: File › Options › Interface language offers বাংলা, मराठी, తెలుగు, ગુજરાતી, മലയാളം and ଓଡ଼ିଆ, and their system locales pick them. The catalogs are in craft-i18n. No proofing, so none sets the language of new documents. The web build has no font for these scripts and doesn't start in them (or in Hindi) by itself. Readiness estimates unchanged.
 - 2026-12-21: Layout: text in Apple's Helvetica takes 1.2 em lines, as in Word for Mac, instead of its own one em: a form whose empty paragraphs are set in Helvetica no longer starts its pages higher than Word does (#9320).
 - 2026-11-22: On desktop, Ctrl/⌘+click on a hyperlink opens only web links with a host and email links that parse as URLs, and hands the parsed URL to the system, with any `|` percent-encoded. A link such as `https://example.com:99999/` used to pass the scheme check, and the desktop opener then read it as a local file path. The web build checks only the scheme; the browser's `window.open` never opens a local file. (#3732)
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
