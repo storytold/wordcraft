@@ -140,14 +140,21 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let width = if run.is_some() || fr.w.is_some() {
         initial_width
     } else {
-        natural_width(&pl).max(frame_run_ahead(ctx, block, &fr, initial_width, frame_para_end(&pl, label.is_some())).0).clamp(1.0, 1584.0)
+        natural_width(&pl).max(frame_run_ahead(ctx, block, &fr, initial_width, frame_para_end(&pl, label.is_some()), None).0).clamp(1.0, 1584.0)
     };
     if (width - initial_width).abs() > 0.01 {
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &[], 0.0, label.clone()));
     }
     // A frame placed from its height is placed from that of all its paragraphs.
-    let below =
-        if run.is_none() && float.v_align.is_some() { frame_run_ahead(ctx, block, &fr, width, frame_para_end(&pl, label.is_some())).1 } else { 0.0 };
+    let below = if run.is_none() && float.v_align.is_some() {
+        let end = frame_para_end(&pl, label.is_some());
+        let plain = frame_run_ahead(ctx, block, &fr, width, end.clone(), None).1;
+        // Again with each one's text around its own floating objects, from about where it goes.
+        let at = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height + plain), &float);
+        frame_run_ahead(ctx, block, &fr, width, end, Some((page, at.x, at.y + pl.height))).1
+    } else {
+        0.0
+    };
     // In the frame of the paragraph before: at its left edge, below its text and the space
     // between the two, which stays put whatever this one's height.
     let continued = run.as_ref().map(|r| {
@@ -240,18 +247,29 @@ fn frame_para_end(pl: &ParaLayout, listed: bool) -> ParaEnd {
     (pl.rp.style.clone(), pl.rp.contextual_spacing, pl.rp.space_after, pl.rp.after_auto, listed)
 }
 
-/// The paragraphs after `block` that go in its frame `fr` too (up to the end of its section), at
-/// `width`: the widest one's natural width, and the height they add below the first paragraph,
-/// which ended as `end`, the space between them included. Counts no labels or equations.
-fn frame_run_ahead(ctx: &mut Ctx, block: usize, fr: &TextFrame, width: f32, mut end: ParaEnd) -> (f32, f32) {
+/// Whether body block `block` is the last on its page because the section it closes is followed by
+/// one that starts a page.
+fn page_ends_at(doc: &Document, block: usize) -> bool {
+    let closes = |b: &wordcraft_doc::Block| b.as_para().and_then(|p| p.section.as_ref()).map(|s| s.start);
+    doc.body.get(block).is_some_and(|b| closes(b).is_some())
+        && doc.body.iter().skip(block + 1).find_map(|b| closes(b)).unwrap_or(doc.last_section.start)
+            != wordcraft_doc::section::SectionStart::Continuous
+}
+
+/// The paragraphs after `block` that go in its frame `fr` too (up to a section that starts a
+/// page), at `width`: the widest one's natural width, and the height they add below the first
+/// paragraph, which ended as `end`, the space between them included. With `at` (the page, and the
+/// left edge and bottom of the first one there) their text goes around their own floating objects.
+/// Counts no labels or equations.
+fn frame_run_ahead(ctx: &mut Ctx, block: usize, fr: &TextFrame, width: f32, mut end: ParaEnd, at: Option<(PageFrame, f32, f32)>) -> (f32, f32) {
     let doc = ctx.doc;
     let mut counters = ctx.counters.clone();
     let (mut widest, mut height) = (0.0f32, 0.0);
-    if doc.body.get(block).and_then(|b| b.as_para()).is_none_or(|p| p.section.is_some()) {
+    if page_ends_at(doc, block) {
         return (widest, height);
     }
     again(ctx, ctx.eq_count, |ctx| {
-        for q in doc.body.iter().skip(block + 1).map_while(|b| b.as_para()) {
+        for (i, q) in doc.body.iter().enumerate().skip(block + 1).map_while(|(i, b)| Some((i, b.as_para()?))) {
             if doc.styles.resolve_para_in(&q.props, None).frame.as_ref() != Some(fr) {
                 break;
             }
@@ -262,12 +280,20 @@ fn frame_run_ahead(ctx: &mut Ctx, block: usize, fr: &TextFrame, width: f32, mut 
                 .filter(|n| n.num != 0)
                 .and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
             let listed = label.is_some();
-            let pl = ctx.para_labelled(q, width, None, &[], 0.0, label);
+            let mut pl = ctx.para_labelled(q, width, None, &[], 0.0, label.clone());
             let (after, before) = gap_between(&end, &pl.rp, (pl.rp.space_before, listed), doc.settings.sum_paragraph_spacing);
+            if let Some((page, x, y)) = at {
+                let rect = Rect { x, y: y + height + after + before, w: width, h: pl.height };
+                let own = frame_float_areas(ctx, q, page, rect, width);
+                if !own.is_empty() {
+                    let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
+                    pl = ctx.para_labelled(q, width, None, &excl, 0.0, label);
+                }
+            }
             widest = widest.max(natural_width(&pl));
             height += after + before + pl.height;
             end = frame_para_end(&pl, listed);
-            if q.section.is_some() {
+            if page_ends_at(doc, i) {
                 break;
             }
         }
