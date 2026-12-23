@@ -280,7 +280,6 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     Ok(true)
 }
 
-/// Remove the paragraph at `path` when it is empty, carries no section break and another
 /// Whether `path` sits immediately before a table and is already preceded by a paragraph, so
 /// removing an empty `path` will not leave two tables adjacent or empty the container.
 pub(crate) fn can_remove_empty_para_before_table(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {

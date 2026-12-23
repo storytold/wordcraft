@@ -3750,24 +3750,19 @@ fn emit_run_pairs(
 }
 
 /// Minimum word-level similarity score (out of 1000) to pair two differing paragraphs.
-#[cfg_attr(not(test), allow(dead_code))]
 const SIMILARITY_THRESHOLD: u32 = 400;
 
 /// Minimum character similarity required to pair single-token paragraphs (such as headings)
 /// when word tokenization shares zero common words.
-#[cfg_attr(not(test), allow(dead_code))]
 const SINGLE_TOKEN_SIMILARITY_THRESHOLD: u32 = 700;
 
 /// Maximum number of word tokens considered per paragraph when computing similarity scores.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MAX_SIM_WORDS: usize = 500;
 
 /// Maximum number of characters considered per paragraph when computing character similarity scores.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MAX_SIM_CHARS: usize = 200;
 
 /// Precomputed representation of a block for fast paragraph similarity scoring.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(super) enum PrecomputedBlock<'a> {
     /// A non-paragraph block (e.g. table), which does not participate in similarity scoring.
@@ -3777,7 +3772,6 @@ pub(super) enum PrecomputedBlock<'a> {
 }
 
 /// Samples up to `limit` items from `iter` (head, interior, and tail when longer than `limit`).
-#[cfg_attr(not(test), allow(dead_code))]
 fn sample_bounded<T>(iter: impl Iterator<Item = T> + Clone, limit: usize) -> Vec<T> {
     let total = iter.clone().count();
     if total <= limit {
@@ -3799,19 +3793,16 @@ fn sample_bounded<T>(iter: impl Iterator<Item = T> + Clone, limit: usize) -> Vec
 }
 
 /// Extracts a bounded sample of whitespace-delimited words from `key` (head, interior, tail).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sample_words(key: &str, limit: usize) -> Vec<&str> {
     sample_bounded(key.split_whitespace(), limit)
 }
 
 /// Extracts a bounded sample of non-whitespace characters from `key` (head, interior, tail).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sample_chars(key: &str, limit: usize) -> Vec<char> {
     sample_bounded(key.chars().filter(|c| !c.is_whitespace()), limit)
 }
 
 /// Extracts a precomputed token representation for a single block.
-#[cfg_attr(not(test), allow(dead_code))]
 fn precompute_block<'a>(block: &Block, key: Option<&'a str>) -> PrecomputedBlock<'a> {
     match (block, key) {
         (Block::Para(_), Some(key)) => PrecomputedBlock::Para {
@@ -3831,7 +3822,6 @@ pub(super) fn precompute_blocks<'a>(blocks: &'a [Arc<Block>], keys: &'a [Option<
 }
 
 /// Alignment step within a run of changed blocks.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RunPair {
     Diff(usize, usize),
@@ -3839,15 +3829,12 @@ pub(super) enum RunPair {
     Ins(usize),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 const MAX_RUN_ALIGN_CELLS: usize = 1_000_000;
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn section_incompatible(a: &Paragraph, b: &Paragraph, opts: &CompareOptions, plain_revised: bool) -> bool {
     !plain_revised && opts.formatting && a.section.is_some() != b.section.is_some()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn positional_fallback(n: usize, m: usize, old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
     let mut pairs = Vec::with_capacity(n.max(m));
     for x in 0..n.max(m) {
@@ -3870,7 +3857,6 @@ fn positional_fallback(n: usize, m: usize, old_b: &[Arc<Block>], new_b: &[Arc<Bl
 
 /// Pairs blocks in an edited run between exact matches using bounded similarity DP,
 /// falling back to positional pairing when limits or budgets are exceeded.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn align_block_run(
     old_blocks: &[Arc<Block>],
     new_blocks: &[Arc<Block>],
@@ -3900,7 +3886,6 @@ pub(super) fn align_block_run(
     dp_align_from_scores(&scores, old_blocks, new_blocks, opts, plain_revised)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn dp_align_from_scores(scores: &[u32], old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
     let (n, m) = (old_b.len(), new_b.len());
     let stride = m.saturating_add(1);
@@ -3921,7 +3906,6 @@ fn dp_align_from_scores(scores: &[u32], old_b: &[Arc<Block>], new_b: &[Arc<Block
     backtrack_align_dp(scores, &dp, n, m)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn compute_align_scores(old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool, budget: &mut u64) -> Option<Vec<u32>> {
     let (n, m) = (old_b.len(), new_b.len());
     let mut scores = vec![0u32; n.saturating_mul(m)];
@@ -3945,7 +3929,6 @@ fn compute_align_scores(old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &Compa
     Some(scores)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn backtrack_align_dp(scores: &[u32], dp: &[u32], n: usize, m: usize) -> Vec<RunPair> {
     let stride = m.saturating_add(1);
     let mut pairs = Vec::with_capacity(n.max(m));
@@ -3972,7 +3955,6 @@ fn backtrack_align_dp(scores: &[u32], dp: &[u32], n: usize, m: usize) -> Vec<Run
 }
 
 /// Scores similarity (0..=1000) between two precomputed blocks using bounded LCS.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn para_similarity(
     a: &PrecomputedBlock<'_>,
     b: &PrecomputedBlock<'_>,
@@ -4005,7 +3987,6 @@ pub(super) fn para_similarity(
     Some(score.min(999))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn score_tokens<T: PartialEq>(tokens_a: &[T], tokens_b: &[T], dp_buf: &mut Vec<u32>, budget: &mut u64) -> Option<u32> {
     let (len_a, len_b) = (tokens_a.len(), tokens_b.len());
     if len_a == 0 && len_b == 0 {
@@ -4026,7 +4007,6 @@ fn score_tokens<T: PartialEq>(tokens_a: &[T], tokens_b: &[T], dp_buf: &mut Vec<u
 
 /// Computes the length of the longest common subsequence between `a` and `b`,
 /// charging prefix/suffix comparisons and core DP cells to `budget`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn lcs_len_bounded<T: PartialEq>(a: &[T], b: &[T], dp_buf: &mut Vec<u32>, budget: &mut u64) -> Option<usize> {
     if a.is_empty() || b.is_empty() {
         return Some(0);

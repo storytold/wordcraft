@@ -242,6 +242,27 @@ fn reject_all_moves_a_caret_from_a_removed_empty_paragraph_before_a_table_to_the
 }
 
 #[test]
+fn resolving_one_removed_empty_paragraph_before_a_table_puts_the_caret_at_the_end_of_the_previous_one() {
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    for (kind, cmd) in [(RevisionKind::Insert, "review.reject"), (RevisionKind::Delete, "review.accept")] {
+        let mut doc = Document::from_text("");
+        let mut empty = Paragraph::default();
+        match kind {
+            RevisionKind::Insert => empty.mark.ins = Some(0),
+            _ => empty.mark.del = Some(0),
+        }
+        doc.revisions.push(wordcraft_doc::Revision::new(kind, "Alice", ""));
+        let table = std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0)));
+        doc.body = vec![para_block(Paragraph::with_text("Keep", Default::default())), para_block(empty), table];
+        let mut s = Session::new(doc);
+        s.sel = Selection::caret(Pos::body(1, 0));
+        s.run(cmd, &json!({})).unwrap();
+        assert!(matches!(*s.doc.body[1], Block::Table(_)), "{cmd} kept the empty paragraph");
+        assert_eq!(s.sel, Selection::caret(Pos::body(0, "Keep".len())), "{cmd}");
+    }
+}
+
+#[test]
 fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
     // An empty paragraph between two tables is not the container's last block: removing it
     // would make the tables adjacent, and they would join into one on reopen. Reject All only
