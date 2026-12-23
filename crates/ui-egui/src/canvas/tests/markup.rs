@@ -1500,6 +1500,28 @@ fn the_rows_for_the_word_clicked_go_when_another_occurrence_takes_its_place() {
     }
 }
 
+/// With nothing selected the rows are for the word at the caret. They go when the text of its
+/// paragraph changes, also where the caret's word has the same rows then: another occurrence that
+/// came to its place, or the word with a capital, as the thesaurus ignores case.
+#[test]
+fn the_rows_for_the_word_at_the_caret_go_when_the_text_of_its_paragraph_changes() {
+    for (text, from, to, row) in [
+        ("A good dog and a good cat.", "good dog and a ", "", "Synonyms"),
+        ("A helo dog and a helo cat.", "helo dog and a ", "", "Ignore All"),
+        ("A good dog.", "good", "Good", "Synonyms"),
+    ] {
+        let mut h = text_window(text);
+        let at = caret_point(&mut h, &Pos::body(0, 3));
+        right_click(&mut h, at);
+        assert_menu(&h, &[row], true);
+        h.state_mut().run("edit.replaceAll", json!({"text": from, "with": to})).unwrap();
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text.replacen(from, to, 1));
+        assert_menu(&h, &[row], false);
+        assert_menu(&h, &["Keep Text Only"], true);
+    }
+}
+
 /// The rows of the menu from the keyboard go when an agent moves the caret out of the word. The
 /// first of them had the keyboard, which stays in the menu, and Escape gives it back to the page.
 #[test]

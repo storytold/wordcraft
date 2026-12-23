@@ -32,7 +32,7 @@ pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
         app.session.doc.para_at(&a)?.text.get(a.off..b.off).map(str::to_string)
     });
     app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({"word": word})).ok().and_then(|v| v.get("synonyms").cloned());
-    app.canvas.context_click_text = clicked.as_ref().and_then(|at| paragraph_text(app, at));
+    app.canvas.context_text = paragraph_text(app, clicked.as_ref().unwrap_or(&app.session.sel.focus));
     app.canvas.context_click = clicked;
     app.canvas.context_basis = (Arc::downgrade(&app.session.layout()), app.session.sel.clone());
 }
@@ -43,8 +43,8 @@ fn paragraph_text(app: &WordApp, at: &Pos) -> Option<String> {
 }
 
 /// Takes each row out of the open menu that is no longer for the word it was looked up for: the word or its mark has
-/// changed, the paragraph of a word that was clicked has changed (the same place may hold another occurrence of the
-/// word), or the caret, which the rows follow when no place was clicked, is in another word. The menu stays open while
+/// changed, the text of its paragraph has changed (the same place may hold another occurrence of the word), or the
+/// caret, which the rows follow when no place was clicked, is in another word. The menu stays open while
 /// its bar gives the page the keyboard back and while an agent works in the document, and an old row would change
 /// whatever is there now.
 fn drop_stale_rows(app: &mut WordApp, ui: &Ui) {
@@ -56,8 +56,8 @@ fn drop_stale_rows(app: &mut WordApp, ui: &Ui) {
     // An issue has its place in it, but the same word elsewhere has the same synonyms.
     let word = |at| wordcraft_engine::cmd::review::thesaurus_word(&app.session, at);
     let elsewhere = clicked.is_none() && word(&sel.focus) != word(&app.session.sel.focus);
-    // A word that was clicked is told by its place and its paragraph's text: edits elsewhere may put another occurrence there.
-    let replaced = clicked.as_ref().is_some_and(|at| paragraph_text(app, at) != app.canvas.context_click_text);
+    // The word is told by its place and its paragraph's text: edits elsewhere may put another occurrence there.
+    let replaced = paragraph_text(app, clicked.as_ref().unwrap_or(&sel.focus)) != app.canvas.context_text;
     let (issue, synonyms) = (app.canvas.context_issue.take(), app.canvas.context_synonyms.take());
     context_suggestions(app, clicked);
     app.canvas.context_issue.take_if(|now| replaced || issue.as_ref() != Some(now));
