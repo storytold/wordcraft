@@ -174,7 +174,6 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         s.doc.body = out;
-        keep_ignored_issues(&mut s.doc, StoryRef::Body, &old, ins);
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
         }
@@ -953,7 +952,6 @@ fn diff_notes(
         if let Some(part) = doc.parts.get_mut(&orig_id) {
             part.blocks = note_out;
         }
-        keep_ignored_issues(doc, StoryRef::Part(orig_id), &orig_blocks, ctx.ins);
     }
     let surviving_notes = if ctx.preserve_del.is_some() && !notes.inserted.is_empty() {
         notes_with_reject_surviving_refs(doc)
@@ -996,31 +994,76 @@ fn diff_notes(
     }
 }
 
-/// Leaves the issues ignored once in `old`, the original's blocks of `story`, ignored in the
-/// comparison that now stands in their place: apart from paragraphs that are inserted whole, it
-/// has those of `old` in order, each with its text and the insertions (`ins`). Where the text
-/// differs otherwise, as in letter case that isn't compared, the issues are checked again.
-fn keep_ignored_issues(doc: &mut Document, story: StoryRef, old: &[Arc<Block>], ins: u32) {
-    let mut originals = Vec::new();
-    for_each_para(old, |p| originals.push(p));
-    let mut paths = doc.para_paths(story);
-    paths.retain(|path| doc.para(story, path).is_some_and(|p| p.mark.ins != Some(ins)));
-    for (original, path) in originals.into_iter().zip(&paths).filter(|(p, _)| !p.ignored_issues.is_empty()) {
-        let Ok(p) = doc.para_mut(story, path) else { continue };
-        let runs: Vec<_> = p.run_ranges().map(|(range, c)| (range, c.ins == Some(ins))).collect();
-        let mut text = String::new();
-        p.ignored_issues = original.ignored_issues.clone();
-        for (range, inserted) in runs {
-            if inserted {
-                p.move_ignored_issues(range.start, 0, range.len());
-            } else {
-                text.push_str(p.text.get(range).unwrap_or_default());
-            }
-        }
-        if text != original.text {
-            p.ignored_issues.clear();
+/// The issues ignored once in the paragraphs `old`: the number of letters before each, its text and
+/// whether it's one of grammar.
+fn ignored_issues<'a>(old: &[&'a Paragraph]) -> Vec<(usize, &'a str, bool)> {
+    let (mut issues, mut letters) = (Vec::new(), 0);
+    if old.iter().all(|p| p.ignored_issues.is_empty()) {
+        return issues;
+    }
+    for p in old {
+        for (off, before) in letters_before(p, &[], &mut letters) {
+            let here = p.ignored_issues.iter().filter(|i| i.0 == off);
+            issues.extend(here.filter_map(|&(start, end, grammar)| Some((before, p.text.get(start..end)?, grammar))));
         }
     }
+    issues
+}
+
+/// Leaves the original's `issues` ([`ignored_issues`]) ignored in `p`, the comparison's paragraph
+/// for their text. Besides the byte ranges `insertions` it has the same text as compared, but white
+/// space, letter case, the place of an object and a table's division into paragraphs can differ. So
+/// an issue is found again by the number of letters before it (`letters` of them before `p`), and it
+/// stays ignored only where its own text is unchanged.
+fn keep_ignored_issues(p: &mut Paragraph, issues: &[(usize, &str, bool)], insertions: &[std::ops::Range<usize>], letters: &mut usize) {
+    if issues.is_empty() {
+        return;
+    }
+    let mut kept = Vec::new();
+    for (off, before) in letters_before(p, insertions, letters) {
+        for &(_, text, grammar) in issues.iter().filter(|i| i.0 == before) {
+            let end = off + text.len();
+            if p.text.get(off..end) == Some(text) && insertions.iter().all(|r| end <= r.start || r.end <= off) {
+                kept.push((off, end, grammar));
+            }
+        }
+    }
+    p.ignored_issues = kept;
+}
+
+/// [`keep_ignored_issues`] for whole blocks: `new` stands for `old`, with the same text as compared.
+fn keep_ignored_issues_in(new: &mut [Arc<Block>], old: &[Arc<Block>]) {
+    let mut paras = Vec::new();
+    for_each_para(old, |p| paras.push(p));
+    let (issues, mut letters) = (ignored_issues(&paras), 0);
+    if issues.is_empty() {
+        return;
+    }
+    for b in new {
+        crate::cmd::paste::each_para(Arc::make_mut(b), 0, &mut |p| keep_ignored_issues(p, &issues, &[], &mut letters));
+    }
+}
+
+/// The byte offset of each character of `p` outside `insertions`, with the number of letters before
+/// it. They are counted as [`CompareOptions::key`] compares them, without white space and in lower
+/// case, which can have more of them, and an object counts as its text.
+fn letters_before(p: &Paragraph, insertions: &[std::ops::Range<usize>], letters: &mut usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut objects = p.objects.iter();
+    p.text.char_indices().filter_map(move |(off, c)| {
+        let object = if c == OBJ { objects.next() } else { None };
+        let next = insertions.partition_point(|r| r.end <= off);
+        if insertions.get(next).is_some_and(|r| r.start <= off) {
+            return None;
+        }
+        let mut buf = [0; 4];
+        let text: &str = match object {
+            Some(o) => o.plain_text(),
+            None => c.encode_utf8(&mut buf),
+        };
+        let before = *letters;
+        *letters += text.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).count();
+        Some((off, before))
+    })
 }
 
 /// Clears tracked revision metadata (text and formatting) from `p` while preserving its current
@@ -1245,6 +1288,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
+                        keep_ignored_issues(&mut p, &ignored_issues(&[pa]), &[], &mut 0);
                         if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
@@ -2195,6 +2239,7 @@ fn diff_matched_table(
                 let kept = preserve_base_table_pending_deletions(ta, t, ctx.opts);
                 ctx.changes = ctx.changes.saturating_add(kept);
             }
+            keep_ignored_issues_in(std::slice::from_mut(&mut blk), a.map(std::slice::from_ref).unwrap_or_default());
             out.push(blk);
         } else if let Some(x) = a {
             out.push(x.clone());
@@ -2761,6 +2806,7 @@ fn diff_table(
                 if track_fmt {
                     preserve_base_blocks_fmt_changes(&ca.blocks, &mut cb.blocks);
                 }
+                keep_ignored_issues_in(&mut cb.blocks, &ca.blocks);
             }
         }
     }
@@ -3937,6 +3983,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
+    let mut insertions = Vec::new();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while let Some(&first) = ops.get(k) {
         if first == Op::Same {
@@ -3995,6 +4042,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                     i += 1;
                 }
                 Op::Ins => {
+                    let start = p.len();
                     let inserted = |src: &CharProps| {
                         let props = CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..src.clone() };
                         match ins_mode {
@@ -4011,6 +4059,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                         };
                         put(&mut p, tb.get(j), &props);
                     }
+                    insertions.push(start..p.len());
                     j += 1;
                 }
                 Op::Same => {}
@@ -4020,6 +4069,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     }
     p.normalize();
     p.touch();
+    keep_ignored_issues(&mut p, &ignored_issues(&[a]), &insertions, &mut 0);
     p
 }
 
