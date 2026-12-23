@@ -490,6 +490,8 @@ fn redact_secret_fields(v: &Value) -> Value {
 fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let start_rev = s.rev();
     let start_doc = s.document_id();
+    let baseline_doc = s.doc.clone();
+    let baseline_sel = s.sel.clone();
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
     let mut params = v.get("params").cloned().filter(|x| !x.is_null()).unwrap_or_else(|| json!({}));
@@ -547,9 +549,6 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let recording = s.recording.take();
     let last = s.last_command.clone();
     let home = s.document_id();
-    let start_doc = s.doc.clone();
-    let start_sel = s.sel.clone();
-    let start_rev = s.rev();
     let mut failure = None;
     let mut switched = false;
     for (i, (id, params)) in reply.commands.iter().enumerate() {
@@ -562,11 +561,11 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
         let before = s.document_id();
         let before_rev = s.rev();
         let is_switch = switches(id);
-        if is_switch && i + 1 == reply.commands.len() && s.document_id() == home && s.rev() != start_rev && !s.last_checkpoint_matches(&start_doc) {
-            // Host edits made by earlier commands belong to the document being left: record
-            // their undo snapshot before the final switch moves history to the new document,
-            // unless an earlier reply command already recorded that state.
-            s.push_undo("Run Add-in Command", start_doc.clone(), start_sel.clone());
+        if is_switch && i + 1 == reply.commands.len() && s.document_id() == home && s.rev() != start_rev && !s.last_checkpoint_matches(&baseline_doc)
+        {
+            // Host edits made by the plugin before its reply, or by earlier reply commands, belong
+            // to the document being left: record the pre-command undo snapshot before the switch.
+            s.push_undo("Run Add-in Command", baseline_doc.clone(), baseline_sel.clone());
         }
         if let Err(e) = s.run(id, &params) {
             failure = Some(format!("{id}: {e}"));

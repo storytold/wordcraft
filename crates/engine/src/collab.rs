@@ -801,6 +801,15 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
     let mut did = local_did;
     let mut result = Ok(());
     for _ in 0..steps {
+        if undo {
+            if s.undo_formatting_only() {
+                did += 1;
+                continue;
+            }
+        } else if !r.redo_shared_first && s.redo_formatting_only() {
+            did += 1;
+            continue;
+        }
         let step = if undo { r.replica.undo() } else { r.replica.redo() };
         match step {
             Ok(Some(update)) => {
@@ -817,6 +826,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                 }
                 if undo && s.formatting_redo_available() {
                     r.redo_shared_first = true;
+                }
+                if !undo && s.formatting_redo_available() {
+                    r.redo_shared_first = false;
                 }
             }
             Ok(None) => break,
