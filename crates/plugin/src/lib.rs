@@ -1420,6 +1420,7 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
         if !root.exists()
             && let Some(parent) = root.parent()
             && let Some(_swap) = crate::install::swap_lock(parent)
+            && !root.exists()
         {
             restore_direct_root(&root, &is_plugin);
         }
@@ -1427,6 +1428,7 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             if root.join(crate::install::PENDING_CONSENT).exists()
                 && let Some(parent) = root.parent()
                 && let Some(_swap) = crate::install::swap_lock(parent)
+                && root.join(crate::install::PENDING_CONSENT).exists()
             {
                 restore_direct_root(&root, &is_plugin);
             }

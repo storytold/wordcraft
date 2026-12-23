@@ -950,6 +950,36 @@ fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileSta
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn same_file_identity(path: &std::path::Path, file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(path), file.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        match (std::fs::metadata(path), file.metadata()) {
+            (Ok(a), Ok(b)) => {
+                a.volume_serial_number().is_some()
+                    && a.volume_serial_number() == b.volume_serial_number()
+                    && a.file_index().is_some()
+                    && a.file_index() == b.file_index()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, file);
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn write_checked_source(
     path: &std::path::Path,
     bytes: &[u8],
@@ -980,8 +1010,7 @@ fn write_checked_source(
         static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let name = path.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-        let temp = dir.join(format!(".{name}.noreplace-{}-{seq}", std::process::id()));
+        let temp = dir.join(format!(".wc-save-{}-{seq}.tmp", std::process::id()));
         let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(f) => f,
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -1002,7 +1031,28 @@ fn write_checked_source(
         match published {
             Ok(()) => return Ok(FileStamp::of(&meta)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Err(_) => {
+                // Filesystems without hard links (exFAT/FAT32) still get a no-replace save by
+                // reserving the destination with create_new; cleanup only unlinks the file whose
+                // identity matches this handle, never a competing replacement.
+                let mut direct = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                };
+                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct)).and_then(|()| direct.metadata());
+                match written {
+                    Ok(meta) => return Ok(FileStamp::of(&meta)),
+                    Err(e) => {
+                        let owned = same_file_identity(path, &direct);
+                        drop(direct);
+                        if owned {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        return Err(format!("{}: {e}", path.display()));
+                    }
+                }
+            }
         }
     }
     match safe_save::write_checked(path, bytes, check) {

@@ -683,7 +683,7 @@ impl Ctx {
                         self.pending_writes.remove(&kp);
                     }
                 }
-                if self.confirmed_at.get(&kp).is_none_or(|s| *stamp >= *s) {
+                if self.confirmed_at.get(&kp).is_none_or(|s| *stamp > *s) {
                     self.baseline.insert(kp.clone(), Some(value.clone()));
                     self.confirmed_at.insert(kp, *stamp);
                 }
@@ -1217,10 +1217,24 @@ mod tests {
     }
 
     #[test]
+    fn host_loaded_baseline_survives_confirmation_at_equal_stamp() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.set(&at, "highlightColor", json!(""));
+        let (_, pending) = c.take();
+        c.keep_items(&at, &json!({"highlightColor": null}).as_object().unwrap().clone(), None, 1);
+        assert!(c.apply(pending, &json!({"results": []})).is_ok());
+        c.set(&at, "highlightColor", json!("#ffff00"));
+        let (_, next) = c.take();
+        assert!(c.apply(next, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "highlightColor"), Some(&json!(null)), "loaded baseline null survives equal-stamp confirmation");
+    }
+
+    #[test]
     fn an_earlier_successful_write_is_the_rollback_baseline_for_a_later_rejection() {
         let at = body();
         let mut c = Ctx::new();
-        c.keep_items(&at, &json!({"bold": false}).as_object().unwrap().clone(), None, 1);
+        c.keep_items(&at, &json!({"bold": false}).as_object().unwrap().clone(), None, 0);
         c.set(&at, "bold", json!(true));
         let (_, first) = c.take();
         c.set(&at, "bold", json!(false));
