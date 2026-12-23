@@ -71,7 +71,7 @@ pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec
         match it {
             GraphicItem::Shape { rect: r, kind, fill, stroke, stroke_width } => {
                 let dr = inside(r);
-                if dr.w > 0.0 && dr.h > 0.0 && ((fill.is_some() && *kind != ShapeKind::Line) || stroke.is_some()) {
+                if (fill.is_some() && *kind != ShapeKind::Line && dr.w > 0.0 && dr.h > 0.0) || (stroke.is_some() && dr.w.max(dr.h) > 0.0) {
                     out.push(Draw::Shape {
                         rect: dr,
                         kind: *kind,
