@@ -656,6 +656,7 @@ impl Plugin {
     fn start(&self, failures: &mut u32) -> Result<Connection, String> {
         let mut conn = Connection::start(&self.manifest, &self.dir).inspect_err(|_| {
             *failures += 1;
+            crate::install::settle_update(&self.dir, false);
         })?;
         let mut host_info =
             json!({"id": HOST_ID, "name": HOST_NAME, "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "features": FEATURES});
@@ -680,8 +681,11 @@ impl Plugin {
         let mut no_host = |_: &str, _: &Json| Err(HostError { code: -32601, message: "not available during initialize".into(), data: Json::Null });
         if let Err(e) = conn.request_bounded("initialize", init, INIT_TIMEOUT, true, &mut no_host) {
             *failures += 1;
+            crate::install::settle_update(&self.dir, false);
             return Err(e.message);
         }
+        // First executable startup proof succeeded: the replaced version can now be removed.
+        crate::install::settle_update(&self.dir, true);
         Ok(conn)
     }
 

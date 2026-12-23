@@ -146,7 +146,9 @@ pub fn install_fetched(
     check_conflicts(&fetched.manifest, force)?;
     let dir = fetched.unpack(root).map_err(CmdError::Failed)?;
     let loaded = load_from(s, &dir);
-    wordcraft_plugin::install::settle_update(&dir, loaded.is_ok());
+    if loaded.is_err() {
+        wordcraft_plugin::install::settle_update(&dir, false);
+    }
     let mut info = loaded?;
     let plugin = fetched.manifest.id.clone();
     info["release"] = json!(fetched.release);
@@ -201,7 +203,9 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
                 check_conflicts(got, force).map_err(|e| e.to_string())?;
                 let dir = fetched.unpack(root)?;
                 let loaded = load_from(s, &dir).map_err(|e| e.to_string());
-                wordcraft_plugin::install::settle_update(&dir, loaded.is_ok());
+                if loaded.is_err() {
+                    wordcraft_plugin::install::settle_update(&dir, false);
+                }
                 loaded?;
                 Ok(json!({"id": m.id, "name": got.name, "version": got.version, "release": fetched.release}))
             })();

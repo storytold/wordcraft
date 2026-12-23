@@ -259,6 +259,25 @@ mod install {
     }
 
     #[test]
+    fn a_failed_first_use_start_restores_the_replaced_plugin() {
+        let scratch = Scratch::new("swap-start-fail");
+        let root = scratch.path().to_path_buf();
+        let target = root.join("t.swapfail");
+        let backup = root.join(".replaced-t.swapfail-999999");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(target.join("plugin.json"), br#"{"id":"t.swapfail","name":"New","run":{"command":"/nonexistent-wordcraft-plugin"}}"#).unwrap();
+        std::fs::write(backup.join("plugin.json"), br#"{"id":"t.swapfail","name":"Old","run":{"command":"/nonexistent-old"}}"#).unwrap();
+        let p = crate::load(&target).unwrap();
+        assert!(p.ensure_running().is_err());
+        assert!(target.join("plugin.json").is_file());
+        assert!(!backup.exists(), "the backup was put back as the live folder");
+        let text = std::fs::read_to_string(target.join("plugin.json")).unwrap();
+        assert!(text.contains("\"Old\""), "restored the working version: {text}");
+        let _ = crate::unload("t.swapfail");
+    }
+
+    #[test]
     fn discovery_restores_a_backup_from_an_interrupted_swap() {
         let scratch = Scratch::new("recover-swap");
         let root = scratch.path().to_path_buf();

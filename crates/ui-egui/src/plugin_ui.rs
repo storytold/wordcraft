@@ -611,7 +611,9 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let force = !confirmed.is_empty();
             let outcome =
                 load_unpacked(app, &dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
-            settle_update(&dir, outcome.is_ok());
+            if outcome.is_err() {
+                settle_update(&dir, false);
+            }
             if let Ok((id, _)) = &outcome {
                 app.plugin_install.url.clear();
                 let id = id.clone();
@@ -624,7 +626,9 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             for (id, r) in list {
                 match r.and_then(|(dir, release)| {
                     let out = load_unpacked(app, &dir, false).map(|info| (info, release));
-                    settle_update(&dir, out.is_ok());
+                    if out.is_err() {
+                        settle_update(&dir, false);
+                    }
                     out
                 }) {
                     Ok((info, release)) => {
