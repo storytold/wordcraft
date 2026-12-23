@@ -1,6 +1,9 @@
 //! Paragraph spacing in the cells of a row that meets the end of a page. The rules were measured
 //! in Word for Windows 16.0 (compatibility modes 14 and 15) and written down as a behaviour
-//! specification; the tables here are our own.
+//! specification; the tables here are our own. The specification says nothing about paragraph
+//! borders and shading, exact rows of nested tables, what minimum heights and spacing past the end
+//! of a page leave for the next one, or text aligned beside such spacing: the tests of those pin
+//! our own choices, not checked in Word.
 use crate::*;
 use wordcraft_doc::props::{BorderStyle, Borders, HeightRule, LineSpacing, Rgb, TextDirection, VAlign, VMerge};
 use wordcraft_doc::{Table, para_block};
@@ -50,7 +53,11 @@ impl Para {
 
 /// A table without borders or cell margins, so a row is as tall as its text and its spacing.
 fn table(rows: &[&[Vec<Para>]]) -> Table {
-    let mut t = Table::new(rows.len(), rows[0].len(), 400.0);
+    table_of(400.0, rows)
+}
+
+fn table_of(width: f32, rows: &[&[Vec<Para>]]) -> Table {
+    let mut t = Table::new(rows.len(), rows[0].len(), width);
     t.props.style = None;
     t.props.cell_margins = Some([0.0; 4]);
     for (row, cells) in t.rows.iter_mut().zip(rows) {
@@ -107,6 +114,11 @@ fn page_lines(d: &Document, laid: &DocLayout) -> Pages {
 }
 
 fn lay_table(mode: u32, room: Option<f32>, t: Table) -> (Document, DocLayout) {
+    lay_changed(mode, room, t, |_| {})
+}
+
+/// [`lay_table`] with the document changed by `f`.
+fn lay_changed(mode: u32, room: Option<f32>, t: Table, f: impl FnOnce(&mut Document)) -> (Document, DocLayout) {
     crate::test_fonts();
     let mut d = Document::from_text("");
     d.settings.compat_mode = Some(mode);
@@ -118,6 +130,7 @@ fn lay_table(mode: u32, room: Option<f32>, t: Table) -> (Document, DocLayout) {
         filler.props.space_after = Some(0.0);
         d.body.insert(0, para_block(filler));
     }
+    f(&mut d);
     let laid = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     (d, laid)
 }
@@ -367,9 +380,22 @@ impl Boxes {
 }
 
 fn boxes(laid: &DocLayout) -> Vec<Boxes> {
+    boxes_between(laid, f32::MIN, f32::MAX)
+}
+
+/// The [`boxes`] from `left` to `right` on the page.
+fn boxes_between(laid: &DocLayout, left: f32, right: f32) -> Vec<Boxes> {
     let page_boxes = |page: &Page| {
         let mut found = Boxes::default();
         for item in &page.items {
+            let x = match item {
+                Placed::Fill { rect, .. } => rect.x,
+                Placed::Rule { x0, .. } => *x0,
+                _ => continue,
+            };
+            if x < left || x >= right {
+                continue;
+            }
             match item {
                 Placed::Fill { rect, color: Rgb(200, 0, 0) } => found.shades.push((rect.y - page.body.y, rect.bottom() - page.body.y)),
                 Placed::Rule { y0, y1, .. } if near(*y0, *y1) => found.across.push(y0 - page.body.y),
@@ -529,6 +555,7 @@ fn turned_text_moving_on_takes_its_box_along() {
         }
     }
 }
+
 /// A table of one cell with `blocks`, its row exactly one line tall.
 fn one_line_table(blocks: Vec<Arc<Block>>) -> Table {
     let mut t = table(&[&[Vec::new()]]);
@@ -663,5 +690,310 @@ fn a_paragraph_with_a_hidden_cell_mark_keeps_its_space_before() {
         t.rows[0].cells[0].props.hide_mark = true;
         let p = pages(mode, None, t);
         assert!(p[0].iter().any(|(name, _)| name == "B1"), "mode {mode}: {p:?}");
+    }
+}
+
+/// `t` with a table nested in its first cell, above the line `E1`.
+fn nesting(mut t: Table, inner: Table) -> Table {
+    t.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner)), para("E", 1).block()];
+    t
+}
+
+/// `t` with its first row that tall.
+fn tall(mut t: Table, height: f32, rule: HeightRule) -> Table {
+    t.rows[0].props.height = Some(height);
+    t.rows[0].props.height_rule = rule;
+    t
+}
+
+/// The space after a line that ends with the page doesn't go on in a nested table's row either: what
+/// follows the row starts where the text still in it, or its own height, ends.
+#[test]
+fn spacing_past_the_page_in_a_nested_row_ends_with_it() {
+    let b = || vec![para("B", 1).after(900.0)];
+    let one = || table(&[&[Vec::new()]]);
+    let cases: Vec<(&str, Table, usize, &[(&str, f32)])> = vec![
+        ("alone in its row", nesting(one(), table(&[&[b()]])), 1, &[("E1", 0.0), ("Z1", LINE)]),
+        ("beside text that goes on", nesting(one(), table(&[&[b(), paras("C", 38), paras("D", 3)]])), 1, &[("C37", 0.0), ("E1", 36.0), ("Z1", 54.0)]),
+        (
+            "beside spacing that goes on",
+            nesting(one(), table(&[&[b(), vec![para("C", 1), Para { lines: 36, ..para("C", 2) }.after(50.0)]]])),
+            1,
+            &[("C37", 0.0), ("E1", LINE + 50.0)],
+        ),
+        ("above the table's next row", nesting(one(), table(&[&[b()], &[paras("C", 2)]])), 1, &[("C1", 0.0), ("E1", 36.0), ("Z1", 54.0)]),
+        (
+            "in a table nested twice",
+            nesting(one(), {
+                let mut t = nesting(table(&[&[Vec::new(), paras("C", 38)]]), table(&[&[b()]]));
+                t.rows[0].cells[0].blocks[1] = para("F", 1).block();
+                t
+            }),
+            1,
+            &[("F1", 0.0), ("C37", 0.0), ("E1", 36.0), ("Z1", 54.0)],
+        ),
+        (
+            "in a deeper row of a minimum height",
+            nesting(one(), {
+                let mut t = nesting(table(&[&[Vec::new(), paras("C", 38)]]), tall(table(&[&[b()]]), 700.0, HeightRule::AtLeast));
+                t.rows[0].cells[0].blocks[1] = para("F", 1).block();
+                t
+            }),
+            1,
+            &[("F1", 52.0), ("C37", 0.0), ("E1", 70.0)],
+        ),
+        (
+            "beside the page's own text",
+            nesting(table(&[&[Vec::new(), paras("D", 40)]]), table(&[&[b()]])),
+            1,
+            &[("E1", 0.0), ("D37", 0.0), ("Z1", 72.0)],
+        ),
+        ("in a row of a minimum height", nesting(one(), tall(table(&[&[b()]]), 800.0, HeightRule::AtLeast)), 1, &[("E1", 152.0), ("Z1", 170.0)]),
+        ("in a row of a minimum height on this page", nesting(one(), tall(table(&[&[b()]]), 300.0, HeightRule::AtLeast)), 1, &[("E1", 0.0)]),
+        (
+            "in a row whose minimum height runs over two pages",
+            nesting(one(), tall(table(&[&[b()]]), 1400.0, HeightRule::AtLeast)),
+            2,
+            &[("E1", 104.0)],
+        ),
+        (
+            "in a taller row whose minimum height runs over two pages",
+            nesting(one(), tall(table(&[&[vec![para("B", 1).after(1600.0)]]]), 1400.0, HeightRule::AtLeast)),
+            2,
+            &[("E1", 104.0)],
+        ),
+        (
+            "on the row's second page",
+            nesting(one(), {
+                let mut t = table(&[&[paras("B", 37), paras("C", 74)]]);
+                t.rows[0].cells[0].blocks[36] = para("B", 37).after(900.0).block();
+                t
+            }),
+            2,
+            &[("C73", 0.0), ("E1", 36.0), ("Z1", 54.0)],
+        ),
+    ];
+    for (what, t, page, expected) in cases {
+        for mode in [14, 15] {
+            let p = pages(mode, None, t.clone());
+            for (name, y) in expected {
+                let found = p.get(page).and_then(|p| p.iter().find(|(n, _)| n == name));
+                assert!(found.is_some_and(|(_, at)| near(*at, *y)), "mode {mode}, {what}: {name} at {y} on page {page}: {p:?}");
+            }
+        }
+    }
+    // One of an exact height keeps it.
+    for mode in [14, 15] {
+        let p = pages(mode, None, nesting(one(), tall(table(&[&[b()]]), 800.0, HeightRule::Exact)));
+        assert!(near(top(&p, "E1"), 152.0), "mode {mode}: {p:?}");
+    }
+}
+
+/// So does the outer cell's part of the next page, wherever its text is aligned, and a cell of the
+/// nested row aligned to its middle or bottom lines up with what is on the page.
+#[test]
+fn a_nested_row_its_spacing_ends_is_that_much_shorter_beside_aligned_text() {
+    for mode in [14, 15] {
+        for valign in [VAlign::Center, VAlign::Bottom] {
+            let inner = table(&[&[vec![para("B", 1).after(900.0)]]]);
+            let mut t = nesting(table(&[&[Vec::new(), paras("D", 60)]]), inner);
+            t.rows[0].cells[0].props.valign = Some(valign);
+            let p = pages(mode, None, t);
+            assert!(near(top(&p, "B1"), 0.0) && near(top(&p, "E1"), 0.0) && p[1].iter().any(|(n, _)| n == "E1"), "mode {mode}, {valign:?}: {p:?}");
+
+            let mut inner = table(&[&[vec![para("B", 1).after(900.0)], paras("V", 2)]]);
+            inner.rows[0].cells[1].props.valign = Some(valign);
+            let p = pages(mode, None, nesting(table(&[&[Vec::new()]]), inner));
+            let v = if valign == VAlign::Center { (648.0 - 2.0 * LINE) / 2.0 } else { 648.0 - 2.0 * LINE };
+            assert!(near(top(&p, "V1"), v) && near(top(&p, "E1"), 0.0), "mode {mode}, {valign:?} in the nested row: {p:?}");
+        }
+    }
+}
+
+/// The cells, shading and borders of such a row, and of the row around it, end where it does.
+#[test]
+fn a_nested_row_its_spacing_ends_takes_its_borders_along() {
+    let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
+    // The bottom border takes half a point below the text.
+    for (c, rest) in [(38, 36.5), (3, 0.0)] {
+        let mut inner = table(&[&[vec![para("B", 1).after(900.0)], paras("C", c)]]);
+        inner.props.borders = Some(Borders { left: line, bottom: line, right: line, ..Default::default() });
+        for cell in &mut inner.rows[0].cells {
+            cell.props.shading = Some(Rgb(200, 0, 0));
+        }
+        let (_, laid) = lay_table(15, None, nesting(table(&[&[Vec::new()]]), inner));
+        let cells = |page: &Page| -> Vec<(usize, f32)> {
+            let areas =
+                page.items.iter().filter_map(|it| if let Placed::Cell { table, rect, .. } = it { Some((table.0.len(), rect.h)) } else { None });
+            areas.collect()
+        };
+        let found = boxes(&laid);
+        let nested: Vec<(usize, f32)> = if rest > 0.0 { vec![(4, rest); 2] } else { Vec::new() };
+        assert_eq!(cells(&laid.pages[1]), [nested, vec![(1, rest + LINE)]].concat(), "{c} lines beside it");
+        let shades = if rest > 0.0 { vec![(0.0, rest); 2] } else { Vec::new() };
+        assert_eq!(found[1].shades, shades, "{c} lines beside it: {found:?}");
+        assert!(found[1].down.iter().all(|&side| side == (0.0, rest)), "{c} lines beside it: {found:?}");
+        let closing = if rest > 0.0 { &found[1] } else { &found[0] };
+        let bottom = if rest > 0.0 { rest } else { 648.0 };
+        assert!(closing.across.iter().any(|&y| near(y, bottom)), "{c} lines beside it: closed at its end: {found:?}");
+    }
+}
+
+/// Nor does the space before a raised first line leave the next page its room.
+#[test]
+fn a_raised_line_takes_the_height_it_gave_its_row_along() {
+    for mode in [14, 15] {
+        let heights = cell_heights(table(&[&[vec![para("B", 1).before(700.0)], paras("C", 37)]]));
+        assert!(heights.len() == 2 && near(heights[1], LINE), "{heights:?}");
+        let raised = || table(&[&[vec![para("B", 1).before(700.0)]]]);
+        for (what, inner, e) in [
+            ("text", raised(), 0.0),
+            ("a minimum height", tall(raised(), 800.0, HeightRule::AtLeast), 152.0),
+            ("a minimum height the text passes", tall(raised(), 690.0, HeightRule::AtLeast), 42.0),
+            ("an exact height", tall(raised(), 800.0, HeightRule::Exact), 152.0),
+        ] {
+            let p = pages(mode, None, nesting(table(&[&[Vec::new()]]), inner));
+            assert!(near(top(&p, "B1"), 648.0 - LINE), "mode {mode}, {what}: {p:?}");
+            assert!(p.len() == 2 && near(top(&p, "E1"), e) && near(top(&p, "Z1"), e + LINE), "mode {mode}, {what}: {p:?}");
+        }
+    }
+}
+
+/// In columns a raised line's box stays in its column, and one that moves on goes to the next.
+#[test]
+fn boxes_in_columns_go_with_their_text() {
+    let lay_columns = |mode: u32, room: Option<f32>, blocks: Vec<Arc<Block>>, c: usize| {
+        let mut t = table_of(200.0, &[&[Vec::new(), paras("C", c)]]);
+        t.rows[0].cells[0].blocks = blocks;
+        let (d, laid) = lay_changed(mode, room, t, |d| d.last_section.columns.count = 2);
+        let middle = d.last_section.page_w / 2.0;
+        let (mut first, mut second) = (boxes_between(&laid, f32::MIN, middle), boxes_between(&laid, middle, f32::MAX));
+        assert_eq!(laid.pages.len(), 1, "mode {mode}");
+        (first.remove(0), second.remove(0))
+    };
+    for mode in [14, 15] {
+        let (first, second) = lay_columns(mode, None, vec![boxed(&para("B", 1).before(700.0))], 40);
+        assert!(first.is_box((648.0 - LINE - EDGE, 648.0), [true, true]) && second.is_empty(), "mode {mode}: {first:?} {second:?}");
+        let (first, second) = lay_columns(mode, None, vec![boxed(&Para { lines: 3, ..para("B", 1).before(700.0) })], 40);
+        assert!(first.is_box((648.0 - LINE - EDGE, 648.0), [true, false]), "mode {mode}: {first:?} {second:?}");
+        assert!(second.is_box((0.0, 2.0 * LINE + EDGE), [false, true]), "mode {mode}: {first:?} {second:?}");
+        // The space after the box doesn't fit in the first column.
+        let blocks = vec![para("B", 1).block(), boxed(&para("B", 2).after(20.0))];
+        let (first, second) = lay_columns(mode, Some(3.0 * LINE + 6.0), blocks, 9);
+        assert!(first.is_empty() && second.is_box((0.0, LINE + 2.0 * EDGE), [true, true]), "mode {mode}: {first:?} {second:?}");
+    }
+}
+
+/// So do pictures, shapes and text boxes in such a cell, however far they run past it.
+#[test]
+fn objects_an_exact_nested_row_cuts_off_stay_with_its_cell() {
+    use wordcraft_doc::para::{Float, Wrap};
+    let hanging = || Float { wrap: Wrap::Square, y: 4.0, ..Default::default() };
+    let image = InlineObject::Image {
+        media: "picture".into(),
+        w: 60.0,
+        h: 90.0,
+        alt: String::new(),
+        float: hanging(),
+        crop: [0.0; 4],
+        ole: None,
+        fx: Default::default(),
+    };
+    let graphic = InlineObject::Graphic { w: 60.0, h: 90.0, alt: String::new(), float: hanging(), graphic: Arc::new(Default::default()) };
+    let shape = crate::tests::picture(60.0, 90.0, hanging());
+    for (what, object) in [("picture", Some(image)), ("graphic", Some(graphic)), ("shape", Some(shape)), ("text box", None)] {
+        for mode in [14, 15] {
+            let mut t = table(&[&[paras("T", 1), paras("D", 40)]]);
+            t.rows[0].cells[0].blocks.push(Arc::new(Block::Table(one_line_table(vec![para("B", 1).block()]))));
+            t.rows[0].cells[0].blocks.push(para("E", 1).block());
+            let mut text = None;
+            let (d, laid) = lay_changed(mode, Some(3.0 * LINE + 4.0), t, |d| {
+                let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 1, 0, 0, 0]), 0);
+                match object.clone() {
+                    Some(object) => d.insert_object(&at, object, &Default::default()).map(|_| ()).expect("inserted"),
+                    None => text = Some(crate::tests::text_box_at(d, &at, &"Box text ".repeat(6), 60.0, 90.0, hanging())),
+                }
+            });
+            assert!(page_lines(&d, &laid)[0].iter().any(|(name, _)| name == "E1"), "{what}, mode {mode}: the line below the cell has room");
+            let shown = |page: &Page| {
+                let drawn = |it: &&Placed| match it {
+                    Placed::Image { .. } | Placed::Graphic { .. } | Placed::Shape { .. } | Placed::Object { .. } => true,
+                    Placed::Lines { story: StoryRef::Part(id), .. } => text == Some(*id),
+                    _ => false,
+                };
+                page.items.iter().filter(drawn).count()
+            };
+            assert!(shown(&laid.pages[0]) > usize::from(text.is_some()), "{what}, mode {mode}: with its cell");
+            assert_eq!(laid.pages[1..].iter().map(shown).sum::<usize>(), 0, "{what}, mode {mode}: nothing of it goes on");
+        }
+    }
+}
+
+/// A row whose text all fits ends with the page too, with its text aligned to its middle or bottom
+/// in sight.
+#[test]
+fn text_beside_spacing_past_the_page_is_aligned_on_it() {
+    for mode in [14, 15] {
+        for (valign, y) in [(VAlign::Center, 306.0), (VAlign::Bottom, 612.0)] {
+            let mut t = table(&[&[vec![para("B", 1).after(900.0)], paras("V", 2)]]);
+            t.rows[0].cells[1].props.valign = Some(valign);
+            assert_eq!(cell_heights(t.clone()), [648.0], "{valign:?}");
+            for (what, t) in [
+                ("spacing", t),
+                ("a minimum height", {
+                    let mut t = tall(table(&[&[paras("B", 1), paras("V", 2)]]), 900.0, HeightRule::AtLeast);
+                    t.rows[0].cells[1].props.valign = Some(valign);
+                    t
+                }),
+            ] {
+                let p = pages(mode, None, t);
+                assert!(near(top(&p, "V1"), y) && names(&p)[1..] == ["Z1"], "mode {mode}, {what}, {valign:?}: {p:?}");
+            }
+        }
+    }
+}
+
+/// Text far down a nested row, aligned to the bottom of its minimum height, waits for its page.
+#[test]
+fn text_below_empty_pages_of_a_nested_row_is_on_a_page() {
+    for mode in [14, 15] {
+        // Its space before starts below the first page too: it keeps all of it.
+        let mut inner = tall(table(&[&[vec![Para { lines: 5, ..para("B", 1).before(10.0) }]]]), 1400.0, HeightRule::AtLeast);
+        inner.rows[0].cells[0].props.valign = Some(VAlign::Bottom);
+        let p = pages(mode, None, nesting(table(&[&[Vec::new()]]), inner));
+        assert!(p.len() == 3 && near(top(&p, "B1"), 14.0) && near(top(&p, "E1"), 104.0), "mode {mode}: {p:?}");
+    }
+}
+
+/// A nested row that can't start on the page doesn't take along the text beside the table around it.
+#[test]
+fn text_beside_a_nested_row_moving_on_fills_the_page() {
+    for mode in [14, 15] {
+        for (low, a) in [(0.0, paras("A", 40)), (7.0, paras("A", 40)), (0.0, vec![Para { lines: 40, ..para("A", 1) }])] {
+            let deep = table(&[&[vec![para("C", 1).after(900.0)]]]);
+            let mut inner = table(&[&[a, Vec::new()]]);
+            let small = with_para(para("S", 1).block(), |p| p.props.line_spacing = Some(LineSpacing::Exactly(7.0)));
+            inner.rows[0].cells[1].blocks = vec![small, Arc::new(Block::Table(deep)), para("F", 1).block()];
+            inner.props.cell_margins = Some([low, 0.0, 0.0, 0.0]);
+            let p = pages(mode, None, nesting(table(&[&[Vec::new()]]), inner));
+            assert!(p[0].iter().any(|(name, _)| name == "A35"), "mode {mode}, {low}: {p:?}");
+            assert!(p.len() <= 3, "mode {mode}, {low}: {p:?}");
+        }
+    }
+}
+
+/// Below a floating nested table whose spacing ends with the page, the cell is as tall as the text
+/// beside it.
+#[test]
+fn text_beside_a_floating_nested_table_ends_the_cell() {
+    let mut inner = table_of(100.0, &[&[vec![para("B", 1).after(900.0)]]]);
+    inner.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() });
+    let mut t = table(&[&[Vec::new()]]);
+    t.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner)), Para { lines: 40, ..para("E", 1) }.block()];
+    let heights = cell_heights(t.clone());
+    assert!(heights.len() == 2 && near(heights[1], 4.0 * LINE), "{heights:?}");
+    for mode in [14, 15] {
+        let p = pages(mode, None, t.clone());
+        assert!(near(top(&p, "E1"), 0.0) && near(top(&p, "E37"), 0.0) && near(top(&p, "Z1"), 4.0 * LINE), "mode {mode}: {p:?}");
     }
 }

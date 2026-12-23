@@ -267,7 +267,7 @@ fn painted_content_span(item: &Placed) -> Option<(f32, f32)> {
     }
 }
 
-fn is_exact_height(row: &wordcraft_doc::Row) -> bool {
+pub(crate) fn is_exact_height(row: &wordcraft_doc::Row) -> bool {
     row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|height| height > 0.0)
 }
 
@@ -639,7 +639,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
-                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)),
+                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_empty_row(cur, room)),
             };
             match split {
                 Some((a, b)) => {
@@ -651,7 +651,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 // repeated there, can run into the bottom margin. A drawing boundary requires
                 // another fragment before the rest of the row can be placed.
                 None if !obstructed && (pb.at_top() || fresh) => {
-                    rest = raised.or(rest);
+                    rest = table::end_with_page(cur, room).or(raised).or(rest);
                     break;
                 }
                 None => {}

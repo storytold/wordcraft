@@ -200,13 +200,13 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         None => (layout.x, below(exclusions, *y, layout.x, layout.x + layout.width)),
     };
     let mut row_y = ty;
-    for row in &layout.rows {
+    for (ri, row) in layout.rows.iter().enumerate() {
         for item in &row.items {
             let mut item = item.clone();
             item.translate(tx, row_y);
             items.push(item);
         }
-        spacing.extend(row.spacing.rooms.iter().map(|(key, room)| (key.clone(), *room)));
+        spacing.nest(row, (story, path, ri), t.rows.get(ri).is_some_and(crate::table_flow::is_exact_height));
         row_y += row.height;
     }
     if t.props.float.is_none() {
