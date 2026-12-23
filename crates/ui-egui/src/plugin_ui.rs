@@ -574,10 +574,10 @@ fn replaced_backup(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// An update's load: a version that works clears what `unpack` set aside, and one that fails puts
 /// the version it replaced back, so a broken update never leaves the add-in gone (#8297).
-fn settle_update(dir: &std::path::Path, loaded: bool) {
+fn settle_update(dir: &std::path::Path, loaded: bool) -> bool {
     // Use the exact `.replaced-{id}-{pid}` path `unpack` created, not a prefix scan that can
     // pick an earlier process's stale backup.
-    wordcraft_plugin::install::settle_update(dir, loaded);
+    wordcraft_plugin::install::settle_update(dir, loaded)
 }
 
 /// Picks up a finished download and loads the add-in (every frame; nothing to do most of them).
