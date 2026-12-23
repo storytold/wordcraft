@@ -4,9 +4,12 @@ use std::io::Write;
 use std::path::Path;
 
 use serde_json::{Value, json};
+use wordcraft_doc::{Document, PartKind, StoryRef};
 use wordcraft_engine::{CmdError, Session};
 
-use crate::args::{self, Command, ConvertArgs, FileArgs, JsonArgs, McpArgs, ParityArgs, Password, RenderArgs, RunArgs, ValidateArgs, ZoteroArgs};
+use crate::args::{
+    self, Command, ConvertArgs, FileArgs, JsonArgs, McpArgs, ParityArgs, Password, RenderArgs, RunArgs, TextArgs, ValidateArgs, ZoteroArgs,
+};
 use crate::error::CliError;
 use crate::script;
 use crate::{Io, errln};
@@ -64,9 +67,27 @@ fn session(doc: wordcraft_doc::Document) -> Session {
     s
 }
 
-/// The system region, read as the app reads it (locale variables, else the platform's locale).
+/// The system region: locale variables, else the platform's preferred locale with the decimal
+/// mark its regional format sets (#11602).
 fn system_region() -> wordcraft_engine::Region {
-    wordcraft_engine::Region::from_locale_vars(|name| std::env::var(name).ok(), sys_locale::get_locale)
+    region_from(|name| std::env::var(name).ok(), sys_locale::get_locale, || craft::i18n::Region::system().decimal)
+}
+
+/// [`system_region`] from its inputs. The platform is asked only when no locale variable names
+/// the numbers' locale; only then is its decimal mark (a customised Windows or macOS format) the
+/// one lengths use.
+fn region_from(
+    var: impl Fn(&str) -> Option<String>,
+    platform: impl FnOnce() -> Option<String>,
+    system_mark: impl FnOnce() -> Option<char>,
+) -> wordcraft_engine::Region {
+    let mark = std::cell::Cell::new(None);
+    let mut region = wordcraft_engine::Region::from_locale_vars(var, || {
+        mark.set(system_mark());
+        platform()
+    });
+    region.decimal_mark = mark.get();
+    region
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.
@@ -559,9 +580,38 @@ fn info(a: FileArgs, io: &mut Io) -> Result<()> {
     write_stdout(io, |o| writeln!(o, "{info}"))
 }
 
-fn text(a: FileArgs, io: &mut Io) -> Result<()> {
-    let s = open_file(&a)?;
-    let text = listed_text(&s.doc)?;
+fn text_with_stories(doc: &Document, body: &str) -> String {
+    let mut output = format!("[body]\n{body}");
+    for (story, boxes) in doc.header_footer_stories_with_visible_text_boxes() {
+        let StoryRef::Part(id) = story else { continue };
+        let (kind, box_kind) = match doc.parts.get(&id).map(|part| part.kind) {
+            Some(PartKind::Header) => ("header", "header-text-box"),
+            Some(PartKind::Footer) => ("footer", "footer-text-box"),
+            _ => continue,
+        };
+        append_story(&mut output, kind, id, &doc.shown_final_text(story));
+        for story in boxes {
+            if let StoryRef::Part(id) = story {
+                append_story(&mut output, box_kind, id, &doc.shown_final_text(story));
+            }
+        }
+    }
+    for (&id, comment) in &doc.comments {
+        if doc.parts.get(&comment.part).is_some_and(|part| part.kind == PartKind::Comment) {
+            append_story(&mut output, "comment", id, &doc.shown_final_text(StoryRef::Part(comment.part)));
+        }
+    }
+    output
+}
+
+fn append_story(output: &mut String, kind: &str, id: u32, text: &str) {
+    output.push_str(&format!("\n[{kind} {id}]\n{text}"));
+}
+
+fn text(a: TextArgs, io: &mut Io) -> Result<()> {
+    let s = open_file(&a.input)?;
+    let body = listed_text(&s.doc)?;
+    let text = if a.include_stories { text_with_stories(&s.doc, &body) } else { body };
     write_stdout(io, |o| writeln!(o, "{text}"))
 }
 

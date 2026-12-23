@@ -116,8 +116,8 @@ pub(super) fn type_with_overtype_caret(s: &mut Session, text: &str, overtyped: b
 
 /// `text.insert`: type `text` at the selection as the keyboard does (AutoCorrect and
 /// AutoFormat unless `raw`), or, with `paragraphs`, line by line with Enter between. A single
-/// trigger character records the IME outcome, and list, AutoCorrect, dash and double-space
-/// AutoFormat run as a separate undo step when they rewrite the paragraph.
+/// trigger character or a word-ending IME commit runs AutoCorrect, and list, dash and double-space
+/// AutoFormat run on their own keyboard trigger. Rewrites get a separate undo step.
 pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::req_str(v, "text")?;
     let raw = p::bool(v, "raw").unwrap_or(false);
@@ -135,7 +135,9 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
         transformed: smart_quote.is_some(),
         selection_changed: false,
     };
-    let trigger = text.chars().count() == 1 && text.chars().all(|c| c == ' ' || ",.;:!?".contains(c));
+    // An input method can deliver the word and its finishing space or punctuation in one commit.
+    // Treat that boundary like the corresponding key without changing scripted bulk insertions.
+    let trigger = text.chars().next_back().is_some_and(autocorrect_delimiter) && (s.is_ime_command() || text.chars().count() == 1);
     if raw || !trigger {
         s.set_ime_edit_outcome(outcome);
         return sel_result(s);
@@ -146,7 +148,7 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     // A list label ("a. ") becomes a list before AutoCorrect could capitalise it.
     let listed = text == " " && s.prefs.autocorrect.enabled && list_autoformat(s)?;
     if !listed {
-        crate::cmd::tools::autocorrect(s).inspect_err(|_| s.autocap = None)?;
+        autocorrect_finished_word(s, text).inspect_err(|_| s.autocap = None)?;
     }
     let dashed = text == " "
         && !listed
@@ -183,6 +185,34 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
     s.set_ime_edit_outcome(outcome);
     sel_result(s)
+}
+
+fn autocorrect_delimiter(c: char) -> bool {
+    c == ' ' || ",.;:!?".contains(c)
+}
+
+/// IMEs can commit several finishing keys together (`word! `): correct the word when the
+/// first delimiter ends it, then let the final delimiter run the usual checks (including an
+/// ellipsis before a space). The surrounding typing command records one AutoCorrect undo step.
+fn autocorrect_finished_word(s: &mut Session, text: &str) -> Result<(), CmdError> {
+    use crate::cmd::tools::autocorrect;
+    if s.is_ime_command() {
+        let prefix = text.trim_end_matches(autocorrect_delimiter);
+        let suffix = &text[prefix.len()..];
+        let mut focus = s.sel.focus.clone();
+        // These delimiters are ASCII. Confirm that the actual insertion ends there, rather
+        // than moving back into a grapheme that overtype or a joined cluster kept at the caret.
+        if suffix.len() > 1 && s.doc.para_at(&focus).and_then(|p| p.text.get(..focus.off)).is_some_and(|before| before.ends_with(suffix)) {
+            let remaining = suffix.len() - 1;
+            focus.off -= remaining;
+            s.sel = Selection::caret(focus);
+            autocorrect(s)?;
+            let mut end = s.sel.focus.clone();
+            end.off += remaining;
+            s.sel = Selection::caret(end);
+        }
+    }
+    autocorrect(s)
 }
 
 /// "* " / "- " / "> " → bullets, "1. " / "a) " → numbering, typed at the start of a paragraph
