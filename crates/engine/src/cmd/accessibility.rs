@@ -391,7 +391,7 @@ const SENTENCE_END: [char; 10] = ['.', '!', '?', '\u{3002}', '\u{FF01}', '\u{FF1
 const CLAUSE_END: [char; 4] = [':', ';', '\u{FF1A}', '\u{FF1B}'];
 
 fn is_visual_heading_label(text: &str) -> bool {
-    text.chars().next().is_some_and(char::is_alphabetic)
+    text.chars().next().is_some_and(|c| c.is_alphabetic() || (c.is_numeric() && text.chars().any(char::is_alphabetic)))
         && text.chars().take(VISUAL_HEADING_LENGTH + 1).count() <= VISUAL_HEADING_LENGTH
         && !text.contains(['\n', '\r', '\t', PAGE_BREAK, COLUMN_BREAK])
         && !text.ends_with(|c| SENTENCE_END.contains(&c) || CLAUSE_END.contains(&c))
@@ -410,14 +410,12 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
     };
     let title_style =
         paragraph.props.style.as_deref().is_some_and(|id| matches!(id, "Title" | "Subtitle") || doc.styles.chain(id).into_iter().any(is_title));
-    if title_style
-        || para.outline_level.is_some()
-        || para.numbering.is_some_and(|list| list.num != 0)
-        || paragraph.props.list_item.is_some()
-        || paragraph.objects.iter().any(|object| !object.is_marker() && !matches!(object, InlineObject::NoteRef { .. }))
-    {
+    if title_style || para.outline_level.is_some() {
         return None;
     }
+    let label_excluded = para.numbering.is_some_and(|list| list.num != 0)
+        || paragraph.props.list_item.is_some()
+        || paragraph.objects.iter().any(|object| !object.is_marker() && !matches!(object, InlineObject::NoteRef { .. }));
     // Measure visible text and formatting without zero-width markers or tracked deletions.
     let mut label = String::new();
     let mut chars = 0;
@@ -458,7 +456,7 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
     let short_prose = label.ends_with(SENTENCE_END) && label.split_whitespace().nth(1).is_some();
     if largest > 0.0 && (substantial || short_prose) {
         Some(VisualParagraph::Prose { size: largest, substantial })
-    } else if bold && smallest.is_finite() && is_visual_heading_label(label) {
+    } else if !label_excluded && bold && smallest.is_finite() && is_visual_heading_label(label) {
         Some(VisualParagraph::Label(smallest))
     } else {
         None
@@ -479,8 +477,11 @@ impl Checker<'_> {
                     }
                 }
                 Some(VisualParagraph::Prose { size: prose_size, substantial }) => {
+                    if !substantial {
+                        continue;
+                    }
                     let Some((at, size)) = pending.take() else { continue };
-                    if !substantial || size < prose_size * 1.25 {
+                    if size < prose_size * 1.25 {
                         previous = None;
                         continue;
                     }
@@ -627,6 +628,18 @@ mod tests {
         assert_eq!(positions, [0, 2, 4].map(|i| json!({"story": "body", "path": [i], "off": 0})));
         assert!(warnings.iter().all(|issue| issue["kind"] == "warning" && issue["action"].is_null()));
         assert_eq!(s.sel, before);
+    }
+
+    #[test]
+    fn accessibility_reports_numbered_visual_heading_labels() {
+        let mut doc = heading_fixture(&["1. Week one overview", "2. Reading list", "3 Assignment"]);
+        style_heading_labels(&mut doc, &[0, 2, 4], 20.0);
+        assert_eq!(visual_heading_paths(doc), [0, 2, 4].map(|i| json!([i])));
+
+        // Purely numeric labels (no alphabetic text) are not visual headings.
+        let mut numbers_only = heading_fixture(&["123", "456"]);
+        style_heading_labels(&mut numbers_only, &[0, 2], 20.0);
+        assert!(visual_heading_paths(numbers_only).is_empty());
     }
 
     #[test]
@@ -957,6 +970,48 @@ mod tests {
         let mut interrupted = Document::from_text(&text);
         style_heading_labels(&mut interrupted, &[0, 3], 20.0);
         assert!(visual_heading_paths(interrupted).is_empty(), "blank paragraphs break the repeated pattern");
+    }
+
+    #[test]
+    fn accessibility_visual_headings_warn_over_illustrated_or_list_prose() {
+        use std::sync::Arc;
+        use wordcraft_doc::numbering::ListKind;
+        use wordcraft_doc::para::{Float, InlineObject};
+        use wordcraft_doc::props::{CharProps, NumRef};
+        use wordcraft_doc::{Path, StoryRef};
+
+        let mut illustrated = heading_fixture(&["Week one overview", "Reading list"]);
+        style_heading_labels(&mut illustrated, &[0, 2], 20.0);
+        for index in [1, 3] {
+            let picture = InlineObject::Image {
+                media: "fixture.png".into(),
+                w: 20.0,
+                h: 20.0,
+                alt: "Illustration".into(),
+                float: Float::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            illustrated.para_mut(StoryRef::Body, &Path::top(index)).unwrap().insert_object(0, picture, &CharProps::default()).unwrap();
+        }
+        assert_eq!(visual_heading_paths(illustrated), [json!([0]), json!([2])]);
+
+        let mut listed = heading_fixture(&["Week one overview", "Reading list"]);
+        style_heading_labels(&mut listed, &[0, 2], 20.0);
+        let num = Arc::make_mut(&mut listed.numbering).add_list(ListKind::Numbered);
+        for index in [1, 3] {
+            listed.para_mut(StoryRef::Body, &Path::top(index)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        }
+        assert_eq!(visual_heading_paths(listed), [json!([0]), json!([2])]);
+    }
+
+    #[test]
+    fn accessibility_visual_headings_survive_short_sentence_before_prose() {
+        let text = ["Week one overview", "Welcome back to the course.", PROSE, "Reading list", "See the syllabus below.", PROSE].join("\n");
+        let mut doc = Document::from_text(&text);
+        style_heading_labels(&mut doc, &[0, 3], 20.0);
+        assert_eq!(visual_heading_paths(doc), [json!([0]), json!([3])]);
     }
 
     #[test]

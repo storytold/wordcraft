@@ -65,7 +65,7 @@ use input::UnitDrag;
 pub(crate) use input::{hold_document_selection, release_document_selection};
 pub(crate) use links::follow_link;
 #[cfg(test)]
-use links::{field_link, is_followable_link, is_generated_bookmark_link};
+use links::{field_link, followable_link, is_generated_bookmark_link};
 pub use navigation::page_to_screen;
 use navigation::viewed_page;
 pub(crate) use pages::{PageKeys, dark_page, page_doc, page_screen_scale, preview_sel, screen_render_options, thumbnail_render_options};
@@ -115,7 +115,7 @@ pub struct CanvasState {
     /// Whether the page had the keyboard when the window's last pass ended: another window's menu reads it, since egui's
     /// focus is per viewport ([`WordApp::page_has_keys`]).
     pub(crate) page_has_keys: bool,
-    /// The page asks for the keyboard between this pass and the next ([`CanvasState::focus_page_after_pass`]): always
+    /// The page asks for the keyboard as the window's next pass starts ([`CanvasState::focus_page_after_pass`]): always
     /// (no ids), or only while focus is still on one of the ids.
     focus_after_pass: Option<Vec<egui::Id>>,
     /// Where the page view put its pages (page, place in screen points) the last time two passes running put
@@ -200,6 +200,9 @@ pub struct CanvasState {
     pub last_highlight: String,
     pub last_font_color: String,
     pub last_shading: String,
+    /// Highlighter mode is on with this colour (`ui.highlighter`): text selected with the
+    /// pointer is highlighted, as in Word, until the button is clicked again or Esc (#6461).
+    pub highlighter: Option<String>,
     pub open_url: Option<String>,
     /// The page being looked at (0-based), for the status bar (#3880): the caret's page while the
     /// caret is on screen, else the page at the top of the window. None until the canvas is drawn.
@@ -210,6 +213,9 @@ pub struct CanvasState {
     pub(crate) ime_preedit_range: Option<std::ops::Range<usize>>,
     pub context_issue: Option<serde_json::Value>,
     pub context_synonyms: Option<serde_json::Value>,
+    /// Where in the selection the right click that opened the context menu landed, when its proofing rows are for the
+    /// word there rather than for the selection or the caret.
+    pub(crate) context_click: Option<Pos>,
     /// The right-click context menu is open (the mini toolbar stands down while it is).
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
@@ -382,10 +388,17 @@ impl CanvasState {
         }
     }
 
-    /// Makes the request [`focus_page_after_pass`](Self::focus_page_after_pass) kept, between passes: the framework
-    /// takes it at the next pass's begin.
+    /// Makes the request [`focus_page_after_pass`](Self::focus_page_after_pass) kept, as the window's next pass starts.
+    /// Not between frames: focus is kept per viewport, and the one current then is the root's, which on most desktops
+    /// shows no document (docs/adr/0001-hidden-root-window.md).
     pub(crate) fn take_focus_after_pass(&mut self, ctx: &egui::Context) {
         let Some(ids) = self.focus_after_pass.take() else { return };
+        // Inside a pass a request outranks the pass's press. This press is newer: a field it is on takes the focus, so
+        // the retry a dialog's close kept beside the request goes too (`show_pages` would make it in this pass).
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.focus_pending = false;
+            return;
+        }
         let focused = ctx.memory(|m| m.focused());
         if ids.is_empty() || ids.iter().any(|id| focused == Some(*id) || focus::has(ctx, *id)) {
             self.focus_page(ctx);
@@ -494,12 +507,14 @@ impl Default for CanvasState {
             last_highlight: "yellow".into(),
             last_font_color: "C00000".into(),
             last_shading: "FFF2CC".into(),
+            highlighter: None,
             open_url: None,
             viewed_page: None,
             ime_preedit: String::new(),
             ime_preedit_range: None,
             context_issue: None,
             context_synonyms: None,
+            context_click: None,
             context_menu_open: false,
             context_menu_at: None,
             mini_anchor: None,
@@ -591,7 +606,13 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
 /// The layout the pass shows, after the viewport sizes are settled.
 fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ui: &Ui) -> Arc<DocLayout> {
     let reflow_anchor = update_viewport(app, full, metrics, side, ui);
+    let asked = (app.canvas.table_preview, app.canvas.command_preview.clone());
     let layout = shown_layout(app);
+    // `shown_layout` takes the preview that Insert › Table's grid or the mini toolbar asked for, and neither asks again
+    // before the real run. A measuring run puts the request back: without that, the page lost the preview for a frame.
+    if ui.is_sizing_pass() {
+        (app.canvas.table_preview, app.canvas.command_preview) = asked;
+    }
     if let Some(anchor) = reflow_anchor
         && let Some(page) = reading_anchor_page(&layout, &anchor)
     {
@@ -1100,32 +1121,41 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         let top = r.y0 + f64::from(c.top) * s;
         Some((c.page, top, top + f64::from(c.height) * s))
     });
-    // The layout's y at the top edge of the area the pages show in (inside the rulers), from where a placed page lands:
-    // the view's offset is not that edge, and a page whose last points lie above it is out of view.
-    let view_area = body_view.map_or(body_rect, |v| v.rect);
-    let top =
-        out.pages.first().and_then(|p| Some(out.layout.rects.get(p.page)?.y0 - f64::from(p.rect.min.y - view_area.min.y))).unwrap_or(state.offset.1);
-    app.canvas.viewed_page = Some(viewed_page(caret_span, top, &out.layout, f64::from(view_area.height())));
+    let view_rect = body_view.map_or(body_rect, |v| v.rect);
+    // A measuring run (the shell sizing its slots) places no pages, in a body measured without the slots around it: it
+    // is not what the window shows, so the page stays as the last real run left it, as the ribbon keeps its last real
+    // output. Stored, it made the next real run find the body moved and the status bar's page changed, and ask for
+    // another frame, measured again: sixty frames a second while some pages were in view (#7674).
+    if !ui.is_sizing_pass() {
+        // The layout's y at the top edge of the area the pages show in (inside the rulers), from where a placed page
+        // lands: the view's offset is not that edge, and a page whose last points lie above it is out of view.
+        let view_area = body_view.map_or(body_rect, |v| v.rect);
+        let top = out
+            .pages
+            .first()
+            .and_then(|p| Some(out.layout.rects.get(p.page)?.y0 - f64::from(p.rect.min.y - view_area.min.y)))
+            .unwrap_or(state.offset.1);
+        app.canvas.viewed_page = Some(viewed_page(caret_span, top, &out.layout, f64::from(view_area.height())));
+        // The same places two passes running: the view is at rest, and these are the places pictures are made for.
+        let placed = |pages: &[PlacedPage]| pages.iter().map(|p| (p.page, p.rect)).collect::<Vec<_>>();
+        let now = placed(&out.pages);
+        // A pass that placed no page (a key's edit pass) is not a rest: clearing the places would make the pictures
+        // that pass asks for the unsized ones, and the next pass's sized ones render all over again.
+        if !now.is_empty() && now == placed(&app.canvas.shown.pages) && now != app.canvas.settled_pages {
+            app.canvas.settled_pages = now;
+            // The pictures of the places just settled are made on the next pass.
+            ui.ctx().request_repaint();
+        }
+        app.canvas.shown =
+            ShownPages { rect: body_rect, pages: out.pages.clone(), laid: laid_rects(&out), view: view_rect, canvas: Some(out.canvas.response.id) };
+        app.canvas.resident_pictures = out.resident_pictures();
+    }
     // A window's page has the keyboard from its first pass (production's `want_focus` started on), so typing lands
     // without a click; a modal dialog keeps the keyboard until it closes.
-    let view_rect = body_view.map_or(body_rect, |v| v.rect);
-    // The same places two passes running: the view is at rest, and these are the places pictures are made for.
-    let placed = |pages: &[PlacedPage]| pages.iter().map(|p| (p.page, p.rect)).collect::<Vec<_>>();
-    let now = placed(&out.pages);
-    // A pass that placed no page (a key's edit pass) is not a rest: clearing the places would make the pictures
-    // that pass asks for the unsized ones, and the next pass's sized ones render all over again.
-    if !now.is_empty() && now == placed(&app.canvas.shown.pages) && now != app.canvas.settled_pages {
-        app.canvas.settled_pages = now;
-        // The pictures of the places just settled are made on the next pass.
-        ui.ctx().request_repaint();
-    }
-    app.canvas.shown =
-        ShownPages { rect: body_rect, pages: out.pages.clone(), laid: laid_rects(&out), view: view_rect, canvas: Some(out.canvas.response.id) };
     if app.canvas.focus_pending && !app.modal_open() {
         let ctx = ui.ctx().clone();
         app.canvas.focus_page(&ctx);
     }
-    app.canvas.resident_pictures = out.resident_pictures();
     app.canvas.view = state;
     if out.toggle_white_space {
         let _ = app.run("view.hideWhiteSpace", json!({"value": !app.session.view.hide_white_space}));

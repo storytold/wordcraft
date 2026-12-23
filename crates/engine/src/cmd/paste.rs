@@ -8,6 +8,7 @@
 //! program's HTML or RTF; Merge Formatting keeps only its emphasis (#687).
 //! Plain text has no formatting to keep, so Paste inserts it as Keep Text Only does.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -16,8 +17,9 @@ use wordcraft_doc::para::OBJ;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
 use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
+use wordcraft_layout::fields::FieldCtx;
 
-use super::{delete_selection, sel_result};
+use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Largest clipboard payload Paste Special accepts, in bytes.
@@ -189,7 +191,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
+        "formatted" => copied_fragment(s, s.clipboard.as_ref().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?)?,
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
@@ -310,7 +312,14 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html, text).ok());
+    let doc = fits("html").and_then(|html| match import_html(html, text) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            // The error can quote the clipboard's content, so it is not logged.
+            log::warn!("paste: html import failed");
+            None
+        }
+    });
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -350,12 +359,18 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     Ok(pasted)
 }
 
+fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
+    let mut fragment = source.clone();
+    s.remap_pasted_radio_forms(&mut fragment)?;
+    Ok(fragment)
+}
+
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(f) = &s.clipboard
     {
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(f.clone()), styles));
+        return Ok((Pasted::Fragment(copied_fragment(s, f)?), styles));
     }
     if let Some(doc) = rich_document(v) {
         let styles = doc.styles.clone();
@@ -404,6 +419,14 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
     base.fmt_change = None;
     let (start, _) = s.sel.ordered();
     let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
+    let (filename, filepath) = s.resolved_filenames();
+    let fields = FieldCtx {
+        title: s.doc.core.title.as_str().into(),
+        author: s.doc.core.creator.as_str().into(),
+        filename: filename.into(),
+        filepath: filepath.into(),
+        ..Default::default()
+    };
     for b in &mut frag.blocks {
         each_para(b, 0, &mut |p| {
             let (_, source_para) = source_styles.para_style_props(p.props.style.as_deref().unwrap_or("Normal"));
@@ -421,7 +444,7 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
                 objects = rest;
                 let src = std::mem::replace(&mut run.props, base.clone());
                 let e = emphasis_of(source_styles, &src);
-                let (bold, italic) = shown_emphasis(text, run_objects, &e, &source_para);
+                let (bold, italic) = shown_emphasis(text, run_objects, &e, &source_para, &fields);
                 // Apply visible emphasis to both scripts, as the Bold and Italic buttons do.
                 if bold {
                     run.props.bold = Some(true);
@@ -463,8 +486,8 @@ fn emphasis_of(styles: &StyleSheet, src: &CharProps) -> CharProps {
 
 /// Which of the run's own bold and italic its source text and inline objects show.
 /// Paragraph properties can choose the complex-script channel or provide its own toggle,
-/// which prevents borrowing Latin.
-fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &CharProps) -> (bool, bool) {
+/// which prevents borrowing Latin. `fields` gives the document's title, author and file name.
+fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &CharProps, fields: &FieldCtx) -> (bool, bool) {
     let shown = ResolvedChar::from(&CharProps {
         cs: run.cs.or(para.cs),
         rtl: run.rtl.or(para.rtl),
@@ -475,8 +498,8 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
         ..Default::default()
     });
     let (mut bold, mut italic) = (false, false);
-    let field_chars = objects.iter().filter_map(drawn_text).flat_map(str::chars);
-    for ch in text.chars().chain(field_chars).filter(|c| wordcraft_layout::para::draws_something(*c)) {
+    let field_text: String = objects.iter().filter_map(|o| drawn_text(o, fields)).collect();
+    for ch in text.chars().chain(field_text.chars()).filter(|c| wordcraft_layout::para::draws_something(*c)) {
         if shown.uses_complex(ch) {
             bold |= shown.bold_cs;
             italic |= shown.italic_cs;
@@ -494,17 +517,18 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
 /// The text an inline object draws in the run's font, as far as the fragment can know it: a
 /// field's stored result, or one digit standing for a mark or a number that layout generates (a
 /// note reference's mark, PAGE, an EQ result), which the fragment cannot reproduce but which
-/// shows the run's emphasis. ASK and SET draw nothing. Fields shown as their code and legacy form
-/// fields are left out: the fragment cannot reproduce how they are displayed.
-fn drawn_text(object: &InlineObject) -> Option<&str> {
+/// shows the run's emphasis. Other fields draw what layout shows for them with the document's
+/// properties in `fields` (TITLE, AUTHOR and FILENAME with no stored result show the document's
+/// title, author and file name); ASK and SET draw nothing. Fields shown as their code and legacy
+/// form fields are left out: the fragment cannot reproduce how they are displayed.
+fn drawn_text<'a>(object: &'a InlineObject, fields: &FieldCtx) -> Option<Cow<'a, str>> {
     match object {
-        InlineObject::NoteRef { custom, .. } => Some(if custom.is_empty() { "1" } else { custom }),
+        InlineObject::NoteRef { custom, .. } => Some(Cow::Borrowed(if custom.is_empty() { "1" } else { custom })),
         InlineObject::Field { instr, result, code: false, form, .. } if form.is_empty() => {
             match wordcraft_layout::fields::field_name(instr).as_str() {
-                "ASK" | "SET" => None,
-                "STYLEREF" if !result.is_empty() => Some(result.as_str()),
-                "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => Some("1"),
-                _ => Some(result.as_str()).filter(|r| !r.is_empty()),
+                "STYLEREF" if !result.is_empty() => Some(Cow::Borrowed(result.as_str())),
+                "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => Some(Cow::Borrowed("1")),
+                _ => Some(wordcraft_layout::fields::field_text(instr, result, fields).0).filter(|t| !t.is_empty()).map(Cow::Owned),
             }
         }
         _ => None,
@@ -732,12 +756,24 @@ pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdErr
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
 /// undone with it.
-fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+    // Repaired once the new content is in, not by the deletion: a copy of a linked text box
+    // pasted over that box takes its place in the chain (#11477).
+    let before = super::anchored_text_boxes_before_delete(s);
+    replace_with_fragment(s, frag, spaced)?;
+    if let Some(before) = before {
+        super::repair_deleted_text_boxes(s, &before);
+    }
+    Ok(())
+}
+
+/// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
+fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
     let space = spaced && wants_space(s, first_char(&frag));
-    let mut at = delete_selection(s)?;
+    let mut at = super::delete_selection_effect(s)?.at;
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
@@ -885,8 +921,9 @@ fn bold_face_to_flag(c: &mut CharProps) {
         return;
     }
     let family = named.face.family.to_string();
-    let regular = wordcraft_fonts::word::resolve(&family, false, false).face;
-    if regular.weight >= 600.0 {
+    // The face Bold off would draw in (#10993; the italic one for a bold italic name, #11449).
+    let unbolded = wordcraft_fonts::word::resolve(&family, false, italic).face;
+    if unbolded.weight >= 600.0 {
         return;
     }
     let with_flags = wordcraft_fonts::word::resolve(&family, true, italic).face;
