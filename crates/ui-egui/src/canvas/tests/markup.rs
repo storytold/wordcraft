@@ -1419,6 +1419,195 @@ fn a_right_click_on_a_selected_issue_is_for_that_issue() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A sentense sentence.");
 }
 
+/// The menu stays open while its bar gives the page the keyboard back, and while an agent works in
+/// the document. The rows for the word clicked stay when it is formatted, and go when its text or
+/// its mark does: a suggestion picked then would change other text.
+#[test]
+fn the_rows_for_the_word_clicked_go_when_it_does() {
+    // Ignored last: that lasts for the whole process, so the word is this test's own.
+    let changes: [(&str, fn(&mut H)); 2] = [
+        ("typed over", |h| h.event(egui::Event::Text("x".into()))),
+        ("ignored", |h| assert!(h.state_mut().run("review.ignoreAll", json!({"word": "zqecho"})).is_ok())),
+    ];
+    for (name, change) in changes {
+        let mut h = text_window("The zqecho there.");
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 16) });
+        steps(&mut h, 2);
+        let at = caret_point(&mut h, &Pos::body(0, 6));
+        right_click(&mut h, at);
+        pick(&mut h, &["Bold"]);
+        assert!(menu_entry(&h, "Ignore All").is_some(), "{name}: Bold leaves the rows");
+        change(&mut h);
+        steps(&mut h, 3);
+        assert!(menu_entry(&h, "Ignore All").is_none(), "{name}: the rows are gone");
+        assert!(menu_entry(&h, "Keep Text Only").is_some(), "{name}: the menu is still open");
+    }
+}
+
+/// With nothing selected the rows are for the word at the caret, and a chosen one acts on the word
+/// that is there by then: they stay when the word is formatted, and go when it is typed into.
+#[test]
+fn the_rows_for_the_word_at_the_caret_go_when_it_is_typed_into() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    pick(&mut h, &["Bold"]);
+    assert_menu(&h, &["Ignore All"], true);
+    h.event(egui::Event::Text("x".into()));
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], false);
+    assert_menu(&h, &["Keep Text Only"], true);
+}
+
+/// The same word elsewhere has the same synonyms, but it is another word: Synonyms stays while the
+/// caret is in the word that it was for, and goes when an agent moves the caret to the other one.
+#[test]
+fn the_synonyms_go_when_the_caret_goes_to_the_same_word_elsewhere() {
+    let mut h = text_window("A good dog and a good cat.");
+    let at = caret_point(&mut h, &Pos::body(0, 3));
+    right_click(&mut h, at);
+    for (off, there) in [(5, true), (19, false)] {
+        h.state_mut().run("caret.set", json!({"pos": Pos::body(0, off)})).unwrap();
+        steps(&mut h, 3);
+        assert_menu(&h, &["Synonyms"], there);
+    }
+    assert_menu(&h, &["Keep Text Only"], true);
+}
+
+/// The word clicked in a selection is told by more than its place and its synonyms: when an agent
+/// deletes text before the other occurrence of the word, that one is at the place clicked, and
+/// Synonyms and the suggestions go all the same.
+#[test]
+fn the_rows_for_the_word_clicked_go_when_another_occurrence_takes_its_place() {
+    for (text, row, word) in [("A good dog and a good cat.", "Synonyms", "good"), ("A zqfoxtrot dog and a zqfoxtrot cat.", "Ignore All", "zqfoxtrot")]
+    {
+        let mut h = text_window(text);
+        let end = text.len() - 1;
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, end) });
+        steps(&mut h, 2);
+        let at = caret_point(&mut h, &Pos::body(0, 4));
+        right_click(&mut h, at);
+        pick(&mut h, &["Bold"]);
+        assert_menu(&h, &[row], true);
+        let removed = word.len() + " dog and a ".len();
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, 2 + removed) });
+        h.state_mut().run("text.insert", json!({"text": ""})).unwrap();
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, end - removed) });
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), format!("A {word} cat."), "{row}: the text");
+        assert_menu(&h, &[row], false);
+        assert_menu(&h, &["Keep Text Only"], true);
+    }
+}
+
+/// With nothing selected the rows are for the word at the caret. They go when the text of its
+/// paragraph changes, also where the caret's word has the same rows then: another occurrence that
+/// came to its place, or the word with a capital, as the thesaurus ignores case.
+#[test]
+fn the_rows_for_the_word_at_the_caret_go_when_the_text_of_its_paragraph_changes() {
+    for (text, from, to, row) in [
+        ("A good dog and a good cat.", "good dog and a ", "", "Synonyms"),
+        ("A helo dog and a helo cat.", "helo dog and a ", "", "Ignore All"),
+        ("A good dog.", "good", "Good", "Synonyms"),
+    ] {
+        let mut h = text_window(text);
+        let at = caret_point(&mut h, &Pos::body(0, 3));
+        right_click(&mut h, at);
+        assert_menu(&h, &[row], true);
+        h.state_mut().run("edit.replaceAll", json!({"text": from, "with": to})).unwrap();
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text.replacen(from, to, 1));
+        assert_menu(&h, &[row], false);
+        assert_menu(&h, &["Keep Text Only"], true);
+    }
+}
+
+/// The rows of the menu from the keyboard go when an agent moves the caret out of the word. The
+/// first of them had the keyboard, which stays in the menu, and Escape gives it back to the page.
+#[test]
+fn the_keyboards_menu_keeps_the_keyboard_when_its_rows_go() {
+    let mut h = text_window("The helo and wrld there.");
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 6)})).unwrap();
+    steps(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], true);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], false);
+    assert!(h.query_all_by_role(egui::accesskit::Role::MenuItem).any(|n| n.is_focused()), "another row has the keyboard");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    h.event(egui::Event::Text("y".into()));
+    steps(&mut h, 2);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "The helo and wrld there.y");
+}
+
+/// After a button on the bar the page has the keyboard, and a press on a row takes it from there until
+/// the row runs. No row has gone, so the first one does not get it: a long menu would scroll back to
+/// that one under the pressed pointer.
+#[test]
+fn a_press_on_a_row_gives_no_other_row_the_keyboard() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    pick(&mut h, &["Bold"]);
+    let row = menu_entry(&h, "Paragraph…").expect("the row");
+    h.event(egui::Event::PointerMoved(row));
+    h.event(button(row, egui::PointerButton::Primary, true));
+    steps(&mut h, 3);
+    assert!(h.query_all_by_role(egui::accesskit::Role::MenuItem).all(|n| !n.is_focused()), "no row has the keyboard");
+}
+
+/// Rows go from the menu between the press on a row and the release, or in the very pass of the
+/// release: the row that has the pressed one's place in the order by then does not run.
+#[test]
+fn a_press_on_a_row_runs_no_other_row_when_rows_go() {
+    let mut ran = Vec::new();
+    for row in ["hello", "Add to Dictionary", "Cut"] {
+        for at_once in [false, true] {
+            let mut h = text_window("The helo and wrld there.");
+            h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) });
+            h.state_mut().run("edit.copy", json!({})).unwrap();
+            let at = caret_point(&mut h, &Pos::body(0, 6));
+            right_click(&mut h, at);
+            let at = menu_entry(&h, row).expect("the row");
+            h.event(egui::Event::PointerMoved(at));
+            h.event(button(at, egui::PointerButton::Primary, true));
+            steps(&mut h, 2);
+            h.state_mut().run("edit.replaceAll", json!({"text": "helo", "with": "hello"})).unwrap();
+            if !at_once {
+                steps(&mut h, 2);
+            }
+            h.event(button(at, egui::PointerButton::Primary, false));
+            steps(&mut h, 3);
+            assert_menu(&h, &["hello", "Add to Dictionary"], false);
+            if !h.state().canvas.context_menu_open {
+                ran.push((row, at_once));
+            }
+        }
+    }
+    assert!(ran.is_empty(), "another row ran: {ran:?}");
+}
+
+/// A change that takes no row from the menu leaves a press on one alone: the word has no synonyms.
+#[test]
+fn a_press_on_a_row_counts_when_no_row_goes() {
+    let mut h = text_window("The dog and there it was.");
+    let at = caret_point(&mut h, &Pos::body(0, 13));
+    right_click(&mut h, at);
+    assert_menu(&h, &["Synonyms", "Ignore All"], false);
+    let at = menu_entry(&h, "Font…").expect("the row");
+    h.event(egui::Event::PointerMoved(at));
+    h.event(button(at, egui::PointerButton::Primary, true));
+    steps(&mut h, 2);
+    h.state_mut().run("edit.replaceAll", json!({"text": "it was", "with": "they were"})).unwrap();
+    steps(&mut h, 2);
+    h.event(button(at, egui::PointerButton::Primary, false));
+    steps(&mut h, 3);
+    assert!(h.state().modal_open(), "Font… ran");
+}
+
 /// The menu from the keyboard has no pointer: in a selection it is for the word at the caret, also
 /// after a right click on another word of it.
 #[test]
