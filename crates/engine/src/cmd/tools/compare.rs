@@ -95,7 +95,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let mut revised = revised;
     let mut raw_media = std::mem::take(&mut revised.media);
     let mut media_map = BTreeMap::new();
-    let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
+    let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes)?;
     let old: Vec<Arc<Block>> = s.doc.body.clone();
     let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
@@ -194,7 +194,7 @@ fn prepare_notes(
     media_map: &mut BTreeMap<String, String>,
     opts: &CompareOptions,
     compare_notes: bool,
-) -> NotePlan {
+) -> Result<NotePlan, CmdError> {
     let mut note_budget = MAX_NOTE_ALIGN_BUDGET;
     let mut note_map = std::collections::HashMap::new();
     let mut paired_notes = Vec::new();
@@ -213,7 +213,7 @@ fn prepare_notes(
             }
         }
         for r in inserted {
-            let new_id = doc.add_part(kind, Vec::new());
+            let new_id = doc.try_add_part(kind, Vec::new())?;
             note_map.insert(r, new_id);
             adopted_notes.push((new_id, r));
             if compare_notes {
@@ -237,7 +237,7 @@ fn prepare_notes(
             part.blocks = adopted;
         }
     }
-    NotePlan { paired: paired_notes, inserted: inserted_notes, deleted: deleted_notes }
+    Ok(NotePlan { paired: paired_notes, inserted: inserted_notes, deleted: deleted_notes })
 }
 
 /// Diffs paired footnotes/endnotes and marks inserted or deleted note parts in `doc`.

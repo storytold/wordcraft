@@ -85,7 +85,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         return sel_result(s);
     }
     let header = position == "top";
-    let id = shown_or_create_hf_part(s, header);
+    let id = shown_or_create_hf_part(s, header)?;
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
     let mut para = page_number_paragraph(style, align, x_of_y)?;

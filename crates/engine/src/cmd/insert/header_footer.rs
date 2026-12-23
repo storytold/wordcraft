@@ -21,7 +21,7 @@ fn slot_of_mut(slot: wordcraft_layout::HfSlot, set: &mut wordcraft_doc::section:
 
 /// The header (or footer) shown on the caret's page/section (including an inherited one from an
 /// earlier section), or a newly created one in the caret's section if none exists yet (#5855).
-pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
+pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> Result<u32, CmdError> {
     let sec = crate::cmd::page::hf_section_of_focus(s);
     let slot = {
         let layout = s.layout();
@@ -36,7 +36,7 @@ pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
         .find_map(|(_, sp)| slot_of(slot, if header { &sp.headers } else { &sp.footers }))
         .filter(|id| s.doc.parts.contains_key(id))
     {
-        return id;
+        return Ok(id);
     }
     hf_part(s, header)
 }
@@ -44,7 +44,7 @@ pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
 /// The header (or footer) of the caret's section in the slot the caret's page uses (first page,
 /// even page or the default), made when there is none: with Different First Page on, a header
 /// inserted on page 1 is the one page 1 shows (#2826).
-pub(super) fn hf_part(s: &mut Session, header: bool) -> u32 {
+pub(super) fn hf_part(s: &mut Session, header: bool) -> Result<u32, CmdError> {
     let block = crate::cmd::page::section_end_of_focus(s);
     let layout = s.layout();
     let page = if s.sel.focus.story == StoryRef::Body { layout.page_of(&s.sel.focus) } else { Some(s.page_hint) };
@@ -52,13 +52,13 @@ pub(super) fn hf_part(s: &mut Session, header: bool) -> u32 {
     let sect = s.doc.section_mut(block).clone();
     let existing = slot_of(slot, if header { &sect.headers } else { &sect.footers });
     if let Some(id) = existing.filter(|id| s.doc.parts.contains_key(id)) {
-        return id;
+        return Ok(id);
     }
     let style = if header { "Header" } else { "Footer" };
-    let id = s.doc.add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))]);
+    let id = s.doc.try_add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))])?;
     let sect = s.doc.section_mut(block);
     *slot_of_mut(slot, if header { &mut sect.headers } else { &mut sect.footers }) = Some(id);
-    id
+    Ok(id)
 }
 
 /// Three independently editable cells spanning the section's text width.
@@ -86,7 +86,7 @@ fn three_column_hf(s: &Session, style: &str) -> wordcraft_doc::Blocks {
 }
 
 pub(super) fn header_footer(s: &mut Session, v: &Value, header: bool) -> CmdResult {
-    let id = hf_part(s, header);
+    let id = hf_part(s, header)?;
     let style = if header { "Header" } else { "Footer" };
     if let Some(text) = p::str(v, "text") {
         let blocks = text.split('\n').map(|l| para_block(Paragraph::with_text(l, CharProps::default()).styled(style))).collect();
@@ -205,7 +205,7 @@ pub(super) fn create_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
         }
         None => {
             let before = s.doc.parts.len();
-            let id = hf_part(s, header);
+            let id = hf_part(s, header)?;
             if s.doc.parts.len() > before {
                 s.new_header_parts.push(id);
             }
@@ -230,7 +230,7 @@ fn page_hf_part(s: &mut Session, page: usize, header: bool) -> Result<u32, CmdEr
     // inherited all the way to it.
     let block = s.doc.sections().first().map(|(end, _)| *end).unwrap_or(0);
     let style = if header { "Header" } else { "Footer" };
-    let id = s.doc.add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))]);
+    let id = s.doc.try_add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))])?;
     let sect = s.doc.section_mut(block);
     let set = if header { &mut sect.headers } else { &mut sect.footers };
     match slot {
