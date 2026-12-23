@@ -25,12 +25,27 @@ pub(crate) struct ParaSpacing {
     pub(crate) rooms: HashMap<(StoryRef, Path), [f32; 2]>,
     /// No paragraph has more room above it, so a split needs to look up only those near its cut.
     most_above: f32,
+    /// Whether any paragraph has shading or borders, and whether any nested cell cuts its content
+    /// off: a split needs to look for them only then.
+    boxed: bool,
+    clipped: bool,
 }
 
 impl ParaSpacing {
     pub(crate) fn insert(&mut self, para: (StoryRef, Path), room: [f32; 2]) {
         self.most_above = self.most_above.max(room[0]);
         self.rooms.insert(para, room);
+    }
+
+    /// Notes what a cell's laid-out `items` have ([`ParaSpacing::boxed`], [`ParaSpacing::clipped`]).
+    fn note(&mut self, items: &[Placed]) {
+        for it in items {
+            match it {
+                Placed::Lines { para, .. } => self.boxed |= para.rp.shading.is_some() || para.rp.borders.is_some(),
+                Placed::Cell { clip, .. } => self.clipped |= clip,
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn extend(&mut self, rooms: impl IntoIterator<Item = ((StoryRef, Path), [f32; 2])>) {
@@ -1205,6 +1220,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 // The cell grows to hold its floating tables.
                 (items, height.max(floats_bottom))
             };
+            row_spacing.note(&items);
             let h = h + insets;
             let end = h - margins[2] - band_b;
             if cell.props.vmerge != VMerge::Restart {
@@ -1687,7 +1703,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let nested: Vec<Option<NestedCut>> =
         cells.iter().zip(&cell_tops).map(|(items, &top)| nested_cut(row, items, own_depth?, limit, above(top))).collect();
     let marks: Vec<CellMarks> =
-        cells.iter().zip(&nested).map(|(items, n)| CellMarks::new(items, own_depth, n.as_ref().map_or(limit, |n| n.top))).collect();
+        cells.iter().zip(&nested).map(|(items, n)| CellMarks::new(row, items, own_depth, n.as_ref().map_or(limit, |n| n.top))).collect();
     let splits: Vec<Vec<usize>> = cells
         .iter()
         .zip(&ends)
@@ -1950,9 +1966,12 @@ pub(crate) struct ClippedCells {
 }
 
 impl ClippedCells {
-    /// Those among `items`, each moved up by its number.
-    pub(crate) fn new<'a>(items: impl IntoIterator<Item = (&'a Placed, f32)>, own: usize) -> Self {
+    /// Those among some `items` of `row`, each moved up by its number.
+    pub(crate) fn of<'a>(row: &RowLayout, items: impl IntoIterator<Item = (&'a Placed, f32)>, own: usize) -> Self {
         let mut bottoms: HashMap<StoryRef, HashMap<Vec<u32>, f32>> = HashMap::new();
+        if !row.spacing.clipped {
+            return Self { own, bottoms };
+        }
         for (it, dy) in items {
             let Placed::Cell { rect, table, row, cell, story, clip: true, .. } = it else { continue };
             if table.0.len() > own {
@@ -1989,9 +2008,9 @@ struct CellMarks {
 }
 
 impl CellMarks {
-    fn new(items: &[Placed], own: Option<usize>, limit: f32) -> CellMarks {
-        let clips = own.map(|own| ClippedCells::new(items.iter().map(|it| (it, 0.0)), own)).unwrap_or_default();
-        let edges = edges_of(items);
+    fn new(row: &RowLayout, items: &[Placed], own: Option<usize>, limit: f32) -> CellMarks {
+        let clips = own.map(|own| ClippedCells::of(row, items.iter().map(|it| (it, 0.0)), own)).unwrap_or_default();
+        let edges = edges_of(row, items);
         let held = held_items(items, &clips, &edges, limit);
         CellMarks { clips, edges, held }
     }
@@ -2019,9 +2038,12 @@ impl CellMarks {
     }
 }
 
-/// Each of `items` that is a paragraph's shading or border (see [`CellMarks::edges`]).
-fn edges_of(items: &[Placed]) -> Vec<Option<(usize, ParaEdge)>> {
+/// Each of some `items` of `row` that is a paragraph's shading or border (see [`CellMarks::edges`]).
+fn edges_of(row: &RowLayout, items: &[Placed]) -> Vec<Option<(usize, ParaEdge)>> {
     let mut edges = Vec::new();
+    if !row.spacing.boxed {
+        return edges;
+    }
     for k in 0..items.len() {
         para_edges(items, k, |i, edge| {
             edges.resize(items.len(), None);
@@ -2270,7 +2292,7 @@ pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout>
     for (c, (y, by, top)) in cells.iter_mut().zip(raised).filter_map(|(c, raise)| raise.map(|r| (c, r))) {
         let dy = c.align.take().map_or(0.0, |al| al.dy);
         let Some(content) = items.get_mut(c.content.clone()) else { continue };
-        let edges = edges_of(content);
+        let edges = edges_of(row, content);
         for (i, it) in content.iter_mut().enumerate() {
             it.translate(0.0, -dy);
             // A paragraph's shading and borders go with its lines, none of them above this one's;
@@ -2320,7 +2342,7 @@ struct NestedRow {
 /// of its text) stays: moving it on from the top of a page would gain nothing.
 fn nested_cut(row: &RowLayout, items: &[Placed], own: usize, limit: f32, above: f32) -> Option<NestedCut> {
     let mut rows: BTreeMap<(StoryRef, &[u32], usize), NestedRow> = BTreeMap::new();
-    let clips = ClippedCells::new(items.iter().map(|it| (it, 0.0)), own);
+    let clips = ClippedCells::of(row, items.iter().map(|it| (it, 0.0)), own);
     // Only the rows that start above the limit count, and a cell's text comes before its area.
     let mut last = 0;
     for (i, it) in items.iter().enumerate() {

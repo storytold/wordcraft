@@ -191,7 +191,7 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
         }
     }
     let below = row.bottom.clamp(0.0, room.max(0.0));
-    let clips = table::ClippedCells::new(row.items.iter().zip(shift.iter().copied()), own.unwrap_or(usize::MAX));
+    let clips = table::ClippedCells::of(row, row.items.iter().zip(shift.iter().copied()), own.unwrap_or(usize::MAX));
     for (it, &dy) in row.items.iter().zip(&shift) {
         let Placed::Cell { rect, table, row: r, story, .. } = it else { continue };
         // One in a nested cell that cuts it off above the cut stays with that cell.
