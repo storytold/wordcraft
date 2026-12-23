@@ -218,6 +218,7 @@ fn settings_values(d: &Document) -> BTreeMap<&'static str, Json> {
         ("footnoteSeparators", v(serde_json::to_value(&d.footnote_separators))),
         ("endnoteSeparators", v(serde_json::to_value(&d.endnote_separators))),
         ("ribbon", v(serde_json::to_value(&d.ribbon))),
+        ("glossary", v(serde_json::to_value(&d.glossary))),
     ])
 }
 
@@ -264,6 +265,11 @@ fn set_settings_value(d: &mut Document, key: &str, v: Json) {
             }
         }
         "ribbon" => d.ribbon = from_json(v).unwrap_or(None),
+        "glossary" => {
+            if let Some(x) = from_json(v) {
+                d.glossary = x;
+            }
+        }
         _ => {}
     }
 }
@@ -1336,6 +1342,7 @@ fn same_settings(a: &Document, b: &Document) -> bool {
         && a.footnote_separators == b.footnote_separators
         && a.endnote_separators == b.endnote_separators
         && a.ribbon == b.ribbon
+        && a.glossary == b.glossary
 }
 
 fn write_parts(txn: &mut TransactionMut, base: Option<&Document>, cur: &Document) {
