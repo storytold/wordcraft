@@ -1430,7 +1430,13 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        // Only the lock owner may recover a swap; a missing target beside a backup may simply be
+        // the middle of another process's two renames.
+        let swap_guard = crate::install::swap_lock(&root);
         for e in entries.flatten() {
+            if swap_guard.is_none() {
+                break;
+            }
             let name = e.file_name();
             let Some(name) = name.to_str() else { continue };
             let Some(rest) = name.strip_prefix(".replaced-") else { continue };

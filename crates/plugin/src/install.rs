@@ -280,6 +280,7 @@ pub fn stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
 pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
     let (manifest, _) = crate::read_manifest(staging)?;
     let root = staging.parent().ok_or_else(|| format!("{}: no parent folder", staging.display()))?;
+    let _swap = swap_lock(root).ok_or_else(|| format!("{}: another install is being published", root.display()))?;
     let target = root.join(&manifest.id);
     let old = backup_path(root, &manifest.id).unwrap_or_else(|| root.join(format!(".replaced-{}-{}", manifest.id, std::process::id())));
     let discard = root.join(format!(".discard-{}-{}", manifest.id, std::process::id()));
@@ -341,6 +342,13 @@ pub fn clear_pending_consent(dir: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {e}", dir.join(PENDING_CONSENT).display())),
     }
+}
+
+/// Serializes filesystem publication/recovery of installs under `root`; returns `None` when
+/// another live process is currently publishing a swap.
+pub(crate) fn swap_lock(root: &Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).write(true).open(root.join(".install-swap.lock")).ok()?;
+    file.try_lock().ok().map(|()| file)
 }
 
 /// The `.replaced-<id>-<pid>` backup for `id`, matching the complete plugin id and any process.

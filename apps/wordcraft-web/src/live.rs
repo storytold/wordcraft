@@ -1299,7 +1299,11 @@ impl Live {
             self.out.push(Action::Send(Frame::Control(msg).encode()));
         } else {
             // A terminal upload result must not be lost if the socket is down or not welcomed;
-            // deliver it on the next welcome.
+            // deliver it on the next welcome, bounded so an unwelcomed endpoint cannot grow memory.
+            const MAX_PENDING_SAVE_RESULTS: usize = 32;
+            if self.pending_save_results.len() >= MAX_PENDING_SAVE_RESULTS {
+                self.pending_save_results.remove(0);
+            }
             self.pending_save_results.push(msg);
         }
     }
