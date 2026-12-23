@@ -106,6 +106,8 @@ pub struct Session {
     pub copied_format: Option<(CharProps, wordcraft_doc::props::ParaProps)>,
     /// Last message for the status bar / agents.
     pub status: String,
+    /// craft-live configuration is still pending: edits must wait until it arrives.
+    pub(crate) live_config_pending: bool,
     /// Headers/footers `insert.createHeader`/`insert.createFooter` made for a page that had none
     /// (#960): `insert.closeHeader` takes those still empty away again, as Word does, and saving
     /// leaves them out. Kept after that, so one an undo brings back goes again on the next close.
@@ -302,6 +304,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// Marks whether craft-live is waiting for its configuration (editing is blocked until it
+    /// arrives).
+    pub fn set_live_config_pending(&mut self, pending: bool) {
+        self.live_config_pending = pending;
+    }
+
     /// Sets the add-in whose task pane is calling `office.sync` (settings privacy).
     pub fn set_office_caller(&mut self, id: Option<&str>) {
         self.office_caller = id.map(str::to_string);

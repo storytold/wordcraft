@@ -437,9 +437,9 @@ fn refused(id: &str) -> bool {
 /// only answers (a dialog's step, a message) neither marks the document as changed nor adds a
 /// step. Repeat and a recorded macro repeat the add-in command when it changed something.
 fn run(s: &mut Session, v: &Value) -> CmdResult {
-    let rev = s.rev();
-    let r = s.one_step("Run Add-in Command", |s| run_step(s, v));
-    if r.is_ok() && s.rev() != rev {
+    let mut edited = false;
+    let r = s.one_step("Run Add-in Command", |s| run_step(s, v, &mut edited));
+    if r.is_ok() && edited {
         let stored = redact_secret_fields(v);
         s.last_command = Some(("plugins.run".to_string(), stored.clone()));
         if let Some((_, steps)) = s.recording.as_mut() {
@@ -466,7 +466,9 @@ fn redact_secret_fields(v: &Value) -> Value {
     out
 }
 
-fn run_step(s: &mut Session, v: &Value) -> CmdResult {
+fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
+    let start_rev = s.rev();
+    let start_doc = s.document_id();
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
     let mut params = v.get("params").cloned().filter(|x| !x.is_null()).unwrap_or_else(|| json!({}));
@@ -487,6 +489,9 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
         s.recording = recording;
         s.clear_join_next();
         s.last_command = last;
+        if s.rev() != start_rev || s.document_id() != start_doc {
+            *edited = true;
+        }
         r.map_err(CmdError::Failed)?
     };
     // An Office add-in's command opens its task pane or calls its function: nothing runs here.
@@ -531,9 +536,14 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
         }
         let params = if params.is_null() { json!({}) } else { params.clone() };
         let before = s.document_id();
+        let before_rev = s.rev();
+        let is_switch = switches(id);
         if let Err(e) = s.run(id, &params) {
             failure = Some(format!("{id}: {e}"));
             break;
+        }
+        if !is_switch && (s.rev() != before_rev || s.document_id() != before) {
+            *edited = true;
         }
         switched = s.document_id() != before;
     }

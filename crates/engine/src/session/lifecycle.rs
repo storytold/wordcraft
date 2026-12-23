@@ -150,6 +150,7 @@ impl Session {
             depth: 0,
             office_caller: None,
             temporary_document: false,
+            live_config_pending: false,
             collab: Default::default(),
             cache,
             layout,

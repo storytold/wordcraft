@@ -90,6 +90,9 @@ impl Session {
         {
             crate::cmd::md_source::before_command(self, id, mutates)?;
         }
+        if self.live_config_pending && self.registry.get(id).is_some_and(|spec| spec.mutates) {
+            return Err(CmdError::Disabled(format!("{id}: waiting for the live session configuration")));
+        }
         if self.collab.room.is_some() {
             if self.depth == 0
                 && let Some(r) = crate::collab::intercept(self, id, params)

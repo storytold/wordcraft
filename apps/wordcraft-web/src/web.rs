@@ -299,12 +299,14 @@ impl LiveShell {
             }
             match &self.config {
                 Ok(c) => {
+                    app.session.set_live_config_pending(false);
                     self.live = Some(Live::new(c.clone()));
                     if std::mem::take(&mut self.pending_save) {
                         events.push(Event::Save);
                     }
                 }
                 Err(e) => {
+                    app.session.set_live_config_pending(true);
                     if !self.started {
                         self.started = true;
                         log::warn!("{e}; waiting for craft-live:config");

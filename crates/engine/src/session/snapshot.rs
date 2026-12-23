@@ -237,6 +237,7 @@ impl Session {
             location_label: _,
             // A live session is where the document is shared, not part of it.
             collab: _,
+            live_config_pending: _,
             depth: _,
             office_caller: _,
             temporary_document: _,

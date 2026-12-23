@@ -273,6 +273,7 @@ impl Session {
             // A live session is about one document: activating another ends it
             // (`collab::after_command`).
             collab: _,
+            live_config_pending: _,
             depth: _,
             office_caller: _,
             temporary_document: _,
