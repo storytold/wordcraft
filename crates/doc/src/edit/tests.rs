@@ -1962,6 +1962,8 @@ fn adopt_fragment_reuses_media_with_the_same_bytes() {
     let mut t = Table::new(1, 1, 100.0);
     t.rows[0].cells[0].props.picture = Some(Box::new(crate::props::CellPicture { media: "image99.png".into(), ..Default::default() }));
     t.rows[0].cells[0].blocks = vec![para_block(p)];
+    let old = crate::props::CellProps { picture: t.rows[0].cells[0].props.picture.clone(), ..Default::default() };
+    t.rows[0].cells[0].props.fmt_change = crate::props::PropChange::boxed(0, old);
     let media = std::collections::BTreeMap::from([("image99.png".to_string(), Arc::new(vec![1, 1, 1]))]);
 
     let out = d.adopt_fragment(&Fragment { blocks: vec![Block::Table(t)], media, ..Default::default() });
@@ -1971,6 +1973,8 @@ fn adopt_fragment_reuses_media_with_the_same_bytes() {
     let inline = &cell.blocks[0].as_para().unwrap().objects[0];
     assert!(matches!(inline, InlineObject::Image { media, .. } if d.media.contains_key(media)));
     assert!(d.media.contains_key(&cell.props.picture.as_ref().unwrap().media), "the background still resolves");
+    let tracked = cell.props.fmt_change.as_ref().and_then(|ch| ch.old.picture.as_ref()).expect("the tracked change keeps its picture");
+    assert!(d.media.contains_key(&tracked.media), "the picture a rejected change restores still resolves");
 }
 
 /// #6900: `adopt_lists` maps another document's list references onto this document's lists: a

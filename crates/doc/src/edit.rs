@@ -1080,6 +1080,20 @@ fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>, dept
     }
 }
 
+/// Remap a cell's background picture and the ones in its tracked formatting changes (the
+/// properties a rejected change restores).
+fn remap_cell_picture(props: &mut crate::props::CellProps, map: &BTreeMap<String, String>) {
+    let mut props = Some(props);
+    while let Some(p) = props {
+        if let Some(pic) = &mut p.picture
+            && let Some(k) = map.get(&pic.media)
+        {
+            pic.media = k.clone();
+        }
+        props = p.fmt_change.as_deref_mut().map(|ch| &mut ch.old);
+    }
+}
+
 /// Remap media references in a block, cell background pictures included.
 fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
     let mut todo = vec![b];
@@ -1092,11 +1106,7 @@ fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
             }
             Block::Table(t) => {
                 for cell in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
-                    if let Some(pic) = &mut cell.props.picture
-                        && let Some(k) = map.get(&pic.media)
-                    {
-                        pic.media = k.clone();
-                    }
+                    remap_cell_picture(&mut cell.props, map);
                     todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                 }
             }
