@@ -92,6 +92,61 @@ fn delete_over_two_section_breaks_keeps_the_linked_headers() {
     assert_eq!(*sections[0].1, crate::section::SectionProps { headers: set(2), footers: set(5), ..s3 });
 }
 
+/// A document with one section per line, the last one being `last_section`.
+fn sectioned(lines: &[&str]) -> Document {
+    let mut d = doc(lines);
+    for i in 0..lines.len() - 1 {
+        if let Some(Block::Para(p)) = d.body.get_mut(i).map(Arc::make_mut) {
+            p.section = Some(Box::default());
+        }
+    }
+    d
+}
+
+/// Turns on section `block`'s `title_page` as Compare does, keeping the value it had.
+fn compare_turns_title_page_on(d: &mut Document, block: usize) {
+    let sec = d.section_mut(block);
+    sec.compare_title_page.0 = Some(sec.title_page);
+    sec.title_page = true;
+}
+
+/// #5837: the values from before Compare come back, once.
+#[test]
+fn restore_compare_hf_puts_the_flags_back_and_consumes_the_record() {
+    let mut d = sectioned(&["A", "B"]);
+    compare_turns_title_page_on(&mut d, 0);
+    compare_turns_title_page_on(&mut d, 1);
+    d.settings.even_odd_headers = true;
+    d.compare_hf = Some(crate::CompareHfFlags { even_odd: Some(false), ..Default::default() });
+    d.restore_compare_hf();
+    assert!(d.sections().iter().all(|(_, s)| !s.title_page));
+    assert!(!d.settings.even_odd_headers);
+    assert!(d.compare_hf.is_none() && !d.has_live_compare_title_page());
+}
+
+/// #5837: however a section break goes, the record follows the section that owns the value.
+#[test]
+fn removing_section_breaks_keeps_the_compare_record_on_its_section() {
+    let removals: [fn(&mut Document, usize); 3] = [
+        |d, i| assert!(d.remove_section_break(i)),
+        |d, i| drop(d.remove_block(StoryRef::Body, &Path::top(i)).unwrap()),
+        |d, i| drop(d.delete_range(&Pos::body(i, 0), &Pos::body(i + 1, 0)).unwrap()),
+    ];
+    for remove in removals {
+        let mut d = sectioned(&["A", "B", "C"]);
+        compare_turns_title_page_on(&mut d, 1);
+        d.compare_hf = Some(crate::CompareHfFlags { title_page: vec![(Some(1), false)], even_odd: Some(false) });
+        remove(&mut d, 0);
+        assert_eq!(d.compare_hf.as_ref().unwrap().title_page, [(Some(0), false)]);
+        let mut rejected = d.clone();
+        rejected.restore_compare_hf();
+        assert!(!rejected.sections()[0].1.title_page);
+        let own_break = d.sections()[0].0;
+        remove(&mut d, own_break);
+        assert!(d.compare_hf.unwrap().title_page.is_empty());
+    }
+}
+
 #[test]
 fn format_across() {
     let mut d = doc(&["abc", "def"]);
