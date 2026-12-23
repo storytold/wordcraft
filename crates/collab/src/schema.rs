@@ -315,6 +315,44 @@ pub(crate) fn read_blocks<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F, hint: Opti
     block_slots(txn, f).iter().enumerate().filter_map(|(i, (_, el))| read_block(txn, el, hint.and_then(|h| h.get(i)), depth)).collect()
 }
 
+/// Whether the shared document holds text units that the model cannot represent (an embed
+/// that isn't an `InlineObject`, or a literal object marker in text). Such content would be
+/// silently dropped and shift model offsets against Yrs, so updates carrying it are rejected.
+fn fragment_unrepresentable<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F) -> bool {
+    for (_, el) in block_slots(txn, f) {
+        match tag_of(&el) {
+            Some("p") => {
+                for c in el.children(txn) {
+                    let XmlOut::Text(t) = c else { continue };
+                    for d in t.diff(txn, YChange::identity) {
+                        match d.insert {
+                            Out::Any(Any::String(s)) if s.contains(OBJ) => return true,
+                            Out::Any(other) if from_json::<InlineObject>(to_json(&other)).is_none() => return true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some("table") => {
+                for (_, tr) in children_tagged(txn, &el, "tr") {
+                    for (_, tc) in children_tagged(txn, &tr, "tc") {
+                        if fragment_unrepresentable(txn, &tc) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether any story root holds text the model cannot represent.
+pub(crate) fn has_unrepresentable<T: ReadTxn>(txn: &T) -> bool {
+    ["body"].into_iter().chain(STORY_ROOTS).any(|root| txn.get_xml_fragment(root).is_some_and(|f| fragment_unrepresentable(txn, &f)))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Writing
 

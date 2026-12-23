@@ -615,7 +615,7 @@ impl Replica {
             let Ok(base) = Update::decode_v1(&full) else { return false };
             let Ok(incoming) = Update::decode_v1(update) else { return false };
             let mut txn = scratch.transact_mut();
-            txn.apply_update(base).is_ok() && txn.apply_update(incoming).is_ok()
+            txn.apply_update(base).is_ok() && txn.apply_update(incoming).is_ok() && !crate::schema::has_unrepresentable(&txn)
         }));
         matches!(valid, Ok(true))
     }
