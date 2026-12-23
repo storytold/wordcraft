@@ -497,6 +497,8 @@ pub struct Live {
     transport_unsent: bool,
     /// Revision acknowledged by a save while transport frames were still buffered.
     saved_rev: Option<u64>,
+    /// Terminal save results that could not be sent because the socket was down.
+    pending_save_results: Vec<Json>,
     /// Room and document that started the seed fetch, to reject a stale response.
     fetch_origin: Option<(String, u64)>,
     loaded: bool,
@@ -533,6 +535,7 @@ impl Live {
             save_rev: None,
             transport_unsent: false,
             saved_rev: None,
+            pending_save_results: Vec::new(),
             fetch_origin: None,
             loaded: false,
             denied: None,
@@ -1032,9 +1035,12 @@ impl Live {
                 r.view_only = false;
             }
         }
-        let had_unsent = self.queue.iter().any(|f| matches!(f, Frame::Update(_)));
+        let had_unsent = self.queue.iter().any(|b| matches!(Frame::decode(b), Some(Frame::Update(_))));
         for f in std::mem::take(&mut self.queue) {
             self.out.push(Action::Send(f));
+        }
+        for msg in std::mem::take(&mut self.pending_save_results) {
+            self.out.push(Action::Send(Frame::Control(msg).encode()));
         }
         self.queued_bytes = 0;
         self.engine_status(s, "online");
@@ -1253,7 +1259,12 @@ impl Live {
     }
 
     fn save_result(&mut self, id: u64, error: &str) {
-        self.send_now(&Frame::Control(json!({"type": "saveResult", "id": id, "ok": false, "error": clean(error, 300)})));
+        let msg = json!({"type": "saveResult", "id": id, "ok": false, "error": clean(error, 300)});
+        if !self.send_now(&Frame::Control(msg.clone())) {
+            // A terminal upload result must not be lost if the socket is down; deliver it on
+            // the next welcome.
+            self.pending_save_results.push(msg);
+        }
     }
 
     fn uploaded(&mut self, save: u64, r: Result<(u16, String), String>) {

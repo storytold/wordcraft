@@ -425,6 +425,10 @@ fn refused(id: &str) -> bool {
                 | "file.save"
                 | "file.saveAs"
                 | "file.saveTemplate"
+                | "file.exportPng"
+                | "file.exportPdf"
+                | "file.print"
+                | "file.printPdf"
         )
         || matches!(
             id,
