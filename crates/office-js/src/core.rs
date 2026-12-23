@@ -136,6 +136,8 @@ pub struct Ctx {
     /// The stamp of the last `set`, per property: a load queued before it must not let its
     /// answer hide the write made while it was in flight (#8297).
     set_at: std::collections::HashMap<(String, String), u64>,
+    /// Confirmed baseline values to restore when overlapping pending batches reject.
+    baseline: std::collections::HashMap<(String, String), Option<Json>>,
     stamp: u64,
     queue: Vec<Json>,
     loads: Vec<(usize, Path, Option<Named>, u64)>,
@@ -296,7 +298,7 @@ impl Ctx {
     /// Queues setting a property; the new value is known at once.
     pub fn set(&mut self, path: &[Json], prop: &str, value: Json) {
         let k = key(path);
-        let old = self.cache.get(&k).and_then(|m| m.get(prop)).cloned();
+        let old = self.baseline.get(&(k.clone(), prop.to_string())).cloned().unwrap_or_else(|| self.cache.get(&k).and_then(|m| m.get(prop)).cloned());
         let stamp = self.stamp + 1;
         let mut action = json!({"op": "set", "path": path, "prop": prop, "value": value.clone(), "__stamp": stamp});
         if let Some(old) = old {
@@ -455,10 +457,11 @@ impl Ctx {
             baselines.entry((k, prop)).and_modify(|(_, last)| *last = stamp).or_insert((old, stamp));
         }
         for ((k, prop), (old, last)) in baselines {
+            let target = self.baseline.get(&(k.clone(), prop.clone())).cloned().unwrap_or(old);
             if self.set_at.get(&(k.clone(), prop.clone())) == Some(&last) {
                 self.set_at.remove(&(k.clone(), prop.clone()));
-                if let Some(old) = old {
-                    self.cache.entry(k).or_default().insert(prop, old);
+                if let Some(old) = target.clone() {
+                    self.cache.entry(k.clone()).or_default().insert(prop.clone(), old);
                 } else if let Some(map) = self.cache.get_mut(&k) {
                     map.remove(&prop);
                     if map.is_empty() {
@@ -466,6 +469,7 @@ impl Ctx {
                     }
                 }
             }
+            self.baseline.insert((k, prop), target);
         }
     }
 
@@ -526,6 +530,7 @@ impl Ctx {
     /// Reads a sync's answer: `{"results": [...]}` fills the loaded objects, the listings and the
     /// ids of the named ones; `{"error": …}` is the error the sync rejects with.
     pub fn apply(&mut self, pending: Pending, reply: &Json) -> Result<Json, OfficeError> {
+        let touched = !pending.optimistic.is_empty() || !pending.loads.is_empty();
         let results = match results(reply) {
             Ok(r) => r,
             Err(e) => {
@@ -564,6 +569,9 @@ impl Ctx {
             if let Some(Json::Object(props)) = results.get(i) {
                 self.keep_items(&path, props, Some(named), stamp);
             }
+        }
+        if touched {
+            self.baseline.clear();
         }
         Ok(Json::Array(results.to_vec()))
     }
@@ -986,6 +994,15 @@ mod tests {
         c.set(&at, "bold", json!(false));
         let (_, pending) = c.take();
         assert!(c.apply(pending, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(false)));
+
+        // Two overlapping rejected batches must return to the confirmed baseline.
+        c.set(&at, "bold", json!(true));
+        let (_, first) = c.take();
+        c.set(&at, "bold", json!(false));
+        let (_, second) = c.take();
+        assert!(c.apply(first, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), Some(&json!(false)));
     }
 }
