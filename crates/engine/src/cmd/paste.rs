@@ -767,6 +767,13 @@ fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), 
     Ok(())
 }
 
+/// The media keys whose picture edits Reset Picture and the picture looks remember: a pasted
+/// picture must not be pointed at one of these because its bytes match, or it would take on the
+/// history of the picture that has it (see [`Fragment::keep_media_apart`]).
+pub(super) fn media_with_picture_history(s: &Session) -> std::collections::BTreeSet<String> {
+    s.originals.keys().chain(s.picture_looks.keys()).cloned().collect()
+}
+
 /// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
 fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
@@ -800,6 +807,7 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
+    frag.keep_media_apart(media_with_picture_history(s));
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.

@@ -1977,6 +1977,40 @@ fn adopt_fragment_reuses_media_with_the_same_bytes() {
     assert!(d.media.contains_key(&tracked.media), "the picture a rejected change restores still resolves");
 }
 
+/// A pasted picture whose bytes match a stored copy under a key kept apart (one with picture edit
+/// history) is stored under its own key, so it shares nothing with that copy but its bytes; under
+/// any other key it still reuses the stored copy.
+#[test]
+fn adopt_fragment_keeps_a_pasted_picture_off_the_media_kept_apart() {
+    let image = |key: &str| InlineObject::Image {
+        media: key.into(),
+        w: 10.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let pasted = |apart: &[&str]| {
+        let mut d = doc(&["destination"]);
+        d.media.insert("image1.png".into(), Arc::new(vec![1, 1, 1]));
+        let mut p = Paragraph::with_text(&crate::para::OBJ.to_string(), CharProps::default());
+        p.objects.push(image("image99.png"));
+        let media = std::collections::BTreeMap::from([("image99.png".to_string(), Arc::new(vec![1, 1, 1]))]);
+        let mut frag = Fragment { blocks: vec![Block::Para(p)], media, ..Default::default() };
+        frag.keep_media_apart(apart.iter().map(|k| k.to_string()).collect());
+        let out = d.adopt_fragment(&frag);
+        let InlineObject::Image { media, .. } = out[0].as_para().unwrap().objects[0].clone() else { panic!("the picture came through") };
+        (d, media)
+    };
+    let (d, key) = pasted(&["image1.png"]);
+    assert_eq!((key.as_str(), d.media.len()), ("image99.png", 2), "kept apart: the picture keeps a key of its own");
+    assert!(d.media.contains_key("image99.png"));
+    let (d, key) = pasted(&["image7.png"]);
+    assert_eq!((key.as_str(), d.media.len()), ("image1.png", 1), "another key kept apart: the stored copy is reused");
+}
+
 /// A picture inside groups nested deeper than the box depth limit is remapped like any other, so
 /// it does not name a key that was not adopted.
 #[test]

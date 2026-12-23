@@ -828,6 +828,51 @@ fn picture_pipeline() {
     assert!(s.run("picture.crop", &json!({"left": 0.1})).is_err());
 }
 
+/// A picture pasted from another document with the bytes of an edited picture stays a picture of
+/// its own: Reset Picture on it keeps its bitmap and does not swap in the pre-edit original of the
+/// picture that has those bytes, and it takes none of that picture's look.
+#[test]
+fn a_pasted_picture_does_not_take_on_the_history_of_a_stored_copy() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    let InlineObject::Image { media: edited, .. } = selected(&s).unwrap().1 else { panic!("a picture") };
+    assert!(s.originals.contains_key(&edited) && s.picture_looks.contains_key(&edited), "the picture carries its history");
+    let bytes = s.doc.media.get(&edited).cloned().unwrap();
+
+    let mut p = wordcraft_doc::Paragraph::new();
+    p.insert_object(
+        0,
+        InlineObject::Image {
+            media: "image99.png".into(),
+            w: 10.0,
+            h: 10.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
+        &wordcraft_doc::CharProps::default(),
+    )
+    .unwrap();
+    let media = std::collections::BTreeMap::from([("image99.png".to_string(), bytes)]);
+    let frag = wordcraft_doc::edit::Fragment::new(vec![wordcraft_doc::Block::Para(p)], Default::default(), media);
+    s.run("caret.docEnd", &json!({})).unwrap();
+    super::super::paste::insert_as_is(&mut s, frag).unwrap();
+
+    let pasted = all_objects(&s)
+        .into_iter()
+        .find(|(_, o)| matches!(o, InlineObject::Image { media, .. } if *media != edited))
+        .expect("the pasted picture has a key of its own");
+    select_object(&mut s, &pasted.0);
+    s.run("picture.reset", &json!({})).unwrap();
+    let InlineObject::Image { media, .. } = selected(&s).unwrap().1 else { panic!("a picture") };
+    assert_eq!(media, "image99.png", "Reset leaves the pasted bitmap alone");
+    assert!(!s.picture_looks.contains_key(&media), "the pasted picture has no look to redraw from");
+}
+
 /// A `sharpen` too small to be a normal blur width must not reach the blur, which asserts on it.
 #[test]
 fn a_tiny_sharpen_value_does_not_panic() {
