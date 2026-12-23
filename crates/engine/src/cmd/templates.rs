@@ -564,6 +564,8 @@ mod tests {
             ] {
                 let mut s = Session::new(Document::new());
                 s.run("tools.recordMacro", &json!({"name": "Locked"})).unwrap();
+                s.run("text.insert", &json!({"text": "x"})).unwrap();
+                let noted = format!("{:?} {:?}", s.recording, s.last_command);
                 let mut params = source.clone();
                 params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
                 let before = (s.doc.styles.clone(), s.doc.settings.attached_template.clone());
@@ -572,6 +574,7 @@ mod tests {
                 params["password"] = json!("open says me");
                 let err = s.run(id, &params).unwrap_err().to_string();
                 assert!(wrong_password(&err), "{id}: {err}");
+                assert_eq!(format!("{:?} {:?}", s.recording, s.last_command), noted, "{id}: failed attempts left a trace");
                 assert_eq!((s.doc.styles.clone(), s.doc.settings.attached_template.clone()), before, "{id} changed the document");
                 params["password"] = json!("sesame");
                 let out = s.run(id, &params).unwrap();
@@ -580,6 +583,8 @@ mod tests {
                 } else {
                     assert!(s.doc.styles.get("Callout").is_some(), "{id}");
                 }
+                let steps = s.recording.as_ref().map(|(_, steps)| steps.len());
+                assert_eq!(steps, Some(if id == "styles.organizer" { 1 } else { 2 }), "{id}: only the attempt that succeeded");
                 let kept = format!("{:?} {:?} {:?}", s.recording, s.last_command, s.doc.settings.attached_template);
                 assert!(!kept.contains("sesame"), "{id}: {kept}");
             }

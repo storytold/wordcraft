@@ -2,11 +2,14 @@
 //! discarding a recovery copy, reclaiming temporary save backups, and what to do with an
 //! embedded object's file.
 
+use std::path::PathBuf;
+
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::objects::EmbeddedFile;
+use wordcraft_engine::cmd::templates::local_path;
 use wordcraft_engine::io::Password;
 
 use super::dialogs_templates::load_protected;
@@ -19,11 +22,7 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
     let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
     match name {
         "password" => {
-            let ask = Ask::Open {
-                name: text("name").to_owned(),
-                then: text("then").to_owned(),
-                params: params.get("params").cloned().unwrap_or(Value::Null),
-            };
+            let ask = Ask::open(app, text("name"), text("then"), params.get("params").cloned().unwrap_or(Value::Null));
             Some(open_prompt(app, parent, ask, None))
         }
         "encryptPassword" => Some(open_prompt(app, parent, Ask::Encrypt, None)),
@@ -36,12 +35,35 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
 /// What a password prompt is for.
 #[derive(Clone)]
 enum Ask {
-    /// The password of file `name`; `then` runs again with `params` and the password.
-    Open { name: String, then: String, params: Value },
+    /// The password of file `name`; `then` runs again with `params` and the password, if
+    /// `source` is still what it was.
+    Open { name: String, then: String, params: Value, source: Option<Source> },
     /// The password of the file at `path`, which the Organizer `organizer` is loading.
     Organizer { organizer: DialogId, path: String },
     /// The password the document is saved with, or none to remove it.
     Encrypt,
+}
+
+/// The document a command reads another file's styles into, and that file.
+type Source = (u64, Option<PathBuf>);
+
+/// The [`Source`] of `then` as it would run now with `params`; `None` for a command that opens a
+/// file, which changes no open document.
+fn source_of(app: &WordApp, then: &str, params: &Value) -> Option<Source> {
+    if !matches!(then, "tools.attachTemplate" | "tools.updateStyles" | "styles.copyFrom") {
+        return None;
+    }
+    // `tools.updateStyles` without a `path` reads the attached template.
+    let attached = app.session.doc.settings.attached_template.as_deref().filter(|_| then == "tools.updateStyles");
+    let path = params.get("path").and_then(Value::as_str).or(attached).unwrap_or("");
+    Some((app.session.document_id(), local_path(path, app.session.path.as_deref())))
+}
+
+impl Ask {
+    fn open(app: &WordApp, name: &str, then: &str, params: Value) -> Ask {
+        let source = source_of(app, then, &params);
+        Ask::Open { name: name.to_owned(), then: then.to_owned(), params, source }
+    }
 }
 
 /// What a finished password prompt hands back: the typed password and what it was for.
@@ -96,7 +118,7 @@ impl StackDialog for PasswordPrompt {
 
     fn json_fields(&self) -> Option<Value> {
         Some(match &self.ask {
-            Ask::Open { name, then, params } => json!({"name": name, "then": then, "params": params, "error": self.error}),
+            Ask::Open { name, then, params, .. } => json!({"name": name, "then": then, "params": params, "error": self.error}),
             Ask::Organizer { path, .. } => json!({"name": file_label(path), "path": path, "error": self.error}),
             Ask::Encrypt => json!({"error": self.error}),
         })
@@ -109,13 +131,15 @@ fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Opt
 
 /// Asks for the password of `name`; once given, `then` runs again with `params` and the password.
 pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: Value) -> DialogId {
-    open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params }, None)
+    let ask = Ask::open(app, name, then, params);
+    open_prompt(app, None, ask, None)
 }
 
 /// The file name the prompt shows for `path` (a path or `file:` URL).
 pub(crate) fn file_label(path: &str) -> String {
-    let local = wordcraft_engine::cmd::templates::local_path(path, None);
-    local.as_deref().and_then(std::path::Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_owned())
+    // A network path isn't resolved (it is never read), but still names its file.
+    let file = local_path(path, None).unwrap_or_else(|| PathBuf::from(path));
+    file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_owned())
 }
 
 /// Asks, over the Organizer `organizer`, for the password of the file at `path` it is loading.
@@ -137,7 +161,11 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
     // A reopened prompt has the same id, so its hooks take this entry's place: keep the entry, or
     // `host::settle` drops both and the next answer is never taken.
     match ask {
-        Ask::Open { name, then, params } => {
+        Ask::Open { name, then, params, source } => {
+            if source_of(app, &then, &params) != source {
+                app.status(tl!("The template or document changed while the password was being asked for, so nothing was changed. Try again."));
+                return Settle::Done;
+            }
             let mut p = params.clone();
             if let Some(o) = p.as_object_mut() {
                 o.insert("password".into(), json!(secret.expose()));
@@ -148,7 +176,7 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
                 Ok(_) => app.ui.backstage = false,
                 Err(e) => {
                     let error = if wordcraft_engine::io::wrong_password(&e) { wrong_password_message() } else { e };
-                    open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
+                    open_prompt(app, None, Ask::Open { name, then, params, source }, Some(error));
                     return Settle::Keep;
                 }
             }
@@ -312,4 +340,14 @@ fn settle_embedded(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
         _ => {}
     }
     Settle::Done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_label;
+
+    #[test]
+    fn a_network_path_is_labelled_with_its_file_name() {
+        assert_eq!(file_label("//srv/share/Report.docx"), "Report.docx");
+    }
 }
