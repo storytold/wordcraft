@@ -4523,3 +4523,56 @@ fn compare_section_breaks_keep_showing_the_originals_headers() {
         }
     }
 }
+
+/// #5837: a section that leaves its footer out inherits it, and keeps inheriting it after Compare
+/// where the section that defines it still stands (a new break inside it, too), so the footer is
+/// still sized by the defining section; and it names it where the defining break is gone (its
+/// paragraph was edited), so it does not show an earlier section's footer or none.
+#[test]
+fn compare_section_breaks_keep_inheriting_the_originals_headers() {
+    use wordcraft_doc::PartKind::Footer;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    // The first section defines the footer, the others leave it out; `breaks` end sections.
+    let build = |lines: &[&str], breaks: &[usize], footer: bool| {
+        let mut d = Document::from_text(&lines.join("\n"));
+        for &b in breaks {
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(b)).unwrap().section = Some(Box::default());
+        }
+        if footer {
+            let id = d.add_part(Footer, vec![para_block(Paragraph::with_text("Footer", CharProps::default()))]);
+            d.section_mut(0).footers.default = Some(id);
+        }
+        d
+    };
+    // Each section's footer after inheriting, and whether it names it.
+    let footers = |s: &Session| -> Vec<(Option<String>, bool)> {
+        let mut before = SectionProps::default();
+        s.doc
+            .sections()
+            .iter()
+            .map(|(_, sect)| {
+                let mut shown = SectionProps { footers: sect.footers, ..Default::default() };
+                shown.absorb(&before);
+                before = shown.clone();
+                let id = shown.footers.default.filter(|id| s.doc.parts.contains_key(id));
+                (id.map(|id| s.doc.plain_text(StoryRef::Part(id))), sect.footers != HeaderSet::default())
+            })
+            .collect()
+    };
+    let footer = |named: bool| (Some("Footer".to_string()), named);
+    let tmp = TempTestDir::new("wc-compare-section-inherit");
+    let path = tmp.path("revised.docx");
+
+    // A section break inside the second section, which inherits the footer.
+    crate::io::save_path(&path, &build(&["A", "B1", "B2", "C"], &[0, 1, 2], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B1", "B2", "C"], &[0, 2], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    // Only the first section names the footer, the new break among them leaves it out.
+    assert_eq!(footers(&s), vec![footer(true), footer(false), footer(false), footer(false)], "inserted break");
+
+    // The paragraph that ends the defining section is edited: its break is gone from the result.
+    crate::io::save_path(&path, &build(&["A edited", "B", "C"], &[0, 1], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(footers(&s), vec![footer(true), footer(false)], "defining break edited");
+}
