@@ -79,10 +79,10 @@ mod native {
                 return Err(io::Error::other("The confirmed output directory changed"));
             }
             let expected = self.entry.as_ref().map(|value| &value.facts);
-            if let Some(value) = &self.entry {
-                if EntryFacts::from(&value.handle.metadata()?) != value.facts {
-                    return Err(io::Error::other("The confirmed output file changed"));
-                }
+            if let Some(value) = &self.entry
+                && EntryFacts::from(&value.handle.metadata()?) != value.facts
+            {
+                return Err(io::Error::other("The confirmed output file changed"));
             }
             if entry(target)?.as_ref() != expected {
                 return Err(io::Error::other("The confirmed output file changed"));
