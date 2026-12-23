@@ -7,7 +7,9 @@ use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret}
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::objects::EmbeddedFile;
+use wordcraft_engine::io::Password;
 
+use super::dialogs_templates::load_protected;
 use super::host::{DialogHooks, Keyed, Settle, open_with};
 use crate::WordApp;
 
@@ -36,6 +38,8 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
 enum Ask {
     /// The password of file `name`; `then` runs again with `params` and the password.
     Open { name: String, then: String, params: Value },
+    /// The password of the file at `path`, which the Organizer `organizer` is loading.
+    Organizer { organizer: DialogId, path: String },
     /// The password the document is saved with, or none to remove it.
     Encrypt,
 }
@@ -55,7 +59,7 @@ pub(super) struct PasswordPrompt {
 impl PasswordPrompt {
     fn key_name(&self) -> &'static str {
         match self.ask {
-            Ask::Open { .. } => "password",
+            Ask::Open { .. } | Ask::Organizer { .. } => "password",
             Ask::Encrypt => "encryptPassword",
         }
     }
@@ -75,6 +79,7 @@ impl StackDialog for PasswordPrompt {
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<PasswordReply>> {
         let purpose = match &self.ask {
             Ask::Open { name, .. } => PasswordPurpose::open(name.clone()),
+            Ask::Organizer { path, .. } => PasswordPurpose::open(file_label(path)),
             Ask::Encrypt => PasswordPurpose::SetOrClear,
         };
         let mut dialog = PasswordDialog::new(purpose);
@@ -92,6 +97,7 @@ impl StackDialog for PasswordPrompt {
     fn json_fields(&self) -> Option<Value> {
         Some(match &self.ask {
             Ask::Open { name, then, params } => json!({"name": name, "then": then, "params": params, "error": self.error}),
+            Ask::Organizer { path, .. } => json!({"name": file_label(path), "path": path, "error": self.error}),
             Ask::Encrypt => json!({"error": self.error}),
         })
     }
@@ -106,6 +112,21 @@ pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: V
     open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params }, None)
 }
 
+/// The file name the prompt shows for `path` (a path or `file:` URL).
+pub(crate) fn file_label(path: &str) -> String {
+    let local = wordcraft_engine::cmd::templates::local_path(path, None);
+    local.as_deref().and_then(std::path::Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_owned())
+}
+
+/// Asks, over the Organizer `organizer`, for the password of the file at `path` it is loading.
+pub(super) fn open_organizer_password(app: &mut WordApp, organizer: DialogId, path: &str) -> DialogId {
+    open_prompt(app, Some(organizer), Ask::Organizer { organizer, path: path.to_owned() }, None)
+}
+
+fn wrong_password_message() -> String {
+    tl!("That password isn't right. Check it (passwords are case-sensitive) and try again.").to_string()
+}
+
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(result) = app.dialog_host.take_by_id::<PasswordPrompt>(id) else {
         return Settle::Keep;
@@ -113,6 +134,8 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
     let DialogResult::Ok(PasswordReply { secret, ask }) = result else {
         return Settle::Done;
     };
+    // A reopened prompt has the same id, so its hooks take this entry's place: keep the entry, or
+    // `host::settle` drops both and the next answer is never taken.
     match ask {
         Ask::Open { name, then, params } => {
             let mut p = params.clone();
@@ -124,13 +147,19 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
             match app.execute(&then, p) {
                 Ok(_) => app.ui.backstage = false,
                 Err(e) => {
-                    let error = if wordcraft_engine::io::wrong_password(&e) {
-                        tl!("That password isn't right. Check it (passwords are case-sensitive) and try again.").to_string()
-                    } else {
-                        e
-                    };
+                    let error = if wordcraft_engine::io::wrong_password(&e) { wrong_password_message() } else { e };
                     open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
+                    return Settle::Keep;
                 }
+            }
+        }
+        Ask::Organizer { organizer, path } => {
+            let password = Password::new(secret.expose());
+            if let Err(e) = load_protected(app, organizer, &path, password)
+                && wordcraft_engine::io::wrong_password(&e)
+            {
+                open_prompt(app, Some(organizer), Ask::Organizer { organizer, path }, Some(wrong_password_message()));
+                return Settle::Keep;
             }
         }
         Ask::Encrypt => {
@@ -144,6 +173,7 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
                 }),
                 Err(e) => {
                     open_prompt(app, None, Ask::Encrypt, Some(e));
+                    return Settle::Keep;
                 }
             }
         }

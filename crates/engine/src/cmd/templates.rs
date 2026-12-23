@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{} → {"template": path|null, "linkStyles": bool} (from the ribbon, the app shows the dialog)"#)
         .pure(),
         CommandSpec::new("tools.attachTemplate", "Attach Template", LOC, attach)
-            .params(r#"{"path": string, "linkStyles"?: bool, "update"?: bool (update the styles from it now), "data"?: base64 (the template's bytes, for "update")}"#),
+            .params(r#"{"path": string, "linkStyles"?: bool, "update"?: bool (update the styles from it now), "data"?: base64 (the template's bytes, for "update"), "password"?: string (for a password-protected template, for "update")}"#),
         CommandSpec::new("tools.detachTemplate", "Detach Template", LOC, |s, _| {
             s.doc.settings.attached_template = None;
             s.doc.settings.link_styles = false;
@@ -45,12 +45,12 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"value"?: bool (default: toggle)}"#),
         CommandSpec::new("tools.updateStyles", "Update Styles from Template", LOC, update_styles)
-            .params(r#"{"path"?: string (default: the attached template), "data"?: base64 (the file's bytes; `path` then only names it)} → {"added", "replaced"}"#),
+            .params(r#"{"path"?: string (default: the attached template), "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected template)} → {"added", "replaced"}"#),
         CommandSpec::new("styles.organizer", "Organizer", "View › Templates › Organizer", organizer)
-            .params(r#"{"path"?: string, "data"?: base64} → {"document": [style], "file"?: {"path", "styles": [style]}}"#)
+            .params(r#"{"path"?: string, "data"?: base64, "password"?: string (for a password-protected file)} → {"document": [style], "file"?: {"path", "styles": [style]}}"#)
             .pure(),
         CommandSpec::new("styles.copyFrom", "Copy Styles", "View › Templates › Organizer", copy_from)
-            .params(r#"{"path": string, "data"?: base64, "styles": [name or id]} → {"added", "replaced", "skipped"}"#),
+            .params(r#"{"path": string, "data"?: base64, "password"?: string (for a password-protected file), "styles": [name or id]} → {"added", "replaced", "skipped"}"#),
         CommandSpec::new("styles.rename", "Rename Style", "View › Templates › Organizer", rename)
             .params(r#"{"style": string (name or id; custom styles only), "name": string}"#),
     ]
@@ -76,8 +76,12 @@ fn attach(s: &mut Session, v: &Value) -> CmdResult {
     let mut out = state(s);
     if p::bool(v, "update").unwrap_or(false) {
         let mut params = json!({"path": path});
-        if let (Some(d), Some(o)) = (p::str(v, "data"), params.as_object_mut()) {
-            o.insert("data".into(), json!(d));
+        if let Some(o) = params.as_object_mut() {
+            for key in ["data", "password"] {
+                if let Some(x) = p::str(v, key) {
+                    o.insert(key.into(), json!(x));
+                }
+            }
         }
         let r = update_styles(s, &params)?;
         if let Some(o) = out.as_object_mut() {
@@ -93,7 +97,7 @@ fn update_styles(s: &mut Session, v: &Value) -> CmdResult {
     let attached = s.doc.settings.attached_template.clone();
     let path = p::str(v, "path").map(str::to_string).or(attached).ok_or_else(|| CmdError::Params("no template is attached; give `path`".into()))?;
     let base = s.path.clone();
-    let src = load_other(&path, p::str(v, "data"), base.as_deref())?;
+    let src = load_other(&path, p::str(v, "data"), p::str(v, "password"), base.as_deref())?;
     let report = apply_template_styles(&mut s.doc, &src);
     touch_all(s);
     Ok(report)
@@ -111,7 +115,7 @@ fn organizer(s: &mut Session, v: &Value) -> CmdResult {
     let mut out = json!({"document": style_list(&s.doc)});
     if let Some(path) = p::str(v, "path") {
         let base = s.path.clone();
-        let other = load_other(path, p::str(v, "data"), base.as_deref())?;
+        let other = load_other(path, p::str(v, "data"), p::str(v, "password"), base.as_deref())?;
         if let Some(o) = out.as_object_mut() {
             o.insert("file".into(), json!({"path": path, "styles": style_list(&other)}));
         }
@@ -149,7 +153,7 @@ fn copy_from(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("`styles` is empty".into()));
     }
     let base = s.path.clone();
-    let src = load_other(path, p::str(v, "data"), base.as_deref())?;
+    let src = load_other(path, p::str(v, "data"), p::str(v, "password"), base.as_deref())?;
     let mut ids = Vec::new();
     for n in names {
         let st = src.styles.find(n).ok_or_else(|| CmdError::Params(format!("`{path}` has no style `{n}`")))?;
@@ -184,8 +188,9 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// Read another document or template: from `data` (base64 bytes, `name` gives the format) or
-/// from the file `name` names (a path or `file:` URL; relative to `base`'s folder).
-fn load_other(name: &str, data: Option<&str>, base: Option<&Path>) -> Result<Document, CmdError> {
+/// from the file `name` names (a path or `file:` URL; relative to `base`'s folder). `password`
+/// decrypts a protected one; without it the error satisfies [`crate::io::needs_password`].
+fn load_other(name: &str, data: Option<&str>, password: Option<&str>, base: Option<&Path>) -> Result<Document, CmdError> {
     if name.len() > MAX_PATH {
         return Err(CmdError::Params("`path` is too long".into()));
     }
@@ -202,9 +207,9 @@ fn load_other(name: &str, data: Option<&str>, base: Option<&Path>) -> Result<Doc
     match data {
         Some(d) => {
             let bytes = super::insert::base64_decode(d).ok_or_else(|| CmdError::Params("bad base64".into()))?;
-            crate::io::open_bytes(name, &bytes).map_err(CmdError::Failed)
+            crate::io::open_bytes_with(name, &bytes, password).map(|(doc, _)| doc).map_err(CmdError::Failed)
         }
-        None => crate::io::open_path(&file).map_err(CmdError::Failed),
+        None => crate::io::open_path_with(&file, password).map(|(doc, _)| doc).map_err(CmdError::Failed),
     }
 }
 
@@ -539,6 +544,47 @@ mod tests {
         s.path = Some(PathBuf::from("//fileserver/share/Letter.docx"));
         let err = s.run("tools.updateStyles", &json!({"path": "Report.dotx"})).unwrap_err().to_string();
         assert!(err.contains("not a local file"), "{err}");
+    }
+
+    /// #11787: a password-protected template or document is read with `password`, by path or as
+    /// bytes, and the password stays out of macros, Repeat and the attached template.
+    #[test]
+    fn protected_templates_are_read_with_their_password() {
+        use crate::io::{needs_password, wrong_password};
+        let path = save("protected", &template());
+        crate::io::save_path_with(&path, &template(), Some("sesame"), &Default::default()).unwrap();
+        let file = path.to_string_lossy().to_string();
+        let data = crate::cmd::insert::base64_encode(&std::fs::read(&path).unwrap());
+        for source in [json!({"path": file}), json!({"path": "Report.dotx", "data": data})] {
+            for (id, extra) in [
+                ("tools.attachTemplate", json!({"update": true})),
+                ("tools.updateStyles", json!({})),
+                ("styles.organizer", json!({})),
+                ("styles.copyFrom", json!({"styles": ["Callout"]})),
+            ] {
+                let mut s = Session::new(Document::new());
+                s.run("tools.recordMacro", &json!({"name": "Locked"})).unwrap();
+                let mut params = source.clone();
+                params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let before = (s.doc.styles.clone(), s.doc.settings.attached_template.clone());
+                let err = s.run(id, &params).unwrap_err().to_string();
+                assert!(needs_password(&err), "{id}: {err}");
+                params["password"] = json!("open says me");
+                let err = s.run(id, &params).unwrap_err().to_string();
+                assert!(wrong_password(&err), "{id}: {err}");
+                assert_eq!((s.doc.styles.clone(), s.doc.settings.attached_template.clone()), before, "{id} changed the document");
+                params["password"] = json!("sesame");
+                let out = s.run(id, &params).unwrap();
+                if id == "styles.organizer" {
+                    assert!(out["file"]["styles"].as_array().unwrap().iter().any(|x| x["name"] == "Callout"), "{out}");
+                } else {
+                    assert!(s.doc.styles.get("Callout").is_some(), "{id}");
+                }
+                let kept = format!("{:?} {:?} {:?}", s.recording, s.last_command, s.doc.settings.attached_template);
+                assert!(!kept.contains("sesame"), "{id}: {kept}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

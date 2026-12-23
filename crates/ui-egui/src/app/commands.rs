@@ -555,20 +555,24 @@ impl WordApp {
                 file_dialogs::Asked::Busy => Ok(json!({"saved": false})),
             };
         }
-        // Opening a file, or a new document from a template, reads a file that may be protected.
-        let retry = matches!(id, "file.open" | "file.newFromTemplate").then(|| params.clone());
-        let retry_path = retry.clone();
+        // Opening a file or a new document from a template, and reading a template's or another
+        // document's styles, reads a file that may be protected. The Organizer's own read
+        // (`styles.organizer`) asks for itself: a retry here would have nowhere to put the result.
+        let opens = matches!(id, "file.open" | "file.newFromTemplate");
+        let retry = (opens || matches!(id, "tools.attachTemplate" | "tools.updateStyles" | "styles.copyFrom")).then(|| params.clone());
+        let open_params = opens.then(|| params.clone());
         let r = self.execute(id, params);
         if let (Err(e), Some(params)) = (&r, retry)
             && wordcraft_engine::io::needs_password(e)
         {
-            let path = params.get("path").and_then(Value::as_str).unwrap_or("");
-            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+            // `tools.updateStyles` without a `path` reads the attached template.
+            let path = params.get("path").and_then(Value::as_str).or(self.session.doc.settings.attached_template.as_deref()).unwrap_or("");
+            let name = dialogs::prompts::file_label(path);
             dialogs::prompts::open_password(self, &name, id, params);
             return Ok(json!({"pending": "password"}));
         }
         // Whoever asked, a failed open names the file and the cause (#1103).
-        if let (Err(e), Some(params)) = (&r, retry_path) {
+        if let (Err(e), Some(params)) = (&r, open_params) {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("");
             self.report_open_failure(path, e);
         }
