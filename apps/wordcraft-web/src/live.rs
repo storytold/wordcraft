@@ -499,6 +499,8 @@ pub struct Live {
     saved_rev: Option<u64>,
     /// Terminal save results that could not be sent because the socket was down.
     pending_save_results: Vec<Json>,
+    /// A Save was requested before the connection welcomed us; run it on welcome.
+    save_when_ready: bool,
     /// Room and document that started the seed fetch, to reject a stale response.
     fetch_origin: Option<(String, u64)>,
     loaded: bool,
@@ -536,6 +538,7 @@ impl Live {
             transport_unsent: false,
             saved_rev: None,
             pending_save_results: Vec::new(),
+            save_when_ready: false,
             fetch_origin: None,
             loaded: false,
             denied: None,
@@ -1027,6 +1030,9 @@ impl Live {
             self.fetch(s);
         }
         self.welcomed = true;
+        if std::mem::take(&mut self.save_when_ready) {
+            self.save_now();
+        }
         if seeded && self.seeding {
             self.seeding = false;
             if !self.cfg.view
@@ -1303,7 +1309,11 @@ impl Live {
         if self.copied {
             msg["force"] = json!(true);
         }
-        if self.welcomed && self.send_now(&Frame::Control(msg)) {
+        if !self.welcomed {
+            self.save_when_ready = true;
+            return;
+        }
+        if self.send_now(&Frame::Control(msg)) {
             self.save_asked = true;
             self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
         } else {

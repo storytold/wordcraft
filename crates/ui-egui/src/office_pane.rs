@@ -361,6 +361,9 @@ fn event(app: &mut WordApp, key: &str, msg: &Json) -> bool {
             app.office.ready.insert(key.to_string());
             send_calls(app);
         }
+        "navigated" => {
+            app.office.ready.remove(key);
+        }
         "functionDone" => {
             let id = msg.get("call").and_then(Json::as_u64);
             if let Some(i) = app.office.calls.iter().position(|c| Some(c.id) == id && c.key == key) {

@@ -621,21 +621,18 @@ impl Replica {
         let u = std::panic::catch_unwind(|| Update::decode_v1(update))
             .map_err(|_| CollabError::Corrupt("not an update".into()))?
             .map_err(|e| CollabError::Corrupt(e.to_string()))?;
-        // A multi-client update can contain blocks from several producers; validate it against
-        // the current state in a scratch document first so a rejected block cannot leave earlier
-        // blocks integrated in the live Yrs document.
-        if u.state_vector_lower().iter().count() > 1 {
-            let full = self.full_state();
-            let valid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let scratch = Doc::new();
-                let Ok(base) = Update::decode_v1(&full) else { return false };
-                let Ok(incoming) = Update::decode_v1(update) else { return false };
-                let mut txn = scratch.transact_mut();
-                txn.apply_update(base).is_ok() && txn.apply_update(incoming).is_ok()
-            }));
-            if !matches!(valid, Ok(true)) {
-                return Err(CollabError::Corrupt("the update couldn't be applied atomically".into()));
-            }
+        // Validate every update against the current state in a scratch document first so a
+        // rejected block cannot leave earlier blocks integrated in the live Yrs document.
+        let full = self.full_state();
+        let valid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scratch = Doc::new();
+            let Ok(base) = Update::decode_v1(&full) else { return false };
+            let Ok(incoming) = Update::decode_v1(update) else { return false };
+            let mut txn = scratch.transact_mut();
+            txn.apply_update(base).is_ok() && txn.apply_update(incoming).is_ok()
+        }));
+        if !matches!(valid, Ok(true)) {
+            return Err(CollabError::Corrupt("the update couldn't be applied atomically".into()));
         }
         foreign_meta(update)?;
         let mut hasher = DefaultHasher::new();
