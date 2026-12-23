@@ -22,10 +22,15 @@ pub(crate) enum ContextAsk {
 }
 
 /// The spelling suggestions and synonyms the context menu offers for the selection or the word
-/// at the caret. With `clicked` ([`clicked_in_selection`]) the suggestions are for the word there.
+/// at the caret, or with `clicked` ([`clicked_in_selection`]) for the word there.
 pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
     app.canvas.context_issue = app.session.run("review.suggestions", &json!({"pos": clicked})).ok().filter(|v| !v.is_null());
-    app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({})).ok().and_then(|v| v.get("synonyms").cloned());
+    // The thesaurus takes a word, not a place; without one it is the caret's.
+    let word = clicked.as_ref().and_then(|at| {
+        let (a, b) = wordcraft_engine::cmd::review::thesaurus_word(&app.session, at)?;
+        app.session.doc.para_at(&a)?.text.get(a.off..b.off).map(str::to_string)
+    });
+    app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({"word": word})).ok().and_then(|v| v.get("synonyms").cloned());
     app.canvas.context_click = clicked;
 }
 
@@ -212,7 +217,8 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             for w in syn.iter().filter_map(|x| x.as_str()) {
                 if MenuItem::new(w.to_string()).show(ui).ran {
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
-                    if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
+                    let at = app.canvas.context_click.as_ref().unwrap_or(&app.session.sel.focus);
+                    if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session, at) {
                         app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });
                         let _ = app.run("text.insert", json!({"text": w, "raw": true}));
                         refocus_canvas(app, ui);

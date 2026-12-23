@@ -1262,7 +1262,7 @@ fn a_synonym_replaces_the_word_and_keeps_its_quotes() {
         let mut s = s();
         run(&mut s, "text.insert", json!({"text": text, "raw": true}));
         run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": caret}}));
-        let (a, b) = crate::cmd::review::thesaurus_word(&s).unwrap();
+        let (a, b) = crate::cmd::review::thesaurus_word(&s, &s.sel.focus).unwrap();
         s.set_selection(crate::Selection { anchor: a, focus: b });
         run(&mut s, "text.insert", json!({"text": "fine", "raw": true}));
         s.doc.plain_text(StoryRef::Body)
