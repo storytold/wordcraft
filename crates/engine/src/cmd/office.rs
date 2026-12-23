@@ -87,6 +87,9 @@ enum Edit {
     Reset,
     /// A paragraph left the body: ids cannot be reconciled, but the saved selection still moves.
     DeletePara(Path),
+    /// Paragraph count in a container changed by `delta` at `at`; moves saved selections while
+    /// ids are still invalidated by [`Edit::Reset`].
+    Topology(Path, i64),
 }
 
 thread_local! {
@@ -102,6 +105,14 @@ fn note(edit: Edit) {
             e.1.push((at, edit));
         }
     });
+}
+
+/// Records paragraph-count topology movement for saved selections when it changed.
+fn note_topology(s: &Session, before: usize, at: &Path) {
+    let after = paths(s).len();
+    if after != before {
+        note(Edit::Topology(at.clone(), after as i64 - before as i64));
+    }
 }
 
 /// Moves a saved position through `edit`.
@@ -130,11 +141,18 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
 
 /// A path as it is after `edit`, or false when the edit deleted the paragraph it names.
 fn shift_path(path: &mut Path, edit: &Edit) -> bool {
+    if let Edit::Topology(at, delta) = edit {
+        let single = if *delta < 0 { Edit::RemovePara(at.clone()) } else { Edit::InsertPara(at.clone()) };
+        for _ in 0..delta.unsigned_abs() {
+            shift_path(path, &single);
+        }
+        return true;
+    }
     let (at, delta) = match edit {
         Edit::InsertPara(at) => (at, 1i64),
         Edit::RemovePara(at) => (at, -1i64),
         Edit::Reset | Edit::DeletePara(_) => return false,
-        Edit::Text(..) => return true,
+        Edit::Text(..) | Edit::Topology(..) => return true,
     };
     let n = at.0.len();
     if path.0.len() < n || path.0.get(..n - 1) != at.0.get(..n - 1) {
@@ -1148,6 +1166,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         to_owned = r.end.clone();
     }
     let (at, to) = (&at_owned, &to_owned);
+    let paras_before = paths(s).len();
     select(s, at, to)?;
     if at.path != to.path {
         // Replacing across paragraphs can merge their topology: reject ids handed out before it
@@ -1167,6 +1186,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     if text.is_empty() {
         if at != to {
             run(s, "text.delete", json!({}))?;
+            note_topology(s, paras_before, &at.path);
         }
     } else {
         // The paste path skips a field end before inserting: record the edit where the text
@@ -1180,9 +1200,11 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
                 note(Edit::Text(insert_at.path.clone(), insert_at.off, delta));
             }
         }
+        note_topology(s, paras_before, &at.path);
         let end = s.sel.focus.clone();
         return Ok(json!({"id": range_id(&insert_at, &end), "text": text}));
     }
+    note_topology(s, paras_before, &at.path);
     let end = s.sel.focus.clone();
     Ok(json!({"id": range_id(at, &end), "text": text}))
 }
@@ -1256,12 +1278,16 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
     if a != b {
         let same_path = a.path == b.path && b.off > a.off;
         let before_len = same_path.then(|| para_len(s, &a.path)).unwrap_or(0);
+        let paras_before = paths(s).len();
         let body = a.story == StoryRef::Body && b.story == StoryRef::Body;
         on_range(s, a, b, "text.delete", json!({}))?;
         if body {
             // A delete may leave markup (Track Changes) or be a no-op: reject earlier ids and
             // move the saved selection only by the bytes actually removed (#8297).
             note(Edit::Reset);
+            if !same_path {
+                note_topology(s, paras_before, &a.path);
+            }
             if same_path {
                 let removed = before_len.saturating_sub(para_len(s, &a.path));
                 if removed > 0 {
