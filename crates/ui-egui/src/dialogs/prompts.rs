@@ -55,18 +55,29 @@ enum Ask {
     Encrypt,
 }
 
-/// The document a command reads another file's styles into, and that file as it was on disk.
-pub(crate) type Source = (u64, FileSource);
+/// What a command that reads another file's styles was asked about: it runs again, once the
+/// password is given, only if all of this is as it was.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Source {
+    /// The document the styles go into.
+    document: u64,
+    /// The file they come from, as it was on disk.
+    file: FileSource,
+    /// The attachment settings (`attached_template`, `link_styles`) `tools.attachTemplate`
+    /// replaces; `None` for the other commands.
+    replaces: Option<(Option<String>, bool)>,
+}
 
 /// Does `command` read another file's styles into the open document?
 pub(crate) fn reads_styles(command: &str) -> bool {
     matches!(command, "tools.attachTemplate" | "tools.updateStyles" | "styles.copyFrom")
 }
 
-/// The [`Source`] of `then` as it would run now with `params`; `None` for a command that opens a
-/// file, which changes no open document.
+/// The [`Source`] of `then` as it would run now with `params`; `None` for a command that reads no
+/// other file's styles: one that opens a file, or an attach that doesn't `update`.
 pub(crate) fn source_of(app: &WordApp, then: &str, params: &Value) -> Option<Source> {
-    if !reads_styles(then) {
+    let attaches = then == "tools.attachTemplate";
+    if !reads_styles(then) || (attaches && !wordcraft_engine::p::bool(params, "update").unwrap_or(false)) {
         return None;
     }
     // `tools.updateStyles` without a `path` reads the attached template.
@@ -74,7 +85,9 @@ pub(crate) fn source_of(app: &WordApp, then: &str, params: &Value) -> Option<Sou
     let path = params.get("path").and_then(Value::as_str).or(attached).unwrap_or("");
     // With the bytes given (`data`), no file is read.
     let file = if params.get("data").is_some_and(Value::is_string) { None } else { file_source(app, path) };
-    Some((app.session.document_id(), file))
+    let settings = &app.session.doc.settings;
+    let replaces = attaches.then(|| (settings.attached_template.clone(), settings.link_styles));
+    Some(Source { document: app.session.document_id(), file, replaces })
 }
 
 /// What a finished password prompt hands back: the typed password and what it was for.
@@ -168,29 +181,30 @@ fn wrong_password_message() -> String {
 }
 
 /// Ends a prompt whose template or document is no longer the one it asked for.
-fn refuse_changed_source(app: &mut WordApp) -> Settle {
+fn refuse_changed_source(app: &mut WordApp) {
     app.status(tl!("The template or document changed while the password was being asked for, so nothing was changed. Try again."));
-    Settle::Done
 }
 
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(result) = app.dialog_host.take_by_id::<PasswordPrompt>(id) else {
         return Settle::Keep;
     };
-    let DialogResult::Ok(PasswordReply { secret, ask, roots }) = result else {
-        return Settle::Done;
-    };
-    file_access::confine(roots.as_ref(), || answer_password(app, secret, ask))
+    if let DialogResult::Ok(PasswordReply { secret, ask, roots }) = result {
+        file_access::confine(roots.as_ref(), || answer_password(app, secret, ask));
+    }
+    // A prompt opened again after a wrong password, or over this one (whose result is then a
+    // Cancel), has the same id and so shares its hooks: keep them while one is open, or
+    // `host::settle` drops them and its answer is never taken.
+    if app.dialog_host.get_mut_by_id::<PasswordPrompt>(id).is_some() { Settle::Keep } else { Settle::Done }
 }
 
 /// Does what the prompt asked `ask`'s password for.
-fn answer_password(app: &mut WordApp, secret: Secret, ask: Ask) -> Settle {
-    // A reopened prompt has the same id, so its hooks take this entry's place: keep the entry, or
-    // `host::settle` drops both and the next answer is never taken.
+fn answer_password(app: &mut WordApp, secret: Secret, ask: Ask) {
     match ask {
         Ask::Open { name, then, params, source } => {
             if source_of(app, &then, &params) != source {
-                return refuse_changed_source(app);
+                refuse_changed_source(app);
+                return;
             }
             let mut p = params.clone();
             if let Some(o) = p.as_object_mut() {
@@ -202,7 +216,6 @@ fn answer_password(app: &mut WordApp, secret: Secret, ask: Ask) -> Settle {
                 Ok(_) => app.ui.backstage = false,
                 Err(e) if wordcraft_engine::io::wrong_password(&e) => {
                     open_prompt(app, None, Ask::Open { name, then, params, source }, Some(wrong_password_message()));
-                    return Settle::Keep;
                 }
                 // Another password won't help. `execute` put the error on the status bar; a
                 // failed open also names the file (#1103), where Backstage doesn't hide it.
@@ -217,14 +230,14 @@ fn answer_password(app: &mut WordApp, secret: Secret, ask: Ask) -> Settle {
         }
         Ask::Organizer { organizer, path, source } => {
             if file_source(app, &path) != source {
-                return refuse_changed_source(app);
+                refuse_changed_source(app);
+                return;
             }
             let password = Password::new(secret.expose());
             if let Err(e) = load_protected(app, organizer, &path, source.clone(), password)
                 && wordcraft_engine::io::wrong_password(&e)
             {
                 open_prompt(app, Some(organizer), Ask::Organizer { organizer, path, source }, Some(wrong_password_message()));
-                return Settle::Keep;
             }
         }
         Ask::Encrypt => {
@@ -238,12 +251,10 @@ fn answer_password(app: &mut WordApp, secret: Secret, ask: Ask) -> Settle {
                 }),
                 Err(e) => {
                     open_prompt(app, None, Ask::Encrypt, Some(e));
-                    return Settle::Keep;
                 }
             }
         }
     }
-    Settle::Done
 }
 
 /// Asks whether to discard recovery copy `id` of the document called `name`.

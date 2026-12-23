@@ -24,6 +24,7 @@ use egui::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::templates::local_path;
+use wordcraft_engine::file_access::check_read;
 use wordcraft_engine::io::{FileStamp, Password, file_stamp, needs_password, wrong_password};
 
 use super::host::{Asks, DialogHooks, Filed, Settle, WordForm, open_form, open_with};
@@ -205,7 +206,8 @@ pub(crate) type FileSource = Option<(PathBuf, Option<FileStamp>)>;
 /// The local file `path` names from this document, as it is on disk now.
 pub(super) fn file_source(app: &WordApp, path: &str) -> FileSource {
     local_path(path, app.session.path.as_deref()).map(|file| {
-        let stamp = file_stamp(&file);
+        // Not even a look at a file the engine wouldn't read (an agent's folders).
+        let stamp = check_read(&file.to_string_lossy()).ok().and_then(|()| file_stamp(&file));
         (file, stamp)
     })
 }
@@ -690,6 +692,92 @@ mod tests {
         assert!(h.state().dialog_host.is_empty());
         assert!(h.state().session.doc.styles.get("Elsewhere").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: an attach waiting for its password doesn't undo settings made meanwhile.
+    #[test]
+    fn a_waiting_attach_keeps_newer_settings() {
+        let (dir, p) = protected_template("waiting");
+        let mut h = app();
+        let meanwhile = [("tools.attachTemplate", json!({"path": "Newer.dotx"})), ("tools.linkStyles", json!({"value": true}))];
+        for (command, params) in meanwhile {
+            h.state_mut().run("tools.attachTemplate", json!({"path": p, "update": true})).unwrap();
+            h.run_steps(4);
+            h.state_mut().execute(command, params).unwrap();
+            let settings = |h: &Harness<'_, WordApp>| {
+                let s = &h.state().session.doc.settings;
+                (s.attached_template.clone(), s.link_styles)
+            };
+            let newer = settings(&h);
+            answer(&mut h, "sesame");
+            assert!(h.state().dialog_host.is_empty(), "{command}");
+            assert_eq!(settings(&h), newer, "{command}");
+            assert!(h.state().session.doc.styles.get("Memo").is_none(), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: a prompt opened over another one is the one that gets answered.
+    #[test]
+    fn a_prompt_that_replaces_another_is_answered() {
+        let (dir, first) = protected_template("replaced");
+        let (second_dir, second) = protected_template("replacing");
+        let attach = |path: &str| json!({"path": path, "update": true});
+
+        let mut h = app();
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        h.state_mut().run("tools.attachTemplate", attach(&second)).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.doc.settings.attached_template.as_deref(), Some(second.as_str()));
+
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        let id = open_organizer(h.state_mut(), &second, None);
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(asked(&h).is_none());
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(org.other.iter().any(|(n, _)| n == "Memo"), "{:?}", org.other);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+
+        // The document's own password prompt has another id, both ways round.
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        h.state_mut().execute("ui.dialog", json!({"name": "encryptPassword"})).unwrap();
+        h.run_steps(4);
+        // Two empty entries, accepted, remove the password.
+        answer(&mut h, "");
+        assert!(h.state().dialog_host.is_empty());
+        let status = format!("{:?}", h.state().status_message().expect("a status").text);
+        assert!(status.contains("removed"), "{status}");
+        h.state_mut().execute("ui.dialog", json!({"name": "encryptPassword"})).unwrap();
+        h.run_steps(4);
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.doc.settings.attached_template.as_deref(), Some(first.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&second_dir);
+    }
+
+    /// #11787: no look at a file outside an agent's folders, which the engine wouldn't read.
+    #[test]
+    fn a_file_outside_the_folders_is_not_stamped() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, inside) = protected_template("stamped");
+        let (outside_dir, outside) = protected_template("unstamped");
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+        let h = app();
+        let stamped = |path: &str| confine(roots.as_ref(), || file_source(h.state(), path)).and_then(|(_, stamp)| stamp).is_some();
+        assert!(stamped(&inside));
+        assert!(!stamped(&outside));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
     /// #11787: a prompt opened in an agent's folders keeps them for its answer, and only a
