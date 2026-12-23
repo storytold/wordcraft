@@ -133,7 +133,9 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
     }
     // A document saved by automation may live in a write-only output root.
     let path = source.to_string_lossy();
-    crate::file_access::check_read(&path).or_else(|_| crate::file_access::check_write(&path))?;
+    if !crate::file_access::source_identity_available(&path)? {
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -141,7 +143,13 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
             return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()));
         }
     }
-    Ok(canonical(source).is_some_and(|resolved| canonical(output).as_ref() == Some(&resolved)))
+    // Both paths were authorized above. canonical() would require read authority again.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(std::fs::canonicalize(source).is_ok_and(|resolved| std::fs::canonicalize(output).ok().as_ref() == Some(&resolved)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    Ok(false)
 }
 
 /// The canonical form of `path` (symbolic links and `.`/`..` resolved), for telling whether two
