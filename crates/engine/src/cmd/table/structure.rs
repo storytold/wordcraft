@@ -126,8 +126,8 @@ pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
     for g in cols.iter().rev() {
         t.delete_col(*g);
     }
-    // Rows left without cells are dropped; if that was every row, no table is left.
-    if t.rows.is_empty() {
+    // Rows emptied here are dropped; if no cell is left, no table is.
+    if t.rows.iter().all(|r| r.cells.is_empty()) {
         return del_table(s, &Value::Null);
     }
     fix_caret(s, &tp, r, c.saturating_sub(1))

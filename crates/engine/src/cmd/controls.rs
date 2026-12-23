@@ -76,6 +76,11 @@ fn locked(s: &mut Session, msg: &str) -> CmdError {
 const CANT_DELETE: &str = "This content control can't be deleted.";
 const CANT_EDIT: &str = "The contents of this content control can't be edited.";
 
+/// Refuse a command that would delete a control locked against deletion.
+pub(in crate::cmd) fn cant_delete(s: &mut Session) -> CmdError {
+    locked(s, CANT_DELETE)
+}
+
 /// A string param, trimmed to what a control keeps.
 fn short(v: &Value, k: &str) -> Option<String> {
     p::str(v, k).map(|t| t.chars().filter(|c| !c.is_control() && *c != OBJ).take(MAX_CONTROL_TEXT).collect())

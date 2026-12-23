@@ -93,6 +93,29 @@ fn resize_span(span: &mut u32, width: &mut Option<f32>, grid: &[f32], start: usi
     }
 }
 
+/// Pass the content controls of the siblings that go (`true`), rows of a table or cells of a row
+/// in order, to those that stay: one reaching past a going sibling then opens before the next kept
+/// one or closes after the last, and one only around going siblings goes with them.
+fn pass_on_controls<'a>(wraps: impl Iterator<Item = (bool, &'a mut ControlWrap)>) {
+    let mut pending: Vec<ContentControl> = Vec::new();
+    let mut last: Option<&mut ControlWrap> = None;
+    for (goes, wrap) in wraps {
+        if goes {
+            pending.append(&mut wrap.open);
+            let close = usize::try_from(std::mem::take(&mut wrap.close)).unwrap_or(usize::MAX);
+            let paired = close.min(pending.len());
+            pending.truncate(pending.len() - paired);
+            if let Some(last) = last.as_deref_mut() {
+                last.close = last.close.saturating_add(u32::try_from(close - paired).unwrap_or(u32::MAX));
+            }
+        } else {
+            let own = std::mem::replace(&mut wrap.open, std::mem::take(&mut pending));
+            wrap.open.extend(own);
+            last = Some(wrap);
+        }
+    }
+}
+
 impl Table {
     /// Grid columns `lo..hi` that [`Table::slice`] copies for `rows`/`cols` (widened over merged cells),
     /// and whether any cell touches them (Cut clears the same cells it copies).
@@ -394,18 +417,22 @@ impl Table {
         if g < self.grid.len() {
             self.grid.remove(g);
         }
+        // Rows this deletion empties go; a row that had no cells before stays.
+        let had_cells: Vec<bool> = self.rows.iter().map(|r| !r.cells.is_empty()).collect();
         'rows: for row in &mut self.rows {
             let mut x = row.first_grid();
             if g < x {
                 resize_span(&mut row.props.grid_before, &mut row.props.w_before, &self.grid, 0, x - 1);
                 continue;
             }
-            for (i, c) in row.cells.iter_mut().enumerate() {
+            for i in 0..row.cells.len() {
+                let Some(c) = row.cells.get_mut(i) else { break };
                 let span = c.span();
                 if g < x + span {
                     if span > 1 {
                         resize_span(&mut c.props.span, &mut c.props.width, &self.grid, x, span - 1);
                     } else {
+                        pass_on_controls(row.cells.iter_mut().enumerate().map(|(k, c)| (k == i, &mut c.controls)));
                         row.cells.remove(i);
                     }
                     continue 'rows;
@@ -417,7 +444,8 @@ impl Table {
                 resize_span(&mut row.props.grid_after, &mut row.props.w_after, &self.grid, x, after - 1);
             }
         }
-        self.rows.retain(|r| !r.cells.is_empty());
+        let mut had_cells = had_cells.into_iter();
+        self.rows.retain(|r| had_cells.next() != Some(true) || !r.cells.is_empty());
     }
 
     /// Merge cells `c0..=c1` of row `r` horizontally (content is concatenated).
@@ -755,26 +783,14 @@ impl Table {
                 }
             }
         }
-        // Rows go before `delete_col`, which would drop an emptied row with its controls. Those
-        // open across a removed row pass to the rows that stay.
-        let mut pending: Vec<ContentControl> = Vec::new();
-        let mut kept_rows: Vec<Row> = Vec::with_capacity(self.rows.len());
-        for mut row in std::mem::take(&mut self.rows) {
-            if row.cells.iter().all(&rejected) {
-                pending.append(&mut row.controls.open);
-                let close = usize::try_from(row.controls.close).unwrap_or(usize::MAX);
-                let paired = close.min(pending.len());
-                pending.truncate(pending.len() - paired);
-                if let Some(last) = kept_rows.last_mut() {
-                    last.controls.close = last.controls.close.saturating_add(u32::try_from(close - paired).unwrap_or(u32::MAX));
-                }
-            } else {
-                let own = std::mem::replace(&mut row.controls.open, std::mem::take(&mut pending));
-                row.controls.open.extend(own);
-                kept_rows.push(row);
-            }
+        // Rows and cells pass their content controls on before any go: `delete_col`, the trimming
+        // and the blanking below drop them. A row without cells has none rejected, and stays.
+        let row_goes = |row: &Row| !row.cells.is_empty() && row.cells.iter().all(&rejected);
+        pass_on_controls(self.rows.iter_mut().map(|row| (row_goes(row), &mut row.controls)));
+        self.rows.retain(|row| !row_goes(row));
+        for row in &mut self.rows {
+            pass_on_controls(row.cells.iter_mut().map(|c| (rejected(c), &mut c.controls)));
         }
-        self.rows = kept_rows;
         let mut narrowed = false;
         for g in (0..cols).rev() {
             if goes.get(g) == Some(&true) && self.cols() > 1 {
@@ -1178,5 +1194,63 @@ mod tests {
         t.remove_inserted_cells(|c| c.props.ins.is_some());
         let wraps: Vec<(Vec<Option<i64>>, u32)> = t.rows.iter().map(|r| (r.controls.open.iter().map(|c| c.id).collect(), r.controls.close)).collect();
         assert_eq!(wraps, [(vec![Some(1)], 1), (vec![Some(3)], 1)]);
+    }
+
+    /// #11732: a content control reaching past a cell that goes (rejected, or deleted with its
+    /// column) stays around the cells left; one only around that cell goes with it.
+    #[test]
+    fn cells_that_go_pass_their_controls_on() {
+        type Wraps<'a> = &'a [(&'a [i64], u32)];
+        // The second row's cells as (controls opening, closes), the one that goes, whether by
+        // Delete Columns, and what is left. The first row keeps every column.
+        let cases: [(Wraps, usize, bool, Wraps); 5] = [
+            (&[(&[1], 0), (&[], 1), (&[], 0)], 0, false, &[(&[1], 1), (&[], 0)]),
+            (&[(&[], 0), (&[1], 0), (&[], 1)], 2, false, &[(&[], 0), (&[1], 1)]),
+            (&[(&[1], 0), (&[], 1), (&[], 0)], 1, false, &[(&[1], 1), (&[], 0), (&[], 0)]),
+            (&[(&[], 0), (&[1], 1), (&[], 0)], 1, false, &[(&[], 0), (&[], 0), (&[], 0)]),
+            (&[(&[1], 0), (&[], 1), (&[], 0)], 0, true, &[(&[1], 1), (&[], 0)]),
+        ];
+        for (cells, gone, delete, left) in cases {
+            let mut t = Table::new(2, 3, 100.0);
+            for (cell, (open, close)) in t.rows[1].cells.iter_mut().zip(cells) {
+                let open = open.iter().map(|&id| ContentControl { id: Some(id), ..Default::default() }).collect();
+                cell.controls = ControlWrap { open, close: *close };
+            }
+            if delete {
+                t.delete_col(gone);
+            } else {
+                t.rows[1].cells[gone].props.ins = Some(0);
+                t.remove_inserted_cells(|c| c.props.ins.is_some());
+            }
+            let got: Vec<(Vec<i64>, u32)> =
+                t.rows[1].cells.iter().map(|c| (c.controls.open.iter().filter_map(|c| c.id).collect(), c.controls.close)).collect();
+            let want: Vec<(Vec<i64>, u32)> = left.iter().map(|&(open, close)| (open.to_vec(), close)).collect();
+            assert_eq!(got, want, "{cells:?}, cell {gone}, delete {delete}");
+        }
+    }
+
+    /// #11732: a row without cells stays, with its control and gap, when rows are rejected or a
+    /// column is deleted; a row that this empties goes.
+    #[test]
+    fn a_row_without_cells_outlives_the_rows_that_empty() {
+        for delete in [false, true] {
+            let mut t = Table::new(3, 2, 100.0);
+            t.rows[1].cells.clear();
+            t.rows[1].props.grid_before = 2;
+            t.rows[1].controls = ControlWrap { open: vec![ContentControl::default()], close: 1 };
+            let bare = t.rows[1].controls.clone();
+            t.rows[2].cells.truncate(1);
+            t.rows[2].props.grid_after = 1;
+            if delete {
+                t.delete_col(0);
+            } else {
+                t.rows[2].cells[0].props.ins = Some(0);
+                t.remove_inserted_cells(|c| c.props.ins.is_some());
+            }
+            assert_eq!(t.rows.len(), 2, "delete {delete}");
+            let row = &t.rows[1];
+            assert!(row.cells.is_empty() && row.controls == bare, "delete {delete}");
+            assert_eq!(row.first_grid(), t.cols(), "delete {delete}");
+        }
     }
 }

@@ -1117,3 +1117,79 @@ fn a_cell_rectangle_resolves_every_selected_insertion() {
         assert!(tracked(&s), "{command}");
     }
 }
+
+/// [`table_session`] with a tracked column between its two, holding a content control in the lower
+/// cell, around the cell (`wrap`) or around text in it, locked against deletion or not.
+fn pending_column(locked: bool, wrap: bool) -> Session {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.insertColumnRight", json!({}));
+    let lock = wordcraft_doc::ControlLock::from_flags(locked, false);
+    if wrap {
+        let control = wordcraft_doc::ContentControl { lock, ..Default::default() };
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        t.rows[1].cells[1].controls = wordcraft_doc::ControlWrap { open: vec![control], close: 1 };
+    } else {
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "text.insert", json!({"text": "X"}));
+        let at = |off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 1, 1, 0]), off };
+        s.sel = Selection { anchor: at(0), focus: at(1) };
+        run(&mut s, "developer.richText", json!({"tag": "ctl"}));
+        run(&mut s, "developer.properties", json!({"control": "ctl", "lockDelete": locked}));
+    }
+    caret_in(&mut s, 0, 1, 0);
+    s
+}
+
+fn refused(s: &mut Session, command: &str, how: &str) {
+    let before = s.doc.clone();
+    assert!(s.run(command, &json!({})).is_err(), "{how}: {command} deleted a locked control");
+    assert_eq!(s.doc, before, "{how}: {command} changed the document");
+    assert!(s.status.contains("can't be deleted"), "{how}: {}", s.status);
+}
+
+/// #11732: rejecting a tracked column refuses, like deleting a table, to take a control locked
+/// against deletion with it, from any cell of the column; accepting it does not.
+#[test]
+fn rejecting_a_column_refuses_a_control_locked_against_deletion() {
+    for wrap in [false, true] {
+        for how in ["caret", "navigate", "cell", "all"] {
+            let mut s = pending_column(true, wrap);
+            let command = if how == "all" { "review.rejectAll" } else { "review.reject" };
+            if how == "navigate" {
+                // Tracked text where the column's change sits: only the kept target tells a
+                // second Reject which of the two is meant.
+                run(&mut s, "text.insert", json!({"text": "t"}));
+                caret_in(&mut s, 0, 0, 0);
+                run(&mut s, "review.nextChange", json!({}));
+                refused(&mut s, "review.rejectAndNext", how);
+                refused(&mut s, command, how);
+            } else if how == "cell" {
+                crate::cmd::table::select_range(&mut s, StoryRef::Body, &wordcraft_doc::Path(vec![0]), (0, 1), (0, 1)).unwrap();
+            }
+            refused(&mut s, command, how);
+            run(&mut s, "review.acceptAll", json!({}));
+            assert_eq!(table(&s).unwrap().grid.len(), 3, "{how}");
+
+            let mut s = pending_column(false, wrap);
+            run(&mut s, "review.rejectAll", json!({}));
+            assert_eq!(table(&s).unwrap().grid.len(), 2, "{how}");
+        }
+    }
+}
+
+/// #11732: Reject All checks the headers' tables too.
+#[test]
+fn reject_all_refuses_a_locked_control_in_a_header_column() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.editHeader", json!({"page": 0}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.insertColumnRight", json!({}));
+    let (tp, r, c) = s.sel.focus.path.cell().unwrap();
+    let lock = wordcraft_doc::ControlLock::from_flags(true, false);
+    let control = wordcraft_doc::ContentControl { lock, ..Default::default() };
+    let t = s.doc.table_mut(s.sel.focus.story, &tp).unwrap();
+    t.rows[r].cells[c].controls = wordcraft_doc::ControlWrap { open: vec![control], close: 1 };
+    refused(&mut s, "review.rejectAll", "header");
+}

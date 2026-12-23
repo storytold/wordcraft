@@ -541,7 +541,7 @@ pub fn resolve_cell_inserts(blocks: &mut Blocks, accept: bool, pick: &dyn Fn(u32
             if t.remove_inserted_cells(picked) {
                 crate::cmd::table::keep_width(t, width);
             }
-            if t.rows.is_empty() {
+            if t.rows.iter().all(|r| r.cells.is_empty()) {
                 gone.push(i);
             }
         }

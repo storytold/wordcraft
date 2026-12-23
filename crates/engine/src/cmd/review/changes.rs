@@ -177,6 +177,39 @@ fn resolve_picked(s: &mut Session, story: StoryRef, accept: bool) {
     }
 }
 
+/// Whether rejecting the cell insertions `pick` matches in `blocks` would delete a content control
+/// locked against deletion, wherever in the columns that go it is. Tried on a copy.
+fn loses_locked_control(blocks: &wordcraft_doc::Blocks, pick: &dyn Fn(u32) -> bool) -> bool {
+    let locked = |blocks: &wordcraft_doc::Blocks| {
+        let mut n = 0usize;
+        wordcraft_doc::control::walk_controls(blocks, &mut |c| n += usize::from(!c.lock.can_delete()));
+        n
+    };
+    if !blocks.iter().any(|b| fmt_revisions::has_cell_inserts(b, pick, 0)) {
+        return false;
+    }
+    let before = locked(blocks);
+    if before == 0 {
+        return false;
+    }
+    let mut after = blocks.clone();
+    fmt_revisions::resolve_cell_inserts(&mut after, false, pick, 0);
+    locked(&after) < before
+}
+
+/// Refuse, as deleting a table does, to reject the cell insertions [`pick_inserted`] marked in
+/// `story` when a locked control would go with them.
+fn check_reject_picked(s: &mut Session, story: StoryRef) -> Result<(), CmdError> {
+    let blocks = match story {
+        StoryRef::Body => Some(&s.doc.body),
+        StoryRef::Part(k) => s.doc.parts.get(&k).map(|p| &p.blocks),
+    };
+    if blocks.is_some_and(|b| loses_locked_control(b, &|rev| rev == PICKED)) {
+        return Err(crate::cmd::controls::cant_delete(s));
+    }
+    Ok(())
+}
+
 /// Accept or reject every style-definition change when the whole body is selected. A text range
 /// that merely begins at the document start must not resolve unrelated style revisions.
 fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result<bool, CmdError> {
@@ -271,6 +304,9 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
     }
     if matches!(scope, Scope::Insert(_)) {
         pick_inserted(s, story, path)?;
+        if !accept {
+            check_reject_picked(s, story)?;
+        }
         resolve_picked(s, story, accept);
         // The selected cell may have gone.
         s.clamp_selection();
@@ -439,6 +475,18 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let resolution = if accept { Resolution::AcceptAll } else { Resolution::Reject };
+    // Checked before anything is resolved: tracked text may hold the control.
+    if !accept {
+        let separators = [&s.doc.footnote_separators, &s.doc.endnote_separators]
+            .into_iter()
+            .flat_map(|x| [&x.separator, &x.continuation_separator, &x.continuation_notice])
+            .flatten();
+        let lists = std::iter::once(&s.doc.body).chain(s.doc.parts.values().map(|p| &p.blocks));
+        let loses = lists.chain(separators).any(|blocks| loses_locked_control(blocks, &|_| true));
+        if loses {
+            return Err(crate::cmd::controls::cant_delete(s));
+        }
+    }
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, resolution));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
@@ -1074,7 +1122,9 @@ pub(super) fn resolve_all_then(s: &mut Session, v: &Value, accept: bool) -> CmdR
 
 /// Accept or Reject at the selection; with `next`, the next change is selected afterwards.
 pub(super) fn resolve_sel_then(s: &mut Session, v: &Value, accept: bool) -> CmdResult {
-    resolve_sel(s, accept, p::bool(v, "next") == Some(true))
+    // A refused command keeps the navigated change, so that asking again means the same one.
+    let target = s.review_target.clone();
+    resolve_sel(s, accept, p::bool(v, "next") == Some(true)).inspect_err(|_| s.review_target = target)
 }
 
 /// The span of the tracked change around `off` in `p`: its run, joined across the comment anchors
@@ -1163,6 +1213,9 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             None => {
                 let changed = resolve_cell(s, a.story, &a.path, accept)?;
                 if pick_inserted(s, a.story, &a.path)? {
+                    if !accept {
+                        check_reject_picked(s, a.story)?;
+                    }
                     resolve_picked(s, a.story, accept);
                     s.clamp_selection();
                     return if next { select_next_unresolved(s) } else { sel_result(s) };
@@ -1211,6 +1264,9 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         for path in paths.iter().filter(|path| reaches_end || **path != b.path) {
             pick_inserted(s, a.story, path)?;
         }
+    }
+    if !accept {
+        check_reject_picked(s, a.story)?;
     }
     for path in paths.into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);

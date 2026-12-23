@@ -299,6 +299,8 @@ pub(super) fn fix_caret(s: &mut Session, tp: &Path, r: usize, c: usize) -> CmdRe
         return sel_result(s);
     };
     let r = r.min(t.rows.len().saturating_sub(1));
+    // A row without cells can't hold the caret: the next one with cells does, else the one above.
+    let r = (r..t.rows.len()).chain((0..r).rev()).find(|&i| t.rows.get(i).is_some_and(|x| !x.cells.is_empty())).unwrap_or(r);
     let c = c.min(t.rows.get(r).map(|x| x.cells.len().saturating_sub(1)).unwrap_or(0));
     let mut path = tp.0.clone();
     path.extend([r as u32, c as u32, 0]);
