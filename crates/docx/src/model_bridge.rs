@@ -607,10 +607,14 @@ fn keep_modelled_part(
     content_type: &str,
     relationship: &str,
 ) -> Result<(), DocxError> {
-    let relationships = document.passthrough.get(crate::custom_ui::UNMODELLED_ROOTS).map(|v| String::from_utf8_lossy(v).lines().count()).unwrap_or(0);
-    if relationships >= 2048 {
+    let relationships = document
+        .passthrough
+        .get(crate::custom_ui::UNMODELLED_ROOTS)
+        .map(|v| String::from_utf8_lossy(v).lines().filter(|line| line.starts_with("P\t")).count())
+        .unwrap_or(0);
+    if relationships >= 1024 {
         return Err(DocxError::Xml(format!(
-            "the writer would omit {part}: the root-relationship manifest already has {relationships} lines (limit 2048)"
+            "the writer would omit {part}: the root-relationship manifest already has {relationships} package relationships (limit 1024)"
         )));
     }
     document.passthrough.insert(part.to_string(), Arc::new(bytes));

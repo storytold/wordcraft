@@ -262,7 +262,7 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     }
     // Swap it in for an earlier install of the same plugin.
     let target = root.join(&manifest.id);
-    let old = root.join(format!(".replaced-{}-{}", manifest.id, std::process::id()));
+    let old = backup_path(root, &manifest.id).unwrap_or_else(|| root.join(format!(".replaced-{}-{}", manifest.id, std::process::id())));
     let discard = root.join(format!(".discard-{}-{}", manifest.id, std::process::id()));
     if target.exists() {
         let existing = std::fs::read_to_string(target.join("plugin.json")).ok().and_then(|t| Manifest::parse(&t).ok());
@@ -293,6 +293,16 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     // The version it replaces stays beside it until the new one loads: `settle_update` clears it
     // when the load worked and puts it back when it did not (#8297).
     Ok(target)
+}
+
+/// The `.replaced-<id>-<pid>` backup for `id`, matching the complete plugin id and any process.
+fn backup_path(root: &Path, id: &str) -> Option<PathBuf> {
+    let prefix = format!(".replaced-{id}-");
+    std::fs::read_dir(root).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.strip_prefix(&prefix).filter(|pid| !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit())).map(|_| e.path())
+    })
 }
 
 /// Settles the copy an update replaced: after a successful load remove it, after a failed one

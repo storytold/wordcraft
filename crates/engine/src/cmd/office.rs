@@ -90,6 +90,8 @@ enum Edit {
     /// Paragraph count in a container changed by `delta` at `at`; moves saved selections while
     /// ids are still invalidated by [`Edit::Reset`].
     Topology(Path, i64),
+    /// Paragraph `from` merged into `at`; positions in `from` move to `at` with offsets translated.
+    Merge { at: Path, at_start: usize, at_after: usize, from: Path, from_off: usize },
 }
 
 thread_local! {
@@ -120,6 +122,13 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
     if pos.story != StoryRef::Body {
         return;
     }
+    if let Edit::Merge { at, at_start, at_after, from, from_off } = edit
+        && pos.story == StoryRef::Body
+        && pos.path == *from
+    {
+        pos.path = at.clone();
+        pos.off = if pos.off < *from_off { *at_start } else { *at_after + (pos.off - *from_off) };
+    }
     if let Edit::Text(path, off, delta) = edit
         && path == &pos.path
     {
@@ -141,6 +150,12 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
 
 /// A path as it is after `edit`, or false when the edit deleted the paragraph it names.
 fn shift_path(path: &mut Path, edit: &Edit) -> bool {
+    if let Edit::Merge { at, from, .. } = edit {
+        if path == from {
+            *path = at.clone();
+        }
+        return true;
+    }
     if let Edit::Topology(at, delta) = edit {
         let single = if *delta < 0 { Edit::RemovePara(at.clone()) } else { Edit::InsertPara(at.clone()) };
         for _ in 0..delta.unsigned_abs() {
@@ -152,7 +167,7 @@ fn shift_path(path: &mut Path, edit: &Edit) -> bool {
         Edit::InsertPara(at) => (at, 1i64),
         Edit::RemovePara(at) => (at, -1i64),
         Edit::Reset | Edit::DeletePara(_) => return false,
-        Edit::Text(..) | Edit::Topology(..) => return true,
+        Edit::Text(..) | Edit::Topology(..) | Edit::Merge { .. } => return true,
     };
     let n = at.0.len();
     if path.0.len() < n || path.0.get(..n - 1) != at.0.get(..n - 1) {
@@ -1176,6 +1191,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         // Replacing across paragraphs can merge their topology: reject ids handed out before it
         // instead of letting a later reference name the wrong paragraph (#8297).
         note(Edit::Reset);
+        note(Edit::Merge { at: at.path.clone(), at_start: at.off, at_after: at.off + text.len(), from: to.path.clone(), from_off: to.off });
         log::debug!("office.sync: a cross-paragraph insert; earlier ids in this sync name nothing");
     } else if to.off > at.off {
         if s.doc.settings.track_changes || !text.is_empty() {
@@ -1289,6 +1305,7 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
             // move the saved selection only by the bytes actually removed (#8297).
             note(Edit::Reset);
             if !same_path {
+                note(Edit::Merge { at: a.path.clone(), at_start: a.off, at_after: a.off, from: b.path.clone(), from_off: b.off });
                 note_topology(s, paras_before, &a.path);
             }
             if same_path {
