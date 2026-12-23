@@ -632,6 +632,14 @@ fn leave(s: &mut Session, prm: &Json) -> CmdResult {
 /// Leaves the room: tells the transport (unless it asked), keeps the document as it is.
 fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
     let Some(mut r) = s.collab.room.take() else { return };
+    // Accepted remote changes still waiting for refresh must reach the document before the
+    // room is discarded (for example an update followed by collab/leave in one poll).
+    if s.document_id() == r.document && r.refused.is_none() && r.replica.has_changes() {
+        let doc = s.doc.clone();
+        if let Ok(Ok(Some(out))) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.replica.refresh(&doc))) {
+            apply_refreshed(s, &mut r, out, false);
+        }
+    }
     // The last change goes first, unless another document replaced the room's.
     if s.document_id() == r.document {
         flush(s, &mut r, false);

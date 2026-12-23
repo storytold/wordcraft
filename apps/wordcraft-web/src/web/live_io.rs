@@ -77,17 +77,24 @@ impl Socket {
 pub struct LiveIo {
     pub events: Events,
     socket: Option<Socket>,
+    /// A document update was sent while the WebSocket still had buffered bytes.
+    buffered_document: bool,
 }
 
 impl LiveIo {
     pub fn new(events: Events) -> LiveIo {
-        LiveIo { events, socket: None }
+        LiveIo { events, socket: None, buffered_document: false }
     }
 
     /// The browser still holds bytes it hasn't transmitted (`bufferedAmount`): `send` only
     /// queues them.
     pub fn buffered(&self) -> bool {
         self.socket.as_ref().is_some_and(|s| s.ws.buffered_amount() > 0)
+    }
+
+    /// Whether browser-buffered bytes include a document update (not only awareness/control).
+    pub fn buffered_document(&self) -> bool {
+        self.buffered() && self.buffered_document
     }
 
     /// Carries out `actions`, in order.
@@ -106,7 +113,14 @@ impl LiveIo {
                         },
                         _ => false,
                     };
-                    if !sent {
+                    if sent {
+                        let buffered = self.socket.as_ref().is_some_and(|s| s.ws.buffered_amount() > 0);
+                        if !buffered {
+                            self.buffered_document = false;
+                        } else if matches!(wordcraft_web::live::Frame::decode(&bytes), Some(wordcraft_web::live::Frame::Update(_))) {
+                            self.buffered_document = true;
+                        }
+                    } else {
                         // Back to the session: it goes out on the next connection.
                         self.events.push(Event::Unsent(bytes));
                     }

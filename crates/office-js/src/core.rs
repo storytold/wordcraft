@@ -386,6 +386,13 @@ impl Ctx {
                 break;
             }
         }
+        if !held_old.is_empty() {
+            // Do not dispatch a partial batch and report success while dependencies keep other
+            // queued actions retained; wait until the next sync can emit a complete batch.
+            for i in 0..queue.len() {
+                held_old.insert(i);
+            }
+        }
         let mut ready = Vec::new();
         let mut held = Vec::new();
         let mut map = HashMap::new();

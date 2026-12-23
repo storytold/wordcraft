@@ -337,7 +337,7 @@ impl LiveShell {
             .iter()
             .any(|e| matches!(e, Event::Unsent(b) if matches!(wordcraft_web::live::Frame::decode(b), Some(wordcraft_web::live::Frame::Update(_)))));
         live.set_transport_unsent(self.io.events.has_unsent() || self.io.buffered() || drained_unsent);
-        live.set_document_unsent(self.io.events.has_unsent_document() || drained_document);
+        live.set_document_unsent(self.io.events.has_unsent_document() || drained_document || self.io.buffered_document());
         live.handle_all(&mut app.session, events, now);
         live.tick(&mut app.session, now);
         let actions = live.take_actions();

@@ -1371,6 +1371,9 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let is_plugin = |p: &Path| p.join(MANIFEST).is_file() || p.join(office::MANIFEST_FILE).is_file();
     for root in roots {
+        if !root.exists() {
+            restore_direct_root(&root, &is_plugin);
+        }
         if is_plugin(&root) {
             if root.join(crate::install::PENDING_CONSENT).exists() {
                 restore_direct_root(&root, &is_plugin);

@@ -39,9 +39,7 @@ impl Session {
         let mut left = undone;
         while left > 0 {
             let Some(u) = self.history.last() else { break };
-            let mut current = self.doc.clone();
-            current.chat = u.doc.chat.clone();
-            if current != u.doc {
+            if u.formatting_only {
                 break;
             }
             self.history.pop();

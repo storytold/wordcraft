@@ -312,6 +312,9 @@ pub struct Replica {
     held_bytes: usize,
     /// The hashes of remote updates already received: a duplicate delivery adds no room state.
     seen: HashSet<u64>,
+    /// Bounded insertion order for `seen`, so repeated state-equivalent sync2 payloads cannot
+    /// grow this bookkeeping for the room's lifetime.
+    seen_order: std::collections::VecDeque<u64>,
     /// The lowest id of this person's block not made yet (ids an undo gave up aren't made again).
     floor: u32,
     /// An upper bound on the encoded room state: every update's bytes, so the room stays within
@@ -426,6 +429,7 @@ impl Replica {
             held: Vec::new(),
             held_bytes: 0,
             seen: HashSet::new(),
+            seen_order: std::collections::VecDeque::new(),
             floor: 0,
             state_bytes: 0,
         }
@@ -620,6 +624,19 @@ impl Replica {
         matches!(valid, Ok(true))
     }
 
+    /// Remembers a received update hash with a bounded FIFO history.
+    fn remember_seen(&mut self, hash: u64) {
+        const MAX_SEEN: usize = 4096;
+        if self.seen.insert(hash) {
+            self.seen_order.push_back(hash);
+            while self.seen_order.len() > MAX_SEEN {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+    }
+
     /// Applies a remote update (sync step 2 or an incremental update) to the shared document.
     /// The model follows at the next [`Replica::refresh`]. An update that skips some of a peer's
     /// changes waits until the gap is filled ([`Replica::has_gaps`]).
@@ -655,21 +672,25 @@ impl Replica {
                 self.held_bytes = self.held_bytes.saturating_sub(old.len());
                 let mut old_hash = DefaultHasher::new();
                 old.hash(&mut old_hash);
-                self.seen.remove(&old_hash.finish());
+                let old_hash = old_hash.finish();
+                self.seen.remove(&old_hash);
+                if let Some(pos) = self.seen_order.iter().position(|h| *h == old_hash) {
+                    self.seen_order.remove(pos);
+                }
             }
             if self.held_bytes.saturating_add(update.len()) > crate::MAX_UPDATE {
                 return Err(CollabError::TooLarge(self.held_bytes.saturating_add(update.len())));
             }
             self.held_bytes = self.held_bytes.saturating_add(update.len());
             self.held.push((update.to_vec(), charge));
-            self.seen.insert(hash);
+            self.remember_seen(hash);
             return Ok(());
         }
         if charge {
             self.account(update.len())?;
         }
         self.integrate(u)?;
-        self.seen.insert(hash);
+        self.remember_seen(hash);
         loop {
             let ready = self.held.iter().position(|(h, _)| Update::decode_v1(h).is_ok_and(|u| !self.gap(&u)));
             let Some(i) = ready else { break };
