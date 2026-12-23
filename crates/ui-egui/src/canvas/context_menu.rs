@@ -8,6 +8,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use egui::{Pos2, Response, Ui, vec2};
 use serde_json::{Value, json};
 
+use super::Pos;
 use crate::WordApp;
 
 /// Where the canvas context menu opens. The framework's `ContextRequest` cannot be stored by the
@@ -21,10 +22,27 @@ pub(crate) enum ContextAsk {
 }
 
 /// The spelling suggestions and synonyms the context menu offers for the selection or the word
-/// at the caret.
-pub(super) fn context_suggestions(app: &mut WordApp) {
-    app.canvas.context_issue = app.session.run("review.suggestions", &json!({})).ok().filter(|v| !v.is_null());
+/// at the caret. With `clicked` ([`clicked_in_selection`]) the suggestions are for the word there.
+pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
+    app.canvas.context_issue = app.session.run("review.suggestions", &json!({"pos": clicked})).ok().filter(|v| !v.is_null());
     app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({})).ok().and_then(|v| v.get("synonyms").cloned());
+    app.canvas.context_click = clicked;
+}
+
+/// Where in the text a right click at `p` landed inside the selection: one that misses the selection
+/// has moved the caret there. `None` where the menu is for what is selected: table cells, an object,
+/// or one proofing issue exactly, as F7 selects it (a longer issue may cover it).
+fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Option<Pos> {
+    let s = &mut app.session;
+    if s.sel.is_collapsed() || s.cell_range().is_some() || wordcraft_engine::cmd::objects::object_selection(s).is_some() {
+        return None;
+    }
+    let (from, to) = s.sel.ordered();
+    let issue = s.run("review.suggestions", &json!({})).unwrap_or_default();
+    if issue["start"] == json!(from) && issue["end"] == json!(to) {
+        return None;
+    }
+    super::pos_from_screen(app, p)
 }
 
 /// Hands the keyboard back to the page from a menu action, in this same pass, and asks for a
@@ -53,7 +71,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     let mut open = app.canvas.context_menu_open;
     match ask {
         Some(ContextAsk::AtCaret) => {
-            context_suggestions(app);
+            context_suggestions(app, None);
             if let Some((p, h)) = super::cursor::caret_screen(app) {
                 app.canvas.context_menu_at = Some(p + vec2(0.0, h));
             }
@@ -63,11 +81,12 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
             app.canvas.context_menu_at = Some(p);
             // The equation strip's menu is the equation's own: it has no proofing rows.
             if app.session.math.is_none() {
-                if wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
+                let clicked = clicked_in_selection(app, p);
+                if clicked.is_none() && wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
                     app.canvas.context_issue = None;
                     app.canvas.context_synonyms = None;
                 } else {
-                    context_suggestions(app);
+                    context_suggestions(app, clicked);
                 }
             }
             open = true;
@@ -162,13 +181,20 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         }
         for sgt in sugg {
             if MenuItem::new(sgt.clone()).show(ui).ran {
+                // The command changes the issue at the caret.
+                if let Some(at) = app.canvas.context_click.clone() {
+                    app.session.set_selection(wordcraft_engine::Selection::caret(at));
+                }
                 let _ = app.run("review.applySuggestion", json!({"text": sgt}));
                 refocus_canvas(app, ui);
             }
         }
         if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
-            item(app, ui, "Ignore All", "review.ignoreAll", json!({}));
-            item(app, ui, "Add to Dictionary", "review.addToDictionary", json!({}));
+            // These two can be given the word, so the selection stays. Without one the row shows the
+            // command's own shortcut, which is for the word at the caret.
+            let word = if app.canvas.context_click.is_some() { json!({"word": issue["text"]}) } else { json!({}) };
+            item(app, ui, "Ignore All", "review.ignoreAll", word.clone());
+            item(app, ui, "Add to Dictionary", "review.addToDictionary", word);
         }
         rule(ui);
     }
