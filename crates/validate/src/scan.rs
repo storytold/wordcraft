@@ -7396,11 +7396,6 @@ struct BoolToken {
 }
 
 impl BoolToken {
-    fn reset(&mut self) {
-        self.len = 0;
-        self.trailing_ws = false;
-    }
-
     fn push_char(&mut self, ch: char) -> Option<()> {
         if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             if self.len > 0 {
@@ -7432,124 +7427,855 @@ impl BoolToken {
     }
 }
 
-/// Read the unique Mark-as-Final property and its direct typed value. A duplicate name,
-/// unrecognized or unreadable value, `mc:AlternateContent`, or unexamined suffix leaves the
-/// flag unknown.
-pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<bool, Cow<'static, str>> {
+/// Whether `bytes` consists entirely of XML 1.0 whitespace (`#x20 | #x9 | #xD | #xA`).
+fn is_xml_whitespace_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+/// Classify a character-data event (`Text`, `CData`, or `GeneralRef`) as XML 1.0 whitespace
+/// (`Some(true)`), non-whitespace or unreadable (`Some(false)`), or not character data (`None`).
+fn is_xml_whitespace_event(event: &Event<'_>) -> Option<bool> {
+    match event {
+        Event::Text(t) => Some(is_xml_whitespace_bytes(t.as_ref())),
+        Event::CData(c) => Some(is_xml_whitespace_bytes(c.as_ref())),
+        Event::GeneralRef(r) => Some(r.resolve_char_ref().ok().flatten().is_some_and(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r'))),
+        _ => None,
+    }
+}
+
+/// Maximum number of distinct resolved `mc:Choice/@Requires` namespace URIs tracked jointly
+/// across arms and sibling blocks (`2^8 = 256` states, 1 byte per state).
+const MAX_MCE_VARS: usize = 8;
+
+/// Maximum distinct identity `Choice` conditions buffered before streaming, and maximum earlier
+/// `Choice` URI sets retained for local subsumption checks within one `mc:AlternateContent`.
+const MAX_MCE_LOCAL_CONDS: usize = 32;
+
+/// Maximum distinct URIs in a single `Requires` attribute cached for local subsumption.
+const MAX_MCE_SUBSUMPTION_URIS: usize = 16;
+
+const MCE_STATUS_UNMATCHED: u8 = 0;
+const MCE_STATUS_MAYBE: u8 = 1;
+const MCE_STATUS_DEF: u8 = 2;
+
+/// Resolved condition of one `mc:Choice` element.
+#[derive(Clone, PartialEq, Eq)]
+enum ChoiceCond {
+    /// Non-empty sorted, deduplicated list of resolved namespace URIs from `Requires`.
+    /// Matches iff the consumer understands every URI in the list.
+    Uris(Vec<String>),
+    /// Missing, empty, invalid-NCName, or unbound/unresolved prefix in `Requires`: cannot be
+    /// assumed true, cannot be assumed false, and cannot be correlated with other conditions.
+    Unknown,
+}
+
+impl ChoiceCond {
+    /// Whether `self` holds whenever `other` holds (so an earlier `self` shadows a later `other`).
+    fn subsumes(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Uris(earlier), Self::Uris(later)) => earlier.len() <= later.len() && earlier.iter().all(|uri| later.binary_search(uri).is_ok()),
+            _ => false,
+        }
+    }
+}
+
+/// Parse an `mc:Choice` element's unprefixed `Requires` attribute into its resolved namespace URI
+/// condition. Returns `None` on malformed attribute syntax or an entity-obscured `Requires` value.
+fn choice_requires_condition(e: &BytesStart, namespaces: &NamespaceResolver) -> Option<ChoiceCond> {
     observation_contract! {
-        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
-        collections: "parser.parse_mark_as_final*1";
-        scope: "the direct property entries in a complete custom-properties XML part";
-        loss: "unresolved namespace or name, duplicate property, AlternateContent, or unrecognized or unreadable typed value";
-        fallback: "return unknown on evidence loss; establish a Boolean flag or a known negative on complete input";
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "resolved namespace URI set for one mc:Choice Requires attribute";
+        loss: "malformed attributes, entity-obscured Requires, or unbound/invalid prefixes";
+        fallback: "withhold on unreadable Requires; leave missing, empty, invalid, or unbound prefixes uncorrelated as Unknown";
         package_loss: "independent";
     }
 
-    const UNESTABLISHED: &str = "the _MarkAsFinal property could not be established";
-    let mut failure = Cow::Borrowed(UNESTABLISHED);
-    let mut flag = None;
-    let mut in_property = false;
-    let mut is_bool = None;
-    let mut value = BoolToken::default();
-    walk_role_xml(text, NS_CUSTOM_PROPS, "Properties", guard, |event, namespaces, depth| {
-        if let Event::Start(e) | Event::Empty(e) = event
-            && depth >= 1
-        {
-            let id = resolve_elem(namespaces, e.name());
-            if id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unknown.is_some() || id.unresolved) {
-                return None;
+    let attrs = attrs_of(e)?;
+    let Some(attr) = attrs.iter().find(|a| {
+        let k = a.key.as_ref();
+        k.iter().all(|&b| b != b':') && k == b"Requires"
+    }) else {
+        return Some(ChoiceCond::Unknown);
+    };
+    let val = crate::xml::attr_value(attr)?;
+    let operative = val.operative()?;
+    let mut uris = Vec::new();
+    for prefix in operative.split([' ', '\t', '\r', '\n']).filter(|p| !p.is_empty()) {
+        if prefix == "xmlns" || !is_xml_ncname(prefix) {
+            return Some(ChoiceCond::Unknown);
+        }
+        let qname = format!("{prefix}:_");
+        match namespaces.resolve_attribute(QName(qname.as_bytes())).0 {
+            ResolveResult::Bound(Namespace(ns)) if !ns.is_empty() => {
+                uris.push(std::str::from_utf8(ns).ok()?.to_string());
+            }
+            _ => return Some(ChoiceCond::Unknown),
+        }
+    }
+    if uris.is_empty() {
+        return Some(ChoiceCond::Unknown);
+    }
+    uris.sort();
+    uris.dedup();
+    Some(ChoiceCond::Uris(uris))
+}
+
+#[derive(Default)]
+struct MceVars {
+    uris: Vec<String>,
+}
+
+impl MceVars {
+    fn intern(&mut self, uri: &str) -> Option<usize> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uris*4";
+            scope: "bounded set of tracked MCE capability namespace URIs within one XML part";
+            loss: "more than MAX_MCE_VARS distinct capability URIs affecting the measured outcome";
+            fallback: "leave overflow URIs untracked so dependent choices evaluate conservatively as Maybe";
+            package_loss: "independent";
+        }
+
+        if let Some(idx) = self.uris.iter().position(|u| u == uri) {
+            return Some(idx);
+        }
+        if self.uris.len() >= MAX_MCE_VARS {
+            return None;
+        }
+        let idx = self.uris.len();
+        self.uris.push(uri.to_string());
+        Some(idx)
+    }
+
+    fn compile(&mut self, cond: &ChoiceCond) -> (usize, bool) {
+        match cond {
+            ChoiceCond::Unknown => (0, true),
+            ChoiceCond::Uris(uris) => {
+                let mut mask = 0usize;
+                let mut untracked = false;
+                for uri in uris {
+                    match self.intern(uri) {
+                        Some(bit) => mask |= 1usize << bit,
+                        None => untracked = true,
+                    }
+                }
+                (mask, untracked)
             }
         }
+    }
+
+    fn table_len(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uris*1";
+            scope: "truth-table length for currently tracked MCE capability variables";
+            loss: "capped at MAX_MCE_VARS tracked variables";
+            fallback: "untracked variables remain represented conservatively per table entry";
+            package_loss: "independent";
+        }
+
+        1usize << self.uris.len()
+    }
+}
+
+/// A 4-bit semantic payload parameterized by the currently tracked MCE capability variables.
+#[derive(Clone, PartialEq, Eq)]
+enum MceVal {
+    Const(u8),
+    Table(Vec<u8>),
+}
+
+impl MceVal {
+    fn len(&self) -> usize {
+        match self {
+            Self::Const(_) => 1,
+            Self::Table(rows) => rows.len(),
+        }
+    }
+
+    fn at(&self, assign: usize) -> u8 {
+        match self {
+            Self::Const(v) => *v,
+            Self::Table(rows) => rows[assign & (rows.len() - 1)],
+        }
+    }
+
+    fn collapse(rows: Vec<u8>) -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "field.first*1,type.Vec*1";
+            scope: "collapse a uniform bounded MCE truth table back to a scalar Const";
+            loss: "none";
+            fallback: "retain Table when rows disagree";
+            package_loss: "independent";
+        }
+
+        if let Some(&first) = rows.first()
+            && rows.iter().all(|&v| v == first)
+        {
+            return Self::Const(first);
+        }
+        Self::Table(rows)
+    }
+
+    fn combine(&mut self, other: &Self, op: fn(u8, u8) -> u8) {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "pointwise combination of bounded MCE outcome tables (at most 2^MAX_MCE_VARS entries)";
+            loss: "untracked MCE variables above MAX_MCE_VARS remain conservatively represented inside each entry";
+            fallback: "collapse uniform tables back to Const";
+            package_loss: "independent";
+        }
+
+        match (&*self, other) {
+            (Self::Const(a), Self::Const(b)) => *self = Self::Const(op(*a, *b)),
+            _ => {
+                let len = self.len().max(other.len());
+                let mut out = Vec::with_capacity(len);
+                for assign in 0..len {
+                    out.push(op(self.at(assign), other.at(assign)));
+                }
+                *self = Self::collapse(out);
+            }
+        }
+    }
+}
+
+/// Online first-match accumulator for one `mc:AlternateContent` block, bounded to `2^MAX_MCE_VARS`
+/// bytes and avoiding variable allocation when all arms agree on the monoid identity.
+struct MceAltState {
+    rows: Option<Vec<u8>>,
+    deferred: Vec<ChoiceCond>,
+    deferred_overflow: bool,
+    seen_uris: Vec<ChoiceCond>,
+    fallback: Option<MceVal>,
+    saw_fallback: bool,
+}
+
+impl MceAltState {
+    fn new() -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*2";
+            scope: "bounded online first-match state for one mc:AlternateContent block";
+            loss: "more than MAX_MCE_VARS tracked URIs or MAX_MCE_LOCAL_CONDS deferred identity arms";
+            fallback: "conservatively treat overflow conditions as Maybe without unbounded retention";
+            package_loss: "independent";
+        }
+
+        Self { rows: None, deferred: Vec::new(), deferred_overflow: false, seen_uris: Vec::new(), fallback: None, saw_fallback: false }
+    }
+
+    fn record_choice(&mut self, cond: ChoiceCond, val: MceVal, vars: &mut MceVars, identity: u8, join: fn(u8, u8) -> u8) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.deferred*3,field.rows*1,field.seen_uris*3";
+            scope: "bounded online first-match evaluation of mc:Choice arms within one mc:AlternateContent";
+            loss: "more than MAX_MCE_VARS tracked URIs or MAX_MCE_LOCAL_CONDS deferred identity arms";
+            fallback: "discard subsumed arms and conservatively treat overflow conditions as Maybe";
+            package_loss: "independent";
+        }
+
+        if self.seen_uris.iter().any(|earlier| earlier.subsumes(&cond)) {
+            return;
+        }
+        if let ChoiceCond::Uris(uris) = &cond
+            && uris.len() <= MAX_MCE_SUBSUMPTION_URIS
+            && self.seen_uris.len() < MAX_MCE_LOCAL_CONDS
+        {
+            self.seen_uris.push(cond.clone());
+        }
+        if self.rows.is_none() && val == MceVal::Const(identity) {
+            if matches!(cond, ChoiceCond::Unknown) && matches!(self.deferred.last(), Some(ChoiceCond::Unknown)) {
+                return;
+            }
+            if self.deferred.len() < MAX_MCE_LOCAL_CONDS {
+                self.deferred.push(cond);
+            } else {
+                self.deferred_overflow = true;
+            }
+            return;
+        }
+        self.activate(vars, identity, join);
+        self.apply_choice(&cond, &val, vars, join);
+    }
+
+    fn activate(&mut self, vars: &mut MceVars, identity: u8, join: fn(u8, u8) -> u8) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.deferred*1,field.rows*2";
+            scope: "lazy table activation for an mc:AlternateContent block with a non-identity arm";
+            loss: "more than MAX_MCE_VARS tracked URIs or MAX_MCE_LOCAL_CONDS deferred identity arms";
+            fallback: "flush deferred identity choices in order, then conservatively fold any deferred overflow as Maybe";
+            package_loss: "independent";
+        }
+
+        if self.rows.is_some() {
+            return;
+        }
+        self.rows = Some(vec![MCE_STATUS_UNMATCHED << 4; vars.table_len()]);
+        let deferred = std::mem::take(&mut self.deferred);
+        let id_val = MceVal::Const(identity);
+        for cond in deferred {
+            self.apply_choice(&cond, &id_val, vars, join);
+        }
+        if self.deferred_overflow {
+            self.deferred_overflow = false;
+            self.apply_choice(&ChoiceCond::Unknown, &id_val, vars, join);
+        }
+    }
+
+    fn apply_choice(&mut self, cond: &ChoiceCond, val: &MceVal, vars: &mut MceVars, join: fn(u8, u8) -> u8) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.rows*1";
+            scope: "streaming row update for one mc:Choice arm";
+            loss: "untracked MCE variables above MAX_MCE_VARS";
+            fallback: "preserve DefMatched rows and widen MaybeMatched rows conservatively";
+            package_loss: "independent";
+        }
+
+        let (required_mask, has_untracked) = vars.compile(cond);
+        let target_len = vars.table_len().max(val.len());
+        let Some(rows) = self.rows.as_mut() else { return };
+        while rows.len() < target_len {
+            rows.extend_from_within(..);
+        }
+        for (assign, slot) in rows.iter_mut().enumerate() {
+            let status = *slot >> 4;
+            if status == MCE_STATUS_DEF {
+                continue;
+            }
+            if (assign & required_mask) != required_mask {
+                continue;
+            }
+            let arm_val = val.at(assign);
+            let next_val = if status == MCE_STATUS_UNMATCHED { arm_val } else { join(*slot & 0x0F, arm_val) };
+            let next_status = if has_untracked { MCE_STATUS_MAYBE } else { MCE_STATUS_DEF };
+            *slot = (next_status << 4) | (next_val & 0x0F);
+        }
+    }
+
+    fn finish(mut self, vars: &mut MceVars, identity: u8, join: fn(u8, u8) -> u8) -> MceVal {
+        observation_contract! {
+            rules: "-";
+            collections: "field.rows*2";
+            scope: "finalize one mc:AlternateContent block with its optional mc:Fallback";
+            loss: "untracked MCE variables above MAX_MCE_VARS";
+            fallback: "apply fallback only on Unmatched/MaybeMatched rows and collapse uniform results";
+            package_loss: "independent";
+        }
+
+        let fb = self.fallback.take().unwrap_or(MceVal::Const(identity));
+        if self.rows.is_none() {
+            if fb == MceVal::Const(identity) {
+                return MceVal::Const(identity);
+            }
+            self.activate(vars, identity, join);
+        }
+        let Some(mut rows) = self.rows else { return fb };
+        let target_len = rows.len().max(fb.len());
+        while rows.len() < target_len {
+            rows.extend_from_within(..);
+        }
+        for (assign, slot) in rows.iter_mut().enumerate() {
+            let status = *slot >> 4;
+            let cur = *slot & 0x0F;
+            let fb_val = fb.at(assign);
+            *slot = match status {
+                MCE_STATUS_DEF => cur,
+                MCE_STATUS_UNMATCHED => fb_val,
+                _ => join(cur, fb_val),
+            };
+        }
+        MceVal::collapse(rows)
+    }
+}
+
+const PROP_ABSENT: u8 = 1 << 0;
+const PROP_FALSE: u8 = 1 << 1;
+const PROP_TRUE: u8 = 1 << 2;
+const PROP_UNKNOWN: u8 = 1 << 3;
+
+fn prop_add(a: u8, b: u8) -> u8 {
+    let mut out = 0u8;
+    if a & PROP_ABSENT != 0 {
+        out |= b;
+    }
+    if b & PROP_ABSENT != 0 {
+        out |= a;
+    }
+    if (a & PROP_UNKNOWN != 0) || (b & PROP_UNKNOWN != 0) {
+        out |= PROP_UNKNOWN;
+    }
+    if (a & (PROP_FALSE | PROP_TRUE) != 0) && (b & (PROP_FALSE | PROP_TRUE) != 0) {
+        out |= PROP_UNKNOWN;
+    }
+    out
+}
+
+fn prop_join(a: u8, b: u8) -> u8 {
+    a | b
+}
+
+enum PropValState {
+    Waiting,
+    InBool,
+    BoolDone(Option<bool>),
+    NonBool,
+    Invalid,
+}
+
+enum PropFrame {
+    Group(MceVal),
+    AlternateContent(MceAltState),
+    Choice(ChoiceCond, MceVal),
+    Fallback(MceVal),
+    SelectedProp(bool, PropValState),
+    SelectedBool(BoolToken, bool),
+}
+
+fn prop_frame_val_mut(frame: &mut PropFrame) -> Option<&mut MceVal> {
+    match frame {
+        PropFrame::Group(v) | PropFrame::Choice(_, v) | PropFrame::Fallback(v) => Some(v),
+        PropFrame::AlternateContent(_) | PropFrame::SelectedProp(..) | PropFrame::SelectedBool(..) => None,
+    }
+}
+
+const MARK_FINAL_UNESTABLISHED: &str = "the _MarkAsFinal property could not be established";
+
+/// ISO/IEC 29500-1:2008 §22.3.2.2 and A.6.3 non-boolean `CT_Property` variant-type local names.
+fn is_recognized_non_bool_variant_type(local: &str) -> bool {
+    matches!(
+        local,
+        "array"
+            | "blob"
+            | "bstr"
+            | "cf"
+            | "clsid"
+            | "cy"
+            | "date"
+            | "decimal"
+            | "empty"
+            | "error"
+            | "filetime"
+            | "i1"
+            | "i2"
+            | "i4"
+            | "i8"
+            | "int"
+            | "lpstr"
+            | "lpwstr"
+            | "null"
+            | "oblob"
+            | "ostorage"
+            | "ostream"
+            | "r4"
+            | "r8"
+            | "storage"
+            | "stream"
+            | "ui1"
+            | "ui2"
+            | "ui4"
+            | "ui8"
+            | "uint"
+            | "vector"
+            | "vstream"
+    )
+}
+
+struct MarkFinalWalk {
+    failure: Cow<'static, str>,
+    vars: MceVars,
+    stack: Vec<PropFrame>,
+    root_val: Option<MceVal>,
+    ignored_depth: usize,
+    alt_depth: usize,
+}
+
+impl MarkFinalWalk {
+    fn new() -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "bounded walk state for custom-properties _MarkAsFinal extraction";
+            loss: "XML event/depth budget or MCE variable budget";
+            fallback: "withhold on any unresolved or competing _MarkAsFinal branch";
+            package_loss: "independent";
+        }
+
+        Self {
+            failure: Cow::Borrowed(MARK_FINAL_UNESTABLISHED),
+            vars: MceVars::default(),
+            stack: Vec::new(),
+            root_val: None,
+            ignored_depth: 0,
+            alt_depth: 0,
+        }
+    }
+
+    fn visit(&mut self, event: &Event<'_>, namespaces: &NamespaceResolver, depth: usize) -> Option<()> {
+        if self.ignored_depth > 0 {
+            match event {
+                Event::Start(_) => self.ignored_depth += 1,
+                Event::End(_) => self.ignored_depth -= 1,
+                _ => {}
+            }
+            return Some(());
+        }
         match event {
-            Event::Start(e) | Event::Empty(e) if depth == 1 => {
-                let id = resolve_elem(namespaces, e.name());
-                if id.local == "property" {
-                    if id.unknown.is_some() || id.unresolved {
-                        return None;
-                    }
-                    if id.local_w(NS_CUSTOM_PROPS) {
-                        let name = attr_plain_value(&attrs_of(e)?, b"name")?.into_operative()?;
-                        if name.eq_ignore_ascii_case("_MarkAsFinal") {
-                            if flag.is_some() || matches!(event, Event::Empty(_)) {
-                                return None;
-                            }
-                            flag = Some(name == "_MarkAsFinal");
-                            in_property = true;
-                            is_bool = None;
-                            value.reset();
+            Event::Start(e) => self.on_open(e, namespaces, depth, true),
+            Event::Empty(e) => self.on_open(e, namespaces, depth, false),
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => self.on_char_data(event),
+            Event::End(_) => self.on_end(),
+            _ => Some(()),
+        }
+    }
+
+    fn on_open(&mut self, e: &BytesStart<'_>, namespaces: &NamespaceResolver, depth: usize, opens: bool) -> Option<()> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.stack*4";
+            scope: "start/empty tag dispatch for MCE-scoped custom-properties extraction";
+            loss: "malformed attributes, unresolved namespaces, or competing AlternateContent for _MarkAsFinal";
+            fallback: "ignore unrelated property subtrees while recording Unknown for competing or invalid _MarkAsFinal branches";
+            package_loss: "independent";
+        }
+
+        if depth == 0 {
+            if opens {
+                self.stack.push(PropFrame::Group(MceVal::Const(PROP_ABSENT)));
+            } else {
+                self.root_val = Some(MceVal::Const(PROP_ABSENT));
+            }
+            return Some(());
+        }
+        let id = resolve_elem(namespaces, e.name());
+        match self.stack.last_mut()? {
+            PropFrame::SelectedBool(_, valid) => {
+                *valid = false;
+                if opens {
+                    self.ignored_depth = 1;
+                }
+            }
+            PropFrame::SelectedProp(..) => self.on_open_selected_value(e, &id, opens),
+            PropFrame::AlternateContent(alt) => {
+                if id.ns != Some(NS_MC.as_bytes()) {
+                    return None;
+                }
+                match id.local.as_str() {
+                    "Choice" if !alt.saw_fallback => {
+                        let cond = choice_requires_condition(e, namespaces)?;
+                        if opens {
+                            self.stack.push(PropFrame::Choice(cond, MceVal::Const(PROP_ABSENT)));
+                        } else {
+                            alt.record_choice(cond, MceVal::Const(PROP_ABSENT), &mut self.vars, PROP_ABSENT, prop_join);
                         }
                     }
+                    "Fallback" if !alt.saw_fallback => {
+                        alt.saw_fallback = true;
+                        if opens {
+                            self.stack.push(PropFrame::Fallback(MceVal::Const(PROP_ABSENT)));
+                        } else {
+                            alt.fallback = Some(MceVal::Const(PROP_ABSENT));
+                        }
+                    }
+                    _ => return None,
                 }
             }
-            Event::Start(e) | Event::Empty(e) if in_property && depth == 2 => {
-                let id = resolve_elem(namespaces, e.name());
-                if is_bool.is_some() || id.unknown.is_some() || id.unresolved {
+            PropFrame::Group(_) | PropFrame::Choice(..) | PropFrame::Fallback(_) => self.on_open_container(e, &id, opens)?,
+        }
+        Some(())
+    }
+
+    fn on_open_selected_value(&mut self, e: &BytesStart<'_>, id: &ElemId<'_>, opens: bool) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.stack*2";
+            scope: "value child element inside a selected _MarkAsFinal property";
+            loss: "unrecognized value type, duplicate value element, or AlternateContent inside _MarkAsFinal";
+            fallback: "mark the selected property Invalid so reachable branches withhold";
+            package_loss: "independent";
+        }
+
+        let Some(PropFrame::SelectedProp(_, state)) = self.stack.last_mut() else { return };
+        if !matches!(state, PropValState::Waiting) || id.unknown.is_some() || id.unresolved || is_alternate_content(id) {
+            *state = PropValState::Invalid;
+            if opens {
+                self.ignored_depth = 1;
+            }
+            return;
+        }
+        if id.local_w(NS_VARIANT_TYPES) && id.local == "bool" {
+            if opens {
+                *state = PropValState::InBool;
+                self.stack.push(PropFrame::SelectedBool(BoolToken::default(), true));
+            } else {
+                *state = PropValState::Invalid;
+            }
+        } else if id.local_w(NS_VARIANT_TYPES) && is_recognized_non_bool_variant_type(id.local.as_str()) {
+            *state = PropValState::NonBool;
+            if opens {
+                self.ignored_depth = 1;
+            }
+        } else {
+            if self.alt_depth == 0 {
+                let name = e.name();
+                let name = String::from_utf8_lossy(name.as_ref());
+                self.failure = Cow::Owned(format!("{MARK_FINAL_UNESTABLISHED} (unrecognized value type <{name:.80}>)"));
+            }
+            *state = PropValState::Invalid;
+            if opens {
+                self.ignored_depth = 1;
+            }
+        }
+    }
+
+    fn on_open_container(&mut self, e: &BytesStart<'_>, id: &ElemId<'_>, opens: bool) -> Option<()> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.stack*5";
+            scope: "property and AlternateContent children at Properties/Choice/Fallback container level";
+            loss: "unresolved property or AlternateContent namespace, or unreadable property name";
+            fallback: "skip unrelated properties and record Unknown when a property could be _MarkAsFinal";
+            package_loss: "independent";
+        }
+
+        if id.local == "AlternateContent" && (id.unknown.is_some() || id.unresolved) {
+            return None;
+        }
+        if is_alternate_content(id) {
+            if opens {
+                self.alt_depth += 1;
+                self.stack.push(PropFrame::AlternateContent(MceAltState::new()));
+            }
+            return Some(());
+        }
+        if id.local != "property" {
+            if opens {
+                self.ignored_depth = 1;
+            }
+            return Some(());
+        }
+        if id.unknown.is_some() || id.unresolved {
+            if let Some(v) = self.stack.last_mut().and_then(prop_frame_val_mut) {
+                v.combine(&MceVal::Const(PROP_UNKNOWN), prop_add);
+            }
+            if opens {
+                self.ignored_depth = 1;
+            }
+            return Some(());
+        }
+        if !id.local_w(NS_CUSTOM_PROPS) {
+            if opens {
+                self.ignored_depth = 1;
+            }
+            return Some(());
+        }
+        let attrs = attrs_of(e)?;
+        let Some(name) = attr_plain_value(&attrs, b"name").and_then(AttrValue::into_operative) else {
+            if let Some(v) = self.stack.last_mut().and_then(prop_frame_val_mut) {
+                v.combine(&MceVal::Const(PROP_UNKNOWN), prop_add);
+            }
+            if opens {
+                self.ignored_depth = 1;
+            }
+            return Some(());
+        };
+        if name.eq_ignore_ascii_case("_MarkAsFinal") {
+            if opens {
+                self.stack.push(PropFrame::SelectedProp(name == "_MarkAsFinal", PropValState::Waiting));
+            } else if let Some(v) = self.stack.last_mut().and_then(prop_frame_val_mut) {
+                v.combine(&MceVal::Const(PROP_UNKNOWN), prop_add);
+            }
+        } else if opens {
+            self.ignored_depth = 1;
+        }
+        Some(())
+    }
+
+    fn on_char_data(&mut self, event: &Event<'_>) -> Option<()> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.stack*1";
+            scope: "character data inside AlternateContent, selected _MarkAsFinal property, or vt:bool";
+            loss: "non-whitespace direct content or invalid boolean literal";
+            fallback: "withhold on non-whitespace direct AlternateContent content or unreadable selected property data";
+            package_loss: "independent";
+        }
+
+        match self.stack.last_mut() {
+            Some(PropFrame::AlternateContent(_)) => {
+                if is_xml_whitespace_event(event) == Some(false) {
                     return None;
                 }
-                // ISO/IEC 29500-1:2008 §22.3.2.2 and A.6.3 define the CT_Property value types.
-                is_bool = Some(match (id.local_w(NS_VARIANT_TYPES), id.local.as_str()) {
-                    (true, "bool") => true,
-                    (
-                        true,
-                        "array" | "blob" | "bstr" | "cf" | "clsid" | "cy" | "date" | "decimal" | "empty" | "error" | "filetime" | "i1" | "i2" | "i4"
-                        | "i8" | "int" | "lpstr" | "lpwstr" | "null" | "oblob" | "ostorage" | "ostream" | "r4" | "r8" | "storage" | "stream" | "ui1"
-                        | "ui2" | "ui4" | "ui8" | "uint" | "vector" | "vstream",
-                    ) => false,
-                    _ => {
-                        let name = e.name();
-                        let name = String::from_utf8_lossy(name.as_ref());
-                        failure = Cow::Owned(format!("{UNESTABLISHED} (unrecognized value type <{name:.80}>)"));
-                        return None;
-                    }
-                });
             }
-            Event::Start(_) | Event::Empty(_) if in_property && is_bool == Some(true) => return None,
-            Event::Text(e) if in_property && depth == 2 && !is_whitespace(e) => return None,
-            Event::CData(e) if in_property && depth == 2 => {
-                if !e.iter().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
-                    return None;
+            Some(PropFrame::SelectedProp(_, state)) => {
+                if is_xml_whitespace_event(event) == Some(false) {
+                    *state = PropValState::Invalid;
                 }
             }
-            Event::GeneralRef(e) if in_property && (depth == 2 || is_bool == Some(true)) => {
-                let character = e.resolve_char_ref().ok()??;
-                if depth == 2 {
-                    if !matches!(character, ' ' | '\t' | '\r' | '\n') {
-                        return None;
-                    }
-                } else {
-                    value.push_char(character)?;
+            Some(PropFrame::SelectedBool(token, valid)) if *valid => {
+                let ok = match event {
+                    Event::Text(e) => std::str::from_utf8(e.as_ref()).ok().and_then(|s| token.push_str(s)).is_some(),
+                    Event::CData(e) => std::str::from_utf8(e.as_ref()).ok().and_then(|s| token.push_str(s)).is_some(),
+                    Event::GeneralRef(e) => e.resolve_char_ref().ok().flatten().and_then(|ch| token.push_char(ch)).is_some(),
+                    _ => true,
+                };
+                if !ok {
+                    *valid = false;
                 }
-            }
-            Event::Text(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?)?,
-            Event::CData(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?)?,
-            Event::End(_) if in_property && depth == 1 => {
-                let is_true = if is_bool? { value.finish()? } else { false };
-                flag = flag.map(|exact_name| exact_name && is_true);
-                in_property = false;
             }
             _ => {}
         }
         Some(())
-    })
-    .ok_or(failure)?;
-    Ok(flag.unwrap_or(false))
+    }
+
+    fn on_end(&mut self) -> Option<()> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.stack*7";
+            scope: "closing-tag fold for MCE-scoped custom-properties extraction";
+            loss: "unbalanced frame stack";
+            fallback: "propagate combined PropMask into enclosing container";
+            package_loss: "independent";
+        }
+
+        match self.stack.pop()? {
+            PropFrame::SelectedBool(token, valid) => {
+                let Some(PropFrame::SelectedProp(_, state)) = self.stack.last_mut() else {
+                    return None;
+                };
+                *state = PropValState::BoolDone(if valid { token.finish() } else { None });
+            }
+            PropFrame::SelectedProp(exact_name, state) => {
+                let mask = match state {
+                    PropValState::BoolDone(Some(is_true)) => {
+                        if exact_name && is_true {
+                            PROP_TRUE
+                        } else {
+                            PROP_FALSE
+                        }
+                    }
+                    PropValState::NonBool => PROP_FALSE,
+                    PropValState::Waiting | PropValState::InBool | PropValState::BoolDone(None) | PropValState::Invalid => PROP_UNKNOWN,
+                };
+                let parent = self.stack.last_mut().and_then(prop_frame_val_mut)?;
+                parent.combine(&MceVal::Const(mask), prop_add);
+            }
+            PropFrame::Choice(cond, val) => {
+                let Some(PropFrame::AlternateContent(alt)) = self.stack.last_mut() else {
+                    return None;
+                };
+                alt.record_choice(cond, val, &mut self.vars, PROP_ABSENT, prop_join);
+            }
+            PropFrame::Fallback(val) => {
+                let Some(PropFrame::AlternateContent(alt)) = self.stack.last_mut() else {
+                    return None;
+                };
+                alt.fallback = Some(val);
+            }
+            PropFrame::AlternateContent(alt) => {
+                self.alt_depth = self.alt_depth.saturating_sub(1);
+                let val = alt.finish(&mut self.vars, PROP_ABSENT, prop_join);
+                let parent = self.stack.last_mut().and_then(prop_frame_val_mut)?;
+                parent.combine(&val, prop_add);
+            }
+            PropFrame::Group(val) => {
+                if let Some(parent) = self.stack.last_mut().and_then(prop_frame_val_mut) {
+                    parent.combine(&val, prop_add);
+                } else {
+                    self.root_val = Some(val);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Read the unique Mark-as-Final property and its direct typed value, scoping `mc:AlternateContent`
+/// uncertainty to branches that could supply, duplicate, or alter `_MarkAsFinal`. Alternate markup
+/// inside unrelated properties or selecting only unrelated properties never disturbs an established
+/// flag or negative.
+pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<bool, Cow<'static, str>> {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "parser.parse_mark_as_final*1";
+        scope: "the direct and MCE-scoped property entries in a complete custom-properties XML part";
+        loss: "unresolved namespace or name, duplicate property, competing AlternateContent for _MarkAsFinal, malformed MCE structure, or unrecognized or unreadable typed value";
+        fallback: "return unknown on evidence loss; establish a Boolean flag or a known negative on complete input";
+        package_loss: "independent";
+    }
+
+    let mut walk = MarkFinalWalk::new();
+    walk_role_xml(text, NS_CUSTOM_PROPS, "Properties", guard, |event, namespaces, depth| walk.visit(event, namespaces, depth))
+        .ok_or_else(|| walk.failure.clone())?;
+
+    let union = match walk.root_val.ok_or_else(|| walk.failure.clone())? {
+        MceVal::Const(mask) => mask,
+        MceVal::Table(rows) => rows.into_iter().fold(0u8, prop_join),
+    };
+    if union & PROP_UNKNOWN != 0 {
+        return Err(walk.failure);
+    }
+    if union == PROP_TRUE {
+        Ok(true)
+    } else if union & PROP_TRUE == 0 {
+        Ok(false)
+    } else {
+        Err(walk.failure)
+    }
+}
+
+const RANGE_ZERO: u8 = 0;
+
+fn range_pack(min: u8, max: u8) -> u8 {
+    ((min.min(2)) << 2) | max.min(2)
+}
+
+fn range_min(packed: u8) -> u8 {
+    (packed >> 2) & 0x03
+}
+
+fn range_max(packed: u8) -> u8 {
+    packed & 0x03
+}
+
+fn range_add(a: u8, b: u8) -> u8 {
+    range_pack(range_min(a) + range_min(b), range_max(a) + range_max(b))
+}
+
+fn range_join(a: u8, b: u8) -> u8 {
+    range_pack(range_min(a).min(range_min(b)), range_max(a).max(range_max(b)))
 }
 
 enum BulletFrame {
-    /// Ordinary element (or an `mc:Choice` / `mc:Fallback` branch): children coexist and their
-    /// `(min, max)` picture-bullet bounds add (clamped to 2).
-    Group(u8, u8),
-    /// An `mc:AlternateContent` block `(branch_min, branch_max, saw_fallback)`: direct child
-    /// branches are mutually exclusive, so the block supplies at most `branch_max` and at least
-    /// `branch_min` when a `Fallback` is present (else 0).
-    AlternateContent(Option<u8>, u8, bool),
+    /// Ordinary element: children coexist and combine pointwise via `range_add`.
+    Group(MceVal),
+    /// An `mc:AlternateContent` block evaluating direct `mc:Choice` / `mc:Fallback` arms with
+    /// first-match semantics and shared resolved requirements.
+    AlternateContent(MceAltState),
+    /// Inside an `mc:Choice` arm carrying its resolved condition.
+    Choice(ChoiceCond, MceVal),
+    /// Inside an `mc:Fallback` arm.
+    Fallback(MceVal),
 }
 
-/// Count coexisting namespace-qualified picture-bullet elements through EOF, respecting mutually
-/// exclusive `mc:AlternateContent` branches. Returns `Some(true)` only when every valid branch
-/// selection supplies at least two coexisting `w:numPicBullet` definitions, `Some(false)` when
-/// every selection supplies fewer than two, and `None` when branch selection, malformed/unresolved
-/// Markup Compatibility structure, or incomplete traversal could change the threshold.
+fn bullet_frame_val_mut(frame: &mut BulletFrame) -> Option<&mut MceVal> {
+    match frame {
+        BulletFrame::Group(v) | BulletFrame::Choice(_, v) | BulletFrame::Fallback(v) => Some(v),
+        BulletFrame::AlternateContent(_) => None,
+    }
+}
+
+/// Count coexisting namespace-qualified picture-bullet elements through EOF, respecting
+/// first-match semantics and shared resolved requirements across `mc:AlternateContent` arms and
+/// sibling blocks. Returns `Some(true)` only when every valid branch selection supplies at least
+/// two coexisting `w:numPicBullet` definitions, `Some(false)` when every selection supplies fewer
+/// than two, and `None` when branch selection, malformed/unresolved Markup Compatibility
+/// structure, or incomplete traversal could change the threshold.
 pub(crate) fn parse_multiple_picture_bullets(text: &str, guard: &mut ParseGuard) -> Option<bool> {
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
@@ -7560,8 +8286,9 @@ pub(crate) fn parse_multiple_picture_bullets(text: &str, guard: &mut ParseGuard)
         package_loss: "independent";
     }
 
+    let mut vars = MceVars::default();
     let mut stack: Vec<BulletFrame> = Vec::new();
-    let mut root_range: Option<(u8, u8)> = None;
+    let mut root_val: Option<MceVal> = None;
     walk_role_xml(text, NS_W, "numbering", guard, |event, namespaces, _| {
         match event {
             Event::Start(e) | Event::Empty(e) => {
@@ -7573,62 +8300,95 @@ pub(crate) fn parse_multiple_picture_bullets(text: &str, guard: &mut ParseGuard)
                 if id.local == "AlternateContent" && (id.unknown.is_some() || id.unresolved) {
                     return None;
                 }
-                if let Some(BulletFrame::AlternateContent(branch_min, _, saw_fallback)) = stack.last_mut() {
+                if let Some(BulletFrame::AlternateContent(alt)) = stack.last_mut() {
                     if id.ns != Some(NS_MC.as_bytes()) {
                         return None;
                     }
                     match id.local.as_str() {
-                        "Choice" if !*saw_fallback => {}
-                        "Fallback" if !*saw_fallback => *saw_fallback = true,
+                        "Choice" if !alt.saw_fallback => {
+                            let cond = choice_requires_condition(e, namespaces)?;
+                            if opens {
+                                stack.push(BulletFrame::Choice(cond, MceVal::Const(RANGE_ZERO)));
+                            } else {
+                                alt.record_choice(cond, MceVal::Const(RANGE_ZERO), &mut vars, RANGE_ZERO, range_join);
+                            }
+                        }
+                        "Fallback" if !alt.saw_fallback => {
+                            alt.saw_fallback = true;
+                            if opens {
+                                stack.push(BulletFrame::Fallback(MceVal::Const(RANGE_ZERO)));
+                            } else {
+                                alt.fallback = Some(MceVal::Const(RANGE_ZERO));
+                            }
+                        }
                         _ => return None,
                     }
+                } else if is_alternate_content(&id) {
                     if opens {
-                        stack.push(BulletFrame::Group(0, 0));
-                    } else {
-                        *branch_min = Some(0);
-                    }
-                } else if id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent" {
-                    if opens {
-                        stack.push(BulletFrame::AlternateContent(None, 0, false));
+                        stack.push(BulletFrame::AlternateContent(MceAltState::new()));
                     }
                 } else {
                     let own = u8::from(id.w() && id.local == "numPicBullet");
+                    let own_val = MceVal::Const(range_pack(own, own));
                     if opens {
-                        stack.push(BulletFrame::Group(own, own));
-                    } else if let Some(BulletFrame::Group(min, max)) = stack.last_mut() {
-                        *min = (*min + own).min(2);
-                        *max = (*max + own).min(2);
+                        stack.push(BulletFrame::Group(own_val));
+                    } else if let Some(parent) = stack.last_mut().and_then(bullet_frame_val_mut) {
+                        parent.combine(&own_val, range_add);
                     } else {
-                        root_range = Some((own, own));
+                        root_val = Some(own_val);
                     }
                 }
             }
-            Event::Text(t) if matches!(stack.last(), Some(BulletFrame::AlternateContent(..))) && !is_whitespace(t) => return None,
-            Event::CData(_) if matches!(stack.last(), Some(BulletFrame::AlternateContent(..))) => return None,
-            Event::End(_) => {
-                let (child_min, child_max) = match stack.pop()? {
-                    BulletFrame::Group(min, max) => (min, max),
-                    BulletFrame::AlternateContent(branch_min, branch_max, saw_fallback) => {
-                        (if saw_fallback { branch_min.unwrap_or(0) } else { 0 }, branch_max)
-                    }
-                };
-                match stack.last_mut() {
-                    Some(BulletFrame::Group(min, max)) => {
-                        *min = (*min + child_min).min(2);
-                        *max = (*max + child_max).min(2);
-                    }
-                    Some(BulletFrame::AlternateContent(branch_min, branch_max, _)) => {
-                        *branch_min = Some(branch_min.map_or(child_min, |m| m.min(child_min)));
-                        *branch_max = (*branch_max).max(child_max);
-                    }
-                    None => root_range = Some((child_min, child_max)),
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if matches!(stack.last(), Some(BulletFrame::AlternateContent(_))) => {
+                if is_xml_whitespace_event(event) == Some(false) {
+                    return None;
                 }
             }
+            Event::End(_) => match stack.pop()? {
+                BulletFrame::Choice(cond, val) => {
+                    let Some(BulletFrame::AlternateContent(alt)) = stack.last_mut() else {
+                        return None;
+                    };
+                    alt.record_choice(cond, val, &mut vars, RANGE_ZERO, range_join);
+                }
+                BulletFrame::Fallback(val) => {
+                    let Some(BulletFrame::AlternateContent(alt)) = stack.last_mut() else {
+                        return None;
+                    };
+                    alt.fallback = Some(val);
+                }
+                BulletFrame::AlternateContent(alt) => {
+                    let val = alt.finish(&mut vars, RANGE_ZERO, range_join);
+                    if let Some(parent) = stack.last_mut().and_then(bullet_frame_val_mut) {
+                        parent.combine(&val, range_add);
+                    } else {
+                        root_val = Some(val);
+                    }
+                }
+                BulletFrame::Group(val) => {
+                    if let Some(parent) = stack.last_mut().and_then(bullet_frame_val_mut) {
+                        parent.combine(&val, range_add);
+                    } else {
+                        root_val = Some(val);
+                    }
+                }
+            },
             _ => {}
         }
         Some(())
     })?;
-    let (min, max) = root_range?;
+    let (min, max) = match root_val? {
+        MceVal::Const(v) => (range_min(v), range_max(v)),
+        MceVal::Table(rows) => {
+            let mut min = 2u8;
+            let mut max = 0u8;
+            for v in rows {
+                min = min.min(range_min(v));
+                max = max.max(range_max(v));
+            }
+            (min, max)
+        }
+    };
     if min >= 2 {
         Some(true)
     } else if max < 2 {

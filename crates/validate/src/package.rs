@@ -142,6 +142,10 @@ pub(crate) struct ContentTypes {
     malformed_overrides: HashSet<String>,
     /// Extensions (lowercased) that have a malformed `<Default>` declaration.
     malformed_defaults: HashSet<String>,
+    /// Malformed-key retention was incomplete (repeated or unreadable key attributes on a
+    /// declaration, or retained malformed keys hit the declaration budget); strict establishment
+    /// must withhold while unrelated prefix lookups remain available.
+    strict_incomplete: bool,
 }
 
 impl ContentTypes {
@@ -237,23 +241,48 @@ impl ContentTypes {
         self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
     }
 
+    /// Record a malformed or non-canonical declaration key within `cap`. Once the combined
+    /// malformed-key set reaches `cap`, stop retaining additional keys and mark strict
+    /// establishment unavailable without disturbing unrelated prefix lookups.
+    fn record_malformed_key(&mut self, is_override: bool, key: String, cap: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.malformed_defaults*2,field.malformed_overrides*2";
+            scope: "bounded malformed content-type key retention within the declaration budget";
+            loss: "malformed key set reaches the declaration budget";
+            fallback: "stop retaining new malformed keys and mark strict establishment unavailable without disturbing prefix lookups";
+            package_loss: "independent";
+        }
+
+        let total = self.malformed_overrides.len() + self.malformed_defaults.len();
+        let target = if is_override { &mut self.malformed_overrides } else { &mut self.malformed_defaults };
+        if target.contains(&key) {
+            return;
+        }
+        if total >= cap {
+            self.strict_incomplete = true;
+            return;
+        }
+        target.insert(key);
+    }
+
     /// Strict counterpart to [`ContentTypes::established`] for rules requiring a canonical,
-    /// uncontested manifest declaration: requires a complete manifest, rejects any malformed or
-    /// non-canonical `<Override>` for `part` (including missing or repeated leading `/`, extra
-    /// attributes, or disqualified paired content) even when a matching `<Default>` exists, and
-    /// rejects any malformed `<Default>` for `part`'s extension when falling back to defaults.
-    /// Unrelated malformed keys do not poison `part`.
+    /// uncontested manifest declaration: requires a complete manifest and complete malformed-key
+    /// retention, rejects any malformed or non-canonical `<Override>` for `part` (including
+    /// missing or repeated leading `/`, extra attributes, or disqualified paired content) even
+    /// when a matching `<Default>` exists, and rejects any malformed `<Default>` for `part`'s
+    /// extension when falling back to defaults. Unrelated malformed keys do not poison `part`.
     pub fn established_strict(&self, part: &str, ct: &str) -> bool {
         observation_contract! {
             rules: "-";
             collections: "field.incomplete*1,field.malformed_defaults*1,field.malformed_overrides*1,field.override_values*1";
             scope: "strict manifest establishment for one package part without poisoning unrelated keys";
-            loss: "unexamined content-type declarations, malformed declarations for the selected key, non-canonical Override PartName spelling, or disagreeing selecting values";
+            loss: "unexamined content-type declarations, incomplete malformed-key retention, malformed declarations for the selected key, non-canonical Override PartName spelling, or disagreeing selecting values";
             fallback: "withhold roles and grades that require a canonical, uncontested effective type";
             package_loss: "independent";
         }
 
-        if self.incomplete {
+        if self.incomplete || self.strict_incomplete {
             return false;
         }
         let norm = part.trim_start_matches('/').to_ascii_lowercase();
@@ -2493,7 +2522,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
-    let mut walk = ContentTypesWalk::default();
+    let mut walk = ContentTypesWalk { cap, ..ContentTypesWalk::default() };
     let mut complete = false;
     loop {
         if !guard.tick() {
@@ -2506,7 +2535,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
                 if opens && !guard.enter() {
                     break;
                 }
-                walk.on_open(reader.resolver(), &e, opens, cap, ct);
+                walk.on_open(reader.resolver(), &e, opens, ct);
             }
             Event::End(_) => {
                 guard.leave();
@@ -2562,40 +2591,19 @@ struct ContentTypesWalk {
     valid_root: bool,
     unknown_namespace: bool,
     count: usize,
+    cap: usize,
     capped: bool,
     pending: Option<PendingContentType>,
 }
 
 impl ContentTypesWalk {
     fn disqualify_pending(&mut self, ct: &mut ContentTypes) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.malformed_defaults*1,field.malformed_overrides*1";
-            scope: "disqualified paired content-type declaration key recording";
-            loss: "disallowed child or character content inside a paired Override or Default";
-            fallback: "record the disqualified key so strict manifest establishment withholds on it";
-            package_loss: "independent";
-        }
-
         if let Some(pending) = self.pending.take() {
-            if pending.is_override {
-                ct.malformed_overrides.insert(pending.key);
-            } else {
-                ct.malformed_defaults.insert(pending.key);
-            }
+            ct.record_malformed_key(pending.is_override, pending.key, self.cap);
         }
     }
 
-    fn on_open(&mut self, res: &NamespaceResolver, e: &BytesStart, opens: bool, cap: usize, ct: &mut ContentTypes) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.malformed_defaults*1,field.malformed_overrides*2";
-            scope: "bounded declaration collection for [Content_Types].xml start and empty tags";
-            loss: "declaration cap, non-canonical Override PartName, or schema-invalid manifest element";
-            fallback: "record non-canonical and rejected declaration keys for strict consumers while retaining valid prefix entries";
-            package_loss: "independent";
-        }
-
+    fn on_open(&mut self, res: &NamespaceResolver, e: &BytesStart, opens: bool, ct: &mut ContentTypes) {
         const CT_NS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/content-types";
         let ns = crate::xml::resolve_element(res, e.name()).0;
         let local = e.local_name();
@@ -2606,7 +2614,7 @@ impl ContentTypesWalk {
         if self.depth == 0 {
             self.valid_root = recognized && local.as_ref() == b"Types";
         } else if self.depth == 1 && self.valid_root && recognized && matches!(local.as_ref(), b"Default" | b"Override") {
-            if self.count >= cap {
+            if self.count >= self.cap {
                 self.capped = true;
             } else {
                 // Count recognized declarations at their opening event even when later rejected.
@@ -2614,7 +2622,7 @@ impl ContentTypesWalk {
                 match extract_content_type_entry(e) {
                     Some(ExtractedContentType::Valid(pending, canonical_key)) => {
                         if !canonical_key {
-                            ct.malformed_overrides.insert(pending.key.clone());
+                            ct.record_malformed_key(pending.is_override, pending.key.clone(), self.cap);
                         }
                         if opens {
                             self.pending = Some(pending);
@@ -2622,11 +2630,11 @@ impl ContentTypesWalk {
                             record_content_type(pending, ct);
                         }
                     }
-                    Some(ExtractedContentType::Malformed(is_override, keys)) => {
-                        let target = if is_override { &mut ct.malformed_overrides } else { &mut ct.malformed_defaults };
-                        for key in keys {
-                            target.insert(key);
+                    Some(ExtractedContentType::Malformed(is_override, key, retention_incomplete)) => {
+                        if let Some(key) = key {
+                            ct.record_malformed_key(is_override, key, self.cap);
                         }
+                        ct.strict_incomplete |= retention_incomplete;
                     }
                     None => {}
                 }
@@ -2928,9 +2936,10 @@ enum ExtractedContentType {
     /// Valid declaration plus `canonical_key` (`true` for any valid `Default`, and for an
     /// `Override` whose raw `PartName` starts with exactly one `/`).
     Valid(PendingContentType, bool),
-    /// A rejected `<Override>` (`true`) or `<Default>` (`false`) declaration together with any
-    /// readable target keys it attempted to declare.
-    Malformed(bool, Vec<String>),
+    /// A rejected `<Override>` (`true`) or `<Default>` (`false`) declaration together with at
+    /// most one readable normalized key and whether key retention for this element was incomplete
+    /// (for example repeated or unreadable key attributes).
+    Malformed(bool, Option<String>, bool),
 }
 
 /// Record a validated `Override` or `Default` content type declaration once its empty content
@@ -2960,15 +2969,16 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
 /// Enforces element QName validity, local attribute syntax (separating whitespace and trailing
 /// bytes), attribute value readability (including `xmlns` bindings), legal/unique `xmlns`
 /// declarations, exact non-namespace attribute set, key grammar, and `ST_ContentType` syntax.
-/// When rejected, preserves any readable key attribute(s) so strict consumers know the key had a
-/// malformed declaration without affecting unrelated keys or existing prefix lookups.
+/// When rejected, preserves at most one readable key attribute so strict consumers know the key
+/// had a malformed declaration without exceeding the declaration budget or affecting unrelated
+/// prefix lookups; repeated or unreadable key attributes mark strict retention incomplete.
 fn extract_content_type_entry(e: &BytesStart) -> Option<ExtractedContentType> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashSet*1,type.Vec*1";
+        collections: "type.HashSet*1";
         scope: "attributes on one byte-bounded [Content_Types].xml declaration element";
         loss: "malformed names, syntax or values, illegal or duplicate bindings, or schema-invalid manifest fields";
-        fallback: "omit the invalid declaration from prefix maps while recording its readable key(s) for strict establishment; valid sibling declarations remain observable";
+        fallback: "omit the invalid declaration from prefix maps while recording at most one readable key for strict establishment; repeated or unreadable keys mark strict retention incomplete without disturbing valid siblings";
         package_loss: "independent";
     }
 
@@ -2981,14 +2991,15 @@ fn extract_content_type_entry(e: &BytesStart) -> Option<ExtractedContentType> {
     let mut valid = valid_element_name(e.name().as_ref());
     let mut key: Option<String> = None;
     let mut canonical_key = true;
+    let mut retention_incomplete = false;
     let mut content_type: Option<String> = None;
     let mut seen_ns = HashSet::new();
-    let mut malformed_keys = Vec::new();
     let mut raw = e.attributes_raw();
     let mut raw_syntax_ok = true;
     for attr in e.attributes().with_checks(false) {
         let Ok(attr) = attr else {
             valid = false;
+            retention_incomplete = true;
             break;
         };
         if raw_syntax_ok {
@@ -3005,6 +3016,9 @@ fn extract_content_type_entry(e: &BytesStart) -> Option<ExtractedContentType> {
         }
         let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
             valid = false;
+            if raw_key == expected_key {
+                retention_incomplete = true;
+            }
             continue;
         };
         if !value.chars().all(craft_xml::is_xml_char) {
@@ -3017,20 +3031,15 @@ fn extract_content_type_entry(e: &BytesStart) -> Option<ExtractedContentType> {
             continue;
         }
         if raw_key == expected_key {
-            if is_override {
-                let trimmed = value.trim_start_matches('/');
-                if !trimmed.is_empty() {
-                    malformed_keys.push(trimmed.to_ascii_lowercase());
-                }
-                if !(value.starts_with('/') && !value.starts_with("//")) {
-                    canonical_key = false;
-                }
-            } else if !value.is_empty() {
-                malformed_keys.push(value.to_ascii_lowercase());
-            }
-            if key.replace(value.into_owned()).is_some() {
+            if key.is_some() {
                 valid = false;
+                retention_incomplete = true;
+                break;
             }
+            if is_override && !(value.starts_with('/') && !value.starts_with("//")) {
+                canonical_key = false;
+            }
+            key = Some(value.into_owned());
         } else if raw_key == b"ContentType" {
             if content_type.replace(value.into_owned()).is_some() {
                 valid = false;
@@ -3043,13 +3052,17 @@ fn extract_content_type_entry(e: &BytesStart) -> Option<ExtractedContentType> {
         valid = false;
     }
     if valid
-        && let (Some(key), Some(content_type)) = (key, content_type)
-        && let Some(key) = normalize_manifest_key(is_override, &key)
-        && let Some(entry) = normalize_content_type(&content_type)
+        && let (Some(raw_key), Some(content_type)) = (&key, &content_type)
+        && let Some(norm_key) = normalize_manifest_key(is_override, raw_key)
+        && let Some(entry) = normalize_content_type(content_type)
     {
-        return Some(ExtractedContentType::Valid(PendingContentType { is_override, key, entry }, canonical_key));
+        return Some(ExtractedContentType::Valid(PendingContentType { is_override, key: norm_key, entry }, canonical_key));
     }
-    Some(ExtractedContentType::Malformed(is_override, malformed_keys))
+    let malformed_key = key.and_then(|raw_key| {
+        let trimmed = if is_override { raw_key.trim_start_matches('/') } else { raw_key.as_str() };
+        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+    });
+    Some(ExtractedContentType::Malformed(is_override, malformed_key, retention_incomplete))
 }
 
 /// Validate and normalize a manifest entry key (`PartName` for `Override`, `Extension` for `Default`).
@@ -3607,6 +3620,73 @@ mod tests {
         let pkg = load(&raw, &mut Acc::with_limits(crate::Limits::default())).unwrap();
         assert!(has_collapsed_name(&pkg, "/WORD/charts/CHART1.xml"));
         assert!(!has_collapsed_name(&pkg, "word/charts/chart2.xml"));
+    }
+
+    #[test]
+    fn n4_malformed_keys_stay_within_declaration_budget_and_preserve_prefix_lookups() {
+        use std::fmt::Write;
+        let cap = 20_000usize;
+
+        // 1. One Override with 25,000 repeated PartName attributes against an entry limit of 20,000.
+        let mut xml = format!(
+            concat!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="xml" ContentType="{xml_ct}"/>"#,
+                r#"<Override PartName="/docProps/custom.xml" ContentType="{custom_ct}"/>"#,
+                r#"<Override PartName="/word/numbering.xml" ContentType="{num_ct}"/>"#,
+                r#"<Override"#,
+            ),
+            xml_ct = XML_CONTENT_TYPE,
+            custom_ct = CUSTOM_PROPERTIES_CONTENT_TYPE,
+            num_ct = NUMBERING_CONTENT_TYPE,
+        );
+        for i in 0..25_000usize {
+            let _ = write!(xml, r#" PartName="/k{i}""#);
+        }
+        xml.push_str(r#" ContentType="application/xml"/></Types>"#);
+
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(100_000, 512);
+        let capped = parse_content_types(&xml, &mut ct, cap, &mut guard);
+        assert!(!capped);
+        assert!(!ct.incomplete);
+        assert!(
+            ct.malformed_overrides.len() + ct.malformed_defaults.len() <= cap,
+            "retained {} malformed keys against budget {cap}",
+            ct.malformed_overrides.len() + ct.malformed_defaults.len()
+        );
+        assert!(ct.malformed_overrides.len() <= 1, "repeated PartName retained {} keys", ct.malformed_overrides.len());
+        assert!(!ct.established_strict("docProps/custom.xml", CUSTOM_PROPERTIES_CONTENT_TYPE));
+        assert!(!ct.established_strict("word/numbering.xml", NUMBERING_CONTENT_TYPE));
+        // Unrelated prefix lookups remain intact.
+        assert_eq!(ct.of("docProps/custom.xml"), Some(CUSTOM_PROPERTIES_CONTENT_TYPE));
+        assert!(ct.established("docProps/custom.xml", CUSTOM_PROPERTIES_CONTENT_TYPE));
+        assert_eq!(ct.of("word/other.xml"), Some(XML_CONTENT_TYPE));
+
+        // 2. Repeated Extension attributes on a Default obey the same bound and strict invalidation.
+        let mut def_xml = format!(
+            concat!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="xml" ContentType="{xml_ct}"/>"#,
+                r#"<Override PartName="/docProps/custom.xml" ContentType="{custom_ct}"/>"#,
+                r#"<Default"#,
+            ),
+            xml_ct = XML_CONTENT_TYPE,
+            custom_ct = CUSTOM_PROPERTIES_CONTENT_TYPE,
+        );
+        for i in 0..25_000usize {
+            let _ = write!(def_xml, r#" Extension="e{i}""#);
+        }
+        def_xml.push_str(r#" ContentType="application/xml"/></Types>"#);
+
+        let mut def_ct = ContentTypes::default();
+        let mut def_guard = ParseGuard::new(100_000, 512);
+        let def_capped = parse_content_types(&def_xml, &mut def_ct, cap, &mut def_guard);
+        assert!(!def_capped);
+        assert!(!def_ct.incomplete);
+        assert!(def_ct.malformed_overrides.len() + def_ct.malformed_defaults.len() <= 1);
+        assert!(!def_ct.established_strict("docProps/custom.xml", CUSTOM_PROPERTIES_CONTENT_TYPE));
+        assert_eq!(def_ct.of("docProps/custom.xml"), Some(CUSTOM_PROPERTIES_CONTENT_TYPE));
     }
 
     #[test]

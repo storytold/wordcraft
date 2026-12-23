@@ -775,3 +775,342 @@ fn f7_xml_corruption_in_numbering_withholds_mark_final_rule() {
         assert_rule_skipped(&report);
     }
 }
+
+fn s1_numbering_parts() -> (String, String, String, String) {
+    let orig = std::str::from_utf8(s1_fixture().get("word/numbering.xml")).unwrap().to_string();
+    let b0_start = orig.find(r#"<w:numPicBullet w:numPicBulletId="0">"#).expect("bullet 0 start");
+    let b1_start = orig.find(r#"<w:numPicBullet w:numPicBulletId="1">"#).expect("bullet 1 start");
+    let b1_end = b1_start + orig[b1_start..].find("</w:numPicBullet>").expect("bullet 1 end") + "</w:numPicBullet>".len();
+    (orig[..b0_start].to_string(), orig[b0_start..b1_start].to_string(), orig[b1_start..b1_end].to_string(), orig[b1_end..].to_string())
+}
+
+fn assert_s1_fires_without_rule_skip(report: &Report) {
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert_eq!(report.findings.len(), 1, "{report:?}");
+    let finding = &report.findings[0];
+    assert_eq!((finding.rule, finding.severity, finding.evidence), (RULE, Severity::Error, Evidence::Observed));
+    assert_eq!(finding.part.as_deref(), Some("word/numbering.xml"));
+    assert!(report.checks_run.contains(&RULE), "{report:?}");
+    assert!(!report.coverage_notes.iter().any(|note| note.starts_with(RULE)), "{report:?}");
+}
+
+fn assert_s1_credited_negative_without_rule_skip(report: &Report) {
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(report.checks_run.contains(&RULE), "{report:?}");
+    assert!(!report.coverage_notes.iter().any(|note| note.starts_with(RULE)), "{report:?}");
+}
+
+fn assert_s1_established_for_flag(report: &Report, flag: bool) {
+    if flag {
+        assert_s1_fires_without_rule_skip(report);
+    } else {
+        assert_s1_credited_negative_without_rule_skip(report);
+    }
+}
+
+#[test]
+fn n1_shadowed_duplicate_choice_preserves_established_pair() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+
+    // First Choice requires w14 (2 bullets), second Choice requires the same w14 binding (1 bullet,
+    // unreachable because first-match always picks Choice 1 when w14 holds), Fallback has 2 bullets.
+    let same_prefix = format!(
+        r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Choice Requires="w14">{b0}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+    );
+    // Same resolved w14 namespace URI via a distinct prefix on the second Choice is also unreachable.
+    let alias_prefix = format!(
+        r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Choice xmlns:alt="http://schemas.microsoft.com/office/word/2010/wordml" Requires="alt">{b0}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+    );
+    // Second Choice requiring a strict superset {w14, w15} is likewise subsumed by Choice 1 {w14}.
+    let subsumed_superset = format!(
+        r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Choice xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" Requires="w14 w15">{b0}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+    );
+
+    for numbering in [same_prefix, alias_prefix, subsumed_superset] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+        }
+    }
+
+    // Control: rebinding `w14` to a different namespace URI on the second Choice makes it
+    // genuinely reachable, so it must still withhold for both flag values.
+    let rebound_second = format!(
+        r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Choice xmlns:w14="urn:other-capability" Requires="w14">{b0}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", rebound_second.clone());
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
+}
+
+#[test]
+fn n1_complementary_sibling_and_nested_alternate_blocks_establish_pair() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+
+    // Two sibling blocks sharing w14: one supplies the pair in Choice and empty Fallback, the other
+    // supplies empty Choice and the pair in Fallback. The actual total is always 2.
+    let complementary_siblings = format!(
+        concat!(
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+    // Nested block sharing the outer Choice's w14 requirement: when outer Choice wins, inner w14
+    // Choice also holds, so every assignment yields 2 bullets.
+    let nested_shared = format!(
+        concat!(
+            r#"{prefix}<mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="w14"><mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent></mc:Choice>"#,
+            r#"<mc:Fallback>{b0}{b1}</mc:Fallback>"#,
+            r#"</mc:AlternateContent>{suffix}"#,
+        ),
+        prefix = prefix,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+
+    for numbering in [complementary_siblings, nested_shared] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+        }
+    }
+
+    // Control: two sibling blocks with distinct requirements (w14 vs w15) can sum to 0 when
+    // w14 is unsupported and w15 is supported, so this must still withhold.
+    let independent_siblings = format!(
+        concat!(
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><mc:Choice Requires="w15"/><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", independent_siblings.clone());
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
+}
+
+#[test]
+fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_negative_credit() {
+    let bind_mc_w14 = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+    };
+
+    let other_with_inner_alt = concat!(
+        r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other">"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="w14"><vt:bool>true</vt:bool></mc:Choice><mc:Fallback><vt:bool>false</vt:bool></mc:Fallback></mc:AlternateContent>"#,
+        r#"</property>"#,
+    );
+    let whole_other_in_alt = concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>true</vt:bool></property></mc:Choice>"#,
+        r#"<mc:Fallback><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>false</vt:bool></property></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    );
+
+    // 1. Direct _MarkAsFinal (true or false) + AlternateContent inside Other OR wrapping Other.
+    for extra in [other_with_inner_alt, whole_other_in_alt] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            bind_mc_w14(&mut doc);
+            replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{extra}</Properties>"));
+            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+        }
+    }
+
+    // 2. Neither property named _MarkAsFinal -> credited negative in both shapes.
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+    for extra in [other_with_inner_alt, whole_other_in_alt] {
+        let mut doc = s1_fixture();
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, extra);
+        assert_s1_credited_negative_without_rule_skip(&validate_bytes(&doc.build()));
+    }
+
+    // 3. Control: one arm genuinely introduces a second _MarkAsFinal property -> must still withhold.
+    let competing_second_flag = concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="_MarkAsFinal"><vt:bool>false</vt:bool></property></mc:Choice>"#,
+        r#"<mc:Fallback><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>false</vt:bool></property></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{competing_second_flag}</Properties>"));
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
+
+    // 4. Control: AlternateContent directly inside _MarkAsFinal alters the selected property -> withholds.
+    let mut alt_in_selected = s1_fixture();
+    bind_mc_w14(&mut alt_in_selected);
+    replace_part_text(
+        &mut alt_in_selected,
+        "docProps/custom.xml",
+        "<vt:bool>true</vt:bool>",
+        r#"<mc:AlternateContent><mc:Choice Requires="w14"><vt:bool>true</vt:bool></mc:Choice><mc:Fallback><vt:bool>false</vt:bool></mc:Fallback></mc:AlternateContent>"#,
+    );
+    assert_withheld(&validate_bytes(&alt_in_selected.build()));
+}
+
+#[test]
+fn n3_whitespace_character_data_inside_alternate_content_preserves_pair() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+
+    // Whitespace-only direct content in any XML serialization preserves the established pair.
+    for ws in [" ", "&#32;", "&#x20;", "<![CDATA[ ]]>", "<![CDATA[\t\r\n]]>"] {
+        let numbering = format!(
+            r#"{prefix}<mc:AlternateContent>{ws}<mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        );
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+        }
+    }
+}
+
+#[test]
+fn n3_non_whitespace_character_data_inside_alternate_content_withholds() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+
+    // Non-whitespace or unreadable direct content in any XML serialization consistently withholds.
+    for non_ws in ["A", "<![CDATA[A]]>", "&#65;", "&#x41;", "&amp;"] {
+        let numbering = format!(
+            r#"{prefix}<mc:AlternateContent>{non_ws}<mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        );
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_withheld(&validate_bytes(&doc.build()));
+        }
+    }
+}
+
+#[test]
+fn reverse_direction_controls_remain_unchanged() {
+    // Original S1 bytes fire exactly once with no coverage notes.
+    assert_s1_observed_error(&validate_bytes(S1_BYTES));
+
+    // Appending a 25,000-PartName Override in S1 still reports XML-MALFORMED and withholds.
+    {
+        let mut doc = s1_fixture();
+        let mut repeated = String::from("<Override");
+        for i in 0..25_000usize {
+            use std::fmt::Write;
+            let _ = write!(repeated, r#" PartName="/k{i}""#);
+        }
+        repeated.push_str(r#" ContentType="application/xml"/>"#);
+        replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{repeated}</Types>"));
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{report:?}");
+        assert_rule_skipped(&report);
+    }
+
+    // Numeric-reference TargetMode="Int&#101;rnal" establishes the internal edge.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(&mut doc, "_rels/.rels", r#"Target="docProps/custom.xml""#, r#"Target="docProps/custom.xml" TargetMode="Int&#101;rnal""#);
+        let report = validate_bytes(&doc.build());
+        if flag {
+            assert_s1_observed_error(&report);
+        } else {
+            assert_s1_credited_negative_without_rule_skip(&report);
+            assert!(report.coverage_notes.is_empty(), "{report:?}");
+        }
+    }
+
+    // Rejected Default shadowed by canonical Overrides still establishes custom and numbering.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(
+            &mut doc,
+            "[Content_Types].xml",
+            "</Types>",
+            r#"<Default Extension="xml" ContentType="application/xml" extra="x"/></Types>"#,
+        );
+        let report = validate_bytes(&doc.build());
+        if flag {
+            assert_s1_observed_error(&report);
+        } else {
+            assert_s1_credited_negative_without_rule_skip(&report);
+            assert!(report.coverage_notes.is_empty(), "{report:?}");
+        }
+    }
+
+    // Unique Transitional main with default namespace and case-varied absolute target.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(&mut doc, "_rels/.rels", r#"Target="word/document.xml""#, r#"Target="/WORD/DOCUMENT.XML""#);
+        let main = std::str::from_utf8(doc.get("word/document.xml"))
+            .unwrap()
+            .replace("<w:document ", r#"<document xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#)
+            .replace("</w:document>", "</document>");
+        doc.set("word/document.xml", main);
+        let report = validate_bytes(&doc.build());
+        if flag {
+            assert_s1_observed_error(&report);
+        } else {
+            assert_s1_credited_negative_without_rule_skip(&report);
+            assert!(report.coverage_notes.is_empty(), "{report:?}");
+        }
+    }
+
+    // Coexisting definitions: one outside + one in each arm, and two in each arm.
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    for numbering in [
+        format!(
+            r#"{prefix}{b0}<mc:AlternateContent><mc:Choice Requires="w14">{b1}</mc:Choice><mc:Fallback>{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+    ] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+        }
+    }
+}
