@@ -20,6 +20,15 @@ fn opened(path: &Path, words: &str) -> Session {
     s
 }
 
+/// `bytes` (base64) opened as `name` and marked saved, as the app does it in the browser: there
+/// they are the user's file, which can't be looked at again.
+fn opened_in_browser(name: &str, bytes: &str) -> Session {
+    let mut s = Session::new(Document::new());
+    run(&mut s, "file.open", json!({"path": name, "data": bytes}));
+    s.mark_saved(None);
+    s
+}
+
 fn edit_and_undo(s: &mut Session) {
     run(s, "text.insert", json!({"text": "x"}));
     assert!(s.dirty);
@@ -177,10 +186,15 @@ fn undo_in_a_document_that_was_never_saved_stays_unsaved() {
     edit_and_undo(&mut s);
     assert!(s.dirty, "a new document with a saved one's words");
 
-    // One put in the place of a document that came from a host's bytes, with no file to look at.
+    // One that a script passes in as bytes: `path` only names them.
     let bytes = crate::cmd::insert::base64_encode(&std::fs::read(&path).unwrap());
     let mut s = Session::new(Document::new());
-    run(&mut s, "file.open", json!({"path": "a host's name.dotx", "data": bytes}));
+    run(&mut s, "file.open", json!({"path": "a script's name.dotx", "data": bytes}));
+    edit_and_undo(&mut s);
+    assert!(s.run("file.closeDocument", &json!({})).is_err(), "no file holds it, so Close asks");
+
+    // One put in the place of a document from the browser, with no file to look at.
+    let mut s = opened_in_browser("a.dotx", &bytes);
     edit_and_undo(&mut s);
     assert!(!s.dirty);
     s.set_document(s.doc.clone());
@@ -189,8 +203,7 @@ fn undo_in_a_document_that_was_never_saved_stays_unsaved() {
     assert!(s.dirty);
 
     // Compare's new document takes the place of the one compared, and has no file either.
-    let mut s = Session::new(Document::new());
-    run(&mut s, "file.open", json!({"path": "a host's name.dotx", "data": bytes}));
+    let mut s = opened_in_browser("a.dotx", &bytes);
     run(&mut s, "review.compare", json!({"text": "Revised", "showIn": "new"}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(text(&s), OPENED);
@@ -210,8 +223,7 @@ fn undo_after_rename_is_saved_only_where_the_file_was_renamed_too() {
 
     let path = dir.join("b.docx");
     let bytes = crate::cmd::insert::base64_encode(&std::fs::read(&path).unwrap());
-    let mut s = Session::new(Document::new());
-    run(&mut s, "file.open", json!({"path": path.to_string_lossy(), "data": bytes}));
+    let mut s = opened_in_browser(&path.to_string_lossy(), &bytes);
     run(&mut s, "file.rename", json!({"name": "c"}));
     // Outside the browser Rename needs a file to move: take it away before Undo looks for it.
     std::fs::remove_file(dir.join("c.docx")).unwrap();

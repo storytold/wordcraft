@@ -285,7 +285,11 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if encrypted {
         s.password = password.map(crate::io::Password::new);
     }
-    s.mark_saved(None);
+    // Bytes passed in are in no file that is known here, so Undo back to them stays unsaved. In the
+    // browser, where they are the user's file, the app marks them saved.
+    if disk_stamp.is_some() {
+        s.mark_saved(None);
+    }
     Ok(
         json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
     )

@@ -3467,6 +3467,16 @@ fn web_undo_to_what_the_file_holds_leaves_nothing_to_save() {
     assert!(a.session.dirty, "saved over since");
 }
 
+/// On the desktop, bytes passed to `file.open` are in no file that the app knows.
+#[test]
+fn undo_to_bytes_opened_on_the_desktop_stays_unsaved() {
+    let mut a = app();
+    open_web_file(&mut a, "novel.docx");
+    a.execute("text.insert", json!({"text": "New "})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(a.execute("file.closeDocument", json!({})).is_err(), "Close asks");
+}
+
 /// The browser's file can't be looked at again. Once it may hold something else than the document
 /// had at a step of its history, no step counts as saved.
 #[test]

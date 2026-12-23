@@ -188,11 +188,6 @@ impl Session {
         self.saved = ticket.map(|t| super::SavedFile { doc: self.doc.clone(), password: self.password.clone(), unconfirmed: Some(t) });
     }
 
-    /// What the document's file holds isn't known: Undo and Redo leave it unsaved until its next save.
-    pub fn forget_saved(&mut self) {
-        self.saved = None;
-    }
-
     /// The browser wrote the file of the save `ticket` ([`Self::save_handed_over`]). The active
     /// document has nothing to save if Undo or Redo had already gone back to what was written.
     pub fn save_written(&mut self, ticket: u64) {
