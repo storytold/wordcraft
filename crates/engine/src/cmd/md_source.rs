@@ -332,6 +332,7 @@ fn parse_with_lines(current: &Document, text: &str) -> Result<(Document, Vec<usi
     doc.ensure_nonempty();
     doc.settings = current.settings.clone();
     doc.core = current.core.clone();
+    doc.chat = current.chat.clone();
     Arc::make_mut(&mut doc.styles).default_chr.lang = current.styles.default_chr.lang.clone();
     Ok((doc, lines))
 }

@@ -178,7 +178,7 @@ pub(crate) fn resolved_comment_draft(app: &WordApp) -> Option<u32> {
 
 /// Whether the open document has a comment or reply draft not yet written to it (typed, or
 /// kept after the document refused it): closing the page would lose it.
-pub(crate) fn has_comment_drafts(app: &WordApp) -> bool {
+pub fn has_comment_drafts(app: &WordApp) -> bool {
     state_has_drafts(&app.canvas.comments)
 }
 

@@ -501,7 +501,11 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         && m.get("source").and_then(Value::as_str).is_some_and(|t| t.trim_end().ends_with(source.trim_end()))
     {
         // A previous call committed the project but failed only on the deferred disk save:
-        // finalize without appending the same procedure twice.
+        // retry that save before finalizing, without appending the same procedure twice.
+        if let Err(e) = s.run("file.save", &json!({})) {
+            s.status = format!("the macro ran, but its save failed: {e}");
+            return Err(CmdError::Failed(format!("the macro ran, but its save failed: {e}")));
+        }
         s.recording = None;
         return Ok(json!({"recording": false, "module": module, "source": source, "steps": steps.len()}));
     }

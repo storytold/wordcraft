@@ -80,6 +80,7 @@ impl Session {
     /// commands that change it are refused.
     pub fn run(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         let dirty_before = self.dirty;
+        let undo_before = self.undo_state();
         let chat_before = self.doc.chat.clone();
         let room_document = self.collab.room.as_ref().map(|r| r.document);
         if self.depth > 0 && room_document == Some(self.document_id()) && matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
@@ -146,6 +147,7 @@ impl Session {
             if result.is_ok()
                 && let Some(e) = self.collab.flush_error.take()
             {
+                self.restore_undo(undo_before);
                 self.dirty = dirty_before || self.doc.chat != chat_before;
                 return Err(CmdError::Failed(e));
             }

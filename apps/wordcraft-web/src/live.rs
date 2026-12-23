@@ -786,6 +786,11 @@ impl Live {
             self.prepare_at = None;
             self.prepare_attempts = 0;
             self.show(s);
+            // The engine's initial sync clears s.dirty; restore the room's authoritative
+            // modified state reported by welcome.
+            if self.modified == Some(true) {
+                s.dirty = true;
+            }
         }
     }
 

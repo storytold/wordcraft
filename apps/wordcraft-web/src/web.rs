@@ -163,6 +163,7 @@ pub fn start() {
                             unsent,
                             retained,
                             doc_dirty,
+                            draft_dirty,
                             refused,
                             pending_save: false,
                         }
@@ -256,6 +257,8 @@ struct LiveShell {
     retained: Rc<Cell<bool>>,
     /// The document itself is dirty (not only UI-only drafts such as comments).
     doc_dirty: Rc<Cell<bool>>,
+    /// Unsaved UI-only drafts such as comment text.
+    draft_dirty: Rc<Cell<bool>>,
     /// The room refused the local edit: the dirty document holds work nobody else has.
     refused: Rc<Cell<bool>>,
     /// A Save arrived while the live configuration was still pending.
@@ -267,6 +270,7 @@ impl LiveShell {
     fn step(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
         self.run(app, events);
         self.doc_dirty.set(app.session.dirty);
+        self.draft_dirty.set(wordcraft_ui_egui::panes::has_comment_drafts(app));
         self.retained.set(app.session.active_room().is_some_and(|r| r.retains_rev(app.session.rev())));
         self.refused.set(app.session.active_room().is_some_and(|r| r.refused.is_some()));
         // The page owns the live room's document once that room joins (the initial join replaces
