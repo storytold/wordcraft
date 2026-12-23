@@ -946,7 +946,7 @@ impl std::error::Error for ChangedOnDisk {}
 /// are ready, just before they replace it (AutoSave, #7069): otherwise nothing is written.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
-    write_checked_source(path, bytes, unchanged, None)
+    write_checked_source(path, bytes, unchanged, None, false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -955,6 +955,7 @@ fn write_checked_source(
     bytes: &[u8],
     unchanged: Option<FileStamp>,
     source: Option<(&std::path::Path, FileStamp)>,
+    no_replace: bool,
 ) -> Result<FileStamp, String> {
     let name = |p: &std::path::Path| p.file_name().map_or_else(|| p.to_string_lossy(), |n| n.to_string_lossy()).to_string();
     let check = || {
@@ -968,6 +969,23 @@ fn write_checked_source(
             _ => Ok(()),
         }
     };
+    if no_replace {
+        if let Err(e) = check() {
+            return Err(if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) {
+                e.to_string()
+            } else {
+                format!("{}: {e}", path.display())
+            });
+        }
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        use std::io::Write as _;
+        file.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        return file.metadata().map(|m| FileStamp::of(&m)).map_err(|e| format!("{}: {e}", path.display()));
+    }
     match safe_save::write_checked(path, bytes, check) {
         Ok(meta) => Ok(FileStamp::of(&meta)),
         Err(e) if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) => Err(e.to_string()),
@@ -1057,7 +1075,7 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
-    save_generated_path(path, unchanged, None, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+    save_generated_path(path, unchanged, None, false, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
 }
 
 /// [`save_path_checked`] with an additional unchanged-source-file condition checked after
@@ -1070,8 +1088,9 @@ pub fn save_path_checked_source(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
     source: Option<(&std::path::Path, FileStamp)>,
+    no_replace: bool,
 ) -> Result<FileStamp, String> {
-    save_generated_path(path, unchanged, source, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+    save_generated_path(path, unchanged, source, no_replace, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
 }
 
 /// Write a PDF and report the non-metric substitutions used in that output.
@@ -1081,9 +1100,10 @@ pub(crate) fn save_pdf_with_font_notices(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
     source: Option<(&std::path::Path, FileStamp)>,
+    no_replace: bool,
 ) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
     let mut notices = Vec::new();
-    let stamp = save_generated_path(path, unchanged, source, || {
+    let stamp = save_generated_path(path, unchanged, source, no_replace, || {
         crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
     })?;
     Ok((stamp, notices))
@@ -1094,11 +1114,12 @@ fn save_generated_path(
     path: &std::path::Path,
     unchanged: Option<FileStamp>,
     source: Option<(&std::path::Path, FileStamp)>,
+    no_replace: bool,
     generate: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let bytes = generate()?;
-    write_checked_source(path, &bytes, unchanged, source)
+    write_checked_source(path, &bytes, unchanged, source, no_replace)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1106,6 +1127,7 @@ fn save_generated_path(
     path: &std::path::Path,
     _unchanged: Option<FileStamp>,
     _source: Option<(&std::path::Path, FileStamp)>,
+    _no_replace: bool,
     _generate: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<FileStamp, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
@@ -1138,9 +1160,10 @@ pub fn save_text_path_checked_source(
     text: &str,
     unchanged: Option<FileStamp>,
     source: Option<(&std::path::Path, FileStamp)>,
+    no_replace: bool,
 ) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
-    write_checked_source(path, text.as_bytes(), unchanged, source)
+    write_checked_source(path, text.as_bytes(), unchanged, source, no_replace)
 }
 
 /// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
@@ -1173,6 +1196,7 @@ pub fn save_path_checked_source(
     _opts: &ExportOptions,
     _unchanged: Option<FileStamp>,
     _source: Option<(&std::path::Path, FileStamp)>,
+    _no_replace: bool,
 ) -> Result<FileStamp, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
@@ -1183,6 +1207,7 @@ pub fn save_text_path_checked_source(
     _text: &str,
     _unchanged: Option<FileStamp>,
     _source: Option<(&std::path::Path, FileStamp)>,
+    _no_replace: bool,
 ) -> Result<FileStamp, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }

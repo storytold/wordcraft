@@ -463,6 +463,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let unchanged = if path == asked { unchanged } else { None };
     let source = source_unchanged.map(|stamp| (asked.as_path(), stamp));
     let renamed = (path != asked).then(|| asked.to_string_lossy().into_owned());
+    let no_replace = renamed.is_some() && (as_copy || s.path.as_deref() != Some(path.as_path()));
     // Whoever asked agreed to replace the name they gave, not the macro-enabled one: another
     // file already there under that name is left alone. This comes before the password is
     // taken, so a refused save leaves the password as it was.
@@ -526,14 +527,14 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let mut metric_font_notices = None;
     let written = match &exact {
-        Some(text) => crate::io::save_text_path_checked_source(&path, text, unchanged, source),
+        Some(text) => crate::io::save_text_path_checked_source(&path, text, unchanged, source, no_replace),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
-            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged, source).map(|(stamp, notices)| {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged, source, no_replace).map(|(stamp, notices)| {
                 metric_font_notices = Some(notices);
                 stamp
             })
         }
-        None => crate::io::save_path_checked_source(&path, doc, password, &opts, unchanged, source),
+        None => crate::io::save_path_checked_source(&path, doc, password, &opts, unchanged, source, no_replace),
     };
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     if written.is_err() || as_copy {
