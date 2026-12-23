@@ -323,6 +323,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
             return Err("this Visual Basic editor belongs to another document: open that document to save its drafts".into());
         }
+        let mut committed = false;
         let mut save = |e: &mut Editor, name: String, source: String| -> Result<(), String> {
             let mut params = json!({"name": name, "source": source});
             if let Some(plugin) = &e.plugin {
@@ -344,6 +345,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             }
             e.parked.retain(|(name, _)| name != &m.0);
             e.dirty = false;
+            committed = true;
         }
         while let Some((name, source)) = e.parked.pop() {
             if let Err(err) = save(&mut e, name.clone(), source.clone()) {
@@ -351,6 +353,10 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
                 return Err(err);
             }
+            committed = true;
+        }
+        if committed {
+            e.error = None;
         }
         app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
     } else {

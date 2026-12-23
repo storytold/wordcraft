@@ -519,11 +519,17 @@ impl Ctx {
                 {
                     let at = named.path(json!(id));
                     let fresh = fresh_at(&self.set_at, &at, fields);
+                    for (p, v) in &fresh {
+                        self.baseline.insert((key(&at), p.clone()), Some(v.clone()));
+                    }
                     self.cache.entry(key(&at)).or_default().extend(fresh);
                 }
             }
         }
         let fresh = fresh_at(&self.set_at, path, props);
+        for (p, v) in &fresh {
+            self.baseline.insert((key(path), p.clone()), Some(v.clone()));
+        }
         self.cache.entry(key(path)).or_default().extend(fresh);
     }
 

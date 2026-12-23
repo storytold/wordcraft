@@ -212,16 +212,8 @@ fn collect(e: &El, out: &mut Vec<RibbonButton>, depth: usize) {
         if name(c) == "button" && c.attr("idMso").is_none() && visible(c) && enabled(c) {
             let large = c.attr("size") == Some("large");
             let raw = c.attr("id").or(c.attr("idQ")).unwrap_or("");
-            // A prefixed idQ can be rebound by a namespace declaration on its own element;
-            // canonical XML parsing drops those bindings, so keep same-text controls distinct.
-            let mut id = raw.to_string();
-            if c.attr("id").is_none() && out.iter().any(|b| b.id == id) {
-                let mut n = 2usize;
-                while out.iter().any(|b| b.id == format!("{raw}#{n}")) {
-                    n += 1;
-                }
-                id = format!("{raw}#{n}");
-            }
+            // The global pass below assigns unique dispatch ids across all tabs and groups.
+            let id = raw.to_string();
             if let Some(mut b) = button(c, &id, large) {
                 if b.label.is_empty() {
                     b.label = b.id.clone();

@@ -1407,7 +1407,7 @@ fn handle_transport(s: &mut Session, plugin: &str, incoming: Incoming, generatio
             }
             if let Some(running) = wordcraft_plugin::get(plugin) {
                 running.exited(generation);
-                if any {
+                if any && !running.failure_counted(generation) {
                     running.count_failure(&why);
                 }
             }

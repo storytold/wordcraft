@@ -523,6 +523,24 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
             .as_deref()
             .is_some_and(|m| String::from_utf8_lossy(m).lines().any(|l| l.strip_prefix("R\t").and_then(|r| r.split('\t').next()) == Some(part)))
     };
+    // A ribbon part targeted by any non-ribbon relationship elsewhere in the package cannot be
+    // removed without losing that relationship: keep every ribbon in passthrough in that case.
+    let referenced_elsewhere = |part: &str| {
+        let manifest_hit = manifest.as_deref().is_some_and(|m| {
+            String::from_utf8_lossy(m).lines().any(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                f.len() >= 5 && f[0] == "R" && f[4] == part && !crate::custom_ui::is_ribbon_rel(f[3])
+            })
+        });
+        let roots_hit = String::from_utf8_lossy(&roots).lines().any(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            f.len() >= 3 && f[0] == "P" && f[2] == part && !crate::custom_ui::is_ribbon_rel(f[1])
+        });
+        manifest_hit || roots_hit
+    };
+    if ribbons.iter().any(|p| referenced_elsewhere(p)) {
+        return;
+    }
     let chosen = ribbons.iter().find(|t| doc.passthrough.get(t.as_str()).is_some_and(|b| crate::custom_ui::is_v14(b))).or_else(|| ribbons.first());
     let Some(chosen) = chosen else { return };
     if own_rels(chosen) {

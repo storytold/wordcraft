@@ -416,6 +416,7 @@ pub struct Plugin {
     failed: AtomicBool,
     /// The last generation retired by `exited`, so a late Exited marker can still count a failure.
     last_exited: AtomicU64,
+    failure_counted: AtomicU64,
     /// Startup rollback restored the replaced files; reload the registration from them.
     rollback_reload: AtomicBool,
     /// This plugin was loaded over a replaced backup and owns settling that update.
@@ -447,6 +448,7 @@ impl Plugin {
             blocked: Mutex::new(Vec::new()),
             failed: AtomicBool::new(false),
             last_exited: AtomicU64::new(0),
+            failure_counted: AtomicU64::new(0),
             rollback_reload: AtomicBool::new(false),
             update_backup,
         }
@@ -669,6 +671,7 @@ impl Plugin {
                 };
                 if generation != 0 {
                     self.last_exited.store(generation, Ordering::Relaxed);
+                    self.failure_counted.store(generation, Ordering::Relaxed);
                 }
                 *failures += 1;
                 log::warn!("plugin {}: {} (failure {failures} of {MAX_FAILURES})", self.manifest.id, e.message);
@@ -865,6 +868,11 @@ impl Plugin {
     /// Whether `generation` was the last connection retired by `exited`.
     pub fn recently_exited(&self, generation: u64) -> bool {
         generation != 0 && self.last_exited.load(Ordering::Relaxed) == generation
+    }
+
+    /// Whether retirement of `generation` already counted its failure in a pending request.
+    pub fn failure_counted(&self, generation: u64) -> bool {
+        generation != 0 && self.failure_counted.load(Ordering::Relaxed) == generation
     }
 
     /// Whether any connection is running.

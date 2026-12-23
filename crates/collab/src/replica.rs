@@ -606,6 +606,20 @@ impl Replica {
 
     // ------------------------------------------------------------ remote changes
 
+    /// Validates an update against the current state in a scratch document so a rejected
+    /// block cannot leave earlier blocks integrated in the live Yrs document.
+    fn preflight_update(&self, update: &[u8]) -> bool {
+        let full = self.full_state();
+        let valid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scratch = Doc::new();
+            let Ok(base) = Update::decode_v1(&full) else { return false };
+            let Ok(incoming) = Update::decode_v1(update) else { return false };
+            let mut txn = scratch.transact_mut();
+            txn.apply_update(base).is_ok() && txn.apply_update(incoming).is_ok()
+        }));
+        matches!(valid, Ok(true))
+    }
+
     /// Applies a remote update (sync step 2 or an incremental update) to the shared document.
     /// The model follows at the next [`Replica::refresh`]. An update that skips some of a peer's
     /// changes waits until the gap is filled ([`Replica::has_gaps`]).
@@ -623,15 +637,7 @@ impl Replica {
             .map_err(|e| CollabError::Corrupt(e.to_string()))?;
         // Validate every update against the current state in a scratch document first so a
         // rejected block cannot leave earlier blocks integrated in the live Yrs document.
-        let full = self.full_state();
-        let valid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let scratch = Doc::new();
-            let Ok(base) = Update::decode_v1(&full) else { return false };
-            let Ok(incoming) = Update::decode_v1(update) else { return false };
-            let mut txn = scratch.transact_mut();
-            txn.apply_update(base).is_ok() && txn.apply_update(incoming).is_ok()
-        }));
-        if !matches!(valid, Ok(true)) {
+        if !self.preflight_update(update) {
             return Err(CollabError::Corrupt("the update couldn't be applied atomically".into()));
         }
         foreign_meta(update)?;
@@ -669,6 +675,9 @@ impl Replica {
             let Some(i) = ready else { break };
             let (h, charged) = self.held.remove(i);
             self.held_bytes = self.held_bytes.saturating_sub(h.len());
+            if !self.preflight_update(&h) {
+                return Err(CollabError::Corrupt("the held update couldn't be applied atomically".into()));
+            }
             if let Ok(u) = Update::decode_v1(&h) {
                 match self.integrate(u) {
                     Ok(()) if charged => self.account(h.len())?,
