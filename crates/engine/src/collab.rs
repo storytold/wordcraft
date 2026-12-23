@@ -975,6 +975,11 @@ fn apply_refreshed(s: &mut Session, r: &mut Room, out: wordcraft_collab::Refresh
 }
 
 impl Room {
+    /// Whether this room carries an end-to-end encryption key.
+    pub fn is_encrypted(&self) -> bool {
+        self.key.is_some()
+    }
+
     /// Whether the healthy, joined room has retained the document revision `rev`.
     pub fn retains_rev(&self, rev: u64) -> bool {
         self.replica.is_ready() && self.refused.is_none() && !self.joining && self.synced_rev == rev

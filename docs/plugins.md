@@ -190,8 +190,8 @@ file writes (`file.save`, `file.saveAs`, `file.saveTemplate`) and undo history (
 selection; `"raw": true` types the text without AutoCorrect. WordCraft runs the commands in
 order, as **one undoable step**: if any fails, the document goes back to how it was and the error
 is shown. Repeat and a recorded macro repeat the add-in command, not its parts. `message` is shown
-in the status bar, and `result` is passed back to the caller of `plugins.run`. A command may take
-up to 60 s.
+in the status bar, and `result` is passed back to the caller of `plugins.run`. A command is
+limited to 60 s without a host request (an inactivity timeout, not a total-duration limit).
 
 ### Errors and failures
 
@@ -601,7 +601,8 @@ in the zip are kept.
 
 ## Limits and next steps
 
-- Commands are synchronous: the window waits while an add-in works (up to 60 s).
+- Commands are synchronous: the window waits while an add-in works, limited by a 60 s inactivity
+  timeout (not a total-duration limit).
 - Add-ins show dialogs WordCraft draws (protocol 1.2: lists, forms, messages; no HTML), not
   panes of their own (Office add-ins can: their task panes). They hear documents open, save and
   close, not typing or the selection changing. A command sees the selection and the caret's

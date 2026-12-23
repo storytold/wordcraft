@@ -560,9 +560,10 @@ impl Session {
     /// document's slot to update. Nothing is cloned or laid out.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recovery_docs(&mut self) -> impl Iterator<Item = crate::recovery::DocRecovery<'_>> {
+        let encrypted_room = self.collab.room.as_ref().is_some_and(|r| r.is_encrypted() && r.document == self.document_id);
         let active = crate::recovery::DocRecovery {
             id: self.document_id,
-            wants_copy: self.dirty && self.password.is_none(),
+            wants_copy: self.dirty && self.password.is_none() && !encrypted_room,
             rev: self.rev,
             doc: &self.doc,
             path: self.path.as_deref(),
@@ -582,7 +583,8 @@ impl Session {
     /// its revision.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recovery_slots(&self) -> impl Iterator<Item = (bool, u64, &crate::recovery::Slot)> {
-        std::iter::once((self.dirty && self.password.is_none(), self.rev, &self.recovery_slot))
+        let encrypted_room = self.collab.room.as_ref().is_some_and(|r| r.is_encrypted() && r.document == self.document_id);
+        std::iter::once((self.dirty && self.password.is_none() && !encrypted_room, self.rev, &self.recovery_slot))
             .chain(self.others.iter().map(|d| (d.dirty && d.password.is_none(), d.rev, &d.recovery_slot)))
     }
 

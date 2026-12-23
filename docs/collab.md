@@ -196,9 +196,12 @@ they stay with their text.
 - **Recovery.** Every 30 s the desktop app writes an unencrypted room's whole state into
   `<settings folder>/live-sessions/room-<hash>.json`; joining that room again (`mode: join`) merges it
   first, so offline edits made before a crash aren't lost. An encrypted room deliberately writes no
-  plaintext checkpoint: local edits not yet in the room can be lost if the app crashes, so the
-  recovery procedure is for unencrypted rooms. Leaving deletes the checkpoint this session owns
-  (restored or wrote), not another session's file with the same room name.
+  plaintext checkpoint and desktop recovery skips a plaintext copy of its active document: local
+  edits not yet in the room can be lost if the app crashes, so the recovery procedure is for
+  unencrypted rooms. Recovery stops when a room reaches its limit: size-rejected local edits are
+  not sent, and `save_collab_recovery` skips refused rooms, so save the document before leaving a
+  refused session. Leaving deletes the checkpoint this session owns (restored or wrote), not
+  another session's file with the same room name.
 - **Another document**: opening or making another document ends the session (the transport is
   told).
 - **Viewers** (`role: view`) can't edit; anything that changes their document goes back to the

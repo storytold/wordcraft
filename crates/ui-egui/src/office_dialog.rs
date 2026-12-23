@@ -24,6 +24,14 @@ pub enum OfficeDialog {
 }
 
 impl OfficeDialog {
+    /// Whether this is a Visual Basic editor with drafts not yet committed to the document.
+    pub fn dirty_vba(&self) -> bool {
+        matches!(
+            self,
+            OfficeDialog::Developer(crate::dialogs_developer::DevDialog::VisualBasic(e)) if e.dirty || !e.parked.is_empty()
+        )
+    }
+
     /// The name the dialog opened under (`ui.dialog`'s `name`).
     pub fn name(&self) -> &'static str {
         match self {

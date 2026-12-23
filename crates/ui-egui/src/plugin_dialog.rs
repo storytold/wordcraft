@@ -42,7 +42,7 @@ pub struct PluginDialog {
     pub plugin: String,
     /// Written as `spec`: `dialogs::Dialog` is tagged by a `dialog` key, which a field of that
     /// name would overwrite in the UI state a script reads.
-    #[serde(rename = "spec")]
+    #[serde(rename = "spec", serialize_with = "serialize_dialog")]
     pub dialog: Dialog,
     filter: String,
     /// Indices of the items for `filtered_for`'s filter.
@@ -63,6 +63,17 @@ pub struct PluginDialog {
     /// Join discard consent owned by this dialog's continuation (#8297).
     #[serde(skip)]
     pub join_discard: Option<(u64, u64)>,
+}
+
+/// Secret defaults are never exposed in UI state or script inspection.
+fn serialize_dialog<S: serde::Serializer>(d: &Dialog, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut redacted = d.clone();
+    for f in &mut redacted.fields {
+        if f.kind == FieldKind::Secret {
+            f.value = Value::String(String::new());
+        }
+    }
+    serde::Serialize::serialize(&redacted, serializer)
 }
 
 /// What the user did this frame.
