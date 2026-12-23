@@ -61,9 +61,10 @@ fn a_shape_dragged_back_to_the_page_its_paragraph_starts_on_stays_there() {
 fn a_shape_dropped_just_after_a_page_break_in_a_paragraph_stays_there() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     let text = "The quick brown fox jumps over the lazy dog. ";
-    s.run("text.insert", &json!({"text": text.repeat(20)})).unwrap();
-    s.run("insert.pageBreak", &json!({})).unwrap();
-    s.run("text.insert", &json!({"text": text.repeat(40)})).unwrap();
+    // A break inside the paragraph, as files have it (Insert › Page Break puts one in a
+    // paragraph of its own, #3403).
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    s.run("text.insert", &json!({"text": format!("{}{brk}{}", text.repeat(20), text.repeat(40))})).unwrap();
     assert_eq!(s.doc.body.len(), 1, "one paragraph");
     s.run("caret.docStart", &json!({})).unwrap();
     s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
@@ -1779,6 +1780,124 @@ fn text_direction_alignment_and_links() {
     assert!(s.doc.text_box_chains().is_empty());
 }
 
+/// #10051: cutting the paragraph holding a linked box's anchor and pasting it elsewhere keeps
+/// the link, so the overflow shows in the second box again; a copy pasted stands alone, and
+/// undo puts each step back.
+#[test]
+fn cut_and_pasted_linked_text_box_keeps_its_link() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Para one here.\nPara two here.\nEnd."));
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("insert.textBox", &json!({"text": "Some text that flows on"})).unwrap();
+    let a = text_box_target(&s).unwrap().1;
+    s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).unwrap();
+    s.run("insert.textBox", &json!({})).unwrap();
+    let b = text_box_target(&s).unwrap().1;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    let shown_in_two = |s: &mut Session, id: u32| {
+        let l = s.layout();
+        l.pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter(|it| matches!(it, wordcraft_layout::Placed::Object { text_box: Some(t), .. } if *t == id))
+            .count()
+            == 2
+    };
+    assert!(shown_in_two(&mut s, a));
+
+    // A copy of the paragraph pasted at the end: a second, unlinked box.
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    assert_eq!(s.doc.parts.values().filter(|p| p.body.next == Some(b)).count(), 1, "the copy stands alone");
+    s.run("edit.undo", &json!({})).unwrap();
+
+    // Cut and pasted at the end: the moved box links on to B, and B shows its overflow.
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+    s.run("edit.cut", &json!({})).unwrap();
+    assert!(s.doc.text_box_chains().is_empty());
+    s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
+    assert_eq!((chain.len(), chain.last()), (2, Some(&b)));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(chain[0])), "Some text that flows on");
+    assert!(shown_in_two(&mut s, chain[0]), "B shows the moved box's story");
+
+    // Undo the paste, then the cut: the document is as it was, linked.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.text_box_chains().is_empty());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+}
+
+/// #10051 review: with Track Changes on, the cut leaves the box's anchor in the text as a
+/// tracked deletion. The pasted box takes over the link, so accepting all keeps the chain;
+/// rejecting all keeps the original's.
+#[test]
+fn tracked_cut_and_pasted_linked_text_box_keeps_its_link() {
+    let setup = || {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Para one here.\nPara two here.\nEnd."));
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        s.run("insert.textBox", &json!({"text": "Some text that flows on"})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).unwrap();
+        s.run("insert.textBox", &json!({})).unwrap();
+        let b = text_box_target(&s).unwrap().1;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+        s.run("edit.cut", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        s.run("review.trackChanges", &json!({"value": false})).unwrap();
+        (s, b)
+    };
+    let (mut s, b) = setup();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after accepting: {chains:?}") };
+    assert_eq!(chain.last(), Some(&b));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(chain[0])), "Some text that flows on");
+
+    let (mut s, b) = setup();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after rejecting: {chains:?}") };
+    assert_eq!(chain.last(), Some(&b));
+    assert_eq!(s.doc.parts.values().filter(|p| p.body.next == Some(b)).count(), 1);
+}
+
+/// #10051 review: a column selection's cut builds its own fragment from the rows; the box it
+/// takes still links on to the unchanged B when pasted back.
+#[test]
+fn column_cut_linked_text_box_keeps_its_link() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Para one here.\nPara two here.\nEnd."));
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("insert.textBox", &json!({"text": "Some text that flows on"})).unwrap();
+    let a = text_box_target(&s).unwrap().1;
+    s.run("caret.set", &json!({"pos": Pos::body(2, 0)})).unwrap();
+    s.run("insert.textBox", &json!({})).unwrap();
+    let b = text_box_target(&s).unwrap().1;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+
+    s.run("select.column", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 14)})).unwrap();
+    let clip = s.run("edit.cut", &json!({})).unwrap();
+    assert!(!s.doc.shown_text_boxes().contains(&a), "the cut took A's anchor");
+    s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+    // Paste what the cut put on the system clipboard, as the app does.
+    s.run("edit.paste", &clip).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
+    assert_eq!(chain.last(), Some(&b));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(chain[0])), "Some text that flows on");
+}
+
 #[test]
 fn shape_alt_text_and_decorative_are_one_undo_step_each() {
     let mut s = Session::new(wordcraft_doc::Document::new());
@@ -2975,4 +3094,246 @@ fn create_link_allows_empty_or_whitespace_destinations() {
             assert!(s.doc.text_box_chains().is_empty());
         }
     }
+}
+
+#[test]
+fn create_link_refuses_manual_breaks() {
+    for br in [wordcraft_doc::para::LINE_BREAK, wordcraft_doc::para::PAGE_BREAK, wordcraft_doc::para::COLUMN_BREAK] {
+        let (mut s, _source, target) = create_link_fixture();
+        let br_str = br.to_string();
+        s.run("text.insert", &json!({"text": br_str})).unwrap();
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        let result = s.run("shape.link", &json!({"target": 1}));
+        assert_eq!(result, Err(CmdError::Failed("the text box to link to must be empty".into())), "break {br:?}");
+        assert!(s.doc.text_box_chains().is_empty());
+        assert_eq!(s.doc.plain_text(StoryRef::Part(target)), br_str);
+    }
+}
+
+/// Deleting a linked follower must leave the surviving predecessor usable for Create Link.
+#[test]
+fn deleting_linked_follower_allows_relink_and_undo() {
+    let (mut s, a, b) = create_link_fixture();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(s.doc.text_box_chains().is_empty());
+    assert!(!s.doc.parts.contains_key(&b));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.backspace", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    s.run("insert.textBox", &json!({})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains().len(), 1);
+}
+
+/// Removing a middle box keeps the rest of its chain flowing.
+#[test]
+fn deleting_middle_text_box_splices_chain() {
+    let (mut s, a, b) = create_link_fixture();
+    s.run("caret.set", &json!({"pos": Pos::body(0, 2 * wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    let c = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("shape.link", &json!({"target": 2})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, c]]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+}
+
+/// #11479: deleting the head box of a linked chain promotes the next box to head and moves the
+/// chain's text onto it so the surviving boxes keep rendering the text.
+#[test]
+fn deleting_head_text_box_promotes_successor_and_keeps_text() {
+    for command in ["text.delete", "text.backspace"] {
+        let (mut s, a, b) = create_link_fixture();
+        s.run("caret.set", &json!({"pos": Pos::body(0, 2 * wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        let c = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        s.run("select.objects", &json!({"index": 1})).unwrap();
+        s.run("shape.link", &json!({"target": 2})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        let expected_text = s.doc.plain_text(StoryRef::Part(a));
+        s.run(command, &json!({})).unwrap();
+        assert!(!s.doc.parts.contains_key(&a), "{command}: head should be removed");
+        assert_eq!(s.doc.text_box_chains(), vec![vec![b, c]], "{command}: B->C should remain linked");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(b)), expected_text, "{command}: B should inherit the chain's text");
+
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]], "{command}: undo restores A->B->C");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(a)), expected_text, "{command}: undo restores A's text");
+    }
+
+    // Two-box chain: deleting A leaves B standalone with the text.
+    let (mut s, a, b) = create_link_fixture();
+    let expected_text = s.doc.plain_text(StoryRef::Part(a));
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(!s.doc.parts.contains_key(&a));
+    assert!(s.doc.parts.contains_key(&b));
+    assert!(s.doc.text_box_chains().is_empty());
+    assert_eq!(s.doc.plain_text(StoryRef::Part(b)), expected_text);
+}
+
+/// An ordinary unlinked box can still be removed.
+#[test]
+fn deleting_unlinked_text_box() {
+    let (mut s, a, b) = create_link_fixture();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(s.doc.parts.contains_key(&a));
+    assert!(!s.doc.parts.contains_key(&b));
+    assert!(s.doc.text_box_chains().is_empty());
+}
+
+#[test]
+fn column_delete_reconnects_linked_text_box() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    // Exercise column dispatch with exact paragraph ranges, independent of screen geometry.
+    let start = Pos::body(1, 0);
+    let end = Pos::body(1, wordcraft_doc::para::OBJ.len_utf8());
+    assert_eq!(s.doc.para_at(&start).unwrap().object_at(0).and_then(|o| o.text_boxes().first().copied()), Some(b));
+    let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+    s.sel = sel.clone();
+    s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+    assert_eq!(s.column_segments().unwrap().len(), 1);
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(!s.doc.parts.contains_key(&b));
+    assert!(s.doc.parts.contains_key(&a));
+    assert!(s.doc.parts[&a].body.next.is_none());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+}
+
+/// Clearing a selected table cell removes its box anchor, while Backspace over
+/// the whole table removes the table itself.
+#[test]
+fn table_deletion_reconnects_external_text_box() {
+    for command in ["text.delete", "text.backspace"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        let path = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.depth() > 0).unwrap();
+        let pos = Pos { story: StoryRef::Body, path, off: 0 };
+        s.run("caret.set", &json!({"pos": pos})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        s.run("select.objects", &json!({"index": 1})).unwrap();
+        s.run("table.selectTable", &json!({})).unwrap();
+        let table_path = s.cell_range().unwrap().table.clone();
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(s.doc.table(StoryRef::Body, &table_path).is_some(), command == "text.delete");
+        assert!(s.doc.parts[&a].body.next.is_none());
+        assert!(!s.doc.parts.contains_key(&b));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    }
+}
+
+/// Word deletion and typing over a selection also splice a removed follower out of its chain.
+#[test]
+fn word_delete_and_typing_over_follower_reconnect_chain() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    for command in ["text.deleteWordBack", "text.deleteWordForward", "text.insert"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+        match command {
+            "text.deleteWordBack" => s.run("caret.set", &json!({"pos": Pos::body(1, obj)})).map(|_| ()).unwrap(),
+            "text.deleteWordForward" => s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).map(|_| ()).unwrap(),
+            _ => s.sel = crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, obj) },
+        }
+        let args = if command == "text.insert" { json!({"text": "x"}) } else { json!({}) };
+        s.run(command, &args).unwrap();
+        assert!(!s.doc.parts.contains_key(&b), "{command}");
+        assert!(s.doc.parts[&a].body.next.is_none(), "{command}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
+    }
+}
+
+/// Three linked boxes A → B → C, each in a paragraph of its own, then an unlinked box D; the
+/// boxes' stories in that order.
+fn chain_and_spare_box() -> (Session, [u32; 4]) {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("\n\n\n"));
+    let ids = [0, 1, 2, 3].map(|i| {
+        s.run("caret.set", &json!({"pos": Pos::body(i, 0)})).unwrap();
+        let text = ["Flow", "", "", "Spare"][i];
+        s.run("insert.textBox", &json!({"text": text})).unwrap()["story"].as_u64().unwrap() as u32
+    });
+    for i in 0..2 {
+        s.run("select.objects", &json!({"index": i})).unwrap();
+        s.run("shape.link", &json!({"target": i + 1})).unwrap();
+    }
+    assert_eq!(s.doc.text_box_chains(), vec![vec![ids[0], ids[1], ids[2]]]);
+    (s, ids)
+}
+
+/// #11477: whatever replaces a selected follower takes it out of its chain, as Delete does: the
+/// box before it links on to the one after it, or to none. Undo brings the chain back.
+#[test]
+fn replacing_a_linked_follower_reconnects_its_chain() {
+    let data = super::super::insert::base64_encode(&png(19, 13));
+    let replace: [(&str, Value); 6] = [
+        ("edit.paste", json!({})),
+        ("edit.pasteMerge", json!({})),
+        ("edit.pasteText", json!({})),
+        ("insert.textBox", json!({})),
+        ("insert.picture", json!({"data": data})),
+        ("insert.table", json!({"rows": 1, "cols": 1})),
+    ];
+    for (command, params) in &replace {
+        for (follower, left) in [(1, vec![0, 2]), (2, vec![0, 1])] {
+            let (mut s, ids) = chain_and_spare_box();
+            s.run("select.objects", &json!({"index": 3})).unwrap();
+            s.run("edit.copy", &json!({})).unwrap();
+            s.run("select.objects", &json!({"index": follower})).unwrap();
+            s.run(command, params).unwrap();
+            assert!(!s.doc.parts.contains_key(&ids[follower]), "{command}");
+            assert_eq!(s.doc.text_box_chains(), vec![left.iter().map(|i| ids[*i]).collect::<Vec<_>>()], "{command} over box {follower}");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc.text_box_chains(), vec![vec![ids[0], ids[1], ids[2]]], "{command} undone");
+        }
+    }
+}
+
+/// #11477: a copy of the follower pasted over that follower takes its place in the chain.
+#[test]
+fn a_follower_pasted_over_itself_stays_in_its_chain() {
+    let (mut s, ids) = chain_and_spare_box();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
+    assert_eq!((chain.len(), chain[0], chain[2]), (3, ids[0], ids[2]));
 }

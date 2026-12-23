@@ -165,6 +165,10 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
 }
 
 fn recent_list(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
+    // Older browser preferences can still contain names. Neither File page can reopen them (#7338).
+    if app.browser_saves() {
+        return Vec::new();
+    }
     // Only this section uses the roomier text and file icons.
     super::Stack::new()
         .fill_width()
@@ -208,7 +212,7 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     let (_, rect) = ui.allocate_space(egui::vec2(size.x.min(ui.available_width()), size.y));
     let _ = badge.show_at(ui, rect);
     if recent.is_empty() {
-        let empty = if app.ui.backstage_page == "open" { label("Documents you open will show up here.") } else { words.no_recent.clone() };
+        let empty = label("Documents you open will show up here.");
         let _ = Text::new(empty).shade(Shade::Muted).show(ui);
         return Vec::new();
     }

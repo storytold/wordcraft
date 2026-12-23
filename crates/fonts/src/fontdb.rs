@@ -95,6 +95,8 @@ pub struct FontDb {
     fallbacks: RwLock<FallbackCache>,
     run_fallbacks: RwLock<RunFallbackCache>,
     diagram_fallbacks: RwLock<DiagramFallbackCache>,
+    /// The lowercased names [`FontDb::has_family`] accepts ([`FontDb::family_set`]), with the state it was built from.
+    family_set: Mutex<Option<catalog::FamilySetMemo>>,
     #[cfg(test)]
     diagram_searches: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -172,6 +174,7 @@ impl FontDb {
             fallbacks: RwLock::new(FallbackCache::default()),
             run_fallbacks: RwLock::new(RunFallbackCache::default()),
             diagram_fallbacks: RwLock::new(DiagramFallbackCache::default()),
+            family_set: Mutex::new(None),
             #[cfg(test)]
             diagram_searches: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -230,11 +233,10 @@ impl FontDb {
         GLOBAL.get_or_init(|| FontDb::with_font_dirs(system_font_dirs()))
     }
 
-    /// The process-wide database if something has started it ([`FontDb::global`]), without
-    /// starting it. Code that only observes the database, or releases what it put there, uses this:
-    /// it neither loads the system fonts nor fixes which database a test process gets before the
-    /// test has chosen one.
-    pub fn global_if_started() -> Option<&'static FontDb> {
+    /// The global database if it is already initialized, without initializing it. Code that only
+    /// observes the database, or releases what it put there, uses this: it neither loads the
+    /// system fonts nor fixes which database a test process gets before the test has chosen one.
+    pub fn global_if_init() -> Option<&'static FontDb> {
         GLOBAL.get()
     }
 
@@ -242,7 +244,21 @@ impl FontDb {
     /// it isn't started, since no font can have been added or removed yet. Layout cache keys read
     /// this.
     pub fn global_generation() -> u64 {
-        Self::global_if_started().map_or(0, FontDb::generation)
+        Self::global_if_init().map_or(0, FontDb::generation)
+    }
+
+    /// True if `self` is the initialized global database, without initializing it.
+    pub(crate) fn is_global(&self) -> bool {
+        Self::global_if_init().is_some_and(|global| std::ptr::eq(self, global))
+    }
+
+    /// A fresh, isolated database holding only the repository's pinned bundled fonts, with
+    /// system fallback disabled.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_fonts() -> Self {
+        let db = Self::with_static_fonts(Vec::new(), BUNDLED.iter().copied());
+        db.set_system_fallback(false);
+        db
     }
 
     /// Initialize a test process with only the repository's pinned bundled fonts: no optional
@@ -256,9 +272,7 @@ impl FontDb {
             let mut installed = false;
             GLOBAL.get_or_init(|| {
                 installed = true;
-                let db = Self::with_static_fonts(Vec::new(), BUNDLED.iter().copied());
-                db.set_system_fallback(false);
-                db
+                Self::test_fonts()
             });
             installed
         })
