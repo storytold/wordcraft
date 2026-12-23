@@ -296,7 +296,8 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
 /// 1.7 em), so a form would lay out differently on each computer. The two values are tuned against
 /// measurements of a proprietary word processor's output of one of our own documents.
 pub fn check_box_font_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
-    if !family.trim().eq_ignore_ascii_case("MS Gothic") {
+    // The font's English and Japanese names. Japanese documents use the second.
+    if !["MS Gothic", "ＭＳ ゴシック"].iter().any(|name| family.trim().eq_ignore_ascii_case(name)) {
         return None;
     }
     // A document can embed another face under this name: one that isn't one em tall keeps its line.

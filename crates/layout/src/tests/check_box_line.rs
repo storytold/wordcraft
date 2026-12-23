@@ -33,14 +33,14 @@ fn east_asian_font() -> Vec<u8> {
     font
 }
 
-/// The bundled test fonts with MS Gothic installed: an East Asian face that is one em tall, as that
-/// font is, by its hhea ascender and descender.
-fn with_ms_gothic() -> FontDb {
+/// The bundled test fonts with MS Gothic installed as `name`: an East Asian face that is one em
+/// tall, as that font is, by its hhea ascender and descender.
+fn with_ms_gothic(name: &str) -> FontDb {
     let mut font = east_asian_font();
     let hhea = table(&font, b"hhea");
     font[hhea + 4..hhea + 6].copy_from_slice(&860i16.to_be_bytes());
     font[hhea + 6..hhea + 8].copy_from_slice(&(-140i16).to_be_bytes());
-    fonts_and(font, "MS Gothic")
+    fonts_and(font, name)
 }
 
 fn chars(font: &str) -> CharProps {
@@ -66,7 +66,7 @@ fn item(db: &FontDb, spacing: LineSpacing, boxed: bool) -> Line {
 #[test]
 fn a_check_boxs_line_is_as_tall_whichever_face_draws_the_box() {
     crate::test_fonts();
-    let installed = with_ms_gothic();
+    let installed = with_ms_gothic("MS Gothic");
     // Without the font the run resolves to a substitute, or to Calibri where that is installed. That
     // Calibri lacks the box, so a third face draws it.
     let missing = FontDb::test_fonts();
@@ -87,7 +87,7 @@ fn a_check_boxs_line_is_as_tall_whichever_face_draws_the_box() {
 #[test]
 fn a_check_box_leaves_exactly_spaced_lines_evenly_spaced() {
     crate::test_fonts();
-    let db = with_ms_gothic();
+    let db = with_ms_gothic("MS Gothic");
     let spacing = LineSpacing::Exactly(14.0);
     let (text, boxed) = (item(&db, spacing, false), item(&db, spacing, true));
     assert_eq!((boxed.height, boxed.baseline), (text.height, text.baseline), "the box moves neither the line nor its text");
@@ -107,20 +107,33 @@ fn text_in_another_east_asian_font_keeps_that_fonts_line() {
 #[test]
 fn east_asian_text_in_the_boxs_own_font_shares_its_line() {
     crate::test_fonts();
-    let db = with_ms_gothic();
+    let db = with_ms_gothic("MS Gothic");
     // The font has two names here: the font table gives MS Gothic as the alternate of the other.
     let mut doc = Document::new();
     doc.settings.font_alt_names = vec![("ＭＳ ゴシック".into(), "MS Gothic".into())];
     let fields = FieldCtx::default();
-    let chr = CharProps { font_ea: Some("ＭＳ ゴシック".into()), ..chars("MS Gothic") };
-    let height = |text: &str| {
-        let mut para = Paragraph::with_text("Item", chars("Inter"));
-        para.insert_text(0, text, &chr).unwrap();
-        layout_para_in(&para, &test_env(&doc, &fields), &db).lines[0].height
-    };
-    // In either order: the pieces of a run that one face draws share the first one's style (or the
-    // paragraph mark's, where that has the run's format).
-    for text in ["\u{3FF21}☐", "☐\u{3FF21}"] {
-        assert_eq!(height(text), height("☐"), "{text:?}");
+    for (font, font_ea) in [("MS Gothic", "ＭＳ ゴシック"), ("ＭＳ ゴシック", "MS Gothic")] {
+        let chr = CharProps { font_ea: Some(font_ea.into()), ..chars(font) };
+        let height = |text: &str| {
+            let mut para = Paragraph::with_text("Item", chars("Inter"));
+            para.insert_text(0, text, &chr).unwrap();
+            layout_para_in(&para, &test_env(&doc, &fields), &db).lines[0].height
+        };
+        // In either order: the pieces of a run that one face draws share the first one's style (or
+        // the paragraph mark's, where that has the run's format).
+        for text in ["\u{3FF21}☐", "☐\u{3FF21}"] {
+            assert_eq!(height(text), height("☐"), "{text:?} in {font}, its East Asian text in {font_ea}");
+        }
+    }
+}
+
+#[test]
+fn the_boxs_font_has_the_same_line_by_its_japanese_name() {
+    crate::test_fonts();
+    let height = |db: &FontDb, font: &str| first_line(db, &Paragraph::with_text("☐", chars(font))).height;
+    let want = height(&with_ms_gothic("MS Gothic"), "MS Gothic");
+    for (db, case) in [(with_ms_gothic("ＭＳ ゴシック"), "installed"), (FontDb::test_fonts(), "missing")] {
+        let got = height(&db, "ＭＳ ゴシック");
+        assert!((got - want).abs() < 0.01, "{case}: a line of {got} pt, {want} pt by the English name");
     }
 }
