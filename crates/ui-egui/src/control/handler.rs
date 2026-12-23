@@ -244,6 +244,9 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
                 app.handle_request(&req);
             }
             app.user_origin = origin;
+            if let Ok(Ok(result)) = &r {
+                app.refresh_user_fonts(id, result);
+            }
             reply(r)
         }
     }

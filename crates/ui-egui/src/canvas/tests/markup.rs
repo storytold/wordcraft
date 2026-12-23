@@ -633,6 +633,10 @@ fn frame_paints_text(h: &H, text: &str, visible: impl Fn(Rect, Rect) -> bool) ->
         match shape {
             egui::Shape::Text(t) => t.galley.text().contains(text) && visible(clip, shape.visual_bounding_rect()),
             egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text, visible)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| {
+                let child_clip = clip.intersect(child.clip_rect);
+                child_clip.is_positive() && walk(&child.shape, child_clip, text, visible)
+            }),
             _ => false,
         }
     }
@@ -654,6 +658,10 @@ fn paints_whole(h: &H, text: &str) -> bool {
         match shape {
             egui::Shape::Text(t) => t.galley.text() == text && clip.expand(1.0).contains_rect(shape.visual_bounding_rect()),
             egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| {
+                let child_clip = clip.intersect(child.clip_rect);
+                child_clip.is_positive() && walk(&child.shape, child_clip, text)
+            }),
             _ => false,
         }
     }
@@ -1556,8 +1564,11 @@ fn assert_ordinary_resolved_comment_is_read_only(h: &mut H) {
     h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
     steps(h, 3);
     assert_no_kept_draft_guidance(h);
-    assert!(pane_comment_field(h, "Original").accesskit_node().is_disabled(), "an ordinary resolved comment is read-only");
-    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "an ordinary resolved comment does not block edits elsewhere");
+    assert!(pane_comment_field(h, "Original").accesskit_node().is_read_only(), "an ordinary resolved comment is read-only");
+    assert!(
+        !pane_comment_field(h, "Unrelated").accesskit_node().is_read_only_or_disabled(),
+        "an ordinary resolved comment does not block edits elsewhere"
+    );
     h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
 }
 
@@ -1574,8 +1585,8 @@ fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &s
     assert!(note.bottom() <= owner.rect().top() && owner.rect().top() - note.bottom() < owner.rect().height(), "only the draft's card has the note");
     assert_eq!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).count(), 1);
     assert!(paints_inside(h, Rect::EVERYTHING, KEPT_DRAFT_CARD_NOTE));
-    assert!(owner.accesskit_node().is_disabled());
-    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "the unrelated field is still blocked");
+    assert!(owner.accesskit_node().is_read_only());
+    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_read_only(), "the unrelated field is still blocked");
     assert!(!h.state().session.doc.comments[&unrelated].resolved);
     let owner = pane_comment_field(h, "Original").rect();
     let reopen = h
@@ -1587,8 +1598,8 @@ fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &s
     steps(h, 2);
     assert!(!h.state().session.doc.comments[&id].resolved);
     assert_no_kept_draft_guidance(h);
-    assert!(!pane_comment_field(h, draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
-    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled());
+    assert!(!pane_comment_field(h, draft).accesskit_node().is_read_only_or_disabled(), "Reopen restores the original draft editor");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_read_only_or_disabled());
     assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");
@@ -1787,4 +1798,82 @@ fn rtl_odf_indent_drag_keeps_asymmetric_padding_on_the_correct_side() {
         assert_eq!((para.props.indent_left, para.props.indent_right), (Some(start), Some(end)), "{label}");
         assert!((marker(&h, label).x - to.x).abs() < 2.0, "{label} jumps after release");
     }
+}
+
+/// #10923: comment balloons paint visible leader lines (not clipped to a 0-height rect after `PageView`),
+/// paint a shaded markup column beside the page, and inset the card within that column.
+#[test]
+fn comment_balloons_paint_visible_leaders_and_markup_column_beside_page() {
+    fn has_visible_leader(shape: &egui::Shape, clip: Rect, page: Rect, card: Rect) -> bool {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().any(|child| has_visible_leader(child, clip, page, card)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| has_visible_leader(&child.shape, clip, page, card)),
+            egui::Shape::LineSegment { points: [a, b], .. } => {
+                let bounds = Rect::from_two_pos(*a, *b);
+                clip.expand(1.0).contains_rect(bounds)
+                    && (a.y - b.y).abs() < 1.0
+                    && a.y >= page.min.y
+                    && a.y <= card.max.y
+                    && a.x >= page.min.x
+                    && b.x <= card.min.x + 1.0
+                    && b.x > a.x
+            }
+            _ => false,
+        }
+    }
+    fn has_markup_column(shape: &egui::Shape, clip: Rect, page: Rect, col_w: f32) -> bool {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().any(|child| has_markup_column(child, clip, page, col_w)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| has_markup_column(&child.shape, clip, page, col_w)),
+            egui::Shape::Rect(r) => {
+                r.fill != Color32::TRANSPARENT
+                    && clip.intersects(r.rect)
+                    && (r.rect.min.x - page.max.x).abs() < 1.5
+                    && (r.rect.width() - col_w).abs() < 2.0
+                    && r.rect.height() > page.height() * 0.5
+            }
+            _ => false,
+        }
+    }
+
+    let (h, id) = comment_harness();
+    let page = h.state().canvas.shown.pages.first().expect("a placed page");
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let mw = super::super::geometry::markup_width(h.state());
+    let col_w = mw * page.scale as f32;
+    assert!(card.width() < col_w, "the balloon card is inset inside the markup column: {} vs {col_w}", card.width());
+    assert!(
+        h.output().shapes.iter().any(|clipped| has_visible_leader(&clipped.shape, clipped.clip_rect, page.rect, card)),
+        "comment balloon paints visible leader segments inside the canvas clip"
+    );
+    assert!(
+        h.output().shapes.iter().any(|clipped| has_markup_column(&clipped.shape, clipped.clip_rect, page.rect, col_w)),
+        "comment markup column background is painted beside the page"
+    );
+}
+
+/// #10923: a dated comment from the past does not permanently show "Just now" in its balloon.
+#[test]
+fn old_comment_balloon_does_not_show_just_now() {
+    let (mut h, id) = comment_harness();
+    let comment = h.state_mut().session.doc.comments.get_mut(&id).expect("the comment");
+    comment.date = "2020-01-15T10:30:00Z".into();
+    comment.date_utc = Some("2020-01-15T10:30:00Z".into());
+    h.app_frame();
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    assert!(paints_inside(&h, card, "Original"), "the balloon paints its comment text");
+    assert!(!paints_inside(&h, card, "Just now"), "an old comment must not show 'Just now'");
+}
+
+/// #10923: at a low zoom the markup column is narrow, and the balloon card still ends inside it rather than running on
+/// towards the next page.
+#[test]
+fn comment_balloon_card_stays_inside_narrow_markup_column() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("view.zoom", json!({"value": 25})).unwrap();
+    h.run_steps(6);
+    let page = h.state().canvas.shown.pages.first().expect("a placed page");
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let column_right = page.rect.max.x + super::super::geometry::markup_width(h.state()) * page.scale as f32;
+    assert!(card.max.x <= column_right + 0.5, "the card ends inside the markup column: {} vs {column_right}", card.max.x);
 }

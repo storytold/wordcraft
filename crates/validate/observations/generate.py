@@ -322,6 +322,8 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('package.rs', 'classified_xml_parts', 'alt_chunk_targets'),
         ('package.rs', 'classified_xml_parts', 'office_document_targets'),
         ('package.rs', 'is_xml_part', 'pkg.xml_parts'),
+        ('package.rs', 'could_be', 'values'),
+        ('package.rs', 'established', 'values'),
         ('ownership.rs', 'with_budget', 'roots'),
         ('ownership.rs', 'parts', 'owners'),
         # Traversal state of the TIFF directory graph, not an observed definition set.
@@ -336,7 +338,7 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
     if not decl:
         errors.append(f'{name}::{func}: bounded consumption has no observation contract: {uses}')
         return record()
-    data=dict(re.findall(r'(\w+)\s*:\s*"((?:\\.|[^"\\])*)"\s*;',declaration))
+    data=dict(re.findall(r'\b(\w+)\s*:\s*"((?:\\.|[^"\\])*)"\s*;',declaration))
     required={'rules','collections','scope','loss','fallback','package_loss'}
     if set(data)!=required or any(not data.get(k,'').strip() for k in required):
         errors.append(f'{name}::{func}: missing contract field/fallback')

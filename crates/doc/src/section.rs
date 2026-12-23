@@ -291,7 +291,9 @@ impl NumFormat {
     }
     /// Format `n` (1-based). Formats WordCraft doesn't draw yet (Hebrew, Hindi, Thai letters
     /// and counting, Vietnamese, text amounts) show decimal, as do values past a sequence's end
-    /// (the 21st item of ①…⑳). Thai numbers are the decimal number in Thai digits (๑, ๒ … ๑๐).
+    /// (the 21st item of ①…⑳). Cardinal and ordinal text keep decimal digits above 999,999,
+    /// as field results do; list labels apply their own omission rule. Thai numbers are the
+    /// decimal number in Thai digits (๑, ๒ … ๑๐).
     pub fn format(self, n: u32) -> String {
         use crate::cjk_numbers as cjk;
         match self {
@@ -307,6 +309,7 @@ impl NumFormat {
             NumFormat::ArabicAlpha => repeated_letter(&ARABIC_ALPHA, n),
             NumFormat::ArabicAbjad => repeated_letter(&ARABIC_ABJAD, n),
             NumFormat::Ordinal => format!("{n}{}", ordinal_suffix(n)),
+            NumFormat::CardinalText | NumFormat::OrdinalText if n > 999_999 => n.to_string(),
             NumFormat::CardinalText => cardinal_text(n),
             NumFormat::OrdinalText => ordinal_text(n),
             NumFormat::Bullet | NumFormat::None => String::new(),
@@ -1021,14 +1024,24 @@ mod tests {
     }
 
     #[test]
-    fn hex_and_large_number_text() {
+    fn hexadecimal_numbers() {
         assert_eq!(NumFormat::Hex.format(10), "A");
         assert_eq!(NumFormat::Hex.format(15), "F");
         assert_eq!(NumFormat::Hex.format(16), "10");
         assert_eq!(NumFormat::Hex.format(255), "FF");
-        assert_eq!(NumFormat::CardinalText.format(1_000_000), "One Million");
-        assert_eq!(NumFormat::OrdinalText.format(1_000_000), "One Millionth");
-        assert_eq!(NumFormat::CardinalText.format(2_000_000_000), "Two Billion");
+    }
+
+    #[test]
+    fn spelled_out_numbers_keep_their_digits_past_999999() {
+        for (format, last_text) in [
+            (NumFormat::CardinalText, "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Nine"),
+            (NumFormat::OrdinalText, "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Ninth"),
+        ] {
+            assert_eq!(format.format(999_999), last_text);
+            for n in [1_000_000, 1_000_001, 2_000_000_000, u32::MAX] {
+                assert_eq!(format.format(n), NumFormat::Decimal.format(n), "{format:?} at {n}");
+            }
+        }
     }
 
     /// #5757: Thai numbers are the decimal number in Thai digits, every digit, at any length.
