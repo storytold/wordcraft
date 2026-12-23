@@ -73,8 +73,10 @@ fn is_group(name: &str) -> bool {
     matches!(name, "tbody" | "thead" | "tfoot")
 }
 
-/// The token at `at` and where it ends. Elements the reader skips whole (`<script>`, `<style>`,
-/// `<noscript>`, `<template>`, `<textarea>`) run to their close tag, unless self-closing (`<textarea/>`).
+/// The token at `at` and where it ends, as `craft-html`'s lexer reads it. Elements the reader skips
+/// whole (`<script>`, `<style>`, `<noscript>`, `<template>`, `<textarea>`) run to their close tag,
+/// unless self-closing (`<textarea/>`). What the reader drops (comments, declarations, `</>`) is a
+/// [`Tok::Comment`].
 fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
     let b = h.as_bytes();
     let first = *b.get(at)?;
@@ -82,31 +84,45 @@ fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
     if first != b'<' {
         return Some(text(h[at..].find('<').map_or(h.len(), |i| at + i)));
     }
-    if h[at..].starts_with("<!--") {
-        return Some((h[at + 4..].find("-->").map_or(h.len(), |i| at + 4 + i + 3), Tok::Comment));
+    if let Some(body) = h[at..].strip_prefix("<!--") {
+        // `<!-->` and `<!--->` are whole comments.
+        let len = if body.starts_with('>') {
+            1
+        } else if body.starts_with("->") {
+            2
+        } else {
+            body.find("-->").map_or(body.len(), |i| i + 3)
+        };
+        return Some((at + 4 + len, Tok::Comment));
     }
+    // Only a start tag has attributes, whose quoted values can hold a `>`; the rest ends at the first.
+    let past_gt = |from: usize| h[from..].find('>').map_or(h.len(), |i| from + i + 1);
     let close = b.get(at + 1) == Some(&b'/');
     let start = at + 1 + usize::from(close);
     match b.get(start) {
-        Some(b'!' | b'?') => return Some((scan_tag(b, start).0, Tok::Comment)),
+        Some(b'!' | b'?') if !close => return Some((past_gt(start), Tok::Comment)),
+        Some(b'>') if close => return Some((start + 1, Tok::Comment)),
         Some(c) if c.is_ascii_alphabetic() => {}
         _ => return Some(text(at + 1)),
     }
     let len = b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !matches!(c, b'>' | b'/')).count();
     let name = h[start..start + len].to_ascii_lowercase();
+    if close {
+        return Some((past_gt(start + len), Tok::Close(name)));
+    }
     let (mut end, self_close) = scan_tag(b, start + len);
-    if !close && !self_close && matches!(name.as_str(), "script" | "style" | "noscript" | "template" | "textarea") {
+    if !self_close && matches!(name.as_str(), "script" | "style" | "noscript" | "template" | "textarea") {
         let pat = format!("</{name}");
         let named = |i: usize| {
             b[i..].get(..pat.len()).is_some_and(|w| w.eq_ignore_ascii_case(pat.as_bytes()))
                 && b.get(i + pat.len()).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'))
         };
-        end = (end..b.len()).find(|&i| named(i)).map_or(b.len(), |i| scan_tag(b, i).0);
+        end = (end..b.len()).find(|&i| named(i)).map_or(b.len(), past_gt);
     }
-    Some((end, if close { Tok::Close(name) } else { Tok::Open(name) }))
+    Some((end, Tok::Open(name)))
 }
 
-/// The end just after the `>` that closes a tag, and whether it is self-closing (`/>` outside an
+/// The end just after the `>` that closes a start tag, and whether it is self-closing (`/>` outside an
 /// attribute value). Mirrors `craft-html`'s attribute scanner so `>` inside quoted values and `/`
 /// inside unquoted values (e.g. `<textarea data=x/>`) are not mistaken for tag delimiters.
 fn scan_tag(b: &[u8], mut i: usize) -> (usize, bool) {

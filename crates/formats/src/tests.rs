@@ -1482,6 +1482,36 @@ fn html_rows_without_a_table_read_as_a_table() {
     assert_eq!(row_texts, ["a", "b"]);
 }
 
+/// #1938: what the search for bare rows takes for a comment, an end tag or a declaration ends where
+/// the reader ends it, so both see the same tables.
+#[test]
+fn html_bare_rows_are_found_where_the_reader_sees_them() {
+    let blocks = |h: &str| -> Vec<String> {
+        let doc = crate::html::import(h).unwrap();
+        doc.body
+            .iter()
+            .filter_map(|b| match b.as_table() {
+                Some(t) => Some(format!("table of {}", t.rows.len())),
+                None => b.as_para().map(|p| p.text.to_string()).filter(|t| !t.is_empty()),
+            })
+            .collect()
+    };
+    // `<!-->` is a whole comment: the real table after it is one, and its rows get no other.
+    let doc = crate::html::import("<!--><table><tr><td>a</td></tr>--><tr><td>b</td></tr></table>").unwrap();
+    let tables: Vec<_> = doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 1);
+    let nested = tables[0].rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).any(|b| b.as_table().is_some());
+    assert!(!nested, "a table was put inside the real one");
+    let row = |t: &str| format!("<tr><td>{t}</td></tr>");
+    // Each of these is over at its first `>`, a quoted one too.
+    for before in ["<!-->", "<!--->", "<!x a=\">", "<?x a=\">", "<i></i a=\">", "<script></script a=\">", "</>"] {
+        assert_eq!(blocks(&format!("{before}{}<!-- -->{}", row("a"), row("b"))), ["table of 2"], "{before}");
+    }
+    // `</>` is nothing at all, so it doesn't part two rows; `</!x>` is text, so it does.
+    assert_eq!(blocks(&format!("{}</>{}", row("a"), row("b"))), ["table of 2"]);
+    assert_eq!(blocks(&format!("{}</!x>{}", row("a"), row("b"))), ["table of 1", "</!x>", "table of 1"]);
+}
+
 /// #1938: a row tag named in prose is not a partial table copy. Only a `<td>`/`<th>` after the
 /// `<tr>` makes one, so the `<code>` around the mention still closes and later text keeps its look.
 #[test]
