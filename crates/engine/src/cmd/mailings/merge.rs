@@ -298,6 +298,11 @@ const MAX_MERGED_BLOCKS: usize = 200_000;
 /// are merged too: with merge fields in them, each letter becomes its own section with its own
 /// header/footer copies.
 pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
+    if let Some(path) = p::str(v, "path") {
+        let path = std::path::Path::new(path);
+        let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+        crate::cmd::file::check_keeps_password(s, &name).map_err(CmdError::Params)?;
+    }
     let (from, to) = merge_range(s, v)?;
     let directory = s.merge.kind == "directory";
     let hf: Vec<u32> =
@@ -396,8 +401,9 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
                 return Err(CmdError::Params("Export the radio choices to a separate file.".into()));
             }
         }
+        let password = s.password.as_ref().map(crate::io::Password::as_str);
         let opts = crate::io::ExportOptions { flatten_radio_controls: flatten, ..crate::io::ExportOptions::default() };
-        crate::io::save_path_with(out_path, &out, None, &opts).map_err(CmdError::Failed)?;
+        crate::io::save_path_with(out_path, &out, password, &opts).map_err(CmdError::Failed)?;
         let mut res = json!({"records": count, "path": path});
         if let Some(warning) = radio_warning {
             res["warning"] = json!(warning);

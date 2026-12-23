@@ -288,7 +288,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in
 /// `data`, the same ones `read_document` decodes), else the head of the file at `path`.
 /// `FileText::from_bytes` keeps it only when it can be written back as it is.
-fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
+pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     if let Some(data) = p::str(v, "data") {
         // `read_document` has already refused a text it cannot decode.
         return super::insert::base64_decode(data).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default();
@@ -298,7 +298,14 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let max = u64::try_from(super::md_source::MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-        crate::io::read_file_head(path, max).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default()
+        match crate::io::read_file_head(path, max) {
+            Ok(bytes) => super::md_source::FileText::from_bytes(&bytes),
+            Err(_) => {
+                // Neither the path nor the I/O error text: both can carry a filename.
+                log::warn!("file.open: cannot read the head of the Markdown file");
+                super::md_source::FileText::default()
+            }
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
