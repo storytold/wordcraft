@@ -4478,3 +4478,48 @@ fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
     assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
     assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
 }
+
+/// #5837: a section break taken from the revised document names that document's header and footer
+/// stories. In the result those ids are other stories, so a footer added to the first section made
+/// the second one show the third one's header.
+#[test]
+fn compare_section_breaks_keep_showing_the_originals_headers() {
+    use wordcraft_doc::PartKind::{Footer, Header};
+    // One section per paragraph, each with its own header; `footer` gives the first one a footer.
+    let build = |text: &str, footer: bool| {
+        let mut d = Document::from_text(text);
+        let last = d.body.len() - 1;
+        for i in 0..=last {
+            let mut story = |kind, name: &str| d.add_part(kind, vec![para_block(Paragraph::with_text(name, CharProps::default()))]);
+            let header = story(Header, &format!("Header {i}"));
+            let footer = (footer && i == 0).then(|| story(Footer, "Footer"));
+            if i < last {
+                d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().section = Some(Box::default());
+            }
+            let sect = d.section_mut(i);
+            (sect.headers.default, sect.footers.default) = (Some(header), footer);
+        }
+        d
+    };
+    let shown = |s: &Session| -> Vec<(Option<String>, bool)> {
+        let text = |id: u32| s.doc.parts.contains_key(&id).then(|| s.doc.plain_text(StoryRef::Part(id)));
+        s.doc.sections().iter().map(|(_, sect)| (sect.headers.default.and_then(text), sect.footers.default.is_some())).collect()
+    };
+    let headers = |names: &[&str]| names.iter().map(|n| (Some(n.to_string()), false)).collect::<Vec<_>>();
+    let original = ["Header 0", "Header 1", "Header 2"];
+    // The new section splits the second one, so it shows that one's header.
+    let split = ["Header 0", "Header 1", "Header 1", "Header 2"];
+
+    let tmp = TempTestDir::new("wc-compare-section-headers");
+    let path = tmp.path("revised.docx");
+    for (revised, accepted) in [("A\nB\nC", &original[..]), ("A\nNew\nB\nC", &split[..])] {
+        crate::io::save_path(&path, &build(revised, true)).unwrap();
+        for (resolve, expected) in [("review.acceptAll", accepted), ("review.rejectAll", &original[..])] {
+            let mut s = Session::new(build("A\nB\nC", false));
+            s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+            assert_eq!(shown(&s), headers(accepted), "{revised:?} compared");
+            s.run(resolve, &json!({})).unwrap();
+            assert_eq!(shown(&s), headers(expected), "{revised:?} {resolve}");
+        }
+    }
+}

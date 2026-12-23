@@ -6,6 +6,7 @@ use super::{
     para_block,
 };
 use wordcraft_doc::para::OBJ;
+use wordcraft_doc::section::SectionProps;
 
 /// Parameters for `review.compare`.
 pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
@@ -1182,6 +1183,30 @@ fn adopt_revised_blocks(
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
+/// The headers and footers shown in each section of the original's body, inherited ones resolved,
+/// with the index of the section's last block.
+fn shown_headers(body: &[Arc<Block>], last: &SectionProps) -> Vec<(usize, SectionProps)> {
+    let mut out: Vec<(usize, SectionProps)> = Vec::new();
+    let breaks = body.iter().enumerate().filter_map(|(i, b)| Some((i, b.as_para()?.section.as_deref()?)));
+    for (end, s) in breaks.chain([(usize::MAX, last)]) {
+        let mut shown = SectionProps { headers: s.headers, footers: s.footers, ..Default::default() };
+        if let Some((_, before)) = out.last() {
+            shown.absorb(before);
+        }
+        out.push((end, shown));
+    }
+    out
+}
+
+/// Gives a section break copied from the revised document the original's headers and footers: the
+/// ids it came with name the revised document's stories, and here they would show another story or
+/// none. A break the original also has (`own`) keeps its own; a new one shows those of the section
+/// it splits, the one holding the original's block `at`.
+fn use_original_headers(sect: &mut SectionProps, own: Option<&SectionProps>, shown: &[(usize, SectionProps)], at: usize) {
+    let from = own.or_else(|| shown.get(shown.partition_point(|(end, _)| *end < at)).map(|(_, s)| s));
+    (sect.headers, sect.footers) = from.map(|s| (s.headers, s.footers)).unwrap_or_default();
+}
+
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
 fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
     let key = |b: &Arc<Block>| match &**b {
@@ -1191,6 +1216,8 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
     };
     let ops = lcs_ops(&old.iter().map(key).collect::<Vec<_>>(), &new.iter().map(key).collect::<Vec<_>>(), ctx.budget);
     let mut out: Vec<Arc<Block>> = Vec::new();
+    let has_breaks = new.iter().any(|b| b.as_para().is_some_and(|p| p.section.is_some()));
+    let shown = if has_breaks { shown_headers(old, &doc.last_section) } else { Vec::new() };
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while k < ops.len() {
         match ops.get(k) {
@@ -1212,6 +1239,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
+                        if let Some(sect) = p.section.as_deref_mut() {
+                            use_original_headers(sect, pa.section.as_deref(), &shown, i);
+                        }
                         if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
@@ -1252,6 +1282,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 let dels = ops.get(k..k + run).unwrap_or_default().iter().filter(|o| **o == Op::Del).count();
                 let inss = run - dels;
                 for x in 0..dels.max(inss) {
+                    let at = i + x.min(dels);
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
@@ -1272,6 +1303,11 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                     }
                                     c.ins = Some(ctx.ins);
                                 });
+                                if let Block::Para(p) = &mut blk
+                                    && let Some(sect) = p.section.as_deref_mut()
+                                {
+                                    use_original_headers(sect, None, &shown, at);
+                                }
                                 out.push(Arc::new(blk));
                             }
                         }
