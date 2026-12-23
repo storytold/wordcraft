@@ -137,11 +137,11 @@ struct ParagraphSortForm {
 }
 
 /// A stamp of the text of the paragraphs that `para.sort` sorts, equal for equal text within one run: whole paragraphs,
-/// also where the selection covers a part, but not one that it only ends at the start of.
+/// also where the selection covers a part, but not a later one that it only ends at the start of.
 fn text_stamp(app: &WordApp) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let (a, b) = app.session.sel.ordered();
-    let end = b.path.last() + usize::from(b.off > 0);
+    let end = b.path.last() + usize::from(b.off > 0 || b.path == a.path);
     let mut hasher = DefaultHasher::new();
     for block in app.session.doc.container(a.story, &a.path).into_iter().flatten().take(end).skip(a.path.last()) {
         block.as_para().map(|p| p.plain_text()).hash(&mut hasher);
@@ -775,6 +775,25 @@ mod tests {
         confirm(&mut h, id);
         assert_eq!(body(&h), edited, "no line moves");
         assert!(!h.state().dialog_host.is_empty(), "the dialog stays open");
+    }
+
+    /// OK checks the paragraphs that `para.sort` sorts: the caret's own, also with the caret at its start, but not a later
+    /// one that the selection only ends at the start of.
+    #[test]
+    fn sort_paragraphs_checks_the_paragraphs_it_sorts_and_no_others() {
+        let mut h = harness(app_with("Alder\nBirch"));
+        // Whether OK is accepted over a selection from Alder's start to the start of line `to`, after an agent's edit.
+        let mut accepts = |to: usize, old: &str, new: &str| {
+            let range = json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": to, "off": 0}});
+            h.state_mut().execute("select.range", range).expect("the selection is set");
+            let id = crate::dialogs::open(h.state_mut(), "paragraphSort", &json!({})).expect("Sort Paragraphs opens");
+            h.run_steps(2);
+            h.state_mut().execute("edit.replaceAll", json!({"text": old, "with": new})).expect("an agent edits a line");
+            confirm(&mut h, id);
+            h.state().dialog_host.is_empty()
+        };
+        assert!(accepts(1, "Birch", "Beech"), "an edit to Birch, where the selection only ends, doesn't stop OK");
+        assert!(!accepts(0, "Alder", "Ash"), "an edit to Alder, with the caret at its start, stops OK");
     }
 
     /// #320: OK in Borders and Shading applies a box border with the chosen style, colour and
