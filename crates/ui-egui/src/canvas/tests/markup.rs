@@ -1474,6 +1474,32 @@ fn the_synonyms_go_when_the_caret_goes_to_the_same_word_elsewhere() {
     assert_menu(&h, &["Keep Text Only"], true);
 }
 
+/// The word clicked in a selection is told by more than its place and its synonyms: when an agent
+/// deletes text before the other occurrence of the word, that one is at the place clicked, and
+/// Synonyms and the suggestions go all the same.
+#[test]
+fn the_rows_for_the_word_clicked_go_when_another_occurrence_takes_its_place() {
+    for (text, row, word) in [("A good dog and a good cat.", "Synonyms", "good"), ("A zqfoxtrot dog and a zqfoxtrot cat.", "Ignore All", "zqfoxtrot")]
+    {
+        let mut h = text_window(text);
+        let end = text.len() - 1;
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, end) });
+        steps(&mut h, 2);
+        let at = caret_point(&mut h, &Pos::body(0, 4));
+        right_click(&mut h, at);
+        pick(&mut h, &["Bold"]);
+        assert_menu(&h, &[row], true);
+        let removed = word.len() + " dog and a ".len();
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, 2 + removed) });
+        h.state_mut().run("text.insert", json!({"text": ""})).unwrap();
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, end - removed) });
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), format!("A {word} cat."), "{row}: the text");
+        assert_menu(&h, &[row], false);
+        assert_menu(&h, &["Keep Text Only"], true);
+    }
+}
+
 /// The rows of the menu from the keyboard go when an agent moves the caret out of the word. The
 /// first of them had the keyboard, which stays in the menu, and Escape gives it back to the page.
 #[test]
