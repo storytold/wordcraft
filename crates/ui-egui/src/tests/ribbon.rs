@@ -135,6 +135,19 @@ fn ribbon_tab_click_does_not_follow_the_caret() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+/// A ribbon tab pressed by a screen reader keeps the focus, as one reached with the keys does, so the reader goes on to
+/// the tab's groups. Only a click hands the keyboard back to the page (#1093).
+#[test]
+fn a_ribbon_tab_pressed_by_a_screen_reader_keeps_the_focus() {
+    use egui::accesskit::Role;
+    let mut h = harness(typed());
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Tab, "View").click_accesskit();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.tab, "View", "the press opens the tab");
+    assert!(h.get_by_role_and_label(Role::Tab, "View").is_focused(), "the focus stays on the tab");
+}
+
 /// Citations › Provider: the command takes only "zotero"; anything else is an error, never a
 /// panic; it changes nothing and adds no undo step. The tab's Provider menu has one item, Zotero,
 /// marked as chosen.

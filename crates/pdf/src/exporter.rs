@@ -13,6 +13,7 @@ use super::{
 use wordcraft_doc::picfx::PicFx;
 
 mod draw;
+use draw::TextClip;
 mod nav;
 mod objects;
 pub(crate) use objects::ObjectLookup;
@@ -34,9 +35,12 @@ pub(crate) struct LinkRect {
     pub(crate) y0: f32,
     pub(crate) x1: f32,
     pub(crate) y1: f32,
+    pub(crate) quad: Option<krilla::geom::Quadrilateral>,
     pub(crate) target: String,
-    /// A picture has its own rectangle even if adjacent linked text uses the same address.
-    pub(crate) picture: bool,
+    /// Adjacent horizontal text can share a rectangle. Pictures keep their own.
+    pub(crate) merge_horizontal: bool,
+    /// Neighbouring axis-aligned turned text with the same target can share a rectangle.
+    pub(crate) merge_turned: bool,
     /// `(para_idx, child_idx)` in `Exporter::tags` for this link's `Tag::Link` group.
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
@@ -71,6 +75,11 @@ pub(crate) struct Exporter<'a> {
     pub(crate) links: Vec<LinkRect>,
     /// Index in `links` touched by the most recent `Draw::Glyphs` item, if any.
     pub(crate) last_link: Option<usize>,
+    /// The linked pictures of the item being drawn: each `Draw::Image`'s address to its index
+    /// in `links`.
+    pub(crate) picture_link_at: HashMap<usize, usize>,
+    /// Indices in `links` of the linked pictures drawn inside the figure being tagged.
+    pub(crate) figure_links: Vec<usize>,
     /// Bookmark positions by name (the first of a name wins), gathered once: looking each internal
     /// link up by walking the whole document made a long document with a linked table of contents
     /// take seconds to export.
@@ -132,7 +141,8 @@ impl Exporter<'_> {
         }
         let v = build_vector(bytes).map(Arc::new);
         if v.is_none() {
-            log::warn!("PDF: metafile `{key}` could not be read");
+            // The key comes from the document: quoted and escaped, it stays one log record.
+            log::warn!("PDF: metafile {key:?} could not be read");
         }
         self.vectors.insert(key.to_string(), v.clone());
         v
@@ -147,7 +157,7 @@ impl Exporter<'_> {
         }
         let img = self.doc.media.get(key).and_then(|d| load_image(d, fx));
         if img.is_none() {
-            log::warn!("PDF: picture `{key}` could not be decoded");
+            log::warn!("PDF: picture {key:?} could not be decoded");
         }
         self.images.insert(cache_key, img.clone());
         img
@@ -174,12 +184,23 @@ impl Exporter<'_> {
                 }
             }
             Role::Figure(source) => {
+                self.figure_links.clear();
                 let id: Identifier = s.start_tagged(ContentTag::Other);
                 f(self, s);
                 s.end_tagged();
                 let alt = alt.map(str::to_string).filter(|a| !a.is_empty()).or_else(|| Some("picture".to_string()));
-                let g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
-                let source = source.filter(|(_, p)| p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
+                let mut g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
+                // A linked picture's Figure goes inside its Link, which `attach_link_annotation`
+                // then gives the annotation's OBJR, as linked text's spans are.
+                if let [li] = self.figure_links[..]
+                    && let Some(link) = self.links.get_mut(li)
+                {
+                    link.tag = Some((self.tags.len(), 0));
+                    g = TagGroup::with_children(Tag::Link, vec![Node::Group(g)]);
+                }
+                self.figure_links.clear();
+                // A figure in a text box belongs to its section even outside a table.
+                let source = source.filter(|(st, p)| matches!(st, StoryRef::Part(_)) || p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
                 self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
             }
         }
@@ -264,30 +285,25 @@ impl Exporter<'_> {
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
     /// (structure entry `idx`), pictures and figures on their own, anything else an artifact.
-    fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath) {
+    fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath, clip: Option<&TextClip<'_>>) {
         match d {
-            Draw::Glyphs { link: Some(_), .. } if self.opts.tagged && self.opts.links => {
-                self.last_link = None;
-                let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
-                self.draw(s, d);
-                s.end_tagged();
-                self.attach_para_link(idx, id);
-            }
-            Draw::Glyphs { .. } => self.draw_glyphs_item(s, d, Some(idx)),
-            Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
+            Draw::Glyphs { .. } => self.draw_line_glyphs(s, d, idx, None),
             // A picture marked decorative: an artifact screen readers skip.
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
             Draw::Image { alt, .. } => self.tagged(s, Role::Figure(Some((story, path))), Some(alt), |me, s| me.draw(s, d)),
             // A rotated inline picture, or a rotated group holding pictures: turned as a
             // whole, each picture tagged on its own (see `rotated_pictures`).
             Draw::Rotated { items, .. } if items.iter().any(holds_picture) => self.rotated_pictures(s, d, Some((story, path))),
+            Draw::Turned { .. } | Draw::Rotated { .. } if self.opts.links && draw::has_turned_link(d) => self.draw_linked_turn(s, d, idx, clip),
+            Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // A clip (a turned picture cut at its line, an exact-height cell's lines, a canvas's
             // members): each draw in it tagged as it would be outside it.
             Draw::Clip { rect, items } => {
-                let Some(clip) = rect_path(rect) else { return };
-                s.push_clip_path(&clip, &FillRule::NonZero);
+                let Some(path_clip) = rect_path(rect) else { return };
+                s.push_clip_path(&path_clip, &FillRule::NonZero);
+                let clip = TextClip::new(rect, kurbo::Affine::IDENTITY, clip);
                 for it in items {
-                    self.line_item(s, it, idx, story, path);
+                    self.line_item(s, it, idx, story, path, Some(&clip));
                 }
                 s.pop();
             }
@@ -358,11 +374,12 @@ impl Exporter<'_> {
             let draws = shown.draws(it, &dopts);
             self.picture_links(&draws, page_bounds);
             match it {
-                Placed::Lines { story, path, para, l0, l1, .. } => {
+                // Note continuation notices share the decoration story but carry a block path.
+                Placed::Lines { story, path, para, l0, l1, .. } if *story != wordcraft_layout::DECOR_STORY || !path.0.is_empty() => {
                     let idx = self.entry(*story, path, para, *l0..*l1);
                     for i in visual_text_order(&draws) {
                         if let Some(d) = draws.get(i) {
-                            self.line_item(s, d, idx, *story, path);
+                            self.line_item(s, d, idx, *story, path, None);
                         }
                     }
                 }

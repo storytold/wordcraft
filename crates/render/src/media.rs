@@ -1,7 +1,9 @@
 use wordcraft_geom::picture::Refusal;
 
-use super::{Affine, Arc, Document, FontDb, HashMap, Item, Mutex, Page, Picture, Pixmap, PlacedItem, RenderContext, Seg, Shape, Weak, kurbo, peniko};
-use craft_metafile::{ClipPath, Tile};
+use super::{
+    Affine, Arc, Document, Draw, FontDb, HashMap, Item, Mutex, Page, Picture, Pixmap, PlacedItem, RenderContext, Seg, Shape, Weak, kurbo, peniko,
+};
+use craft_metafile::{ClipPath, PlacedClip, Tile};
 use std::collections::HashSet;
 
 /// Upper bound on the bytes the two decoded-media caches keep together (about 256 MB), half each;
@@ -68,6 +70,14 @@ impl<T: Clone> MediaCache<T> {
     /// Stores `val` (about `size` bytes) for `src`, reclaiming dropped sources and evicting
     /// least-recently-used entries incrementally within the entry and byte caps.
     pub(crate) fn insert(&mut self, key: &str, src: &Arc<Vec<u8>>, val: T, size: usize) {
+        self.insert_shedding(key, src, val, size, |_| None);
+    }
+
+    /// [`MediaCache::insert`] that, when the byte budget needs room, first asks the other entries to
+    /// give up what they only keep for speed: `shed` clears such a part of a value and returns the
+    /// entry's new, smaller size, or None when it has nothing to give. The oldest entries are asked
+    /// first, and only until the new entry fits; entries are evicted only if that is not enough.
+    pub(crate) fn insert_shedding(&mut self, key: &str, src: &Arc<Vec<u8>>, val: T, size: usize, shed: impl Fn(&T) -> Option<usize>) {
         if size > CACHE_BYTES {
             return;
         }
@@ -76,6 +86,21 @@ impl<T: Clone> MediaCache<T> {
         }
         if self.map.len() >= CACHE_ENTRIES || self.bytes.saturating_add(size) > CACHE_BYTES {
             self.prune_dead();
+        }
+        if self.bytes.saturating_add(size) > CACHE_BYTES {
+            let mut order: Vec<(u64, String)> = self.map.iter().map(|(k, e)| (e.stamp, k.clone())).collect();
+            order.sort_unstable();
+            for (_, k) in order {
+                if self.bytes.saturating_add(size) <= CACHE_BYTES {
+                    break;
+                }
+                if let Some(e) = self.map.get_mut(&k)
+                    && let Some(smaller) = shed(&e.val).filter(|s| *s < e.size)
+                {
+                    self.bytes = self.bytes.saturating_sub(e.size - smaller);
+                    e.size = smaller;
+                }
+            }
         }
         while self.map.len() >= CACHE_ENTRIES || self.bytes.saturating_add(size) > CACHE_BYTES {
             let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| k.clone()) else {
@@ -100,15 +125,12 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// A decoded picture, or why it isn't drawn.
-pub(crate) type Decoded = Result<Arc<Pixmap>, Refusal>;
+pub(crate) type Decoded = Result<RasterLevel, Refusal>;
 
-fn images() -> &'static Mutex<MediaCache<Decoded>> {
-    static C: std::sync::OnceLock<Mutex<MediaCache<Decoded>>> = std::sync::OnceLock::new();
-    C.get_or_init(|| Mutex::new(MediaCache::default()))
-}
+pub(crate) type VectorCache = Mutex<MediaCache<Option<Arc<Vector>>>>;
 
-fn vectors() -> &'static Mutex<MediaCache<Option<Arc<Vector>>>> {
-    static C: std::sync::OnceLock<Mutex<MediaCache<Option<Arc<Vector>>>>> = std::sync::OnceLock::new();
+pub(crate) fn vectors() -> &'static VectorCache {
+    static C: std::sync::OnceLock<VectorCache> = std::sync::OnceLock::new();
     C.get_or_init(|| Mutex::new(MediaCache::default()))
 }
 
@@ -136,11 +158,12 @@ fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Resul
     if !probe.fits(wordcraft_geom::MAX_DECODED_BYTES) {
         return Err(Refusal::TooLarge { width: probe.width, height: probe.height });
     }
-    decode_pixmap_within(bytes, fx, wordcraft_geom::MAX_DECODED_BYTES).ok_or_else(|| Refusal::Broken("it could not be decoded".into()))
+    decode_pixmap_within(bytes, fx, wordcraft_geom::MAX_DECODED_BYTES)
 }
 
-/// [`decode_pixmap_fx`] with an explicit RGBA byte budget (a small one in tests).
-pub(crate) fn decode_pixmap_within(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx, budget: u64) -> Option<Pixmap> {
+/// [`decode_pixmap_fx`] with an explicit RGBA byte budget (a small one in tests), and why a
+/// picture isn't decoded: a decoder that runs past the budget keeps its "too large" refusal.
+pub(crate) fn decode_pixmap_within(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx, budget: u64) -> Result<Pixmap, Refusal> {
     // The decision to draw or not is the shared one (`wordcraft_geom::picture`), the one strict
     // export checks with.
     let decoded = wordcraft_geom::picture::decode_for_drawing(bytes, budget, MAX_DECODE_SIDE);
@@ -148,10 +171,36 @@ pub(crate) fn decode_pixmap_within(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx
         // Logged once a picture: its refusal is cached with it (`pixmap_for`).
         log::warn!("a {width}×{height} picture needs more than {budget} bytes to decode: it is not drawn (in the text, a grey box takes its place)");
     }
-    let mut img = decoded.ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
-    fx.apply_rgba(&mut img);
-    premul_pixmap(w, h, img.as_raw())
+    premul_image(decoded?, fx).ok_or_else(|| Refusal::Broken("it could not be decoded".into()))
+}
+
+/// A decoded picture as a premultiplied pixmap with `fx` applied, in one pass from the decoder's
+/// own 8-bit layout (gray, gray and alpha, RGB, RGBA), so an opaque photo isn't first widened
+/// to RGBA. Other layouts go through RGBA8. The same pixels as [`premul_pixmap`] of the RGBA8
+/// picture with `fx` applied; None as there.
+pub(crate) fn premul_image(img: image::DynamicImage, fx: wordcraft_doc::picfx::PicFx) -> Option<Pixmap> {
+    use image::DynamicImage as D;
+    use vello_cpu::color::PremulRgba8;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
+        return None;
+    }
+    let n = w as usize * h as usize;
+    let t: [u8; 256] = if fx.changes_pixels() { fx.table() } else { std::array::from_fn(|i| i as u8) };
+    let t = |c: u8| t[usize::from(c)];
+    let opaque = |r: u8, g: u8, b: u8| PremulRgba8 { r: t(r), g: t(g), b: t(b), a: 255 };
+    let premul = |r: u8, g: u8, b: u8, a: u8| {
+        let m = |c: u8| ((u16::from(t(c)) * u16::from(a) + 127) / 255) as u8;
+        PremulRgba8 { r: m(r), g: m(g), b: m(b), a }
+    };
+    let data: Vec<PremulRgba8> = match img {
+        D::ImageRgb8(b) => b.as_raw().as_chunks::<3>().0.iter().take(n).map(|p| opaque(p[0], p[1], p[2])).collect(),
+        D::ImageLuma8(b) => b.as_raw().iter().take(n).map(|&l| opaque(l, l, l)).collect(),
+        D::ImageLumaA8(b) => b.as_raw().as_chunks::<2>().0.iter().take(n).map(|p| premul(p[0], p[0], p[0], p[1])).collect(),
+        D::ImageRgba8(b) => b.as_raw().as_chunks::<4>().0.iter().take(n).map(|p| premul(p[0], p[1], p[2], p[3])).collect(),
+        other => other.into_rgba8().as_raw().as_chunks::<4>().0.iter().take(n).map(|p| premul(p[0], p[1], p[2], p[3])).collect(),
+    };
+    (data.len() == n).then(|| Pixmap::from_parts(data, w as u16, h as u16))
 }
 
 /// A premultiplied pixmap from straight RGBA8 rows. None for empty, oversized or mis-sized input
@@ -202,21 +251,89 @@ pub fn metafile_size(bytes: &[u8]) -> Option<(f32, f32, &'static str)> {
 /// A metafile (WMF/EMF/EMF+) picture, parsed once. The geometry comes placed by the metafile crate;
 /// the bitmaps and pattern tiles are pixmaps, one per picture item (None for paths, text and
 /// undecodable bitmaps). Fills that share a tile share its pixmap. `averages` holds each pattern
-/// fill's tile average color (transparent for other items), computed once a tile.
+/// fill's tile average color (transparent for other items), computed once a tile. `placed` keeps the
+/// items as last placed (see [`Vector::placed`]).
 pub(crate) struct Vector {
     pic: Picture,
     pixmaps: Vec<Option<Arc<Pixmap>>>,
     averages: Vec<[u8; 4]>,
+    placed: Mutex<Option<(PlacedKey, Arc<Vec<PlacedItem>>)>>,
+    bytes: usize,
 }
 
+/// The frame (page points) and crop a picture was placed for, by their bits.
+type PlacedKey = ([u64; 4], [u32; 4]);
+
 impl Vector {
-    /// Approximate memory held: pixels (a tile shared by several fills once), path segments and the
-    /// per-item bookkeeping.
+    /// Approximate memory of the parsed vector and its decoded pixels, without its placement.
     pub(crate) fn bytes(&self) -> usize {
-        let mut seen: HashSet<*const Pixmap> = HashSet::new();
-        let px: usize = self.pixmaps.iter().flatten().filter(|p| seen.insert(Arc::as_ptr(p))).map(|p| bitmap_bytes(p)).sum();
-        px.saturating_add(self.averages.capacity() * 4).saturating_add(geometry_bytes(&self.pic))
+        self.bytes
     }
+
+    /// Forgets the kept placement and returns the entry size without it, or None when there is none
+    /// to forget. Called with the cache locked while `placed` holds the placement lock when it
+    /// charges a placement, so the lock is only tried: a placement being stored is left alone.
+    fn drop_placement(&self) -> Option<usize> {
+        let mut kept = match self.placed.try_lock() {
+            Ok(kept) => kept,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        kept.take().map(|_| self.bytes)
+    }
+
+    /// The items placed into `r` (page points) with `crop`. A picture keeps its last placement, so a
+    /// page drawn again with the picture in the same frame (an edit elsewhere on the page, another
+    /// zoom, the next tile of a zoomed-in page) reuses it instead of rebuilding every path.
+    fn placed(&self, r: &kurbo::Rect, crop: &[f32; 4], reserve: impl FnOnce(usize) -> bool) -> Arc<Vec<PlacedItem>> {
+        let key = ([r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()], crop.map(f32::to_bits));
+        let reused = |kept: &Option<(PlacedKey, Arc<Vec<PlacedItem>>)>| kept.as_ref().filter(|(k, _)| *k == key).map(|(_, items)| Arc::clone(items));
+        if let Some(items) = reused(&lock(&self.placed)) {
+            return items;
+        }
+        // Placed without the lock, so another frame or crop of this picture is not kept waiting.
+        let mut items = self.pic.place(*r, wordcraft_layout::crop_sides(*crop));
+        items.shrink_to_fit();
+        let bytes = placed_bytes(&items);
+        let items = Arc::new(items);
+        let mut kept = lock(&self.placed);
+        if let Some(other) = reused(&kept) {
+            // Another thread placed the same frame meanwhile; its placement is the one charged.
+            return other;
+        }
+        *kept = reserve(bytes).then(|| (key, Arc::clone(&items)));
+        items
+    }
+}
+
+/// Approximate memory of the items the placer actually returned, charging shared paths once.
+/// A borrowed BezPath exposes its elements but not its backing capacity.
+fn placed_bytes(items: &[PlacedItem]) -> usize {
+    use std::mem::{size_of, size_of_val};
+
+    let arc_header = 2 * size_of::<usize>();
+    let mut regions = HashSet::new();
+    let mut clip_paths = HashSet::new();
+    let mut total = size_of_val(items) + size_of::<Vec<PlacedItem>>() + arc_header;
+    for it in items {
+        let (own, region, clips) = match it {
+            PlacedItem::Path { path, line, region, clips, .. } => {
+                (size_of_val(path.elements()) + line.dash.capacity() * size_of::<f32>(), region, clips)
+            }
+            PlacedItem::Pattern { path, region, clips, .. } => (size_of_val(path.elements()), region, clips),
+            PlacedItem::Bitmap { region, clips, .. } | PlacedItem::Text { region, clips, .. } => (0, region, clips),
+        };
+        total += own + clips.capacity() * size_of::<Arc<PlacedClip>>();
+        if let Some(region) = region
+            && regions.insert(Arc::as_ptr(region))
+        {
+            total += size_of::<kurbo::BezPath>() + arc_header + size_of_val(region.elements());
+        }
+        for clip in clips.iter().filter(|c| clip_paths.insert(Arc::as_ptr(c))) {
+            total += size_of::<PlacedClip>() + arc_header + size_of_val(clip.path.elements());
+        }
+    }
+    total
 }
 
 /// Memory held by one decoded bitmap: its pixels plus the pixmap and its `Arc` header.
@@ -267,21 +384,55 @@ pub(crate) fn geometry_bytes(pic: &Picture) -> usize {
 
 /// The metafile picture for a media key. None when the bytes are not a metafile or do not parse, so
 /// the caller falls back to the raster path (and the grey box).
-pub(crate) fn vector_for(doc: &Document, key: &str) -> Option<Arc<Vector>> {
+pub(crate) fn vector_for(cache: &VectorCache, doc: &Document, key: &str) -> Option<Arc<Vector>> {
     let bytes = doc.media.get(key)?;
     if !craft_metafile::is_metafile(bytes) {
         return None;
     }
-    if let Some(v) = lock(vectors()).get(key, bytes) {
+    if let Some(v) = lock(cache).get(key, bytes) {
         return v;
     }
     let v = build_vector(bytes).map(Arc::new);
     if v.is_none() {
-        log::warn!("picture `{key}` is a metafile that could not be read");
+        // The key comes from the document: quoted and escaped, it stays one log record.
+        log::warn!("picture {key:?} is a metafile that could not be read");
     }
     let size = v.as_ref().map_or(0, |v| v.bytes());
-    lock(vectors()).insert(key, bytes, v.clone(), size);
+    // Room for this parse comes first from the placements other drawings keep, then from their
+    // parsed geometry, so drawings that are redrawn in turn stay parsed.
+    lock(cache).insert_shedding(key, bytes, v.clone(), size, |other| other.as_ref().and_then(|other| other.drop_placement()));
     v
+}
+
+/// Place a cached vector and charge the retained placement to the same entry. If the combined
+/// result does not fit alongside the other parsed vectors, the items live only for this draw.
+pub(crate) fn placed_for(
+    cache: &VectorCache,
+    doc: &Document,
+    key: &str,
+    vector: &Arc<Vector>,
+    r: &kurbo::Rect,
+    crop: &[f32; 4],
+) -> Arc<Vec<PlacedItem>> {
+    vector.placed(r, crop, |bytes| {
+        let Some(src) = doc.media.get(key) else { return false };
+        let cache = &mut *lock(cache);
+        if !cache.get(key, src).flatten().is_some_and(|cached| Arc::ptr_eq(&cached, vector)) {
+            return false;
+        }
+        let parsed = vector.bytes();
+        let total = parsed.saturating_add(bytes);
+        let Some(previous) = cache.map.get(key).map(|entry| entry.size) else { return false };
+        if (cache.bytes - previous).saturating_add(total) > CACHE_BYTES {
+            cache.prune_dead();
+        }
+        let Some(entry) = cache.map.get_mut(key) else { return false };
+        let other_bytes = cache.bytes - entry.size;
+        let fits = other_bytes.saturating_add(total) <= CACHE_BYTES;
+        entry.size = if fits { total } else { parsed };
+        cache.bytes = other_bytes + entry.size;
+        fits
+    })
 }
 
 /// Parses a metafile and decodes its bitmaps and pattern tiles. None when the picture has no
@@ -321,9 +472,11 @@ pub(crate) fn build_vector(bytes: &[u8]) -> Option<Vector> {
             averages.push([0; 4]);
         }
     }
-    let bitmaps = fit_cache(bitmaps, geometry_bytes(&pic).saturating_add(tile_bytes));
+    let fixed = geometry_bytes(&pic).saturating_add(tile_bytes).saturating_add(averages.capacity() * 4);
+    let bitmaps = fit_cache(bitmaps, fixed);
+    let bytes = bitmaps.iter().flatten().map(bitmap_bytes).fold(fixed, usize::saturating_add);
     let pixmaps = bitmaps.into_iter().zip(patterns).map(|(b, t)| b.map(Arc::new).or(t)).collect();
-    Some(Vector { pic, pixmaps, averages })
+    Some(Vector { pic, pixmaps, averages, placed: Mutex::new(None), bytes })
 }
 
 /// The bitmaps of a metafile at a size its whole picture is kept in the cache. When geometry and
@@ -372,7 +525,7 @@ const MIN_TILE_PX: f64 = 1.5;
 /// pattern fills tiled, each item inside its clip region and clip paths, all clipped to `r` and
 /// faded by `alpha`. Strokes take the pen's caps, joins and dashes and are at least one device
 /// pixel wide, so cosmetic (width 0) pens show as hairlines at any zoom.
-pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, crop: &[f32; 4], alpha: f32, view: Affine) {
+pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, items: &[PlacedItem], alpha: f32, view: Affine) {
     ctx.set_transform(view);
     let alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
     let faded = alpha < 1.0;
@@ -381,22 +534,22 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
     }
     ctx.push_clip_layer(&r.to_path(0.1));
     let pixel = device_pixel(view);
-    for it in v.pic.place(*r, wordcraft_layout::crop_sides(*crop)) {
+    for it in items {
         match it {
-            PlacedItem::Path { path, fill, stroke, line, even_odd, region, clips } => clipped(ctx, region.as_deref(), &clips, |ctx| {
+            PlacedItem::Path { path, fill, stroke, line, even_odd, region, clips } => clipped(ctx, region.as_deref(), clips, |ctx| {
                 if let Some(f) = fill {
-                    ctx.set_paint(rgba_color(f));
-                    ctx.set_fill_rule(if even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
-                    ctx.fill_path(&path);
+                    ctx.set_paint(rgba_color(*f));
+                    ctx.set_fill_rule(if *even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
+                    ctx.fill_path(path);
                 }
                 if let Some((s, w)) = stroke {
-                    ctx.set_paint(rgba_color(s));
-                    ctx.set_stroke(pen(w, pixel, &line, &path));
-                    ctx.stroke_path(&path);
+                    ctx.set_paint(rgba_color(*s));
+                    ctx.set_stroke(pen(*w, pixel, line, path));
+                    ctx.stroke_path(path);
                 }
             }),
-            PlacedItem::Bitmap { index, rect, transform, region, clips } => clipped(ctx, region.as_deref(), &clips, |ctx| {
-                let Some(Some(pm)) = v.pixmaps.get(index) else { return };
+            PlacedItem::Bitmap { index, rect, transform, region, clips } => clipped(ctx, region.as_deref(), clips, |ctx| {
+                let Some(Some(pm)) = v.pixmaps.get(*index) else { return };
                 let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
                 ctx.set_paint(vello_cpu::Image {
                     image: vello_cpu::ImageSource::Pixmap(pm.clone()),
@@ -406,24 +559,24 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
                 // Upright and not mirrored: the bitmap fills `rect`.
                 if c[1] == 0.0 && c[2] == 0.0 && c[0] > 0.0 && c[3] > 0.0 {
                     ctx.set_paint_transform(Affine::translate((rect.x0, rect.y0)) * Affine::scale_non_uniform(rect.width() / pw, rect.height() / ph));
-                    ctx.fill_rect(&rect);
+                    ctx.fill_rect(rect);
                 } else {
                     // A turned, skewed or mirrored bitmap: `transform` maps the unit square onto its place.
-                    ctx.set_paint_transform(transform * Affine::scale_non_uniform(1.0 / pw, 1.0 / ph));
-                    ctx.fill_path(&(transform * kurbo::Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1)));
+                    ctx.set_paint_transform(*transform * Affine::scale_non_uniform(1.0 / pw, 1.0 / ph));
+                    ctx.fill_path(&(*transform * kurbo::Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1)));
                 }
                 ctx.reset_paint_transform();
             }),
-            PlacedItem::Pattern { index, path, even_odd, tile, region, clips } => clipped(ctx, region.as_deref(), &clips, |ctx| {
-                let Some(Item::Pattern { tile: t, .. }) = v.pic.items.get(index) else { return };
-                ctx.set_fill_rule(if even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
+            PlacedItem::Pattern { index, path, even_odd, tile, region, clips } => clipped(ctx, region.as_deref(), clips, |ctx| {
+                let Some(Item::Pattern { tile: t, .. }) = v.pic.items.get(*index) else { return };
+                ctx.set_fill_rule(if *even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
                 // `tile` maps one tile pixel to page points: the tile's sides are its columns and
                 // its rows under that, in device pixels. The tile is drawn when either side is at
                 // least `MIN_TILE_PX`.
-                let c = (view * tile).as_coeffs();
+                let c = (view * *tile).as_coeffs();
                 let across = c[0].hypot(c[1]) * f64::from(t.width);
                 let down = c[2].hypot(c[3]) * f64::from(t.height);
-                match v.pixmaps.get(index) {
+                match v.pixmaps.get(*index) {
                     Some(Some(pm)) if across.max(down) >= MIN_TILE_PX => {
                         ctx.set_paint(vello_cpu::Image {
                             image: vello_cpu::ImageSource::Pixmap(pm.clone()),
@@ -434,23 +587,23 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
                                 alpha: 1.0,
                             },
                         });
-                        ctx.set_paint_transform(tile);
-                        ctx.fill_path(&path);
+                        ctx.set_paint_transform(*tile);
+                        ctx.fill_path(path);
                         ctx.reset_paint_transform();
                     }
                     _ => {
-                        ctx.set_paint(rgba_color(v.averages.get(index).copied().unwrap_or([0; 4])));
-                        ctx.fill_path(&path);
+                        ctx.set_paint(rgba_color(v.averages.get(*index).copied().unwrap_or([0; 4])));
+                        ctx.fill_path(path);
                     }
                 }
             }),
             PlacedItem::Text { index, transform, clip, region, clips } => {
-                clipped(ctx, region.as_deref(), &clips, |ctx| {
-                    let Some(Item::Text(t)) = v.pic.items.get(index) else { return };
+                clipped(ctx, region.as_deref(), clips, |ctx| {
+                    let Some(Item::Text(t)) = v.pic.items.get(*index) else { return };
                     if let Some(c) = clip {
                         ctx.push_clip_layer(&c.to_path(0.1));
                     }
-                    draw_vector_text(ctx, t, view * transform);
+                    draw_vector_text(ctx, t, view * *transform);
                     ctx.set_transform(view);
                     if clip.is_some() {
                         ctx.pop_layer();
@@ -590,20 +743,25 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
     let Some(pic) = &doc.settings.page_picture else { return };
     let Some(bytes) = doc.media.get(&pic.media) else { return };
     let Some((nw, nh)) = wordcraft_geom::picture::background_size(bytes).map(|(w, h)| (f64::from(w), f64::from(h))) else { return };
-    let Ok(pm) = pixmap_for(doc, &pic.media, wordcraft_doc::picfx::PicFx::default()) else { return };
-    let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
     let (w, h) = (page.w as f64, (page.h as f64).min(1e6));
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return;
     }
     let tile = pic.fill_type.eq_ignore_ascii_case("tile");
+    let center = pic.fill_type.eq_ignore_ascii_case("center");
+    // Kept at the size it is drawn at: its natural size (tiled or centred) or the page's, scaled.
+    let c = view.as_coeffs();
+    let (ax, ay) = (c[0].hypot(c[1]), c[2].hypot(c[3]));
+    let need = if tile || center { (0.75 * nw * ax, 0.75 * nh * ay) } else { (w * ax, h * ay) };
+    let Ok(pm) = pixmap_for(doc, &pic.media, wordcraft_doc::picfx::PicFx::default(), need) else { return };
+    let (pw, ph) = pm.extent();
     // Centred once at its natural size (an ODT page background that doesn't repeat).
-    if pic.fill_type.eq_ignore_ascii_case("center") {
+    if center {
         let (iw, ih) = (0.75 * nw, 0.75 * nh);
         let (x0, y0) = ((w - iw) / 2.0, (h - ih) / 2.0);
         ctx.set_transform(view);
         ctx.set_paint(vello_cpu::Image {
-            image: vello_cpu::ImageSource::Pixmap(pm),
+            image: vello_cpu::ImageSource::Pixmap(Arc::clone(&pm.pixmap)),
             sampler: peniko::ImageSampler::default().with_quality(peniko::ImageQuality::Medium).with_extend(peniko::Extend::Pad),
         });
         ctx.set_paint_transform(Affine::translate((x0, y0)) * Affine::scale_non_uniform(iw / pw, ih / ph));
@@ -611,12 +769,14 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
         ctx.reset_paint_transform();
         return;
     }
-    // Tiles at the picture's natural size, whatever size its cached pixmap is kept at.
-    let (sx, sy) = if tile { (0.75 * nw / pw, 0.75 * nh / ph) } else { (w / pw, h / ph) };
+    // Tiles at the picture's natural size, whatever size its cached pixmap is kept at. A repeat
+    // steps by the pixmap's whole size (a partial last sample included), so a tile is scaled by
+    // that and not by the fractional extent, which would make each tile too wide.
+    let (sx, sy) = if tile { (0.75 * nw / f64::from(pm.width().max(1)), 0.75 * nh / f64::from(pm.height().max(1))) } else { (w / pw, h / ph) };
     let extend = if tile { peniko::Extend::Repeat } else { peniko::Extend::Pad };
     ctx.set_transform(view);
     ctx.set_paint(vello_cpu::Image {
-        image: vello_cpu::ImageSource::Pixmap(pm),
+        image: vello_cpu::ImageSource::Pixmap(Arc::clone(&pm.pixmap)),
         sampler: peniko::ImageSampler::default().with_quality(peniko::ImageQuality::Medium).with_extend(extend),
     });
     ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
@@ -624,66 +784,717 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
     ctx.reset_paint_transform();
 }
 
-pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::PicFx) -> Decoded {
+/// The decoded picture for a media key, kept at the size it is drawn at: `need` is the device
+/// pixels its whole picture covers ([`picture_need`]). The cache holds it at a power-of-two step
+/// of its full size ([`level_for`]), the step in the key, so a page of phone photos fits and
+/// redraws without decoding again. A picture drawn at its full size or larger is kept whole,
+/// unless it is too large for the cache, when it is reduced by whatever whole factor fits it
+/// ([`RasterLevel::cacheable`]). The result also says how much of the picture each sample covers.
+pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::PicFx, need: (f64, f64)) -> Decoded {
     let Some(bytes) = doc.media.get(key) else { return Err(Refusal::NotAPicture) };
-    // Corrected pixels are cached apart from the picture's own (the same picture can be shown
-    // both ways).
     let fx = fx.clamped();
-    let cache_key =
-        if fx.changes_pixels() { std::borrow::Cow::Owned(format!("{key}#fx{},{}", fx.bright, fx.contrast)) } else { std::borrow::Cow::Borrowed(key) };
-    if let Some(v) = lock(images()).get(&cache_key, bytes) {
+    let base = base_key(key, fx);
+    let level = wanted_level(bytes, need);
+    if let Some(v) = PREFETCHED.with_borrow(|m| if m.is_empty() { None } else { m.get(&(level_key(&base, level), src_id(bytes))).cloned() }) {
         return v;
     }
-    let pm = decode_pixmap_checked(bytes, fx).map(|p| Arc::new(cacheable(p)));
-    let size = pm.as_ref().map_or(0, |p| p.width() as usize * p.height() as usize * 4);
-    lock(images()).insert(&cache_key, bytes, pm.clone(), size);
-    pm
+    pixmap_at(bytes, &base, fx, level)
+}
+
+/// The cache key of a picture's pixels with `fx`: corrected pixels are cached apart from the
+/// picture's own (the same picture can be shown both ways).
+fn base_key(key: &str, fx: wordcraft_doc::picfx::PicFx) -> String {
+    if fx.changes_pixels() { format!("{key}#fx{},{}", fx.bright, fx.contrast) } else { key.to_string() }
+}
+
+/// The cache key of step `level`; step 0 (full size) and refusals are under the base key.
+fn level_key(base: &str, level: u32) -> String {
+    if level == 0 { base.to_string() } else { format!("{base}@{level}") }
+}
+
+/// The source allocation a decode belongs to (media keys are only names within one document).
+fn src_id(src: &Arc<Vec<u8>>) -> usize {
+    Arc::as_ptr(src) as usize
+}
+
+/// Largest exponent of the step a picture is kept at (a step of `1 << level` source pixels): past
+/// 2^15 a side of a `Pixmap`, a `u16`, cannot shrink further.
+const MAX_LEVEL: u32 = 15;
+
+/// The step a picture `natural` pixels large is kept at to be drawn `need` device pixels large:
+/// the largest power-of-two reduction whose box-averaged size still covers `need` on both
+/// sides. 0 (full size) when it is drawn at its size or larger, or its size is unknown.
+pub(crate) fn level_for(natural: Option<(u32, u32)>, need: (f64, f64)) -> u32 {
+    let Some((w, h)) = natural else { return 0 };
+    if !(need.0.is_finite() && need.1.is_finite()) {
+        return 0;
+    }
+    let mut level = 0;
+    while level < MAX_LEVEL && f64::from(w.div_ceil(2 << level)) >= need.0 && f64::from(h.div_ceil(2 << level)) >= need.1 {
+        level += 1;
+    }
+    level
+}
+
+/// Device pixels the whole of a picture drawn into `r` (page points) under `view` covers, its
+/// crop window included: the frame's sides under the view's axis scales (turns included), over
+/// the share of the picture the crop shows.
+pub(crate) fn picture_need(r: &kurbo::Rect, crop: [f32; 4], view: Affine) -> (f64, f64) {
+    let c = view.as_coeffs();
+    let [_, _, vis_w, vis_h] = wordcraft_layout::crop_window(crop);
+    (r.width() * c[0].hypot(c[1]) / vis_w, r.height() * c[2].hypot(c[3]) / vis_h)
+}
+
+fn wanted_level(src: &[u8], need: (f64, f64)) -> u32 {
+    let natural = if need.0.is_finite() && need.1.is_finite() { wordcraft_geom::picture::dimensions(src) } else { None };
+    level_for(natural, need)
+}
+
+/// A pixmap whose samples represent `step` by `step` source blocks, with partial edge blocks.
+#[derive(Clone)]
+pub(crate) struct RasterLevel {
+    pub(crate) pixmap: Arc<Pixmap>,
+    source: (usize, usize),
+    step: usize,
+}
+
+impl std::ops::Deref for RasterLevel {
+    type Target = Pixmap;
+
+    fn deref(&self) -> &Pixmap {
+        &self.pixmap
+    }
+}
+
+impl RasterLevel {
+    fn full(pixmap: Arc<Pixmap>) -> Self {
+        let source = (usize::from(pixmap.width()), usize::from(pixmap.height()));
+        Self { pixmap, source, step: 1 }
+    }
+
+    /// The picture's sides in samples of this level: the source's sides over the step. The last
+    /// sample of a side that is not a multiple of the step covers only part of one, so this is
+    /// not the pixmap's size then; paint scales use it so every source pixel keeps its place.
+    pub(crate) fn extent(&self) -> (f64, f64) {
+        let step = self.step.max(1) as f64;
+        ((self.source.0 as f64 / step).max(1.0), (self.source.1 as f64 / step).max(1.0))
+    }
+
+    fn reduce(self, factor: usize) -> Self {
+        if factor == 1 {
+            return self;
+        }
+        let pixmap = Arc::new(average_blocks(&self.pixmap, factor, self.source, self.step));
+        Self { pixmap, source: self.source, step: self.step * factor }
+    }
+
+    fn at_level(self, level: u32) -> Self {
+        let target = 1usize << level;
+        let factor = if target.is_multiple_of(self.step) {
+            target / self.step
+        } else {
+            // A picture larger than the whole cache may already be reduced by a different factor.
+            // Keep at least the requested pixel size whenever the budget-sized copy allows it.
+            let size = (self.source.0.div_ceil(target), self.source.1.div_ceil(target));
+            reduction_factor(&self.pixmap, size)
+        };
+        self.reduce(factor)
+    }
+
+    fn cacheable(self) -> Self {
+        let factor = if bitmap_bytes(&self.pixmap) <= CACHE_BYTES { 1 } else { shrink_factor(&self.pixmap, (CACHE_BYTES / 2 / 4) as u64) };
+        self.reduce(factor)
+    }
+}
+
+/// Decodes in progress, by base key and source: a render that needs a picture another render is
+/// decoding waits for it and takes its pixels (at its own step), instead of decoding it again. The
+/// slot keeps the whole decode only while someone waits on it.
+type Slot = Arc<Mutex<Option<Decoded>>>;
+type CachedRaster = Result<RasterLevel, Refusal>;
+
+#[derive(Default)]
+struct RasterCache {
+    levels: MediaCache<CachedRaster>,
+    decoding: HashMap<(String, usize), Slot>,
+}
+
+impl RasterCache {
+    /// The refusal or nearest finer level. The caller reduces it after releasing the cache lock.
+    fn get(&mut self, src: &Arc<Vec<u8>>, base: &str, level: u32) -> Option<(u32, CachedRaster)> {
+        (0..=level).rev().find_map(|i| self.levels.get(&level_key(base, i), src).map(|v| (i, v)))
+    }
+}
+
+fn images() -> &'static Mutex<RasterCache> {
+    static C: std::sync::OnceLock<Mutex<RasterCache>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(RasterCache::default()))
+}
+
+/// Resolves a hit to the requested level; zooming out can use a finer cached pixmap.
+fn resolve_hit(src: &Arc<Vec<u8>>, base: &str, level: u32, hit: (u32, CachedRaster)) -> Decoded {
+    let (cached_level, result) = hit;
+    let raster = result?;
+    if cached_level == level {
+        return Ok(raster);
+    }
+    let finer_step = raster.step;
+    let raster = raster.at_level(level);
+    Ok(if raster.step == finer_step { raster } else { store(src, base, level, raster) })
+}
+
+fn store(src: &Arc<Vec<u8>>, base: &str, level: u32, raster: RasterLevel) -> RasterLevel {
+    let raster = raster.cacheable();
+    lock(images()).levels.insert(&level_key(base, level), src, Ok(raster.clone()), bitmap_bytes(&raster.pixmap));
+    raster
+}
+
+/// The picture `src` with `fx` at `level`: from the cache, from a decode another render has in
+/// progress, or decoded here, once.
+fn pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, level: u32) -> Decoded {
+    let (id, slot) = {
+        // Check for a cached level and register a miss under the same lock used to retire slots.
+        let mut cache = lock(images());
+        if let Some(hit) = cache.get(src, base, level) {
+            drop(cache);
+            return resolve_hit(src, base, level, hit);
+        }
+        #[cfg(test)]
+        ON_RASTER_MISS.with_borrow_mut(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        let id = (base.to_string(), src_id(src));
+        let slot = cache.decoding.entry(id.clone()).or_default().clone();
+        (id, slot)
+    };
+    let out = {
+        let mut full = lock(&slot);
+        let hit = lock(images()).get(src, base, level);
+        match hit {
+            Some(hit) => resolve_hit(src, base, level, hit),
+            None => {
+                let decoded = full.get_or_insert_with(|| decode_full(src, fx)).clone();
+                match decoded {
+                    Ok(full) => Ok(store(src, base, level, full.at_level(level))),
+                    Err(refusal) => {
+                        lock(images()).levels.insert(base, src, Err(refusal.clone()), 0);
+                        Err(refusal)
+                    }
+                }
+            }
+        }
+    };
+    // Each one lets go of the slot before looking, so the last one out always sees only the map's.
+    let mine = Arc::downgrade(&slot);
+    drop(slot);
+    let mut cache = lock(images());
+    if cache.decoding.get(&id).is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), mine.as_ptr()) && Arc::strong_count(s) == 1) {
+        cache.decoding.remove(&id);
+    }
+    out
+}
+
+/// Decodes a picture at its full size.
+fn decode_full(src: &Arc<Vec<u8>>, fx: wordcraft_doc::picfx::PicFx) -> Decoded {
+    #[cfg(test)]
+    lock(&DECODED).push((src_id(src), std::thread::current().id()));
+    decode_pixmap_checked(src, fx).map(|pm| RasterLevel::full(Arc::new(pm)))
+}
+
+/// Every full decode in tests, by source allocation and the thread it ran on ([`decodes`]).
+#[cfg(test)]
+pub(crate) static DECODED: Mutex<Vec<(usize, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    static ON_RASTER_MISS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static FAIL_PREFETCH_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How often `src` has been decoded in tests.
+#[cfg(test)]
+pub(crate) fn decodes(src: &Arc<Vec<u8>>) -> usize {
+    lock(&DECODED).iter().filter(|(p, _)| *p == src_id(src)).count()
+}
+
+/// How often `src` has been decoded in tests on the calling thread.
+#[cfg(test)]
+pub(crate) fn decodes_here(src: &Arc<Vec<u8>>) -> usize {
+    let here = std::thread::current().id();
+    lock(&DECODED).iter().filter(|(p, t)| *p == src_id(src) && *t == here).count()
+}
+
+thread_local! {
+    /// Pictures prepared ahead for the page this thread is drawing ([`prefetch`]), by step key and
+    /// source, so the draw loop finds them even when the cache has had to let some go.
+    static PREFETCHED: std::cell::RefCell<HashMap<(String, usize), Decoded>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Drops the pictures [`prefetch`] prepared for a page once the page is drawn.
+pub(crate) struct Prefetched;
+
+impl Drop for Prefetched {
+    fn drop(&mut self) {
+        PREFETCHED.with_borrow_mut(HashMap::clear);
+    }
+}
+
+/// One picture a page needs.
+struct Job {
+    src: Arc<Vec<u8>>,
+    base: String,
+    fx: wordcraft_doc::picfx::PicFx,
+    level: u32,
+}
+
+impl Job {
+    fn key(&self) -> (String, usize) {
+        (level_key(&self.base, self.level), src_id(&self.src))
+    }
+}
+
+/// Holds cached pictures until the page is drawn and decodes two or more uncached pictures in
+/// parallel. Nothing to do on the web (no threads) or on one core.
+pub(crate) fn prefetch(doc: &Document, layers: &[(f32, Vec<Draw>)], view: Affine, visible: &kurbo::Rect) -> Prefetched {
+    // One decoding thread a core; with one core there is nothing to win.
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
+    let threads = if super::default_threads() == 0 { 1 } else { cores.min(usize::from(super::default_threads()) + 1) };
+    prefetch_with_threads(doc, layers, view, visible, threads, wordcraft_geom::MAX_DECODED_BYTES)
+}
+
+fn prefetch_with_threads(
+    doc: &Document,
+    layers: &[(f32, Vec<Draw>)],
+    view: Affine,
+    visible: &kurbo::Rect,
+    threads: usize,
+    mut decode_budget: u64,
+) -> Prefetched {
+    let guard = Prefetched;
+    if threads < 2 {
+        return guard;
+    }
+    let mut pictures = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, items) in layers {
+        for it in items {
+            wanted(doc, it, view, visible, &mut pictures, &mut seen);
+        }
+    }
+    let mut hits = Vec::new();
+    let mut jobs = Vec::new();
+    for j in pictures {
+        if let Some(hit) = lock(images()).get(&j.src, &j.base, j.level) {
+            hits.push((j, hit));
+        } else {
+            jobs.push(j);
+        }
+    }
+    // Keep references to all discovery hits before any derived level or decoded picture can
+    // evict them. In particular, dropping a finer level here must not cause another full decode.
+    PREFETCHED.with_borrow_mut(|m| m.extend(hits.into_iter().map(|(j, hit)| (j.key(), resolve_hit(&j.src, &j.base, j.level, hit)))));
+    if jobs.len() < 2 {
+        return guard;
+    }
+    // Reserve the shared decoder's peak for each cold picture, including the pixels kept for
+    // drawing. Pictures beyond this combined budget are still available to the serial draw loop.
+    jobs.retain(|job| {
+        let Ok(probe) = wordcraft_geom::picture::probe(&job.src) else { return false };
+        let Some(remaining) = decode_budget.checked_sub(probe.peak_bytes()) else { return false };
+        decode_budget = remaining;
+        true
+    });
+    if jobs.len() < 2 {
+        return guard;
+    }
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(jobs.len()));
+    let worker = || {
+        while let Some(j) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let v = pixmap_at(&j.src, &j.base, j.fx, j.level);
+            lock(&done).push((j.key(), v));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..jobs.len().min(threads) {
+            if spawn_prefetch_worker(s, worker).is_err() {
+                worker();
+                break;
+            }
+        }
+    });
+    let done = done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    PREFETCHED.with_borrow_mut(|m| m.extend(done));
+    guard
+}
+
+fn spawn_prefetch_worker<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    worker: impl FnOnce() + Send + 'scope,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_PREFETCH_SPAWN.with(|fail| fail.replace(false)) {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    std::thread::Builder::new().spawn_scoped(scope, worker).map(|_| ())
+}
+
+/// Collects the raster pictures `it` draws, walking it as `draw` does: the same view
+/// through turns and rotations, the same culling by `visible` and clips, metafiles left out.
+fn wanted(doc: &Document, it: &Draw, view: Affine, visible: &kurbo::Rect, jobs: &mut Vec<Job>, seen: &mut HashSet<(String, usize)>) {
+    match it {
+        Draw::Figure { draws, .. } => {
+            for d in draws {
+                wanted(doc, d, view, visible, jobs, seen);
+            }
+        }
+        Draw::Image { rect, media, crop, fx, .. } => {
+            let r = super::kurbo_rect(rect);
+            let Some(src) = doc.media.get(media) else { return };
+            if !r.overlaps(*visible) || craft_metafile::is_metafile(src) {
+                return;
+            }
+            let fx = fx.clamped();
+            let base = base_key(media, fx);
+            let level = wanted_level(src, picture_need(&r, *crop, view));
+            let job = Job { src: src.clone(), base, fx, level };
+            if seen.insert(job.key()) {
+                jobs.push(job);
+            }
+        }
+        Draw::Clip { rect, items } => {
+            let r = super::kurbo_rect(rect);
+            if !r.is_finite() || !r.overlaps(*visible) {
+                return;
+            }
+            let local = r.intersect(*visible);
+            for it in items {
+                wanted(doc, it, view, &local, jobs, seen);
+            }
+        }
+        Draw::Turned { x, y, turn, items } => {
+            let m = Affine::new(Draw::turn_matrix(*turn, *x, *y).map(f64::from));
+            let local = m.inverse().transform_rect_bbox(*visible);
+            for it in items {
+                wanted(doc, it, view * m, &local, jobs, seen);
+            }
+        }
+        Draw::Rotated { cx, cy, spin, items } => {
+            let m = Affine::new(spin.matrix(*cx, *cy).map(f64::from));
+            let local = m.inverse().transform_rect_bbox(*visible);
+            for it in items {
+                wanted(doc, it, view * m, &local, jobs, seen);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A decoded picture at a size the media cache keeps. One too large for the whole cache is
 /// box-averaged down to half of it, so it is decoded once instead of on every render (#3665); pages
 /// draw it scaled to its frame either way.
-pub(crate) fn cacheable(pm: Pixmap) -> Pixmap {
-    let bytes = pm.width() as usize * pm.height() as usize * 4;
-    if bytes <= CACHE_BYTES {
-        return pm;
+#[cfg(test)]
+pub(crate) fn cacheable(pm: Arc<Pixmap>) -> Arc<Pixmap> {
+    RasterLevel::full(pm).cacheable().pixmap
+}
+
+/// The largest whole reduction factor that keeps `pm` at least `size`.
+fn reduction_factor(pm: &Pixmap, size: (usize, usize)) -> usize {
+    let (w, h) = (usize::from(pm.width()), usize::from(pm.height()));
+    let (tw, th) = (size.0.max(1), size.1.max(1));
+    let fits = |k: usize| w.div_ceil(k) >= tw && h.div_ceil(k) >= th;
+    let mut k = (w / tw).min(h / th).max(1);
+    while k > 1 && !fits(k) {
+        k -= 1;
     }
-    shrink(&pm, (CACHE_BYTES / 2 / 4) as u64).unwrap_or(pm)
+    while fits(k + 1) && k < w.max(h) {
+        k += 1;
+    }
+    k
 }
 
 /// `pm` averaged over square blocks, the smallest whole number of pixels a side that brings it to
 /// at most `max_pixels`; None when it already fits or none are allowed. Premultiplied pixels
 /// average without colour fringes.
 pub(crate) fn shrink(pm: &Pixmap, max_pixels: u64) -> Option<Pixmap> {
+    let k = shrink_factor(pm, max_pixels);
+    (k > 1).then(|| average_blocks(pm, k, (usize::from(pm.width()), usize::from(pm.height())), 1))
+}
+
+fn shrink_factor(pm: &Pixmap, max_pixels: u64) -> usize {
     let (w, h) = (usize::from(pm.width()), usize::from(pm.height()));
     if (w * h) as u64 <= max_pixels || max_pixels == 0 {
-        return None;
+        return 1;
     }
     let mut k = (((w * h) as f64 / max_pixels as f64).sqrt().ceil() as usize).max(2);
     while (w.div_ceil(k) * h.div_ceil(k)) as u64 > max_pixels {
         k += 1;
     }
+    k
+}
+
+fn row_band_bytes(row_bytes: usize, height: usize, factor: usize) -> usize {
+    row_bytes * height.min(factor)
+}
+
+/// Average `k` × `k` blocks of premultiplied samples. Full samples have equal weight, and a
+/// partial sample on the bottom or right represents only the source pixels it covers.
+fn average_blocks(pm: &Pixmap, k: usize, source: (usize, usize), step: usize) -> Pixmap {
+    let (w, h) = (usize::from(pm.width()), usize::from(pm.height()));
     let (nw, nh) = (w.div_ceil(k), h.div_ceil(k));
+    let tail_w = source.0 - (w - 1) * step;
+    let tail_h = source.1 - (h - 1) * step;
+    let row_bytes = w * 4;
     let mut out = Vec::with_capacity(nw * nh);
-    let mut sums = vec![[0u64; 4]; nw];
-    for (oy, band) in pm.data().chunks(w * k).enumerate() {
-        sums.fill([0; 4]);
-        for row in band.chunks(w) {
-            for (sum, block) in sums.iter_mut().zip(row.chunks(k)) {
-                for p in block {
-                    sum[0] += u64::from(p.r);
-                    sum[1] += u64::from(p.g);
-                    sum[2] += u64::from(p.b);
-                    sum[3] += u64::from(p.a);
-                }
+    let mut cols = vec![0u32; row_bytes];
+    for (oy, band) in pm.data_as_u8_slice().chunks(row_band_bytes(row_bytes, h, k)).enumerate() {
+        cols.fill(0);
+        for row in band.chunks_exact(row_bytes) {
+            for (c, &v) in cols.iter_mut().zip(row) {
+                *c += u32::from(v);
             }
         }
         let rows = (h - oy * k).min(k);
-        for (ox, sum) in sums.iter().enumerate() {
-            let n = (((w - ox * k).min(k)) * rows).max(1) as u64;
-            let [r, g, b, a] = sum.map(|s| (s / n) as u8);
+        let weight_y = if oy + 1 == nh && tail_h != step {
+            let last_row = &band[band.len() - row_bytes..];
+            for (sum, &last) in cols.iter_mut().zip(last_row) {
+                let last = u32::from(last);
+                *sum = (*sum - last) * step as u32 + last * tail_h as u32;
+            }
+            (rows - 1) * step + tail_h
+        } else {
+            rows
+        };
+        for (ox, block) in cols.chunks(4 * k).enumerate() {
+            let mut sum = [0u64; 4];
+            for px in block.as_chunks::<4>().0 {
+                for (s, v) in sum.iter_mut().zip(px) {
+                    *s += u64::from(*v);
+                }
+            }
+            let columns = (w - ox * k).min(k);
+            let weight_x = if ox + 1 == nw && tail_w != step {
+                let last_column = &block[block.len() - 4..];
+                for (sum, &last) in sum.iter_mut().zip(last_column) {
+                    let last = u64::from(last);
+                    *sum = (*sum - last) * step as u64 + last * tail_w as u64;
+                }
+                (columns - 1) * step + tail_w
+            } else {
+                columns
+            };
+            let n = weight_x as u64 * weight_y as u64;
+            let [r, g, b, a] = sum.map(|s| ((s + n / 2) / n) as u8);
             out.push(vello_cpu::color::PremulRgba8 { r, g, b, a });
         }
     }
-    Some(Pixmap::from_parts(out, nw as u16, nh as u16))
+    Pixmap::from_parts(out, nw as u16, nh as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kurbo_rect;
+
+    fn add_raster(doc: &mut Document, key: &str, img: image::RgbImage) {
+        let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap();
+        doc.media.insert(key.to_string(), Arc::new(png));
+    }
+
+    fn prefetch_fixture(keys: &[&str]) -> (Document, Vec<Draw>, kurbo::Rect) {
+        let mut doc = Document::new();
+        let rect = wordcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let draws = keys
+            .iter()
+            .map(|&key| {
+                add_raster(&mut doc, key, image::RgbImage::new(8, 8));
+                Draw::Image {
+                    rect,
+                    media: key.to_string(),
+                    link: None,
+                    crop: [0.0; 4],
+                    alpha: 1.0,
+                    alt: String::new(),
+                    fx: Default::default(),
+                    decorative: false,
+                }
+            })
+            .collect();
+        (doc, draws, kurbo_rect(&rect))
+    }
+
+    #[test]
+    fn prefetch_limits_the_combined_decode_peak_of_cold_pictures() {
+        let keys = ["budget-first.png", "budget-second.png", "budget-third.png"];
+        let (doc, draws, visible) = prefetch_fixture(&keys);
+        let per_picture = wordcraft_geom::picture::probe(&doc.media[keys[0]]).unwrap().peak_bytes();
+        let _held = prefetch_with_threads(&doc, &[(1.0, draws)], Affine::IDENTITY, &visible, 3, 2 * per_picture);
+        PREFETCHED.with_borrow(|pictures| {
+            assert_eq!(pictures.len(), 2);
+            for key in &keys[..2] {
+                assert!(pictures[&(key.to_string(), src_id(&doc.media[*key]))].is_ok());
+            }
+        });
+        assert!(pixmap_for(&doc, keys[2], Default::default(), (8.0, 8.0)).is_ok(), "the remaining picture is decoded by the draw loop");
+    }
+
+    #[test]
+    fn prefetch_falls_back_to_the_caller_when_a_worker_cannot_start() {
+        let keys = ["fallback-first.png", "fallback-second.png"];
+        let (doc, draws, visible) = prefetch_fixture(&keys);
+        let before = keys.map(|key| decodes_here(&doc.media[key]));
+        FAIL_PREFETCH_SPAWN.with(|fail| fail.set(true));
+        let held = prefetch_with_threads(&doc, &[(1.0, draws)], Affine::IDENTITY, &visible, 2, wordcraft_geom::MAX_DECODED_BYTES);
+        for (key, before) in keys.into_iter().zip(before) {
+            assert_eq!(decodes_here(&doc.media[key]) - before, 1);
+        }
+        assert_eq!(PREFETCHED.with_borrow(HashMap::len), 2);
+        drop(held);
+        assert!(PREFETCHED.with_borrow(HashMap::is_empty));
+    }
+
+    #[test]
+    fn prefetch_clears_discovery_hits_when_a_decode_panics() {
+        let keys = ["unwind-warm.png", "unwind-first.png", "unwind-second.png"];
+        let (doc, draws, visible) = prefetch_fixture(&keys);
+        pixmap_for(&doc, keys[0], Default::default(), (8.0, 8.0)).unwrap();
+        FAIL_PREFETCH_SPAWN.with(|fail| fail.set(true));
+        ON_RASTER_MISS.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(|| {
+                assert_eq!(PREFETCHED.with_borrow(HashMap::len), 1);
+                panic!("injected decode failure");
+            }));
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prefetch_with_threads(&doc, &[(1.0, draws)], Affine::IDENTITY, &visible, 2, wordcraft_geom::MAX_DECODED_BYTES)
+        }));
+        let failure = result.err().expect("the decode unwound");
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"injected decode failure"));
+        assert!(PREFETCHED.with_borrow(HashMap::is_empty));
+    }
+
+    #[test]
+    fn a_cold_picture_uses_the_selected_power_of_two_blocks() {
+        let key = "cold-power-of-two.png";
+        let mut doc = Document::new();
+        let img = image::RgbImage::from_fn(255, 255, |x, _| image::Rgb([if x >= 128 { 255 } else { 0 }; 3]));
+        add_raster(&mut doc, key, img);
+        let pm = pixmap_for(&doc, key, Default::default(), (2.0, 2.0)).unwrap();
+        assert_eq!((pm.width(), pm.height()), (2, 2));
+        assert!(pm.data()[0].r < 2 && pm.data()[1].r > 253, "the white half stays in the second block");
+    }
+
+    #[test]
+    fn zooming_out_weights_the_partial_edge_samples() {
+        let mut doc = Document::new();
+        let (warm, cold) = ("weighted-warm.png", "weighted-cold.png");
+        let img = image::RgbImage::from_fn(7, 7, |x, y| image::Rgb([if x == 6 || y == 6 { 255 } else { 0 }; 3]));
+        add_raster(&mut doc, warm, img.clone());
+        add_raster(&mut doc, cold, img);
+        let finer = pixmap_for(&doc, warm, Default::default(), (4.0, 4.0)).unwrap();
+        assert_eq!((finer.width(), finer.height()), (4, 4));
+        let direct = pixmap_for(&doc, cold, Default::default(), (2.0, 2.0)).unwrap();
+        let from_cache = pixmap_for(&doc, warm, Default::default(), (2.0, 2.0)).unwrap();
+        assert_eq!((from_cache.width(), from_cache.height()), (2, 2));
+        assert!(direct.data().iter().zip(from_cache.data()).all(|(direct, cached)| direct.r.abs_diff(cached.r) <= 1));
+    }
+
+    #[test]
+    fn a_wide_single_row_picture_averages_a_band_that_fits_on_wasm() {
+        let key = "wide-row-tiny-frame.png";
+        let mut doc = Document::new();
+        let img = image::RgbImage::from_fn(32768, 1, |x, _| image::Rgb([if x % 2 == 0 { 0 } else { 255 }; 3]));
+        add_raster(&mut doc, key, img);
+        // On 64-bit hosts the old multiplication did not overflow, but included rows that did not exist.
+        assert_eq!(row_band_bytes(32768 * 4, 1, 32768), 32768 * 4);
+        let pm = pixmap_for(&doc, key, Default::default(), (1.0, 1.0)).unwrap();
+        assert_eq!((pm.width(), pm.height()), (1, 1));
+        assert!(pm.data()[0].r.abs_diff(128) <= 1, "the single pixel averages the full width");
+    }
+
+    #[test]
+    fn prefetch_holds_a_discovery_hit_after_its_cache_entries_are_evicted() {
+        let key = "held-through-eviction.png";
+        let mut doc = Document::new();
+        add_raster(&mut doc, key, image::RgbImage::new(32, 32));
+        let src = &doc.media[key];
+        let before = decodes(src);
+        pixmap_for(&doc, key, Default::default(), (16.0, 16.0)).unwrap();
+        let rect = wordcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let draw = Draw::Image {
+            rect,
+            media: key.to_string(),
+            link: None,
+            crop: [0.0; 4],
+            alpha: 1.0,
+            alt: String::new(),
+            fx: Default::default(),
+            decorative: false,
+        };
+        let _held = prefetch_with_threads(&doc, &[(1.0, vec![draw])], Affine::IDENTITY, &kurbo_rect(&rect), 2, wordcraft_geom::MAX_DECODED_BYTES);
+        {
+            // Evict only this picture's entries to avoid disturbing independent render tests.
+            let mut cache = lock(images());
+            for level in 0..=2 {
+                if let Some(entry) = cache.levels.map.remove(&level_key(key, level)) {
+                    cache.levels.bytes -= entry.size;
+                }
+            }
+        }
+        let on_draw = pixmap_for(&doc, key, Default::default(), (8.0, 8.0)).unwrap();
+        assert_eq!((on_draw.width(), on_draw.height()), (8, 8));
+        assert_eq!(decodes(src) - before, 1, "the page keeps the derived level for drawing");
+    }
+
+    #[test]
+    fn a_finer_request_can_register_before_an_overlapping_decode_retires() {
+        let key = "overlapping-different-levels.png";
+        let mut doc = Document::new();
+        add_raster(&mut doc, key, image::RgbImage::new(32, 32));
+        let src = &doc.media[key];
+        let before = decodes(src);
+        let id = (key.to_string(), src_id(src));
+        // Keep the coarse caller's slot alive after it stores the coarse level, just before retirement.
+        let coarse = lock(images()).decoding.entry(id.clone()).or_default().clone();
+        pixmap_for(&doc, key, Default::default(), (8.0, 8.0)).unwrap();
+        std::thread::scope(|scope| {
+            let (missed, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let doc = &doc;
+            let finer = scope.spawn(move || {
+                ON_RASTER_MISS.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move || {
+                        missed.send(()).unwrap();
+                        wait.recv().unwrap();
+                    }));
+                });
+                pixmap_for(doc, key, Default::default(), (32.0, 32.0)).unwrap()
+            });
+            ready.recv().unwrap();
+            drop(coarse);
+            // In a split lookup and registration, the coarse caller could retire the slot now.
+            if let Ok(mut cache) = images().try_lock() {
+                cache.decoding.remove(&id);
+            }
+            resume.send(()).unwrap();
+            assert_eq!(finer.join().unwrap().width(), 32);
+        });
+        assert_eq!(decodes(src) - before, 1, "the finer request shares the original full decode");
+    }
+
+    #[test]
+    fn unreadable_metafile_warning_escapes_the_media_key() {
+        let key = "bad.wmf\nERROR forged record";
+        let mut doc = Document::new();
+        // The signature of a metafile with nothing after it: recognised, but it does not parse.
+        doc.media.insert(key.to_string(), Arc::new(vec![0xD7, 0xCD, 0xC6, 0x9A]));
+        let cache = Mutex::new(MediaCache::default());
+        let (vector, lines) = crate::test_log::warnings(|| vector_for(&cache, &doc, key));
+        assert!(vector.is_none());
+        assert_eq!(lines, [r#"picture "bad.wmf\nERROR forged record" is a metafile that could not be read"#]);
+    }
 }
