@@ -45,6 +45,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
+        // While the mode is on the button stays live, so it can always turn the mode off.
+        None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
         None => (id.starts_with("ui."), None),
     }
 }
@@ -59,6 +61,7 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
+    ("ui.highlighter", "Text Highlight Color"),
     ("ui.citations.provider", "Zotero"),
     ("ui.zotero.addEditCitation", "Add/Edit Citation"),
     ("ui.zotero.addNote", "Add Note"),
@@ -90,15 +93,26 @@ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
     shortcut.split(" / ").filter(|piece| !piece.is_empty()).filter_map(|piece| Binding::parse(piece).ok())
 }
 
-/// The page view's canvas zoom chords (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+1) are Word's Subscript,
-/// Superscript, optional hyphen and paragraph spacing chords; the page zooms with Ctrl+wheel and the
-/// View tab, as the old app did, so the canvas's defaults are dropped and the app's bindings take the keys.
+/// The page view's canvas zoom and momentary-tool chords (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+1,
+/// Space, Ctrl/Cmd+Space, Alt+Space) are Word's Subscript, Superscript, optional hyphen, paragraph
+/// spacing, typing and Clear Formatting (`format.resetChar`) chords; the page zooms with Ctrl+wheel
+/// and the View tab, as the old app did, so the canvas's defaults are dropped and the app's
+/// bindings take the keys.
 fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
-    use craft::ui::canvas::ViewCommands;
+    use craft::ui::canvas::{MomentaryCommands, ViewCommands};
     use craft::ui::runtime::commands::CommandSet as _;
-    [ViewCommands::ZoomIn, ViewCommands::ZoomOut, ViewCommands::FitOnScreen, ViewCommands::ActualPixels]
-        .into_iter()
-        .fold(catalog, |catalog, command| catalog.replace_defaults(command.id(), Vec::new()))
+    [
+        ViewCommands::ZoomIn.id(),
+        ViewCommands::ZoomOut.id(),
+        ViewCommands::FitOnScreen.id(),
+        ViewCommands::ActualPixels.id(),
+        MomentaryCommands::Hand.id(),
+        MomentaryCommands::ZoomIn.id(),
+        MomentaryCommands::ZoomOut.id(),
+        MomentaryCommands::RotateView.id(),
+    ]
+    .into_iter()
+    .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
 }
 
 /// Precomputed command references, translated hints, and last gate results for
@@ -435,7 +449,7 @@ impl WordApp {
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
+            if !from_key && (!id.starts_with("ui.") || id == "ui.highlighter") && !took_comment_focus {
                 self.canvas.focus_page(ctx);
             }
             if painter_release.is_some()
@@ -445,6 +459,7 @@ impl WordApp {
             }
         }
         self.canvas.paste_event_consumed_same_frame = false;
+        self.canvas.mod_shift_v_pressed = false;
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format
@@ -455,7 +470,9 @@ impl WordApp {
     fn paste_format_command(&mut self, ctx: &egui::Context, fired_mods: craft::keymap::Mods, params: Value) -> (&'static str, Value) {
         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
         // `fired.mods` carries the chord's modifiers across every OS window, even after a quick
-        // tap releases the physical keys before `run_fired` runs.
+        // tap releases the physical keys before `run_fired` runs; `mod_shift_v_pressed` tracks the
+        // `V` key press itself so another `Mod+Shift+*` chord bound alongside `Mod+Shift+V` does
+        // not match (#8547).
         let platform = if craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac {
             craft::keymap::Platform::Mac
         } else {
@@ -467,7 +484,8 @@ impl WordApp {
         let chord = mod_shift
             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
                 .iter()
-                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default)
+            && std::mem::take(&mut self.canvas.mod_shift_v_pressed);
         if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
             self.canvas.ignore_next_paste = true;
             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
@@ -484,6 +502,18 @@ mod tests {
     use wordcraft_engine::Session;
 
     use super::{WordApp, json};
+
+    #[test]
+    fn linked_tabs_follow_the_builtin_registry() {
+        use craft::ui::runtime::commands::CommandSet as _;
+        let registry = wordcraft_engine::cmd::registry();
+        for command in super::LINKED_EDIT {
+            let id = command.id();
+            assert!(registry.get(id).is_some(), "missing linked command {id}");
+            assert_eq!(super::linked_command_tab(id), super::linked_command_tab_in(id, &registry), "{id}");
+        }
+        assert_eq!(super::linked_command_tab("format.bold"), None);
+    }
 
     /// A size-field gesture is live through `apply_edits`; a fired Undo takes the gesture back first
     /// (`GestureHost::before_undo`), then undoes the step from before it. The gesture's later

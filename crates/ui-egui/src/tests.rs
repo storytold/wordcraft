@@ -1564,6 +1564,32 @@ fn zoomed_out_pages_sit_side_by_side_and_clicks_land_on_them() {
     assert_eq!(caret.page, 3);
 }
 
+/// #9628: an explicit Vertical choice keeps pages stacked as the zoom changes.
+#[test]
+fn vertical_page_movement_keeps_zoomed_out_pages_in_one_column() {
+    let mut a = app();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| a);
+    h.run_steps(3);
+    assert_eq!(columns(h.state().canvas.laid_page_rects()), 2);
+
+    h.state_mut().run("view.vertical", json!({})).unwrap();
+    for percent in [40, 30] {
+        if percent == 30 {
+            h.state_mut().run("view.zoom", json!({"value": percent})).unwrap();
+        }
+        h.run_steps(3);
+        let rects = h.state().canvas.laid_page_rects();
+        assert_eq!(rects.len(), 2);
+        assert!(rects[1].top() > rects[0].bottom(), "Vertical at {percent}%: {rects:?}");
+    }
+
+    h.state_mut().run("view.sideToSide", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(columns(h.state().canvas.laid_page_rects()), 2);
+}
+
 const UNSAVED: &str = "My unsaved novel chapter";
 
 /// An app whose new document has unsaved typing.
@@ -1707,6 +1733,80 @@ fn every_cut_entry_point_publishes_to_the_clipboard() {
     h.step();
     let via_key = copied(&h.ctx);
     assert!(via_key.iter().any(|t| t.contains("My unsaved novel")), "key event Cut: {via_key:?} body={:?}", body_text(h.state()));
+}
+
+/// #7832: cutting a picture (`Event::Cut` / Ctrl+X) and pasting it (`Event::PasteImage` or
+/// empty `Event::Paste` / Ctrl+V) moves the picture to the new caret location.
+#[test]
+fn cut_and_paste_image_via_platform_events() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = crate::test_harness::builder_with(spec)
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_eframe(|_| WordApp::new(Session::new(wordcraft_doc::Document::from_text("First\nSecond")), Default::default()));
+    for _ in 0..6 {
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 5)})).unwrap();
+    let original_png = png_bytes([200, 30, 30, 255]);
+    let data = wordcraft_engine::cmd::insert::base64_encode(&original_png);
+    h.state_mut().run("insert.picture", json!({"data": data})).unwrap();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1);
+    assert!(crate::objects::selected(h.state()).is_some(), "inserted picture is selected");
+
+    // Cut via platform Cut event (Ctrl+X).
+    h.event(egui::Event::Cut);
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 0, "Cut removed the picture");
+    assert!(h.state().clipboard_published, "Cut published the picture to the system clipboard");
+
+    // Move caret to the second paragraph and paste via PasteImage (what egui-winit sends on Windows for Ctrl+V).
+    // Supply a distinct blue image in the event so the test proves the cut picture came from the internal clipboard.
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.step();
+    let img = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLUE));
+    h.event(egui::Event::PasteImage(img));
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1, "PasteImage pasted the cut picture back");
+    let end_para = &h.state().session.doc.body[1].as_para().unwrap();
+    assert_eq!(end_para.objects.len(), 1, "picture landed in the second paragraph");
+    let wordcraft_doc::InlineObject::Image { media, .. } = &end_para.objects[0] else {
+        panic!("expected pasted inline image, got {:?}", end_para.objects[0]);
+    };
+    assert_eq!(
+        h.state().session.doc.media[media].as_slice(),
+        original_png.as_slice(),
+        "pasted inline picture kept the cut image's bytes instead of the PasteImage event's pixels"
+    );
+
+    // Floating picture: select it, Event::Cut + empty Event::Paste (when clipboard holds only non-text formats).
+    h.state_mut().run("arrange.wrap", json!({"wrap": "square"})).unwrap();
+    let (obj_pos, _) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap();
+    let obj_end = wordcraft_doc::Pos { off: obj_pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..obj_pos.clone() };
+    h.state_mut().run("select.range", json!({"anchor": obj_pos, "focus": obj_end})).unwrap();
+    h.step();
+    h.event(egui::Event::Cut);
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 0, "Cut removed the floating picture");
+    h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 0)})).unwrap();
+    h.step();
+    h.event(egui::Event::Paste(String::new()));
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1, "empty Event::Paste pasted the floating picture back");
+    let first_para = h.state().session.doc.body[0].as_para().unwrap();
+    assert_eq!(first_para.objects.len(), 1, "floating picture landed in the first paragraph");
+    let wordcraft_doc::InlineObject::Image { media, float, .. } = &first_para.objects[0] else {
+        panic!("expected pasted floating image, got {:?}", first_para.objects[0]);
+    };
+    assert_eq!(float.wrap, wordcraft_doc::para::Wrap::Square, "floating picture preserved square wrapping");
+    assert_eq!(h.state().session.doc.media[media].as_slice(), original_png.as_slice(), "floating picture kept the cut image's bytes");
 }
 
 /// A fresh scratch folder for one test.
@@ -2193,6 +2293,43 @@ fn title_and_account_buttons_work() {
     assert!(h.query_by_label("User name:").is_some());
 }
 
+/// #6418: selecting and copying the document title from the Rename Document dialog (opened from
+/// the title bar) populates the clipboard via both `Event::Copy` and `Cmd+C` on macOS.
+#[test]
+fn rename_document_copy_populates_clipboard_on_macos() {
+    use craft::host::target::{Os, ShellInfo};
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let spec = || {
+        craft::ui::InstallSpec::new(ShellInfo::default().os(Os::Mac), std::sync::Arc::new(craft::ui::testing::windows::NoWindows))
+            .clipboard(Clipboard::new(MemoryClipboard::default()))
+    };
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Document1 \u{2014} Not saved").click();
+    h.step();
+    let id = craft::ui::dialog::dialog_id("renameDocument");
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "renameDocument dialog is open");
+
+    let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: cmd });
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(copied.as_deref(), Some("Document1"), "Event::Copy in Rename Document must copy selected title");
+
+    // Also test Cmd+C key event directly without Event::Copy.
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("".into())]).unwrap();
+    h.event(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed: true, repeat: false, modifiers: cmd });
+    h.step();
+    let copied_key = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(copied_key.as_deref(), Some("Document1"), "Cmd+C in Rename Document must copy selected title");
+}
+
 /// A pointer drag on a pane's resize edge leaves no keyboard focus behind, so Ctrl and
 /// F-key shortcuts run right after it, docked or floating (#1756).
 #[test]
@@ -2321,7 +2458,10 @@ fn the_default_app_button_shows_only_with_the_hosts_hook() {
         a.run("ui.backstage", json!({"value": true, "page": "options"})).unwrap();
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
         h.run_steps(4);
-        assert!(h.query_by_label("Show the community button in the title bar").is_some(), "hook {hook}: the Options page rendered");
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Show the community button in the title bar").is_some(),
+            "hook {hook}: the Options page rendered"
+        );
         assert_eq!(h.query_all_by_label_contains(LABEL).count(), hook as usize, "hook {hook}: one caption on the button");
         if hook {
             h.get_by_role_and_label(egui::accesskit::Role::Button, LABEL).click();
@@ -2556,6 +2696,57 @@ fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
     assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
+/// #8983: the painted I-beam of #7757 is every text field's on a native Windows shell, not only the ribbon's: the
+/// title bar's search, a dialog's field and the mini toolbar's boxes too. Other shells keep the system text cursor.
+#[test]
+fn text_fields_outside_the_ribbon_show_a_painted_ibeam_on_windows() {
+    use craft::behavior::cursor::{Cursor, PaintedCursor};
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    type H = egui_kittest::Harness<'static, WordApp>;
+    /// The lowest text input whose value `is` accepts: the mini toolbar's, as the ribbon's twin is above it.
+    fn lowest(h: &H, is: fn(&str) -> bool) -> egui::Rect {
+        let found: Vec<_> = h.get_all_by_role(Role::TextInput).filter(|n| n.value().is_some_and(|v| is(&v))).map(|n| n.rect()).collect();
+        assert!(found.len() > 1, "the ribbon and the mini toolbar both show the box: {found:?}");
+        found.into_iter().max_by(|a, b| a.top().total_cmp(&b.top())).expect("a box")
+    }
+    fn select(a: &mut WordApp) {
+        a.run("text.insert", json!({"text": "Some text"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+    }
+    type Field = (&'static str, fn(&mut WordApp), fn(&H) -> egui::Rect);
+    let fields: [Field; 4] = [
+        ("the title bar's search", |_| {}, |h| h.get_by_label("Search commands and help").rect()),
+        ("the Link dialog's address", |a| drop(a.run("ui.dialog", json!({"name": "link"})).unwrap()), |h| h.get_by_label("Address:").rect()),
+        ("the mini toolbar's font box", select, |h| lowest(h, |v| v.chars().any(char::is_alphabetic))),
+        ("the mini toolbar's size box", select, |h| lowest(h, |v| v.trim().parse::<f64>().is_ok())),
+    ];
+    for (name, open, field) in fields {
+        let hovered = |os: Os| {
+            let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+            let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+            let mut a = app();
+            // The font box is disabled while the system's fonts load.
+            a.font_catalog = Some(crate::test_harness::fixed_catalog());
+            open(&mut a);
+            let mut h: H = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+            h.run_steps(4);
+            let at = field(&h).center();
+            h.hover_at(at);
+            h.run_steps(2);
+            h
+        };
+        let win = hovered(Os::Windows);
+        assert_eq!(craft::ui::runtime::cursor::current(&win.ctx), Some(Cursor::Painted(PaintedCursor::IBeam)), "{name} on Windows");
+        assert_ne!(win.output().platform_output.cursor_icon, egui::CursorIcon::Text, "{name}: no system I-beam on Windows");
+        for os in [Os::Linux, Os::Mac] {
+            assert_eq!(hovered(os).output().platform_output.cursor_icon, egui::CursorIcon::Text, "{name} on {os:?}");
+        }
+    }
+}
+
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the
 /// empty box stayed. Escape now selects the box itself, Delete removes it, and a second Escape
 /// is back to a caret in the body.
@@ -2706,16 +2897,42 @@ fn host_saves_go_back_to_the_opened_file() {
     assert!(got.iter().all(|(_, _, len)| *len > 0));
 }
 
-/// A Markdown file goes back as Markdown, which doesn't keep everything: the document stays
-/// unsaved, as on the desktop.
+/// Save of a file in a format that doesn't keep everything never goes back over the opened
+/// file with a lossy export: it is Save As to a new .docx, which the document then is (#8349).
+/// A .docx still saves in place.
 #[test]
-fn host_save_of_markdown_keeps_its_format_and_stays_unsaved() {
+fn host_save_of_a_lossy_format_is_save_as_to_docx() {
+    for opened in ["notes.md", "notes.txt", "notes.html"] {
+        let (mut a, got) = host_app(false);
+        host_open(&mut a, opened);
+        a.execute("file.save", json!({})).unwrap();
+        a.settle_saves();
+        let (name, save_as) = got.borrow().first().map(|(n, s, _)| (n.clone(), *s)).unwrap();
+        assert!(name != opened && keeps_everything(&name), "{opened}: saved as {name}");
+        assert!(save_as, "{opened}: a new file, not an overwrite");
+        assert!(!a.session.dirty, "{opened}");
+        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new(&name)), "{opened}");
+    }
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "report.docx");
+    a.execute("file.save", json!({})).unwrap();
+    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("report.docx", false)));
+}
+
+/// Text typed in Markdown Source and not yet in the document is in the .docx a Save writes, as
+/// the document that save marks saved says it is (#8349 review).
+#[test]
+fn host_save_from_markdown_source_writes_the_typed_text() {
     let (mut a, got) = host_app(false);
     host_open(&mut a, "notes.md");
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.run("view.markdownSourceText", json!({"text": "Typed in the source pane"})).unwrap();
     a.execute("file.save", json!({})).unwrap();
-    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("notes.md", false)));
-    assert!(a.session.dirty);
-    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("notes.md")));
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    let (name, bytes) = saved(&got.0).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
+    let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+    assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"), "{name}");
 }
 
 /// An import-only Word 97–2003 file is saved as a .docx, never back over itself (#2445). The
@@ -2967,6 +3184,8 @@ fn web_save_before_close_that_is_cancelled_or_fails_keeps_the_document() {
 /// #1315 review: the prompt's Save is in the picker (ticket 1), the user edits and saves
 /// again (ticket 2, which marks the document saved at once). Ticket 1 ending doesn't let the
 /// held-back Close close the document while ticket 2 hasn't written its edits.
+/// When ticket 1 fails and ticket 2 writes the file, whichever answer comes first, the document
+/// is saved, since ticket 2 has every edit; a password set after ticket 2 still isn't (#8349 review).
 #[test]
 fn web_overlapping_saves_hold_the_replacement() {
     let (mut a, saves) = web_picker_app();
@@ -2980,6 +3199,203 @@ fn web_overlapping_saves_hold_the_replacement() {
     a.settle_saves();
     assert!(body_text(&a).contains("Later edit") && body_text(&a).contains(UNSAVED), "nothing was replaced");
     assert_eq!(prompt(&a), Some("saveChanges"), "the prompt asks again");
+    for password_since in [false, true] {
+        for older_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let older = saves.last();
+            a.run("text.insert", json!({"text": "Later edit "})).unwrap();
+            a.execute("file.save", json!({})).unwrap();
+            let newer = saves.last();
+            if password_since {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let answers = [(older, Ended::Failed("the disk is full".into())), (newer, Ended::Saved)];
+            let order = if older_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password since: {password_since}, older answered first: {older_answered_first}");
+            assert_eq!(a.session.dirty, password_since, "{case}");
+            assert_eq!(a.document_unsaved(), password_since, "{case}");
+        }
+    }
+}
+
+/// Two Saves of the same text, the second before the first is answered: when both fail the
+/// document is still unsaved, whichever answer comes first. When one of them writes the file,
+/// it is saved, whichever answer comes first (#8349 review).
+#[test]
+fn web_two_saves_in_the_picker_that_fail_leave_the_document_unsaved() {
+    for first_answered in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        let order = if first_answered { [first, second] } else { [second, first] };
+        for ticket in order {
+            saves.finish(ticket, Ended::Failed("the disk is full".into()));
+            a.settle_saves();
+        }
+        assert!(a.session.dirty, "first answered first: {first_answered}");
+        assert!(a.document_unsaved());
+    }
+    for written in [0, 1] {
+        for write_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            a.execute("file.save", json!({})).unwrap();
+            let tickets = [first, saves.last()];
+            let answers = [(tickets[written], Ended::Saved), (tickets[1 - written], Ended::Failed("the disk is full".into()))];
+            let order = if write_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            assert!(!a.session.dirty, "save {written} wrote the file, answered first: {write_answered_first}");
+            assert!(!a.document_unsaved());
+        }
+    }
+}
+
+/// Text typed in Markdown Source after a Save wrote the file is in no file: a failed earlier
+/// Save of the same text doesn't mark it saved (#8349 review).
+#[test]
+fn web_failed_save_keeps_markdown_source_text_typed_since_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.session.path = Some("notes.md".into());
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.execute("file.save", json!({})).unwrap();
+    let first = saves.last();
+    a.execute("file.save", json!({})).unwrap();
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    // Typing in the pane, as `md_source::show` takes it: the text waits to be applied.
+    let src = a.session.md_source.as_mut().unwrap();
+    src.text.push_str(" Typed after the save");
+    assert!(src.is_pending());
+    a.session.dirty = true;
+    saves.finish(first, Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    assert!(a.session.dirty, "the typed text is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// Two Saves of the same text, then another document is shown before either is answered: when
+/// one of them writes the file, the document waiting behind is saved, whichever answer comes
+/// first (#8349 review).
+#[test]
+fn web_save_that_writes_a_document_shown_behind_another_saves_it() {
+    for write_answered_first in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        let saved = a.session.document_id();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        a.execute("file.new", json!({})).unwrap();
+        assert_ne!(a.session.document_id(), saved, "another document is shown");
+        let answers = [(second, Ended::Saved), (first, Ended::Failed("the disk is full".into()))];
+        let order = if write_answered_first { [0, 1] } else { [1, 0] };
+        for i in order {
+            saves.finish(answers[i].0, answers[i].1.clone());
+            a.settle_saves();
+        }
+        assert!(!a.document_unsaved_by_id(saved), "a save wrote the file, answered first: {write_answered_first}");
+    }
+}
+
+/// A Save that ends while another document is shown leaves the shape picked in that document's
+/// drawing canvas picked: Delete takes the shape and not the whole canvas (#11742).
+#[test]
+fn web_save_that_ends_behind_another_document_keeps_its_picked_canvas_shape() {
+    for ended in [Ended::Saved, Ended::Cancelled] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        a.execute("file.new", json!({})).unwrap();
+        a.execute("insert.canvas", json!({})).unwrap();
+        for kind in ["rectangle", "ellipse"] {
+            a.execute("insert.shape", json!({"kind": kind})).unwrap();
+        }
+        a.execute("select.member", json!({"index": 0})).unwrap();
+        saves.finish(saves.last(), ended.clone());
+        a.settle_saves();
+        a.execute("text.delete", json!({})).unwrap();
+        let left = a.session.run("canvas.member", &json!({}));
+        assert!(matches!(&left, Ok(v) if v["members"].as_array().is_some_and(|m| m.len() == 1)), "{ended:?}: {left:?}");
+    }
+}
+
+/// A password set while a Save is in the picker isn't in the file that Save writes: the
+/// document stays unsaved (#8349 review).
+#[test]
+fn web_password_set_during_a_save_stays_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.execute("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty);
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    assert!(a.session.dirty);
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// A Save that fails after a password was set puts back what it stamped (the modified time,
+/// author and revision count), since the text is as it left it; the document stays unsaved, as
+/// the password is in no file (#8349 review).
+#[test]
+fn web_failed_save_with_a_password_set_since_puts_its_stamps_back() {
+    let (mut a, saves) = web_picker_app();
+    let before = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    a.execute("file.save", json!({})).unwrap();
+    assert_ne!(a.session.doc.core.revision, before.0, "the save stamped the document");
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    saves.finish(saves.last(), Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    let after = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    assert_eq!(after, before, "the failed save left no stamp");
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// Two Saves of the same text with a password set around them, one writing the file and the
+/// other failing: the file written lacks the password either way, so the document stays
+/// unsaved, whichever answer comes first (#8349 review). With the password set between the
+/// Saves, the first writes and the second (which has it) fails; with it set after both, the
+/// first fails and the second writes.
+#[test]
+fn web_overlapping_saves_keep_a_password_set_around_them_unsaved() {
+    for password_between in [true, false] {
+        for first_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            if password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            a.execute("file.save", json!({})).unwrap();
+            let second = saves.last();
+            if !password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let failed = Ended::Failed("the disk is full".into());
+            let (first_end, second_end) = if password_between { (Ended::Saved, failed) } else { (failed, Ended::Saved) };
+            let answers = [(first, first_end), (second, second_end)];
+            let order = if first_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password between the saves: {password_between}, first answered first: {first_answered_first}");
+            assert!(a.session.dirty, "no file has the password: {case}");
+            assert!(a.document_unsaved(), "{case}");
+        }
+    }
 }
 
 /// #1315 review: edited while the picker was open, then the save ends: those edits aren't
@@ -3537,9 +3953,10 @@ fn web_save_keeps_the_opened_word_format() {
     let last_save = || saved(&files).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
     // A browser save goes back under the opened file's own name (S-L159: the host's files service,
     // not the app, says whether the page holds it); a Word 97-2003 file is the one that can't be
-    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`).
+    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`), and a format that doesn't
+    // keep everything goes to a new .docx (`host_save_of_a_lossy_format_is_save_as_to_docx`).
     for (opened, expect) in
-        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.txt")]
+        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.docx")]
     {
         a.session.path = Some(opened.into());
         a.run("file.save", json!({})).unwrap();
@@ -4347,6 +4764,13 @@ fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
     assert_eq!(objects(&a), 1);
     assert!(a.canvas.scroll_to_caret, "ordinary text Undo still requests caret reveal");
 
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.redo", json!({})).unwrap();
+    assert_ne!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Redo still requests caret reveal");
+    a.run("edit.undo", json!({})).unwrap();
+
     // The first stroke is still the newest edit. Clicking into page two moves the
     // selection without adding a history step, so Undo restores the page-one caret.
     let depth = a.session.undo_depth();
@@ -4362,21 +4786,32 @@ fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
     let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
     assert_eq!(page, 0);
     assert!(a.canvas.scroll_to_caret, "stroke Undo must reveal a restored caret that moved");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    a.run("draw.stroke", json!({"page": 1, "points": [[100, 300], [200, 320]], "tool": "pen"})).unwrap();
+    assert_eq!(objects(&a), 1);
+    a.canvas.scroll_to_caret = false;
+    let result = a.run("edit.undoTo", json!({"count": 2})).unwrap();
+    assert_eq!(result["undone"], 2);
+    assert_eq!(objects(&a), 0);
+    assert_eq!(body_text(&a), before);
+    assert_eq!(a.session.sel, caret);
+    assert!(a.canvas.scroll_to_caret, "a mixed Undo-list action still requests caret reveal");
 }
 
 /// A float anchored on page one shifts the caret's byte offset on page two when both
-/// pages share a paragraph. The viewport follows Undo only for an actual caret move.
+/// pages share a paragraph. History follows the caret only when its text position changes.
 #[test]
-fn stroke_undo_compares_caret_positions_across_a_shared_paragraph() {
+fn single_stroke_history_compares_caret_positions_across_a_shared_paragraph() {
     use egui::{Event, Key, Modifiers, PointerButton, vec2};
     use wordcraft_doc::para::OBJ;
 
     for move_caret in [false, true] {
         let mut a = app();
         a.ui.animations = crate::theme::Animations::Off;
-        a.run("text.insert", json!({"text": "First page"})).unwrap();
-        a.run("layout.break", json!({"kind": "page"})).unwrap();
-        a.run("text.insert", json!({"text": "The same paragraph ends here"})).unwrap();
+        // A page break inside the paragraph, as an opened file can have it; a typed one gets a paragraph of its own (#3403).
+        a.run("text.insert", json!({"text": "First page\u{000C}The same paragraph ends here"})).unwrap();
         assert_eq!(a.session.doc.body.len(), 1);
         let saved = a.session.sel.clone();
         assert_eq!(a.session.layout().caret(&saved.focus).unwrap().page, 1);
@@ -4419,17 +4854,31 @@ fn stroke_undo_compares_caret_positions_across_a_shared_paragraph() {
             h.run_steps(6);
         }
 
-        let before = h.state().canvas.view.offset.1;
-        assert!(before.abs() < 1.0, "the viewport starts on page one");
-        press(&mut h, Key::Z, Modifiers::COMMAND);
-        h.run_steps(8);
-        assert_eq!(h.state().session.sel, saved);
-        assert!(h.state().session.doc.para_at(&saved.focus).unwrap().objects.is_empty());
-        let scroll = h.state().canvas.view.offset.1 - before;
-        if move_caret {
-            assert!(scroll > 100.0, "Undo reveals the restored caret after a real move: {scroll}");
-        } else {
-            assert!(scroll.abs() < 1.0, "Undo stays on the drawing despite the changed offset: {scroll}");
+        let redo_selection = h.state().session.sel.clone();
+        for (id, params, selection, objects) in
+            [("edit.undo", json!({}), &saved, 0), ("edit.redo", json!({}), &redo_selection, 1), ("edit.undoTo", json!({"count": 1}), &saved, 0)]
+        {
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+            let before = h.state().canvas.view.offset.1;
+            assert!(before.abs() < 1.0, "{id}: the viewport starts on page one");
+            if id == "edit.undo" {
+                press(&mut h, Key::Z, Modifiers::COMMAND);
+            } else {
+                let result = h.state_mut().run(id, params).unwrap();
+                if id == "edit.undoTo" {
+                    assert_eq!(result["undone"], 1);
+                }
+            }
+            h.run_steps(8);
+            assert_eq!(&h.state().session.sel, selection, "{id}: restores the stored selection");
+            assert_eq!(h.state().session.doc.para_at(&selection.focus).unwrap().objects.len(), objects, "{id}: exactly one stroke changes");
+            let scroll = h.state().canvas.view.offset.1 - before;
+            if move_caret {
+                assert!(scroll > 100.0, "{id}: reveal the restored caret after a real move: {scroll}");
+            } else {
+                assert!(scroll.abs() < 1.0, "{id}: stay on the drawing despite the changed offset: {scroll}");
+            }
         }
     }
 }
@@ -4772,6 +5221,50 @@ fn format_painter_double_click_drag_and_copy_paste_preserve_target_scope() {
     }
 }
 
+#[test]
+fn palette_copy_paste_formatting_applies_to_target() {
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
+    use craft::ui::runtime::frame::FrameOutput;
+
+    let mut a = app();
+    let text = "ORIGEM formatada e DESTINO comum";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    let mut source_start = a.session.sel.focus.clone();
+    source_start.off = 0;
+    let mut source_end = source_start.clone();
+    source_end.off = "ORIGEM".len();
+    a.run("caret.set", json!({"pos": source_start})).unwrap();
+    a.run("caret.set", json!({"pos": source_end, "extend": true})).unwrap();
+    for id in ["format.bold", "format.italic", "format.underline"] {
+        a.run(id, json!({})).unwrap();
+    }
+    let source = a.session.doc.para_at(&source_start).unwrap().props_of_char(0).clone();
+
+    let ctx = egui::Context::default();
+    let palette_fire = |id: &'static str| {
+        let mut out = FrameOutput::default();
+        out.fired.push(Fired::new(CommandRef::new(id), FireSource::Palette, FirePhase::Release, 0.0));
+        out
+    };
+    a.run_fired(&ctx, &palette_fire("edit.copyFormat"));
+    assert!(a.session.copied_format.is_some());
+
+    let mut target_start = source_start.clone();
+    target_start.off = text.find("DESTINO").unwrap();
+    let mut target_end = target_start.clone();
+    target_end.off += "DESTINO".len();
+    a.run("caret.set", json!({"pos": target_start})).unwrap();
+    a.run("caret.set", json!({"pos": target_end, "extend": true})).unwrap();
+    a.run_fired(&ctx, &palette_fire("edit.pasteFormat"));
+
+    let para = a.session.doc.para_at(&target_start).unwrap();
+    for off in target_start.off..target_end.off {
+        let got = para.props_of_char(off);
+        assert_eq!((&got.bold, &got.italic, &got.underline), (&source.bold, &source.italic, &source.underline));
+    }
+    assert_ne!(para.props_of_char(target_end.off).bold, source.bold);
+}
+
 /// Issue #6146: touchpad scrolling on Linux/Wayland is scaled by `touchpad_factor` in
 /// `raw_input_hook` so swiping matches the desktop's speed instead of crawling 1:1.
 /// Wheel notches scale with `ui.scrollSpeed`. Both settings persist in `ui.json` and are set on
@@ -4808,6 +5301,217 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #5580: selecting font or font size from the ribbon returns keyboard focus to the document
+/// and preserves pending formatting for immediate typing.
+#[test]
+fn ribbon_font_and_size_return_focus_and_preserve_typing_font() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+
+    // Pick "Recent Font Alpha" from the font combo via the ribbon UI
+    h.get(By::new().role(Role::TextInput).value("Recent Font Beta")).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("Recent Font Alpha".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    // Font combo in home.rs dispatched through run_from_ribbon:
+    assert!(h.state().canvas.focused(&h.ctx), "picking a font from the ribbon returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+
+    // Pick a new size from the size combo via the ribbon UI
+    let size = h
+        .state_mut()
+        .session
+        .run("format.state", &json!({}))
+        .unwrap()
+        .get("size")
+        .and_then(Value::as_f64)
+        .map(|s| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") })
+        .expect("format.state reports a size");
+    h.get(By::new().role(Role::TextInput).value(&size)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font size box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("18".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    assert!(h.state().canvas.focused(&h.ctx), "committing font size returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Clicking where the caret already rests keeps pending font and size (#5580)
+    let before_pos = h.state().session.sel.focus.clone();
+    let (caret_pos, height) = canvas::caret_screen(h.state_mut()).expect("caret is on screen");
+    let at = caret_pos + egui::vec2(0.0, height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+
+    assert_eq!(h.state().session.sel.focus, before_pos, "caret remains in place after click");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Typing immediately inherits both font and size across the whole inserted run
+    h.state_mut().run("text.insert", json!({"text": " extra"})).unwrap();
+    let p = h.state().session.doc.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+    let base_len = UNSAVED.len();
+    for i in base_len..p.len() {
+        assert_eq!(p.props_of_char(i).font.as_deref(), Some("Recent Font Alpha"), "char at {i} has font");
+        assert_eq!(p.props_of_char(i).size, Some(18.0), "char at {i} has size");
+    }
+}
+
+/// Stepping Font Size or Font in the ribbon with arrow keys or mouse wheel updates formatting
+/// across repeated steps without returning focus to the page until committed with Enter or picked.
+#[test]
+fn ribbon_font_and_size_stepping_keeps_focus_until_committed() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let fmt_size = |s: f64| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") };
+    let current_size = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut().session.run("format.state", &json!({})).unwrap().get("size").and_then(Value::as_f64).expect("format.state reports a size")
+    };
+    let current_font = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut()
+            .session
+            .run("format.state", &json!({}))
+            .unwrap()
+            .get("font")
+            .and_then(Value::as_str)
+            .expect("format.state reports a font")
+            .to_owned()
+    };
+
+    // 1. Font Size: repeated Down arrows step size while keeping focus in the box
+    let initial_size = current_size(&mut h);
+    let initial_text = fmt_size(initial_size);
+    let size_node = h.get(By::new().role(Role::TextInput).value(initial_text.as_str()));
+    let size_center = size_node.rect().center();
+    size_node.focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font size box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step1 = current_size(&mut h);
+    assert_ne!(step1, initial_size, "first Down arrow stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "first Down arrow keeps focus in font size box");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step2 = current_size(&mut h);
+    assert_ne!(step2, step1, "second Down arrow continues stepping font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "second Down arrow keeps focus in font size box");
+
+    // 2. Font Size: mouse wheel over the box continues stepping without returning focus to page
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    h.event(egui::Event::PointerMoved(size_center));
+    h.step();
+    h.event(wheel());
+    h.run_steps(3);
+    let step3 = current_size(&mut h);
+    assert_ne!(step3, step2, "wheel notch stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "wheel step keeps focus in font size box");
+
+    // Enter commits focus back to the document even after stepping
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font size box returns focus to the document");
+
+    // 3. Font Size: Tab blur after editing moves focus onward rather than stealing it to page
+    h.get(By::new().role(Role::TextInput).value(&fmt_size(step3))).focus();
+    h.step();
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("15".into()));
+    h.step();
+    h.event(key(egui::Key::Tab, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert_eq!(current_size(&mut h), 15.0, "Tab blur commits typed font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "Tab from font size box must not steal focus back to document");
+
+    // 4. Font Size: picking from the dropdown returns focus to the document
+    h.get(By::new().role(Role::TextInput).value("15")).focus();
+    h.step();
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::ALT));
+    h.run_steps(4);
+    h.get_by_label("24").click();
+    h.run_steps(4);
+    assert_eq!(current_size(&mut h), 24.0, "dropdown pick applies selected font size");
+    assert!(h.state().canvas.focused(&h.ctx), "picking a size from dropdown returns focus to the document");
+
+    // 5. Font box: arrow stepping keeps focus in Font box until Enter
+    let initial_font = current_font(&mut h);
+    h.get(By::new().role(Role::TextInput).value(&initial_font)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowUp, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let font1 = current_font(&mut h);
+    assert_ne!(font1, initial_font, "first arrow key stepped font");
+    assert!(!h.state().canvas.focused(&h.ctx), "arrow step keeps focus in font box");
+
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font box returns focus to the document");
 }
 
 /// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it

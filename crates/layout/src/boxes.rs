@@ -1,7 +1,7 @@
 use super::ctx::{Ctx, Joining, page_anchored};
 use super::floats::{
-    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawn_size, float_rect, floating, left_out_objects, place_objects,
-    rel_exclusions, wrap_area,
+    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawing_wrap, drawn_size, float_rect, floating, left_out_objects,
+    place_objects, rel_exclusions, wrap_area,
 };
 use super::flow::again;
 use super::page::{PageFrame, margin_y};
@@ -161,7 +161,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
     let (tx, ty) = match t.props.float {
         Some(float) => {
-            let place = FloatPlace { shift: table::float_offset_shift(ctx, t), modern: ctx.doc.settings.compat_mode >= 15 };
+            let place = FloatPlace { shift: table::float_offset_shift(ctx, t), modern: ctx.doc.settings.effective_compat_mode() >= 15 };
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, place, float_tables);
             exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table));
             float_tables.push(area);
@@ -193,8 +193,45 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
 /// Whether `story` is a header in a document of Word 2010's layout or older (compatibility mode
 /// below 15), whose text keeps its place beside the header's own floating objects (#6805).
 fn is_legacy_header(ctx: &Ctx, story: StoryRef) -> bool {
-    ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT
+    ctx.doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT
         && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Header))
+}
+
+/// Whether `story` is a footer in a document of Word 2007 to Word 2010's layout (compatibility
+/// modes 12 to 14), whose text keeps its place beside the footer's own floating objects (#6805).
+/// Word 2003's layout (mode 11) places them otherwise, not modelled here.
+fn is_legacy_footer(ctx: &Ctx, story: StoryRef) -> bool {
+    matches!(ctx.doc.settings.effective_compat_mode(), 12..=14)
+        && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
+}
+
+/// How far a top and bottom object at `r` in such a footer, with its distance above, reaches
+/// above the footer's text (whose top is 0); zero for one starting lower, which takes no room.
+fn legacy_footer_reach_of(float: &wordcraft_doc::para::Float, r: Rect) -> f32 {
+    let above = if float.dist_top.is_finite() { float.dist_top.clamp(0.0, 1584.0) } else { 0.0 };
+    let top = float.spin().bounds(r).y;
+    if float.wrap == Wrap::TopAndBottom && top < 0.0 { (above - top).max(0.0) } else { 0.0 }
+}
+
+/// Whether an object wrapped `wrap` leaves a legacy header's or footer's own text in place:
+/// Square and Top and Bottom ones in every legacy mode (`legacy`), Tight and Through ones in the
+/// mode measured for them (`contours`, mode 14).
+fn keeps_legacy_text(legacy: bool, contours: bool, wrap: Wrap) -> bool {
+    (legacy && matches!(wrap, Wrap::TopAndBottom | Wrap::Square)) || (contours && matches!(wrap, Wrap::Tight | Wrap::Through))
+}
+
+/// Place an object of a legacy footer set at `r`: placed on the page (`frame`), one reaching past
+/// its bottom edge is moved up to end there (the box ends the footer distance above it). Returns
+/// how far it reaches above the footer's text, measured where it was set.
+fn place_legacy_footer_object(frame: Option<PageFrame>, float: &wordcraft_doc::para::Float, r: &mut Rect) -> f32 {
+    let reach = legacy_footer_reach_of(float, *r);
+    if let Some(frame) = frame {
+        let page_bottom = frame.sect.page_h - frame.origin.1;
+        if r.bottom() > page_bottom {
+            r.y = page_bottom - r.h;
+        }
+    }
+    reach
 }
 
 /// Where a top and bottom object at `r` starts and ends for such a header.
@@ -230,7 +267,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     };
     // Word 16.113.3: the override applies in modes 11/12/14, but not mode 15.
     let allow_same_style_space =
-        in_cell && ctx.doc.settings.allow_space_of_same_style_in_table && matches!(ctx.doc.settings.compat_mode, 11 | 12 | 14);
+        in_cell && ctx.doc.settings.allow_space_of_same_style_in_table && matches!(ctx.doc.settings.effective_compat_mode(), 11 | 12 | 14);
     let mut items = Vec::new();
     // Pictures behind the text go first; `behind` counts them.
     let mut behind = 0;
@@ -248,9 +285,15 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // object reaching down from the text makes the header taller (#6805). Not in a table cell.
     let legacy_header = !in_cell && is_legacy_header(ctx, story);
     // Contour wraps were measured in mode 14; earlier modes keep using their existing rule.
-    let legacy_header_contours = legacy_header && ctx.doc.settings.compat_mode == 14;
+    let legacy_header_contours = legacy_header && ctx.doc.settings.effective_compat_mode() == 14;
     // Top and bottom objects of such a header: where each starts and ends.
     let mut legacy_reach: Vec<(f32, f32)> = Vec::new();
+    // A footer of Word 2007 to 2010's layout: its text stays put too, an object that would run
+    // off the page is moved up to end at its edge, and only a top and bottom object starting
+    // above the text makes the footer reach higher (#6805).
+    let legacy_footer = !in_cell && is_legacy_footer(ctx, story);
+    let legacy_footer_contours = legacy_footer && ctx.doc.settings.effective_compat_mode() == 14;
+    let mut reach_above = 0.0f32;
     let mut table_areas = Vec::new();
     let mut page_table_wraps = Vec::new();
     let mut y = 0.0f32;
@@ -259,6 +302,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let mut prev_listed = false;
     let mut prev_style: Option<(String, bool)> = None;
     let mut last_top = 0.0f32;
+    let mut mark_top = None;
     // Word has no frames in a text box: a framed paragraph there (its style's frame, usually)
     // runs with the box's text (#2357).
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
@@ -271,6 +315,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let outer_joined = ctx.joined;
     for (i, b) in blocks.iter().enumerate() {
         last_top = y;
+        mark_top = None;
         let mut path = prefix.to_vec();
         path.push(i as u32);
         match &**b {
@@ -358,14 +403,15 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     {
                         r.x = keep_in_cell(r.x, r.w, left, right);
                     }
-                    if (legacy_header && matches!(float.wrap, Wrap::TopAndBottom | Wrap::Square))
-                        || (legacy_header_contours && matches!(float.wrap, Wrap::Tight | Wrap::Through))
-                    {
+                    if keeps_legacy_text(legacy_header, legacy_header_contours, float.wrap) {
                         // These objects do not reflow the legacy header's own text in Word.
                         legacy_reach.extend(legacy_reach_of(float, r));
+                    } else if keeps_legacy_text(legacy_footer, legacy_footer_contours, float.wrap) {
+                        // Nor the legacy footer's.
+                        reach_above = reach_above.max(place_legacy_footer_object(frame, float, &mut r));
                     } else {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
-                        excl.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
+                        excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
                     }
                     floats.insert(oi, AnchoredFloat::new(r));
                 }
@@ -389,7 +435,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 if above {
                     edges.up = (y + lead - prev_end).max(0.0);
                 }
+                let pushed = items.len();
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                mark_top = mark_line_top(&pl, y + lead);
+                shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
@@ -469,15 +518,50 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
+    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+}
+
+/// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
+/// only its mark after a closing line break (`mark_alone`).
+fn mark_line_top(pl: &ParaLayout, top: f32) -> Option<f32> {
+    let (first, last) = (pl.lines.first()?, pl.lines.last()?);
+    mark_alone(pl, pl.lines.len().checked_sub(1)?).then_some(top + last.top - first.top)
+}
+
+/// Whether line `k` is the paragraph's last and holds only its mark (and markers such as
+/// bookmarks) after a line break: the empty line of `text<w:br/>¶`.
+pub(crate) fn mark_alone(pl: &ParaLayout, k: usize) -> bool {
+    k + 1 == pl.lines.len()
+        && k.checked_sub(1).and_then(|p| pl.lines.get(p)).is_some_and(|p| p.end == para::LineEnd::LineBreak)
+        && pl.lines.get(k).and_then(|l| pl.clusters.get(l.c0..l.c1)).is_some_and(|cs| cs.iter().all(|c| c.kind == para::ClKind::Marker))
 }
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
-fn natural_width(pl: &ParaLayout) -> f32 {
-    let widest = (0..pl.lines.len())
-        .filter_map(|li| {
-            let l = pl.lines.get(li)?;
-            Some((pl.x_of(li, l.stop)? - pl.x_of(li, l.start)?).abs())
+pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
+    let widest = pl
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(li, line)| {
+            let text = if line.vis.is_empty() {
+                pl.x_of(li, line.start).zip(pl.x_of(li, line.stop)).map_or(0.0, |(start, end)| (end - start).abs())
+            } else {
+                // A logical end caret can sit inside the visual line when its last run reverses.
+                let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                for cluster in &line.vis {
+                    let end = cluster.x + cluster.w;
+                    left = left.min(cluster.x.min(end));
+                    right = right.max(cluster.x.max(end));
+                }
+                if let Some((_, _, width)) = line.hyphen {
+                    let x = line.hyphen_x(width);
+                    left = left.min(x);
+                    right = right.max(x + width);
+                }
+                right - left
+            };
+            // The first line reserves this room again when laid out at the smaller width.
+            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 }
         })
         .fold(0.0f32, f32::max);
     widest + pl.rp.indent_left.max(0.0) + pl.rp.indent_right.max(0.0)
@@ -527,8 +611,14 @@ pub(crate) struct BoxLayout {
     pub(crate) table_areas: Vec<Rect>,
     pub(crate) page_table_wraps: Vec<WrapArea>,
     pub(crate) height: f32,
+    /// How far the box's own objects reach above its top and take room there: a legacy footer's
+    /// top and bottom object set above its text (#6805). The text stays where `height` puts it.
+    pub(crate) reach_above: f32,
     pub(crate) floats_bottom: f32,
     pub(crate) last_top: f32,
+    /// Where the last paragraph's last line starts when that line holds only the paragraph mark,
+    /// after a closing line break (`text<w:br/>¶`).
+    pub(crate) mark_top: Option<f32>,
 }
 
 /// How a floating table placed by an offset stands from it.
@@ -858,6 +948,7 @@ impl Joint {
         }
         let mut para = p.clone();
         para.props.space_before = Some(0.0);
+        para.props.space_before_lines = Some(0.0);
         para.props.space_before_auto = Some(false);
         ctx.joined = Some(Joining::new(para.rev, 0.0));
         let (gap, areas) = self.fit(ctx, &para, width, table);
@@ -896,6 +987,32 @@ impl TakenUp {
         let Some(t) = taken else { return y + after };
         ctx.joined = outer;
         y.max(t.joint.bottom()) + after
+    }
+}
+
+/// In a cell (`cell_edges`), shading that reaches the text column's edge runs on over the cell
+/// margin to the cell's edge, so the cell's own fill doesn't show beside it (Word). A side with a
+/// border keeps its shading inside the border (Word). Other fills are left alone.
+fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32)>) {
+    let (Some((left, right)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
+    let b = pl.rp.borders.unwrap_or_default();
+    let left = b.left.is_none_or(|l| !l.is_visible()).then_some(left);
+    let right = b.right.is_none_or(|r| !r.is_visible()).then_some(right);
+    for it in items {
+        let Placed::Fill { rect, color } = it else { continue };
+        if *color != shade {
+            continue;
+        }
+        let l = match left {
+            Some(left) if rect.x <= 0.01 => rect.x.min(left),
+            _ => rect.x,
+        };
+        let r = rect.right();
+        let r = match right {
+            Some(right) if r >= width - 0.01 => r.max(right),
+            _ => r,
+        };
+        *rect = Rect::new(l, rect.y, r - l, rect.h);
     }
 }
 
@@ -951,6 +1068,66 @@ pub(crate) fn push_para(
         box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
     }
     y + h
+}
+
+/// Neighbouring paragraphs with the same shading are one band, as Word draws them (#10496): a
+/// paragraph's shading ([`push_para`]: a fill just before its lines, in their shading colour)
+/// that starts where the one above it ends, with the same colour and sides, is joined to that one,
+/// which reaches down over it. Drawn as two, their anti-aliased edges would meet part way across a
+/// pixel row and leave a faint line. Only lines and border rules may come between the two; the
+/// items of a clip are joined among themselves. `reading` ([`crate::Page::reading`]) loses the
+/// entries of the fills taken out, keeping the order of the rest. The joined fills are marked
+/// and taken out together, so a long run of shaded paragraphs (Web view's one page) costs one pass.
+pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
+    let shading = |items: &[Placed], k: usize| match (items.get(k), items.get(k + 1)) {
+        (Some(Placed::Fill { rect, color }), Some(Placed::Lines { para, .. })) if para.rp.shading == Some(*color) => Some((*rect, *color)),
+        _ => None,
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    // The paragraph shading that the next one may join.
+    let mut open: Option<usize> = None;
+    let mut gone = vec![false; items.len()];
+    let mut k = 0;
+    while k < items.len() {
+        if let Some((rect, color)) = shading(items, k) {
+            if let Some(o) = open
+                && let Some(Placed::Fill { rect: above, color: c }) = items.get_mut(o)
+                && *c == color
+                && near(above.x, rect.x)
+                && near(above.w, rect.w)
+                && near(above.bottom(), rect.y)
+            {
+                *above = Rect::new(above.x, above.y, above.w, rect.bottom() - above.y);
+                if let Some(g) = gone.get_mut(k) {
+                    *g = true;
+                }
+                k += 1;
+                continue;
+            }
+            open = Some(k);
+        } else {
+            match items.get_mut(k) {
+                Some(Placed::Lines { .. } | Placed::Rule { .. }) => {}
+                Some(Placed::Clip { items: inner, .. }) => {
+                    join_shading(inner, &mut Vec::new());
+                    open = None;
+                }
+                _ => open = None,
+            }
+        }
+        k += 1;
+    }
+    if !gone.contains(&true) {
+        return;
+    }
+    // The reading places of the fills taken out, in order: each one left moves up past those below it.
+    let mut out: Vec<usize> = reading.iter().zip(&gone).filter(|(_, g)| **g).map(|(r, _)| *r).collect();
+    out.sort_unstable();
+    let mut keep = gone.iter().map(|g| !g);
+    reading.retain(|_| keep.next().unwrap_or(true));
+    reading.iter_mut().for_each(|r| *r = r.saturating_sub(out.partition_point(|o| o < r)));
+    let mut keep = gone.iter().map(|g| !g);
+    items.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// The visible lines of a border box with corners `(x0, y0)` and `(x1, y1)` (`[top, bottom, left,

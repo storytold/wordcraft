@@ -185,9 +185,9 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
         |ui| {
             Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                 Row::new().gap(Gap::Tight).show(ui, |ui, _| {
-                    let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
-                    let picked = crate::widgets::font_box::font_box(ui, app, tl!("Font").to_string(), &mut family);
-                    crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
+                    let family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
+                    // The picker keeps its wheel proposal until Commit; the document still supplies the last committed font.
+                    let picked = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::given(family));
                     follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
                     if let Some(f) = &picked.picked {
                         let _ = app.run("format.font", json!({"name": f}));
@@ -200,17 +200,29 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                         .collect();
                     let mut text = size.clone();
                     // `text` is rebuilt from the selection on every pass: the box keeps what is typed until Enter.
-                    let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes).show(ui);
-                    crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
+                    let (combo, editing) = craft::ui::runtime::edit::watch_gestures(&ui.ctx().clone(), || {
+                        ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes).show(ui)
+                    });
                     follow_list(app, preview, &combo.preview, |v| {
                         v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
                     });
                     // Only a pick or Enter applies the size: typing alone is an edit of the box's draft, and leaving the box
                     // without either drops it.
-                    let committed = combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. }));
-                    if committed
-                        && text != size
-                        && let Ok(x) = text.trim().parse::<f64>()
+                    // Enter can reach the filtered list first. Its Set carries the field text just before the pick,
+                    // including a row explicitly put there with an arrow key.
+                    let picked = combo.edit.events.iter().rev().find_map(|e| match e {
+                        EditEvent::Set { before, after, .. } => {
+                            let enter = editing
+                                && craft::ui::runtime::keys::pass_events(ui.ctx())
+                                    .iter()
+                                    .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+                            Some(if enter { before.same().unwrap_or(after) } else { after })
+                        }
+                        _ => None,
+                    });
+                    if let Some(value) = picked.or(combo.edit.submitted.then_some(&text))
+                        && value != &size
+                        && let Ok(x) = value.trim().parse::<f64>()
                     {
                         let _ = app.run("format.size", json!({"size": x}));
                     }

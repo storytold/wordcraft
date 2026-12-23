@@ -44,6 +44,7 @@ pub(crate) struct WindowUi {
     pub(crate) outline_prev_tab: Option<String>,
     pub(crate) read_aloud_at: Option<wordcraft_engine::doc::Pos>,
     pub(crate) file_dialog: Option<file_dialogs::PendingDialog>,
+    pub(crate) open_with: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
     pub(crate) info_editing: Option<(&'static str, u64)>,
     pub(crate) shown_document: u64,
     pub(crate) backstage_state: backstage::BackstageState,
@@ -60,6 +61,9 @@ pub(crate) struct WindowUi {
     pub(crate) equation_symbol_set: usize,
     pub(crate) md_source_visit: u64,
     pub(crate) more_colors: std::collections::HashMap<String, colors::Target>,
+    /// Last selection this window published to the primary selection (#6473). Per window: each
+    /// window has its own caret, and another window's pass must not reset or replace it.
+    pub(crate) shared_selection: Option<crate::system_clipboard::SharedSelection>,
     // From Prefs.
     pub(crate) tab: String,
     pub(crate) backstage: bool,
@@ -97,6 +101,7 @@ impl WindowUi {
             outline_prev_tab: None,
             read_aloud_at: None,
             file_dialog: None,
+            open_with: Vec::new(),
             info_editing: None,
             shown_document: document,
             backstage_state: Default::default(),
@@ -113,6 +118,7 @@ impl WindowUi {
             equation_symbol_set: Default::default(),
             md_source_visit: 0,
             more_colors: Default::default(),
+            shared_selection: None,
             tab,
             backstage,
             backstage_page,
@@ -143,6 +149,7 @@ impl WordApp {
             // A close operation walks every window's documents, so it outlives a window swap.
             closing: _,
             session: _,
+            recent_details: _,
             services: _,
             host: _,
             settings: _,
@@ -156,7 +163,10 @@ impl WordApp {
             keytip_cache: _,
             search_cache: _,
             fonts_frames: _,
+            // One primary selection for every window: a write in one supersedes another's retry.
+            primary_published: _,
             printing: _,
+            pending_print_properties: _,
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
@@ -194,6 +204,7 @@ impl WordApp {
             no_document: _,
             windows: _,
             print_document: _,
+            chooser_parents: _,
             clipboard_published: _,
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
@@ -224,6 +235,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -240,6 +252,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         } = self;
         let Prefs {
             // App-wide: preferences, recent lists, and the settings the session owns while
@@ -327,6 +340,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -343,6 +357,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
