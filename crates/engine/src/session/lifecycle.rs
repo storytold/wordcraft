@@ -162,7 +162,6 @@ impl Session {
             last_command: None,
             recording: None,
             macros: Default::default(),
-            checker: Default::default(),
             versions,
             building_blocks: Default::default(),
             autosave,

@@ -136,9 +136,9 @@ pub(crate) enum AfterPick {
     Recipients,
     /// Add every picked font file (#582, #1789).
     Font,
-    /// Keep the picked file in File › Options › Models.
+    /// Add the picked file to the checker skills of File › Options › Models.
     #[cfg(not(target_arch = "wasm32"))]
-    Model(crate::models::ModelFile),
+    Skill,
     /// Import the picked Word bibliography file (`b:Sources`: Word's `Sources.xml`) into the
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
@@ -485,9 +485,9 @@ impl WordApp {
                 r
             }
             #[cfg(not(target_arch = "wasm32"))]
-            AfterPick::Model(file) => {
+            AfterPick::Skill => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
-                crate::dialogs::run_checker::picked(self, file, path)
+                crate::models::picked(self, path)
             }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -874,16 +874,11 @@ impl WordApp {
         }
     }
 
-    /// Pick a file for File › Options › Models: the checker program or a skill.
+    /// Pick a checker skill to add in File › Options › Models.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn pick_model_file(&mut self, file: crate::models::ModelFile) {
-        use crate::models::ModelFile;
-        let req = match file {
-            ModelFile::Program if cfg!(windows) => PickRequest::open("checker").filter(tl!("Programs"), &["exe"]),
-            ModelFile::Program => PickRequest::open("checker"),
-            ModelFile::Skill => PickRequest::open("skill").filter(tl!("Markdown and text files"), &["md", "txt"]),
-        };
-        let _ = self.ask_file(req, AfterPick::Model(file));
+    pub(crate) fn pick_skill_file(&mut self) {
+        let req = PickRequest::open("skill").filter(tl!("Markdown and text files"), &["md", "txt"]);
+        let _ = self.ask_file(req, AfterPick::Skill);
     }
 
     /// Pick one or more font files to add (Add Font…).

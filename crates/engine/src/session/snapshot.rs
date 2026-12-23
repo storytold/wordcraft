@@ -139,7 +139,6 @@ impl Session {
             last_command: _,
             recording: _,
             macros: _,
-            checker: _,
             versions: _,
             building_blocks: _,
             autosave: _,

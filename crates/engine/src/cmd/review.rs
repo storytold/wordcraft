@@ -10,10 +10,8 @@ use super::{fmt_revisions, now_iso, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod changes;
-mod checker;
 mod comments;
 mod proofing;
-pub use checker::Checker;
 pub use proofing::thesaurus_word;
 
 pub(crate) use changes::ReviewTarget;
@@ -85,12 +83,6 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("review.spelling", "Spelling & Grammar", "Review › Proofing", next_issue)
             .key(super::mac_or("F7 / Alt+F7 / Mod+Alt+L", "F7 / Alt+F7"))
             .params(r#"{"wrap"?: bool (default true; false stops at the end of the current story)}"#)
-            .pure(),
-        CommandSpec::new("review.runChecker", "AI Grammar Checker", "Review › Proofing", checker::run_checker)
-            .params(r#"{"scope"?: "paragraph|chapter|document" (default chapter; the checker decides where a chapter ends)} → {"sentTo": the connected checker's name}"#)
-            .pure(),
-        CommandSpec::new("review.checker", "Checker Connection", "Agents", checker::checker)
-            .params(r#"{"name": string, "ready"?: bool (default true; false reads the answer without connecting)} → {"job": null | {"doc", "scope", "caret"}} (for a checker: ask at least every 10 s to stay connected; a job is given once)"#)
             .pure(),
         CommandSpec::new("review.issues", "Proofing Issues", "Review › Proofing", all_issues).pure(),
         CommandSpec::new("review.suggestions", "Spelling Suggestions", "Review › Proofing", suggestions).params(r#"{"pos"?: Pos}"#).pure(),

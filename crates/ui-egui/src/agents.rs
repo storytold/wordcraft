@@ -53,12 +53,6 @@ pub struct Agents {
 }
 
 impl Agents {
-    /// Whether programs on this computer can connect to the window now, by the settings or the launch options.
-    pub(crate) fn accepts_programs(&self) -> bool {
-        let status = self.link.status();
-        status.launch_flags || status.port.is_some()
-    }
-
     /// Agents through `link` while `switch` lets them in. A link the launch options started
     /// (`AgentLink::from_launch`) keeps serving whatever the switch says.
     pub fn new(link: AgentLink, switch: AgentSwitch) -> Self {

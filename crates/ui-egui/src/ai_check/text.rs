@@ -1,0 +1,280 @@
+//! What a check sends and what it makes of the answer: the paragraphs a check covers, the parts they are sent in,
+//! and the fixes in a model's answer. The model's answer is hostile input: only a fix whose words are in its
+//! paragraph exactly once becomes a card.
+
+use serde_json::Value;
+use wordcraft_doc::Document;
+
+/// Characters of the document in one request.
+const PART: usize = 3000;
+/// The most of a model's answer that is read, and the places in it tried for the JSON.
+const MAX_ANSWER: usize = 1 << 20;
+const MAX_TRIES: usize = 200;
+
+/// A top-level paragraph as the reader sees it, without tracked deletions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Para {
+    /// Its place among the body's blocks.
+    pub index: usize,
+    /// Its heading level (1–9), if it is a heading.
+    level: Option<u8>,
+    pub text: String,
+    /// The pieces between tracked deletions: where each starts in `text` and in the paragraph, and its length.
+    pieces: Vec<(usize, usize, usize)>,
+}
+
+/// The body's paragraphs outside tables.
+pub(crate) fn paragraphs(doc: &Document) -> Vec<Para> {
+    let paras = doc.body.iter().enumerate().filter_map(|(index, block)| Some((index, block.as_para()?)));
+    paras
+        .map(|(index, p)| {
+            let level = doc.styles.resolve_para(&p.props).outline_level.filter(|l| *l < 9).map(|l| l + 1);
+            let mut para = Para { index, level, text: String::new(), pieces: Vec::new() };
+            let mut at = 0;
+            for run in &p.runs {
+                if run.props.del.is_none()
+                    && let Some(text) = p.text.get(at..at + run.len)
+                {
+                    match para.pieces.last_mut() {
+                        Some((_, start, len)) if *start + *len == at => *len += run.len,
+                        _ => para.pieces.push((para.text.len(), at, run.len)),
+                    }
+                    para.text.push_str(text);
+                }
+                at += run.len;
+            }
+            para
+        })
+        .collect()
+}
+
+impl Para {
+    fn blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
+    /// The byte range of `quote` in the paragraph, when it is there exactly once with no tracked deletion inside.
+    pub fn find(&self, quote: &str) -> Option<(usize, usize)> {
+        let first = quote.chars().next()?;
+        let at = self.text.find(quote)?;
+        if self.text.get(at + first.len_utf8()..)?.contains(quote) {
+            return None;
+        }
+        let (from, start, _) = *self.pieces.iter().rev().find(|(from, _, _)| *from <= at)?;
+        let begin = start + (at - from);
+        let whole = self.pieces.iter().any(|(_, s, len)| *s <= begin && begin + quote.len() <= s + len);
+        whole.then_some((begin, begin + quote.len()))
+    }
+
+    /// The text around `quote`, up to `chars` characters on each side.
+    pub fn around(&self, quote: &str, chars: usize) -> (String, String) {
+        let Some((before, after)) = self.text.split_once(quote) else { return Default::default() };
+        let skip = before.chars().count().saturating_sub(chars);
+        let mut start: String = before.chars().skip(skip).collect();
+        if skip > 0 {
+            start.insert(0, '…');
+        }
+        let mut end: String = after.chars().take(chars).collect();
+        if after.chars().count() > chars {
+            end.push('…');
+        }
+        (start, end)
+    }
+
+    /// Whether this is still mostly the paragraph `other` was.
+    pub fn resembles(&self, other: &Para) -> bool {
+        let now: std::collections::HashSet<&str> = self.text.split_whitespace().collect();
+        let old: std::collections::HashSet<&str> = other.text.split_whitespace().collect();
+        old.intersection(&now).count() * 10 >= old.len() * 6
+    }
+}
+
+/// How much of the document a check covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Scope {
+    Paragraph,
+    Chapter,
+    Document,
+}
+
+/// The paragraphs `scope` means for a caret in block `at`.
+///
+/// A chapter goes from the nearest heading above the caret to the next one as high. A title with only headings under
+/// it (a book's, a part's) isn't a chapter: then it is the first below it that has text.
+pub(crate) fn covered(paras: Vec<Para>, scope: Scope, at: usize) -> Vec<Para> {
+    let mut picked: Vec<Para> = match scope {
+        Scope::Document => paras,
+        Scope::Paragraph => paras.into_iter().filter(|p| p.index == at).collect(),
+        Scope::Chapter => {
+            let filled: Vec<Para> = paras.into_iter().filter(|p| !p.blank()).collect();
+            let mut first = filled.iter().rposition(|p| p.level.is_some() && p.index <= at);
+            while let Some(i) = first
+                && filled.get(i + 1).is_some_and(|next| next.level.is_some())
+            {
+                first = Some(i + 1);
+            }
+            let start = first.unwrap_or(0);
+            let high = first.and_then(|i| filled.get(i)?.level).unwrap_or(9);
+            let end = filled.iter().skip(start + 1).position(|p| p.level.is_some_and(|l| l <= high)).map_or(filled.len(), |n| start + 1 + n);
+            // Text above the first heading: up to that heading.
+            let end = if first.is_none() { filled.iter().position(|p| p.level.is_some()).unwrap_or(end) } else { end };
+            filled.into_iter().take(end).skip(start).collect()
+        }
+    };
+    picked.retain(|p| !p.blank());
+    picked
+}
+
+/// What a check of `paras` is called: the heading it starts with, if any.
+pub(crate) fn heading(paras: &[Para]) -> Option<&str> {
+    paras.first().filter(|p| p.level.is_some()).map(|p| p.text.trim())
+}
+
+/// `paras` in parts small enough for one request each.
+pub(crate) fn parts(paras: Vec<Para>) -> Vec<Vec<Para>> {
+    let mut parts: Vec<Vec<Para>> = Vec::new();
+    let mut size = PART;
+    for para in paras {
+        if size + para.text.len() > PART || parts.is_empty() {
+            parts.push(Vec::new());
+            size = 0;
+        }
+        size += para.text.len();
+        if let Some(part) = parts.last_mut() {
+            part.push(para);
+        }
+    }
+    parts
+}
+
+/// The request for one part.
+pub(crate) fn prompt(rules: &str, part: &[Para]) -> String {
+    let text: Vec<String> = part.iter().map(|p| format!("[{}] {}", p.index, p.text)).collect();
+    format!("{}\n\n{}\n\n{}", rules.trim(), include_str!("../../skills/answer-format.md").trim(), text.join("\n\n"))
+}
+
+/// A fix a model suggested, with its words checked against its paragraph.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Fix {
+    pub para: Para,
+    pub quote: String,
+    pub fix: String,
+    pub kind: String,
+    pub why: String,
+}
+
+/// The fixes in a model's `answer` about `part`, whatever it wrote around the JSON, and how many didn't match the
+/// text. `None` when there is no list of fixes to read. `wide` allows the longer changes a style skill makes.
+pub(crate) fn fixes(answer: &str, part: &[Para], wide: bool) -> Option<(Vec<Fix>, usize)> {
+    let list = read(answer)?;
+    let mut found: Vec<Fix> = Vec::new();
+    let mut dropped = 0;
+    for value in &list {
+        match checked(value, part, wide) {
+            Some(fix) if found.iter().any(|f| f.para.index == fix.para.index && f.quote == fix.quote) => {}
+            Some(fix) => found.push(fix),
+            None => dropped += 1,
+        }
+    }
+    Some((found, dropped))
+}
+
+fn read(answer: &str) -> Option<Vec<Value>> {
+    let mut end = answer.len().min(MAX_ANSWER);
+    while !answer.is_char_boundary(end) {
+        end -= 1;
+    }
+    let answer = answer.get(..end)?;
+    // What a model thought aloud isn't its answer.
+    let answer = answer.rsplit("</think>").next().unwrap_or(answer);
+    answer.match_indices('{').take(MAX_TRIES).find_map(|(at, _)| {
+        let value = serde_json::Deserializer::from_str(answer.get(at..)?).into_iter::<Value>().next()?.ok()?;
+        value.get("fixes")?.as_array().cloned()
+    })
+}
+
+fn checked(value: &Value, part: &[Para], wide: bool) -> Option<Fix> {
+    let index = value.get("p").and_then(|p| p.as_u64().or_else(|| p.as_str()?.trim().parse().ok()))?;
+    let para = part.iter().find(|p| p.index as u64 == index)?;
+    let (quote, fix) = (value.get("quote")?.as_str()?, value.get("fix")?.as_str()?);
+    let (old, new) = (quote.chars().count(), fix.chars().count());
+    let most = if wide { 3 * old + 400 } else { 2 * old + 30 };
+    if quote == fix || new > most || fix.contains(['\n', '\r']) || quote.contains('\u{fffc}') {
+        return None;
+    }
+    para.find(quote)?;
+    let words = |key: &str, most: usize| -> String {
+        let text = value.get(key).and_then(Value::as_str).unwrap_or("");
+        text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
+    };
+    let kind = match words("kind", 30) {
+        kind if kind.is_empty() => tl!("Other").to_string(),
+        kind => kind,
+    };
+    Some(Fix { para: para.clone(), quote: quote.into(), fix: fix.into(), kind, why: words("why", 300) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A book: title, part, two chapters with a section in the first.
+    fn book() -> Vec<Para> {
+        let line = |(index, (level, text)): (usize, &(u8, &str))| Para {
+            index,
+            level: (*level > 0).then_some(*level),
+            text: (*text).into(),
+            pieces: vec![(0, 0, text.len())],
+        };
+        [(1, "Book"), (2, "Part"), (3, "One"), (0, "a"), (4, "Inside"), (0, "b"), (0, ""), (3, "Two"), (0, "c")]
+            .iter()
+            .enumerate()
+            .map(line)
+            .collect()
+    }
+
+    fn texts(at: usize) -> Vec<String> {
+        covered(book(), Scope::Chapter, at).into_iter().map(|p| p.text).collect()
+    }
+
+    /// A chapter ends at the next heading as high, and a book's title stands for its first chapter.
+    #[test]
+    fn a_chapter_is_the_one_the_caret_is_in() {
+        assert_eq!(texts(3), ["One", "a", "Inside", "b"]);
+        assert_eq!(texts(0), ["One", "a", "Inside", "b"], "the title of the book");
+        assert_eq!(texts(5), ["Inside", "b"], "the nearest heading above");
+        assert_eq!(texts(8), ["Two", "c"]);
+        assert_eq!(covered(book(), Scope::Paragraph, 5).len(), 1);
+        assert_eq!(covered(book(), Scope::Document, 5).len(), 8);
+    }
+
+    /// Offsets count tracked deletions; words on both sides of one are not one place.
+    #[test]
+    fn words_are_found_around_tracked_deletions() {
+        // "Zoë [old ]went home" with "old " deleted.
+        let para = Para { index: 0, level: None, text: "Zoë went home went".into(), pieces: vec![(0, 0, 5), (5, 9, 14)] };
+        assert_eq!(para.find("home"), Some((14, 18)));
+        assert_eq!(para.find("Zoë"), Some((0, 4)));
+        assert_eq!(para.find("Zoë went"), None, "a deletion is between them");
+        assert_eq!(para.find("went"), None, "twice");
+        assert_eq!(para.find(""), None);
+    }
+
+    /// Only fixes that match the text become cards, whatever the model wrote around them.
+    #[test]
+    fn an_answer_gives_only_fixes_that_match_the_text() {
+        let part = vec![Para { index: 4, level: None, text: "He walked the the dog.".into(), pieces: vec![(0, 0, 22)] }];
+        let answer = r#"<think>{"fixes": 1}</think>Sure: {"x"} {"fixes": [
+            {"p": 4, "quote": "the the", "fix": "the", "kind": "repeated word", "why": "twice"},
+            {"p": "4", "quote": "the the", "fix": "the"},
+            {"p": 4, "quote": "a cat", "fix": "the cat"},
+            {"p": 9, "quote": "dog", "fix": "cat"},
+            {"p": 4, "quote": "dog", "fix": "dog"}, 7]} done"#;
+        let (found, dropped) = fixes(answer, &part, false).unwrap();
+        assert_eq!(found.iter().map(|f| f.fix.as_str()).collect::<Vec<_>>(), ["the"]);
+        assert_eq!(dropped, 4);
+        for hostile in ["", "no", "{", &"{".repeat(5000), "{\"fixes\": {}}", "[]"] {
+            assert_eq!(fixes(hostile, &part, false), None);
+        }
+    }
+}

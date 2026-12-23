@@ -106,8 +106,9 @@ pub use dialogs::dialogs_ribbon;
 pub use dialogs::dialogs_smart_art;
 pub use file_dialogs::open_filters;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+#[cfg(not(target_arch = "wasm32"))]
+mod ai_check;
 mod announce;
 mod app;
 mod services;
@@ -467,6 +468,8 @@ pub struct WordApp {
     pub(crate) restrict: restrict_pane::RestrictPane,
     /// The language-aware spelling and grammar task pane.
     pub spelling_review: Option<proofing_pane::SpellingForm>,
+    /// The AI Grammar Checker pane and its check.
+    pub(crate) ai_check: ai_check::AiCheck,
     /// The status bar's message, until its `until` passes.
     pub(crate) status: Option<Status>,
     /// The latest formatting shortcut announcement for the active window.

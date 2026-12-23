@@ -87,10 +87,6 @@ impl WordApp {
         if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
             return self.pick_object();
         }
-        // AI Grammar Checker with no checker connected starts the person's, or shows how to set one up.
-        if id == "review.runChecker" {
-            return dialogs::run_checker::run(self, params);
-        }
         // A button whose command needs input the user hasn't given yet opens its dialog (#240).
         if let Some(name) = input_dialog(id, &params)
             && command_enabled(self, id)
@@ -269,9 +265,6 @@ impl WordApp {
         }
         if let Some(r) = self.ui_command(id, &params) {
             return r;
-        }
-        if id == "review.checker" {
-            return self.session.run(id, &params).map(|answer| crate::models::handed_over(&self.ui.models, answer)).map_err(|e| e.to_string());
         }
         if id == "review.resolveComment" {
             self.save_comment_drafts_before_resolve(&params)?;
@@ -905,6 +898,7 @@ impl WordApp {
                 let opened = dialogs::open(self, name, p);
                 json!({"dialog": opened.map(|_| name)})
             }
+            "ui.aiCheck" => return Some(crate::ai_check::command(self, p)),
             "ui.checkerSkill" => return Some(crate::models::pick_skill(self, p)),
             "ui.closeDialog" => {
                 // PLAN: assumed `dialogs::host::close_all(&mut WordApp, &Context)` (dg.A1).
