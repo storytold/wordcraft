@@ -378,7 +378,7 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Spelling & Grammar", "review.spelling"),
             c("Thesaurus", "review.thesaurus"),
             d("Word Count", "wordCount"),
-            p("AI Grammar Checker", "ui.aiCheck", serde_json::json!({"scope": "chapter"})),
+            p("AI Grammar Checker", "ui.aiCheck", serde_json::json!({"pane": true})),
             c("Read Aloud", "review.readAloud"),
             c("Check Accessibility", "file.accessibility"),
             c("Translate", "review.translate"),

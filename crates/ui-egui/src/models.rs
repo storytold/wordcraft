@@ -58,7 +58,7 @@ pub(crate) struct Skill {
 }
 
 /// The most characters of a skill file: it goes with every request.
-const MAX_SKILL: u64 = 40_000;
+const MAX_SKILL: usize = 40_000;
 
 impl Skill {
     /// What the model is told to look for, and whether that is more than spelling and grammar.
@@ -67,11 +67,18 @@ impl Skill {
             return Ok((skill.instructions.to_string(), skill.id != BUILT_IN[0].id));
         }
         let failed = |why: String| i18n::fmt(tl!("Can't use the skill {skill}: {error}"), &[("skill", &self.name), ("error", &why)]);
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         let file = std::fs::File::open(&self.key).map_err(|e| failed(e.to_string()))?;
-        file.take(MAX_SKILL + 1).read_to_string(&mut text).map_err(|e| failed(e.to_string()))?;
-        if text.len() as u64 > MAX_SKILL {
-            return Err(failed(tl!("the file is too long. The limit is 40,000 characters.").to_string()));
+        // A character is at most four bytes.
+        let most = 4 * MAX_SKILL;
+        file.take(most as u64 + 1).read_to_end(&mut bytes).map_err(|e| failed(e.to_string()))?;
+        let too_long = || failed(tl!("the file is too long. The limit is 40,000 characters.").to_string());
+        if bytes.len() > most {
+            return Err(too_long());
+        }
+        let text = String::from_utf8(bytes).map_err(|e| failed(e.to_string()))?;
+        if text.chars().count() > MAX_SKILL {
+            return Err(too_long());
         }
         let text = text.trim_start_matches('\u{feff}').trim();
         if text.is_empty() {
@@ -215,6 +222,11 @@ mod tests {
         let path = file.to_string_lossy().into_owned();
         let mut models = Models { skills: vec![path.clone()], skill: path, ..Default::default() };
         let told = models.current_skill().instructions();
+        // The limit counts characters: these are more bytes than it.
+        std::fs::write(&file, "é".repeat(30_000)).unwrap();
+        assert!(models.current_skill().instructions().is_ok());
+        std::fs::write(&file, "é".repeat(50_000)).unwrap();
+        assert!(models.current_skill().instructions().is_err());
         std::fs::remove_file(&file).unwrap();
         assert_eq!(told, Ok(("Only commas.".to_string(), true)));
         assert!(models.current_skill().instructions().is_err(), "the file is gone");

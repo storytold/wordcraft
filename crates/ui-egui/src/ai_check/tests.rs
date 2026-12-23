@@ -9,7 +9,7 @@ use crate::Services;
 struct Canned(Result<Option<String>, String>);
 
 impl Model for Canned {
-    fn ask(&mut self, _prompt: &str) -> Result<Option<String>, String> {
+    fn ask(&mut self, _prompt: &str, _halt: &Arc<Halt>) -> Result<Option<String>, String> {
         self.0.clone()
     }
 }
@@ -23,6 +23,15 @@ fn app(text: &str) -> WordApp {
 fn canned(quote: &str, fix: &str) -> Box<dyn Model> {
     let answer = json!({"fixes": [{"p": 0, "quote": quote, "fix": fix, "kind": "Missing word", "why": "opened what?"}]});
     Box::new(Canned(Ok(Some(answer.to_string()))))
+}
+
+/// Rambles the first time it is asked, then answers.
+struct Rambling(Option<String>);
+
+impl Model for Rambling {
+    fn ask(&mut self, _prompt: &str, _halt: &Arc<Halt>) -> Result<Option<String>, String> {
+        Ok(self.0.take().or_else(|| Some(json!({"fixes": []}).to_string())))
+    }
 }
 
 /// Runs passes until the check ends.
@@ -74,8 +83,67 @@ fn a_suggestion_for_changed_text_does_nothing() {
     app.run("file.new", json!({})).unwrap();
     app.run("text.insert", json!({"text": WINDOW})).unwrap();
     let before = shown(&app);
+    let told = command(&mut app, &json!({}));
+    if app.ai_check.document != app.session.document_id() {
+        assert_eq!(told.unwrap()["fixes"], json!([]), "another document's words aren't told");
+    }
     let _ = command(&mut app, &json!({"accept": id}));
     assert_eq!(shown(&app), before);
+}
+
+/// Accept replaces the words whatever the typing options, and one Undo takes it all back.
+#[test]
+fn an_accepted_fix_replaces_its_words_and_is_one_undo_step() {
+    let mut app = checked(WINDOW, "and opened.", "and opened it.");
+    app.session.prefs.typing_replaces_selection = false;
+    let id = app.ai_check.cards[0].id;
+    command(&mut app, &json!({"accept": id})).unwrap();
+    assert_eq!(shown(&app), WINDOW.replace("and opened.", "and opened it."));
+    assert!(!app.session.prefs.typing_replaces_selection, "the option is as it was");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown(&app), WINDOW);
+    assert!(app.session.doc.revisions.is_empty() && !app.session.doc.settings.track_changes);
+}
+
+/// A suggestion never moves to another paragraph with the same words, and follows its own when others come and go.
+#[test]
+fn a_suggestion_stays_with_its_own_paragraph() {
+    let twice = format!("{WINDOW}\n{WINDOW}");
+    let replace = |app: &mut WordApp, from: Pos, to: Pos, text: &str| {
+        app.run("select.range", json!({"anchor": from, "focus": to})).unwrap();
+        app.run("text.insert", json!({"text": text, "raw": true})).unwrap();
+    };
+    // Its own paragraph no longer has the words; the other one does.
+    let mut app = checked(&twice, "and opened.", "and opened it.");
+    let id = app.ai_check.cards[0].id;
+    let at = WINDOW.find("and opened.").unwrap();
+    replace(&mut app, Pos::body(0, at), Pos::body(0, at + 11), "and left.");
+    let before = shown(&app);
+    assert!(command(&mut app, &json!({"accept": id})).is_err());
+    assert_eq!(shown(&app), before);
+    // A paragraph more above both: it is still the first of the two.
+    let mut app = checked(&twice, "and opened.", "and opened it.");
+    let id = app.ai_check.cards[0].id;
+    app.run("select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 0)})).unwrap();
+    app.run("text.insert", json!({"text": "New.\n", "paragraphs": true})).unwrap();
+    command(&mut app, &json!({"accept": id})).unwrap();
+    assert_eq!(shown(&app), format!("New.\n{}\n{WINDOW}", WINDOW.replace("and opened.", "and opened it.")));
+}
+
+/// Both fixes in one paragraph can be accepted, one after the other.
+#[test]
+fn a_second_fix_in_a_paragraph_still_finds_its_words() {
+    let mut app = app(WINDOW);
+    let answer = json!({"fixes": [
+        {"p": 0, "quote": "The clerk", "fix": "A clerk"},
+        {"p": 0, "quote": "and opened.", "fix": "and opened it."},
+    ]});
+    start(&mut app, Scope::Document, Box::new(Canned(Ok(Some(answer.to_string()))))).unwrap();
+    settle(&mut app);
+    for id in app.ai_check.cards.iter().map(|c| c.id).collect::<Vec<_>>() {
+        command(&mut app, &json!({"accept": id})).unwrap();
+    }
+    assert_eq!(shown(&app), "A clerk went to the window and opened it. Rain came in.");
 }
 
 /// A failed or unreadable answer is said, never shown as a clean check.
@@ -87,7 +155,12 @@ fn a_check_that_failed_says_so() {
         settle(&mut app);
         assert!(app.ai_check.message.as_ref().is_some_and(|(_, bad)| *bad));
     }
-    assert!(command(&mut app(WINDOW), &json!({"scope": "chapter"})).is_err(), "no model is set");
+    let mut app = app(WINDOW);
+    start(&mut app, Scope::Document, Box::new(Rambling(Some("Let me think".into())))).unwrap();
+    settle(&mut app);
+    assert!(app.ai_check.message.as_ref().is_some_and(|(_, bad)| !*bad), "an answer that can't be read is asked for once more");
+    app.ui.models.address.clear();
+    assert!(command(&mut app, &json!({"scope": "chapter"})).is_err(), "no model is set");
 }
 
 #[test]
@@ -99,7 +172,15 @@ fn addresses_are_completed_or_refused() {
     }
 }
 
-/// The pane's buttons work: Edit opens the box, Accept uses its words.
+/// Only an https address, or one on this computer, keeps the text from being read on the way.
+#[test]
+fn an_unencrypted_way_is_known() {
+    let clear = |address| in_the_clear(address);
+    assert!(clear("http://192.168.1.5:8000/v1") && clear("ai.example"));
+    assert!(!clear("https://ai.example/v1") && !clear("localhost:11434") && !clear(""));
+}
+
+/// The pane works: a click on the card goes to its words, Edit opens the box, Accept uses what it says.
 #[test]
 fn the_pane_edits_and_accepts_a_suggestion() {
     let mut app = checked(WINDOW, "and opened.", "and opened the window.");
@@ -113,6 +194,13 @@ fn the_pane_edits_and_accepts_a_suggestion() {
         app,
     );
     h.run_steps(6);
+    // A click on the card itself, here on its reason, goes to the words.
+    let reason = h.get_by_label("opened what?").rect().center();
+    h.drag_at(reason);
+    h.drop_at(reason);
+    h.run_steps(3);
+    let (from, to) = h.state().session.sel.ordered();
+    assert_eq!((from, to), (Pos::body(0, 29), Pos::body(0, 40)));
     h.get_by_label("Edit").click();
     h.run_steps(3);
     let field = |h: &egui_kittest::Harness<'_, WordApp>| h.get_by_role_and_label(egui::accesskit::Role::MultilineTextInput, "Change to:").rect();
@@ -127,4 +215,28 @@ fn the_pane_edits_and_accepts_a_suggestion() {
     h.get_by_label("Accept").click();
     h.run_steps(4);
     assert!(shown(h.state()).contains("and opened it."), "{}", shown(h.state()));
+}
+
+/// A saved server that doesn't answer brings up Find, once: closing it stays closed.
+#[test]
+fn a_server_that_is_gone_brings_up_find() {
+    let address = "http://127.0.0.1:1/v1".to_string();
+    let mut app = app(WINDOW);
+    app.ai_check.open = true;
+    app.ui.models.address = address.clone();
+    let listed = connection::Listed { address, models: Vec::new(), has_key: false, problem: Some("gone".into()), find: true };
+    app.ai_check.listing = connection::Listing::Known(listed);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(6);
+    assert!(h.state().ai_check.setup && !matches!(h.state().ai_check.search, Search::Idle));
+    h.get_by_label("Done").click();
+    h.run_steps(4);
+    assert!(!h.state().ai_check.setup);
 }

@@ -28,7 +28,7 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
         let skills = app.ui.models.skill_list();
         SplitButton::<u8>::command(
-            CommandRef::with_params("ui.aiCheck", json!({"scope": "chapter"})),
+            CommandRef::with_params("ui.aiCheck", json!({"pane": true})),
             SplitMenu::Body(Box::new(move |ui, _| {
                 MenuItem::command(CommandRef::with_params("ui.aiCheck", json!({"scope": "paragraph"})))
                     .label(tl!("Check This Paragraph").to_string())
@@ -39,7 +39,6 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 MenuItem::command(CommandRef::with_params("ui.aiCheck", json!({"scope": "document"})))
                     .label(tl!("Check Whole Document").to_string())
                     .show(ui);
-                MenuItem::command(CommandRef::with_params("ui.aiCheck", json!({"pane": true}))).label(tl!("Show the Checker").to_string()).show(ui);
                 Divider::horizontal().show(ui);
                 for skill in &skills {
                     MenuItem::command(CommandRef::with_params("ui.checkerSkill", json!({"skill": skill.key})))
@@ -54,7 +53,7 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             })),
         )
         .label(tl!("AI Grammar\nChecker").to_string())
-        .tooltip(tl!("Check this chapter with your AI model").to_string())
+        .tooltip(tl!("Check a paragraph, a chapter or the document with your AI model").to_string())
         .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("AI Grammar Checker"))]))
         .icon(IconId::new("checkErrors"))
         .arrangement(Arrangement::Stacked)

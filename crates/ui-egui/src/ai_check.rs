@@ -6,7 +6,6 @@
 //! of their own ([`run`]); the window reads their answers once per pass ([`tick`]).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use serde_json::{Value, json};
@@ -16,6 +15,7 @@ use crate::{WordApp, i18n};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod connection;
+mod halt;
 mod pane;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod servers;
@@ -23,13 +23,15 @@ pub(crate) mod servers;
 mod tests;
 mod text;
 
+use halt::Halt;
 pub(crate) use pane::{Connected, connection, show};
-use text::{Fix, Para, Scope};
+use text::{Fix, Piece, Scope};
 
 /// Something that answers a request about the document.
 pub(crate) trait Model: Send {
     /// The answer, `None` for one that can't be used, or why no more requests are worth sending.
-    fn ask(&mut self, prompt: &str) -> Result<Option<String>, String>;
+    /// `halt` can end the wait for it.
+    fn ask(&mut self, prompt: &str, halt: &Arc<Halt>) -> Result<Option<String>, String>;
 }
 
 /// The model at the address the person set.
@@ -41,8 +43,25 @@ struct Remote {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Remote {
+    fn send(&mut self, prompt: &str, opts: &craft::ai::GenOpts, halt: &Arc<Halt>) -> Result<String, craft::ai::AiError> {
+        use craft::ai::{AiError, Provider as _};
+        if self.client.is_local() && self.client.endpoint.starts_with("http://") {
+            let mut client = craft::ai::OpenAiCompat::new("", self.client.token.clone(), self.client.model.clone());
+            let through = halt.through(&self.client.endpoint, |at| {
+                client.endpoint = at;
+                client.complete(prompt, opts)
+            });
+            through.unwrap_or_else(|e| Err(AiError::Http(e.to_string())))
+        } else {
+            self.client.complete(prompt, opts)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Model for Remote {
-    fn ask(&mut self, prompt: &str) -> Result<Option<String>, String> {
+    fn ask(&mut self, prompt: &str, halt: &Arc<Halt>) -> Result<Option<String>, String> {
         use craft::ai::{AiError, GenOpts, Provider as _};
         if !self.ready {
             let key = connection::key(&self.client.endpoint, &craft::suite_account::Keychain);
@@ -51,17 +70,26 @@ impl Model for Remote {
             self.ready = true;
         }
         if self.client.model.is_empty() {
-            let models = self.client.test().map_err(|e| connection::explain(&e))?.models;
+            let models = self.client.test().map_err(|e| connection::explain(&e, &self.client.endpoint, &self.client.model))?.models;
             self.client.model = models.into_iter().next().ok_or(tl!("The server lists no models."))?;
         }
         // Room for a model that thinks before it answers.
-        match self.client.complete(prompt, &GenOpts { max_tokens: 16_384, temperature: 0.0 }) {
+        let opts = GenOpts { max_tokens: 16_384, temperature: 0.0 };
+        let mut done = self.send(prompt, &opts, halt);
+        // A shared model has a limit per minute: wait for the next one, unless stopped.
+        for seconds in [5, 20, 40] {
+            if !matches!(&done, Err(AiError::Rejected(why)) if why == "HTTP 429") || !halt.wait(std::time::Duration::from_secs(seconds)) {
+                break;
+            }
+            done = self.send(prompt, &opts, halt);
+        }
+        match done {
             Ok(answer) => Ok(Some(answer)),
             Err(AiError::BadResponse(e)) => {
                 log::warn!("AI Grammar Checker: {e}");
                 Ok(None)
             }
-            Err(e) => Err(connection::explain(&e)),
+            Err(e) => Err(connection::explain(&e, &self.client.endpoint, &self.client.model)),
         }
     }
 }
@@ -72,13 +100,18 @@ enum Said {
     Failed(String),
 }
 
-/// Asks `model` about each part until all are done, `stop` is set or a request fails.
-fn run(mut model: Box<dyn Model>, prompts: Vec<String>, stop: &AtomicBool, say: &Sender<Said>, wake: impl Fn()) {
+/// Asks `model` about each part until all are done, `halt` is stopped or a request fails.
+fn run(mut model: Box<dyn Model>, prompts: Vec<String>, halt: &Arc<Halt>, say: &Sender<Said>, wake: impl Fn()) {
     for prompt in prompts {
-        if stop.load(Ordering::Relaxed) {
+        if halt.stopped() {
             return;
         }
-        let said = match model.ask(&prompt) {
+        let mut answer = model.ask(&prompt, halt);
+        // Small models lose the form now and then: ask once more.
+        if matches!(&answer, Ok(text) if !text.as_deref().is_some_and(text::readable)) && !halt.stopped() {
+            answer = model.ask(&prompt, halt);
+        }
+        let said = match answer {
             Ok(answer) => Said::Answer(answer),
             Err(e) => Said::Failed(e),
         };
@@ -91,13 +124,15 @@ fn run(mut model: Box<dyn Model>, prompts: Vec<String>, stop: &AtomicBool, say: 
     }
 }
 
-/// A check under way. Dropping it stops the thread after its current request.
+/// A check under way. Dropping it stops the thread, and the model where that is possible ([`halt`]).
 struct Check {
     answers: Receiver<Said>,
-    stop: Arc<AtomicBool>,
+    halt: Arc<Halt>,
     /// The parts not answered yet, the next first.
-    parts: std::collections::VecDeque<Vec<Para>>,
+    parts: std::collections::VecDeque<Vec<Piece>>,
     total: usize,
+    /// Where the text goes, whatever the settings say by now.
+    address: String,
     /// What is being checked, and the skill's name.
     name: String,
     /// The skill edits more than spelling and grammar.
@@ -108,7 +143,7 @@ struct Check {
 
 impl Drop for Check {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.halt.stop();
     }
 }
 
@@ -121,13 +156,12 @@ pub(crate) struct Card {
 }
 
 /// The search for servers on this computer.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) enum Search {
     #[default]
     Idle,
-    #[cfg(not(target_arch = "wasm32"))]
     Looking(Receiver<Vec<servers::Server>>),
-    #[cfg(not(target_arch = "wasm32"))]
     Done(Vec<servers::Server>),
 }
 
@@ -138,10 +172,13 @@ pub(crate) struct AiCheck {
     check: Option<Check>,
     /// The document the cards are for.
     document: u64,
+    /// How many blocks its body had when it was checked.
+    blocks: usize,
     cards: Vec<Card>,
     last_id: u64,
     /// How the last check went, or what is wrong.
     message: Option<(String, bool)>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub search: Search,
     /// The pane shows the connection until the person is done with it.
     setup: bool,
@@ -194,6 +231,11 @@ pub(crate) fn stays_here(address: &str) -> bool {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn stays_here(_address: &str) -> bool {
     false
+}
+
+/// Whether text sent to `address` crosses a network unencrypted.
+pub(crate) fn in_the_clear(address: &str) -> bool {
+    !stays_here(address) && base_url(address).is_ok_and(|url| url.starts_with("http://"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -251,12 +293,15 @@ pub(crate) fn command(app: &mut WordApp, params: &Value) -> Result<Value, String
         app.ai_check.open = open;
     }
     let state = &app.ai_check;
+    // Another document may be in the window by now: what is quoted from the checked one isn't told then.
+    let here = state.document == app.session.document_id();
     let fixes: Vec<Value> = state
         .cards
         .iter()
+        .filter(|_| here)
         .map(|c| json!({"id": c.id, "paragraph": c.fix.para.index, "quote": c.fix.quote, "fix": c.fix.fix, "kind": c.fix.kind, "why": c.fix.why}))
         .collect();
-    let message = state.message.as_ref().map(|(text, _)| text);
+    let message = state.message.as_ref().filter(|_| here || state.cards.is_empty()).map(|(text, _)| text);
     Ok(json!({"pane": state.open, "running": state.check.is_some(), "message": message, "document": state.document, "fixes": fixes}))
 }
 
@@ -286,20 +331,24 @@ fn start(app: &mut WordApp, scope: Scope, model: Box<dyn Model>) -> Result<(), S
     let parts = text::parts(paras);
     let prompts = parts.iter().map(|part| text::prompt(&rules, part)).collect();
     let (say, answers) = channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (halt, ctx) = (Arc::clone(&stop), app.ctx.clone());
+    let halt = Arc::new(Halt::default());
+    let (held, ctx) = (Arc::clone(&halt), app.ctx.clone());
     let wake = move || {
         if let Some(ctx) = &ctx {
             ctx.request_repaint();
         }
     };
-    let work = move || run(model, prompts, &halt, &say, wake);
+    let work = move || run(model, prompts, &held, &say, wake);
     std::thread::Builder::new().name("ai-grammar-checker".into()).spawn(work).map_err(|e| e.to_string())?;
+    let address = app.ui.models.address.clone();
     let state = &mut app.ai_check;
     state.cards.clear();
     state.message = None;
+    // The connection works out: make room for the cards.
+    state.setup = false;
     state.document = app.session.document_id();
-    state.check = Some(Check { answers, stop, total: parts.len(), parts: parts.into(), name, wide, dropped: 0, unread: 0 });
+    state.blocks = app.session.doc.body.len();
+    state.check = Some(Check { answers, halt, total: parts.len(), parts: parts.into(), address, name, wide, dropped: 0, unread: 0 });
     Ok(())
 }
 
@@ -346,6 +395,11 @@ pub(crate) fn tick(app: &mut WordApp) {
                 app.ai_check.check = Some(check);
             }
             Ok(Said::Failed(why)) => {
+                // The pane asks the server again, and looks for others if it is gone.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    app.ai_check.listing = connection::Listing::Unknown;
+                }
                 let text = i18n::fmt(tl!("The check didn't finish: {error}"), &[("error", &why)]);
                 finish(app, &check, &text, true);
                 return;
@@ -370,14 +424,22 @@ fn finish(app: &mut WordApp, check: &Check, how: &str, bad: bool) {
         text.push_str(&more);
     };
     let count = app.ai_check.cards.len().to_string();
-    add(i18n::fmt(tl!("Checked {text}. {count} to review."), &[("text", &check.name), ("count", &count)]));
+    // A check that failed on its first request checked nothing.
+    if check.parts.len() < check.total {
+        add(i18n::fmt(tl!("Checked {text}. {count} to review."), &[("text", &check.name), ("count", &count)]));
+    }
     if check.dropped > 0 {
         add(i18n::fmt(tl!("Left out {count} that didn't match your text."), &[("count", &check.dropped.to_string())]));
     }
     if check.unread > 0 {
         let numbers = [("count", check.unread.to_string()), ("total", check.total.to_string())];
         let numbers = numbers.each_ref().map(|(k, v)| (*k, v.as_str()));
-        add(i18n::fmt(tl!("{count} of {total} parts were not checked: the model's answer couldn't be read."), &numbers));
+        add(i18n::fmt(
+            tl!(
+                "{count} of {total} parts were not checked: the model's answers were cut off or not in the form WordCraft asks for, also when asked again. Smaller models do this more. Check again, or pick another model."
+            ),
+            &numbers,
+        ));
     }
     app.ai_check.say(text.clone(), bad || check.unread > 0);
     crate::announce::say(app, text);
@@ -390,40 +452,52 @@ fn edit(app: &mut WordApp, id: u64, text: &str) {
     }
 }
 
-/// Selects the words card `id` is about, where they are now: the document may have changed since the check.
-fn select(app: &mut WordApp, id: u64) -> Result<Fix, String> {
+/// Selects the words card `id` is about, where they are now: the document may have changed since the check. Returns
+/// the fix and its paragraph's place.
+fn select(app: &mut WordApp, id: u64) -> Result<(Fix, usize), String> {
     let fix = app.ai_check.cards.iter().find(|c| c.id == id).map(|c| c.fix.clone()).ok_or("no such fix")?;
     let changed = || tl!("That spot has changed since the check, so nothing was done. Check it again.").to_string();
     if app.ai_check.document != app.session.document_id() {
         return Err(tl!("These suggestions are for another document.").to_string());
     }
     let now = text::paragraphs(&app.session.doc);
-    let mut same = now.iter().filter(|p| p.text == fix.para.text);
-    // Other fixes were accepted in it, or it isn't the only one like it: go by its place.
-    let para = match (same.next(), same.next()) {
-        (Some(only), None) => Some(only),
-        _ => now.iter().find(|p| p.index == fix.para.index && p.resembles(&fix.para)),
-    };
+    let para = text::locate(&fix.para, &now, app.session.doc.body.len() == app.ai_check.blocks);
     let (index, (from, to)) = para.and_then(|p| Some((p.index, p.find(&fix.quote)?))).ok_or_else(changed)?;
     let range = json!({"anchor": Pos::body(index, from), "focus": Pos::body(index, to)});
     app.execute("select.range", range)?;
-    Ok(fix)
+    app.canvas.scroll_to_caret = true;
+    Ok((fix, index))
 }
 
-/// Puts the fix of card `id` in the document as a tracked change and takes the card away.
+/// Puts the fix of card `id` in the document as a tracked change, in one undo step, and takes the card away.
 fn accept(app: &mut WordApp, id: u64) -> Result<(), String> {
-    let fix = select(app, id)?;
+    let (fix, index) = select(app, id)?;
     let tracked = app.session.doc.settings.track_changes;
     if !tracked {
         app.execute("review.trackChanges", json!({"value": true}))?;
+        app.session.join_next_undo();
     }
-    let done =
-        if fix.fix.is_empty() { app.execute("text.delete", json!({})) } else { app.execute("text.insert", json!({"text": fix.fix, "raw": true})) };
+    let done = if fix.fix.is_empty() {
+        app.execute("text.delete", json!({}))
+    } else {
+        // This isn't typing: the words are replaced even with "Typing replaces selected text" off.
+        let replaces = std::mem::replace(&mut app.session.prefs.typing_replaces_selection, true);
+        let done = app.execute("text.insert", json!({"text": fix.fix, "raw": true}));
+        app.session.prefs.typing_replaces_selection = replaces;
+        done
+    };
     if !tracked {
+        app.session.join_next_undo();
         app.execute("review.trackChanges", json!({"value": false}))?;
     }
     done?;
     app.ai_check.cards.retain(|c| c.id != id);
+    // The other fixes in this paragraph are now for its new text.
+    if let Some(now) = text::paragraphs(&app.session.doc).into_iter().find(|p| p.index == index) {
+        for card in app.ai_check.cards.iter_mut().filter(|c| c.fix.para == fix.para) {
+            card.fix.para = now.clone();
+        }
+    }
     let left = app.ai_check.cards.len().to_string();
     app.ai_check.say(i18n::fmt(tl!("Fixed, as a tracked change. {count} left."), &[("count", &left)]), false);
     Ok(())

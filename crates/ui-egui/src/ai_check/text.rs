@@ -2,10 +2,13 @@
 //! and the fixes in a model's answer. The model's answer is hostile input: only a fix whose words are in its
 //! paragraph exactly once becomes a card.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use serde_json::Value;
 use wordcraft_doc::Document;
 
-/// Characters of the document in one request.
+/// Bytes of the document in one request.
 const PART: usize = 3000;
 /// The most of a model's answer that is read, and the places in it tried for the JSON.
 const MAX_ANSWER: usize = 1 << 20;
@@ -21,15 +24,17 @@ pub(crate) struct Para {
     pub text: String,
     /// The pieces between tracked deletions: where each starts in `text` and in the paragraph, and its length.
     pieces: Vec<(usize, usize, usize)>,
+    /// Which of the paragraphs with this same text it is, and how many there are.
+    copy: (usize, usize),
 }
 
 /// The body's paragraphs outside tables.
 pub(crate) fn paragraphs(doc: &Document) -> Vec<Para> {
     let paras = doc.body.iter().enumerate().filter_map(|(index, block)| Some((index, block.as_para()?)));
-    paras
+    let mut paras: Vec<Para> = paras
         .map(|(index, p)| {
             let level = doc.styles.resolve_para(&p.props).outline_level.filter(|l| *l < 9).map(|l| l + 1);
-            let mut para = Para { index, level, text: String::new(), pieces: Vec::new() };
+            let mut para = Para { index, level, text: String::new(), pieces: Vec::new(), copy: (0, 1) };
             let mut at = 0;
             for run in &p.runs {
                 if run.props.del.is_none()
@@ -45,7 +50,28 @@ pub(crate) fn paragraphs(doc: &Document) -> Vec<Para> {
             }
             para
         })
-        .collect()
+        .collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for para in &mut paras {
+        let count = seen.entry(para.text.clone()).or_default();
+        para.copy.0 = *count;
+        *count += 1;
+    }
+    for para in &mut paras {
+        para.copy.1 = seen.get(&para.text).copied().unwrap_or(1);
+    }
+    paras
+}
+
+/// The paragraph `old` was in `now`, or `None` when that isn't certain. Identical paragraphs (a scene break, a
+/// repeated line) are told apart by their order while there are as many as before. A paragraph whose own text changed
+/// is found by its place, while no paragraph came or went (`same_length`).
+pub(crate) fn locate<'a>(old: &Para, now: &'a [Para], same_length: bool) -> Option<&'a Para> {
+    let same: Vec<&Para> = now.iter().filter(|p| p.text == old.text).collect();
+    if same.len() == old.copy.1 {
+        return same.get(old.copy.0).copied();
+    }
+    now.iter().find(|p| same_length && p.index == old.index && p.resembles(old))
 }
 
 impl Para {
@@ -82,7 +108,7 @@ impl Para {
     }
 
     /// Whether this is still mostly the paragraph `other` was.
-    pub fn resembles(&self, other: &Para) -> bool {
+    fn resembles(&self, other: &Para) -> bool {
         let now: std::collections::HashSet<&str> = self.text.split_whitespace().collect();
         let old: std::collections::HashSet<&str> = other.text.split_whitespace().collect();
         old.intersection(&now).count() * 10 >= old.len() * 6
@@ -126,30 +152,61 @@ pub(crate) fn covered(paras: Vec<Para>, scope: Scope, at: usize) -> Vec<Para> {
 }
 
 /// What a check of `paras` is called: the heading it starts with, if any.
-pub(crate) fn heading(paras: &[Para]) -> Option<&str> {
-    paras.first().filter(|p| p.level.is_some()).map(|p| p.text.trim())
+pub(crate) fn heading(paras: &[Para]) -> Option<String> {
+    // A picture or a bookmark in a heading is a character with no letter to show.
+    let shown = |c: &char| !c.is_control() && !matches!(c, '\u{fff0}'..='\u{fffd}' | '\u{e000}'..='\u{f8ff}');
+    let text: String = paras.first().filter(|p| p.level.is_some())?.text.chars().filter(shown).collect();
+    Some(text.trim().to_string())
 }
 
-/// `paras` in parts small enough for one request each.
-pub(crate) fn parts(paras: Vec<Para>) -> Vec<Vec<Para>> {
-    let mut parts: Vec<Vec<Para>> = Vec::new();
+/// A paragraph, or a stretch of one too long for a request, as it is sent.
+#[derive(Clone, Debug)]
+pub(crate) struct Piece {
+    para: Arc<Para>,
+    text: String,
+}
+
+/// `paras` in parts small enough for one request each. A paragraph longer than that is cut between sentences, or else
+/// between words.
+pub(crate) fn parts(paras: Vec<Para>) -> Vec<Vec<Piece>> {
+    let mut parts: Vec<Vec<Piece>> = Vec::new();
     let mut size = PART;
     for para in paras {
-        if size + para.text.len() > PART || parts.is_empty() {
-            parts.push(Vec::new());
-            size = 0;
-        }
-        size += para.text.len();
-        if let Some(part) = parts.last_mut() {
-            part.push(para);
+        let para = Arc::new(para);
+        for text in stretches(&para.text) {
+            if size + text.len() > PART || parts.is_empty() {
+                parts.push(Vec::new());
+                size = 0;
+            }
+            size += text.len();
+            if let Some(part) = parts.last_mut() {
+                part.push(Piece { para: Arc::clone(&para), text: text.to_string() });
+            }
         }
     }
     parts
 }
 
+/// `text` in stretches of at most [`PART`] bytes.
+fn stretches(text: &str) -> Vec<&str> {
+    let mut all = Vec::new();
+    let mut rest = text;
+    while rest.len() > PART {
+        let most = rest.floor_char_boundary(PART);
+        let head = rest.get(..most).unwrap_or(rest);
+        let end =
+            head.rfind(". ").or_else(|| head.rfind(' ')).map_or(most, |at| head.get(at..).and_then(|h| h.find(' ')).map_or(most, |s| at + s + 1));
+        let (stretch, left) = rest.split_at(end);
+        all.push(stretch);
+        rest = left;
+    }
+    all.push(rest);
+    all
+}
+
 /// The request for one part.
-pub(crate) fn prompt(rules: &str, part: &[Para]) -> String {
-    let text: Vec<String> = part.iter().map(|p| format!("[{}] {}", p.index, p.text)).collect();
+pub(crate) fn prompt(rules: &str, part: &[Piece]) -> String {
+    let text: Vec<String> = part.iter().map(|p| format!("[{}] {}", p.para.index, p.text)).collect();
     format!("{}\n\n{}\n\n{}", rules.trim(), include_str!("../../skills/answer-format.md").trim(), text.join("\n\n"))
 }
 
@@ -165,7 +222,7 @@ pub(crate) struct Fix {
 
 /// The fixes in a model's `answer` about `part`, whatever it wrote around the JSON, and how many didn't match the
 /// text. `None` when there is no list of fixes to read. `wide` allows the longer changes a style skill makes.
-pub(crate) fn fixes(answer: &str, part: &[Para], wide: bool) -> Option<(Vec<Fix>, usize)> {
+pub(crate) fn fixes(answer: &str, part: &[Piece], wide: bool) -> Option<(Vec<Fix>, usize)> {
     let list = read(answer)?;
     let mut found: Vec<Fix> = Vec::new();
     let mut dropped = 0;
@@ -177,6 +234,11 @@ pub(crate) fn fixes(answer: &str, part: &[Para], wide: bool) -> Option<(Vec<Fix>
         }
     }
     Some((found, dropped))
+}
+
+/// Whether there is a list of fixes in `answer`.
+pub(crate) fn readable(answer: &str) -> bool {
+    read(answer).is_some()
 }
 
 fn read(answer: &str) -> Option<Vec<Value>> {
@@ -193,10 +255,10 @@ fn read(answer: &str) -> Option<Vec<Value>> {
     })
 }
 
-fn checked(value: &Value, part: &[Para], wide: bool) -> Option<Fix> {
+fn checked(value: &Value, part: &[Piece], wide: bool) -> Option<Fix> {
     let index = value.get("p").and_then(|p| p.as_u64().or_else(|| p.as_str()?.trim().parse().ok()))?;
-    let para = part.iter().find(|p| p.index as u64 == index)?;
     let (quote, fix) = (value.get("quote")?.as_str()?, value.get("fix")?.as_str()?);
+    let para = &part.iter().find(|p| p.para.index as u64 == index && p.text.contains(quote))?.para;
     let (old, new) = (quote.chars().count(), fix.chars().count());
     let most = if wide { 3 * old + 400 } else { 2 * old + 30 };
     if quote == fix || new > most || fix.contains(['\n', '\r']) || quote.contains('\u{fffc}') {
@@ -211,7 +273,7 @@ fn checked(value: &Value, part: &[Para], wide: bool) -> Option<Fix> {
         kind if kind.is_empty() => tl!("Other").to_string(),
         kind => kind,
     };
-    Some(Fix { para: para.clone(), quote: quote.into(), fix: fix.into(), kind, why: words("why", 300) })
+    Some(Fix { para: Para::clone(para), quote: quote.into(), fix: fix.into(), kind, why: words("why", 300) })
 }
 
 #[cfg(test)]
@@ -225,6 +287,7 @@ mod tests {
             level: (*level > 0).then_some(*level),
             text: (*text).into(),
             pieces: vec![(0, 0, text.len())],
+            copy: (0, 1),
         };
         [(1, "Book"), (2, "Part"), (3, "One"), (0, "a"), (4, "Inside"), (0, "b"), (0, ""), (3, "Two"), (0, "c")]
             .iter()
@@ -252,7 +315,7 @@ mod tests {
     #[test]
     fn words_are_found_around_tracked_deletions() {
         // "Zoë [old ]went home" with "old " deleted.
-        let para = Para { index: 0, level: None, text: "Zoë went home went".into(), pieces: vec![(0, 0, 5), (5, 9, 14)] };
+        let para = Para { index: 0, level: None, text: "Zoë went home went".into(), pieces: vec![(0, 0, 5), (5, 9, 14)], copy: (0, 1) };
         assert_eq!(para.find("home"), Some((14, 18)));
         assert_eq!(para.find("Zoë"), Some((0, 4)));
         assert_eq!(para.find("Zoë went"), None, "a deletion is between them");
@@ -263,7 +326,8 @@ mod tests {
     /// Only fixes that match the text become cards, whatever the model wrote around them.
     #[test]
     fn an_answer_gives_only_fixes_that_match_the_text() {
-        let part = vec![Para { index: 4, level: None, text: "He walked the the dog.".into(), pieces: vec![(0, 0, 22)] }];
+        let text = "He walked the the dog.";
+        let part = parts(vec![Para { index: 4, level: None, text: text.into(), pieces: vec![(0, 0, 22)], copy: (0, 1) }]).remove(0);
         let answer = r#"<think>{"fixes": 1}</think>Sure: {"x"} {"fixes": [
             {"p": 4, "quote": "the the", "fix": "the", "kind": "repeated word", "why": "twice"},
             {"p": "4", "quote": "the the", "fix": "the"},
@@ -275,6 +339,23 @@ mod tests {
         assert_eq!(dropped, 4);
         for hostile in ["", "no", "{", &"{".repeat(5000), "{\"fixes\": {}}", "[]"] {
             assert_eq!(fixes(hostile, &part, false), None);
+        }
+    }
+
+    /// A very long paragraph goes in several requests, with nothing lost, and its fixes still find their place.
+    #[test]
+    fn a_long_paragraph_is_sent_in_stretches() {
+        for text in ["Zoë went home. ".repeat(900) + "Then teh end.", "é".repeat(5000)] {
+            let len = text.len();
+            let para = Para { index: 2, level: None, text: text.clone(), pieces: vec![(0, 0, len)], copy: (0, 1) };
+            let parts = parts(vec![para]);
+            assert!(parts.len() > 1 && parts.iter().flatten().all(|p| p.text.len() <= PART));
+            assert_eq!(parts.iter().flatten().map(|p| p.text.as_str()).collect::<String>(), text);
+            if let Some(at) = text.find("teh") {
+                let answer = r#"{"fixes": [{"p": 2, "quote": "teh", "fix": "the"}]}"#;
+                let (found, _) = fixes(answer, parts.last().unwrap(), false).unwrap();
+                assert_eq!(found[0].para.find("teh"), Some((at, at + 3)));
+            }
         }
     }
 }

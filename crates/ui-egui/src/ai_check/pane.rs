@@ -7,12 +7,16 @@ use craft::ui::buttons::Button;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::contract::Entry;
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
-use craft::ui::display::{Divider, Progress, Shade, Text};
+use craft::ui::display::{Progress, Shade, Text};
+use craft::ui::fonts::FontRef;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::Notice;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::pickers::ComboBox;
-use craft::ui::style::{Span, TypeRole};
+use craft::ui::primitives::DocRun;
+use craft::ui::runtime::env::Env;
+use craft::ui::sections::GroupBox;
+use craft::ui::style::{DataColor, rgba_color};
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::json;
@@ -21,7 +25,7 @@ use serde_json::json;
 use super::Search;
 #[cfg(not(target_arch = "wasm32"))]
 use super::connection::{KeyChange, Listing, OPENROUTER, list};
-use super::{AiCheck, stays_here};
+use super::{AiCheck, in_the_clear, stays_here};
 use crate::dialogs::host::captioned;
 use crate::models::Models;
 use crate::{WordApp, i18n};
@@ -45,11 +49,32 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     let mut stop = false;
     let mut options = false;
     let mut pressed = None;
+    let mut boxes: Vec<(u64, egui::Rect)> = Vec::new();
     let mut new = Connected::default();
     let injected = crate::models::injected(app);
     Stack::new().gap(Gap::Section).show(ui, |ui, _| {
         let models = app.ui.models.clone();
-        if models.address.is_empty() || app.ai_check.setup {
+        // Always here and in the same place; without a server, or during a check, they wait.
+        let ready = !models.address.is_empty() && app.ai_check.check.is_none();
+        Text::new(tl!("Check:")).show(ui);
+        Row::new().show(ui, |ui, _| {
+            for (label, scope) in [(tl!("Paragraph"), "paragraph"), (tl!("Chapter"), "chapter"), (tl!("Document"), "document")] {
+                if Button::new(label).enabled(ready).show(ui).clicked() {
+                    check = Some(scope);
+                }
+            }
+        });
+        if let Some(running) = &app.ai_check.check {
+            let (done, total) = (running.total - running.parts.len(), running.total);
+            let (part, all) = ((done + 1).min(total).to_string(), total.to_string());
+            Text::new(i18n::fmt(tl!("Checking {text}: part {part} of {total}…"), &[("text", &running.name), ("part", &part), ("total", &all)]))
+                .show(ui);
+            Progress::new(done as f32 / total.max(1) as f32).label(tl!("Checked so far")).show(ui);
+            stop = Button::new(tl!("Stop")).show(ui).clicked();
+        }
+        if let Some(running) = &app.ai_check.check {
+            sent_to(&running.address, ui);
+        } else if models.address.is_empty() || app.ai_check.setup {
             Text::new(tl!("Checks your text with an AI model: one you run, such as in Ollama or LM Studio, or a hosted one.")).show(ui);
             new = connection(&mut app.ai_check, &models, ui, injected);
             app.ai_check.setup |= new.address.is_some();
@@ -58,33 +83,18 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             }
         } else {
             new.model = picker(&mut app.ai_check, &models, ui);
+            // The server is gone: show the others that run here ([`connection`] looks for them).
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.ai_check.listing.lost().is_some() {
+                app.ai_check.setup = true;
+            }
             if Button::new(tl!("Change AI Server…")).tooltip(tl!("Find a server on this computer, or use OpenRouter")).show(ui).clicked() {
                 app.ai_check.setup = true;
             }
             Text::new(i18n::fmt(tl!("Skill: {skill}"), &[("skill", &models.current_skill().name)])).shade(Shade::Muted).show(ui);
-            if !stays_here(&models.address) {
-                let text = i18n::fmt(tl!("Your text is sent to {address}, which isn't this computer."), &[("address", &models.address)]);
-                Notice::new(Tone::Warn, text).show(ui);
-            }
+            sent_to(&models.address, ui);
         }
         options = Button::new(tl!("Models and Skills…")).show(ui).clicked();
-        if let Some(running) = &app.ai_check.check {
-            let (done, total) = (running.total - running.parts.len(), running.total);
-            let (part, all) = ((done + 1).min(total).to_string(), total.to_string());
-            Text::new(i18n::fmt(tl!("Checking {text}: part {part} of {total}…"), &[("text", &running.name), ("part", &part), ("total", &all)]))
-                .show(ui);
-            Progress::new(done as f32 / total.max(1) as f32).label(tl!("Checked so far")).show(ui);
-            stop = Button::new(tl!("Stop")).show(ui).clicked();
-        } else if !models.address.is_empty() {
-            Text::new(tl!("Check:")).show(ui);
-            Row::new().show(ui, |ui, _| {
-                for (label, scope) in [(tl!("Paragraph"), "paragraph"), (tl!("Chapter"), "chapter"), (tl!("Document"), "document")] {
-                    if Button::new(label).show(ui).clicked() {
-                        check = Some(scope);
-                    }
-                }
-            });
-        }
         if let Some((text, bad)) = &app.ai_check.message {
             if *bad {
                 Notice::new(Tone::Bad, text.clone()).show(ui);
@@ -100,18 +110,32 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             return;
         }
         for card in app.ai_check.cards.iter().take(SHOWN) {
-            Divider::horizontal().show(ui);
-            Stack::new().id_salt(card.id).show(ui, |ui, _| {
+            let shown = GroupBox::new(card.fix.kind.clone(), None).id_salt(card.id).show(ui, |ui, _| {
                 if let Some(button) = show_card(card, ui) {
                     pressed = Some((card.id, button));
                 }
             });
+            // The body also runs to be measured; the run that draws comes last.
+            boxes.retain(|(id, _)| *id != card.id);
+            if !card.editing {
+                boxes.push((card.id, shown.response.rect));
+            }
         }
         if app.ai_check.cards.len() > SHOWN {
             let more = (app.ai_check.cards.len() - SHOWN).to_string();
             Text::new(i18n::fmt(tl!("{count} more after these."), &[("count", &more)])).shade(Shade::Muted).show(ui);
         }
     });
+    // A click on a card outside its buttons goes to its words, as Show does.
+    if pressed.is_none()
+        && ui.input(|i| i.pointer.primary_clicked())
+        && let Some(at) = ui.input(|i| i.pointer.interact_pos())
+        && ui.clip_rect().contains(at)
+        && ui.ctx().layer_id_at(at) == Some(ui.layer_id())
+        && let Some((id, _)) = boxes.iter().find(|(_, shown)| shown.contains(at))
+    {
+        pressed = Some((*id, Pressed::Show));
+    }
     if !injected && (new.address.is_some() || new.model.is_some()) {
         app.ui.models.connect(new);
         app.ai_check.message = None;
@@ -150,10 +174,19 @@ fn show_card(card: &super::Card, ui: &mut Ui) -> Option<Pressed> {
     let mut pressed = None;
     let fix = &card.fix;
     let (before, after) = fix.para.around(&fix.quote, AROUND);
-    Text::new(fix.kind.clone()).role(TypeRole::Label).show(ui);
     let new = if fix.fix.is_empty() { tl!("(remove)").to_string() } else { fix.fix.clone() };
-    Text::styled(vec![Span::new(before), Span::new(fix.quote.clone()).strikethrough(), Span::new(" "), Span::new(new).strong(), Span::new(after)])
-        .show(ui);
+    // The old words in red and struck through, the new ones in green and bold.
+    let tokens = std::sync::Arc::clone(&Env::of(ui).tokens);
+    let (color, size) = (&tokens.color, tokens.typography.body.size);
+    let run = |text: String, ink| DocRun::new(text, FontRef::proportional(), size, DataColor::new(rgba_color(ink)));
+    Text::spans(&[
+        run(before, color.text.normal),
+        run(fix.quote.clone(), color.status.bad.fg).strikethrough(),
+        run(" ".into(), color.text.normal),
+        run(new, color.status.good.fg).bold(),
+        run(after, color.text.normal),
+    ])
+    .show(ui);
     if !fix.why.is_empty() {
         Text::new(fix.why.clone()).shade(Shade::Muted).show(ui);
     }
@@ -178,6 +211,19 @@ fn show_card(card: &super::Card, ui: &mut Ui) -> Option<Pressed> {
     pressed
 }
 
+/// Says where the text goes, when that isn't this computer.
+fn sent_to(address: &str, ui: &mut Ui) {
+    if stays_here(address) {
+        return;
+    }
+    let text = if in_the_clear(address) {
+        tl!("Your text is sent unencrypted to {address}, which isn't this computer.")
+    } else {
+        tl!("Your text is sent to {address}, which isn't this computer.")
+    };
+    Notice::new(Tone::Warn, i18n::fmt(text, &[("address", address)])).show(ui);
+}
+
 /// What the person changed in [`connection`].
 #[derive(Default)]
 pub(crate) struct Connected {
@@ -189,9 +235,20 @@ pub(crate) struct Connected {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn connection(state: &mut AiCheck, models: &Models, ui: &mut Ui, injected: bool) -> Connected {
     let mut new = Connected::default();
+    // The check goes on with the server it started with, so there is nothing to change until it ends.
+    if let Some(running) = &state.check {
+        Text::new(i18n::fmt(tl!("A check is running with {address}. Stop it to change the server."), &[("address", &running.address)])).show(ui);
+        return new;
+    }
     let looking = matches!(state.search, Search::Looking(_));
+    let mut look = false;
+    if let Some(lost) = state.listing.lost() {
+        *lost = false;
+        look = !looking;
+    }
     Row::new().show(ui, |ui, _| {
-        if Button::new(tl!("Find")).tooltip(tl!("Look for AI model servers running on this computer")).enabled(!looking).show(ui).clicked() {
+        look |= Button::new(tl!("Find")).tooltip(tl!("Look for AI model servers running on this computer")).enabled(!looking).show(ui).clicked();
+        if look {
             state.search = match super::servers::search(Some(ui.ctx().clone())) {
                 Ok(found) => Search::Looking(found),
                 Err(e) => {
@@ -222,6 +279,13 @@ pub(crate) fn connection(state: &mut AiCheck, models: &Models, ui: &mut Ui, inje
     if !stays_here(&models.address) {
         Notice::new(Tone::Warn, tl!("This address isn't on this computer: the text you check is sent there, and the service may charge you."))
             .show(ui);
+        if in_the_clear(&models.address) {
+            Notice::new(
+                Tone::Warn,
+                tl!("It isn't encrypted on the way: others on the network could read it. Use an https address if the server has one."),
+            )
+            .show(ui);
+        }
     }
     new.model = picker(state, models, ui);
     let has_key = matches!(&state.listing, Listing::Known(listed) if listed.has_key);

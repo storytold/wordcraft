@@ -372,7 +372,6 @@ impl WordApp {
         }
         updates_ui::tick(self, ctx);
         crate::language_packs::tick(self);
-        crate::ai_check::tick(self);
         // PDFs and prints show a page reference or a REF to a missing bookmark in the
         // interface's language, as Word prints them in its own.
         wordcraft_engine::set_bookmark_error(i18n::tr(lang, "Error! Bookmark not defined."));
@@ -438,7 +437,7 @@ impl WordApp {
     }
 
     /// A window's own work, with its state in place: print feedback for its document, Zotero,
-    /// Read Aloud, its file dialog, AutoSave of its document. Runs in [`WordApp::logic`] for the
+    /// Read Aloud, the AI Grammar Checker, its file dialog, AutoSave of its document. Runs in [`WordApp::logic`] for the
     /// active window and, with native windows, as each window draws.
     pub(crate) fn window_work(&mut self, ctx: &egui::Context) {
         if crate::keys::mod_shift_v_key_pressed(ctx) {
@@ -453,6 +452,7 @@ impl WordApp {
         }
         zotero::poll(self, ctx);
         read_aloud::poll(self, ctx);
+        crate::ai_check::tick(self);
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
         self.poll_open_with();

@@ -270,7 +270,12 @@ impl WordApp {
             // The File keytips fire it (one badge per page); without an entry it shows its id as its label.
             defs.push(CommandDef::new(CommandRef::new("ui.backstage"), tl!("File"), Scope::app()));
             for (id, label) in GATED_UI_COMMANDS {
-                defs.push(CommandDef::new(CommandRef::new(*id), tl!(*label), Scope::app()));
+                // Without parameters the checker only reports its state; a shortcut does what the button does.
+                let command = match *id {
+                    "ui.aiCheck" => CommandRef::with_params(*id, json!({"pane": true})),
+                    id => CommandRef::new(id),
+                };
+                defs.push(CommandDef::new(command, tl!(*label), Scope::app()));
             }
             for (id, feature, path) in unimplemented_catalog_commands(&registry) {
                 if seen.insert(id) {

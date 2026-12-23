@@ -106,8 +106,8 @@ pub use dialogs::dialogs_ribbon;
 pub use dialogs::dialogs_smart_art;
 pub use file_dialogs::open_filters;
 
-pub mod agents;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 mod ai_check;
 mod announce;
 mod app;
