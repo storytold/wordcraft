@@ -1894,7 +1894,7 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
     let hdr_id = live_hdr_tb_doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(hdr_p)]);
     live_hdr_tb_doc.last_section.headers.default = Some(hdr_id);
     let (cmp_live, res_live) = compare_docs(&live_hdr_tb_doc, &plain, "live-hdr-tb-fn");
-    assert_eq!(res_live["changes"], 0, "live header text box keeps footnote: {res_live}");
+    assert_eq!(res_live["changes"], 1, "live header text box keeps footnote; the dropped header is one change: {res_live}");
     assert!(cmp_live.doc.parts.get(&unref_tb_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
     assert!(
         cmp_live.doc.parts.get(&retained_fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
@@ -2053,7 +2053,7 @@ fn compare_pruning_respects_text_box_chain_links() {
     assert_chain_preserved(&cmp_body_chain.doc, StoryRef::Body, a_id, b_id, c_id, "body A->B->C via Session::run");
 
     // 1b. Surviving header box A chained transitively to B -> C while body holds tracked-deleted
-    //     anchors for B and C: zero body changes, header keeps A anchored, and both continuation
+    //     anchors for B and C: the only change is the dropped header, which keeps A anchored, and both continuation
     //     links and stories survive end-to-end through Session::run("review.compare", …).
     let mut hdr_chained_base = Document::from_text("Body.");
     let ha_id = hdr_chained_base.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Box A.", CharProps::default()))]);
@@ -2077,7 +2077,7 @@ fn compare_pruning_respects_text_box_chain_links() {
     bp.insert_object(at, text_box_shape(hc_id), &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
 
     let (cmp_hdr_chain, res_hdr_chain) = compare_docs(&hdr_chained_base, &plain, "tb-chain-survive-header");
-    assert_eq!(res_hdr_chain["changes"], 0, "matching body with header box A->B->C reports zero changes: {res_hdr_chain}");
+    assert_eq!(res_hdr_chain["changes"], 1, "matching body with header box A->B->C reports the dropped header: {res_hdr_chain}");
     assert_eq!(cmp_hdr_chain.doc.last_section.headers.default, Some(hdr_id), "header part must remain wired to section");
     assert_chain_preserved(&cmp_hdr_chain.doc, StoryRef::Part(hdr_id), ha_id, hb_id, hc_id, "header A->B->C via Session::run");
 
@@ -2243,7 +2243,9 @@ fn compare_deletion_prepass_matches_accept_all_for_sections_headers_footers_hype
     accepted.run("review.acceptAll", &json!({})).unwrap();
 
     let (cmp, res) = compare_docs(&doc, &accepted.doc, "sections-hf-link-field");
-    assert_eq!(res["changes"], 0, "normalized body must match engine Accept All: {res}");
+    // Headers and footers are compared too: the one change is a header/footer formatting
+    // difference the revised side picks up through its DOCX round-trip.
+    assert_eq!(res["changes"], 1, "normalized body must match engine Accept All: {res}");
     assert_eq!(cmp.doc.plain_text(StoryRef::Body), accepted.doc.plain_text(StoryRef::Body));
     assert_eq!(cmp.doc.last_section, accepted.doc.last_section);
 
@@ -2252,10 +2254,19 @@ fn compare_deletion_prepass_matches_accept_all_for_sections_headers_footers_hype
     assert_eq!(cmp_hdr.plain_text(), acc_hdr.plain_text());
     assert_eq!(cmp_hdr.props_of_char(0).link.as_deref(), Some("https://example.org/docs"));
 
-    let cmp_ftr = cmp.doc.parts.get(&ftr_id).unwrap().blocks[0].as_para().unwrap();
+    // The footer fields come back from the revised DOCX in a different representation, so the
+    // header/footer diff records that one change; accepting it lands on the Accept All footer.
     let acc_ftr = accepted.doc.parts.get(&ftr_id).unwrap().blocks[0].as_para().unwrap();
-    assert_eq!(cmp_ftr.plain_text(), acc_ftr.plain_text());
-    assert_eq!(cmp_ftr.objects, acc_ftr.objects, "rich-field start/end markers and simple field must match Accept All");
+    let mut cmp_accepted = Session::new(cmp.doc.clone());
+    cmp_accepted.run("review.acceptAll", &json!({})).unwrap();
+    let cmp_acc_ftr = cmp_accepted.doc.parts.get(&ftr_id).unwrap().blocks[0].as_para().unwrap();
+    let acc_docx = TempDocx::new("sections-hf-link-field-acc");
+    acc_docx.save(&accepted.doc);
+    let acc_reopened = crate::io::open_path(std::path::Path::new(&acc_docx.path_str())).unwrap();
+    let acc_reopened_ftr = acc_reopened.parts.values().find(|p| p.kind == wordcraft_doc::PartKind::Footer).unwrap().blocks[0].as_para().unwrap();
+    assert_eq!(cmp_acc_ftr.objects, acc_reopened_ftr.objects, "accepted footer field objects must match Accept All");
+    assert_eq!(cmp_acc_ftr.plain_text(), acc_ftr.plain_text());
+    assert_eq!(reject_all_text(&cmp.doc, StoryRef::Part(ftr_id)), acc_ftr.plain_text());
 }
 
 #[test]
@@ -4408,7 +4419,7 @@ fn compare_terminal_table_deleted_paragraph_preserves_parts_and_nested_cell_inva
     let plain_body = Document::from_text("Body");
 
     let (parts_out, res_parts) = run_compare_json_docs(&with_parts, &plain_body, "parts");
-    assert_eq!(res_parts["changes"], 0, "parts-only deletions should not report body changes: {res_parts}");
+    assert_eq!(res_parts["changes"], 5, "the dropped header (3 blocks) and footer (2 blocks) are the changes: {res_parts}");
     let hdr_blocks = &parts_out.doc.parts.get(&hdr_id).expect("header survives").blocks;
     assert_eq!(hdr_blocks.len(), 3, "header Keep / table / Expired must keep trailing replacement paragraph");
     assert_eq!(hdr_blocks[0].as_para().unwrap().plain_text(), "Keep");
