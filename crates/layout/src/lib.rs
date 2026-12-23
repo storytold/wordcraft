@@ -65,6 +65,7 @@ mod notes;
 mod page;
 mod pass;
 mod placed;
+mod resume;
 mod strict;
 mod substituted;
 mod table_flow;
@@ -94,6 +95,7 @@ use notes::{MAX_NOTE_PASSES, footnote_pages};
 #[cfg(test)]
 use notes::{NOTE_SEP, note_numbers};
 use page::item_bottom;
+#[cfg(test)]
 use pass::layout_pass;
 pub use pass::now_ms;
 pub use pass::share_base_on;
@@ -243,6 +245,10 @@ pub struct LayoutOptions {
     /// "Error! Bookmark not defined." in its interface language. `None` is the English text,
     /// [`fields::BOOKMARK_NOT_DEFINED`].
     pub bookmark_error: Option<Arc<str>>,
+    /// Lay out again only from the page before the first block edited since the last layout
+    /// with the same cache, when nothing else changed (see `resume`). The pages are the same as
+    /// a full layout's.
+    pub incremental: bool,
 }
 
 /// The word being typed ([`LayoutOptions::typing_word`]): the paragraph by its revision
@@ -373,9 +379,23 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
     // sections also use their first drawn section (bounded).
     let mut chain_pages = Arc::new(textbox::ChainPages::default());
     let mut chain_passes = 0;
+    let mut first = true;
     let mut l = loop {
         let found = (&note_pages, marks.as_ref(), &chain_pages);
-        match layout_pass(doc, cache, opts, found, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
+        let mut run = resume::Run::new(if first && opts.incremental && !per_page { resume::plan(doc, cache, opts) } else { None });
+        if !first || per_page {
+            run.turn_off();
+        }
+        let repeat = (&totals, passes < MAX_TOTAL_PASSES);
+        let pass = pass::layout_pass_with(doc, cache, opts, found, repeat, (&early, rewraps < MAX_REWRAP_PASSES), run);
+        // Only a layout done in one pass can be resumed.
+        let pending = cache.pending.take();
+        cache.resume = match &pass {
+            Pass::Done(_) if first => pending.map(Arc::new),
+            _ => None,
+        };
+        first = false;
+        match pass {
             Pass::Again(t) => {
                 totals = t;
                 passes += 1;
@@ -422,7 +442,30 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
         }
     };
     l.ms = now_ms() - t0;
+    if VERIFY_INCREMENTAL.load(std::sync::atomic::Ordering::Relaxed) && cache.resume.as_ref().is_some_and(|r| r.resumed()) {
+        let full = layout(doc, &mut LayoutCache::new(), &LayoutOptions { incremental: false, ..opts.clone() });
+        VERIFIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if format!("{:?}", l.pages) != format!("{:?}", full.pages) {
+            DIFFERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     l
+}
+
+static VERIFY_INCREMENTAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VERIFIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DIFFERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Check every incremental layout ([`LayoutOptions::incremental`]) against a full one. For
+/// tests: it makes each layout cost two. [`incremental_checks`] counts the results.
+pub fn verify_incremental(on: bool) {
+    VERIFY_INCREMENTAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many incremental layouts [`verify_incremental`] has checked, and how many of them had
+/// pages different from a full layout's.
+pub fn incremental_checks() -> (usize, usize) {
+    (VERIFIED.load(std::sync::atomic::Ordering::Relaxed), DIFFERED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
