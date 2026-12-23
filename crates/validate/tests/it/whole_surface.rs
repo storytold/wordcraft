@@ -667,3 +667,70 @@ fn core_properties_check_is_not_silently_suppressed_by_document_owner_gates() {
         assert!(r.coverage_notes.iter().any(|n| n.contains("document checks require")), "{r:?}");
     });
 }
+
+#[test]
+fn f8_combined_main_ambiguity_and_mixed_profile_case_collision_is_zip_order_independent() {
+    let bad = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05.1234567890Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+
+    // Astra F8 construction: _rels/.rels has two Transitional officeDocument targets (one absent)
+    // plus core-properties; case-colliding _RELS/.RELS has one Strict officeDocument target plus
+    // core-properties. Both ZIP orders must produce identical reports.
+    let mut mixed_combined = core_properties_doc(bad, false, false);
+    let root_rels = String::from_utf8(mixed_combined.get("_rels/.rels").to_vec()).unwrap().replace(
+        "</Relationships>",
+        r#"<Relationship Id="rMain2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="other.xml"/></Relationships>"#,
+    );
+    mixed_combined.set("_rels/.rels", root_rels);
+    mixed_combined.set(
+        "_RELS/.RELS",
+        rels_xml(&format!(
+            concat!(
+                r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"<Relationship Id="rCore1" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            ),
+            REL_CORE_PROPS = REL_CORE_PROPS,
+        )),
+    );
+    both_orders(mixed_combined, |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "REL-DANGLING"), "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument")), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("ambiguous")), "{r:?}");
+    });
+
+    // Non-mixed variant: _rels/.rels has two Transitional officeDocument targets and _RELS/.RELS
+    // has one Transitional target. Both ZIP orders must agree too.
+    let mut same_profile_combined = core_properties_doc(bad, false, false);
+    let root_rels = String::from_utf8(same_profile_combined.get("_rels/.rels").to_vec()).unwrap().replace(
+        "</Relationships>",
+        r#"<Relationship Id="rMain2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="other.xml"/></Relationships>"#,
+    );
+    same_profile_combined.set("_rels/.rels", root_rels);
+    same_profile_combined.set(
+        "_RELS/.RELS",
+        rels_xml(&format!(
+            concat!(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"<Relationship Id="rCore1" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            ),
+            REL_CORE_PROPS = REL_CORE_PROPS,
+        )),
+    );
+    both_orders(same_profile_combined, |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "REL-DANGLING"), "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument")), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("ambiguous")), "{r:?}");
+    });
+}

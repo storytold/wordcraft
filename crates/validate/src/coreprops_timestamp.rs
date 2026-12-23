@@ -46,7 +46,7 @@ pub(crate) enum RefuseReason {
     Timezone,
     /// Measured nested child element inside `dcterms:modified` (`[G83-85]`).
     NestedChild,
-    /// Measured over-length (`>256` bytes) text value inside `dcterms:modified` (`[G82, G86]`).
+    /// Measured over-length text value inside `dcterms:modified` (`[G82]` 300 digits, `[G86]` canonical UTC + 260 trailing digits).
     Overlong,
 }
 
@@ -92,6 +92,22 @@ pub(crate) fn classify_timestamp(kind: CoreTimestampKind, raw: &str) -> Timestam
         CoreTimestampKind::Modified => classify_modified(raw),
         CoreTimestampKind::Created => classify_created(raw),
     }
+}
+
+/// Whether a capture-truncated `dcterms:modified` value matches one of the two measured
+/// over-length refusal shapes using only bounded streaming facts:
+/// - `[G82]`: 300 ASCII digits (`[0-9]{300}`).
+/// - `[G86]`: canonical UTC prefix (`YYYY-MM-DDTHH:MM:SSZ`) followed by 260 trailing ASCII digits (280 bytes total).
+///
+/// Any other truncated value falls outside the measured envelope and must abstain with `Incomplete` coverage.
+pub(crate) fn is_measured_overlong_modified(prefix: &str, byte_len: usize, overflow_all_ascii_digits: bool) -> bool {
+    if !overflow_all_ascii_digits {
+        return false;
+    }
+    if byte_len == 300 && is_ascii_digits(prefix.as_bytes()) {
+        return true;
+    }
+    byte_len == 280 && prefix.get(..20).is_some_and(is_canonical_utc) && prefix.as_bytes().get(20..).is_some_and(is_ascii_digits)
 }
 
 /// Ordered disjoint matchers for the `dcterms:modified` measured table.
@@ -177,7 +193,7 @@ fn is_measured_whitespace_utc(raw: &str) -> bool {
     if raw.strip_prefix('\t').is_some_and(is_canonical_utc) || raw.strip_suffix('\t').is_some_and(is_canonical_utc) {
         return true;
     }
-    if is_tab_separator_utc(raw) {
+    if is_tab_after_t_utc(raw) {
         return true;
     }
     if raw.strip_prefix('\n').is_some_and(is_canonical_utc) {
@@ -186,9 +202,10 @@ fn is_measured_whitespace_utc(raw: &str) -> bool {
     raw.strip_prefix('\n').and_then(|s| s.strip_suffix('\n')).is_some_and(|s| is_canonical_utc(s.trim_start_matches(' ')))
 }
 
-fn is_tab_separator_utc(raw: &str) -> bool {
+/// `[B31]` (`F31-tab-between.docx`): embedded TAB immediately after `T` (`YYYY-MM-DDT\tHH:MM:SSZ`, 21 bytes).
+fn is_tab_after_t_utc(raw: &str) -> bool {
     let b = raw.as_bytes();
-    b.len() == 20 && b[10] == b'\t' && b[19] == b'Z' && is_valid_date(&b[..10]) && is_valid_time(&b[11..19])
+    b.len() == 21 && b[10] == b'T' && b[11] == b'\t' && b[20] == b'Z' && is_valid_date(&b[..10]) && is_valid_time(&b[12..20])
 }
 
 fn match_modified_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
@@ -396,13 +413,11 @@ fn match_modified_time_only(raw: &str) -> Option<TimestampOutcome> {
 
 fn classify_time_only_tail(tail: &str) -> Option<TimestampOutcome> {
     match tail {
-        "Z" => Some(TimestampOutcome::Open),
+        "Z" | "+02:00" => Some(TimestampOutcome::Open),
         "z" => Some(TimestampOutcome::Refuse(RefuseReason::Timezone)),
         _ if tail.starts_with(',') => classify_comma_fraction_tail(tail),
         _ if tail.starts_with('.') => classify_time_only_dot_fraction(tail),
-        _ => decode_colon_offset(tail.as_bytes())
-            .filter(|&(_, _, _, total)| (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total))
-            .map(|_| TimestampOutcome::Open),
+        _ => None,
     }
 }
 
@@ -478,9 +493,18 @@ fn is_us_week_ordinal_or_epoch(raw: &str) -> bool {
             .is_some_and(|((m, d), y)| is_valid_ymd(y, m, d));
     }
     if b.len() == 10 && b[4] == b'-' && b[5] == b'W' && b[8] == b'-' {
-        return is_valid_year(&b[0..4]) && read_two_digits(&b[6..8]).is_some_and(|w| (1..=53).contains(&w)) && matches!(b[9], b'1'..=b'7');
+        return read_digits_u16(&b[0..4])
+            .filter(|y| (1..=9999).contains(y))
+            .zip(read_two_digits(&b[6..8]))
+            .is_some_and(|(y, w)| (1..=iso_weeks_in_year(y)).contains(&w))
+            && matches!(b[9], b'1'..=b'7');
     }
-    b.len() == 8 && b[4] == b'-' && is_valid_year(&b[0..4]) && read_digits_u16(&b[5..8]).is_some_and(|d| (1..=366).contains(&d))
+    b.len() == 8
+        && b[4] == b'-'
+        && read_digits_u16(&b[0..4])
+            .filter(|y| (1..=9999).contains(y))
+            .zip(read_digits_u16(&b[5..8]))
+            .is_some_and(|(y, d)| (1..=days_in_year(y)).contains(&d))
 }
 
 fn is_wrong_year_width_utc(raw: &str) -> bool {
@@ -698,6 +722,21 @@ fn is_valid_hms(hh: u8, mm: u8, ss: u8) -> bool {
 
 fn is_leap_year(y: u16) -> bool {
     (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
+}
+
+fn days_in_year(y: u16) -> u16 {
+    if is_leap_year(y) { 366 } else { 365 }
+}
+
+/// Proleptic Gregorian weekday of December 31 in year `y` (`0` = Sunday .. `6` = Saturday).
+fn dec31_weekday(y: u16) -> u16 {
+    (y + y / 4 - y / 100 + y / 400) % 7
+}
+
+/// Number of ISO 8601 weeks (`52` or `53`) in Gregorian year `y` (`1..=9999`).
+/// A year has 53 ISO weeks iff Dec 31 is Thursday (`p(y) == 4`) or Jan 1 is Thursday (`p(y - 1) == 3`).
+fn iso_weeks_in_year(y: u16) -> u8 {
+    if dec31_weekday(y) == 4 || dec31_weekday(y - 1) == 3 { 53 } else { 52 }
 }
 
 fn days_in_month(y: u16, m: u8) -> u8 {
@@ -936,6 +975,7 @@ mod tests {
             "2026-12-02T15:04:05.1234+02:00",
             "   ",
             "2026-12-02T15:04:05Z\t",
+            "2026-12-02T\t15:04:05Z",
             "2026-12-02\t15:04:05Z",
             "\n  2026-12-02T15:04:05Z\n",
         ] {
@@ -958,6 +998,14 @@ mod tests {
         assert!(classify_timestamp(CoreTimestampKind::Modified, "15:04:05+02:00") == TimestampOutcome::Open);
         assert!(classify_timestamp(CoreTimestampKind::Modified, "15:04:05.123Z") == TimestampOutcome::Open);
         assert!(classify_timestamp(CoreTimestampKind::Modified, "15:04:05,123Z") == TimestampOutcome::Refuse(RefuseReason::Fraction));
+    }
+
+    #[test]
+    fn f5_time_only_offsets_other_than_probed_plus0200_return_unprobed() {
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "15:04:05+02:00") == TimestampOutcome::Open);
+        for unprobed in ["15:04:05+12:60", "15:04:05-12:00", "15:04:05+02:99", "15:04:05+00:00", "15:04:05-05:00", "15:04:05+13:00"] {
+            assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");
+        }
     }
 
     #[test]

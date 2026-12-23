@@ -3632,14 +3632,19 @@ enum CoreTimestampStructural {
 }
 
 fn classify_coreprop_structure(ts: &scan::CoreTimestamp) -> Option<CoreTimestampStructural> {
+    if ts.unresolved_entity {
+        return Some(CoreTimestampStructural::Abstain("contains an unresolved entity reference"));
+    }
     match ts.kind {
         scan::CoreTimestampKind::Modified => {
             if ts.has_child {
                 Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::NestedChild, "contains a nested child element"))
             } else if ts.truncated {
-                Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::Overlong, "exceeds the 256-byte capture budget"))
-            } else if ts.unresolved_entity {
-                Some(CoreTimestampStructural::Abstain("contains an unresolved entity reference"))
+                if coreprops_timestamp::is_measured_overlong_modified(&ts.value, ts.byte_len, ts.overflow_all_ascii_digits) {
+                    Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::Overlong, "matches a measured over-length shape"))
+                } else {
+                    Some(CoreTimestampStructural::Abstain("exceeds the capture budget"))
+                }
             } else {
                 None
             }
@@ -3649,8 +3654,6 @@ fn classify_coreprop_structure(ts: &scan::CoreTimestamp) -> Option<CoreTimestamp
                 Some(CoreTimestampStructural::Abstain("exceeds the capture budget"))
             } else if ts.has_child {
                 Some(CoreTimestampStructural::Abstain("contains a nested child element"))
-            } else if ts.unresolved_entity {
-                Some(CoreTimestampStructural::Abstain("contains an unresolved entity reference"))
             } else {
                 None
             }
@@ -3663,25 +3666,30 @@ fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], ac
         rules: "COREPROP-TIMESTAMP";
         collections: "-";
         scope: "per-element grading against each carrier's literal measured table";
-        loss: "per-value capture cap; unresolvable entity or nested child";
-        fallback: "emit Observed Error for measured refusal cells including modified nested-child/overlong shapes; abstain and mark Incomplete on unmeasured truncated/nested-child/unresolved-entity shapes without claiming completion";
+        loss: "per-rule finding cap; per-value capture cap; unresolvable entity or nested child";
+        fallback: "abstain and mark Incomplete on unresolved entity references before structural grading; emit Observed Error for measured refusal cells including modified nested-child and G82/G86 overlong shapes, stopping finding construction after the first per-rule overflow while continuing to detect independent coverage loss; abstain and mark Incomplete on any other truncated value or created nested child without claiming completion";
         package_loss: "independent";
     }
 
     let mut any_incomplete = false;
+    let max_emits = acc.limits.findings_per_rule.saturating_add(1);
+    let mut emit_attempts = 0usize;
     for ts in timestamps {
         if let Some(structural) = classify_coreprop_structure(ts) {
             match structural {
                 CoreTimestampStructural::Refuse(reason, detail) => {
-                    let message = format!(
-                        "coreprops/{}/{}: {} value in {} {detail} ({})",
-                        ts.kind.path_segment(),
-                        reason.as_path_segment(),
-                        ts.kind.elem_name(),
-                        part,
-                        reason.summary(),
-                    );
-                    acc.add(&COREPROP_TIMESTAMP, Some(part.to_string()), message);
+                    if emit_attempts < max_emits {
+                        emit_attempts += 1;
+                        let message = format!(
+                            "coreprops/{}/{}: {} value in {} {detail} ({})",
+                            ts.kind.path_segment(),
+                            reason.as_path_segment(),
+                            ts.kind.elem_name(),
+                            part,
+                            reason.summary(),
+                        );
+                        acc.add(&COREPROP_TIMESTAMP, Some(part.to_string()), message);
+                    }
                 }
                 CoreTimestampStructural::Abstain(detail) => {
                     if !any_incomplete {
@@ -3696,7 +3704,10 @@ fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], ac
             }
             continue;
         }
-        if let coreprops_timestamp::TimestampOutcome::Refuse(reason) = coreprops_timestamp::classify_timestamp(ts.kind, &ts.value) {
+        if emit_attempts < max_emits
+            && let coreprops_timestamp::TimestampOutcome::Refuse(reason) = coreprops_timestamp::classify_timestamp(ts.kind, &ts.value)
+        {
+            emit_attempts += 1;
             let message = format!(
                 "coreprops/{}/{}: {} value {:?} in {} ({})",
                 ts.kind.path_segment(),
@@ -3721,8 +3732,8 @@ fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a p
         rules: "-";
         collections: "field.collapsed_names*2,field.entries*1,field.rels*2";
         scope: "package-level core-properties relationship selection from _rels/.rels only";
-        loss: "duplicate, case-colliding, malformed, or unreadable _rels/.rels; incomplete package relationships; competing or case-colliding targets; duplicated or unexamined archive entries";
-        fallback: "Ambiguous on competing targets or case-colliding _rels/.rels or target entries; Unknown on duplicate, malformed, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
+        loss: "duplicate, case-colliding, malformed, or unreadable _rels/.rels; incomplete package relationships; unrecognized TargetMode; competing or case-colliding targets; duplicated or unexamined archive entries";
+        fallback: "Ambiguous on competing targets or case-colliding _rels/.rels or target entries; Unknown on duplicate, malformed, unavailable, or incomplete _rels/.rels, unrecognized TargetMode, or duplicated target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
         package_loss: "independent";
     }
 
@@ -3740,9 +3751,18 @@ fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a p
         return Resolution::Ambiguous("case-colliding _rels/.rels entries compete");
     }
     let mut target: Option<&str> = None;
+    let mut invalid_target_mode = false;
     for r in &rp.rels {
-        if r.external || !package::is_core_properties_relationship(&r.kind) {
+        if !package::is_core_properties_relationship(&r.kind) {
             continue;
+        }
+        match r.target_mode {
+            package::TargetMode::External => continue,
+            package::TargetMode::Invalid => {
+                invalid_target_mode = true;
+                continue;
+            }
+            package::TargetMode::Internal => {}
         }
         if let Some(t) = r.target_abs.as_deref() {
             if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
@@ -3750,6 +3770,9 @@ fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a p
             }
             target = Some(t);
         }
+    }
+    if invalid_target_mode {
+        return Resolution::Unknown("core-properties relationship has an unrecognized TargetMode");
     }
     if discovery_unavailable(pkg, Some("")) || xml.part_malformed(&rp.name) || !xml.part_syntax_complete(&rp.name) || !rp.inventory_complete {
         return Resolution::Unknown("package relationships were malformed or not fully examined");

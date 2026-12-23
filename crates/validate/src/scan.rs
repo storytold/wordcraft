@@ -6426,10 +6426,28 @@ pub(crate) struct CoreTimestamp {
     pub value: String,
     /// True if the element's text content exceeded [`CORE_TIMESTAMP_VALUE_CAP`] bytes.
     pub truncated: bool,
+    /// Total UTF-8 byte length of direct text content (saturating).
+    pub byte_len: usize,
+    /// True iff every direct text byte omitted past [`CORE_TIMESTAMP_VALUE_CAP`] was an ASCII digit.
+    pub overflow_all_ascii_digits: bool,
     /// True if the element contained a nested child element (`Start` or `Empty`).
     pub has_child: bool,
     /// True if the element contained an unresolvable general entity reference.
     pub unresolved_entity: bool,
+}
+
+impl CoreTimestamp {
+    fn new(kind: CoreTimestampKind) -> Self {
+        Self {
+            kind,
+            value: String::new(),
+            truncated: false,
+            byte_len: 0,
+            overflow_all_ascii_digits: true,
+            has_child: false,
+            unresolved_entity: false,
+        }
+    }
 }
 
 /// Streaming state for [`parse_coreprops_timestamps`].
@@ -6468,7 +6486,7 @@ impl CorePropsWalk {
                     && self.in_root
                     && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
                 {
-                    self.active = Some(CoreTimestamp { kind, value: String::new(), truncated: false, has_child: false, unresolved_entity: false });
+                    self.active = Some(CoreTimestamp::new(kind));
                 }
             }
         }
@@ -6506,10 +6524,7 @@ impl CorePropsWalk {
                     && self.in_root
                     && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
                 {
-                    return Some((
-                        true,
-                        Some(CoreTimestamp { kind, value: String::new(), truncated: false, has_child: false, unresolved_entity: false }),
-                    ));
+                    return Some((true, Some(CoreTimestamp::new(kind))));
                 }
             }
         }
@@ -6792,7 +6807,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         collections: "parser.parse_coreprops_timestamps*1,type.Vec*4";
         scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
         loss: "source unavailable or malformed; XML event/depth/namespace budget; element count cap; per-value capture cap";
-        fallback: "retain completed prefix elements on budget loss; return per-value truncation flag so caller grades truncated modified with no nested child as overlong (Observed Error, complete; truncation alone does not reduce modified coverage), grades modified with a nested child as an observed nested-child error (nested child takes precedence over overlong), and abstains/marks Incomplete on truncated created";
+        fallback: "retain completed prefix elements on budget loss; return per-value truncation and bounded overflow-shape facts so caller abstains/marks Incomplete on unresolved entities first, grades modified with a nested child as an observed nested-child error, grades truncated modified matching a measured overlong shape (G82 300 digits / G86 canonical UTC + 260 digits) as an observed overlong error, and abstains/marks Incomplete on any other truncated value";
         package_loss: "independent";
     }
 
@@ -6847,7 +6862,7 @@ fn append_core_timestamp_bytes(active: &mut Option<CoreTimestamp>, child_depth: 
         && child_depth == 0
     {
         let chunk = std::str::from_utf8(raw).ok()?;
-        append_bounded_str(&mut ts.value, &mut ts.truncated, chunk, CORE_TIMESTAMP_VALUE_CAP);
+        append_bounded_timestamp(ts, chunk);
     }
     Some(())
 }
@@ -6862,17 +6877,17 @@ fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: us
             }
             if let Some(ts) = active.as_mut().filter(|_| child_depth == 0) {
                 let mut tmp = [0u8; 4];
-                append_bounded_str(&mut ts.value, &mut ts.truncated, ch.encode_utf8(&mut tmp), CORE_TIMESTAMP_VALUE_CAP);
+                append_bounded_timestamp(ts, ch.encode_utf8(&mut tmp));
             }
         }
         Ok(None) => {
             if let Some(ts) = active.as_mut().filter(|_| child_depth == 0) {
                 match e.as_ref() {
-                    b"lt" => append_bounded_str(&mut ts.value, &mut ts.truncated, "<", CORE_TIMESTAMP_VALUE_CAP),
-                    b"gt" => append_bounded_str(&mut ts.value, &mut ts.truncated, ">", CORE_TIMESTAMP_VALUE_CAP),
-                    b"amp" => append_bounded_str(&mut ts.value, &mut ts.truncated, "&", CORE_TIMESTAMP_VALUE_CAP),
-                    b"quot" => append_bounded_str(&mut ts.value, &mut ts.truncated, "\"", CORE_TIMESTAMP_VALUE_CAP),
-                    b"apos" => append_bounded_str(&mut ts.value, &mut ts.truncated, "'", CORE_TIMESTAMP_VALUE_CAP),
+                    b"lt" => append_bounded_timestamp(ts, "<"),
+                    b"gt" => append_bounded_timestamp(ts, ">"),
+                    b"amp" => append_bounded_timestamp(ts, "&"),
+                    b"quot" => append_bounded_timestamp(ts, "\""),
+                    b"apos" => append_bounded_timestamp(ts, "'"),
                     _ => ts.unresolved_entity = true,
                 }
             }
@@ -6901,21 +6916,32 @@ fn core_timestamp_kind(id: &ElemId<'_>, attrs: &[Attribute<'_>], res: &Namespace
     if ns_matches(ns, NS_DCTERMS) && local.as_ref() == b"W3CDTF" { Some(kind) } else { None }
 }
 
-/// Append `chunk` into `dst` without exceeding `cap` bytes or splitting a UTF-8 code point.
-fn append_bounded_str(dst: &mut String, truncated: &mut bool, chunk: &str, cap: usize) {
-    if *truncated {
+/// Append `chunk` into `ts` without exceeding [`CORE_TIMESTAMP_VALUE_CAP`] bytes in `ts.value` or
+/// splitting a UTF-8 code point, while retaining total UTF-8 byte length and whether every byte
+/// omitted past the cap was an ASCII digit.
+fn append_bounded_timestamp(ts: &mut CoreTimestamp, chunk: &str) {
+    ts.byte_len = ts.byte_len.saturating_add(chunk.len());
+    if ts.truncated {
+        if !chunk.as_bytes().iter().all(u8::is_ascii_digit) {
+            ts.overflow_all_ascii_digits = false;
+        }
         return;
     }
-    if dst.len().saturating_add(chunk.len()) <= cap {
-        dst.push_str(chunk);
+    if ts.value.len().saturating_add(chunk.len()) <= CORE_TIMESTAMP_VALUE_CAP {
+        ts.value.push_str(chunk);
         return;
     }
-    *truncated = true;
-    for ch in chunk.chars() {
-        if dst.len().saturating_add(ch.len_utf8()) > cap {
+    ts.truncated = true;
+    let mut split = 0;
+    for (idx, ch) in chunk.char_indices() {
+        if ts.value.len().saturating_add(idx + ch.len_utf8()) > CORE_TIMESTAMP_VALUE_CAP {
             break;
         }
-        dst.push(ch);
+        split = idx + ch.len_utf8();
+    }
+    ts.value.push_str(&chunk[..split]);
+    if !chunk.as_bytes()[split..].iter().all(u8::is_ascii_digit) {
+        ts.overflow_all_ascii_digits = false;
     }
 }
 

@@ -252,6 +252,17 @@ impl RelationKind {
     }
 }
 
+/// Explicit or defaulted `TargetMode` on an OPC `<Relationship>` element (ECMA-376 Part 2 §9.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetMode {
+    /// Omitted `TargetMode` or explicit `TargetMode="Internal"`.
+    Internal,
+    /// Explicit `TargetMode="External"` (case-insensitive).
+    External,
+    /// Present `TargetMode` attribute with an unrecognized or empty value.
+    Invalid,
+}
+
 /// One relationship.
 pub(crate) struct Rel {
     pub id: crate::scan::RelId,
@@ -263,6 +274,7 @@ pub(crate) struct Rel {
     /// `None` for external targets. Matched against stored entry names, which are never decoded.
     pub target_spelled: Option<String>,
     pub external: bool,
+    pub target_mode: TargetMode,
 }
 
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
@@ -406,7 +418,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -572,7 +584,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // supporting or story part with an unconventional name still has its checks run (H5). The
     // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
     // role.
-    let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let package_rels = rels
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"))
+        .find(|r| r.incomplete)
+        .or_else(|| rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels")));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated
         && !unknown_unreadable
@@ -591,7 +607,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     acc.ran("PKG-NO-MAIN");
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
-    let main_ambiguous = package_rels_collapsed || competing_targets(package_rels, is_office_document_relationship);
+    let main_ambiguous = package_rels_collapsed
+        || competing_targets(rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")), is_office_document_relationship);
     let main_loss = match (package_rels_collapsed, main_ambiguous) {
         (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
         (false, true) => Some(
@@ -603,13 +620,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.note(note.to_string());
         acc.set_incomplete();
     }
-    let main = package_rels
-        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
+    let main = rels
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"))
+        .flat_map(|rp| rp.rels.iter())
+        .find(|r| !r.external && is_office_document_relationship(&r.kind))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
     if matches!(main, Resolution::Absent) {
-        acc.add(&crate::PKG_NO_MAIN, None, no_main_message(package_rels));
+        acc.add(&crate::PKG_NO_MAIN, None, no_main_message(&rels));
     }
     let main_name = match &main {
         Resolution::One(name) => Some(name.as_str()),
@@ -668,7 +688,7 @@ fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambig
 /// Whether official relationships for one singleton role name distinct internal target parts.
 /// Normalized paths identify parts case-insensitively; repeated edges to one part are harmless.
 /// Missing or unreadable targets still compete, independently of their own package/XML findings.
-fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> bool {
+fn competing_targets<'a>(rps: impl IntoIterator<Item = &'a RelsPart>, matches: impl Fn(&str) -> bool) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.rels*1";
@@ -678,17 +698,18 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
         package_loss: "independent";
     }
 
-    let Some(rp) = rp else { return false };
     let mut target: Option<&str> = None;
-    for r in &rp.rels {
-        if r.external || !matches(&r.kind) {
-            continue;
-        }
-        if let Some(t) = r.target_abs.as_deref() {
-            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
-                return true;
+    for rp in rps {
+        for r in &rp.rels {
+            if r.external || !matches(&r.kind) {
+                continue;
             }
-            target = Some(t);
+            if let Some(t) = r.target_abs.as_deref() {
+                if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+                    return true;
+                }
+                target = Some(t);
+            }
         }
     }
     false
@@ -876,7 +897,8 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
             {
                 alt_chunk_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
-            let xml_role = is_xml_relationship_kind(&r.kind) || (is_package_rels && !r.external && is_core_properties_relationship(&r.kind));
+            let xml_role = is_xml_relationship_kind(&r.kind)
+                || (is_package_rels && r.target_mode == TargetMode::Internal && is_core_properties_relationship(&r.kind));
             if xml_role && let Some(t) = &r.target_abs {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
@@ -928,7 +950,7 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
 }
 
 /// Format an explanatory error message when the package lacks a valid main document part.
-fn no_main_message(package_rels: Option<&RelsPart>) -> String {
+fn no_main_message(rels: &[RelsPart]) -> String {
     observation_contract! {
         rules: "-";
         collections: "field.rels*1";
@@ -938,10 +960,11 @@ fn no_main_message(package_rels: Option<&RelsPart>) -> String {
         package_loss: "independent";
     }
 
-    let Some(rp) = package_rels else {
+    let mut package_rels = rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(first) = package_rels.next() else {
         return "the package has no _rels/.rels part, so it has no main document part".to_string();
     };
-    match rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)) {
+    match std::iter::once(first).chain(package_rels).flat_map(|rp| rp.rels.iter()).find(|r| !r.external && is_office_document_relationship(&r.kind)) {
         None => "the package's _rels/.rels has no officeDocument relationship".to_string(),
         Some(r) => format!("the officeDocument relationship targets {}, which is not in the package", r.target_abs.as_deref().unwrap_or("")),
     }
@@ -2818,12 +2841,17 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let target_mode = match attr_plain(e, b"TargetMode").as_deref() {
+        None | Some("Internal") => TargetMode::Internal,
+        Some(m) if m.eq_ignore_ascii_case("External") => TargetMode::External,
+        Some(_) => TargetMode::Invalid,
+    };
+    let external = target_mode == TargetMode::External;
     let (target_abs, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
         Some((abs, spelled)) => (Some(abs), Some(spelled)),
         None => (None, None),
     };
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external }, complete))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external, target_mode }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -3094,6 +3122,7 @@ mod tests {
             target_abs: Some(target_abs),
             target_spelled: Some(target_spelled),
             external: false,
+            target_mode: TargetMode::Internal,
         };
         let mut rels =
             vec![RelsPart { name: "word/_rels/document.xml.rels".to_string(), rels: vec![rel], incomplete: false, inventory_complete: true }];

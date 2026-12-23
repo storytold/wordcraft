@@ -688,15 +688,25 @@ and unit-qualified coordinate measures are preserved.
 
 - **Anchored archival provenance (`reubgr/word-oracles`):** Branch
   `archive/8425-boundary-artifacts`, commit `f6bdbf7830ea7b0eaa342f45c94ef349976625f5`, directory
-  `measurements/8425-boundary-probes/` (`PROVENANCE.md` is the record of record: 150 artifacts
-  byte-verified 150/150 against the VM originals — 131 `.docx` fixtures, `CONTROL.docx`, and 19
-  `verdicts2-run*.jsonl` files across 2026-12-04 → 2026-12-09, plus `RESULTS.md`–`RESULTS6.md`
-  and 9 `manifest*.json`). Harness: stock probe v2, `word-com-probe2.ps1`, committed in
-  `reubgr/word-oracles` at `windows/word-com-probe2.ps1` (SHA-256
-  `00cf21d18e8640a3bb08616227da7365e882b5bbc2a21d07c87442d9e2a541c6`). Eight byte-identical
-  calibration fixtures (`30-coreprop-timestamp-control.docx` and
-  `31-coreprop-modified-frac10-z.docx` through `37-coreprop-created-frac9.docx`) are committed in
-  `crates/validate/corpus/calibration/` and anchored in `corpus/evidence.json` (`build: null`).
+  `measurements/8425-boundary-probes/` (`PROVENANCE.md` is the record of record). The surviving
+  replayable archive contains 150 binary/log artifacts byte-verified 150/150 against the VM
+  originals: **131 `.docx` files** (including the 8 `CONTROL.docx` sentinel copies) and **19
+  `verdicts2-run*.jsonl` files** covering the 2026-12-04 boundary/top-up campaigns and the
+  2026-12-08/09 `RESULTS4`–`RESULTS6` campaigns, plus 6 campaign summaries (`RESULTS.md`–`RESULTS6.md`)
+  and 9 `manifest*.json` files. **Replayable artifacts vs summary evidence:** the four 2026-12-08
+  logs listed in `RESULTS2.md` and `RESULTS3.md` (`verdicts2-run-20261208-005832.jsonl`,
+  `verdicts2-run-20261208-010707.jsonl`, `verdicts2-run-20261208-082555.jsonl`, and
+  `verdicts2-run-20261208-083345.jsonl`) and their `.docx` fixture trees are absent from the
+  archive (so `[T]`, `[A]`, `RESULTS2`, and `RESULTS3` survive as campaign summaries only; the
+  150/150 figure covers the surviving archived `.docx` and `.jsonl` files). Harness: stock probe
+  v2, `word-com-probe2.ps1`, committed in `reubgr/word-oracles` at `windows/word-com-probe2.ps1`
+  (SHA-256 `00cf21d18e8640a3bb08616227da7365e882b5bbc2a21d07c87442d9e2a541c6`). Calibration corpus
+  committed in `crates/validate/corpus/calibration/`: **seven anchored defect fixtures**
+  (`31-coreprop-modified-frac10-z.docx` through `37-coreprop-created-frac9.docx`, each
+  byte-identical to the replayable archive and anchored in `corpus/evidence.json` with
+  `build: null`) **plus one clean control fixture** (`30-coreprop-timestamp-control.docx`,
+  byte-identical to `fixtures/control-canon.docx`, documented in `MANIFEST.md` and
+  `ATTRIBUTION.md`, not an eighth anchor in `evidence.json`).
   **Standing provenance caveats (from `PROVENANCE.md`):** (1) most `RESULTS` files do not log an
   inline harness hash or a Word build string (`build` is recorded as `null` in `evidence.json`;
   the manifests are PARTIAL under the 2026-12-11 provenance rule); (2) the 2026-12-12 retro-audit
@@ -707,24 +717,27 @@ and unit-qualified coordinate measures are preserved.
   boundary, top-up, `RESULTS2`, `RESULTS3`, `RESULTS4`, `RESULTS5`, and `RESULTS6` campaigns was
   confirmed in a second independent fresh Word session with zero flips). No Mac or
   Word-for-the-web baseline is cited here.
-- **Measurement campaigns:**
-  - `[T]` Law trial: 61 fixtures on `dcterms:modified` (16 OPEN, 45 REFUSE).
-  - `[A]` Tranche A finish sweep (43 fixtures, including `[A §6]` 14-form `dcterms:created` suite).
-  - `[B]` Boundary campaign (fixtures B1–B39, including `[B3]`, `[B10-control]`, `[B25]`, `[B27–39]`).
+- **Measurement campaigns** (distinguishing replayable archived `.docx`/`.jsonl` artifacts from
+  summary-only campaign records):
+  - `[T]` Law trial *(summary evidence only)*: 61 fixtures on `dcterms:modified` (16 OPEN, 45 REFUSE).
+  - `[A]` Tranche A finish sweep *(summary evidence only)* (43 fixtures, including `[A §6]` 14-form `dcterms:created` suite).
+  - `[B]` Boundary campaign *(replayable in archive)* (fixtures B1–B39, including `[B3]`, `[B10-control]`, `[B25]`, `[B27–39]`).
   - `[T+]` Positive-offset top-up; `[N]` Negative-offset top-up; `[F]` Fraction-residual (`R1–R5`);
     `[M]` Offset-minutes batch; `[Top-up 2026-12-04]` Fraction-offset and no-timezone top-up
-    (two fresh Word sessions; supersedes the earlier positive-offset summary cell).
-  - `[G]` / `RESULTS2` generalized-cells campaign (2026-12-08, two independent fresh Word
-    sessions, 89 fixtures = `[CTRL]` canonical control + 88 cells `G01–G18`, `G20–G89`: 3 OPEN,
-    85 REFUSE, zero flips): confirmed every generalized predicate (`G01–G11`, `G20–G36`,
-    `G45–G46`, `G48–G79`), measured the under-refusal and fraction-cap cells (`G12–G18`,
-    `G37–G44`, `G47`, `G81`, `G88`), bracketed created/time-only opens (`G80`, `G87`, `G89`),
-    and measured the over-length (300 ASCII bytes `G82`, 280 ASCII bytes `G86`) and nested-child
-    (`G83–G85`) structural shapes.
-  - `[H]` / `RESULTS3` round-3 boundary-settling campaign (2026-12-08, two independent fresh
-    Word sessions — all 29 cells + controls in run 1, all 25 refusals + controls re-probed in
-    run 2 with zero flips; run-1 opens `H12` and `H27–H29` were omitted from run 2 — 4 OPEN,
-    25 REFUSE):
+    *(replayable in archive; two fresh Word sessions; supersedes the earlier positive-offset summary cell)*.
+  - `[G]` / `RESULTS2` generalized-cells campaign *(summary evidence only — logs `20261208-005832`
+    and `20261208-010707` and fixture tree are absent from the archive)* (2026-12-08, two
+    independent fresh Word sessions, 89 fixtures = `[CTRL]` canonical control + 88 cells
+    `G01–G18`, `G20–G89`: 3 OPEN, 85 REFUSE, zero flips): confirmed every generalized predicate
+    (`G01–G11`, `G20–G36`, `G45–G46`, `G48–G79`), measured the under-refusal and fraction-cap
+    cells (`G12–G18`, `G37–G44`, `G47`, `G81`, `G88`), bracketed created/time-only opens (`G80`,
+    `G87`, `G89`), and measured the over-length (300 ASCII bytes `G82`, 280 ASCII bytes `G86`) and
+    nested-child (`G83–G85`) structural shapes.
+  - `[H]` / `RESULTS3` round-3 boundary-settling campaign *(summary evidence only — logs
+    `20261208-082555` and `20261208-083345` and fixture tree are absent from the archive)*
+    (2026-12-08, two independent fresh Word sessions — all 29 cells + controls in run 1, all 25
+    refusals + controls re-probed in run 2 with zero flips; run-1 opens `H12` and `H27–H29` were
+    omitted from run 2 — 4 OPEN, 25 REFUSE):
     measured persistence at sampled lengths through 16 digits with no falloff at sampled lengths
     through 16 for `Z` (`H01–H05`), `+02:00` (`H06–H08`), and `-05:00` (`H09–H11`); separated the
     no-timezone fraction cliff at 10 digits (`H12` 9-digit OPEN; `H13–H14` 10 and 16 REFUSE);
@@ -732,21 +745,21 @@ and unit-qualified coordinate measures are preserved.
     fractions at 1, 2, 9 digits (`H19–H21`); measured `dcterms:created` whitespace refusals
     (`H22–H26`, reproducing `G81` in `H26`); and pinned the `dcterms:created` fraction + `Z` cliff
     at exactly 9 digits (`H27–H29` 6–8 digits OPEN).
-  - `RESULTS4` outer-region dot-fraction × colon-offset campaign (2026-12-08, two independent fresh
+  - `RESULTS4` outer-region dot-fraction × colon-offset campaign *(replayable in archive)* (2026-12-08, two independent fresh
     Word sessions, 16 cells `F01–F16` + canonical/sentinel controls, zero flips — 1 OPEN
     clean-carrier control `.1+05:00`, 15 REFUSE): measured refusals on `dcterms:modified` at
     `+24:59` (`+1499`), `+25:00` (`+1500`) across fraction lengths 1, 2, 3, 5, 8 (joining lengths 4
     and 7 from `[A/B, G44]`), `+25:01` (`+1501`), `+25:61` (`+1561`), `+26:39` (`+1599`), `+26:40`
     (`+1600`), `+99:99` (`+6039` = `99×60+99`), and `-25:00` (`-1500`), `-25:01` (`-1501`),
     `-26:39` (`-1599`), `-99:99` (`-6039`).
-  - `RESULTS5` inner contested dot-fraction × colon-offset campaign (2026-12-08, two independent
+  - `RESULTS5` inner contested dot-fraction × colon-offset campaign *(replayable in archive)* (2026-12-08, two independent
     fresh Word sessions, 15 cells + canonical/sentinel controls, zero flips — 1 OPEN clean-carrier
     control `.1+05:00`, 14 REFUSE including `+25:00` refusal control): measured refusals on
     `dcterms:modified` for all 13 contested 1-digit dot-fraction spellings — `+12:61` (`+781`),
     `+13:01` (`+781`), `+13:60` (`+840`), `+13:61` (`+841`), `+14:00` (`+840`), `+14:01` (`+841`),
     `+15:00` (`+900`), and `-12:61` (`-781`), `-13:00` (`-780`), `-13:61` (`-841`), `-14:00`
     (`-840`), `-14:01` (`-841`), `-15:00` (`-900`).
-  - `RESULTS6` window-edge dot-fraction × colon-offset campaign (boundary-probes campaign record
+  - `RESULTS6` window-edge dot-fraction × colon-offset campaign *(replayable in archive)* (boundary-probes campaign record
     `RESULTS6.md`, two fresh Windows-oracle sessions `verdicts2-run1-20261209-edge.jsonl` /
     `verdicts2-run2-20261209-edge.jsonl`, manifest `manifest-edge.json`, 2026-12-08 EST /
     2026-12-09 UTC, 11 rows per session = 9 cells `H01–H09` + canonical and sentinel controls,
@@ -770,9 +783,12 @@ and unit-qualified coordinate measures are preserved.
   candidate (`[B39]`). Package-level core-properties XML classification is likewise scoped to
   `_rels/.rels` only; core-properties selection is independent of ambiguous document/glossary
   owners (`roots_ambiguous`); case-colliding `_rels/.rels` or target entries resolve to
-  `Ambiguous` rather than picking by ZIP order (and `entry_point_profile` aggregates across
-  all case-colliding `_rels/.rels` entries so profile-gate coverage explanations are
-  ZIP-order-independent); malformed `_rels/.rels`, incomplete package relationship inventories
+  `Ambiguous` rather than picking by ZIP order (and package-level `main_ambiguous` and
+  `entry_point_profile` both aggregate across all case-colliding `_rels/.rels` entries so
+  profile-gate and competing-root decisions are ZIP-order-independent); an unrecognized or
+  explicitly empty `TargetMode` on a package core-properties relationship resolves to `Unknown`
+  (withholding the grade and marking `Incomplete`; omitted `TargetMode` and explicit
+  `TargetMode="Internal"` remain usable); malformed `_rels/.rels`, incomplete package relationship inventories
   (`!inventory_complete`, such as a dropped `<Relationship>` missing `Id`), and malformed core
   XML (including `]]>` in character data, misplaced or malformed XML declarations, illegal PIs
   or comments, illegal XML characters/char refs, and malformed/duplicate/unresolved attributes)
@@ -782,13 +798,15 @@ and unit-qualified coordinate measures are preserved.
   `cp:coreProperties` carrying `xsi:type` resolved to `{http://purl.org/dc/terms/}W3CDTF`. Element
   text is read verbatim without trimming or whitespace normalisation. Out-of-scope carriers
   (`cp:lastPrinted`, untyped `dcterms:modified`, non-`W3CDTF` `xsi:type`, `w:date`, `vt:filetime`,
-  `dateUtc`) are skipped silently. On `dcterms:modified`, nested child elements (`[G83–85]`) and
-  values truncated past the scanner's 256-byte capture budget (measured refusing in Word at 300
-  ASCII bytes `[G82]` and 280 ASCII bytes `[G86]`, with no 256-byte Open / 257-byte Refuse Word
-  bracket; the exact 256-byte capture cutoff is code-verified in Rust) emit `Observed`
-  `nested-child` / `overlong` Errors. Unresolved
-  entity references on `dcterms:modified`, and over-length / nested-child / unresolved-entity
-  values on `dcterms:created`, abstain and mark the report `Incomplete` without claiming completion.
+  `dateUtc`) are skipped silently. Unresolved general entity references take precedence for this
+  rule on both carriers (no `nested-child` or `overlong` structural Error is emitted from text
+  that could not be resolved; independent DOCTYPE findings remain separate and completion is
+  withheld). On `dcterms:modified`, nested child elements (`[G83–85]`) and capture-truncated
+  values matching one of the two measured over-length shapes (`[G82]`: 300 ASCII digits; `[G86]`:
+  canonical UTC prefix + 260 trailing ASCII digits, identified from bounded streaming facts) emit
+  `Observed` `nested-child` / `overlong` Errors. Any other value lost to the scanner's 256-byte
+  capture cap on `dcterms:modified`, and any over-length / nested-child / unresolved-entity value
+  on `dcterms:created`, abstains and marks the report `Incomplete` without claiming completion.
 - **Family-Level Measured Predicate Contract — abstention by default:** Every `COREPROP-TIMESTAMP`
   Error finding is `Observed` and is licensed by a family-level lexical or structural predicate
   (not a literal string table, and with no interim gradings, no catch-all lexical fallback, and
@@ -807,17 +825,18 @@ and unit-qualified coordinate measures are preserved.
   total-minute arithmetic disagree —
   abstains until probed; and (4) **validated-slot invariance + honest disclosure** —
   orthogonal already-validated sub-slots vary without Cartesian cross-product fixtures and are
-  explicitly enumerated below alongside length-persistence extrapolations. Structural checks run
-  before lexical grading: on `dcterms:modified`, nested child elements (`[G83–85]`) and values
-  truncated past the scanner's 256-byte capture budget emit `Observed` `nested-child` / `overlong`
-  Errors regardless of text content. For the `overlong` structural shape, Word refusal is measured
-  at 300 ASCII bytes (`[G82]`) and 280 ASCII bytes (`[G86]`) with no 256-byte Open / 257-byte
-  Refuse bracket in Word; the exact 256-byte capture boundary — going from no finding at 128 copies
-  of `U+00E9` (256 UTF-8 bytes) to an `Observed` `overlong` Error when one ASCII byte is appended
-  (257 bytes), or at 130 copies of `U+00E9` (260 bytes) — is verified in Rust against the scanner's
-  capture cap rather than bracketed in Word. For complete (non-nested, `<=256`-byte)
-  values, lexical grading applies only to ASCII input within its carrier's measured predicates;
-  any non-ASCII lexical input or value outside those predicates abstains and emits no finding.
+  explicitly enumerated below alongside length-persistence extrapolations. Unresolved entity
+  references take precedence before structural checks (abstaining and marking `Incomplete`, while
+  keeping independent DOCTYPE findings separate). Structural checks then run before lexical
+  grading: on `dcterms:modified`, nested child elements (`[G83–85]`) and the two measured
+  over-length shapes (`[G82]` 300 ASCII digits and `[G86]` canonical UTC prefix + 260 trailing
+  ASCII digits, identified from bounded streaming facts across the 256-byte capture cap) emit
+  `Observed` `nested-child` / `overlong` Errors. Capture loss alone never creates an `Observed`
+  refusal: any other value exceeding the 256-byte capture cap (such as 257 ASCII bytes or multibyte
+  UTF-8 sequences) abstains with a coverage note and `Incomplete`. For complete (non-nested,
+  `<=256`-byte) values, lexical grading applies only to ASCII input within its carrier's measured
+  predicates; any non-ASCII lexical input or value outside those predicates abstains and emits no
+  finding.
   `COREPROP-TIMESTAMP` is recorded in `checks_run` only when the relationship-selected
   core-properties part was well-formed and completely scanned (excluding namespace-budget loss
   and unevaluated external or internal DOCTYPE subsets, which retain prefix refusals while
@@ -834,7 +853,7 @@ and unit-qualified coordinate measures are preserved.
 | Fractions with negative colon offset | 1, 2, 3 digits at `-05:00` (`<=3` open), plus 1 digit at the `-720`-minute negative window edge `-12:00` | `[F: R1–R3]`, `[A]` (3), `RESULTS6` (`H01`, boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions) |
 | Colon offsets in `[-12:00, +13:00]` | Total offset minutes in `-720..=+780` inclusive; probed support: `+00:00`, `+02:00`, `+03:00`, `+07:00`, `+10:00`, `+13:00`, `-00:00`, `-01:00`, `-05:00`, `-12:00`. Interior hours do not range-check 2-digit minutes: `+02:60`, `+02:99` open | `[T]`, `[A]`, `[T+]`, `[N]` |
 | Compact offset | `+0200` only (other compact spellings are unprobed beyond `+2500` refuse) | `[T]` |
-| Time-only numeric offset & dot fractions | `15:04:05+02:00` (in-range colon offset `[G87]`), `15:04:05.123Z` (`[G89]`), `15:04:05.123456789Z` (`[B30]`) open; time-only does not share the datetime fraction cliff and is tabulated separately | `[B30]`, `[G87]`, `[G89]` |
+| Time-only numeric offset & dot fractions | `15:04:05+02:00` (`+02:00` only `[G87]`; other time-only offsets return `Unprobed` and abstain), `15:04:05.123Z` (`[G89]`), `15:04:05.123456789Z` (`[B30]`) open; time-only does not share the datetime fraction cliff or datetime offset window and is tabulated separately | `[B30]`, `[G87]`, `[G89]` |
 
 ### `dcterms:modified` — measured REFUSES (231 campaign rows: 45 `[T]` + 57 post-trial + 74 `[G]`/`RESULTS2` + 20 `[H]`/`RESULTS3` + 15 `RESULTS4` + 14 `RESULTS5` + 6 `RESULTS6` [boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions]; 227 distinct literal inputs — four cross-campaign exact-string duplicates: `RESULTS2` `G34` repeats `[A]` 2-space newline wrapper, `RESULTS3` `H01` repeats `[B]` 10-digit `Z`, `RESULTS3` `H02` repeats `RESULTS2` `G47` 11-digit `Z`, `RESULTS5` `G15` repeats `RESULTS4` `F05` `2024-01-15T10:30:00.1+25:00`)
 
@@ -846,14 +865,14 @@ than a duplicate.
 | Reason leaf | Measured cells, probed support, and explicit extrapolations | Sources |
 |---|---|---|
 | `empty` | `""` (empty or self-closing element) | `[T]` |
-| `whitespace` | Leading space, trailing space, all-space (`"   "` probed `[T]`; extrapolated to any non-empty ASCII-space-only string); leading TAB (`[B31]`), trailing TAB (`[B32]`), TAB between date and time (`[B33]`); single leading newline (`"\n…"`); newline-wrapped canonical UTC with any ASCII-space indent (`0, 2, 4, 8` spaces probed `[G33–36]`; extrapolated to any non-negative space count) | `[T]`, `[A]`, `[B31–33]`, `[G33–36]` |
-| `lexical` | Literal `"garbage"`, missing seconds (`T15:04Z` / `T23:59Z` `[G53]`), space separator (`[G54]`), lowercase `t` (`[G55]`), basic format (`[G56]`), no-colons time (`[G57]`), slash/dot date separators (`[G58–59]`), 10-digit epoch integer (`1764702245`, `0000000000`, `9999999999` `[G60–61]`), US format (`[G62]`), week date (`[G63]`), ordinal date (`[G64]`), 2-digit and 5-digit years (`[G65–66]`), single-digit month/day/hour/minute fields (`[G67–69]`) | `[T]`, `[B]`, `[G53–69]` |
+| `whitespace` | Leading space, trailing space, all-space (`"   "` probed `[T]`; extrapolated to any non-empty ASCII-space-only string up to 256 bytes); embedded TAB after `T` (`2026-12-02T\t15:04:05Z`, `T` retained, 21 bytes, `[B31]` / `F31-tab-between.docx`), leading TAB (`[B32]` / `F32-tab-leading.docx`), trailing TAB (`[B33]` / `F33-tab-trailing.docx`); single leading newline (`"\n…"`); newline-wrapped canonical UTC with any ASCII-space indent (`0, 2, 4, 8` spaces probed `[G33–36]`; extrapolated to any non-negative space count up to 256 bytes) | `[T]`, `[A]`, `[B31–33]`, `[G33–36]` |
+| `lexical` | Literal `"garbage"`, missing seconds (`T15:04Z` / `T23:59Z` `[G53]`), space separator (`[G54]`), lowercase `t` (`[G55]`), basic format (`[G56]`), no-colons time (`[G57]`), slash/dot date separators (`[G58–59]`), 10-digit epoch integer (`1764702245`, `0000000000`, `9999999999` `[G60–61]`), US format (`[G62]`), year-valid ISO week date (`[G63]`; week `1..=52/53` valid for its year), year-valid ordinal date (`[G64]`; day `1..=365/366` valid for its year), 2-digit and 5-digit years (`[G65–66]`), single-digit month/day/hour/minute fields (`[G67–69]`) | `[T]`, `[B]`, `[G53–69]` |
 | `calendar` | Year `0000` (`[G10–11]`), month `00`/`13` (`[G07–09]`), day `00`/`32` (`[G04–06]`) on datetime; Feb 29 in any non-leap year under the Gregorian leap-year rule on datetime (`1900`, `2023`, `2025`, `2026`, `2100` `[B, G12–14]`) and date-only (`1900`, `2025`, `2026` `[B3, G15–16]`); Feb 30 on datetime (`[T, G02–03]`) and date-only (`[G17]`); Apr 31 on datetime (`[B, G01]`) and date-only (`[G18]`); year-month `0000-MM`, `YYYY-00`, `YYYY-13` (`[B, G50–52]`) | `[T]`, `[B]`, `[B3]`, `[G01–18]`, `[G50–52]` |
 | `time-range` | Hour `24:00:00`, hour `25` (`[G20–21]`), hour `26` (`[G22]`), minute `60` (`[G23]`), second `60` (incl. leap second `23:59:60`, `[G24]`), second `61` (`[G25]`) on canonical UTC datetime; time-only `25:04:05+02:00` (`[B28]`) | `[T]`, `[B]`, `[B28]`, `[G20–25]` |
 | `fraction` | **Dot + `Z`:** `>=9` digits refuse — **measured at 9, 10, 11, 12, 13, 16 digits with no falloff at sampled lengths through 16** (`[T]`, `[B]`, `[G47]`, `[H01–05]`; 14–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + no timezone:** `>=10` digits refuse (separate cliff, one digit later than `Z`) — **measured at 10 and 16 digits with no falloff at sampled lengths through 16** (`[H13–14]`; 11–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + in-range colon offset (`-12:00..=+13:00`):** `>=4` digits refuse — **measured at 4–11 and 16 digits for both `+02:00` and `-05:00` with no falloff at sampled lengths through 16** (`[F: R4–R5]`, `[A]`, `[Top-up 2026-12-04]`, `[G37–40]`, `[H06–11]`), plus 6 digits at `+02:60`/`+02:99` and 4 digits at `+13:00`/`-12:00` (`[G48–49]`; 12–15, `>16` up to the 256-byte cap, and in-range colon offsets `-12:00..=+13:00` across `>=4` digits are explicitly disclosed below). **Comma + `Z`:** refuses at every measured digit count on both carriers — datetime **measured at 1, 2, 3, 4, 9 digits** (`[T]`, `[G26–29]`) and time-only **measured at 1, 2, 3, 9 digits** (`[G88]`, `[H19–21]`; intermediate counts and `>9` up to the 256-byte cap are explicit length-persistence extrapolations). **Trailing dot:** `.Z` (`[T]`). | `[T]`, `[A]`, `[B]`, `[F: R4–R5]`, `[Top-up 2026-12-04]`, `[G26–29]`, `[G37–40]`, `[G47–49]`, `[G88]`, `[H01–11]`, `[H13–14]`, `[H19–21]` |
 | `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; separated bare-datetime out-of-range colon offsets (`+13:01..=+26:39` i.e. `(hh == 13 && mm >= 1) \|\| hh >= 14` with total `<= +1599` min, and `-25:00..=-12:01` i.e. `(hh == 12 && mm >= 1) \|\| hh >= 13` with total `>= -1500` min; probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`; on bare datetimes, unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` abstain); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits with no falloff at sampled lengths through 16** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit length-persistence extrapolations); **dot fraction + out-of-range colon offset:** total-minutes window `[-720, +780]` (computed as `sign × (60·hh + mm)`, maximum magnitude `±6039` at `±99:99`); any colon offset outside `[-720, +780]` refuses across all positive digit counts up to the 256-byte cap. **Edges directly measured and bracketed on the 1-digit branch (`RESULTS6` — boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions — and `RESULTS5`+`RESULTS6` for cross-campaign canonical pairs):** `-720` opens (`.1-12:00`, `RESULTS6`) / `-721` refuses (`.1-12:01`, `.1-11:61`, `RESULTS6`); `-780` refuses across both spellings (`.1-12:60` `RESULTS6` ≡ `.1-13:00` `RESULTS5`, `RESULTS5`+`RESULTS6`); `+780` opens (`.1+13:00`, `.1+12:60`, `RESULTS6`) / `+781` refuses across both spellings (`.1+12:61` `RESULTS6`/`RESULTS5` ≡ `.1+13:01` `RESULTS5`, `RESULTS5`+`RESULTS6`). **Discrete measured refusal totals** (two fresh Word sessions, zero flips): **positive (11 totals):** `+781` (`+12:61` `RESULTS5`+`RESULTS6`, `+13:01` `RESULTS5`), `+840` (`+13:60`, `+14:00`), `+841` (`+13:61`, `+14:01`), `+900` (`+15:00`), `+1499` (`+24:59`), `+1500` (`+25:00` at fraction lengths 1, 2, 3, 4, 5, 7, 8), `+1501` (`+25:01`), `+1561` (`+25:61`), `+1599` (`+26:39`), `+1600` (`+26:40`), `+6039` (`+99:99`); **negative (11 totals):** `-721` (`-12:01`, `-11:61`), `-779` (`-12:59`), `-780` (`-12:60` `RESULTS6`, `-13:00` `RESULTS5`; `RESULTS5`+`RESULTS6`), `-781` (`-12:61`), `-840` (`-14:00`), `-841` (`-13:61`, `-14:01`), `-900` (`-15:00`), `-1500` (`-25:00`), `-1501` (`-25:01`), `-1599` (`-26:39`), `-6039` (`-99:99`) (`[A/B]`, `[G43–44]`, `RESULTS4`, `RESULTS5`, `RESULTS6` [boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions]). **Interpolation gaps** (every unmeasured span of totals between bounding measured refusals, with no opening found at any sampled out-of-window total): positive `+782..=+839`, `+842..=+899`, `+901..=+1498`, `+1502..=+1560`, `+1562..=+1598`, `+1601..=+6038`; negative `-722..=-778`, `-782..=-839`, `-842..=-899`, `-901..=-1499` (with `-1500` `.1-25:00` as measured endpoint), `-1502..=-1598`, `-1600..=-6038` (see item `(6)` below for full details); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]`, `RESULTS4`, `RESULTS5`, `RESULTS6` (boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions) |
 | `nested-child` | Nested child element inside `dcterms:modified` at any text length: 300 digits + `<probe:child/>` (`[G83]`), canonical text + `<probe:child/>` (`[G84]`), `<probe:child/>` only (`[G85]`) | `[G83–85]` |
-| `overlong` | Text value truncated past the scanner's 256-byte capture budget inside `dcterms:modified`: measured refusing in Word at 300 ASCII bytes (`[G82]`) and 280 ASCII bytes (`[G86]`, canonical prefix + 260 trailing digits), with no 256-byte Open / 257-byte Refuse Word bracket; the exact `>256`-byte cutoff (running before lexical grading regardless of ASCII/non-ASCII content) is verified in Rust | `[G82]`, `[G86]` |
+| `overlong` | Measured over-length text shapes inside `dcterms:modified` identified from bounded streaming facts across the 256-byte capture cap: 300 ASCII digits (`[G82]`) and canonical UTC prefix + 260 trailing ASCII digits (`[G86]`, 280 bytes). Capture loss on any other value abstains with `Incomplete` coverage | `[G82]`, `[G86]` |
 
 ### `dcterms:created` — measured rows (35 campaign rows: 15 round-1 + 12 `[G]` + 8 `[H]`; 34 distinct strings; owed mutant-level measurement beyond these)
 
@@ -881,29 +900,32 @@ than a duplicate.
 
 - **Abstention surface (emits no finding):** Complete (non-nested, `<=256`-byte) values landing
   outside the cells above abstain, including: any non-ASCII lexical input (such as Unicode minus
-  `\u{2212}`, non-breaking space `\u{00A0}`, or multibyte UTF-8; structural `nested-child` and
-  `>256`-byte `overlong` checks on `dcterms:modified` still apply before lexical abstention);
+  `\u{2212}`, non-breaking space `\u{00A0}`, or multibyte UTF-8; structural `nested-child` checks
+  on `dcterms:modified` apply only when text is not unresolved);
   unmeasured calendar/clock extrapolations (nonexistent dates or out-of-range fields not
-  enumerated above, such as June 31, month 14, day 33, hour 27, minute 61, second 62, or invalid
-  fields combined with unprobed suffixes); `1..=5`-digit bare no-timezone fractions and malformed
+  enumerated above, such as June 31, month 14, day 33, hour 27, minute 61, second 62, invalid
+  fields combined with unprobed suffixes, or invalid-for-the-year ordinal/ISO-week slots such as
+  `2023-366` and `2023-W53-7`); `1..=5`-digit bare no-timezone fractions and malformed
   dot fractions (bare `.`, `.abcZ`); unmeasured offset spellings (on bare no-fraction datetimes,
   the 78 unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` and colon
   offsets beyond `+26:39` (`+1599` min) or `-25:00` (`-1500` min) except `+99:99`; compact
   offsets other than `+0200`/`+2500`, sign-only, single-digit hours other than `+2:00`, and
   malformed colons); reduced-precision values with unenumerated
-  suffixes; bare `HH:MM:SS` or `25:04:05Z` time-only forms; whitespace shapes beyond each
-  carrier's enumerated rows (on `modified`: CR/LF, trailing-only LF, or whitespace combined with
-  other mutations; on `created`: all-space, trailing TAB, TAB separator, newline-wrapped, CR/LF,
-  or whitespace combined with other mutations); arbitrary unenumerated non-date text other than
-  `"garbage"`; and `dcterms:created` values outside its measured rows above (such as created
-  `1, 2, 4` or `10+` digit fractions, or created fraction+offset combinations). Unresolved
-  general entity references on `dcterms:modified`, and over-length (`>256`-byte) / nested-child
-  / unresolved-entity values on `dcterms:created`, abstain and mark the report `Incomplete`
-  without claiming completion.
+  suffixes; bare `HH:MM:SS`, `25:04:05Z`, or time-only offsets other than `+02:00`; whitespace
+  shapes beyond each carrier's enumerated rows (on `modified`: TAB replacing `T` as in
+  `2026-12-02\t15:04:05Z`, CR/LF, trailing-only LF, or whitespace combined with other mutations;
+  on `created`: all-space, trailing TAB, embedded TAB after `T`, TAB replacing `T`,
+  newline-wrapped, CR/LF, or whitespace combined with other mutations); arbitrary unenumerated
+  non-date text other than `"garbage"`; and `dcterms:created` values outside its measured rows
+  above (such as created `1, 2, 4` or `10+` digit fractions, or created fraction+offset
+  combinations). Unresolved general entity references (taking precedence over structural
+  `nested-child` and `overlong` checks) and unmeasured capture-truncated (`>256`-byte) values on
+  `dcterms:modified`, as well as over-length (`>256`-byte) / nested-child / unresolved-entity
+  values on `dcterms:created`, abstain and mark the report `Incomplete` without claiming completion.
 - **Family-level predicate generalizations and length-persistence extrapolations (all bounded to
-  the scanner's 256-byte capture cap, above which `overlong` is emitted on `dcterms:modified` —
-  measured refusing in Word at 300 ASCII bytes `[G82]` and 280 ASCII bytes `[G86]`, with the exact
-  256-byte cutoff verified in Rust):**
+  the scanner's 256-byte capture cap; above 256 bytes, only the measured `[G82]` 300-digit and
+  `[G86]` canonical-UTC + 260-digit shapes emit `overlong` on `dcterms:modified`, and any other
+  capture-truncated value abstains with `Incomplete` coverage):**
   Under the Family-Level Measured Predicate Contract above, `crates/validate/src/coreprops_timestamp.rs`
   combines two explicitly disclosed forms of generalization beyond literal probe strings:
   - **Validated-slot invariance:**

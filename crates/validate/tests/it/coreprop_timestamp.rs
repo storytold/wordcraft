@@ -1,8 +1,10 @@
 //! Integration tests for `COREPROP-TIMESTAMP` (#8425): literal measured-cell table,
 //! abstention surface, structural boundaries, `xsi:type` handling, and anchored calibration fixtures.
 
-use crate::common::{CT_CORE_PROPS, Doc, REL_CORE_PROPS, rels_xml};
+use crate::common::{CT_CORE_PROPS, Doc, REL_CORE_PROPS, rels_xml, sha256_hex};
+use std::io::{Cursor, Read, Write};
 use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes};
+use zip::write::SimpleFileOptions;
 
 fn validate(doc: &Doc) -> Report {
     validate_bytes(&doc.build())
@@ -266,9 +268,9 @@ const COREPROP_POST_TRIAL_MODIFIED_REFUSES: &[(&str, &str, &str)] = &[
     ("[A/B] date-only + lowercase z", "2026-12-02z", "timezone"),
     ("[B27] year-month + -05:00 tail", "2026-12-05:00", "timezone"),
     // Whitespace (5)
-    ("[B31] leading TAB", "\t2026-12-02T15:04:05Z", "whitespace"),
-    ("[B32] trailing TAB", "2026-12-02T15:04:05Z\t", "whitespace"),
-    ("[B33] TAB separator", "2026-12-02\t15:04:05Z", "whitespace"),
+    ("[B31] embedded TAB after T", "2026-12-02T\t15:04:05Z", "whitespace"),
+    ("[B32] leading TAB", "\t2026-12-02T15:04:05Z", "whitespace"),
+    ("[B33] trailing TAB", "2026-12-02T15:04:05Z\t", "whitespace"),
     ("[A] newline-wrapped with indent", "\n  2026-12-02T15:04:05Z\n", "whitespace"),
     ("[A] single leading newline", "\n2026-12-02T15:04:05Z", "whitespace"),
     // Time-only malformed (2)
@@ -734,6 +736,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "\r\n2026-12-02T15:04:05Z",
         "2026-12-02T15:04:05Z\n",
         "2026-12-02T15:04:05Z\r",
+        "2026-12-02\t15:04:05Z",
         "\u{00A0}2026-12-02T15:04:05Z",
         " 2026-12-02T15:04:05+02:00",
         " 2026-12-02T25:04:05Z",
@@ -763,6 +766,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02T15:04:05.1234+02:00",
         "   ",
         "2026-12-02T15:04:05Z\t",
+        "2026-12-02T\t15:04:05Z",
         "2026-12-02\t15:04:05Z",
         "\n  2026-12-02T15:04:05Z\n",
     ];
@@ -775,13 +779,27 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
 
 #[test]
 fn coreprop_timestamp_truncated_and_structural_shapes_match_measured_boundaries() {
-    for oversized in [" ".repeat(300), "1".repeat(300), format!("2026-12-02T15:04:05Z{}", "x".repeat(300))] {
-        let report = validate(&doc_with_core_xml(&core_xml_with_modified(&oversized)));
+    for measured_overlong in ["1".repeat(300), format!("2026-12-02T15:04:05Z{}", "1".repeat(260))] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(&measured_overlong)));
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
         let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
         assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
         assert!(f.message.starts_with("coreprops/dcterms-modified/overlong:"), "{:?}", f.message);
         assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
+    }
+
+    // Unmeasured values lost to the 256-byte capture cap abstain with Incomplete coverage instead
+    // of manufacturing an Observed overlong refusal from the scanner limit.
+    for unmeasured_oversized in [" ".repeat(300), format!("2026-12-02T15:04:05Z{}", "x".repeat(300))] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(&unmeasured_oversized)));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("capture budget")),
+            "{:?}",
+            report.coverage_notes
+        );
     }
 
     for (label, inner, expected_note) in [
@@ -938,10 +956,14 @@ fn coreprop_timestamp_non_ascii_abstains_without_panicking() {
 
     let overlong_unicode = "\u{00E9}".repeat(130);
     let mod_report = validate(&doc_with_core_xml(&core_xml_with_modified(&overlong_unicode)));
-    assert_eq!(mod_report.verdict, Verdict::Fail, "overlong non-ASCII modified: {mod_report:?}");
-    let f = assert_finding(&mod_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
-    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
-    assert!(f.message.starts_with("coreprops/dcterms-modified/overlong:"), "{:?}", f.message);
+    assert_eq!(mod_report.verdict, Verdict::Incomplete, "overlong non-ASCII modified must abstain: {mod_report:?}");
+    assert!(!has(&mod_report, "COREPROP-TIMESTAMP"), "{:?}", mod_report.findings);
+    assert!(!mod_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{mod_report:?}");
+    assert!(
+        mod_report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("capture budget")),
+        "{:?}",
+        mod_report.coverage_notes
+    );
 
     let cre_report = validate(&doc_with_core_xml(&core_xml_with_created(&overlong_unicode)));
     assert_eq!(cre_report.verdict, Verdict::Incomplete, "overlong non-ASCII created: {cre_report:?}");
@@ -1085,4 +1107,285 @@ fn coreprop_timestamp_anchored_calibration_fixtures() {
         assert!(f.message.starts_with(expected_prefix), "{name}: expected prefix {expected_prefix:?}, got {:?}", f.message);
         assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{name}: {report:?}");
     }
+}
+
+/// Rewrite one named member inside a raw `.docx` ZIP archive while preserving all other members.
+fn rewrite_zip_member(archive_bytes: &[u8], target_name: &str, mut transform: impl FnMut(Vec<u8>) -> Vec<u8>) -> Vec<u8> {
+    let mut reader = zip::ZipArchive::new(Cursor::new(archive_bytes)).expect("valid zip");
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut replaced = false;
+    for i in 0..reader.len() {
+        let mut file = reader.by_index(i).expect("zip entry");
+        let name = file.name().to_string();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).expect("read entry");
+        if name == target_name {
+            buf = transform(buf);
+            replaced = true;
+        }
+        writer.start_file(&name, opts).expect("start file");
+        writer.write_all(&buf).expect("write file");
+    }
+    assert!(replaced, "member {target_name} not found in archive");
+    writer.finish().expect("finish zip").into_inner()
+}
+
+#[test]
+fn f2_archived_f31_tab_after_t_refuses_and_t_removed_abstains() {
+    let f31_bytes = include_bytes!("../fixtures/F31-tab-between.docx");
+    assert_eq!(
+        sha256_hex(f31_bytes),
+        "eb7fb1a59660c6cae410a32a92706a8f639beedfdaa8380e6074ba1228b8a9be",
+        "archived F31 bytes must match word-oracles commit f6bdbf7830ea7b0eaa342f45c94ef349976625f5"
+    );
+
+    let report = validate_bytes(f31_bytes);
+    assert_eq!(report.verdict, Verdict::Fail, "archived F31 must fail: {report:?}");
+    assert_eq!(report.findings.len(), 1, "archived F31 isolated finding: {:?}", report.findings);
+    let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
+    assert!(f.message.starts_with("coreprops/dcterms-modified/whitespace:"), "{:?}", f.message);
+    assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
+
+    // Removing the T yields `2026-12-02\t15:04:05Z` (20 bytes), which is unprobed and must abstain.
+    let t_removed = rewrite_zip_member(f31_bytes, "docProps/core.xml", |bytes| {
+        let xml = String::from_utf8(bytes).expect("utf-8 core.xml");
+        assert!(xml.contains("2026-12-02T\t15:04:05Z"), "expected archived F31 text with T retained");
+        xml.replace("2026-12-02T\t15:04:05Z", "2026-12-02\t15:04:05Z").into_bytes()
+    });
+    let removed_report = validate_bytes(&t_removed);
+    assert_eq!(removed_report.verdict, Verdict::Pass, "unprobed T-removed TAB must abstain: {removed_report:?}");
+    assert!(!has(&removed_report, "COREPROP-TIMESTAMP"), "{:?}", removed_report.findings);
+    assert!(removed_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{removed_report:?}");
+
+    // Created carrier has not been probed with embedded TAB after T and must abstain.
+    let created_tab_after_t = validate(&doc_with_core_xml(&core_xml_with_created("2026-12-02T\t15:04:05Z")));
+    assert_eq!(created_tab_after_t.verdict, Verdict::Pass, "{created_tab_after_t:?}");
+    assert!(!has(&created_tab_after_t, "COREPROP-TIMESTAMP"), "{:?}", created_tab_after_t.findings);
+}
+
+#[test]
+fn f3_capture_loss_alone_abstains_with_incomplete_coverage() {
+    // 256 UTF-8 bytes of U+00E9 (128 copies) and 256 ASCII 'x' are complete unprobed values -> Pass.
+    for within_cap in ["\u{00E9}".repeat(128), "x".repeat(256)] {
+        assert_eq!(within_cap.len(), 256);
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(&within_cap)));
+        assert_eq!(report.verdict, Verdict::Pass, "len=256 unprobed: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{:?}", report.findings);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
+    }
+
+    // Crossing the 256-byte capture cap on anything outside measured G82 (300 digits) / G86
+    // (canonical UTC + 260 digits) must abstain with Incomplete coverage, never an Observed Error.
+    let unmeasured_lost = [
+        ("128xU+00E9 + x (257B)", format!("{}x", "\u{00E9}".repeat(128))),
+        ("130xU+00E9 (260B)", "\u{00E9}".repeat(130)),
+        ("257x'x'", "x".repeat(257)),
+        ("300 spaces", " ".repeat(300)),
+        ("canonical + 300x'x'", format!("2026-12-02T15:04:05Z{}", "x".repeat(300))),
+        ("257 digits", "1".repeat(257)),
+        ("299 digits", "1".repeat(299)),
+        ("301 digits", "1".repeat(301)),
+        ("canonical + 259 digits", format!("2026-12-02T15:04:05Z{}", "1".repeat(259))),
+        ("canonical + 261 digits", format!("2026-12-02T15:04:05Z{}", "1".repeat(261))),
+        ("300B non-ASCII straddling cap", format!("{}\u{00E9}{}", "1".repeat(255), "1".repeat(43))),
+        ("280B non-ASCII straddling cap", format!("2026-12-02T15:04:05Z{}\u{00E9}{}", "1".repeat(235), "1".repeat(23))),
+    ];
+    for (label, value) in unmeasured_lost {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(&value)));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("capture budget")),
+            "{label}: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    // Supported long measured shapes (G82: 300 digits; G86: canonical UTC + 260 digits) still fail
+    // as Observed overlong with the check complete.
+    for (label, value) in [
+        ("G82 300 digits", "1".repeat(300)),
+        ("G86 canonical + 260 digits", format!("2026-12-02T15:04:05Z{}", "1".repeat(260))),
+        ("G86 leap canonical + 260 digits", format!("2024-02-29T00:00:00Z{}", "9".repeat(260))),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(&value)));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/overlong:"), "{label}: {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+    }
+}
+
+#[test]
+fn f4_invalid_year_dependent_ordinal_and_iso_week_abstain() {
+    for invalid_slot in
+        ["2023-366", "2026-366", "1900-366", "2100-366", "2023-000", "2023-W53-7", "2024-W53-7", "2027-W53-1", "2000-W53-1", "2023-W00-1"]
+    {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(invalid_slot)));
+        assert_eq!(report.verdict, Verdict::Pass, "invalid slot {invalid_slot}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "invalid slot {invalid_slot}: {:?}", report.findings);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "invalid slot {invalid_slot}");
+    }
+
+    for valid_slot in ["2024-366", "2000-366", "2023-365", "2026-W53-7", "2020-W53-7", "2004-W53-7", "2027-W01-1"] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(valid_slot)));
+        assert_eq!(report.verdict, Verdict::Fail, "valid slot {valid_slot}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "valid slot {valid_slot}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/lexical:"), "valid slot {valid_slot}: {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "valid slot {valid_slot}");
+    }
+}
+
+#[test]
+fn f6_unresolved_entity_takes_precedence_over_structural_errors() {
+    let make_doctype_core = |modified_inner: &str| {
+        format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "dcterms:W3CDTF">]>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            modified_inner
+        )
+    };
+
+    for (label, inner) in [
+        ("entity alone", "&t;".to_string()),
+        ("entity + nested child", "&t;<dc:title/>".to_string()),
+        ("nested child + entity", "<dc:title/>&t;".to_string()),
+        ("entity + 257 digits", format!("&t;{}", "1".repeat(257))),
+        ("entity + 300 digits", format!("&t;{}", "1".repeat(300))),
+        ("300 digits + entity", format!("{}&t;", "1".repeat(300))),
+    ] {
+        let report = validate(&doc_with_core_xml(&make_doctype_core(&inner)));
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: must not emit structural COREPROP-TIMESTAMP: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: must withhold checks_run: {report:?}");
+        assert!(has(&report, "XML-DOCTYPE"), "{label}: independent DOCTYPE finding must remain: {:?}", report.findings);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unresolved entity")),
+            "{label}: {:?}",
+            report.coverage_notes
+        );
+    }
+}
+
+#[test]
+fn f7_unrecognized_target_mode_withholds_coreprop_timestamp_grade() {
+    let f31 = include_bytes!("../../corpus/calibration/31-coreprop-modified-frac10-z.docx");
+
+    let with_mode = |mode_attr: &str| {
+        rewrite_zip_member(f31, "_rels/.rels", |bytes| {
+            let xml = String::from_utf8(bytes).expect("utf-8 _rels/.rels");
+            let needle = r#"Target="docProps/core.xml""#;
+            assert!(xml.contains(needle), "expected core relationship in fixture 31 _rels/.rels: {xml}");
+            xml.replace(needle, &format!(r#"{needle}{mode_attr}"#)).into_bytes()
+        })
+    };
+
+    // Unrecognized or explicitly empty TargetMode must withhold COREPROP-TIMESTAMP with Incomplete.
+    for (label, attr) in [
+        ("TargetMode=Unknown", r#" TargetMode="Unknown""#),
+        ("TargetMode=empty", r#" TargetMode="""#),
+        ("TargetMode=lowercase internal", r#" TargetMode="internal""#),
+    ] {
+        let report = validate_bytes(&with_mode(attr));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("TargetMode")),
+            "{label}: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    // Explicit TargetMode="Internal" and omitted mode remain usable and grade Observed Error.
+    for (label, attr) in [("omitted TargetMode", ""), ("TargetMode=Internal", r#" TargetMode="Internal""#)] {
+        let report = validate_bytes(&with_mode(attr));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+    }
+
+    // Explicit TargetMode="External" is not an internal core-properties target.
+    let ext_report = validate_bytes(&with_mode(r#" TargetMode="External""#));
+    assert_eq!(ext_report.verdict, Verdict::Pass, "TargetMode=External: {ext_report:?}");
+    assert!(!has(&ext_report, "COREPROP-TIMESTAMP"), "{:?}", ext_report.findings);
+    assert!(!ext_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{ext_report:?}");
+
+    // Non-XML-typed target with TargetMode="Unknown" must not be XML-classified as core-properties.
+    let mut opaque = Doc::minimal();
+    opaque.add_with_override("docProps/core.bin", "application/octet-stream", b"not xml <<<".to_vec());
+    let root_rels = rels_xml(&format!(
+        concat!(
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.bin" TargetMode="Unknown"/>"#,
+        ),
+        REL_CORE_PROPS = REL_CORE_PROPS,
+    ));
+    opaque.set("_rels/.rels", root_rels);
+    let opaque_report = validate(&opaque);
+    assert_eq!(opaque_report.verdict, Verdict::Incomplete, "{opaque_report:?}");
+    assert!(!has(&opaque_report, "XML-MALFORMED"), "{:?}", opaque_report.findings);
+    assert!(!has(&opaque_report, "COREPROP-TIMESTAMP"), "{:?}", opaque_report.findings);
+    assert!(!opaque_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{opaque_report:?}");
+}
+
+#[test]
+fn f9_overflow_notes_once_and_preserves_independent_coverage_loss() {
+    let build_siblings = |count: usize, trailing: &str| {
+        format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"{}{}</cp:coreProperties>"#,
+            ),
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF"/>"#.repeat(count),
+            trailing,
+        )
+    };
+
+    // 5,003 self-closing typed modified siblings -> 5,000 findings and exactly 1 overflow note.
+    let r_5003 = validate(&doc_with_core_xml(&build_siblings(5_003, "")));
+    assert_eq!(r_5003.verdict, Verdict::Fail);
+    assert_eq!(r_5003.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 5_000);
+    assert_eq!(
+        r_5003.coverage_notes.iter().filter(|n| n.contains("more than 5000 COREPROP-TIMESTAMP findings")).count(),
+        1,
+        "expected exactly one overflow note, got {:?}",
+        r_5003.coverage_notes
+    );
+    assert!(!r_5003.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
+
+    // 15,000 self-closing modified siblings followed by an unchecked 300-digit created value:
+    // overflow note appears once, note budget is NOT exhausted, and the unchecked created explanation survives.
+    let trailing_created = format!(r#"<dcterms:created xsi:type="dcterms:W3CDTF">{}</dcterms:created>"#, "1".repeat(300));
+    let r_15000 = validate(&doc_with_core_xml(&build_siblings(15_000, &trailing_created)));
+    assert_eq!(r_15000.verdict, Verdict::Fail);
+    assert_eq!(r_15000.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 5_000);
+    assert_eq!(
+        r_15000.coverage_notes.iter().filter(|n| n.contains("more than 5000 COREPROP-TIMESTAMP findings")).count(),
+        1,
+        "expected exactly one overflow note, got {} notes",
+        r_15000.coverage_notes.len()
+    );
+    assert!(
+        r_15000.coverage_notes.iter().any(|n| n.contains("dcterms:created") && n.contains("capture budget")),
+        "explanation for unchecked created value must survive: {:?}",
+        r_15000.coverage_notes
+    );
+    assert!(!r_15000.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
+    assert!(!r_15000.checks_run.contains(&"COREPROP-TIMESTAMP"));
 }
