@@ -229,6 +229,9 @@ impl<'a> TableMouse<'a> {
     /// A press went down at `start.origin` on part `index` of `page` with `mods` held: a selection area selects, an
     /// insert button inserts, a handle waits.
     fn press(&mut self, cx: &mut Cx<'_, Self>, start: PressStart, mods: Mods, page: usize, index: u64) {
+        // The press would take the keyboard from the page at the end of the pass, so the page asks for it here (#10118).
+        // Not `Sense::KEEP_FOCUS`: a size typed in the ribbon would then go in after the press changed the selection.
+        self.app.canvas.focus_page(&cx.response.ctx);
         let Some(placed) = self.pages.iter().find(|placed| placed.page == page).cloned() else { return };
         let (x, y) = page_point(&placed, start.origin);
         let reach = reach_on(self.pages, page);

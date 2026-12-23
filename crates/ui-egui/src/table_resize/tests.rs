@@ -5,18 +5,20 @@ use crate::test_harness::AppFrames as _;
 
 pub(crate) type H = egui_kittest::Harness<'static, WordApp>;
 
-/// The whole window with a 2×3 table whose first cell's text is selected.
+/// The whole window with a 2×3 table whose first cell's text is selected, and a clipboard that a test can read.
 pub(crate) fn table_window() -> H {
     table_window_stepping(0.25)
 }
 
 /// The same, each step `dt` seconds apart (short enough for a double-click: 1/60).
 pub(crate) fn table_window_stepping(dt: f32) -> H {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
     a.run("text.insert", json!({"text": "Product"})).unwrap();
     a.run("select.text", json!({"text": "Product"})).unwrap();
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(dt).build_ui_state(
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).with_step_dt(dt).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -329,6 +331,22 @@ fn a_ctrl_drag_shares_the_change_among_the_columns_right_of_it() {
     assert!((a1.w - (a.w + 30.0)).abs() < 1.0, "{a:?} → {a1:?}");
     assert!((b1.w - (b.w - 15.0)).abs() < 1.0 && (c1.w - (c.w - 15.0)).abs() < 1.0, "{b1:?} {c1:?}");
     assert!((c1.right() - c.right()).abs() < 1.0, "the table keeps its width");
+}
+
+/// #10118: a drag of a column border leaves the keyboard on the page, so what is typed next goes on in the text.
+#[test]
+fn typing_goes_on_after_a_column_border_drag() {
+    let mut h = table_window();
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    drag(&mut h, start, end);
+    assert!(cell(&mut h, 0, 0).w > a.w, "the column is wider");
+    h.event(egui::Event::Text("s".into()));
+    h.app_frame();
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(text.split('\t').next(), Some("Products"));
 }
 
 /// The table's left edge, under the resize arrow just outside it, drags the table in; the

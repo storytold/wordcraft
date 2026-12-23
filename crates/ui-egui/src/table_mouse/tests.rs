@@ -19,6 +19,14 @@ fn click(h: &mut H, at: Pos2) {
     steps(h, 2);
 }
 
+/// Puts the keyboard in a font size box: the ribbon's, or the mini toolbar's while text is selected.
+fn focus_font_size(h: &mut H) {
+    use egui_kittest::kittest::Queryable as _;
+    h.query_all_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").next().expect("a font size box").focus();
+    h.app_frame();
+    assert!(!h.state().canvas.focused(&h.ctx), "the box has the keyboard");
+}
+
 /// Above a column the pointer is the drawn selection arrow; a click selects the column's
 /// cells (no undo step), and a click in a cell's text still places the caret.
 #[test]
@@ -267,6 +275,46 @@ fn a_double_click_by_a_cells_edge_selects_its_row() {
     button(&h, at, false);
     steps(&mut h, 2);
     assert_eq!(h.state().session.cell_range().map(|r| (r.rows, r.cols)), Some(((1, 1), (0, 2))), "a double-click its row");
+}
+
+/// A size typed in a font size box, without Enter, goes to the text that was selected then, not to the row that the
+/// next click selects.
+#[test]
+fn a_typed_size_goes_to_the_selected_text_not_to_the_row_clicked_next() {
+    let mut h = table_window();
+    focus_font_size(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("14".into()));
+    h.app_frame();
+    let b = cell(&mut h, 1, 0);
+    let beside = screen(&mut h, b.x - 10.0, b.y + b.h / 2.0);
+    click(&mut h, beside);
+    assert_eq!(h.state().session.cell_range().map(|r| r.rows), Some((1, 1)), "the click selects the second row");
+    let table = h.state().session.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let size = |row: usize| table.rows[row].cells[0].blocks[0].as_para().unwrap().props_at(0).size;
+    assert_eq!((size(0), size(1)), (Some(14.0), None), "the sizes in the first and the second row");
+}
+
+/// #10118: a click on the move handle leaves the keyboard on the page, or moves it there from a font size box, so Copy
+/// takes the table that the click selected and not what was copied before.
+#[test]
+fn copy_takes_the_table_that_the_move_handle_selected() {
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    let mut h = table_window();
+    let clipboard = ClipboardHandle::of(&h.ctx);
+    let a = cell(&mut h, 0, 0);
+    let handle = screen(&mut h, a.x - 6.0, a.y - 6.0);
+    let copied = [false, true].map(|from_a_box| {
+        clipboard.put(&[ClipItem::Text("copied before".into())]);
+        if from_a_box {
+            focus_font_size(&mut h);
+        }
+        click(&mut h, handle);
+        h.event(egui::Event::Copy);
+        h.app_frame();
+        clipboard.read_text().unwrap().unwrap_or_default()
+    });
+    assert_eq!(copied, ["Product\t\t\n\t\t"; 2], "with the keyboard on the page before the click, and in a font size box");
 }
 
 /// Dragging the move handle: the move arrows over it, nothing changes while dragging, then
