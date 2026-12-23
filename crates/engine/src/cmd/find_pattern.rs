@@ -15,6 +15,8 @@ use regex::escape;
 pub const PARA_MARK: char = '\r';
 /// The mark of a paragraph that ends a section (`^b`), in the searched text only.
 pub const SECT_MARK: char = '\u{1D}';
+/// The Hebrew maqaf joins two words into one, though the regex `\b` sees a boundary beside it.
+pub const MAQAF: char = '\u{05BE}';
 /// Longest Find what text, in characters.
 pub const MAX_PATTERN: usize = 1024;
 /// Largest count in `{n,m}`.
@@ -44,6 +46,10 @@ pub struct Opts {
 pub struct Compiled {
     pub pattern: String,
     pub case_insensitive: bool,
+    /// A match must start a word, so none may follow a [`MAQAF`].
+    pub word_start: bool,
+    /// A match must end a word, so none may precede a [`MAQAF`].
+    pub word_end: bool,
     /// The pattern can match a paragraph mark, so the search must read across paragraphs.
     pub spans_paras: bool,
 }
@@ -154,21 +160,16 @@ pub fn compile(query: &str, o: &Opts) -> Result<Compiled, String> {
         special(query, o)
     };
     let wrap = |p: String| format!("(?:{p})");
-    let pat = if o.wildcards && !o.regex {
-        pat
-    } else if o.whole_word {
-        format!(r"\b{}\b", wrap(pat))
-    } else {
-        match (o.prefix, o.suffix) {
-            (true, true) => format!(r"\b{}\b", wrap(pat)),
-            (true, false) => format!(r"\b{}", wrap(pat)),
-            (false, true) => format!(r"{}\b", wrap(pat)),
-            (false, false) => pat,
-        }
+    let (word_start, word_end) = if o.wildcards && !o.regex { (false, false) } else { (o.whole_word || o.prefix, o.whole_word || o.suffix) };
+    let pat = match (word_start, word_end) {
+        (true, true) => format!(r"\b{}\b", wrap(pat)),
+        (true, false) => format!(r"\b{}", wrap(pat)),
+        (false, true) => format!(r"{}\b", wrap(pat)),
+        (false, false) => pat,
     };
     // Word's wildcard search always matches case.
     let case_insensitive = !o.match_case && (!o.wildcards || o.regex);
-    Ok(Compiled { pattern: pat, case_insensitive, spans_paras: spans })
+    Ok(Compiled { pattern: pat, case_insensitive, word_start, word_end, spans_paras: spans })
 }
 
 /// Normal search: literal text with `^` codes, optionally skipping punctuation and white space.

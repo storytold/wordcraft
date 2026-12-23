@@ -723,6 +723,17 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
             loop {
                 re.search_captures(&input, &mut caps);
                 let Some(m) = caps.get_match() else { break };
+                let joined = (c.word_start && hay.get(..m.start()).is_some_and(|t| t.ends_with(find_pattern::MAQAF)))
+                    || (c.word_end && hay.get(m.end()..).is_some_and(|t| t.starts_with(find_pattern::MAQAF)));
+                if joined && !m.is_empty() {
+                    // Part of a longer word. A match may still overlap this one, so retry one character on.
+                    let retry = m.start() + hay.get(m.start()..).and_then(|t| t.chars().next()).map_or(1, char::len_utf8);
+                    if retry > input.end() {
+                        break;
+                    }
+                    input.set_start(retry);
+                    continue;
+                }
                 // Step past an empty match so the search moves on.
                 let next = if m.is_empty() {
                     hay.get(m.end()..).and_then(|t| t.chars().next()).map_or(m.end() + 1, |c| m.end() + c.len_utf8())

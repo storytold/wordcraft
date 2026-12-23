@@ -1,0 +1,22 @@
+use super::*;
+
+/// #11813: a maqaf joins two words, so a whole-word search leaves each half alone.
+#[test]
+fn whole_word_does_not_match_half_of_a_maqaf_joined_word() {
+    let mut s = s();
+    let original = "אב אב־גד גד־אב אב-אב";
+    run(&mut s, "document.setText", json!({"text": original}));
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "אב", "with": "X", "wholeWord": true}))["replaced"], 3);
+    assert_eq!(text(&s), "X אב־גד גד־אב X-X");
+
+    // The joined word as a whole is still found, and so is a match overlapping a rejected one.
+    run(&mut s, "document.setText", json!({"text": original}));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "אב־גד", "wholeWord": true}))["count"], 1);
+    run(&mut s, "document.setText", json!({"text": "גד־אב אב אב"}));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "אב אב", "wholeWord": true}))["count"], 1);
+
+    // Match prefix and suffix ask for the same word edges.
+    run(&mut s, "document.setText", json!({"text": original}));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "גד", "wholeWord": false, "matchPrefix": true}))["count"], 1);
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "גד", "matchPrefix": false, "matchSuffix": true}))["count"], 1);
+}
