@@ -2305,18 +2305,30 @@ fn para_room(row: &RowLayout, it: &Placed) -> [f32; 2] {
 /// The line stays there whatever its space before, as in Word: on the next page it would fit no
 /// better. Word draws it as far down as the space says, in the bottom margin or off the paper;
 /// here it ends with the text area, so it is always seen.
+///
+/// Not checked in Word, but our own choice: of nested cells beside each other only a line that then
+/// fits is raised, and the others' text goes on with its space before.
 pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout> {
     let limit = room - row.bottom.clamp(0.0, room.max(0.0));
     // The top of a cell's first line, how far to raise it and the top of the space before it.
     let raise = |c: &CellPart| -> Option<(f32, f32, f32)> {
-        let lines = row.items.get(c.content.clone())?.iter().filter_map(|it| text_lines(it).map(|t| (it, t)));
-        let (it, (para, l0, _, y)) = lines.min_by(|a, b| a.1.3.total_cmp(&b.1.3))?;
         // A cell that doesn't fit runs from its top whatever its alignment.
         let dy = c.align.as_ref().map_or(0.0, |al| al.dy);
-        let over = crate::item_bottom(y - dy, para, l0, l0 + 1)? - limit;
-        let room = if l0 == 0 { para_room(row, it)[0] } else { 0.0 };
-        // One that starts below the page goes on with its space before.
-        (over > 0.01 && room > 0.0 && y - dy - room < limit - 0.01).then_some((y - dy, over.min(room), y - dy - room))
+        // Each line's top, how far below the limit it ends and the space before it.
+        let line = |it: &Placed| {
+            let (para, l0, _, y) = text_lines(it)?;
+            let room = if l0 == 0 { para_room(row, it)[0] } else { 0.0 };
+            Some((y - dy, crate::item_bottom(y - dy, para, l0, l0 + 1)? - limit, room))
+        };
+        let lines = || row.items.get(c.content.clone()).unwrap_or(&[]).iter().filter_map(line);
+        let highest = |a: &(f32, f32, f32), b: &(f32, f32, f32)| a.0.total_cmp(&b.0);
+        let first = lines().min_by(highest).filter(|(_, over, _)| *over > 0.01)?;
+        // Of the first lines in nested cells beside each other, one that then fits. One that doesn't
+        // is left for the next page if it fits higher up.
+        let higher = |(y, over, room): &(f32, f32, f32)| y - room > c.top + 0.01 && over + limit - y <= limit - c.top;
+        let (y, over, room) =
+            lines().filter(|(_, over, room)| *over <= room + 0.01).min_by(highest).or_else(|| Some(first).filter(|line| !higher(line)))?;
+        (room > 0.0).then_some((y, over.min(room), y - room))
     };
     let raised: Vec<Option<(f32, f32, f32)>> = row.cells.iter().map(raise).collect();
     if raised.iter().all(Option::is_none) {
@@ -2425,8 +2437,14 @@ fn nested_cut(row: &RowLayout, items: &[Placed], own: usize, limit: f32, above: 
         let reaches =
             |it: &Placed| text_lines(it).is_some_and(|(.., y)| y < limit) && clips.shown_bottom(it, it.vertical_span().1) > nested.top + 0.01;
         let beside = || items.iter().any(|it| apart(it) && reaches(it));
+        // Above it a line of the cell stays, or the cut would leave the page empty: the rest of a cell
+        // merged down can start less than a line above it.
+        let below_text = || {
+            let first = |it: &Placed| text_lines(it).and_then(|(para, l0, _, y)| crate::item_bottom(y, para, l0, l0 + 1));
+            above == f32::MIN || items.iter().filter_map(first).any(|bottom| bottom <= nested.top + 0.01)
+        };
         // A row that ends above the limit stays, even one that cuts its text off.
-        if nested.top > above && nested.top < limit && nested.bottom > limit + 0.01 && stuck() && !beside() {
+        if nested.top > above && nested.top < limit && nested.bottom > limit + 0.01 && stuck() && !beside() && below_text() {
             found = Some(NestedCut { top: nested.top, first: r == 0 });
         }
     }

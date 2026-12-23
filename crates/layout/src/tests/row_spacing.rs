@@ -997,3 +997,91 @@ fn text_beside_a_floating_nested_table_ends_the_cell() {
         assert!(near(top(&p, "E1"), 0.0) && near(top(&p, "E37"), 0.0) && near(top(&p, "Z1"), 4.0 * LINE), "mode {mode}: {p:?}");
     }
 }
+
+/// Of the first lines of nested cells beside each other, one that fits without its space before is
+/// raised; the text in the others keeps its place in its cell.
+#[test]
+fn a_nested_line_is_raised_beside_text_that_cant_be() {
+    for mode in [14, 15] {
+        for n in [2, 6] {
+            // The text in the middle of the row starts just above the line below the page.
+            let mut inner = table(&[&[paras("A", n), vec![para("B", 1).before(700.0).after(682.0)]]]);
+            inner.rows[0].cells[0].props.valign = Some(VAlign::Center);
+            for (i, block) in inner.rows[0].cells[0].blocks.iter_mut().enumerate() {
+                *block = boxed(&para("A", i + 1));
+            }
+            let p = pages(mode, None, nesting(table(&[&[Vec::new()]]), inner));
+            assert!(near(top(&p, "B1"), 630.0), "mode {mode}, {n}: {p:?}");
+            let first = top(&p, "A1");
+            for i in 2..=n {
+                assert!(near(top(&p, &format!("A{i}")), first + LINE * (i - 1) as f32), "mode {mode}, {n}: {p:?}");
+            }
+        }
+    }
+}
+
+/// A raised line in a nested cell merged beside, in the row below the merge's first.
+#[test]
+fn a_nested_line_beside_a_merged_cell_is_raised() {
+    for mode in [14, 15] {
+        let mut inner = table(&[&[Vec::new(), paras("A", 1)], &[Vec::new(), vec![para("B", 1).before(682.0)]], &[Vec::new(), paras("C", 1)]]);
+        inner.rows[0].cells[0].props.vmerge = VMerge::Restart;
+        inner.rows[1].cells[0].props.vmerge = VMerge::Continue;
+        let p = pages(mode, None, nesting(table(&[&[Vec::new()]]), inner));
+        assert!(p.len() == 3 && names(&p[..2].to_vec()) == ["A1", "B1"] && near(top(&p, "B1"), 630.0), "mode {mode}: {p:?}");
+        assert!(near(top(&p, "C1"), 0.0) && near(top(&p, "E1"), LINE), "mode {mode}: {p:?}");
+    }
+}
+
+/// A line that doesn't fit below the rest of a nested row even without its space before goes on.
+#[test]
+fn a_line_with_no_room_below_a_nested_rows_rest_goes_on() {
+    for mode in [14, 15] {
+        let mut t = nesting(table(&[&[Vec::new()]]), tall(table(&[&[paras("B", 1)]]), 1290.0, HeightRule::Exact));
+        t.rows[0].cells[0].blocks[1] = para("E", 1).before(700.0).block();
+        let p = pages(mode, None, t);
+        assert!(p.len() == 4 && p[1].is_empty() && near(top(&p, "E1"), 630.0) && near(top(&p, "Z1"), 0.0), "mode {mode}: {p:?}");
+    }
+}
+
+/// What follows an exact nested row keeps its place when a line the row cuts off is raised.
+#[test]
+fn text_below_an_exact_nested_row_stays_there_when_its_line_is_raised() {
+    for mode in [14, 15] {
+        let mut t = nesting(table(&[&[Vec::new()]]), tall(table(&[&[vec![para("B", 1).before(700.0)]]]), 690.0, HeightRule::Exact));
+        t.rows[0].cells[0].blocks.extend([para("F", 1).block(), para("G", 1).block()]);
+        let p = pages(mode, None, t);
+        let y = 690.0 - 648.0;
+        assert!(p.len() == 2 && near(top(&p, "B1"), 630.0), "mode {mode}: {p:?}");
+        assert!(near(top(&p, "E1"), y) && near(top(&p, "F1"), y + LINE) && near(top(&p, "G1"), y + 2.0 * LINE), "mode {mode}: {p:?}");
+        assert!(near(top(&p, "Z1"), y + 3.0 * LINE), "mode {mode}: {p:?}");
+    }
+}
+
+/// The rest of a nested cell merged down is on the page beside a row whose own text can't start
+/// there, and a line raised in such a cell leaves the text beside it in place.
+#[test]
+fn text_in_a_nested_cell_merged_down_goes_on_beside_the_next_row() {
+    let merged = |c: Vec<Para>, b: Vec<Para>| {
+        let mut inner = table(&[&[paras("A", 1), c], &[b, Vec::new()]]);
+        inner.rows[0].cells[1].props.vmerge = VMerge::Restart;
+        inner.rows[1].cells[1].props.vmerge = VMerge::Continue;
+        inner.rows[1].cells[0].props.valign = Some(VAlign::Center);
+        nesting(table(&[&[Vec::new()]]), inner)
+    };
+    for mode in [14, 15] {
+        let mut t = merged(paras("C", 5), paras("B", 1));
+        if let Block::Table(inner) = Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+            inner.props.cell_margins = Some([5.0, 0.0, 5.0, 0.0]);
+            (inner.rows[1].props.height, inner.rows[1].props.height_rule) = (Some(1900.0), HeightRule::AtLeast);
+        }
+        let p = pages(mode, Some(60.0), t);
+        let (c, at) = p.iter().enumerate().find_map(|(i, p)| p.iter().find(|(name, _)| name == "C5").map(|(_, y)| (i, *y))).unwrap();
+        assert!(c == 1 && at < 100.0, "mode {mode}: {p:?}");
+        let p = pages(mode, None, merged(vec![para("C", 1).before(700.0).after(700.0)], paras("B", 6)));
+        assert!(near(top(&p, "C1"), 630.0), "mode {mode}: {p:?}");
+        for i in 2..=6 {
+            assert!(near(top(&p, &format!("B{i}")), top(&p, "B1") + LINE * (i - 1) as f32), "mode {mode}: {p:?}");
+        }
+    }
+}
