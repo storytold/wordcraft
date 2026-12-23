@@ -17847,6 +17847,44 @@ fn an_aligned_shared_frame_counts_the_floats_of_its_later_paragraphs() {
     assert!((alone - shared).abs() < 0.5, "the last line is where a lone one is: {shared} vs {alone}");
 }
 
+/// A floating object of one paragraph of a shared frame that reaches down beside the next keeps
+/// that one's text clear too, and a bottom frame is placed with it counted.
+#[test]
+fn a_shared_frame_keeps_its_text_clear_of_floats_from_above() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let text = "Text that runs over a few lines of the frame beside its picture.";
+    for align in [None, Some("bottom".to_string())] {
+        let frame = wordcraft_doc::props::TextFrame { w: Some(200.0), y_align: align.clone(), ..shared_frame() };
+        let mut d = framed_doc(&["One", text], &frame);
+        let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..page_float(0.0, 0.0) };
+        d.insert_object(&Pos::body(0, 0), rect_shape(120.0, 40.0, float), &Default::default()).unwrap();
+        let l = lay(&d);
+        let second = l.caret(&Pos::body(1, 0)).unwrap();
+        assert!(second.x >= 220.0, "right of the picture ({align:?}): {second:?}");
+        if align.is_some() {
+            let end = l.caret(&Pos::body(1, text.len())).unwrap();
+            let alone = lay(&framed_doc(&["One"], &frame)).caret(&Pos::body(0, 0)).unwrap();
+            assert!((end.top - alone.top).abs() < 0.5, "the last line is where a lone one is: {end:?} vs {alone:?}");
+        }
+    }
+}
+
+/// The space between two paragraphs of a frame is inside it: body text doesn't go there.
+#[test]
+fn body_text_stays_out_of_the_space_inside_a_shared_frame() {
+    crate::test_fonts();
+    let mut d = framed_doc(&["One", "Two"], &wordcraft_doc::props::TextFrame { w: Some(300.0), wrap: "notBeside".into(), ..shared_frame() });
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(80.0);
+    let body = "Body text long enough to go on below the frame. ".repeat(12);
+    d.insert_text(&Pos::body(2, 0), &body, &Default::default()).unwrap();
+    let l = lay(&d);
+    let (one, two) = (l.caret(&Pos::body(0, 0)).unwrap().top, l.caret(&Pos::body(1, 0)).unwrap().top);
+    let tops: Vec<f32> = (0..body.len()).step_by(10).map(|c| l.caret(&Pos::body(2, c)).unwrap().top).collect();
+    assert!(tops.iter().any(|t| *t > two), "it goes on below: {tops:?}");
+    assert!(tops.iter().all(|t| *t < one || *t > two), "and not between {one} and {two}: {tops:?}");
+}
+
 /// A shared frame goes on past a section that ends on its page, measured as it is placed: the
 /// paragraph after it is not broken at the width of the one before.
 #[test]

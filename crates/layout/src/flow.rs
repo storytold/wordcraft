@@ -157,7 +157,13 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         let plain = frame_run_ahead(ctx, block, &fr, width, end.clone(), None).1;
         // Again with each one's text around its own floating objects, from about where it goes.
         let at = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height + plain), &float);
-        frame_run_ahead(ctx, block, &fr, width, end, Some((page, at.x, at.y + pl.height))).1
+        let floats = frame_float_areas(ctx, p, page, at, width);
+        let mut text = pl.height;
+        if !floats.is_empty() {
+            let excl = rel_exclusions(&floats, at.x, at.y, 0.0);
+            text = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone())).height;
+        }
+        frame_run_ahead(ctx, block, &fr, width, end, Some((page, at.x, at.y + text, floats))).1
     } else {
         0.0
     };
@@ -177,13 +183,20 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // wrapping says, as the body text after it does.
     // A frame placed from its height (aligned to the bottom or the middle) moves when its text
     // does, and its floats with it: laid out again until it stays put (a few times at most).
+    // Those of the paragraphs above it in the frame may reach down beside it too.
+    let above = run.as_ref().map_or_else(Vec::new, |r| r.floats.clone());
+    let around = |own: &[WrapArea], rect: Rect| {
+        let mut excl = rel_exclusions(&above, rect.x, rect.y, 0.0);
+        excl.extend(rel_exclusions(own, rect.x, rect.y, 0.0));
+        excl
+    };
     let mut own = frame_float_areas(ctx, p, page, rect, width);
-    let mut settled = own.is_empty();
+    let mut settled = own.is_empty() && around(&own, rect).is_empty();
     for _ in 0..MAX_FRAME_RELAYOUTS {
         if settled {
             break;
         }
-        let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
+        let excl = around(&own, rect);
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone()));
         let moved = place(pb, pl.height);
         settled = (moved.y - rect.y).abs() < 0.01 && (moved.x - rect.x).abs() < 0.01;
@@ -194,7 +207,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // ended up, and its text goes around the floats there. It is as tall as that text is, so the
     // body text after it keeps clear of all its lines.
     if !settled {
-        let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
+        let excl = around(&own, rect);
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone()));
         rect.h = height(pl.height + below);
     }
@@ -237,11 +250,22 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // floating objects as theirs say. An exactly sized frame takes its height whatever its
     // paragraphs hold: the first one's area is all of it.
     let exact_rest = run.is_some() && fr.h_exact && fr.h.is_some();
-    if !exact_rest && let Some(area) = wrap_area(rect, &float, None) {
+    // The space between two of its paragraphs is the frame's too.
+    let top = run.as_ref().map_or(rect.y, |r| r.bottom.min(rect.y));
+    if !exact_rest && let Some(area) = wrap_area(Rect { y: top, h: rect.bottom() - top, ..rect }, &float, None) {
         pb.framed.push(area.0);
         pb.excl.push(area);
     }
-    pb.frame_run = Some(FrameRun { frame: fr, block, page: pb.pages.len(), x: rect.x, w: width, bottom, end: PrevGap::of(&pl.rp, label.is_some()) });
+    pb.frame_run = Some(FrameRun {
+        frame: fr,
+        block,
+        page: pb.pages.len(),
+        x: rect.x,
+        w: width,
+        bottom,
+        end: PrevGap::of(&pl.rp, label.is_some()),
+        floats: above.into_iter().chain(own.iter().cloned()).collect(),
+    });
     // They obstruct the page's top as the frame does: a page they reach into is not fresh.
     pb.framed.extend(own.iter().map(|a| a.0));
     pb.excl.extend(own);
@@ -259,10 +283,18 @@ fn page_ends_at(doc: &Document, block: usize) -> bool {
 
 /// The paragraphs after `block` that go in its frame `fr` too (up to a section that starts a
 /// page), at `width`: the widest one's natural width, and the height they add below the first
-/// paragraph, which ended as `end`, the space between them included. With `at` (the page, and the
-/// left edge and bottom of the first one there) their text goes around their own floating objects.
+/// paragraph, which ended as `end`, the space between them included. With `at` (the page, the left
+/// edge and bottom of the first one there, and the wrap areas of its floating objects) their text
+/// goes around the frame's floating objects.
 /// Counts no labels or equations.
-fn frame_run_ahead(ctx: &mut Ctx, block: usize, fr: &TextFrame, width: f32, mut end: PrevGap, at: Option<(PageFrame, f32, f32)>) -> (f32, f32) {
+fn frame_run_ahead(
+    ctx: &mut Ctx,
+    block: usize,
+    fr: &TextFrame,
+    width: f32,
+    mut end: PrevGap,
+    mut at: Option<(PageFrame, f32, f32, Vec<WrapArea>)>,
+) -> (f32, f32) {
     let doc = ctx.doc;
     let mut counters = ctx.counters.clone();
     let (mut widest, mut height) = (0.0f32, 0.0);
@@ -283,11 +315,11 @@ fn frame_run_ahead(ctx: &mut Ctx, block: usize, fr: &TextFrame, width: f32, mut 
             let listed = label.is_some();
             let mut pl = ctx.para_labelled(q, width, None, &[], 0.0, label.clone());
             let (after, before) = settle_gap(&end, pl.rp.space_before, &pl.rp, listed, doc.settings.sum_paragraph_spacing);
-            if let Some((page, x, y)) = at {
-                let rect = Rect { x, y: y + height + after + before, w: width, h: pl.height };
-                let own = frame_float_areas(ctx, q, page, rect, width);
-                if !own.is_empty() {
-                    let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
+            if let Some((page, x, y, floats)) = &mut at {
+                let rect = Rect { x: *x, y: *y + height + after + before, w: width, h: pl.height };
+                floats.extend(frame_float_areas(ctx, q, *page, rect, width));
+                let excl = rel_exclusions(floats, rect.x, rect.y, 0.0);
+                if !excl.is_empty() {
                     pl = ctx.para_labelled(q, width, None, &excl, 0.0, label);
                 }
             }

@@ -27,6 +27,8 @@ pub(crate) struct FrameRun {
     pub(crate) w: f32,
     pub(crate) bottom: f32,
     pub(crate) end: super::flow::PrevGap,
+    /// The wrap areas of the floating objects of its paragraphs so far.
+    pub(crate) floats: Vec<super::floats::WrapArea>,
 }
 
 #[derive(Clone)]
