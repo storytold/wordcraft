@@ -182,7 +182,7 @@ impl Session {
             // The save password, like the file path: not an edit to the document.
             password: _,
             #[cfg(target_os = "linux")]
-            confirmed_output: _,
+                confirmed_output: _,
             password_rev: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,

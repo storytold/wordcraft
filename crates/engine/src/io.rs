@@ -2,10 +2,10 @@
 
 use wordcraft_doc::Document;
 
-#[cfg(not(target_arch = "wasm32"))]
-mod safe_save;
 #[cfg(target_os = "linux")]
 pub mod confirmed_output;
+#[cfg(not(target_arch = "wasm32"))]
+mod safe_save;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use safe_save::backup_file_fingerprint;
 #[cfg(not(target_arch = "wasm32"))]
