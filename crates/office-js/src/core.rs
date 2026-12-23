@@ -373,7 +373,7 @@ impl Ctx {
                         self.refs.get(r).is_some_and(|x| {
                             x.inflight
                                 || (x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed)
-                                || x.action.is_some_and(|ai| held_old.contains(&ai))
+                                || x.action.is_some_and(|ai| ai >= old || held_old.contains(&ai))
                         })
                     })
                 });
@@ -421,14 +421,32 @@ impl Ctx {
                 a["path"] = Json::Array(self.wire(&path));
             }
         }
-        self.loads.retain(|(i, ..)| map.contains_key(i));
-        for (i, ..) in &mut self.loads {
-            *i = map[i];
+        let mut ready_loads = Vec::new();
+        let mut held_loads = Vec::new();
+        for mut entry in std::mem::take(&mut self.loads) {
+            let old = entry.0;
+            if let Some(new) = map.get(&old) {
+                entry.0 = *new;
+                ready_loads.push(entry);
+            } else if let Some(new) = held_map.get(&old) {
+                entry.0 = *new;
+                held_loads.push(entry);
+            }
         }
-        self.listings.retain(|(i, ..)| map.contains_key(i));
-        for (i, ..) in &mut self.listings {
-            *i = map[i];
+        self.loads = held_loads;
+        let mut ready_listings = Vec::new();
+        let mut held_listings = Vec::new();
+        for mut entry in std::mem::take(&mut self.listings) {
+            let old = entry.0;
+            if let Some(new) = map.get(&old) {
+                entry.0 = *new;
+                ready_listings.push(entry);
+            } else if let Some(new) = held_map.get(&old) {
+                entry.0 = *new;
+                held_listings.push(entry);
+            }
         }
+        self.listings = held_listings;
         let mut refs = Vec::new();
         for (r, new) in emitted {
             if let Some(x) = self.refs.get_mut(r) {
@@ -440,12 +458,27 @@ impl Ctx {
             refs.push((r, new));
         }
         self.queue = held;
-        let pending = Pending { loads: std::mem::take(&mut self.loads), refs, listings: std::mem::take(&mut self.listings), optimistic };
+        let pending = Pending { loads: ready_loads, refs, listings: ready_listings, optimistic };
         (ready, pending)
     }
 
     /// A timed-out sync has an unknown outcome: its pins name nothing and must not be reused.
     pub fn fail(&mut self, pending: Pending) {
+        // A timed-out write may have committed on the host: record its optimistic value as the
+        // confirmed-or-possible baseline so a later rejection does not restore the pre-timeout
+        // value while the host may hold the new one.
+        let mut possible = Vec::new();
+        for (k, prop, stamp, _) in pending.optimistic {
+            let kp = (k.clone(), prop.clone());
+            if self.set_at.get(&kp) == Some(&stamp)
+                && let Some(v) = self.cache.get(&k).and_then(|m| m.get(&prop)).cloned()
+            {
+                possible.push((kp, Some(v)));
+            }
+        }
+        for (kp, v) in possible {
+            self.baseline.insert(kp, v);
+        }
         for (r, _) in pending.refs {
             if let Some(x) = self.refs.get_mut(r) {
                 x.failed = true;
@@ -1017,6 +1050,20 @@ mod tests {
         assert!(c.apply(first, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn a_timed_out_write_is_the_possible_baseline_for_a_later_rejection() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.keep_items(&at, &json!({"bold": false}).as_object().unwrap().clone(), None, 1);
+        c.set(&at, "bold", json!(true));
+        let (_, timed_out) = c.take();
+        c.fail(timed_out);
+        c.set(&at, "bold", json!(false));
+        let (_, second) = c.take();
+        assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "host may have committed the timed-out write");
     }
 
     #[test]

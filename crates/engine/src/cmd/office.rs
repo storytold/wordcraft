@@ -414,11 +414,13 @@ pub(crate) fn run_actions(
                     let collapsed = user_sel.anchor == user_sel.focus;
                     let anchor_start = user_sel.anchor <= user_sel.focus;
                     let pending_edits = edits[reconciled..].to_vec();
+                    let pending_follows_focus = pending_at_before.as_ref().is_some_and(|at| *at == user_sel.focus);
+                    let pending_at_end = collapsed || !anchor_start;
                     for edit in &pending_edits {
                         shift_pos(&mut user_sel.anchor, &edit.1, collapsed || anchor_start);
                         shift_pos(&mut user_sel.focus, &edit.1, collapsed || !anchor_start);
                         if let Some(at) = pending_at_before.as_mut() {
-                            shift_pos(at, &edit.1, false);
+                            shift_pos(at, &edit.1, pending_follows_focus && pending_at_end);
                         }
                     }
                     reconciled = edits.len();

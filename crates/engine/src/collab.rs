@@ -797,6 +797,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                 if undo {
                     if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
                         apply_refreshed(s, &mut r, out, false);
+                        if r.replica.is_ready() {
+                            r.pinned = r.replica.sticky(&s.sel.anchor).zip(r.replica.sticky(&s.sel.focus));
+                        }
                     }
                     s.retire_checkpoint_after_shared_undo(1);
                 }

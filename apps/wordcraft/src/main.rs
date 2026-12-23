@@ -417,6 +417,7 @@ fn split_args(
                 return Err((i + 1, format!("--plugin needs a folder, not {a}"), false));
             }
             Ok(a) if plugin_folder && !ended => {
+                args.pop();
                 plugins.push(a.into());
             }
             Ok(a) if !ended && a == "--plugin" => {
@@ -431,6 +432,7 @@ fn split_args(
                 return Err((i + 1, a.to_string_lossy().into_owned(), true));
             }
             Err(a) if plugin_folder && !ended => {
+                args.pop();
                 plugins.push(a.into());
             }
             Err(a) => files.push(a.into()),

@@ -145,6 +145,7 @@ pub fn install_fetched(
 ) -> CmdResult {
     check_conflicts(&fetched.manifest, force)?;
     let dir = fetched.unpack(root).map_err(CmdError::Failed)?;
+    wordcraft_plugin::install::clear_pending_consent(&dir).map_err(CmdError::Failed)?;
     let loaded = load_from(s, &dir);
     if loaded.is_err() {
         wordcraft_plugin::install::settle_update(&dir, false);
@@ -202,6 +203,7 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
                 }
                 check_conflicts(got, force).map_err(|e| e.to_string())?;
                 let dir = fetched.unpack(root)?;
+                wordcraft_plugin::install::clear_pending_consent(&dir)?;
                 let loaded = load_from(s, &dir).map_err(|e| e.to_string());
                 if loaded.is_err() {
                     wordcraft_plugin::install::settle_update(&dir, false);

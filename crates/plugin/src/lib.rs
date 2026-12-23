@@ -1351,7 +1351,9 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
     let is_plugin = |p: &Path| p.join(MANIFEST).is_file() || p.join(office::MANIFEST_FILE).is_file();
     for root in roots {
         if is_plugin(&root) {
-            out.push(root);
+            if !root.join(crate::install::PENDING_CONSENT).exists() {
+                out.push(root);
+            }
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
@@ -1365,7 +1367,14 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             }
             let target = root.join(id);
             let backup = e.path();
-            if !target.exists() && (backup.join(MANIFEST).is_file() || backup.join(office::MANIFEST_FILE).is_file()) {
+            let backup_is_plugin = backup.join(MANIFEST).is_file() || backup.join(office::MANIFEST_FILE).is_file();
+            let pending_target = target.join(crate::install::PENDING_CONSENT).exists();
+            if backup_is_plugin && (!target.exists() || pending_target) {
+                // An interrupted update whose candidate never got consent: restore the proven
+                // predecessor; a pending first install has no backup and stays excluded.
+                if pending_target {
+                    let _ = std::fs::remove_dir_all(&target);
+                }
                 let _ = std::fs::rename(&backup, &target);
             }
         }

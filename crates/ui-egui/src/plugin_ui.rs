@@ -370,7 +370,7 @@ fn newly_blocked(
 /// Loads an add-in unpacked by a download thread, carrying any checked user consent.
 fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Result<Value, String> {
     // The consent decision is committed now: the candidate may become discoverable on restart.
-    wordcraft_plugin::install::clear_pending_consent(dir);
+    wordcraft_plugin::install::clear_pending_consent(dir)?;
     // Ordinary installs keep the engine's conflict check; only conflicts confirmed against the
     // current state bypass it. Newly appeared conflicts get a separate prompt before loading.
     app.run("plugins.load", json!({"path": dir, "force": force}))
