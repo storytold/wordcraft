@@ -52,8 +52,17 @@ const MAX_OUTBOUND: usize = 256;
 impl Notifier {
     /// Sends one JSON-RPC message.
     pub fn send(&self, msg: &Json) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(msg).map_err(|e| format!("encoding a message: {e}"))?;
-        bytes.push(b'\n');
+        self.send_all(std::slice::from_ref(msg))
+    }
+
+    /// Sends several JSON-RPC messages as one queue entry, so either all lines reach the plugin
+    /// stream or none are queued (no half of a Join/Share announcement is delivered).
+    pub fn send_all(&self, msgs: &[Json]) -> Result<(), String> {
+        let mut bytes = Vec::new();
+        for msg in msgs {
+            serde_json::to_writer(&mut bytes, msg).map_err(|e| format!("encoding a message: {e}"))?;
+            bytes.push(b'\n');
+        }
         match self.0.try_send(bytes) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(_)) => Err("the plugin stopped reading (outbound queue full)".to_string()),

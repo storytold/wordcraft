@@ -555,8 +555,7 @@ fn announce(r: &mut Room) -> Result<(), String> {
         notify(r, "collab/sync1", sync1);
     } else {
         let plugin = wordcraft_plugin::get(&r.plugin).ok_or("the transport was unloaded")?;
-        plugin.notify("collab/joined", joined)?;
-        plugin.notify("collab/sync1", sync1)?;
+        plugin.notify_all(&[("collab/joined", joined), ("collab/sync1", sync1)])?;
     }
     Ok(())
 }
@@ -1463,6 +1462,14 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
         Incoming::Message(m) => m,
         other => return handle_transport(s, &p.plugin, other, p.generation),
     };
+    // A retired transport generation must not answer requests, snapshot the current room or
+    // deliver queued updates to a successor transport/room reusing the same names.
+    if let Some(running) = wordcraft_plugin::get(&p.plugin)
+        && !running.is_current(p.generation)
+    {
+        log::debug!("plugin {}: dropped a message from a retired transport generation {}", p.plugin, p.generation);
+        return false;
+    }
     let method = msg.get("method").and_then(Json::as_str).unwrap_or("").to_string();
     let params = msg.get("params").cloned().unwrap_or(Json::Null);
     // Requests: answered now, in any order.

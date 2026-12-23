@@ -756,6 +756,14 @@ impl Plugin {
         n.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
+    /// Sends several notifications in one outbound queue entry, so a failed second half cannot
+    /// leave a partial Join/Share announcement delivered.
+    pub fn notify_all(&self, msgs: &[(&str, Json)]) -> Result<(), String> {
+        let n = lock(&self.notifier).clone().ok_or_else(|| format!("plugin {} isn't running", self.manifest.id))?;
+        let msgs: Vec<Json> = msgs.iter().map(|(method, params)| json!({"jsonrpc": "2.0", "method": method, "params": params})).collect();
+        n.send_all(&msgs)
+    }
+
     /// Answers one of the plugin's own requests (protocol 2's *anytime* requests).
     pub fn respond(&self, id: &Json, answer: Result<Json, HostError>) -> Result<(), String> {
         let n = lock(&self.notifier).clone().ok_or_else(|| format!("plugin {} isn't running", self.manifest.id))?;
@@ -1258,6 +1266,21 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
         if is_plugin(&root) {
             out.push(root);
             continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name.strip_prefix(".replaced-") else { continue };
+            let Some((id, pid)) = rest.rsplit_once('-') else { continue };
+            if pid.parse::<u32>().is_err() {
+                continue;
+            }
+            let target = root.join(id);
+            let backup = e.path();
+            if !target.exists() && (backup.join(MANIFEST).is_file() || backup.join(office::MANIFEST_FILE).is_file()) {
+                let _ = std::fs::rename(&backup, &target);
+            }
         }
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
         let mut dirs: Vec<PathBuf> = entries

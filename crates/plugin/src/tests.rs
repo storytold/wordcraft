@@ -259,6 +259,19 @@ mod install {
     }
 
     #[test]
+    fn discovery_restores_a_backup_from_an_interrupted_swap() {
+        let scratch = Scratch::new("recover-swap");
+        let root = scratch.path().to_path_buf();
+        let backup = root.join(".replaced-acme.fin-4242");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("plugin.json"), manifest("acme.fin")).unwrap();
+        let found = crate::discover_folders(&[], &[root.clone()]);
+        assert_eq!(found, vec![root.join("acme.fin")]);
+        assert!(root.join("acme.fin/plugin.json").is_file());
+        assert!(!backup.exists());
+    }
+
+    #[test]
     fn unsafe_or_foreign_zips_are_refused() {
         let scratch = Scratch::new("unpack-bad");
         let root = scratch.path().to_path_buf();
