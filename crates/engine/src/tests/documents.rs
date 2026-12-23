@@ -408,3 +408,24 @@ fn a_window_view_put_back_follows_the_spelling_setting() {
     s.put_view(held);
     assert!(s.view.proofing);
 }
+
+#[test]
+fn failed_grouped_step_does_not_overwrite_active_doc_when_starting_doc_was_closed() {
+    let mut s = s();
+    let a = s.document_id();
+    run(&mut s, "text.insert", json!({"text": "Alpha"}));
+    run(&mut s, "file.new", json!({}));
+    let b = s.document_id();
+    run(&mut s, "text.insert", json!({"text": "Beta"}));
+    s.activate(a).unwrap();
+    let r: Result<(), ()> = s.one_step("grouped", |s| {
+        s.switch_document(b).unwrap();
+        run(s, "text.insert", json!({"text": "!"}));
+        s.close_document(a).unwrap();
+        Err(())
+    });
+    assert!(r.is_err());
+    assert_eq!(s.document_id(), b);
+    assert_eq!(text(&s), "Beta", "the failed step must not install closed A's snapshot into active B");
+    assert_eq!(ids(&s), vec![b]);
+}

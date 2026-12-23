@@ -79,12 +79,15 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, 
     let size = queued_size(&p);
     let protected = |p: &Pushed| !matches!(p.incoming, Incoming::Message(_));
     if protected(&p) {
-        // Lifecycle/control markers are never dropped under payload pressure.
+        // Lifecycle/control markers are never dropped under payload pressure and do not count
+        // toward payload count/byte budgets (#8297).
         q.push_back(p);
-        *bytes = bytes.saturating_add(size);
         return;
     }
-    let over = |q: &VecDeque<Pushed>, bytes: usize| !q.is_empty() && (q.len() >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES);
+    let over = |q: &VecDeque<Pushed>, bytes: usize| {
+        let payload = q.iter().filter(|x| !protected(x)).count();
+        payload > 0 && (payload >= MAX_QUEUED || bytes.saturating_add(size) > MAX_QUEUED_BYTES)
+    };
     while over(q, *bytes) {
         // Byte/count pressure from one producer must never evict another plugin's messages.
         let victim = q.iter().position(|x| x.plugin == p.plugin && !protected(x));
@@ -206,6 +209,25 @@ mod tests {
         );
         assert_eq!(q.len(), 1, "the oldest message is evicted once the byte budget is exceeded");
         assert!(q.iter().all(|p| p.plugin == plugin));
+    }
+
+    #[test]
+    fn control_markers_do_not_count_toward_payload_budgets() {
+        let mut q = VecDeque::new();
+        let mut bytes = 0;
+        let mut lost = Vec::new();
+        enqueue(&mut q, &mut bytes, &mut lost, Pushed { plugin: "org.test.marker".into(), incoming: Incoming::Exited("done".into()), generation: 0 });
+        let huge = "x".repeat(MAX_QUEUED_BYTES + 1);
+        enqueue(
+            &mut q,
+            &mut bytes,
+            &mut lost,
+            Pushed { plugin: "org.test.payload".into(), incoming: Incoming::Message(serde_json::json!({"blob": huge})), generation: 0 },
+        );
+        assert_eq!(q.len(), 2, "a lone oversized payload is admitted despite a queued marker");
+        assert!(q.iter().any(|p| matches!(p.incoming, Incoming::Exited(_))));
+        assert!(q.iter().any(|p| p.plugin == "org.test.payload"));
+        assert_eq!(bytes, queued_size(q.back().unwrap()));
     }
 
     #[test]

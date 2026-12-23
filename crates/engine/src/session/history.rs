@@ -155,17 +155,49 @@ impl Session {
             }
             Err(_) => {
                 crate::cmd::office::restore_settings_snapshot(settings_before, &settings_docs);
-                if self.document_id != document_before {
-                    let _ = self.switch_document(document_before);
+                let switched_back = self.document_id == document_before || self.switch_document(document_before).is_ok();
+                let active_id = self.document_id;
+                if switched_back {
+                    // The chat isn't rolled back (its changes may have been shared already), so a
+                    // message the command kept is the document's unsaved change too (#8297).
+                    let chat = self.doc.chat.clone();
+                    let chat_changed = doc.chat != chat;
+                    self.doc = doc;
+                    self.doc.chat = chat;
+                    self.password = password_before;
+                    self.sel = sel;
+                    self.pending = pending.clone();
+                    self.pending_at = pending_at.clone();
+                    self.column = column;
+                    self.history = history;
+                    self.redo = redo;
+                    self.typing_open = typing;
+                    self.undo_evicted = evicted;
+                    // Caches follow the document back; it's as saved as it was.
+                    self.rev = self.rev.wrapping_add(1);
+                    self.dirty = dirty || chat_changed;
                 }
-                // The chat isn't rolled back (its changes may have been shared already), so a
-                // message the command kept is the document's unsaved change too (#8297).
-                let chat = self.doc.chat.clone();
-                let chat_changed = doc.chat != chat;
-                self.doc = doc;
-                self.doc.chat = chat;
-                self.password = password_before;
                 for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, dirty, column, column_mode, password) in others_before {
+                    if !switched_back && id == active_id {
+                        // The starting document is gone; restore the document that took over
+                        // from its own pre-closure snapshot instead of installing A's state in B.
+                        let chat = self.doc.chat.clone();
+                        let chat_changed = doc.chat != chat;
+                        self.doc = doc;
+                        self.doc.chat = chat;
+                        self.password = password;
+                        self.sel = sel;
+                        self.pending = pending;
+                        self.pending_at = pending_at;
+                        self.column = column;
+                        self.history = history;
+                        self.redo = redo;
+                        self.typing_open = typing;
+                        self.undo_evicted = evicted;
+                        self.rev = self.rev.wrapping_add(1);
+                        self.dirty = dirty || chat_changed;
+                        continue;
+                    }
                     if let Some(d) = self.others.iter_mut().find(|d| d.document_id == id) {
                         let chat = d.doc.chat.clone();
                         let chat_changed = doc.chat != chat;
@@ -185,17 +217,6 @@ impl Session {
                         d.made_rev = d.rev;
                     }
                 }
-                self.sel = sel;
-                self.pending = pending.clone();
-                self.pending_at = pending_at.clone();
-                self.column = column;
-                self.history = history;
-                self.redo = redo;
-                self.typing_open = typing;
-                self.undo_evicted = evicted;
-                // Caches follow the document back; it's as saved as it was.
-                self.rev = self.rev.wrapping_add(1);
-                self.dirty = dirty || chat_changed;
             }
         }
         r
