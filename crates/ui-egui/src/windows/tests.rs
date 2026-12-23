@@ -958,6 +958,55 @@ fn new_window_shows_the_document_twice_each_with_its_own_caret_and_zoom() {
     assert_eq!(a.session.documents().len(), 1);
 }
 
+/// With two more windows open, one on the same document and one on another, every frame draws all three. A shape clicked in
+/// a drawing canvas stays picked through that: a drag moves the shape in its canvas, and Delete takes it and not the whole
+/// canvas (#11742).
+#[test]
+fn other_windows_leave_the_shape_clicked_in_a_canvas_picked() {
+    use wordcraft_engine::cmd::canvas::{selected_canvas, selected_member};
+    let mut rig = Rig::new();
+    let mut a = app("Drawing");
+    a.run("insert.canvas", json!({"width": 300, "height": 200})).unwrap();
+    for kind in ["rectangle", "ellipse"] {
+        a.run("insert.shape", json!({"kind": kind})).unwrap();
+    }
+    a.run("canvas.member", json!({"index": 0, "x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    rig.frames(&mut a, 2);
+    for open in ["view.newWindow", "file.new"] {
+        a.run(open, json!({})).unwrap();
+    }
+    rig.frames(&mut a, 2);
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    assert_eq!((a.window_count(), a.active_viewport()), (3, ViewportId::ROOT));
+
+    // Where the canvas is on its page, and the shapes in it.
+    let drawing = |a: &mut WordApp| {
+        let pos = selected_canvas(&a.session).map(|(pos, _)| pos).expect("the canvas is selected");
+        let shapes = a.session.run("canvas.member", &json!({})).unwrap()["members"].as_array().unwrap().clone();
+        (a.session.layout().object(&pos, 0).expect("the canvas is laid out").rect, shapes)
+    };
+    let (canvas, shapes) = drawing(&mut a);
+    let on_rectangle = crate::canvas::page_to_screen(&mut a, 0, canvas.x + 50.0, canvas.y + 40.0).expect("the page is on the screen");
+    let move_to = egui::Event::PointerMoved;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for events in [vec![move_to(on_rectangle), button(on_rectangle, true)], vec![button(on_rectangle, false)], vec![], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    assert_eq!(selected_member(&a.session).map(|(_, i, _)| i), Some(0), "the shape is still picked");
+
+    let (halfway, to) = (on_rectangle + egui::vec2(20.0, 15.0), on_rectangle + egui::vec2(40.0, 30.0));
+    for events in [vec![button(on_rectangle, true)], vec![move_to(halfway)], vec![move_to(to)], vec![button(to, false)], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    let (after, moved) = drawing(&mut a);
+    assert_eq!(after, canvas, "the canvas stays where it is");
+    assert!(moved[0]["x"].as_f64() > shapes[0]["x"].as_f64(), "the shape moved in it: {moved:?}");
+
+    a.run("text.delete", json!({})).unwrap();
+    assert_eq!(drawing(&mut a).1.len(), 1, "Delete took the shape alone");
+}
+
 /// #8983: a text field in a second document window on Windows also asks for the painted I-beam, so that window's system
 /// cursor is off over it. Other shells keep the system text cursor.
 #[test]
