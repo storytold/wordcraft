@@ -557,7 +557,7 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
         }
         return Err(CmdError::Failed(format!("{plugin} › {command} failed: {why}")));
     }
-    let mut out = json!({"ran": reply.commands.len()});
+    let mut out = json!({"ran": reply.commands.len(), "edited": *edited});
     if let Some(m) = reply.message {
         s.status = m.clone();
         out["message"] = json!(m);

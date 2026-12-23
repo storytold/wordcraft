@@ -489,6 +489,11 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) -> Result<(), 
                 let mut deferred = DeferredOpen { path: o.path.clone(), plugin: plugin.to_string(), read_only: o.read_only, dialog, prompt: None };
                 match app.run("file.open", params) {
                     Err(e) => {
+                        // The reply's edits committed before this open failed; undo them so a
+                        // retry of the retained dialog does not duplicate them.
+                        if result.get("edited").and_then(Value::as_bool) == Some(true) {
+                            let _ = app.run("edit.undo", json!({}));
+                        }
                         app.status(e.clone());
                         return Err(e);
                     }
