@@ -187,7 +187,8 @@ impl Component for EquationFrameControl<'_> {
                 PressPhase::Down { start, .. } if start.button == PointerButton::Primary => Some(GripEvent::Down),
                 PressPhase::DragStart { pos, .. } | PressPhase::Drag { pos, .. } => Some(GripEvent::Move(pos)),
                 PressPhase::Release { start, pos, click, .. } if start.button == PointerButton::Primary => {
-                    Some(GripEvent::Release { pos, click, alt: press.mods.alt, ctrl: press.mods.ctrl })
+                    // Off macOS craft reports the Ctrl key as `cmd`; its `ctrl` stays false there.
+                    Some(GripEvent::Release { pos, click, alt: press.mods.alt, ctrl: press.mods.cmd })
                 }
                 PressPhase::Cancel { .. } => Some(GripEvent::Cancel),
                 _ => None,
