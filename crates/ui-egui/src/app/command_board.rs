@@ -424,7 +424,7 @@ impl WordApp {
             let no_explicit_payload =
                 |p: &Value| p.as_object().is_some_and(|o| !["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)));
             if let Some(pasted) = &fired.pasted
-                && crate::system_clipboard::is_paste(id)
+                && matches!(id, "edit.pasteText" | "edit.pasteMerge")
                 && no_explicit_payload(&params)
                 && let Some(o) = params.as_object_mut()
             {
