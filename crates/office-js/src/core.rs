@@ -127,8 +127,8 @@ pub struct Pending {
     loads: Vec<(usize, Path, Option<Named>, u64)>,
     refs: Vec<(usize, usize)>,
     listings: Vec<(usize, Path, Named, u64)>,
-    /// Optimistic set entries in this batch: cache key, property, stamp, previous value.
-    optimistic: Vec<(String, String, u64, Option<Json>)>,
+    /// Optimistic set entries in this batch: cache key, property, stamp, previous value, new value.
+    optimistic: Vec<(String, String, u64, Option<Json>, Json)>,
 }
 
 #[derive(Default)]
@@ -415,7 +415,8 @@ impl Ctx {
             let stamp = a.as_object_mut().and_then(|o| o.remove("__stamp")).and_then(|v| v.as_u64());
             let old = a.as_object_mut().and_then(|o| o.remove("__old"));
             if let (Some(path), Some(stamp), Some(prop)) = (orig.as_ref(), stamp, a.get("prop").and_then(Json::as_str).map(str::to_string)) {
-                optimistic.push((key(path), prop, stamp, old));
+                let value = a.get("value").cloned().unwrap_or(Json::Null);
+                optimistic.push((key(path), prop, stamp, old, value));
             }
             if let Some(path) = orig {
                 a["path"] = Json::Array(self.wire(&path));
@@ -468,13 +469,10 @@ impl Ctx {
         // confirmed-or-possible baseline so a later rejection does not restore the pre-timeout
         // value while the host may hold the new one.
         let mut possible = Vec::new();
-        for (k, prop, stamp, _) in pending.optimistic {
-            let kp = (k.clone(), prop.clone());
-            if self.set_at.get(&kp) == Some(&stamp)
-                && let Some(v) = self.cache.get(&k).and_then(|m| m.get(&prop)).cloned()
-            {
-                possible.push((kp, Some(v)));
-            }
+        for (k, prop, _stamp, _old, value) in pending.optimistic {
+            // A later write may own the cache stamp; still retain this timed-out write's value
+            // as the possible confirmed baseline without replacing the visible optimistic value.
+            possible.push(((k, prop), Some(value)));
         }
         for (kp, v) in possible {
             self.baseline.insert(kp, v);
@@ -489,9 +487,9 @@ impl Ctx {
     }
 
     /// Restores the pre-batch value for optimistic sets that still own the cache entry.
-    fn rollback_optimistic(&mut self, optimistic: Vec<(String, String, u64, Option<Json>)>) {
+    fn rollback_optimistic(&mut self, optimistic: Vec<(String, String, u64, Option<Json>, Json)>) {
         let mut baselines: HashMap<(String, String), (Option<Json>, u64)> = HashMap::new();
-        for (k, prop, stamp, old) in optimistic {
+        for (k, prop, stamp, old, _) in optimistic {
             baselines.entry((k, prop)).and_modify(|(_, last)| *last = stamp).or_insert((old, stamp));
         }
         for ((k, prop), (old, last)) in baselines {
@@ -556,18 +554,18 @@ impl Ctx {
                     && let Json::Object(fields) = item
                 {
                     let at = named.path(json!(id));
-                    let fresh = fresh_at(&self.set_at, &at, fields);
-                    for (p, v) in &fresh {
+                    for (p, v) in fields {
                         self.baseline.insert((key(&at), p.clone()), Some(v.clone()));
                     }
+                    let fresh = fresh_at(&self.set_at, &at, fields);
                     self.cache.entry(key(&at)).or_default().extend(fresh);
                 }
             }
         }
-        let fresh = fresh_at(&self.set_at, path, props);
-        for (p, v) in &fresh {
+        for (p, v) in props {
             self.baseline.insert((key(path), p.clone()), Some(v.clone()));
         }
+        let fresh = fresh_at(&self.set_at, path, props);
         self.cache.entry(key(path)).or_default().extend(fresh);
     }
 
@@ -1064,6 +1062,18 @@ mod tests {
         let (_, second) = c.take();
         assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "host may have committed the timed-out write");
+    }
+
+    #[test]
+    fn a_load_reply_keeps_its_confirmed_baseline_when_a_pending_set_rejects() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(true));
+        let (_, pending) = c.take();
+        c.keep_items(&at, &json!({"bold": false}).as_object().unwrap().clone(), None, 0);
+        assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "optimistic write remains visible");
+        assert!(c.apply(pending, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(false)), "confirmed load value restored");
     }
 
     #[test]
