@@ -221,6 +221,24 @@ fn updates_out_of_order_wait_for_the_gap() {
 }
 
 #[test]
+fn deeply_nested_content_any_is_rejected_without_stack_overflow() {
+    let mut r = Replica::new(5);
+    let d = yrs::Doc::with_client_id(9);
+    let u = {
+        use yrs::{Any, Map, Transact, WriteTxn};
+        let mut any = Any::String(std::sync::Arc::from("x"));
+        for _ in 0..512 {
+            any = Any::Array(std::sync::Arc::from([any]));
+        }
+        let mut t = d.transact_mut();
+        let m = t.get_or_insert_map("meta");
+        m.insert(&mut t, "payload", any);
+        t.encode_update_v1()
+    };
+    assert!(r.apply_update(&u).is_err(), "a nested ContentAny update must be rejected, not overflow the stack");
+}
+
+#[test]
 fn another_apps_document_is_refused_and_garbage_dropped() {
     let mut r = Replica::new(5);
     let g = yrs::Doc::with_client_id(9);

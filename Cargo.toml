@@ -176,6 +176,7 @@ debug = 0
 # The framework's patches, which Cargo does not carry over to dependents: its vendored crates from craft-libs,
 # and the egui and winit forks it builds with.
 [patch.crates-io]
+yrs = { path = "vendor/yrs" }
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2" }
 hayro = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2" }
 hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2" }
