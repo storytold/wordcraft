@@ -334,6 +334,32 @@ pub(crate) fn dirty_sources(e: &Editor) -> Vec<(Option<String>, String, String)>
     out
 }
 
+fn current_modules(app: &mut WordApp, e: &Editor) -> Result<Vec<(String, String, String)>, String> {
+    let mut read = json!({});
+    if let Some(plugin) = &e.plugin {
+        read["plugin"] = json!(plugin);
+    }
+    let r = app.session.run("developer.modules", &read).map_err(|err| err.to_string())?;
+    let entries = r.get("modules").and_then(Value::as_array).ok_or_else(|| "the provider returned a malformed module list".to_string())?;
+    let mut out = Vec::with_capacity(entries.len());
+    for m in entries {
+        match (m.get("name").and_then(Value::as_str), m.get("kind").and_then(Value::as_str), m.get("source").and_then(Value::as_str)) {
+            (Some(n), Some(k), Some(src)) => out.push((n.to_string(), k.to_string(), src.to_string())),
+            _ => return Err("the provider returned a malformed module entry".into()),
+        }
+    }
+    Ok(out)
+}
+
+fn check_module_baseline(app: &mut WordApp, e: &Editor, name: &str, source: &str) -> Result<(), String> {
+    let current = current_modules(app, e)?.into_iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s);
+    let baseline = e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone());
+    if current != baseline && current.as_deref() != Some(source) {
+        return Err(format!("module {name} changed outside this editor; reopen or reload it before saving"));
+    }
+    Ok(())
+}
+
 /// Commits the open Visual Basic editor's current and parked drafts before a document save.
 pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
     let Some(mut dialog) = app.dialog.take() else { return Ok(()) };
@@ -345,23 +371,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
         }
         let mut committed = false;
         let mut save = |e: &mut Editor, name: String, source: String| -> Result<(), String> {
-            let mut read = json!({});
-            if let Some(plugin) = &e.plugin {
-                read["plugin"] = json!(plugin);
-            }
-            let current = app
-                .session
-                .run("developer.modules", &read)
-                .map_err(|err| err.to_string())?
-                .get("modules")
-                .and_then(Value::as_array)
-                .and_then(|a| a.iter().find(|m| m.get("name").and_then(Value::as_str) == Some(name.as_str())))
-                .and_then(|m| m.get("source").and_then(Value::as_str))
-                .map(str::to_string);
-            let baseline = e.modules.iter().find(|(n, _, _)| n == &name).map(|(_, _, src)| src.clone());
-            if current != baseline && current.as_deref() != Some(source.as_str()) {
-                return Err(format!("module {name} changed outside this editor; reopen or reload it before saving"));
-            }
+            check_module_baseline(app, e, &name, &source)?;
             let mut params = json!({"name": name, "source": source});
             if let Some(plugin) = &e.plugin {
                 params["plugin"] = json!(plugin);
@@ -714,20 +724,26 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             if elsewhere {
                 crossed(e);
             } else {
-                let mut params = json!({"name": name, "source": e.text});
-                if let Some(plugin) = &e.plugin {
-                    params["plugin"] = json!(plugin);
-                }
-                match app.run("developer.saveModule", params) {
-                    Ok(_) => {
-                        if let Some(m) = e.modules.get_mut(e.current) {
-                            m.2 = e.text.clone();
-                        }
-                        e.parked.retain(|(n, _)| *n != name);
-                        e.dirty = false;
-                        e.error = None;
-                    }
+                let text = e.text.clone();
+                match check_module_baseline(app, e, &name, &text) {
                     Err(err) => e.error = Some(err),
+                    Ok(()) => {
+                        let mut params = json!({"name": name, "source": text.clone()});
+                        if let Some(plugin) = &e.plugin {
+                            params["plugin"] = json!(plugin);
+                        }
+                        match app.run("developer.saveModule", params) {
+                            Ok(_) => {
+                                if let Some(m) = e.modules.get_mut(e.current) {
+                                    m.2 = text;
+                                }
+                                e.parked.retain(|(n, _)| *n != name);
+                                e.dirty = false;
+                                e.error = None;
+                            }
+                            Err(err) => e.error = Some(err),
+                        }
+                    }
                 }
             }
         }
@@ -739,6 +755,8 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             let source = format!("Attribute VB_Name = \"{name}\"\r\n");
             if elsewhere {
                 crossed(e);
+            } else if current_modules(app, e).is_ok_and(|ms| ms.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name))) {
+                e.error = Some(format!("module {name} already exists; reopen the editor to refresh the module list"));
             } else {
                 let mut params = json!({"name": name, "source": source});
                 if let Some(plugin) = &e.plugin {
