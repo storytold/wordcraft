@@ -306,6 +306,48 @@ fn txt_unicode_newlines_and_page_break() {
     assert_eq!(p_fifth.props.page_break_before, Some(true));
 }
 
+/// The imported body's paragraphs as (text, page break before).
+fn txt_pages(text: &str) -> Vec<(String, bool)> {
+    let d = import("txt", text.as_bytes()).unwrap().unwrap();
+    d.body
+        .iter()
+        .map(|b| match &**b {
+            Block::Para(p) => (p.plain_text(), p.props.page_break_before.unwrap_or(false)),
+            Block::Table(_) => panic!("a table from plain text"),
+        })
+        .collect()
+}
+
+#[test]
+fn txt_consecutive_form_feeds_keep_the_blank_page() {
+    let pages = txt_pages("A\u{000C}\u{000C}B");
+    assert_eq!(pages, [("A".to_string(), false), (String::new(), true), ("B".to_string(), true)]);
+    // The flow the exporters and layout read keeps it too.
+    let d = Document::from_text("A\u{000C}\u{000C}B");
+    let b = flat(&d);
+    assert!(
+        matches!(&b[..], [FBlock::Para(a), FBlock::Para(blank), FBlock::Para(c)]
+            if a.text() == "A" && !a.page_break && blank.inlines.is_empty() && blank.page_break && c.text() == "B" && c.page_break),
+        "{b:?}"
+    );
+    // Two blank pages for three breaks.
+    let pages = txt_pages("A\u{000C}\u{000C}\u{000C}B");
+    assert_eq!(pages.len(), 4);
+    assert!(pages[1..].iter().all(|(_, pb)| *pb) && pages[1].0.is_empty() && pages[2].0.is_empty(), "{pages:?}");
+}
+
+#[test]
+fn txt_leading_form_feed_breaks_before_the_first_paragraph() {
+    assert_eq!(txt_pages("\u{000C}A"), [("A".to_string(), true)]);
+    assert_eq!(txt_pages("A\n\u{000C}B"), [("A".to_string(), false), ("B".to_string(), true)]);
+}
+
+#[test]
+fn txt_trailing_form_feed_ends_with_an_empty_page() {
+    assert_eq!(txt_pages("A\u{000C}"), [("A".to_string(), false), (String::new(), true)]);
+    assert_eq!(txt_pages("A\u{000C}\n"), [("A".to_string(), false), (String::new(), true), (String::new(), false)]);
+}
+
 #[test]
 fn txt_export_writes_symbol_font_text_as_unicode() {
     let mut d = Document::from_text("Done J\u{F0FC}");

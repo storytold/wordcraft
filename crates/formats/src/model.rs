@@ -812,7 +812,8 @@ fn media_ext(key: &str, data: &[u8]) -> String {
 }
 
 /// A document paragraph as flow paragraphs: a page break character inside the text ends the
-/// paragraph, and the text after it starts a new one that carries `page_break`.
+/// paragraph, and the text after it starts a new one that carries `page_break`. Consecutive
+/// breaks give an empty paragraph for each blank page between them.
 pub fn flow_paras(doc: &Document, p: &Paragraph) -> Vec<Para> {
     flow_paras_in(doc, p, false)
 }
@@ -835,6 +836,9 @@ fn flow_paras_in(doc: &Document, p: &Paragraph, tracked: bool) -> Vec<Para> {
         mark_del: None,
     };
     let in_code = kind == Kind::Code;
+    // Whether `out` was started by a page break character: such a paragraph is a page of its
+    // own even when empty, so consecutive breaks keep the blank page between them.
+    let mut after_break = false;
     let mut k = 0usize;
     for (range, props) in p.run_ranges() {
         let Some(text) = p.text.get(range.clone()) else { continue };
@@ -863,7 +867,10 @@ fn flow_paras_in(doc: &Document, p: &Paragraph, tracked: bool) -> Vec<Para> {
                         mark_del: None,
                     };
                     let prev = std::mem::replace(&mut out, next);
-                    if prev.inlines.is_empty() {
+                    let prev_after_break = std::mem::replace(&mut after_break, true);
+                    // Only the text before the paragraph's first break goes away when empty: its
+                    // page break and list move on to the text after the break.
+                    if prev.inlines.is_empty() && !prev_after_break {
                         out.page_break |= prev.page_break;
                         out.list = prev.list;
                     } else {
