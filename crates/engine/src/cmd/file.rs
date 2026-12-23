@@ -400,17 +400,10 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
-    if let Some(source) = s.path.as_deref() {
-        let same_path = source == output || crate::io::canonical(source).is_some_and(|source| crate::io::canonical(output).as_ref() == Some(&source));
-        #[cfg(unix)]
-        let same_path = same_path || {
-            use std::os::unix::fs::MetadataExt;
-            matches!((std::fs::metadata(source), std::fs::metadata(output)),
-                (Ok(source), Ok(output)) if (source.dev(), source.ino()) == (output.dev(), output.ino()))
-        };
-        if same_path {
-            return Err(CmdError::Params("An export copy cannot replace the working document".into()));
-        }
+    if let Some(source) = s.path.as_deref()
+        && crate::io::copy_aliases_source(source, output).map_err(CmdError::Params)?
+    {
+        return Err(CmdError::Params("An export copy cannot replace the working document".into()));
     }
     Ok(())
 }

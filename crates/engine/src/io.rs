@@ -125,6 +125,25 @@ pub fn is_empty_file(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Check the export destination under the same access rules as the eventual write.
+pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::Path) -> Result<bool, String> {
+    crate::file_access::check_write(&output.to_string_lossy())?;
+    if source == output {
+        return Ok(true);
+    }
+    // A document saved by automation may live in a write-only output root.
+    let path = source.to_string_lossy();
+    crate::file_access::check_read(&path).or_else(|_| crate::file_access::check_write(&path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(source), std::fs::metadata(output)) {
+            return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()));
+        }
+    }
+    Ok(canonical(source).is_some_and(|resolved| canonical(output).as_ref() == Some(&resolved)))
+}
+
 /// The canonical form of `path` (symbolic links and `.`/`..` resolved), for telling whether two
 /// spellings name one file; `None` when it can't be resolved or is outside the readable roots.
 #[cfg(not(target_arch = "wasm32"))]

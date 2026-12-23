@@ -17526,10 +17526,17 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     assert_ne!(std::fs::read(&path).unwrap(), theirs);
     s.run("text.insert", &json!({"text": "on "})).unwrap();
     s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here last");
-    // A copy written over the file is the file now: AutoSave goes on from it.
-    s.run("file.save", &json!({"path": p, "copy": true})).unwrap();
+    // Export copies cannot replace the working document: the refusal keeps its bytes
+    // and stamp, so AutoSave still works against the file that was last saved here.
+    let before_copy = std::fs::read(&path).unwrap();
+    let stamp_before_copy = s.disk_stamp;
     s.run("text.insert", &json!({"text": "copied "})).unwrap();
-    s.run("file.save", &json!({"ifUnchanged": true})).expect("the copy is the file now");
+    let err = s.run("file.save", &json!({"path": p, "copy": true})).unwrap_err().to_string();
+    assert!(err.contains("working document"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before_copy);
+    assert_eq!(s.disk_stamp, stamp_before_copy);
+    assert!(s.dirty);
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the refused copy left the file as we saved it");
     // Without a record of how the file looked, no conditional write; the user's own save writes.
     s.disk_stamp = None;
     s.run("text.insert", &json!({"text": "unknown "})).unwrap();
