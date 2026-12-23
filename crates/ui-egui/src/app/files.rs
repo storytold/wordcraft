@@ -613,8 +613,13 @@ impl WordApp {
                 return Ok(pending);
             }
         }
-        if self.closes_only_its_window("file.close", params) && self.close_window_only() {
-            return Ok(json!({"closed": true, "window": true}));
+        if self.closes_only_its_window("file.close", params) {
+            // The closing window's document stays open: commit any dirty VBA drafts before the
+            // window (and its editor) goes away.
+            self.commit_vba_drafts()?;
+            if self.close_window_only() {
+                return Ok(json!({"closed": true, "window": true}));
+            }
         }
         if params.get("save").and_then(Value::as_bool) == Some(true) {
             // A comment still being typed refuses before anything is written.
