@@ -398,17 +398,10 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
-    if let Some(source) = s.path.as_deref() {
-        let same_path = source == output || crate::io::canonical(source).is_some_and(|source| crate::io::canonical(output).as_ref() == Some(&source));
-        #[cfg(unix)]
-        let same_path = same_path || {
-            use std::os::unix::fs::MetadataExt;
-            matches!((std::fs::metadata(source), std::fs::metadata(output)),
-                (Ok(source), Ok(output)) if (source.dev(), source.ino()) == (output.dev(), output.ino()))
-        };
-        if same_path {
-            return Err(CmdError::Params("An export copy cannot replace the working document".into()));
-        }
+    if let Some(source) = s.path.as_deref()
+        && crate::io::copy_aliases_source(source, output).map_err(CmdError::Params)?
+    {
+        return Err(CmdError::Params("An export copy cannot replace the working document".into()));
     }
     Ok(())
 }
@@ -478,7 +471,13 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.clear_recovery_before_password()?;
         s.password = Some(crate::io::Password::new(pw));
     }
-    if !as_copy {
+    #[cfg(target_os = "linux")]
+    let confirmed_loss = confirmed.as_ref().is_some_and(|out| out.path() == path && out.password_loss_confirmed)
+        && s.password.is_some()
+        && !crate::io::can_encrypt(&name());
+    #[cfg(not(target_os = "linux"))]
+    let confirmed_loss = false;
+    if !as_copy && !confirmed_loss {
         check_keeps_password(s, &name()).map_err(CmdError::Params)?;
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -586,6 +585,11 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(result);
     }
     if saves_document {
+        // Only a successful adopting save changes subsequent saves. Copies keep the original password.
+        if confirmed_loss {
+            s.password = None;
+            s.note_password_change();
+        }
         s.path = Some(path.clone());
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);

@@ -1738,3 +1738,56 @@ fn save_as_format_loss_requires_current_consent_and_destination() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn save_as_format_loss_checks_pending_markdown_and_password_consent() {
+    for action in ["markdown", "password-cancel", "password-continue", "password-conflict", "password-copy"] {
+        let dir = scratch(&format!("save-consent-{action}"));
+        let path = dir.join(if action == "password-copy" { "copy.txt" } else { "converted.rtf" });
+        let (mut app, files) = async_app();
+        typed(&mut app);
+        if action == "markdown" {
+            app.session.path = Some(dir.join("source.md"));
+            app.session.run("view.markdownSource", &json!({})).unwrap();
+        } else {
+            app.session.run("file.encrypt", &json!({"password": "fixture-password"})).unwrap();
+            assert!(app.session.run("file.save", &json!({"path": path})).is_err());
+            assert!(!path.exists());
+        }
+        app.save_as_dialog();
+        answer(&files, path.to_str());
+        assert_eq!(app.poll_file_dialog().unwrap().unwrap()["pending"], "saveFormatLoss");
+        let id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+        let context = egui::Context::default();
+        if action == "markdown" {
+            let rev = app.session.rev();
+            // The source pane binds directly to this buffer, outside command dispatch.
+            app.session.md_source.as_mut().unwrap().text = "Pending Markdown".into();
+            app.session.dirty = true;
+            assert_eq!(app.session.rev(), rev);
+        }
+        if action == "password-conflict" {
+            std::fs::write(&path, b"competing save").unwrap();
+        }
+        if action == "password-cancel" {
+            app.dialog_host.cancel_by_id(&context, id);
+        } else {
+            app.dialog_host.confirm_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        assert!(app.session.confirmed_output.is_none());
+        assert_eq!(app.session.dirty, action != "password-continue");
+        assert_eq!(app.session.password.is_some(), !matches!(action, "markdown" | "password-continue"));
+        match action {
+            "password-continue" => {
+                assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+                assert!(saved_text(&path).contains(UNSAVED));
+            }
+            "password-copy" => assert!(std::fs::read_to_string(&path).unwrap().contains(UNSAVED)),
+            "password-conflict" => assert_eq!(std::fs::read(&path).unwrap(), b"competing save"),
+            _ => assert!(!path.exists()),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

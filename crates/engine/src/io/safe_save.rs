@@ -197,7 +197,7 @@ fn check_writable_destination(windows: bool, permissions: Option<&fs::Permission
     Ok(())
 }
 
-fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result<()> {
+pub(super) fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result<()> {
     // macOS SMB can reject even a no-op chmod when the server lets the user write and
     // rename files but bars ACL changes (#10086). Skip it if the modes already match.
     #[cfg(unix)]

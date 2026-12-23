@@ -217,6 +217,8 @@ struct SaveFormatLoss {
     revision: u64,
     password: Option<wordcraft_engine::Password>,
     password_revision: u64,
+    markdown: Option<String>,
+    loses_password: bool,
     roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
     output: wordcraft_engine::io::confirmed_output::CapturedOutput,
 }
@@ -241,6 +243,8 @@ pub(crate) fn open_save_format_loss(
         revision: app.session.rev(),
         password: app.session.password.clone(),
         password_revision: app.session.password_rev(),
+        markdown: app.session.md_source.as_ref().map(|src| src.text.clone()),
+        loses_password,
         roots: wordcraft_engine::file_access::current(),
         output,
     });
@@ -259,10 +263,11 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
             && pending.document == app.session.document_id()
             && pending.revision == app.session.rev()
             && pending.password == app.session.password
-            && pending.password_revision == app.session.password_rev();
+            && pending.password_revision == app.session.password_rev()
+            && pending.markdown.as_deref() == app.session.md_source.as_ref().map(|src| src.text.as_str());
         let result = if write {
             let path = pending.output.path().to_string_lossy().into_owned();
-            app.session.confirmed_output = Some(pending.output);
+            app.session.confirmed_output = Some(if pending.loses_password { pending.output.confirm_password_loss() } else { pending.output });
             let result = wordcraft_engine::file_access::confine(pending.roots.as_ref(), || app.run("file.save", json!({"path": path})));
             app.session.confirmed_output = None;
             Some(result)

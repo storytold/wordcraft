@@ -4,7 +4,7 @@ mod native {
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,6 +93,64 @@ mod native {
     fn owns(path: &Path, expected: (u64, u64)) -> bool {
         fs::symlink_metadata(path).is_ok_and(|info| info.is_file() && identity(&info) == expected)
     }
+    // Keep the stage in a private, pinned directory. Never recursively delete a directory
+    // or a file substituted by another writer. A failed recovery leaves the displaced entry.
+    struct Stage {
+        path: PathBuf,
+        dir: File,
+    }
+    impl Stage {
+        fn create(parent: &Path) -> io::Result<Self> {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+            for _ in 0..32 {
+                let path = parent.join(format!(".lumen-save-{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => {
+                        let dir = OpenOptions::new().read(true).custom_flags(0o200000 | 0o400000).open(&path)?;
+                        let meta = dir.metadata()?;
+                        if meta.mode() & 0o077 != 0 || meta.uid() != fs::metadata("/proc/self")?.uid() {
+                            return Err(io::Error::other("Unable to reserve a private output directory"));
+                        }
+                        return Ok(Self { path, dir });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::other("Unable to reserve an exclusive output directory"))
+        }
+    }
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            if let (Ok(a), Ok(b)) = (fs::symlink_metadata(&self.path), self.dir.metadata())
+                && identity(&a) == identity(&b)
+            {
+                let _ = fs::remove_dir(&self.path);
+            }
+        }
+    }
+
+    // EXCHANGE keeps the displaced entry available for inspection and rollback. The
+    // exchange itself updates ctime, so compare all other captured facts afterwards.
+    fn exchange_checked(stage: &Path, target: &Path, owned: (u64, u64), old: &CapturedEntry) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let exchange = || renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE).map_err(io::Error::from);
+        exchange()?;
+        let matches = fs::symlink_metadata(stage).is_ok_and(|meta| {
+            let mut displaced = EntryFacts::from(&meta);
+            displaced.changed = old.facts.changed;
+            displaced == old.facts
+        });
+        if !owns(target, owned) {
+            return Err(io::Error::other("The output changed during publication. The displaced file was retained for recovery."));
+        }
+        if !matches {
+            exchange()?;
+            return Err(io::Error::other("The confirmed output changed during publication"));
+        }
+        fs::remove_file(stage)
+    }
+
     pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<fs::Metadata> {
         publish_checked(path, bytes, Some(captured), |_| Ok(()), || Ok(()))
     }
@@ -126,25 +184,17 @@ mod native {
             captured.validate(&directory, &target)?;
         }
         let permissions = fs::symlink_metadata(&target).ok().filter(|info| info.is_file()).map(|info| info.permissions());
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
-        let mut created = None;
-        for _ in 0..32 {
-            let temporary = anchored.join(format!(".lumen-save-{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary) {
-                Ok(file) => {
-                    created = Some((temporary, file));
-                    break;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        let (temporary, mut file) = created.ok_or_else(|| io::Error::other("Unable to reserve an exclusive output file"))?;
+        let stage = Stage::create(&anchored)?;
+        let temporary = PathBuf::from(format!("/proc/self/fd/{}/document", stage.dir.as_raw_fd()));
+        // New documents inherit the normal creation mode, umask and default ACL.
+        // The directory keeps the contents private throughout preparation.
+        let mode = if permissions.is_some() { 0o600 } else { 0o666 };
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
         let owned = identity(&file.metadata()?);
         let result = (|| {
             file.write_all(bytes)?;
             if let Some(permissions) = permissions {
-                file.set_permissions(permissions)?;
+                super::super::safe_save::preserve_permissions(&file, permissions)?;
             }
             file.sync_all()?;
             before_commit(&temporary)?;
@@ -157,18 +207,34 @@ mod native {
             if let Some(captured) = captured {
                 captured.validate(&directory, &target)?;
             }
-            let written = file.metadata()?;
             before_publish()?;
-            if captured.is_some_and(|captured| captured.entry.is_none()) {
-                // A new entry can appear after validation; never replace it without consent.
-                use rustix::fs::{CWD, RenameFlags, renameat_with};
-                renameat_with(CWD, &temporary, CWD, &target, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+            if !owns(&temporary, owned) {
+                return Err(io::Error::other("The reserved output file changed"));
+            }
+            let existing = captured.and_then(|c| c.entry.as_ref());
+            if let Some(captured) = captured.filter(|_| existing.is_some()) {
+                captured.validate(&directory, &target)?;
+            }
+            if identity(&fs::metadata(parent)?) != identity(&parent_info) {
+                return Err(io::Error::other("The output directory changed"));
+            }
+            if let Some(old) = existing {
+                exchange_checked(&temporary, &target, owned, old)?;
+            } else if captured.is_some() {
+                // Linking the open descriptor publishes exactly these bytes and atomically
+                // refuses an intervening entry. A substituted staging name is never used.
+                use rustix::fs::{AtFlags, CWD, linkat};
+                let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
+                linkat(CWD, descriptor.as_str(), &directory, name, AtFlags::SYMLINK_FOLLOW).map_err(io::Error::from)?;
             } else {
                 fs::rename(&temporary, &target)?;
             }
-            Ok(written)
+            if !owns(path, owned) || identity(&fs::metadata(parent)?) != identity(&parent_info) {
+                return Err(io::Error::other("The selected output changed during publication"));
+            }
+            file.metadata()
         })();
-        if result.is_err() && owns(&temporary, owned) {
+        if owns(&temporary, owned) {
             let _ = fs::remove_file(&temporary);
         }
         result
@@ -293,13 +359,13 @@ mod native {
             let result = publish_with(&target, b"copy", |stage| {
                 fs::remove_file(stage)?;
                 fs::hard_link(&original, stage)?;
-                foreign = Some(stage.file_name().unwrap().to_owned());
+                foreign = Some(fs::canonicalize(stage)?);
                 Ok(())
             });
             assert!(result.is_err());
             assert!(!target.exists());
             assert_eq!(fs::read(&original).unwrap(), b"original");
-            assert_eq!(fs::read(root.0.join(foreign.unwrap())).unwrap(), b"original");
+            assert_eq!(fs::read(foreign.unwrap()).unwrap(), b"original");
         }
         #[test]
         fn publication_failure_cleans_owned_staging_and_preserves_existing_target() {
@@ -410,6 +476,108 @@ mod native {
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
         }
         #[test]
+        fn new_output_inherits_normal_creation_permissions() {
+            let root = Fixture::new();
+            let path = root.path("new");
+            let reference = root.path("ordinary");
+            fs::write(&reference, b"ordinary").unwrap();
+            let captured = capture(&path).unwrap();
+            publish_captured(&path, b"new", &captured).unwrap();
+            assert_eq!(fs::metadata(path).unwrap().permissions(), fs::metadata(reference).unwrap().permissions());
+        }
+
+        #[test]
+        fn late_existing_edits_and_replacements_survive() {
+            for replace in [false, true] {
+                let root = Fixture::new();
+                let path = root.path("copy");
+                fs::write(&path, b"old").unwrap();
+                let captured = capture(&path).unwrap();
+                let result = publish_checked(
+                    &path,
+                    b"new",
+                    Some(&captured),
+                    |_| Ok(()),
+                    || {
+                        if replace {
+                            fs::remove_file(&path)?;
+                        }
+                        fs::write(&path, b"other writer")
+                    },
+                );
+                assert!(result.is_err());
+                assert_eq!(fs::read(&path).unwrap(), b"other writer");
+                assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+            }
+        }
+
+        #[test]
+        fn exchange_restores_an_unexpected_displaced_file() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            fs::write(&path, b"old").unwrap();
+            let captured = capture(&path).unwrap();
+            let stage = root.path("staging");
+            fs::write(&stage, b"prepared").unwrap();
+            let id = identity(&fs::metadata(&stage).unwrap());
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, b"competing save").unwrap();
+            assert!(exchange_checked(&stage, &path, id, captured.entry.as_ref().unwrap()).is_err());
+            assert_eq!(fs::read(path).unwrap(), b"competing save");
+            assert_eq!(fs::read(stage).unwrap(), b"prepared");
+        }
+
+        #[test]
+        fn late_parent_and_stage_changes_are_refused() {
+            for existing in [false, true] {
+                for change_parent in [false, true] {
+                    let root = Fixture::new();
+                    let parent = root.path("selected");
+                    let moved = root.path("moved");
+                    fs::create_dir(&parent).unwrap();
+                    let path = parent.join("copy");
+                    if existing {
+                        fs::write(&path, b"old").unwrap();
+                    }
+                    let captured = capture(&path).unwrap();
+                    let staging = std::cell::OnceCell::new();
+                    let result = publish_checked(
+                        &path,
+                        b"new",
+                        Some(&captured),
+                        |stage| {
+                            staging.set(fs::canonicalize(stage)?).unwrap();
+                            Ok(())
+                        },
+                        || {
+                            if change_parent {
+                                fs::rename(&parent, &moved)?;
+                                fs::create_dir(&parent)
+                            } else {
+                                let stage = staging.get().unwrap();
+                                fs::remove_file(stage)?;
+                                fs::write(stage, b"foreign")
+                            }
+                        },
+                    );
+                    assert!(result.is_err());
+                    let original = if change_parent {
+                        assert!(!path.exists());
+                        moved.join("copy")
+                    } else {
+                        assert_eq!(fs::read(staging.get().unwrap()).unwrap(), b"foreign");
+                        path
+                    };
+                    if existing {
+                        assert_eq!(fs::read(original).unwrap(), b"old");
+                    } else {
+                        assert!(!original.exists());
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn confirmed_ordinary_publication_preserves_existing_permissions() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -431,8 +599,17 @@ pub struct CapturedOutput {
     path: std::path::PathBuf,
     #[cfg(target_os = "linux")]
     captured: native::Captured,
+    #[cfg(target_os = "linux")]
+    pub(crate) password_loss_confirmed: bool,
 }
 impl CapturedOutput {
+    /// Authorize just this one selected output after the explicit password-loss warning.
+    #[cfg(target_os = "linux")]
+    pub fn confirm_password_loss(mut self) -> Self {
+        self.password_loss_confirmed = true;
+        self
+    }
+
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -442,7 +619,7 @@ pub fn capture_output(path: &std::path::Path) -> Result<CapturedOutput, String> 
     {
         crate::file_access::check_write(&path.to_string_lossy())?;
         native::capture(path)
-            .map(|captured| CapturedOutput { path: path.to_owned(), captured })
+            .map(|captured| CapturedOutput { path: path.to_owned(), captured, password_loss_confirmed: false })
             .map_err(|error| format!("{}: {error}", path.display()))
     }
     #[cfg(not(target_os = "linux"))]
@@ -454,9 +631,14 @@ pub fn write_captured(output: &CapturedOutput, bytes: &[u8]) -> Result<super::Fi
     #[cfg(target_os = "linux")]
     {
         crate::file_access::check_write(&output.path.to_string_lossy())?;
-        native::publish_captured(&output.path, bytes, &output.captured)
-            .map(|metadata| super::FileStamp::of(&metadata))
-            .map_err(|error| format!("{}: {error}", output.path.display()))
+        native::publish_captured(&output.path, bytes, &output.captured).map(|metadata| super::FileStamp::of(&metadata)).map_err(|error| {
+            // An in-place provider fallback would bypass the confirmed entry checks.
+            if error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(18 | 95)) {
+                format!("{}: this location does not support a confirmed atomic save. Choose another folder. ({error})", output.path.display())
+            } else {
+                format!("{}: {error}", output.path.display())
+            }
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
