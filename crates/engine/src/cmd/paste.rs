@@ -801,7 +801,12 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
-    let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
+    let show_hidden = s.view.marks || s.prefs.marks.hidden;
+    let end = if frag.source == Some(s.document_id()) {
+        s.doc.insert_fragment_linked_shown(&at, &frag, show_hidden)?
+    } else {
+        s.doc.insert_fragment_shown(&at, &frag, show_hidden)?
+    };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
     if frag.blocks.len() > 1
         && let Some(Block::Para(first)) = frag.blocks.first()

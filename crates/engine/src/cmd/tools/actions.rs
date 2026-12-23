@@ -230,7 +230,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
             }
         };
         let at = delete_selection(s)?;
-        let end = s.doc.insert_fragment(&at, &frag)?;
+        let end = s.doc.insert_fragment_shown(&at, &frag, s.view.marks || s.prefs.marks.hidden)?;
         s.sel = Selection::caret(end);
     }
     let document: Vec<&str> = s.doc.glossary.iter().filter(|e| e.gallery == gallery).map(|e| e.name.as_str()).collect();
