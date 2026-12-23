@@ -36,9 +36,6 @@ struct ElsewhereContext {
     move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
-/// What Repeat ran before a command, and how many steps the macro being recorded had.
-type Noted = (Option<(String, Value)>, usize);
-
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
         self.math_left = false;
@@ -153,7 +150,12 @@ impl Session {
         let blocks_before = guard.then(|| self.building_blocks.clone());
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
-        let noted = self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // What Repeat and the macro being recorded held before this command noted itself: a
+        // command that fails and is rolled back leaves no trace in either.
+        // Only a mutating command is ever put back (`forget_note`), so the Repeat record, which
+        // holds the last command's whole parameters, is copied for those alone.
+        let noted_before = (self.last_command.as_ref().filter(|_| spec.mutates).cloned(), self.recording.as_ref().map(|(_, steps)| steps.len()));
+        self.note_for_macro_and_repeat(id, spec.mutates, params);
         // Capture the math state and caret before `leave_math_for_command` runs, so a failed
         // command that leaves an equation puts both (and `math_left`) back as they were.
         let math_before = self.math.clone();
@@ -289,6 +291,9 @@ impl Session {
             // No Set As Default switches documents: whatever it queued is dropped.
             self.edit_after = edit_after_before;
             self.pending_template = template_before;
+            if let Err(e) = &result {
+                self.forget_note(spec.mutates, e, noted_before);
+            }
             return self.finish_elsewhere(
                 ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
                 result,
@@ -322,7 +327,7 @@ impl Session {
                 results_selection_before,
             }),
             Err(e) => {
-                self.forget_refused(e, noted);
+                self.forget_note(spec.mutates, e, noted_before);
                 self.edit_after = edit_after_before;
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
@@ -384,11 +389,30 @@ impl Session {
         result
     }
 
-    /// Macro recording and Repeat: notes the command for both, with no password. If the
-    /// command took Repeat's place, returns what Repeat ran before and how many steps the
-    /// recording had, for [`Self::forget_refused`].
-    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) -> Option<Noted> {
-        let steps_before = self.recording.as_ref().map_or(0, |(_, steps)| steps.len());
+    /// Puts Repeat and the macro being recorded back as they were before a command that was
+    /// refused as not available noted itself (and any command it ran) in them: a refused command
+    /// is neither repeated nor replayed. The macro keeps its steps when it was stopped meanwhile.
+    /// So is an edit refused until the caller accepts that it can't be tracked: only the accepted
+    /// one counts. Other failures keep their record, so Repeat can try the command again.
+    fn forget_note(&mut self, mutates: bool, why: &CmdError, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
+        let refused = match why {
+            CmdError::Disabled(_) => true,
+            CmdError::Failed(why) => why == crate::cmd::table::UNTRACKED_EDIT,
+            _ => false,
+        };
+        if !mutates || !refused {
+            return;
+        }
+        self.last_command = last_command;
+        if let (Some(len), Some((_, recorded))) = (steps, self.recording.as_mut())
+            && recorded.len() >= len
+        {
+            recorded.truncate(len);
+        }
+    }
+
+    /// Macro recording and Repeat: notes the command for both, with no password.
+    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) {
         // Macro recording and Repeat.
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
@@ -410,21 +434,7 @@ impl Session {
             steps.push((id.to_string(), kept()));
         }
         if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
-            return Some((self.last_command.replace((id.to_string(), kept())), steps_before));
-        }
-        None
-    }
-
-    /// An edit refused until the caller accepts that it can't be tracked was not made: only the
-    /// accepted one is recorded and repeated.
-    fn forget_refused(&mut self, error: &CmdError, noted: Option<Noted>) {
-        if matches!(error, CmdError::Failed(why) if why == crate::cmd::table::UNTRACKED_EDIT)
-            && let Some((repeat, steps_before)) = noted
-        {
-            self.last_command = repeat;
-            if let Some((_, steps)) = self.recording.as_mut() {
-                steps.truncate(steps_before);
-            }
+            self.last_command = Some((id.to_string(), kept()));
         }
     }
 

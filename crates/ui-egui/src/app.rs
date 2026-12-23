@@ -288,7 +288,6 @@ impl WordApp {
             // run inside its folders, as that pass did.
             let roots = self.pass_roots.take();
             wordcraft_engine::file_access::confine(roots.as_ref(), || self.run_fired(&ctx, &out));
-            self.canvas.take_focus_after_pass(&ctx);
             self.native_scale = theme::usable_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
             if let Some(native) = ctx.native_pixels_per_point()
                 && let Some(old) = self.legacy_interface_size.take()
@@ -493,6 +492,7 @@ impl WordApp {
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
+        self.canvas.take_focus_after_pass(&ctx);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active

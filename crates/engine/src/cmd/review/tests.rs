@@ -2515,3 +2515,56 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// #11724: new, replied and edited comments take the comment text style, adding it once if the
+/// document has none, and reusing the document's own whatever its id.
+#[test]
+fn comment_paragraphs_take_the_comment_text_style() {
+    use wordcraft_doc::{StoryRef, Style, StyleKind};
+    fn styles_of(s: &Session, id: u64) -> Vec<Option<String>> {
+        let story = StoryRef::Part(s.doc.comments[&(id as u32)].part);
+        s.doc.para_paths(story).iter().filter_map(|path| s.doc.para(story, path)).map(|p| p.props.style.clone()).collect()
+    }
+    let named = |s: &Session| s.doc.styles.styles.iter().filter(|st| st.name == "annotation text").count();
+
+    let mut s = Session::new(Document::from_text("target"));
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    let reply = s.run("review.reply", &json!({"id": id, "text": "answer"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.editComment", &json!({"id": id, "text": "one\ntwo"})).unwrap();
+    let style = Some("CommentText".to_string());
+    assert_eq!(styles_of(&s, id), vec![style.clone(), style.clone()]);
+    assert_eq!(styles_of(&s, reply), vec![style]);
+    assert_eq!(named(&s), 1);
+
+    let mut d = Document::from_text("target");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(Style { id: "a7".into(), name: "annotation text".into(), ..Default::default() });
+    let mut s = Session::new(d);
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(styles_of(&s, id), vec![Some("a7".to_string())]);
+    assert_eq!(named(&s), 1);
+
+    // Adding the style neither replaces one that has the id nor defines one the text names.
+    let mut d = Document::from_text("target");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(Style { id: "CommentText".into(), kind: StyleKind::Character, ..Default::default() });
+    let body = StoryRef::Body;
+    let path = d.para_paths(body)[0].clone();
+    d.para_mut(body, &path).unwrap().props.style = Some("CommentText1".into());
+    let mut s = Session::new(d);
+    s.run("review.restrict", &json!({"mode": "comments"})).unwrap();
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    let added = styles_of(&s, id)[0].clone().unwrap();
+    assert!(added != "CommentText" && added != "CommentText1", "{added}");
+    assert_eq!(s.doc.styles.get("CommentText").unwrap().kind, StyleKind::Character);
+    assert!(s.doc.styles.get("CommentText1").is_none());
+
+    // Formatting limited to the document's styles: a locked comment style isn't applied.
+    let mut s = Session::new(Document::from_text("target"));
+    let id = s.run("review.newComment", &json!({"text": "note"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.restrict", &json!({"formatting": true, "lockedStyles": ["CommentText"]})).unwrap();
+    let reply = s.run("review.reply", &json!({"id": id, "text": "answer"})).unwrap()["id"].as_u64().unwrap();
+    let second = s.run("review.newComment", &json!({"text": "more"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.editComment", &json!({"id": id, "text": "edited"})).unwrap();
+    for id in [id, reply, second] {
+        assert_eq!(styles_of(&s, id), vec![None]);
+    }
+}
