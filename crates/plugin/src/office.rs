@@ -319,9 +319,10 @@ fn https_url(s: &str) -> Option<String> {
 /// Whether a VersionOverrides' additional requirement sets are supported by this host.
 fn override_requirements_ok(vo: &Node) -> bool {
     let Some(sets) = vo.child("Requirements").and_then(|r| r.child("Sets")) else { return true };
+    let default_min = sets.attr("DefaultMinVersion").unwrap_or("1.1").trim();
     sets.children("Set").all(|s| {
         let name = s.attr("Name").unwrap_or("").trim();
-        let min = s.attr("MinVersion").unwrap_or("1.1").trim();
+        let min = s.attr("MinVersion").unwrap_or(default_min).trim();
         let Some((maj, minv)) = min.split_once('.').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) else {
             return false;
         };

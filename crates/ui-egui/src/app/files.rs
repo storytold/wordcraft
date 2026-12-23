@@ -69,8 +69,14 @@ impl WordApp {
             match step {
                 GuardStep::Ask(doc) => return self.ask_prompt(doc, reason.take()),
                 GuardStep::Cancelled => {
-                    if self.closing.as_ref().is_some_and(|c| c.then == "file.open") {
-                        crate::plugin_ui::open_cancelled(self);
+                    let cancelled_path = self
+                        .closing
+                        .as_ref()
+                        .filter(|c| c.then == "file.open")
+                        .and_then(|c| c.params.get("path").and_then(Value::as_str))
+                        .map(str::to_string);
+                    if let Some(path) = cancelled_path {
+                        crate::plugin_ui::open_cancelled_path(self, &path);
                     }
                     self.cancel_closing();
                     return Ok(json!({"done": false}));
@@ -210,8 +216,8 @@ impl WordApp {
         let r = match self.execute_held_back(&closing.then, closing.params) {
             Ok(r) => r,
             Err(e) => {
-                if then_open {
-                    crate::plugin_ui::open_cancelled(self);
+                if let Some(path) = &open_path {
+                    crate::plugin_ui::open_cancelled_path(self, path);
                 }
                 return Err(e);
             }
@@ -660,7 +666,7 @@ impl WordApp {
     fn commit_vba_drafts(&mut self) -> Result<(), String> {
         crate::dialogs::dialogs_developer::save_drafts(self)?;
         let doc = self.session.document_id();
-        if let Some((wid, dialog)) = self.windows.take_dirty_vba_dialog(doc) {
+        while let Some((wid, dialog)) = self.windows.take_dirty_vba_dialog(doc) {
             let shown = self.dialog.take();
             self.dialog = Some(dialog);
             let res = crate::dialogs::dialogs_developer::save_drafts(self);

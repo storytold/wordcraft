@@ -442,10 +442,10 @@ pub(crate) fn complete_deferred(app: &mut WordApp, d: DeferredOpen, result: &Val
     apply_open_result(app, d);
 }
 
-/// The pending open was cancelled (password prompt cancelled, open refused): discard its dialog
-/// and notice rather than letting them run over the document that is still open (#8297).
-pub(crate) fn open_cancelled(app: &mut WordApp) {
-    app.plugin_open.clear();
+/// The pending open for `path` was cancelled (password prompt cancelled, open refused): discard
+/// only that request's dialog and notice, keeping other windows' pending opens (#8297).
+pub(crate) fn open_cancelled_path(app: &mut WordApp, path: &str) {
+    app.plugin_open.retain(|d| d.path != path);
 }
 
 /// Cancels only the deferred open waiting on password prompt `prompt`.

@@ -218,6 +218,7 @@ pub fn run_function(app: &mut WordApp, plugin: &str, url: &str, function: &str, 
         return;
     };
     if app.office.calls.len() >= MAX_CALLS {
+        app.status(crate::tl!("Too many Office add-in function calls are already pending; this command was refused."));
         return;
     }
     host.load_hidden(&k, url, &allowed_origins(plugin, url));
@@ -307,7 +308,21 @@ pub fn pump(app: &mut WordApp, now: f64) {
     selection_events(app);
     // A closed document's hidden function pages are not reused: release their web views.
     let open: std::collections::HashSet<u64> = app.session.documents().iter().map(|d| d.id).collect();
-    let stale: Vec<String> = app.office.function_documents.iter().filter(|(_, d)| !open.contains(d)).map(|(k, _)| k.clone()).collect();
+    let stale: Vec<String> = app
+        .office
+        .function_documents
+        .iter()
+        .filter(|(k, d)| {
+            !open.contains(d)
+                || !app
+                    .office
+                    .function_pages
+                    .iter()
+                    .find(|(fk, _)| fk == *k)
+                    .is_some_and(|(_, p)| wordcraft_plugin::get(p).is_some_and(|q| q.active()))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
     for k in stale {
         if let Some(host) = app.services.office.as_mut() {
             host.close(&k);
