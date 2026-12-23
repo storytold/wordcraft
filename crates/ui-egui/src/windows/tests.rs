@@ -1680,6 +1680,32 @@ fn typing_after_a_ribbon_tab_click_goes_into_a_child_windows_document() {
     assert!(a.session.doc.plain_text(note).contains("A note"), "and the typing goes there");
 }
 
+/// A ribbon tab opened with the keys keeps the focus, in a child window too: the next keys go on through the ribbon and
+/// not into the document.
+#[test]
+fn a_ribbon_tab_opened_with_the_keys_keeps_the_focus_in_a_child_window() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Body");
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0));
+    rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+    // The name of the node with the focus after `key`.
+    let mut press = |a: &mut WordApp, key| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for events in [vec![event(true)], vec![event(false)], vec![]] {
+            rig.frame_with_reported_info(a, Vec::new(), events);
+        }
+        assert_ne!(a.active_viewport(), ViewportId::ROOT);
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == a.active_viewport()).expect("the document's window draws");
+        tree.name_of(craft::ui::testing::access::focused_key(tree)).map(str::to_owned)
+    };
+    let on_tabs = (0..4).any(|_| press(&mut a, egui::Key::F6).as_deref() == Some("Home"));
+    assert!(on_tabs, "F6 goes through the window's regions, the ribbon's tabs among them");
+    press(&mut a, egui::Key::ArrowRight);
+    let focused = press(&mut a, egui::Key::Enter);
+    assert_eq!(a.ui.tab, "Insert", "Enter opens the tab beside Home");
+    assert_eq!(focused.as_deref(), Some("Insert"), "the focus stays on the tab");
+}
+
 /// #10142: releases from separate ribbon passes can share a single app command drain.
 #[test]
 fn queued_format_painter_clicks_keep_their_originating_windows() {
