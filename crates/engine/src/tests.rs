@@ -3055,14 +3055,18 @@ fn copy_exports_style_inherited_paragraph_shading_to_clipboard_html() {
     assert_eq!(p.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
 }
 
-/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps run
-/// shading on that word alone and leaves the destination paragraph unshaded (#6157).
+/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps its
+/// colour on that word alone and leaves the destination paragraph unshaded (#6157). A CSS
+/// background stays run shading; a `<mark>` is a highlighter mark, so it comes in as a yellow
+/// highlight, as Word pastes it.
 #[test]
 fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
-    for (html, want) in [
-        (r#"<span style="background-color:yellow">word</span>"#, wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r"<mark>word</mark>", wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r#"<code style="background-color:#eeeeee">word</code>"#, wordcraft_doc::Rgb(0xee, 0xee, 0xee)),
+    use wordcraft_doc::props::Highlight;
+    let yellow = wordcraft_doc::Rgb(0xff, 0xff, 0x00);
+    for (html, want, want_highlight) in [
+        (r#"<span style="background-color:yellow">word</span>"#, Some(yellow), None),
+        (r"<mark>word</mark>", None, Some(Highlight::Yellow)),
+        (r#"<code style="background-color:#eeeeee">word</code>"#, Some(wordcraft_doc::Rgb(0xee, 0xee, 0xee)), None),
     ] {
         let mut s = self::s();
         run(&mut s, "document.setText", json!({"text": "before  after"}));
@@ -3072,8 +3076,11 @@ fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
         let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
         assert_eq!(p.props.shading, None, "destination paragraph stays unshaded: {html}");
         assert_eq!(p.props_of_char(0).shading, None, "{html}");
-        assert_eq!(p.props_of_char(7).shading, Some(want), "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).shading, want, "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).highlight, want_highlight, "pasted word keeps its highlight: {html}");
+        assert_eq!(p.props_of_char(0).highlight, None, "{html}");
         assert_eq!(p.props_of_char(12).shading, None, "{html}");
+        assert_eq!(p.props_of_char(12).highlight, None, "{html}");
     }
 }
 
@@ -5190,6 +5197,45 @@ fn layout_size_when_focus_is_in_header_updates_correct_section() {
     // Section 1 remains Letter (612.0 x 792.0)
     let s0 = s.doc.sections()[0].1;
     assert_eq!((s0.page_w, s0.page_h), (612.0, 792.0));
+}
+
+/// The first section has no section before it to link to: Link to Previous is refused there
+/// instead of dropping its header or footer, in a one-section document and in the first of two.
+#[test]
+fn link_to_previous_keeps_the_first_sections_header_and_footer() {
+    use wordcraft_doc::StoryRef;
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "body"}));
+    let header = run(&mut s, "insert.header", json!({"text": "H"}))["story"].as_u64().map(|id| id as u32);
+    let footer = run(&mut s, "insert.footer", json!({"text": "F"}))["story"].as_u64().map(|id| id as u32);
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in a one-section document");
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err());
+    }
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in the first of two sections");
+        let last_before = s.last_command.clone();
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section");
+        assert_eq!(s.last_command, last_before, "a refused Link to Previous is not what Repeat repeats");
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(header.unwrap_or_default())));
+        s.page_hint = 0;
+        let last_before = s.last_command.clone();
+        s.recording = Some(("m".into(), Vec::new()));
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section's header");
+        assert_eq!(s.last_command, last_before, "a refusal in the header is not what Repeat repeats");
+        assert!(s.recording.take().is_some_and(|(_, steps)| steps.is_empty()), "nor a step of the macro being recorded");
+    }
+    assert_eq!(s.doc.sections()[0].1.headers.default, header);
+    assert_eq!(s.doc.sections()[0].1.footers.default, footer);
+    assert!(s.layout().pages.first().is_some_and(|pg| pg.header_story.is_some() && pg.footer_story.is_some()), "page 1 still shows them");
+    // A later section still links.
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    assert!(s.why_disabled("layout.linkToPrevious").is_none(), "available in a later section");
+    run(&mut s, "layout.linkToPrevious", json!({}));
 }
 
 /// #3639: with the caret in section 2's header, the header and footer commands change section 2.
@@ -13182,6 +13228,102 @@ fn table_cell_text(t: &wordcraft_doc::Table) -> String {
 }
 
 #[test]
+fn column_edits_follow_the_grid_across_rows_with_skipped_cells() {
+    let mut s = table_from("A\tB\tC\tD\n-\tX\tY\t-");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    let row = &mut t.rows[1];
+    row.cells.remove(0);
+    row.cells.pop();
+    row.props.grid_before = 1;
+    row.props.w_before = t.grid.first().copied();
+    row.props.grid_after = 1;
+    row.props.w_after = t.grid.last().copied();
+    let original = t.clone();
+
+    // B and X share a grid column even though X is the first cell of its row.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 1, 0], "off": 0}}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    let texts = table_texts(&s);
+    assert_eq!(texts[0], ["A", "C", "D"]);
+    assert_eq!(texts[1], ["Y"]);
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(table_texts(&reopened), texts);
+    let sparse = &reopened.doc.body[0].as_table().unwrap().rows[1];
+    assert_eq!((sparse.first_grid(), sparse.grid_after()), (1, 1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body[0].as_table(), Some(&original));
+
+    // At either edge, the caret lands in the new cell between the old text and the gap.
+    let edges = [("table.insertColumnLeft", 0, 0, ["", "X", "Y"]), ("table.insertColumnRight", 1, 2, ["X", "Y", ""])];
+    for (command, from, to, expected) in edges {
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 1, from, 0], "off": 0}}));
+        run(&mut s, command, json!({}));
+        assert_eq!(table_texts(&s)[1], expected);
+        assert_eq!(s.sel.focus.path.0, [0, 1, to, 0]);
+        let t = s.doc.body[0].as_table().unwrap();
+        assert_eq!(t.rows[1].props.w_before, t.grid.first().copied());
+        assert_eq!(t.rows[1].props.w_after, t.grid.last().copied());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&original));
+    }
+}
+
+#[test]
+fn column_edits_reach_cells_beyond_the_explicit_grid() {
+    let mut s = table_from("A\tB\nX\tY");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.rows[1].props.grid_before = 3;
+    let original = t.clone();
+    let caret = json!({"pos": {"story": "body", "path": [0, 1, 0, 0], "off": 0}});
+    for (command, to, expected) in [("table.insertColumnLeft", 0, ["", "X", "Y"]), ("table.insertColumnRight", 1, ["X", "", "Y"])] {
+        run(&mut s, "caret.set", caret.clone());
+        run(&mut s, command, json!({}));
+        let texts = table_texts(&s);
+        assert_eq!(texts[0], ["A", "B"]);
+        assert_eq!(texts[1], expected);
+        assert_eq!(s.sel.focus.path.0, [0, 1, to, 0]);
+        let t = s.doc.body[0].as_table().unwrap();
+        let g = t.grid_col(1, to as usize);
+        assert_eq!(g, 3 + to as usize);
+        assert!(g < t.grid.len());
+        assert!((t.total_width() - original.total_width()).abs() < 0.01);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&original));
+    }
+
+    // Deleting X needs no new grid widths and must leave both explicit columns alone.
+    run(&mut s, "caret.set", caret);
+    run(&mut s, "table.deleteColumn", json!({}));
+    let texts = table_texts(&s);
+    assert_eq!(texts[0], ["A", "B"]);
+    assert_eq!(texts[1], ["Y"]);
+    assert_eq!(s.doc.body[0].as_table().unwrap().grid, original.grid);
+}
+
+#[test]
+fn deleting_the_only_explicit_column_keeps_cells_in_implicit_columns() {
+    let mut s = table_from("A\tB");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.grid.truncate(1);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert_eq!(table_texts(&s), [["B"]]);
+}
+
+#[test]
+fn a_saturated_gap_refuses_column_insertion_without_moving_the_caret_or_rescaling() {
+    let mut s = table_from("A\tB\nX\tY");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.rows[1].props.grid_before = wordcraft_doc::table::MAX_COLS as u32;
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    let before = s.doc.body[0].clone();
+    let caret = s.sel.focus.clone();
+    assert!(s.run("table.insertColumnRight", &json!({})).is_err());
+    assert_eq!(s.doc.body[0], before);
+    assert_eq!(s.sel.focus, caret);
+}
+
+#[test]
 fn delete_columns_deletes_every_selected_column() {
     // Issue #431: only the selection's focus column went.
     let cell = |r: u32, c: u32, off: usize| json!({"story": "body", "path": [0, r, c, 0], "off": off});
@@ -15160,6 +15302,15 @@ fn new_documents_follow_the_region() {
     assert_eq!(us.format_length(72.0), "1\"");
     run(&mut us, "file.options", json!({"units": "centimeters"}));
     assert_eq!(us.format_length(72.0), "2.54 cm");
+
+    // A decimal mark the system sets (a customised regional format) is the one lengths use,
+    // until the user picks a region of their own.
+    let mut custom = Session::new(wordcraft_doc::Document::new());
+    custom.system_region = wordcraft_geom::Region { decimal_mark: Some(','), ..wordcraft_geom::Region::from_tag("en-US") };
+    run(&mut custom, "file.options", json!({"units": "centimeters"}));
+    assert_eq!(custom.format_length(72.0), "2,54 cm");
+    run(&mut custom, "file.options", json!({"region": "en-US"}));
+    assert_eq!(custom.format_length(72.0), "2.54 cm", "a chosen region writes numbers its own way");
 
     // Templates keep their own size; a headless session is en-US; junk is refused or read as en-US.
     let mut t = Session::new(wordcraft_doc::Document::new());

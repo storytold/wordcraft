@@ -25,9 +25,6 @@ use wordcraft_doc::{Block, Path, Pos, StoryRef, StyleKind, StyleSheet, TextColor
 use super::edit::Found;
 use crate::{CmdError, Session};
 
-/// The most matches a format-only search returns, as for a text search.
-const MAX_MATCHES: usize = 100_000;
-
 /// The keys of `format` and `withFormat`.
 const KEYS: [&str; 14] = [
     "bold",
@@ -340,8 +337,8 @@ pub(crate) fn check_replace(f: &crate::session::FindState, with: Option<&FormatA
 }
 
 /// The stretches of text with the formatting in the find state (a search with empty text),
-/// paragraph by paragraph, in order.
-pub(crate) fn runs(s: &Session, story: StoryRef) -> Vec<Found> {
+/// paragraph by paragraph, in order, at most `max` of them.
+pub(crate) fn runs(s: &Session, story: StoryRef, max: usize) -> Vec<Found> {
     let Some(f) = s.find.format.as_ref() else { return Vec::new() };
     let mut out = Vec::new();
     let push = |out: &mut Vec<Found>, path: &Path, (a, b): (usize, usize)| {
@@ -373,8 +370,8 @@ pub(crate) fn runs(s: &Session, story: StoryRef) -> Vec<Found> {
         if let Some(iv) = open.take() {
             push(&mut out, &path, iv);
         }
-        if out.len() >= MAX_MATCHES {
-            out.truncate(MAX_MATCHES);
+        if out.len() >= max {
+            out.truncate(max);
             break;
         }
     }

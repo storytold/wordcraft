@@ -17,6 +17,9 @@ use std::sync::Arc;
 /// versions, recovery, templates and autosave; compatibility, sharing, Quick Parts, fields,
 /// signatures, objects and spreadsheets; header/footer, table and numbering settings; language,
 /// markup, editor and selection commands; and design and view options.
+/// Why Link to Previous is refused in the first section.
+const FIRST_SECTION_HAS_NO_PREVIOUS: &str = "the first section has no section before it to link to";
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, _| {
@@ -244,6 +247,10 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"csv"?: string, "values"?: [[cell, …], …] (rows of equal length, at most 1000 rows × 63 columns; wins over csv), "header"?: bool (first row repeats on each page), "style"?: table style name (GridTable1Light if present, otherwise the standard insert-table style)}"#),
         CommandSpec::new("layout.linkToPrevious", "Link to Previous", "Header & Footer › Navigation", |s, v| {
             let header = p::bool(v, "footer").map(|f| !f).unwrap_or(true);
+            // The first section has nothing before it to link to; clearing its own would drop them.
+            if crate::cmd::page::hf_section_of_focus(s) == 0 {
+                return Err(CmdError::Disabled(FIRST_SECTION_HAS_NO_PREVIOUS.into()));
+            }
             let block = crate::cmd::page::section_end_of_focus(s);
             let sect = s.doc.section_mut(block);
             if header {
@@ -254,7 +261,14 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"linked": true}))
         })
         .key(crate::cmd::non_mac("Alt+Shift+R"))
-        .params(r#"{"footer"?: bool}"#),
+        // Greyed out (and refused before Repeat or a macro records it) in a one-section document and
+        // with the caret in the first section's body. In a header or footer the section depends on
+        // the page layout, so the command itself decides there.
+        .when(|s| {
+            let in_first_body = s.sel.focus.story == StoryRef::Body && crate::cmd::page::section_index_of_focus(s) == 0;
+            (s.doc.sections().len() < 2 || in_first_body).then_some(FIRST_SECTION_HAS_NO_PREVIOUS)
+        })
+        .params(r#"{"footer"?: bool} (refused in the first section, which has none before it)"#),
         CommandSpec::new("hf.next", "Next Section", "Header & Footer › Navigation", |s, _| hf_nav(s, 1)).pure(),
         CommandSpec::new("hf.previous", "Previous Section", "Header & Footer › Navigation", |s, _| hf_nav(s, -1)).pure(),
         CommandSpec::new("hf.position", "Header/Footer Position", "Header & Footer › Position", |s, v| {
