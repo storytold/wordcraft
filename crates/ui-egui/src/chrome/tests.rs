@@ -282,6 +282,38 @@ fn the_status_bar_shows_a_zoom_set_outside_it() {
     assert!((slider - page).abs() < 1e-3, "the slider is at {slider}, the page at {page}");
 }
 
+/// #11832: dragging the status-bar zoom slider keeps updating the zoom across every move, instead of cancelling after
+/// the first drag step when `view.zoom` rounds to integer percent.
+#[test]
+fn status_bar_zoom_slider_drags_continuously() {
+    use egui::accesskit::Role;
+    let mut h = harness(new_app());
+    let rect = h.get_by_role_and_label(Role::Slider, "Zoom").rect();
+    // On the 10%..=500% log track, 100% sits at ln(10)/ln(50) ≈ 0.59 along the track.
+    let start = egui::pos2(rect.min.x + rect.width() * 0.59, rect.center().y);
+    h.event(egui::Event::PointerMoved(start));
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    crate::test_harness::frames(&mut h, 2);
+
+    let mut zooms = Vec::new();
+    for step in [10.0_f32, 20.0, 30.0] {
+        h.event(egui::Event::PointerMoved(start + egui::vec2(step, 0.0)));
+        crate::test_harness::frames(&mut h, 2);
+        zooms.push(h.state().canvas.zoom());
+    }
+    h.event(egui::Event::PointerButton {
+        pos: start + egui::vec2(30.0, 0.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    crate::test_harness::frames(&mut h, 2);
+
+    assert!(zooms[0] > 1.0, "first drag move should zoom in from 100%, got {zooms:?}");
+    assert!(zooms[1] > zooms[0], "second drag move should keep zooming in, got {zooms:?}");
+    assert!(zooms[2] > zooms[1], "third drag move should keep zooming in, got {zooms:?}");
+}
+
 /// The status bar's view buttons are icons, as the old app's (Read Mode, Print Layout, Web Layout in that order),
 /// each named by its view and the current view pressed.
 #[test]
