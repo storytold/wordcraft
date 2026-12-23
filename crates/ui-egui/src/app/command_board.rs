@@ -451,7 +451,7 @@ impl WordApp {
                 && crate::system_clipboard::is_unavailable(ctx)
             {
                 self.canvas.pending_paste_variant = Some(variant);
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ctx.send_viewport_cmd_to(self.active_viewport(), egui::ViewportCommand::RequestPaste);
                 if !from_key && !id.starts_with("ui.") {
                     self.canvas.focus_page(ctx);
                 }
