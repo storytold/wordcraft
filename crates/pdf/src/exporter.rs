@@ -21,7 +21,7 @@ mod text;
 
 /// Table-cell `source` for nesting a structure entry under `Table` -> `TR` -> `TH`/`TD`.
 fn table_source(story: StoryRef, path: &DocPath) -> Option<(StoryRef, DocPath)> {
-    (path.0.len() >= 4).then(|| (story, path.clone()))
+    (matches!(story, StoryRef::Part(_)) || path.0.len() >= 4).then(|| (story, path.clone()))
 }
 
 /// Where a link annotation's `OBJR` attaches in the structure tree.
