@@ -522,17 +522,20 @@ fn run_step(s: &mut Session, v: &Value) -> CmdResult {
     let last = s.last_command.clone();
     let home = s.document_id();
     let mut failure = None;
+    let mut switched = false;
     for (i, (id, params)) in reply.commands.iter().enumerate() {
-        if i == 0 {
+        if i == 0 || switched {
             s.clear_join_next();
         } else {
             s.join_next_undo();
         }
         let params = if params.is_null() { json!({}) } else { params.clone() };
+        let before = s.document_id();
         if let Err(e) = s.run(id, &params) {
             failure = Some(format!("{id}: {e}"));
             break;
         }
+        switched = s.document_id() != before;
     }
     s.recording = recording;
     s.last_command = last;

@@ -1,6 +1,8 @@
 use super::doc_state::{MAX_UNDO, Selection, doc_bib_style};
 use super::snapshot_types::{EditSnapshot, SNAPSHOT_HEAD};
 use super::{Document, Session, StoryRef, next_document_id};
+use wordcraft_doc::Pos;
+use wordcraft_doc::props::CharProps;
 
 /// The document identity and view state `set_document` replaces.
 pub(crate) struct ReplacementState {
@@ -13,6 +15,8 @@ pub(crate) struct ReplacementState {
     macros_enabled: bool,
     location_label: Option<String>,
     versions: Vec<(String, String, Document)>,
+    pending: Option<CharProps>,
+    pending_at: Option<Pos>,
 }
 
 impl Session {
@@ -28,6 +32,8 @@ impl Session {
             macros_enabled: self.macros_enabled,
             location_label: self.location_label.clone(),
             versions: self.versions.clone(),
+            pending: self.pending.clone(),
+            pending_at: self.pending_at.clone(),
         }
     }
 
@@ -44,6 +50,8 @@ impl Session {
         self.macros_enabled = state.macros_enabled;
         self.location_label = state.location_label;
         self.versions = state.versions;
+        self.pending = state.pending;
+        self.pending_at = state.pending_at;
     }
 
     /// Replace the document (open/new).

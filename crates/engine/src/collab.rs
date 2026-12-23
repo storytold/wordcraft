@@ -149,6 +149,9 @@ pub struct Room {
     notices: Vec<String>,
     /// This person is typing in the chat (awareness `typing: true`).
     typing: bool,
+    /// Whether this join may import an existing checkpoint on its first save; a fresh Share
+    /// starts from the chosen document and must not merge another document's old checkpoint.
+    merge_checkpoint: bool,
     /// This session restored or wrote the room's recovery checkpoint, so leaving may remove it.
     /// A different session with the same room name must not delete another's copy (#8297).
     recovery_owned: bool,
@@ -428,7 +431,33 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         // The title: as given, else the file's name; an unsaved document has none.
         let title =
             title.clone().unwrap_or_else(|| s.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        replica.seed(&s.doc, &title).map_err(|e| CmdError::Failed(e.to_string()))?;
+        if let Err(e) = replica.seed(&s.doc, &title) {
+            // A failed join must not leave the previously open document replaced by a blank one.
+            if mode == "join" {
+                if s.document_id() != previous_id && path.is_some() {
+                    let _ = s.switch_document(previous_id);
+                }
+                if s.document_id() == previous_id || path.is_none() {
+                    s.doc = previous_doc;
+                    s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
+                    s.path = previous_path;
+                    s.file_name = previous_name;
+                    s.dirty = previous_dirty;
+                    s.password = previous_password;
+                    s.restore_undo(previous_undo);
+                    if path.is_none() {
+                        s.md_file = previous_md_file;
+                        s.restore_replacement_state(previous_replacement);
+                        s.sel.anchor = s.doc.clamp(&s.sel.anchor);
+                        s.sel.focus = s.doc.clamp(&s.sel.focus);
+                        crate::cmd::office::restore_document_settings(previous_id, previous_settings);
+                    }
+                    s.touch();
+                    s.dirty = previous_dirty;
+                }
+            }
+            return Err(CmdError::Failed(e.to_string()));
+        }
         s.doc.set_id_space(replica.id_space());
     } else if key.is_none()
         && path.is_none()
@@ -473,6 +502,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         in_memory,
         notices: vec![],
         typing: false,
+        merge_checkpoint: mode == "join",
         recovery_owned,
         recovery_owner,
     };
@@ -1164,7 +1194,7 @@ impl Session {
         } else {
             self.collab.room.as_ref().map(Room::client_id).unwrap_or(0)
         };
-        let merge_existing = self.collab.room.as_ref().is_some_and(|r| r.recovery_owned);
+        let merge_existing = self.collab.room.as_ref().is_some_and(|r| r.recovery_owned || r.merge_checkpoint);
         let result = room_file::update(&dir, &recovery_name(&plugin, &room), |old| {
             let name = recovery_name(&plugin, &room);
             let _ = room_file::renew_lease_locked(&dir, &name, lease, 120_000);

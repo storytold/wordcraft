@@ -297,29 +297,20 @@ fn https_url(s: &str) -> Option<String> {
     if s.len() > MAX_URL || !s.starts_with("https://") || s.contains(char::is_whitespace) || s.contains('\\') {
         return None;
     }
-    let rest = s.get("https://".len()..).unwrap_or_default();
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.starts_with(':') || authority.contains('@') {
-        return None;
-    }
-    let (host, port, bracketed) = if let Some(rest) = authority.strip_prefix('[') {
-        let (h, tail) = rest.split_once(']')?;
-        h.parse::<std::net::Ipv6Addr>().ok()?;
-        if !tail.is_empty() && !tail.starts_with(':') {
+    // Reject malformed percent-escapes even where the parser would pass them through.
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && (i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit()) {
             return None;
         }
-        (h, tail.strip_prefix(':').unwrap_or(""), true)
-    } else {
-        let (h, p) = authority.split_once(':').unwrap_or((authority, ""));
-        if h.is_empty() || h.contains('[') || h.contains(']') {
-            return None;
-        }
-        (h, p, false)
-    };
-    if host.is_empty() || (!bracketed && host.contains(':')) {
+        i += 1;
+    }
+    let parsed = url::Url::parse(s).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    if !port.is_empty() && (port.parse::<u16>().ok().is_none() || port.parse::<u16>() == Ok(0)) {
+    if parsed.port() == Some(0) {
         return None;
     }
     Some(s.to_string())

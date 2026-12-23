@@ -212,7 +212,7 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&staging);
     let unpacked = (|| -> Result<(), String> {
         let mut total = 0u64;
-        let mut written = std::collections::HashSet::<PathBuf>::new();
+        let mut written = std::collections::HashSet::<String>::new();
         for i in 0..zip.len() {
             let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
             let Some(path) = f.enclosed_name() else { continue };
@@ -220,7 +220,7 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
             if rel.as_os_str().is_empty() || f.is_symlink() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
                 continue;
             }
-            if !written.insert(rel.to_path_buf()) {
+            if !written.insert(rel.to_string_lossy().to_lowercase()) {
                 return Err(format!("{}: listed twice in the download", rel.display()));
             }
             let out = staging.join(rel);
