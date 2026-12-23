@@ -290,7 +290,7 @@ pub fn apply(s: &mut Session) {
         }
         (src.text.clone(), src.entry_text.clone(), src.entry_doc.clone(), src.has_step, src.entry_lines.clone())
     };
-    let (doc, lines) = if text == *entry_text {
+    let (mut doc, lines) = if text == *entry_text {
         ((*entry_doc).clone(), entry_lines)
     } else {
         // The text cannot be read as Markdown: the document stays as it is, rather than
@@ -309,6 +309,7 @@ pub fn apply(s: &mut Session) {
     } else {
         s.md_source.as_ref().and_then(|src| src.step)
     };
+    doc.chat = s.doc.chat.clone();
     s.doc = doc;
     s.note_body_replaced();
     s.math = None;

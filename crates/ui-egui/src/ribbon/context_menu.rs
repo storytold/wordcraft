@@ -20,13 +20,16 @@ fn row(ui: &mut Ui, label: &str, id: &str, params: Value) {
 /// request with no command gets the customize rows alone.
 pub(crate) fn rows(ui: &mut Ui, req: &RibbonMenuRequest, qat: &[String], qat_shown: bool) {
     if let Some(command) = &req.command {
-        let id = command.id.as_str();
-        if qat.iter().any(|q| q == id) {
-            row(ui, tl!("Remove from Quick Access Toolbar"), "tools.customizeRibbon", json!({"qatRemove": id}));
-        } else {
-            row(ui, tl!("Add to Quick Access Toolbar"), "tools.customizeRibbon", json!({"qatAdd": id}));
+        let has_params = !command.params.is_null() && command.params.as_object().is_none_or(|o| !o.is_empty());
+        if !has_params {
+            let id = command.id.as_str();
+            if qat.iter().any(|q| q == id) {
+                row(ui, tl!("Remove from Quick Access Toolbar"), "tools.customizeRibbon", json!({"qatRemove": id}));
+            } else {
+                row(ui, tl!("Add to Quick Access Toolbar"), "tools.customizeRibbon", json!({"qatAdd": id}));
+            }
+            Divider::horizontal().show(ui);
         }
-        Divider::horizontal().show(ui);
     }
     customize_rows(ui, qat_shown);
 }

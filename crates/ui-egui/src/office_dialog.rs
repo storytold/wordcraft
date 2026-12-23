@@ -133,7 +133,18 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
         ctx.memory_mut(|m| m.set_modal_layer(shown.response.layer_id));
     }
     if close {
-        app.canvas.focus_pending = true;
+        if d.dirty_vba() {
+            app.dialog = Some(d);
+            if let Err(e) = app.commit_vba_drafts() {
+                app.status(e);
+                close = false;
+            } else {
+                app.dialog = None;
+            }
+        }
+        if close {
+            app.canvas.focus_pending = true;
+        }
     } else if app.dialog.is_none() {
         // A command that opened its own dialog (Add-ins › Run, an add-in's follow-up) owns the
         // slot now; putting AddIns back would discard it (#8297).
