@@ -415,6 +415,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     // paragraph pass removes rejected blocks, then restore `title_page` after `resolve_section`
     // so section-formatting rejections never overwrite the restored flag.
     if accept {
+        s.doc.apply_compare_hf_links(true);
         s.doc.clear_compare_hf();
     } else {
         s.doc.prepare_compare_hf_for_reject();
@@ -1149,6 +1150,9 @@ fn story_has_revisions(doc: &Document, st: StoryRef) -> bool {
 /// corresponding First or Even header/footer part. Returns `(unbacked_title_page_entries, even_odd_unbacked)`
 /// where each title-page entry is `(sec_key, section_end, current_title_page)`.
 fn unbacked_compare_hf(doc: &Document) -> (Vec<(Option<usize>, Option<usize>, bool)>, bool) {
+    if doc.compare_hf.is_none() && !doc.has_live_compare_title_page() {
+        return (Vec::new(), false);
+    }
     let sections = doc.sections();
     let num_sections = sections.len();
     let mut sec_meta = Vec::with_capacity(num_sections);
@@ -1233,6 +1237,7 @@ fn resolve_unbacked_compare_hf(doc: &mut Document, accept: bool) -> bool {
     if let Some(flags) = &doc.compare_hf
         && flags.title_page.is_empty()
         && flags.even_odd.is_none()
+        && flags.links.is_empty()
     {
         doc.compare_hf = None;
     }
@@ -1342,9 +1347,47 @@ fn resolve_compare_hf_part(doc: &mut Document, part_id: u32, accept: bool) {
             }
         }
     }
+    let mut matched_link_secs: Vec<(Option<usize>, bool, u8)> = Vec::new();
+    for (sec_idx, (_, sec)) in doc.sections().into_iter().enumerate() {
+        let sec_key = (sec_idx + 1 < num_sections).then_some(sec_idx);
+        for (footer, set) in [(false, &sec.headers), (true, &sec.footers)] {
+            for (slot, val) in [(0u8, set.default), (1u8, set.first), (2u8, set.even)] {
+                if val == Some(part_id) {
+                    matched_link_secs.push((sec_key, footer, slot));
+                }
+            }
+        }
+    }
+    if !matched_link_secs.is_empty()
+        && let Some(links) = doc.compare_hf.as_mut().map(|f| &mut f.links)
+    {
+        let mut to_clear = Vec::new();
+        links.retain(|l| {
+            if matched_link_secs.contains(&(l.section, l.footer, l.slot)) {
+                if (accept && l.rev_inherited) || (!accept && l.orig_inherited) {
+                    to_clear.push((l.section, l.footer, l.slot));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for (sec_key, footer, slot) in to_clear {
+            let end_opt = sec_key.and_then(|si| sec_parts.get(si).map(|x| x.1));
+            let sec = if let Some(end) = end_opt { doc.section_mut(end) } else { &mut doc.last_section };
+            let set = if footer { &mut sec.footers } else { &mut sec.headers };
+            match slot {
+                0 => set.default = None,
+                1 => set.first = None,
+                2 => set.even = None,
+                _ => {}
+            }
+        }
+    }
     if let Some(flags) = &doc.compare_hf
         && flags.title_page.is_empty()
         && flags.even_odd.is_none()
+        && flags.links.is_empty()
     {
         doc.compare_hf = None;
     }
@@ -1449,6 +1492,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     } else {
         (a, b)
     };
+    let had_part_revisions = matches!(a.story, StoryRef::Part(_)) && story_has_revisions(&s.doc, a.story);
     // Moves with an end in the range: their other ends go with them.
     let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, caret_mark.as_ref());
     let resolution = if accept { Resolution::AcceptSelection(&move_revisions) } else { Resolution::Reject };
@@ -1468,7 +1512,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
-    if let StoryRef::Part(part_id) = a.story
+    if had_part_revisions
+        && let StoryRef::Part(part_id) = a.story
         && !story_has_revisions(&s.doc, a.story)
     {
         resolve_compare_hf_part(&mut s.doc, part_id, accept);

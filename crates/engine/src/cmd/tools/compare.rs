@@ -146,6 +146,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         rev_sections.push(sec.clone());
     }
 
+    let orig_title_pages: Vec<bool> = orig_sections.iter().map(|sec| sec.title_page).collect();
     let mut orig_eff_headers = Vec::with_capacity(orig_sections.len());
     let mut orig_eff_footers = Vec::with_capacity(orig_sections.len());
     let mut prev_h = wordcraft_doc::section::HeaderSet::default();
@@ -213,6 +214,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         orig_ends: &orig_ends,
         orig_eff_headers: &orig_eff_headers,
         orig_eff_footers: &orig_eff_footers,
+        orig_title_pages: &orig_title_pages,
     };
     let mut budget = MAX_COMPARE_CELLS;
     let mut char_fallbacks = 0usize;
@@ -312,6 +314,8 @@ struct CompareRun<'a> {
     orig_eff_headers: &'a [wordcraft_doc::section::HeaderSet],
     /// Effective footers for each section in the original document.
     orig_eff_footers: &'a [wordcraft_doc::section::HeaderSet],
+    /// `title_page` flag for each section in the original document.
+    orig_title_pages: &'a [bool],
 }
 
 /// Slot of a header or footer within a section.
@@ -323,6 +327,16 @@ enum HfSlot {
     First,
     /// Even-page header or footer when Different Odd & Even Pages is enabled.
     Even,
+}
+
+impl HfSlot {
+    fn index(self) -> u8 {
+        match self {
+            HfSlot::Default => 0,
+            HfSlot::First => 1,
+            HfSlot::Even => 2,
+        }
+    }
 }
 
 /// Retrieves the part ID for a specific slot from a `HeaderSet`.
@@ -1575,6 +1589,21 @@ fn compare_headers_and_footers(
                     }
                 });
 
+                if orig_si.is_some() && rev_si.is_some() && orig_own.is_some() != rev_own.is_some() {
+                    let flags = s.doc.compare_hf.get_or_insert_with(Default::default);
+                    let slot_idx = slot.index();
+                    if !flags.links.iter().any(|l| l.section == sec_key && l.footer == footer && l.slot == slot_idx) {
+                        flags.links.push(wordcraft_doc::CompareHfLink {
+                            section: sec_key,
+                            footer,
+                            slot: slot_idx,
+                            rev_inherited: rev_own.is_none(),
+                            orig_inherited: orig_own.is_none(),
+                        });
+                    }
+                    flag_changed = true;
+                }
+
                 match (orig_id, rev_id) {
                     (Some(o), Some(r)) => {
                         let target = if let Some(&existing_target) = pair_to_target.get(&(o, r)) {
@@ -1613,7 +1642,24 @@ fn compare_headers_and_footers(
                         } else {
                             let rev_blocks_raw = revised.parts.get(&r).map(|p| p.blocks.as_slice()).unwrap_or(&[]);
                             let mut rev_blocks = adopt_hf_blocks(&mut s.doc, revised, media, rev_blocks_raw, ctx.preserve_del, false);
-                            strip_deleted_and_mark_inserted(&mut rev_blocks, run.ins);
+                            for b in &mut rev_blocks {
+                                strip_block_revisions(Arc::make_mut(b), Some(run.del));
+                            }
+                            if ctx.preserve_del.is_some() {
+                                if rev_blocks.is_empty() {
+                                    let mut empty = wordcraft_doc::Paragraph::with_text("", wordcraft_doc::CharProps::default());
+                                    empty.mark.ins = Some(run.ins);
+                                    rev_blocks.push(Arc::new(Block::Para(empty)));
+                                } else {
+                                    for b in &mut rev_blocks {
+                                        mark_block_mut(Arc::make_mut(b), &|c| {
+                                            c.ins = Some(run.ins);
+                                        });
+                                    }
+                                }
+                            } else {
+                                strip_deleted_and_mark_inserted(&mut rev_blocks, run.ins);
+                            }
                             let kind = if footer { wordcraft_doc::PartKind::Footer } else { wordcraft_doc::PartKind::Header };
                             let new_id = s.doc.add_part(kind, rev_blocks);
                             inserted_clones.insert(r, new_id);
@@ -1697,12 +1743,13 @@ fn mark_unmapped_orig_hf_deleted(
     }
 }
 
-/// Returns the effective headers and footers for the original document at block index `orig_idx`.
-fn effective_orig_hf(run: &CompareRun<'_>, orig_idx: usize) -> (wordcraft_doc::section::HeaderSet, wordcraft_doc::section::HeaderSet) {
+/// Returns the effective headers, footers, and `title_page` for the original document at block index `orig_idx`.
+fn effective_orig_hf(run: &CompareRun<'_>, orig_idx: usize) -> (wordcraft_doc::section::HeaderSet, wordcraft_doc::section::HeaderSet, bool) {
     let osi = run.orig_ends.iter().position(|e| orig_idx <= *e).unwrap_or(run.orig_ends.len().saturating_sub(1));
     let h = run.orig_eff_headers.get(osi).copied().unwrap_or_default();
     let f = run.orig_eff_footers.get(osi).copied().unwrap_or_default();
-    (h, f)
+    let tp = run.orig_title_pages.get(osi).copied().unwrap_or(false);
+    (h, f, tp)
 }
 
 /// Adjusts section headers and footers for a paragraph in the result document.
@@ -1722,9 +1769,10 @@ fn sanitize_section_hf(
             res_sec.footers = sa.footers;
             res_sec.title_page = sa.title_page;
         } else {
-            let (eff_h, eff_f) = effective_orig_hf(run, orig_idx);
+            let (eff_h, eff_f, eff_tp) = effective_orig_hf(run, orig_idx);
             res_sec.headers = eff_h;
             res_sec.footers = eff_f;
+            res_sec.title_page = eff_tp;
         }
     } else if let Some(sa) = orig_sec {
         res_sec.headers = sa.headers;
@@ -1862,10 +1910,15 @@ fn diff_same_para(
     // `revised.revisions` is not imported into `doc.revisions`, so source
     // revision marks must be cleared before formatting comparison or output.
     strip_para_revisions(&mut p, ctx.preserve_del);
-    if let Some(sb) = p.section.as_mut()
-        && let Some(run) = hf_run
-    {
-        sanitize_section_hf(pa.section.as_deref(), sb, run, orig_idx);
+    if let Some(sb) = p.section.as_mut() {
+        if let Some(run) = hf_run {
+            sanitize_section_hf(pa.section.as_deref(), sb, run, orig_idx);
+        }
+        if let Some(sa) = pa.section.as_deref()
+            && sa.compare_title_page.0.is_some()
+        {
+            sb.compare_title_page = sa.compare_title_page;
+        }
     }
     if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
         ctx.changes = ctx.changes.saturating_add(1);

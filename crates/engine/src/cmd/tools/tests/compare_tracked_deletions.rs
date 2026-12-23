@@ -2257,7 +2257,22 @@ fn compare_deletion_prepass_matches_accept_all_for_sections_headers_footers_hype
     // The footer fields come back from the revised DOCX in a different representation, so the
     // header/footer diff records that one change; accepting it lands on the Accept All footer.
     let acc_ftr = accepted.doc.parts.get(&ftr_id).unwrap().blocks[0].as_para().unwrap();
-    assert_eq!(accept_all_text(&cmp.doc, StoryRef::Part(ftr_id)), acc_ftr.plain_text());
+    let mut cmp_accepted = Session::new(cmp.doc.clone());
+    cmp_accepted.run("review.acceptAll", &json!({})).unwrap();
+    let cmp_acc_ftr = cmp_accepted.doc.parts.get(&ftr_id).unwrap().blocks[0].as_para().unwrap();
+    let acc_docx = TempDocx::new("sections-hf-link-field-acc");
+    acc_docx.save(&accepted.doc);
+    let acc_reopened = crate::io::open_path(std::path::Path::new(&acc_docx.path_str())).unwrap();
+    let acc_reopened_ftr = acc_reopened
+        .parts
+        .values()
+        .find(|p| p.kind == wordcraft_doc::PartKind::Footer)
+        .unwrap()
+        .blocks[0]
+        .as_para()
+        .unwrap();
+    assert_eq!(cmp_acc_ftr.objects, acc_reopened_ftr.objects, "accepted footer field objects must match Accept All");
+    assert_eq!(cmp_acc_ftr.plain_text(), acc_ftr.plain_text());
     assert_eq!(reject_all_text(&cmp.doc, StoryRef::Part(ftr_id)), acc_ftr.plain_text());
 }
 

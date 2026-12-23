@@ -41,7 +41,7 @@ mod tests {
     use super::*;
 
     fn flags() -> CompareHfFlags {
-        CompareHfFlags { title_page: vec![(Some(3), false), (None, false)], even_odd: Some(false) }
+        CompareHfFlags { title_page: vec![(Some(3), false), (None, false)], even_odd: Some(false), links: Vec::new() }
     }
 
     /// The record survives a real DOCX write and read, not just `serde_json`, so rejecting after

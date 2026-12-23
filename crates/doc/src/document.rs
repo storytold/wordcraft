@@ -163,8 +163,7 @@ impl Document {
             kept: _,
             missing_pictures: _,
             fit_state: _,
-            // A record Reject All consumes, not content: it travels with the revisions.
-            compare_hf: _,
+            compare_hf,
         } = self;
         let Document {
             body: other_body,
@@ -187,7 +186,7 @@ impl Document {
             kept: _,
             missing_pictures: _,
             fit_state: _,
-            compare_hf: _,
+            compare_hf: other_compare_hf,
         } = other;
         same_blocks(body, other_body)
             && same_parts(parts, other_parts)
@@ -205,6 +204,7 @@ impl Document {
             && same_bytes(media, other_media)
             && same_bytes(passthrough, other_passthrough)
             && same_glossary(glossary, other_glossary)
+            && compare_hf == other_compare_hf
     }
 
     pub fn story(&self, s: StoryRef) -> Option<&Blocks> {

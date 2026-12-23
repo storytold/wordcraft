@@ -6326,7 +6326,7 @@ fn compare_reject_all_with_hostile_compare_hf_flags_is_safe_and_bounded() {
     for _ in 0..10_000 {
         title_page.push((Some(0), true));
     }
-    s.doc.compare_hf = Some(wordcraft_doc::CompareHfFlags { title_page, even_odd: Some(false) });
+    s.doc.compare_hf = Some(wordcraft_doc::CompareHfFlags { title_page, even_odd: Some(false), links: Vec::new() });
 
     // Must not panic on usize::MAX, must finish without scanning 10k duplicates, and must restore valid targets.
     s.run("review.rejectAll", &json!({})).unwrap();
@@ -7158,4 +7158,270 @@ fn compare_header_same_num_id_different_format_tracks_and_resolves() {
     s_reject.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true})).unwrap();
     s_reject.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(format_of(&s_reject.doc), NumFormat::Decimal);
+}
+
+/// #6122 review 1: a revised-only header carrying foreign formatting/numbering revision ids must
+/// have those ids stripped so no out-of-bounds or wrong-author revision indices leak into the result.
+#[test]
+fn compare_revised_only_header_strips_foreign_fmt_and_num_revision_ids() {
+    let orig = Session::new(Document::from_text("Body."));
+
+    let mut rev_doc = Document::from_text("Body.");
+    for i in 0..5 {
+        rev_doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, format!("RevAuthor{i}"), "2026-01-01T00:00:00Z"));
+    }
+    let mut hp = Paragraph::with_text("New header", CharProps { fmt_change: wordcraft_doc::props::PropChange::boxed(4, CharProps::default()), ..Default::default() });
+    hp.props.fmt_change = wordcraft_doc::props::PropChange::boxed(4, wordcraft_doc::props::ParaProps::default());
+    hp.props.num_change = Some(Box::new(wordcraft_doc::props::NumChange { rev: 4, original: "1.".into() }));
+    hp.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(4, CharProps::default());
+    let hid = rev_doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(hp)]);
+    rev_doc.last_section.headers.default = Some(hid);
+
+    let rev_file = TempDocx::new("rev-only-hdr-foreign-fmt");
+    rev_file.save(&rev_doc);
+
+    let mut s = orig;
+    s.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true})).unwrap();
+
+    let res_hid = s.doc.last_section.headers.default.expect("inserted header");
+    let res_p = s.doc.parts.get(&res_hid).unwrap().blocks[0].as_para().unwrap();
+    let rev_len = s.doc.revisions.len() as u32;
+    assert!(res_p.props.fmt_change.is_none(), "foreign para fmt_change must be stripped");
+    assert!(res_p.props.num_change.is_none(), "foreign num_change must be stripped");
+    assert!(res_p.mark.fmt_change.is_none(), "foreign mark fmt_change must be stripped");
+    for r in &res_p.runs {
+        assert!(r.props.fmt_change.is_none(), "foreign run fmt_change must be stripped");
+        if let Some(ins) = r.props.ins {
+            assert!(ins < rev_len, "ins revision index {ins} must be valid (< {rev_len})");
+        }
+    }
+}
+
+/// #6122 review 2: Combine preserves pending deletions in a revised-only header.
+#[test]
+fn combine_revised_only_header_preserves_tracked_deletions() {
+    let orig = Session::new(Document::from_text("Body."));
+
+    let mut rev_doc = Document::from_text("Body.");
+    let del_rev = rev_doc.revisions.len() as u32;
+    rev_doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Other", "2026-01-01T00:00:00Z"));
+    let mut hp = Paragraph::with_text("Keep ", CharProps::default());
+    let at = hp.len();
+    hp.insert_text(at, "deleted", &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
+    let hid = rev_doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(hp)]);
+    rev_doc.last_section.headers.default = Some(hid);
+
+    let rev_file = TempDocx::new("combine-rev-only-hdr-del");
+    rev_file.save(&rev_doc);
+
+    // Accept All drops the deletion and keeps "Keep ".
+    {
+        let mut s = Session::new(orig.doc.clone());
+        s.run("review.combine", &json!({"path": rev_file.path_str(), "headersFooters": true})).unwrap();
+        let res_hid = s.doc.last_section.headers.default.expect("header present");
+        let p = s.doc.parts.get(&res_hid).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "Keep deleted", "Combine keeps pending deleted text");
+        assert!(p.runs.iter().any(|r| r.props.del.is_some()), "deletion is tracked");
+        s.run("review.acceptAll", &json!({})).unwrap();
+        let p_acc = s.doc.parts.get(&res_hid).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(p_acc.plain_text(), "Keep ");
+    }
+
+    // Reject All removes the revised-only header.
+    {
+        let mut s = Session::new(orig.doc.clone());
+        s.run("review.combine", &json!({"path": rev_file.path_str(), "headersFooters": true})).unwrap();
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert!(s.doc.last_section.headers.default.is_none());
+    }
+}
+
+/// #6122 review 3: Accepting a flag-only Compare change is not a no-op (marks dirty & creates undo step).
+#[test]
+fn accepting_flag_only_compare_hf_change_is_undoable_and_not_same_content() {
+    let mut orig = Session::new(Document::from_text("Body."));
+    let h_def = orig.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Same", CharProps::default()))]);
+    orig.doc.last_section.headers.default = Some(h_def);
+    orig.doc.last_section.title_page = false;
+
+    let mut rev_doc = Document::from_text("Body.");
+    let h_def_r = rev_doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Same", CharProps::default()))]);
+    rev_doc.last_section.headers.default = Some(h_def_r);
+    rev_doc.last_section.title_page = true;
+
+    let rev_file = TempDocx::new("flag-only-undo");
+    rev_file.save(&rev_doc);
+
+    let mut s = orig;
+    s.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    let saved = TempDocx::new("flag-only-saved");
+    saved.save(&s.doc);
+
+    let reopened = crate::io::open_path(std::path::Path::new(&saved.path_str())).unwrap();
+    let mut s2 = Session::new(reopened);
+    let before = s2.doc.clone();
+    s2.run("review.nextChange", &json!({})).unwrap();
+    s2.run("review.accept", &json!({})).unwrap();
+    assert!(!before.same_content(&s2.doc), "accepting flag-only compare_hf must change document content");
+    assert!(s2.doc.compare_hf.is_none(), "compare_hf is cleared");
+    assert_eq!(s2.undo_depth(), 1, "accepting flag-only compare_hf creates an undo step");
+    assert!(s2.undo(), "undo succeeds");
+    assert!(s2.doc.compare_hf.is_some(), "undo restores compare_hf");
+}
+
+/// #6122 review 4: Compare preserves Link-to-Previous across save/reopen when accepting or rejecting.
+#[test]
+fn compare_preserves_link_to_previous_across_save_reopen() {
+    // Case A: Original has its own header on sec 2, revised links sec 2 to sec 1.
+    {
+        let mut orig = Document::from_text("Sec 1.\nSec 2.");
+        let h1 = orig.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+        let h2 = orig.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H2", CharProps::default()))]);
+        orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h1), ..Default::default() },
+            ..Default::default()
+        }));
+        orig.last_section.headers.default = Some(h2);
+
+        let mut rev = Document::from_text("Sec 1.\nSec 2.");
+        let h1_r = rev.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+        rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h1_r), ..Default::default() },
+            ..Default::default()
+        }));
+        // rev.last_section.headers.default is None (Link to Previous)
+
+        let rev_file = TempDocx::new("link-prev-rev-linked");
+        rev_file.save(&rev);
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true})).unwrap();
+        let saved = TempDocx::new("link-prev-cmp-a");
+        saved.save(&s.doc);
+        let reopened = crate::io::open_path(std::path::Path::new(&saved.path_str())).unwrap();
+
+        let mut acc = Session::new(reopened);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert!(acc.doc.last_section.headers.default.is_none(), "Accept All restores Link to Previous on section 2");
+        assert!(acc.doc.sections()[0].1.headers.default.is_some(), "section 1 keeps its header");
+    }
+
+    // Case B: Original links sec 2 to sec 1, revised has its own header on sec 2.
+    {
+        let mut orig = Document::from_text("Sec 1.\nSec 2.");
+        let h1 = orig.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+        orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h1), ..Default::default() },
+            ..Default::default()
+        }));
+
+        let mut rev = Document::from_text("Sec 1.\nSec 2.");
+        let h1_r = rev.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+        let h2_r = rev.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H2", CharProps::default()))]);
+        rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h1_r), ..Default::default() },
+            ..Default::default()
+        }));
+        rev.last_section.headers.default = Some(h2_r);
+
+        let rev_file = TempDocx::new("link-prev-orig-linked");
+        rev_file.save(&rev);
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true})).unwrap();
+        let saved = TempDocx::new("link-prev-cmp-b");
+        saved.save(&s.doc);
+        let reopened = crate::io::open_path(std::path::Path::new(&saved.path_str())).unwrap();
+
+        let mut rej = Session::new(reopened);
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert!(rej.doc.last_section.headers.default.is_none(), "Reject All restores Link to Previous on section 2");
+        assert!(rej.doc.sections()[0].1.headers.default.is_some(), "section 1 keeps its header");
+    }
+}
+
+/// #6122 review 5: A second Compare on a two-section document preserves the original
+/// `title_page` value on non-final section 1 when Reject All runs.
+#[test]
+fn compare_sequential_two_sections_preserves_original_title_page() {
+    let mut orig = Document::from_text("Sec 1.\nSec 2.");
+    let h1 = orig.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+    orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps {
+        title_page: false,
+        headers: wordcraft_doc::section::HeaderSet { default: Some(h1), ..Default::default() },
+        ..Default::default()
+    }));
+
+    let mut rev1 = Document::from_text("Sec 1.\nSec 2.");
+    let h1_r1 = rev1.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+    let h1_f1 = rev1.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("First", CharProps::default()))]);
+    rev1.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps {
+        title_page: true,
+        headers: wordcraft_doc::section::HeaderSet { default: Some(h1_r1), first: Some(h1_f1), ..Default::default() },
+        ..Default::default()
+    }));
+    let f1 = TempDocx::new("seq-two-sec-1");
+    f1.save(&rev1);
+
+    let mut rev2 = Document::from_text("Sec 1.\nSec 2.");
+    let h1_r2 = rev2.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+    rev2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps {
+        title_page: false,
+        headers: wordcraft_doc::section::HeaderSet { default: Some(h1_r2), ..Default::default() },
+        ..Default::default()
+    }));
+    let f2 = TempDocx::new("seq-two-sec-2");
+    f2.save(&rev2);
+
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": f1.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    assert!(s.doc.sections()[0].1.title_page);
+    s.run("review.compare", &json!({"path": f2.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(!s.doc.sections()[0].1.title_page, "Reject All restores section 1 original title_page = false");
+}
+
+/// #6122 review 7: Rejecting on plain text in a First header with no revisions does not
+/// resolve Compare's unbacked `title_page` flag.
+#[test]
+fn accept_or_reject_in_unrevised_first_header_does_not_resolve_compare_hf() {
+    let mut orig = Document::from_text("Body.");
+    let hf = orig.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Same First", CharProps::default()))]);
+    orig.last_section.headers.first = Some(hf);
+    orig.last_section.title_page = false;
+
+    let mut rev = Document::from_text("Body.");
+    let hf_r = rev.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Same First", CharProps::default()))]);
+    rev.last_section.headers.first = Some(hf_r);
+    rev.last_section.title_page = true;
+
+    let rev_file = TempDocx::new("unrevised-first-hdr");
+    rev_file.save(&rev);
+
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    let first_id = s.doc.last_section.headers.first.unwrap();
+    s.sel = Selection::caret(Pos { story: StoryRef::Part(first_id), path: wordcraft_doc::Path::top(0), off: 0 });
+    s.run("review.reject", &json!({})).unwrap();
+    assert!(s.doc.last_section.title_page, "Reject on unrevised First header must not restore title_page");
+    assert!(s.doc.compare_hf.is_some(), "compare_hf must still be pending");
+}
+
+/// #6122 review 9: With headersFooters=false, an inserted section break inherits `title_page`
+/// from the surrounding original section rather than keeping the revised `title_page`.
+#[test]
+fn compare_headers_footers_false_inserted_section_break_inherits_orig_title_page() {
+    let mut orig = Document::from_text("P1\nP2");
+    orig.last_section.title_page = false;
+
+    let mut rev = Document::from_text("P1\nP2");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section =
+        Some(Box::new(wordcraft_doc::section::SectionProps { title_page: true, ..Default::default() }));
+
+    let rev_file = TempDocx::new("hf-false-inserted-sec-tp");
+    rev_file.save(&rev);
+
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": false})).unwrap();
+    assert!(!s.doc.sections()[0].1.title_page, "inserted section break must inherit original title_page = false");
 }

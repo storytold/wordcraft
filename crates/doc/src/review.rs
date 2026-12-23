@@ -78,6 +78,35 @@ impl Document {
 ///
 /// It belongs to the document, not the session: a comparison result that is saved, reopened and
 /// then rejected must restore the flags the original had.
+/// One header/footer slot whose Link-to-Previous (own vs inherited) state differed between
+/// original and revised during Compare (#5837).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareHfLink {
+    /// Section's ordinal index in `Document::sections()` (`None` = the last section).
+    pub section: Option<usize>,
+    /// `false` = header, `true` = footer.
+    pub footer: bool,
+    /// `0` = default, `1` = first, `2` = even.
+    pub slot: u8,
+    /// True if the revised section inherited this slot (clear to `None` on accept).
+    #[serde(default)]
+    pub rev_inherited: bool,
+    /// True if the original section inherited this slot (clear to `None` on reject).
+    #[serde(default)]
+    pub orig_inherited: bool,
+}
+
+fn clear_hf_slot(sec: &mut crate::section::SectionProps, footer: bool, slot: u8) {
+    let set = if footer { &mut sec.footers } else { &mut sec.headers };
+    match slot {
+        0 => set.default = None,
+        1 => set.first = None,
+        2 => set.even = None,
+        _ => {}
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CompareHfFlags {
@@ -86,6 +115,9 @@ pub struct CompareHfFlags {
     pub title_page: Vec<(Option<usize>, bool)>,
     /// `even_odd_headers` before compare changed it.
     pub even_odd: Option<bool>,
+    /// Header/footer slots whose Link-to-Previous state differed between original and revised.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<CompareHfLink>,
 }
 
 impl Document {
@@ -182,7 +214,7 @@ impl Document {
         let title_page = self.live_compare_title_page();
         if let Some(flags) = self.compare_hf.as_mut() {
             flags.title_page = title_page;
-            if flags.title_page.is_empty() && flags.even_odd.is_none() {
+            if flags.title_page.is_empty() && flags.even_odd.is_none() && flags.links.is_empty() {
                 self.compare_hf = None;
             }
         }
@@ -195,7 +227,11 @@ impl Document {
     pub fn compare_hf_for_save(&self) -> Option<CompareHfFlags> {
         let live = self.live_compare_title_page();
         if !live.is_empty() {
-            Some(CompareHfFlags { title_page: live, even_odd: self.compare_hf.as_ref().and_then(|f| f.even_odd) })
+            Some(CompareHfFlags {
+                title_page: live,
+                even_odd: self.compare_hf.as_ref().and_then(|f| f.even_odd),
+                links: self.compare_hf.as_ref().map(|f| f.links.clone()).unwrap_or_default(),
+            })
         } else {
             self.compare_hf.clone()
         }
@@ -232,9 +268,40 @@ impl Document {
         }
     }
 
+    /// Applies recorded Link-to-Previous clearances on Accept All (`accept = true`) or
+    /// Reject All (`accept = false`).
+    pub fn apply_compare_hf_links(&mut self, accept: bool) {
+        let Some(links) = self.compare_hf.as_ref().map(|f| f.links.clone()) else {
+            return;
+        };
+        if links.is_empty() {
+            return;
+        }
+        let non_final_ends: Vec<usize> =
+            self.body.iter().enumerate().filter_map(|(i, b)| matches!(&**b, crate::Block::Para(p) if p.section.is_some()).then_some(i)).collect();
+        for link in links {
+            let should_clear = if accept { link.rev_inherited } else { link.orig_inherited };
+            if !should_clear {
+                continue;
+            }
+            match link.section {
+                Some(si) => {
+                    if let Some(&block_idx) = non_final_ends.get(si)
+                        && let Some(crate::Block::Para(p)) = self.body.get_mut(block_idx).map(std::sync::Arc::make_mut)
+                        && let Some(sec) = p.section.as_deref_mut()
+                    {
+                        clear_hf_slot(sec, link.footer, link.slot);
+                    }
+                }
+                None => clear_hf_slot(&mut self.last_section, link.footer, link.slot),
+            }
+        }
+    }
+
     /// Restores original `title_page` and `even_odd_headers` flags recorded by Compare,
     /// consuming the tracking state.
     pub fn restore_compare_hf(&mut self) {
+        self.apply_compare_hf_links(false);
         let flags = self.compare_hf.take();
         let mut restored_any_tagged = false;
         for b in &mut self.body {
