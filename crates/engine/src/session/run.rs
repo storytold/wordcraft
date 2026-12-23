@@ -395,11 +395,7 @@ impl Session {
     /// attempt with the right password is. The macro keeps its steps when it was stopped
     /// meanwhile. Other failures keep their record, so Repeat can try the command again.
     fn forget_note(&mut self, mutates: bool, why: &CmdError, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
-        let password = || {
-            let why = why.to_string();
-            crate::io::needs_password(&why) || crate::io::wrong_password(&why)
-        };
-        if !mutates || !(matches!(why, CmdError::Disabled(_)) || password()) {
+        if !mutates || !matches!(why, CmdError::Disabled(_) | CmdError::Password(_)) {
             return;
         }
         self.last_command = last_command;

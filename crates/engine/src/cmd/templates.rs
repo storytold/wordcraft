@@ -207,10 +207,14 @@ fn load_other(name: &str, data: Option<&str>, password: Option<&str>, base: Opti
     match data {
         Some(d) => {
             let bytes = super::insert::base64_decode(d).ok_or_else(|| CmdError::Params("bad base64".into()))?;
-            crate::io::open_bytes_with(name, &bytes, password).map(|(doc, _)| doc).map_err(CmdError::Failed)
+            crate::io::open_bytes_with(name, &bytes, password).map(|(doc, _)| doc).map_err(read_error)
         }
-        None => crate::io::open_path_with(&file, password).map(|(doc, _)| doc).map_err(CmdError::Failed),
+        None => crate::io::open_path_with(&file, password).map(|(doc, _)| doc).map_err(read_error),
     }
+}
+
+fn read_error(e: String) -> CmdError {
+    if crate::io::is_password_error(&e) { CmdError::Password(e) } else { CmdError::Failed(e) }
 }
 
 /// A template reference as a local path: a `file:` URL (percent-encoded) becomes a path, a
@@ -589,6 +593,21 @@ mod tests {
                 assert!(!kept.contains("sesame"), "{id}: {kept}");
             }
         }
+        // An OpenDocument template's password errors are told apart from the rest too.
+        let odt = path.with_extension("ott");
+        crate::io::save_path_with(&odt, &template(), Some("sesame"), &Default::default()).unwrap();
+        for password in [None, Some("open says me")] {
+            let mut s = Session::new(Document::new());
+            s.run("tools.updateStyles", &json!({"path": odt.to_string_lossy(), "password": password})).unwrap_err();
+            assert!(s.last_command.is_none(), "{password:?}");
+        }
+        // Another read error is not a password one, whatever the file is called.
+        let missing = path.with_file_name(format!("{}.dotx", wordcraft_docx::PASSWORD_REQUIRED));
+        let mut s = Session::new(Document::new());
+        s.run("tools.recordMacro", &json!({"name": "Missing"})).unwrap();
+        s.run("tools.updateStyles", &json!({"path": missing.to_string_lossy()})).unwrap_err();
+        assert!(s.last_command.is_some(), "Repeat can try again");
+        assert_eq!(s.recording.as_ref().map(|(_, steps)| steps.len()), Some(1));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

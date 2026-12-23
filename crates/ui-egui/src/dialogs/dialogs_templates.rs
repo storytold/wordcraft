@@ -186,20 +186,24 @@ pub(crate) struct OrganizerDialog {
 struct LoadedFile {
     /// As `file` named it.
     path: String,
-    /// The local file that was, and its stamp; taken before reading it.
-    source: Option<(PathBuf, Option<FileStamp>)>,
+    /// Taken before reading it.
+    source: FileSource,
     /// Kept in memory only, for Copy.
     password: Option<Password>,
 }
 
 impl LoadedFile {
-    fn new(app: &WordApp, path: &str, password: Option<Password>) -> LoadedFile {
-        LoadedFile { path: path.to_string(), source: source_of(app, path), password }
+    /// `path` as it is now, to be read without a password.
+    fn new(app: &WordApp, path: &str) -> LoadedFile {
+        LoadedFile { path: path.to_string(), source: file_source(app, path), password: None }
     }
 }
 
+/// The local file a path names, with its stamp; `None` when it names none.
+pub(crate) type FileSource = Option<(PathBuf, Option<FileStamp>)>;
+
 /// The local file `path` names from this document, as it is on disk now.
-fn source_of(app: &WordApp, path: &str) -> Option<(PathBuf, Option<FileStamp>)> {
+pub(super) fn file_source(app: &WordApp, path: &str) -> FileSource {
     local_path(path, app.session.path.as_deref()).map(|file| {
         let stamp = file_stamp(&file);
         (file, stamp)
@@ -223,24 +227,25 @@ fn text_of(x: &Value, k: &str) -> String {
 /// Opens the Organizer with `file` (the typed or attached template) on the right, over `parent` when it has one.
 pub(crate) fn open_organizer(app: &mut WordApp, file: &str, parent: Option<DialogId>) -> DialogId {
     let mut dialog = OrganizerDialog::new(app, file);
-    let loaded = (!file.is_empty()).then(|| (LoadedFile::new(app, file, None), OrganizerDialog::read_other(app, file, None)));
-    let protected = matches!(&loaded, Some((_, Err(e))) if needs_password(e));
-    if let Some((record, loaded)) = loaded
-        && !protected
-    {
-        dialog.apply_loaded(record, loaded);
+    let loaded = (!file.is_empty()).then(|| (LoadedFile::new(app, file), OrganizerDialog::read_other(app, file, None)));
+    let mut protected = None;
+    if let Some((record, loaded)) = loaded {
+        if matches!(&loaded, Err(e) if needs_password(e)) {
+            protected = Some(record.source);
+        } else {
+            dialog.apply_loaded(record, loaded);
+        }
     }
     let id = open_with(app, parent, dialog, DialogHooks { prepare: Some(organizer_prepare), settle: organizer_settle });
-    if protected {
-        open_organizer_password(app, id, file);
+    if let Some(source) = protected {
+        open_organizer_password(app, id, file, source);
     }
     id
 }
 
 /// Loads the protected file at `path` into the Organizer `id` with `password`, which it keeps for
 /// Copy. A wrong password is returned for the prompt to ask again; other errors show in the dialog.
-pub(super) fn load_protected(app: &mut WordApp, id: DialogId, path: &str, password: Password) -> Result<(), String> {
-    let record = LoadedFile::new(app, path, None);
+pub(super) fn load_protected(app: &mut WordApp, id: DialogId, path: &str, source: FileSource, password: Password) -> Result<(), String> {
     let loaded = OrganizerDialog::read_other(app, path, Some(password.as_str()));
     if let Err(e) = &loaded
         && wrong_password(e)
@@ -248,7 +253,7 @@ pub(super) fn load_protected(app: &mut WordApp, id: DialogId, path: &str, passwo
         return Err(e.clone());
     }
     if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
-        d.apply_loaded(LoadedFile { password: Some(password), ..record }, loaded);
+        d.apply_loaded(LoadedFile { path: path.to_string(), source, password: Some(password) }, loaded);
     }
     Ok(())
 }
@@ -481,10 +486,10 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
 /// Reads the file at `path` into the Organizer `id`, asking for its password when it is
 /// protected. True when its styles are listed.
 fn load(app: &mut WordApp, id: DialogId, path: &str) -> bool {
-    let record = LoadedFile::new(app, path, None);
+    let record = LoadedFile::new(app, path);
     let loaded = OrganizerDialog::read_other(app, path, None);
     if matches!(&loaded, Err(e) if needs_password(e)) {
-        open_organizer_password(app, id, path);
+        open_organizer_password(app, id, path, record.source);
         return false;
     }
     let ok = loaded.is_ok();
@@ -498,7 +503,7 @@ fn load(app: &mut WordApp, id: DialogId, path: &str) -> bool {
 /// it is read again instead, for the style to be chosen from what it holds.
 fn copy(app: &mut WordApp, id: DialogId) {
     let Some(file) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id).map(|d| d.file.clone()) else { return };
-    let source = source_of(app, &file);
+    let source = file_source(app, &file);
     let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) else { return };
     if d.loaded.as_ref().is_some_and(|l| l.path == file && l.source == source) {
         let (command, params) = d.copy_command();
@@ -639,6 +644,15 @@ mod tests {
         h.state_mut().run("tools.attachTemplate", json!({"path": p})).unwrap();
         assert!(h.state_mut().execute("tools.updateStyles", json!({})).is_err(), "a script gets the error");
         assert!(h.state().dialog_host.is_empty());
+        // Nor can it open the prompt, under a name of its choosing, for the person to answer.
+        let ask = |then: &str| json!({"name": "password", "then": then, "params": {}});
+        assert!(h.state_mut().execute("ui.dialog", ask("tools.updateStyles")).is_err());
+        assert!(h.state().dialog_host.is_empty());
+        h.state_mut().execute("ui.dialog", ask("file.open")).unwrap();
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
         h.state_mut().run("tools.updateStyles", json!({})).unwrap();
         h.run_steps(4);
         assert_eq!(asked(&h).expect("the prompt")["name"], "Locked.dotx");
@@ -664,7 +678,38 @@ mod tests {
         assert!(h.state().dialog_host.is_empty());
         assert!(h.state().session.doc.styles.get("Elsewhere").is_none());
         assert!(h.state().session.doc.styles.get("Memo").is_none());
+
+        // The template is replaced on disk while the prompt is up: nothing is imported.
+        h.state_mut().run("tools.attachTemplate", json!({"path": p})).unwrap();
+        h.state_mut().run("tools.updateStyles", json!({})).unwrap();
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        wordcraft_engine::io::save_path(std::path::Path::new(&p), &t).unwrap();
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert!(h.state().session.doc.styles.get("Elsewhere").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: a relative path that names another file by the time the password is typed, because
+    /// the document moved, isn't read.
+    #[test]
+    fn organizer_password_is_for_the_file_asked_about() {
+        let (dir, p) = protected_template("asked");
+        let (other_dir, _) = protected_template("moved");
+        let mut h = app();
+        h.state_mut().session.path = Some(dir.join("Letter.docx"));
+        let name = std::path::Path::new(&p).file_name().unwrap().to_string_lossy().into_owned();
+        let id = open_organizer(h.state_mut(), &name, None);
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        h.state_mut().session.path = Some(other_dir.join("Letter.docx"));
+        answer(&mut h, "sesame");
+        assert!(asked(&h).is_none());
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(org.other.is_empty(), "{:?}", org.other);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
     }
 
     /// #11787: the Organizer asks for a protected file's password over itself and keeps it for

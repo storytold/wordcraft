@@ -119,6 +119,13 @@ pub fn wrong_password(err: &str) -> bool {
     err.contains(wordcraft_docx::WRONG_PASSWORD)
 }
 
+/// Is a reader's whole error a missing or wrong password? Unlike [`needs_password`], not misled
+/// by another error that quotes a file name holding those words.
+pub(crate) fn is_password_error(err: &str) -> bool {
+    let err = err.strip_prefix("ODT: ").unwrap_or(err);
+    err == wordcraft_docx::PASSWORD_REQUIRED || err == wordcraft_docx::WRONG_PASSWORD
+}
+
 /// Is the file at `path` empty, zero bytes long? File Explorer's New › Microsoft Word Document
 /// makes one, and `file.open` opens it as a new blank document (#1384). False for a file that
 /// can't be read: opening it says why.

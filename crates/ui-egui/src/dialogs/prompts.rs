@@ -12,17 +12,24 @@ use wordcraft_engine::cmd::objects::EmbeddedFile;
 use wordcraft_engine::cmd::templates::local_path;
 use wordcraft_engine::io::Password;
 
-use super::dialogs_templates::load_protected;
+use super::dialogs_templates::{FileSource, file_source, load_protected};
 use super::host::{DialogHooks, Keyed, Settle, open_with};
 use crate::WordApp;
 
 /// Opens `password`, `encryptPassword` or `discardRecovery` by name; `None` for any other.
 /// `password` reads `name`, `then` and `params`, `discardRecovery` reads `id` and `name`.
+/// `password` is `None` for a `then` that reads another file's styles into the document: only
+/// [`open_password`] asks for those, so the prompt names the file that is read.
 pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
     match name {
-        "password" => {
-            let ask = Ask::open(app, text("name"), text("then"), params.get("params").cloned().unwrap_or(Value::Null));
+        "password" if !reads_styles(text("then")) => {
+            let ask = Ask::Open {
+                name: text("name").to_owned(),
+                then: text("then").to_owned(),
+                params: params.get("params").cloned().unwrap_or(Value::Null),
+                source: None,
+            };
             Some(open_prompt(app, parent, ask, None))
         }
         "encryptPassword" => Some(open_prompt(app, parent, Ask::Encrypt, None)),
@@ -38,32 +45,33 @@ enum Ask {
     /// The password of file `name`; `then` runs again with `params` and the password, if
     /// `source` is still what it was.
     Open { name: String, then: String, params: Value, source: Option<Source> },
-    /// The password of the file at `path`, which the Organizer `organizer` is loading.
-    Organizer { organizer: DialogId, path: String },
+    /// The password of the file at `path`, which the Organizer `organizer` is loading, if it is
+    /// still the `source` it was.
+    Organizer { organizer: DialogId, path: String, source: FileSource },
     /// The password the document is saved with, or none to remove it.
     Encrypt,
 }
 
-/// The document a command reads another file's styles into, and that file.
-type Source = (u64, Option<PathBuf>);
+/// The document a command reads another file's styles into, and that file as it was on disk.
+pub(crate) type Source = (u64, FileSource);
+
+/// Does `command` read another file's styles into the open document?
+pub(crate) fn reads_styles(command: &str) -> bool {
+    matches!(command, "tools.attachTemplate" | "tools.updateStyles" | "styles.copyFrom")
+}
 
 /// The [`Source`] of `then` as it would run now with `params`; `None` for a command that opens a
 /// file, which changes no open document.
-fn source_of(app: &WordApp, then: &str, params: &Value) -> Option<Source> {
-    if !matches!(then, "tools.attachTemplate" | "tools.updateStyles" | "styles.copyFrom") {
+pub(crate) fn source_of(app: &WordApp, then: &str, params: &Value) -> Option<Source> {
+    if !reads_styles(then) {
         return None;
     }
     // `tools.updateStyles` without a `path` reads the attached template.
     let attached = app.session.doc.settings.attached_template.as_deref().filter(|_| then == "tools.updateStyles");
     let path = params.get("path").and_then(Value::as_str).or(attached).unwrap_or("");
-    Some((app.session.document_id(), local_path(path, app.session.path.as_deref())))
-}
-
-impl Ask {
-    fn open(app: &WordApp, name: &str, then: &str, params: Value) -> Ask {
-        let source = source_of(app, then, &params);
-        Ask::Open { name: name.to_owned(), then: then.to_owned(), params, source }
-    }
+    // With the bytes given (`data`), no file is read.
+    let file = if params.get("data").is_some_and(Value::is_string) { None } else { file_source(app, path) };
+    Some((app.session.document_id(), file))
 }
 
 /// What a finished password prompt hands back: the typed password and what it was for.
@@ -130,8 +138,9 @@ fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Opt
 }
 
 /// Asks for the password of `name`; once given, `then` runs again with `params` and the password.
-pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: Value) -> DialogId {
-    let ask = Ask::open(app, name, then, params);
+/// `source` is [`source_of`] them, taken before the read that needs the password.
+pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: Value, source: Option<Source>) -> DialogId {
+    let ask = Ask::Open { name: name.to_owned(), then: then.to_owned(), params, source };
     open_prompt(app, None, ask, None)
 }
 
@@ -143,12 +152,18 @@ pub(crate) fn file_label(path: &str) -> String {
 }
 
 /// Asks, over the Organizer `organizer`, for the password of the file at `path` it is loading.
-pub(super) fn open_organizer_password(app: &mut WordApp, organizer: DialogId, path: &str) -> DialogId {
-    open_prompt(app, Some(organizer), Ask::Organizer { organizer, path: path.to_owned() }, None)
+pub(super) fn open_organizer_password(app: &mut WordApp, organizer: DialogId, path: &str, source: FileSource) -> DialogId {
+    open_prompt(app, Some(organizer), Ask::Organizer { organizer, path: path.to_owned(), source }, None)
 }
 
 fn wrong_password_message() -> String {
     tl!("That password isn't right. Check it (passwords are case-sensitive) and try again.").to_string()
+}
+
+/// Ends a prompt whose template or document is no longer the one it asked for.
+fn refuse_changed_source(app: &mut WordApp) -> Settle {
+    app.status(tl!("The template or document changed while the password was being asked for, so nothing was changed. Try again."));
+    Settle::Done
 }
 
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
@@ -163,8 +178,7 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
     match ask {
         Ask::Open { name, then, params, source } => {
             if source_of(app, &then, &params) != source {
-                app.status(tl!("The template or document changed while the password was being asked for, so nothing was changed. Try again."));
-                return Settle::Done;
+                return refuse_changed_source(app);
             }
             let mut p = params.clone();
             if let Some(o) = p.as_object_mut() {
@@ -181,12 +195,15 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
                 }
             }
         }
-        Ask::Organizer { organizer, path } => {
+        Ask::Organizer { organizer, path, source } => {
+            if file_source(app, &path) != source {
+                return refuse_changed_source(app);
+            }
             let password = Password::new(secret.expose());
-            if let Err(e) = load_protected(app, organizer, &path, password)
+            if let Err(e) = load_protected(app, organizer, &path, source.clone(), password)
                 && wordcraft_engine::io::wrong_password(&e)
             {
-                open_prompt(app, Some(organizer), Ask::Organizer { organizer, path }, Some(wrong_password_message()));
+                open_prompt(app, Some(organizer), Ask::Organizer { organizer, path, source }, Some(wrong_password_message()));
                 return Settle::Keep;
             }
         }
