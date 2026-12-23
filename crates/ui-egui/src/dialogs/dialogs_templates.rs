@@ -24,7 +24,7 @@ use egui::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::templates::local_path;
-use wordcraft_engine::file_access::check_read;
+use wordcraft_engine::file_access::{self, check_read};
 use wordcraft_engine::io::{FileStamp, Password, file_stamp, needs_password, wrong_password};
 
 use super::host::{Asks, DialogHooks, Filed, Settle, WordForm, open_form, open_with};
@@ -189,7 +189,7 @@ struct LoadedFile {
     path: String,
     /// Taken before reading it.
     source: FileSource,
-    /// Kept in memory only, for Copy.
+    /// Kept in memory only, for the person's own Copy.
     password: Option<Password>,
 }
 
@@ -310,7 +310,9 @@ impl OrganizerDialog {
     /// The command Copy runs: the selected style of the other file into this document.
     fn copy_command(&self) -> (&'static str, Value) {
         let mut params = json!({"path": self.file, "styles": [self.right]});
-        if let Some(password) = self.loaded.as_ref().and_then(|l| l.password.as_ref())
+        // Not in an agent's folders: its Copy asks the person, who typed the password, to approve it.
+        if file_access::current().is_none()
+            && let Some(password) = self.loaded.as_ref().and_then(|l| l.password.as_ref())
             && let Some(o) = params.as_object_mut()
         {
             o.insert("password".into(), json!(password.as_str()));
@@ -506,6 +508,13 @@ fn load(app: &mut WordApp, id: DialogId, path: &str) -> bool {
 fn copy(app: &mut WordApp, id: DialogId) {
     let Some(file) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id).map(|d| d.file.clone()) else { return };
     let source = file_source(app, &file);
+    // A file the folders in force refuse has no stamp to compare: that isn't a change.
+    if let Some((path, _)) = &source
+        && let Err(e) = check_read(&path.to_string_lossy())
+    {
+        set_message(app, id, Err(e));
+        return;
+    }
     let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) else { return };
     if d.loaded.as_ref().is_some_and(|l| l.path == file && l.source == source) {
         let (command, params) = d.copy_command();
@@ -910,5 +919,74 @@ mod tests {
         assert!(!org.message.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&second_dir);
+    }
+
+    /// #11787: a Copy in an agent's folders doesn't use the password a person typed: it asks
+    /// for it, and the person's own Copy still doesn't.
+    #[test]
+    fn an_agents_copy_asks_for_the_persons_password() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, p) = protected_template("agent-copy");
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+        let mut h = app();
+        let id = open_organizer(h.state_mut(), &p, None);
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        let agent_copies = |h: &mut Harness<'_, WordApp>| {
+            let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+            org.right = "Memo".into();
+            org.requests.push(Request::Copy);
+            confine(roots.as_ref(), || organizer_settle(h.state_mut(), &egui::Context::default(), id));
+            h.run_steps(4);
+            assert!(h.state().session.doc.styles.get("Memo").is_none(), "nothing is imported unasked");
+            assert!(asked(h).is_some());
+        };
+
+        agent_copies(&mut h);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap().requests.push(Request::Copy);
+        h.run_steps(4);
+        assert!(asked(&h).is_none(), "the person isn't asked again");
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+
+        // Answering the prompt approves the agent's Copy.
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        agent_copies(&mut h);
+        answer(&mut h, "sesame");
+        assert!(asked(&h).is_none());
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: a Copy the agent's folders refuse isn't taken for a changed file: the list, the
+    /// selection and the password stay for the person.
+    #[test]
+    fn a_refused_copy_keeps_the_organizer_as_it_was() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, p) = protected_template("refused-copy");
+        let (agent_dir, _) = protected_template("refused-copy-agent");
+        let roots = AutomationRoots::new(Some(&agent_dir), Some(&agent_dir)).unwrap();
+        let mut h = app();
+        let id = open_organizer(h.state_mut(), &p, None);
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        org.right = "Memo".into();
+        org.requests.push(Request::Copy);
+        confine(roots.as_ref(), || organizer_settle(h.state_mut(), &egui::Context::default(), id));
+        h.run_steps(4);
+        assert!(h.state().session.doc.styles.get("Memo").is_none());
+        assert!(asked(&h).is_none());
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(!org.message.is_empty());
+        assert_eq!(org.right, "Memo");
+        assert!(org.other.iter().any(|(n, _)| n == "Memo"), "{:?}", org.other);
+        org.requests.push(Request::Copy);
+        h.run_steps(4);
+        assert!(asked(&h).is_none(), "the password was kept");
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 }
