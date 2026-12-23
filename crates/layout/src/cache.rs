@@ -31,6 +31,8 @@ pub(crate) struct Key {
     pub(crate) sref: u64,
     /// The word being typed in this paragraph, left without a spelling squiggle.
     pub(crate) typing: Option<(usize, usize)>,
+    /// The issues ignored once in this paragraph, left without a squiggle ([`Paragraph::ignored_issues`]).
+    pub(crate) ignored: Vec<(usize, usize, bool)>,
     /// A copy of the paragraph going on from the line of the one before (`ctx::Joining`): its
     /// space before and whether it shares that line ([`ParaEnv::joined`](crate::para::ParaEnv)).
     pub(crate) joined: Option<(u32, bool)>,

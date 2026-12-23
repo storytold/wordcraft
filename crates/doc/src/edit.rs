@@ -58,11 +58,7 @@ impl Fragment {
         // Text box stories without any stay shared with the document.
         let stories = parts.values_mut().flat_map(|part| &mut part.blocks).filter(|b| ignored(b)).map(Arc::make_mut);
         for b in blocks.iter_mut().filter(|b| ignored(b)).chain(stories) {
-            each_para_mut(b, 0, &mut |p| {
-                p.ignored_issues.clear();
-                // A new change stamp: the layout cached under the original's has no marks.
-                p.touch();
-            });
+            each_para_mut(b, 0, &mut |p| p.ignored_issues.clear());
         }
         Self {
             blocks,

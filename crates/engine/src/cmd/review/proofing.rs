@@ -130,7 +130,8 @@ pub(super) fn suggestions(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Ignore Once: the issue at the caret, or the selected one, stays unmarked until its text is
 /// edited or the document is closed; the same word elsewhere is still marked. Not an edit, like
-/// Ignore All: there is nothing to undo or to save.
+/// Ignore All: there is nothing to undo or to save, and the paragraph keeps its change stamp, by
+/// which Paste links a text box again to one that was cut.
 pub(super) fn ignore_once(s: &mut Session, _: &Value) -> CmdResult {
     let Some((a, b, issue)) = issue_at(s, &s.sel.focus) else {
         return Err(CmdError::Failed("there is no spelling or grammar issue here".into()));
@@ -138,8 +139,6 @@ pub(super) fn ignore_once(s: &mut Session, _: &Value) -> CmdResult {
     let para = s.doc.para_mut(a.story, &a.path)?;
     para.ignored_issues.push((a.off, b.off, issue.kind == wordcraft_proof::IssueKind::Grammar));
     let result = json!({"ignored": para.text.get(a.off..b.off)});
-    // Paragraph layouts are cached by revision, and Undo can bring back the paragraph without this entry.
-    para.touch();
     s.relayout();
     Ok(result)
 }

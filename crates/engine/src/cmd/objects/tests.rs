@@ -3132,6 +3132,26 @@ fn deleting_linked_follower_allows_relink_and_undo() {
     assert_eq!(s.doc.text_box_chains().len(), 1);
 }
 
+/// Ignore Once is no edit: with an issue ignored in a box between the cut and the paste of the box
+/// it links to, the paste still links the two again.
+#[test]
+fn ignore_once_in_a_box_keeps_its_link_to_a_cut_box() {
+    let (mut s, a, _) = create_link_fixture();
+    let start = s.doc.start_of(StoryRef::Part(a));
+    s.run("caret.set", &json!({"pos": start})).unwrap();
+    s.run("text.insert", &json!({"text": "Helo "})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("edit.cut", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": start})).unwrap();
+    s.run("review.ignoreOnce", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let pasted = s.doc.shown_text_boxes().into_iter().find(|id| *id != a).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, pasted]]);
+}
+
 /// Removing a middle box keeps the rest of its chain flowing.
 #[test]
 fn deleting_middle_text_box_splices_chain() {
