@@ -20,7 +20,23 @@ const MAX_WIDTH_SHARE: f32 = 10.0;
 /// The room cell paragraphs have above their first line and below their last: their spacing as
 /// applied between their neighbours (the gap above less the space after the paragraph before)
 /// and the room for their borders. One without any has no entry.
-pub(crate) type ParaSpacing = HashMap<(StoryRef, Path), [f32; 2]>;
+#[derive(Default)]
+pub(crate) struct ParaSpacing {
+    pub(crate) rooms: HashMap<(StoryRef, Path), [f32; 2]>,
+    /// No paragraph has more room above it, so a split needs to look up only those near its cut.
+    most_above: f32,
+}
+
+impl ParaSpacing {
+    pub(crate) fn insert(&mut self, para: (StoryRef, Path), room: [f32; 2]) {
+        self.most_above = self.most_above.max(room[0]);
+        self.rooms.insert(para, room);
+    }
+
+    pub(crate) fn extend(&mut self, rooms: impl IntoIterator<Item = ((StoryRef, Path), [f32; 2])>) {
+        rooms.into_iter().for_each(|(para, room)| self.insert(para, room));
+    }
+}
 
 pub struct RowLayout {
     pub height: f32,
@@ -1030,7 +1046,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         let mut row_insets = 0.0f32;
         let mut row_below = 0.0f32;
         let mut row_edge = 0.0f32;
-        let mut row_spacing = ParaSpacing::new();
+        let mut row_spacing = ParaSpacing::default();
         // Every cell an empty one with a hidden end-of-cell mark: the row is only its borders.
         let mut collapsed = true;
         // Word gives every cell in a row the row's largest top and bottom margins: a cell without
@@ -1170,9 +1186,9 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 if height < full_height {
                     let mut last = cpath.clone();
                     last.push(cell.blocks.len().saturating_sub(1) as u32);
-                    spacing.remove(&(story, Path(last)));
+                    spacing.rooms.remove(&(story, Path(last)));
                 }
-                row_spacing.extend(spacing);
+                row_spacing.extend(spacing.rooms);
                 for it in &mut items {
                     it.translate(x0 + margins[1], margins[0] + band_t);
                 }
@@ -1596,9 +1612,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
 /// room left splits rather than moving on whole), and widow control keeps two lines of a
 /// paragraph on either side of the break. A paragraph that goes on whole keeps its space before.
 /// A cell aligned to the middle or bottom of the row is aligned within the part left on the page
-/// when all its text fits there, and starts at the top of the cell otherwise. Each cell's text goes on at the top of the continuation, and the
-/// continuation is as tall as the cell needing the most room, and at least the rest of the row
-/// (a minimum height holds over the pages).
+/// when all its text fits there, and starts at the top of the cell otherwise. Each cell's text
+/// goes on at the top of the continuation, and the continuation is as tall as the cell needing the
+/// most room, and at least the rest of the row (a minimum height holds over the pages).
 ///
 /// Every compatibility mode splits a row this way. Before mode 15 Word doesn't split one whose
 /// spacing is taller than a page, and the lines past the paper's edge are on no page; and it keeps
@@ -1928,7 +1944,9 @@ fn cell_splits(row: &RowLayout, items: &[Placed], end: Option<f32>, limit: f32, 
         let Some((para, l0, l1, y)) = text_lines(it) else { return 0 };
         // The cell's last paragraph ends with the cell's content (its space after).
         let last = l1 == para.lines.len() && crate::item_bottom(y, para, l0, l1).is_some_and(|b| b >= lowest - 0.01);
-        line_split(para, (l0, l1), y, limit, (end.filter(|_| last), para_room(row, it)[1]), y <= start + 0.01)
+        // Below the limit no line stays, whatever its spacing.
+        let after = if y <= limit + 0.01 { para_room(row, it)[1] } else { 0.0 };
+        line_split(para, (l0, l1), y, limit, (end.filter(|_| last), after), y <= start + 0.01)
     };
     items.iter().map(split).collect()
 }
@@ -1953,7 +1971,7 @@ fn spaced_top(row: &RowLayout, items: &[Placed], splits: &[usize]) -> f32 {
         let Some((para, l0, _, y)) = text_lines(it) else { continue };
         if split > l0 {
             kept_bottom = kept_bottom.max(crate::item_bottom(y, para, l0, split).unwrap_or(y));
-        } else if l0 == 0 {
+        } else if l0 == 0 && y - row.spacing.most_above < top {
             top = top.min(y - para_room(row, it)[0]);
         }
     }
@@ -1963,7 +1981,7 @@ fn spaced_top(row: &RowLayout, items: &[Placed], splits: &[usize]) -> f32 {
 /// The room above and below a placed cell paragraph (see [`ParaSpacing`]).
 fn para_room(row: &RowLayout, it: &Placed) -> [f32; 2] {
     let Placed::Lines { story, path, .. } = it else { return [0.0; 2] };
-    row.spacing.get(&(*story, path.clone())).copied().unwrap_or_default()
+    row.spacing.rooms.get(&(*story, path.clone())).copied().unwrap_or_default()
 }
 
 /// `row`, which starts its page or goes on from the page before, with the first line of each cell
@@ -2019,15 +2037,18 @@ struct NestedRow {
     cells: BTreeMap<usize, (f32, f32, f32)>,
 }
 
-/// The nested rows among a cell's `items` (its own table `own` deep) that can't start above `limit`, because one of their
-/// cells would keep nothing there, go on whole as a row of the page does: where the highest of
-/// them starts. A row no text of the cell is above (`above`, the top of its text) stays: moving
-/// it on from the top of a page would gain nothing.
+/// The nested rows among a cell's `items` (its own table `own` deep) that can't start above
+/// `limit`, because one of their cells would keep nothing there, go on whole as a row of the page
+/// does: where the highest of them starts. A row no text of the cell is above (`above`, the top
+/// of its text) stays: moving it on from the top of a page would gain nothing.
 fn nested_cut(row: &RowLayout, items: &[Placed], own: usize, limit: f32, above: f32) -> Option<NestedCut> {
     let mut rows: BTreeMap<(StoryRef, &[u32], usize), NestedRow> = BTreeMap::new();
-    for it in items {
+    // Only the rows that start above the limit count, and a cell's text comes before its area.
+    let mut last = 0;
+    for (i, it) in items.iter().enumerate() {
         let Placed::Cell { rect, table, row: r, cell, story, .. } = it else { continue };
-        if table.0.len() > own {
+        if table.0.len() > own && rect.y < limit {
+            last = i;
             let new = || NestedRow { top: rect.y, bottom: rect.bottom(), cells: BTreeMap::new() };
             let nested = rows.entry((*story, table.0.as_slice(), *r)).or_insert_with(new);
             nested.top = nested.top.min(rect.y);
@@ -2038,12 +2059,15 @@ fn nested_cut(row: &RowLayout, items: &[Placed], own: usize, limit: f32, above: 
     if rows.is_empty() {
         return None;
     }
-    // The tops of the lines of the cell's own text.
+    // The tops of the lines of the cell's own text above the limit.
     let mut own_lines = Vec::new();
-    for it in items {
+    for (i, it) in items.iter().enumerate() {
         let (Placed::Lines { story, path, .. }, Some((para, l0, _, y))) = (it, text_lines(it)) else { continue };
-        if path.0.len() == own + 3 {
+        if path.0.len() == own + 3 && y < limit {
             own_lines.push(y);
+        }
+        if i > last {
+            continue;
         }
         // Its cell and those around it: each table's path is three longer than the one it is in.
         for depth in (own + 3..path.0.len().saturating_sub(2)).step_by(3) {

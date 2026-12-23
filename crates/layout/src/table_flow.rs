@@ -412,6 +412,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
             // At an unobstructed region's top, retain the ordinary oversized-row fallback.
+            // On purpose not as Word for a row that its paragraph spacing makes taller than a
+            // column: Word passes over the page's other columns and starts it on the next page.
+            // Here it starts in the next column, as any other row does.
             // If a drawing shortened or moved the band, check the content and repeated headers.
             let unobstructed_top = bottom >= pb.bottom && pb.y <= top;
             let fits_band = || {
@@ -514,7 +517,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // Like Word, repeated header rows don't stay alone at the bottom of a page: when the first row
     // after them can't start under them there, or starts there but moves on with the rows it is
     // kept with (#6870), the table starts on the next page. Before Word 2013 layout
-    // (compatibility mode 15) they do (measured in modes 12 and 14).
+    // (compatibility mode 15) they do (measured in modes 12 and 14). On purpose not as Word: above
+    // a row that its paragraph spacing makes taller than a page, Word leaves the header alone on
+    // a page in every mode, and mode 15 leaves it out on the next. Here the row starts under it.
     let first = header_rows.len();
     if !header_rows.is_empty()
         && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT

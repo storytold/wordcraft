@@ -72,7 +72,7 @@ struct SpacingLog {
 impl SpacingLog {
     /// The next paragraph took back `by` of the space after the last one (contextual spacing).
     fn take_back(&mut self, by: f32) {
-        if let Some([_, below]) = self.last.as_ref().and_then(|last| self.rooms.get_mut(last)) {
+        if let Some([_, below]) = self.last.as_ref().and_then(|last| self.rooms.rooms.get_mut(last)) {
             *below -= by;
         }
     }
@@ -206,7 +206,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
             item.translate(tx, row_y);
             items.push(item);
         }
-        spacing.extend(row.spacing.iter().map(|(key, room)| (key.clone(), *room)));
+        spacing.extend(row.spacing.rooms.iter().map(|(key, room)| (key.clone(), *room)));
         row_y += row.height;
     }
     if t.props.float.is_none() {
