@@ -84,7 +84,7 @@ fn chat_button_panel_and_unread_count() {
     h.app_steps(3);
     assert!(h.state().session.view.chat_pane, "the panel opened");
     assert!(h.query_by_label("A note in the file").is_some(), "the message is shown");
-    assert!(h.query_all_by_label("Ann Lee").next().is_some(), "with its author (the title bar names the account too)");
+    assert!(h.query_all_by_label("Ann Lee").count() >= 2, "with its author as well as the account name in the title bar");
 
     // Typing in the box: Shift+Enter is a new line, Enter sends.
     h.get_by_label("Write a message").click();

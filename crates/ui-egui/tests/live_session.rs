@@ -122,7 +122,7 @@ fn share_button_session_state_and_people() {
     assert!(peers.iter().any(|p| p.user.name == "Bob" && p.focus.is_some()), "Bob and his caret: {peers:?}");
     // The circles: Bob's and Ann's own.
     assert!(h.query_by_label("Bob").is_some(), "Bob's circle is drawn");
-    assert!(h.query_all_by_label("Ann Lee").next().is_some(), "Ann's own circle is drawn (the title bar names the account too)");
+    assert!(h.query_all_by_label("Ann Lee").count() >= 2, "Ann's own circle is drawn as well as the account name in the title bar");
     assert!(h.query_by_label("Share").is_some(), "the Share button stays");
     // Share opens the session's dialog while the room is live.
     h.get_by_label("Share").click();

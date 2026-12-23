@@ -187,12 +187,20 @@ fn chatting(seed: u64, n: usize, steps: usize, key: Option<&str>) {
     route(&mut peers, last, &mut queue, &mut rng, &mut sent);
     settle(&mut peers, &mut queue, &mut rng, &mut sent);
     assert_eq!(*peers[last].s.doc.chat, *first, "seed {seed}: the newcomer's chat");
-    if key.is_some() {
-        // Nothing readable went over the wire.
+    if let Some(k) = key {
+        let key = wordcraft_collab::crypto::Key::from_base64(k).unwrap();
+        let mut checked = 0;
         for m in &sent {
-            let text = m.to_string();
-            assert!(!text.contains("p0 s") && !text.contains("edited"), "plaintext in {text}");
+            let Some(u) = m.get("params").and_then(|p| p.get("update")).and_then(Json::as_str) else { continue };
+            let method = m["method"].as_str().unwrap_or("");
+            let raw = wordcraft_collab::b64_decode(u).expect("base64 payload");
+            wordcraft_collab::crypto::decrypt(&key, "chat", method, &raw)
+                .unwrap_or_else(|e| panic!("{method} should decrypt with the room key: {e}"));
+            let wrong = wordcraft_collab::crypto::Key::generate().unwrap();
+            assert!(wordcraft_collab::crypto::decrypt(&wrong, "chat", method, &raw).is_err(), "a wrong key must not decrypt {method}");
+            checked += 1;
         }
+        assert!(checked > 0, "encrypted chat must carry sealed updates");
     }
 }
 
