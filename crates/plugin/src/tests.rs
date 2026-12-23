@@ -274,6 +274,7 @@ mod install {
         assert!(!backup.exists(), "the backup was put back as the live folder");
         let text = std::fs::read_to_string(target.join("plugin.json")).unwrap();
         assert!(text.contains("\"Old\""), "restored the working version: {text}");
+        assert_eq!(crate::get("t.swapfail").map(|p| p.manifest.name.clone()), Some("Old".into()), "registration reloaded from restored files");
         let _ = crate::unload("t.swapfail");
     }
 

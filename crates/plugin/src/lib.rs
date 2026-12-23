@@ -416,6 +416,8 @@ pub struct Plugin {
     failed: AtomicBool,
     /// The last generation retired by `exited`, so a late Exited marker can still count a failure.
     last_exited: AtomicU64,
+    /// Startup rollback restored the replaced files; reload the registration from them.
+    rollback_reload: AtomicBool,
 }
 
 thread_local! {
@@ -442,6 +444,7 @@ impl Plugin {
             blocked: Mutex::new(Vec::new()),
             failed: AtomicBool::new(false),
             last_exited: AtomicU64::new(0),
+            rollback_reload: AtomicBool::new(false),
         }
     }
 
@@ -546,6 +549,7 @@ impl Plugin {
         if self.failed() != was_failed {
             refresh();
         }
+        self.reload_after_rollback();
         r
     }
 
@@ -663,7 +667,9 @@ impl Plugin {
     fn start(&self, failures: &mut u32) -> Result<Connection, String> {
         let mut conn = Connection::start(&self.manifest, &self.dir).inspect_err(|_| {
             *failures += 1;
-            crate::install::settle_update(&self.dir, false);
+            if crate::install::settle_update(&self.dir, false) {
+                self.rollback_reload.store(true, Ordering::Relaxed);
+            }
         })?;
         let mut host_info =
             json!({"id": HOST_ID, "name": HOST_NAME, "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "features": FEATURES});
@@ -688,7 +694,9 @@ impl Plugin {
         let mut no_host = |_: &str, _: &Json| Err(HostError { code: -32601, message: "not available during initialize".into(), data: Json::Null });
         if let Err(e) = conn.request_bounded("initialize", init, INIT_TIMEOUT, true, &mut no_host) {
             *failures += 1;
-            crate::install::settle_update(&self.dir, false);
+            if crate::install::settle_update(&self.dir, false) {
+                self.rollback_reload.store(true, Ordering::Relaxed);
+            }
             return Err(e.message);
         }
         // First executable startup proof succeeded: the replaced version can now be removed.
@@ -714,6 +722,15 @@ impl Plugin {
         }
     }
 
+    /// Reloads the plugin registration from the restored folder after a startup rollback.
+    fn reload_after_rollback(&self) {
+        if self.rollback_reload.swap(false, Ordering::Relaxed) {
+            if let Err(e) = crate::load(&self.dir) {
+                log::warn!("plugin {}: reloading the restored version failed: {e}", self.manifest.id);
+            }
+        }
+    }
+
     /// Starts the process when it isn't running (protocol 2: a transport runs while it's in a
     /// room, not only during calls).
     pub fn ensure_running(&self) -> Result<(), String> {
@@ -732,6 +749,7 @@ impl Plugin {
         if self.failed() != was_failed {
             refresh();
         }
+        self.reload_after_rollback();
         r
     }
 

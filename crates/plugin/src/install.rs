@@ -297,18 +297,20 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
 
 /// Settles the copy an update replaced: after a successful load remove it, after a failed one
 /// put it back (#8297). The process's staging name is derived from the loaded folder.
-pub fn settle_update(dir: &Path, loaded: bool) {
-    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return };
+pub fn settle_update(dir: &Path, loaded: bool) -> bool {
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
     let prefix = format!(".replaced-{}-", name.to_string_lossy());
     let old = std::fs::read_dir(root)
         .ok()
         .and_then(|entries| entries.flatten().find(|e| e.file_name().to_string_lossy().starts_with(&prefix)).map(|e| e.path()));
-    let Some(old) = old else { return };
+    let Some(old) = old else { return false };
     if loaded {
         let _ = std::fs::remove_dir_all(&old);
+        false
     } else {
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::rename(&old, dir);
+        true
     }
 }
 
