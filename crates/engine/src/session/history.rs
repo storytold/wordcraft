@@ -74,7 +74,8 @@ impl Session {
     /// commands inside make are folded into one, recorded only if the document changed. If `f`
     /// fails, the document, the selection and the undo history go back to how they were.
     pub fn one_step<T, E>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T, E>) -> Result<T, E> {
-        let before = (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted);
+        let before =
+            (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted, self.password.clone());
         // A grouped command may switch documents and edit one of them before failing: roll back
         // the parked documents too, not only the document that was active at entry.
         let mut settings_docs = vec![self.document_id];
@@ -97,6 +98,7 @@ impl Session {
                     d.dirty,
                     d.column.clone(),
                     d.column_mode,
+                    d.password.clone(),
                 )
             })
             .collect();
@@ -107,7 +109,7 @@ impl Session {
         let (rev, dirty) = (self.rev, self.dirty);
         self.typing_open = false;
         let r = f(self);
-        let (doc, sel, history, redo, typing, evicted) = before;
+        let (doc, sel, history, redo, typing, evicted, password_before) = before;
         match &r {
             Ok(_) => {
                 // A chat message advances the revision but is not part of the undo stack: an
@@ -144,13 +146,17 @@ impl Session {
             }
             Err(_) => {
                 crate::cmd::office::restore_settings_snapshot(settings_before, &settings_docs);
+                if self.document_id != document_before {
+                    let _ = self.switch_document(document_before);
+                }
                 // The chat isn't rolled back (its changes may have been shared already), so a
                 // message the command kept is the document's unsaved change too (#8297).
                 let chat = self.doc.chat.clone();
                 let chat_changed = doc.chat != chat;
                 self.doc = doc;
                 self.doc.chat = chat;
-                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, dirty, column, column_mode) in others_before {
+                self.password = password_before;
+                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, dirty, column, column_mode, password) in others_before {
                     if let Some(d) = self.others.iter_mut().find(|d| d.document_id == id) {
                         let chat = d.doc.chat.clone();
                         let chat_changed = doc.chat != chat;

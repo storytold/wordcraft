@@ -1099,6 +1099,7 @@ impl Session {
                             r.message = None;
                             if let Err(e) = announce(&mut r) {
                                 r.message = Some(e);
+                                r.exited_at = Some(now);
                             }
                         }
                         Err(e) => {

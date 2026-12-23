@@ -182,6 +182,17 @@ pub fn edit(txn: &mut TransactionMut, id: &str, author: &str, text: &str, at: i6
 /// `chat.delete`: the author only; the entry stays, without its text.
 pub fn delete(txn: &mut TransactionMut, id: &str, author: &str) -> Result<(), String> {
     let map = own(txn, id, author)?;
+    let size = {
+        let mut candidate = read(txn);
+        if let Some(m) = candidate.messages.iter_mut().find(|m| m.id == id) {
+            m.text = None;
+            m.deleted = true;
+        }
+        candidate.to_part_bytes().len()
+    };
+    if size > MAX_PART_BYTES {
+        return Err(format!("The chat is too large: its serialized part would be {size} bytes (limit {MAX_PART_BYTES})"));
+    }
     map.remove(txn, "text");
     map.insert(txn, "deleted", true);
     Ok(())
