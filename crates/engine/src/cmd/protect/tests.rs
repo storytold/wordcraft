@@ -986,8 +986,10 @@ fn legacy_password_is_verified_and_unknown_forms_refused() {
     assert!(super::enforced(&s.doc));
 }
 
-/// Consecutive permission boundaries must not recount the paragraph prefix or search all
-/// editable IDs once per marker. Both ends are used by typing and Enter.
+/// Consecutive permission boundaries must not recount the paragraph prefix once per marker. The
+/// count covers the prefix walk and the forward and backward marker walks in `typing_pos`; the
+/// editable-ID lookups (`contains`) are not counted, so it does not guard their cost. Both ends
+/// are used by typing and Enter.
 #[test]
 fn typing_boundary_many_permission_markers_is_not_quadratic() {
     use wordcraft_doc::para::Run;
