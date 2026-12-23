@@ -135,6 +135,59 @@ fn ribbon_tab_click_does_not_follow_the_caret() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+/// A ribbon tab pressed by a screen reader keeps the focus, as one reached with the keys does, so the reader goes on to
+/// the tab's groups. Only a click hands the keyboard back to the page (#1093).
+#[test]
+fn a_ribbon_tab_pressed_by_a_screen_reader_keeps_the_focus() {
+    use egui::accesskit::Role;
+    let mut h = harness(typed());
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Tab, "View").click_accesskit();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.tab, "View", "the press opens the tab");
+    assert!(h.get_by_role_and_label(Role::Tab, "View").is_focused(), "the focus stays on the tab");
+}
+
+/// In a window too narrow for every tab, a tab picked from the strip's More tabs menu leaves the focus where one chosen
+/// on the strip does: on the tab, or in the page after a click (#1093). The menu alone gives the focus back to what had
+/// it before the menu opened, which is the page for a menu that a screen reader opened from there.
+#[test]
+fn a_ribbon_tab_picked_from_more_tabs_has_the_focus_unless_it_was_clicked() {
+    use egui::accesskit::Role;
+    // Home is the open tab, so its row is a checked one.
+    let (help, home) = ((Role::MenuItem, "Help"), (Role::MenuItemCheckBox, "Home"));
+    for (how, (row, tab)) in [("screen reader", help), ("screen reader", home), ("keys", help), ("pointer", help)] {
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(760.0, 700.0)).build_eframe(|_| typed());
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::Tab, "Help").is_none(), "the strip has no room for Help");
+        if how == "keys" {
+            h.get_by_role_and_label(Role::Tab, "Home").focus();
+            h.run_steps(3);
+            // Alt+Down on the strip opens the menu, and Help is its last row.
+            h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowDown);
+            h.run_steps(3);
+            h.key_press(egui::Key::End);
+            h.run_steps(3);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+        } else {
+            for (role, name) in [(Role::Button, "More tabs"), (row, tab)] {
+                let node = h.get_by_role_and_label(role, name);
+                if how == "pointer" {
+                    node.click()
+                } else {
+                    node.click_accesskit()
+                }
+                h.run_steps(4);
+            }
+        }
+        assert_eq!(h.state().ui.tab, tab, "{how}: the pick opens the tab");
+        let clicked = how == "pointer";
+        assert_eq!(h.get_by_role_and_label(Role::Tab, tab).is_focused(), !clicked, "{how}: {tab} has the focus unless it was clicked");
+        assert_eq!(h.state().canvas.focused(&h.ctx), clicked, "{how}: only a click goes on typing in the page");
+    }
+}
+
 /// Citations › Provider: the command takes only "zotero"; anything else is an error, never a
 /// panic; it changes nothing and adds no undo step. The tab's Provider menu has one item, Zotero,
 /// marked as chosen.

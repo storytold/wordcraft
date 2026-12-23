@@ -238,7 +238,7 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Subscript", "format.subscript"),
             c("Superscript", "format.superscript"),
             m("Text Effects and Typography", "format.outline"),
-            m("Text Highlight Color", "format.highlight"),
+            m("Text Highlight Color", "ui.highlighter"),
             m("Font Color", "format.color"),
             m("Bullets", "para.bullets"),
             m("Numbering", "para.numbering"),

@@ -1401,14 +1401,60 @@ fn external_relationship_does_not_dangle() {
 
 #[test]
 fn percent_encoded_target_resolves() {
-    let mut d = Doc::minimal();
-    d.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
-    d.set("word/media/my image.png", b"\x89PNG\r\n\x1a\npng body".to_vec());
-    d.set_doc_rels(
-        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/my%20image.png"/>"#,
-    );
+    // Non-space percent-escapes stay as on base (unmeasured on Word).
+    let report = validate(&image_doc("word/media/café.png", "media/caf%C3%A9.png"));
+    assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
+}
+
+#[test]
+fn space_entry_does_not_match_percent20_target() {
+    let report = validate(&image_doc("word/media/my image.png", "media/my%20image.png"));
+    assert_eq!(report.verdict, Verdict::Fail, "{:?}", report.findings);
+    let f = assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+    assert!(f.message.contains("word/media/my%20image.png"), "{}", f.message);
+}
+
+#[test]
+fn space_entry_matches_space_target() {
+    let report = validate(&image_doc("word/media/my image.png", "media/my image.png"));
+    assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
+}
+
+#[test]
+fn space_mismatch_with_other_escape_still_dangles() {
+    let report = validate(&image_doc("word/media/café image.png", "media/caf%C3%A9%20image.png"));
+    assert_eq!(report.verdict, Verdict::Fail, "{:?}", report.findings);
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn percent25_followed_by_20_does_not_trigger_space_mismatch() {
+    let report = validate(&image_doc("word/media/my%20image.png", "media/my%2520image.png"));
+    assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
+}
+
+#[test]
+fn leading_encoded_slash_with_percent20_target_does_not_match_space_entry() {
+    let report = validate(&image_doc("word/media/my image.png", "/%2Fword/media/my%20image.png"));
+    assert_eq!(report.verdict, Verdict::Fail, "{:?}", report.findings);
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn space_directory_does_not_match_percent20_directory_target() {
+    let report = validate(&image_doc("word/my dir/image.png", "my%20dir/image.png"));
+    assert_eq!(report.verdict, Verdict::Fail, "{:?}", report.findings);
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn percent20_entry_beats_space_entry_for_percent20_target() {
+    let mut d = image_doc("word/media/my image.png", "media/my%20image.png");
+    d.set("word/media/my%20image.png", b"\x89PNG\r\n\x1a\npng body".to_vec());
+    d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/media/my image.png", "text/plain"), ("/word/media/my%20image.png", "image/png")]));
     let report = validate(&d);
     assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
+    assert!(!has(&report, "REL-TYPED"), "{:?}", report.findings);
 }
 
 fn image_doc(entry: &str, target: &str) -> Doc {
