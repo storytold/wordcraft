@@ -6,7 +6,7 @@ use craft::menu::ribbon::RibbonLook;
 use craft::menu::{Ribbon, RibbonGroup, RibbonOutput, RibbonRow, RibbonTab};
 use craft::theme::Variant;
 use craft::ui::buttons::{Arrangement, Button};
-use craft::ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Stack;
 use craft::ui::primitives::IconSpec;
 use craft::ui::tabs::StripEnd;
@@ -299,18 +299,27 @@ fn is_builtin_tab(tab: &str) -> bool {
     )
 }
 
-/// Shows large buttons in order, then small ones in three-button vertical columns.
-fn show_sized(ui: &mut egui::Ui, large: Vec<Button>, small: Vec<Button>) {
-    for b in large {
-        b.show(ui);
-    }
-    if small.is_empty() {
-        return;
-    }
-    let columns = small.len().div_ceil(3);
-    ui.columns(columns, |cols| {
-        for (i, b) in small.into_iter().enumerate() {
-            b.show(&mut cols[i / 3]);
+/// Shows buttons in declaration order: each large button directly, consecutive small buttons
+/// stacked in vertical columns of at most three.
+fn show_sized(ui: &mut egui::Ui, buttons: Vec<(Button, bool)>) {
+    ui.horizontal(|ui| {
+        let mut iter = buttons.into_iter().peekable();
+        while let Some((b, large)) = iter.next() {
+            if large {
+                b.show(ui);
+                continue;
+            }
+            let mut small = vec![b];
+            while small.len() < 3 && iter.peek().is_some_and(|(_, large)| !*large) {
+                if let Some((b, _)) = iter.next() {
+                    small.push(b);
+                }
+            }
+            ui.vertical(|ui| {
+                for b in small {
+                    b.show(ui);
+                }
+            });
         }
     });
 }
@@ -321,19 +330,18 @@ fn addin_groups(row: &mut RibbonRow<'_>, tab: &str) {
         let icon = buttons.first().map_or_else(|| crate::icons::spec("addins"), |b| crate::icons::spec_owned(&b.icon));
         let group = RibbonGroup::new(("addin", tab, index, name.as_str()), name.clone(), icon);
         row.group(group, |ui| {
-            let (mut large, mut small) = (Vec::new(), Vec::new());
+            let mut sized = Vec::with_capacity(buttons.len());
             for b in &buttons {
-                let button = Button::command(CommandRef::with_params("plugins.run", b.run_params()))
+                let mut button = Button::command(CommandRef::with_params("plugins.run", b.run_params()))
                     .icon(crate::icons::spec_owned(&b.icon))
                     .label(b.label.clone())
                     .tooltip(b.tooltip.clone());
-                if b.small {
-                    small.push(button);
-                } else {
-                    large.push(button.arrangement(Arrangement::Stacked));
+                if !b.small {
+                    button = button.arrangement(Arrangement::Stacked);
                 }
+                sized.push((button, !b.small));
             }
-            show_sized(ui, large, small);
+            show_sized(ui, sized);
         });
     }
 }
@@ -344,21 +352,18 @@ fn book_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
         let title = if g.label.trim().is_empty() { g.id.clone() } else { g.label.clone() };
         let group = RibbonGroup::new(("document", tab, g.id.as_str()), title, crate::icons::spec("macros"));
         row.group(group, |ui| {
-            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                let (mut large, mut small) = (Vec::new(), Vec::new());
-                for b in &g.buttons {
-                    let button = Button::command(CommandRef::with_params("developer.pressRibbonButton", json!({"id": b.id})))
-                        .icon(crate::icons::spec(crate::dialogs_developer::picture(b.image.as_deref())))
-                        .label(b.label.clone())
-                        .tooltip(b.screentip.clone().unwrap_or_else(|| b.on_action.rsplit('!').next().unwrap_or(&b.on_action).to_string()));
-                    if b.large {
-                        large.push(button.arrangement(Arrangement::Stacked));
-                    } else {
-                        small.push(button);
-                    }
+            let mut sized = Vec::with_capacity(g.buttons.len());
+            for b in &g.buttons {
+                let mut button = Button::command(CommandRef::with_params("developer.pressRibbonButton", json!({"id": b.id})))
+                    .icon(crate::icons::spec(crate::dialogs_developer::picture(b.image.as_deref())))
+                    .label(b.label.clone())
+                    .tooltip(b.screentip.clone().unwrap_or_else(|| b.on_action.rsplit('!').next().unwrap_or(&b.on_action).to_string()));
+                if b.large {
+                    button = button.arrangement(Arrangement::Stacked);
                 }
-                show_sized(ui, large, small);
-            });
+                sized.push((button, b.large));
+            }
+            show_sized(ui, sized);
         });
     }
 }

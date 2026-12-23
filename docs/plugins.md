@@ -447,8 +447,8 @@ hexadecimal digits, braces allowed), `<Permissions>` must be present and one of 
 `https://`, and a manifest over 1 MiB is refused. The parser refuses a `DOCTYPE` and an entity it
 doesn't know (both would change what the manifest means), and keeps only `https` `<AppDomain>`s.
 Those domains bound where the page may navigate. Document messages are trusted by **origin**, not
-by page path: any HTTPS page on the task pane's origin can send them, so the whole origin must be
-trusted.
+by page path: any HTTPS page on the task pane's origin (or, for a function command, on that
+function file's origin) can send them, so the whole origin of each page must be trusted.
 
 The task pane is the system web view (WKWebView on macOS, WebView2 on Windows) over a right-hand
 panel (`apps/wordcraft/src/office_web.rs`). Before the page's scripts run it gets

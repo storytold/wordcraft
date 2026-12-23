@@ -163,8 +163,10 @@ step of its own).
 
 The page runs in the system web view, navigates only to `https://` pages, and opens links that
 want a new window in the system browser. Only the add-in's own page (the origin of its
-`<SourceLocation>`) may send document messages: an `<AppDomain>` the page navigated to — an
-identity flow, say — is a place to go, not a second page that gets the document.
+`<SourceLocation>`, or the function file's own origin for a hidden function page) may send
+document messages: an `<AppDomain>` the page navigated to — an identity flow, say — is a place to
+go, not a second page that gets the document. Each page trusts its own origin: a function file on
+a different origin from the task pane trusts that function origin for its hidden page.
 
 What it may do is bounded by the manifest's `<Permissions>`, checked for every action before the
 document changes:
