@@ -45,6 +45,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
+        // While the mode is on the button stays live, so it can always turn the mode off.
+        None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
         None => (id.starts_with("ui."), None),
     }
 }
@@ -59,6 +61,7 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
+    ("ui.highlighter", "Text Highlight Color"),
     ("ui.citations.provider", "Zotero"),
     ("ui.zotero.addEditCitation", "Add/Edit Citation"),
     ("ui.zotero.addNote", "Add Note"),
@@ -446,7 +449,7 @@ impl WordApp {
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
+            if !from_key && (!id.starts_with("ui.") || id == "ui.highlighter") && !took_comment_focus {
                 self.canvas.focus_page(ctx);
             }
             if painter_release.is_some()
@@ -478,11 +481,11 @@ impl WordApp {
         let eff = fired_mods.effective(platform);
         let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
         let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-        let chord = std::mem::take(&mut self.canvas.mod_shift_v_pressed)
-            && mod_shift
+        let chord = mod_shift
             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
                 .iter()
-                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default)
+            && std::mem::take(&mut self.canvas.mod_shift_v_pressed);
         if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
             self.canvas.ignore_next_paste = true;
             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
@@ -499,6 +502,18 @@ mod tests {
     use wordcraft_engine::Session;
 
     use super::{WordApp, json};
+
+    #[test]
+    fn linked_tabs_follow_the_builtin_registry() {
+        use craft::ui::runtime::commands::CommandSet as _;
+        let registry = wordcraft_engine::cmd::registry();
+        for command in super::LINKED_EDIT {
+            let id = command.id();
+            assert!(registry.get(id).is_some(), "missing linked command {id}");
+            assert_eq!(super::linked_command_tab(id), super::linked_command_tab_in(id, &registry), "{id}");
+        }
+        assert_eq!(super::linked_command_tab("format.bold"), None);
+    }
 
     /// A size-field gesture is live through `apply_edits`; a fired Undo takes the gesture back first
     /// (`GestureHost::before_undo`), then undoes the step from before it. The gesture's later

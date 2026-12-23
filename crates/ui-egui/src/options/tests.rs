@@ -122,7 +122,7 @@ fn default_document_zoom_picker_and_restart() {
     options_frames(&mut h, 3);
     assert_eq!(h.state().session.prefs.default_zoom, Some(wordcraft_doc::Zoom { percent: 125, fit: None }));
     assert_eq!(h.state().session.view.zoom, 1.0);
-    h.get_by_label("Override zoom saved in documents").click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Override zoom saved in documents").click();
     options_frames(&mut h, 3);
     with_model(h.state_mut(), true, |model| model.set("advanced.zoomPercent", PrefValue::Int(137)));
     let saved = serde_json::to_vec(&h.state().prefs()).unwrap();
@@ -189,7 +189,7 @@ fn a_unit_chosen_before_regions_survives_the_rename() {
 #[test]
 fn options_panes_open_and_change_settings() {
     type Read = fn(&WordApp) -> bool;
-    let table: [(&str, Read); 14] = [
+    let table: [(&str, Read); 15] = [
         ("display.spaces", |a| a.session.prefs.marks.spaces),
         ("display.tabs", |a| a.session.prefs.marks.tabs),
         ("display.allMarks", |a| a.session.view.marks),
@@ -200,6 +200,7 @@ fn options_panes_open_and_change_settings() {
         ("general.darkPage", |a| a.session.view.dark_mode),
         ("proofing.ignoreUppercase", |a| a.session.prefs.ignore_uppercase),
         ("advanced.typingReplacesSelection", |a| a.session.prefs.typing_replaces_selection),
+        ("advanced.pasteAdjustsSpacing", |a| a.session.prefs.paste_adjusts_spacing),
         ("advanced.alignmentGuides", |a| a.ui.alignment_guides),
         ("advanced.caretAnimation", |a| a.ui.caret_animation),
         ("accessibility.skipCitations", |a| a.session.read_aloud.skip_citations),
