@@ -490,6 +490,20 @@ impl Session {
                     self.join_anchor = false;
                 }
             }
+            // A successful ordinary mutating command that changed only pending caret formatting
+            // is a formatting-only undo step, even after peers edit the shared document.
+            if !no_op
+                && pushed
+                && let Some((doc, ..)) = before_doc
+                && let Some(before_pending) = pending_before
+                && *before_pending != self.pending
+                && !replaces_document
+                && self.document_id == document_id_before
+                && doc.same_content(&self.doc)
+                && let Some(last) = self.history.last_mut()
+            {
+                std::sync::Arc::make_mut(last).formatting_only = true;
+            }
         }
         self.clamp_selection();
         let mut ime_outcome = self.ime_edit_outcome;

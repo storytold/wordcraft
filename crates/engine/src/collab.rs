@@ -1230,20 +1230,18 @@ impl Session {
         });
         if let Err(e) = result {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
-        } else {
-            if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
-                r.recovery_owned = true;
-                r.recovery_owner = owner;
-                if merged {
-                    sync1(r);
-                }
-            }
+        } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
+            r.recovery_owned = true;
+            r.recovery_owner = owner;
             if merged {
-                // Importing the checkpoint updated the shared replica; refresh the displayed model
-                // before a command can compute offsets against stale text.
-                let now = self.collab.now;
-                let _ = self.collab_poll(now);
+                sync1(r);
             }
+        }
+        if merged {
+            // Importing the checkpoint updated the shared replica even if the write failed;
+            // refresh the displayed model before a command can compute offsets against stale text.
+            let now = self.collab.now;
+            let _ = self.collab_poll(now);
         }
     }
 
@@ -1464,7 +1462,9 @@ fn handle(s: &mut Session, p: Pushed) -> bool {
     };
     // A retired transport generation must not answer requests, snapshot the current room or
     // deliver queued updates to a successor transport/room reusing the same names.
-    if let Some(running) = wordcraft_plugin::get(&p.plugin)
+    let served_in_memory = p.plugin == IN_MEMORY || s.collab.in_process.iter().any(|x| x == &p.plugin);
+    if !served_in_memory
+        && let Some(running) = wordcraft_plugin::get(&p.plugin)
         && !running.is_current(p.generation)
     {
         log::debug!("plugin {}: dropped a message from a retired transport generation {}", p.plugin, p.generation);
