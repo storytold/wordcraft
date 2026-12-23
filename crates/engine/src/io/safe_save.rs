@@ -263,7 +263,7 @@ fn is_op_unsupported(e: &io::Error) -> bool {
     const CODES: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
         // EOPNOTSUPP/ENOTSUP (95), ENOTTY (25, kio-fuse #6924), EINVAL (22, non-syncable/FUSE).
         &[95, 25, 22]
-    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+    } else if cfg!(target_vendor = "apple") {
         // ENOTSUP (45, SMB #6155), EOPNOTSUPP (102), EINVAL (22), ENOTTY (25).
         &[45, 102, 22, 25]
     } else if cfg!(target_os = "openbsd") {
@@ -2769,7 +2769,7 @@ mod tests {
         let expect_fallback = |errno: i32| {
             if cfg!(any(target_os = "linux", target_os = "android")) {
                 matches!(errno, 95 | 25 | 22)
-            } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+            } else if cfg!(target_vendor = "apple") {
                 matches!(errno, 45 | 102 | 22 | 25)
             } else if cfg!(target_os = "openbsd") {
                 matches!(errno, 45 | 91)
@@ -2823,7 +2823,7 @@ mod tests {
 
         const PLATFORM_ERRNOS: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
             &[95, 25, 22]
-        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        } else if cfg!(target_vendor = "apple") {
             &[45, 102, 22, 25]
         } else {
             &[]
