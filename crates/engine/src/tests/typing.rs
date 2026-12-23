@@ -4468,6 +4468,21 @@ fn ignore_once_leaves_the_other_kind_of_issue_on_the_word() {
     assert!(s.run("review.ignoreOnce", &json!({})).is_err());
 }
 
+/// Change Case edits the word it converts, also when the new letters take as many bytes as the old
+/// ones: an issue ignored once is checked again there, and stays unmarked elsewhere.
+#[test]
+fn change_case_has_an_ignored_word_checked_again() {
+    let mut s = typed("The helo and wrld ");
+    for end in [8, 17] {
+        s.sel = crate::Selection::caret(Pos::body(0, end));
+        run(&mut s, "review.ignoreOnce", json!({}));
+    }
+    assert_eq!(squiggles(&mut s, 0), Vec::<String>::new());
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 8)}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(squiggles(&mut s, 0), ["Helo"]);
+}
+
 #[test]
 fn typing_over_backward_selection_keeps_its_font() {
     // As in Word, text typed over a selection takes the first selected character's formatting,

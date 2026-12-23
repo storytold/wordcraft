@@ -319,8 +319,9 @@ impl Paragraph {
     }
 
     /// The `del` bytes at `at` became `ins` bytes: ignored issues after them move along, and those
-    /// they were part of are dropped.
-    fn move_ignored_issues(&mut self, at: usize, del: usize, ins: usize) {
+    /// they were part of are dropped. The methods here keep them right; code that writes
+    /// [`Self::text`] itself has to call this.
+    pub fn move_ignored_issues(&mut self, at: usize, del: usize, ins: usize) {
         self.ignored_issues.retain_mut(|(a, b, _)| {
             if *a >= at + del {
                 (*a, *b) = (*a - del + ins, *b - del + ins);

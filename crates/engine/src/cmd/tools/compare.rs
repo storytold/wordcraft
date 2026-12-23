@@ -294,6 +294,7 @@ fn compact_deleted_runs(
         let slice = para.text.get(pos..end).unwrap_or_default();
         let obj_count = if has_objects { slice.chars().filter(|&c| c == OBJ).count() } else { 0 };
         if run.props.del.is_some() {
+            para.move_ignored_issues(new_text.len(), end - pos, 0);
             for _ in 0..obj_count {
                 if let Some(obj) = old_objects.next() {
                     collect_object_story_refs(&obj, own_part, deleted_notes, deleted_boxes);

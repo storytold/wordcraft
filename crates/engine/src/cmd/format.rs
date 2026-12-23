@@ -734,6 +734,7 @@ fn change_case(s: &mut Session, v: &Value) -> CmdResult {
                     if new.len() == old_len {
                         if para.text.get(*start..*end).is_some() {
                             para.text.replace_range(*start..*end, new);
+                            para.move_ignored_issues(*start, old_len, old_len);
                         }
                     } else {
                         let props = para.props_of_char(*start).clone();

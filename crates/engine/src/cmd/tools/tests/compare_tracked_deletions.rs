@@ -110,6 +110,26 @@ fn compare_does_not_resurrect_preexisting_tracked_deletion_in_revised() {
     assert_eq!(reject_all_text(&compared_edit.doc, StoryRef::Body), "The old timetable was agreed.");
 }
 
+/// A header isn't compared, but its deletions are accepted: the word ignored once in it stays the
+/// unmarked one, not the word that comes to stand in its place.
+#[test]
+fn an_issue_ignored_once_moves_with_its_text_when_compare_accepts_a_deletion() {
+    let mut s = Session::new(Document::from_text("Same."));
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "The this helo wrld there"})).unwrap();
+    let at = |off: usize| Pos { off, ..s.sel.focus.clone() };
+    let (this, helo) = (at(4), at(9));
+    s.sel = Selection::caret(helo.clone());
+    s.run("review.ignoreOnce", &json!({})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.sel = Selection { anchor: this.clone(), focus: helo.clone() };
+    s.run("text.delete", &json!({})).unwrap();
+    s.run("review.compare", &json!({"text": "Same."})).unwrap();
+    assert_eq!(s.doc.plain_text(this.story), "The helo wrld there");
+    let mut issue = |at: &Pos| s.run("review.suggestions", &json!({"pos": at})).unwrap()["text"].clone();
+    assert_eq!((issue(&this), issue(&helo)), (Value::Null, json!("wrld")));
+}
+
 #[test]
 fn combine_preserves_preexisting_pending_deletions_in_base() {
     let mut base = Document::from_text("North\nReview deletion\nSouth");
