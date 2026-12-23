@@ -213,6 +213,9 @@ pub struct CanvasState {
     pub(crate) ime_preedit_range: Option<std::ops::Range<usize>>,
     pub context_issue: Option<serde_json::Value>,
     pub context_synonyms: Option<serde_json::Value>,
+    /// Where in the selection the right click that opened the context menu landed, when its proofing rows are for the
+    /// word there rather than for the selection or the caret.
+    pub(crate) context_click: Option<Pos>,
     /// The right-click context menu is open (the mini toolbar stands down while it is).
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
@@ -511,6 +514,7 @@ impl Default for CanvasState {
             ime_preedit_range: None,
             context_issue: None,
             context_synonyms: None,
+            context_click: None,
             context_menu_open: false,
             context_menu_at: None,
             mini_anchor: None,

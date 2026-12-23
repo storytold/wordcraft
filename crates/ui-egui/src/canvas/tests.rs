@@ -2046,6 +2046,8 @@ fn hiding_white_space_stacks_page_bands_and_keeps_hit_testing() {
     let above_second = page_to_screen(h.state_mut(), 1, body1.x + 20.0, body1.y + 2.0).expect("page 2 on screen");
     assert!(h.state().canvas.shown.pages.iter().filter(|p| p.rect.contains(above_second)).count() == 2, "both pages lie under the point");
     assert_eq!(click(&mut h, above_second), Some(1), "the band of page 2 there belongs to page 2");
+    let under = pos_from_screen(h.state_mut(), above_second).and_then(|pos| layout.caret(&pos)).map(|c| c.page);
+    assert_eq!(under, Some(1), "and so does the text the context menu finds under the pointer");
 }
 
 /// Kittest's `MissingGlyphPolicy::Panic` is right: a missing glyph is a bug. But the interface

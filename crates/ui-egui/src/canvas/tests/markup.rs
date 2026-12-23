@@ -1361,6 +1361,159 @@ fn context_menu_on_a_toc_still_offers_update_field_after_an_update() {
     }
 }
 
+/// A window on `text` as typed into an empty document.
+fn text_window(text: &str) -> H {
+    window(WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(text)), Default::default()))
+}
+
+/// The words and phrases the open document has a spelling or grammar mark under, in order.
+fn marked(h: &mut H) -> Vec<String> {
+    let issues = h.state_mut().session.run("review.issues", &json!({})).unwrap();
+    issues.as_array().unwrap().iter().filter_map(|i| i["text"].as_str().map(str::to_owned)).collect()
+}
+
+/// A right click inside a selection keeps it, and the suggestions, Ignore All and Add to Dictionary
+/// are for the misspelled word clicked, not for the one at the selection's end (#11783). The same
+/// goes for text selected with a picture, though a picture's own menu has none of these rows.
+#[test]
+fn a_right_click_inside_a_selection_is_for_the_word_clicked() {
+    // Ignore All and Add to Dictionary last for the whole process, so their words are this test's own.
+    let text = "The zqalpha, zqbravo, wrld and zqdelta. ";
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(text)), Default::default());
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("insert.picture", picture_params(60)).unwrap();
+    let mut h = window(a);
+    let end = |word: &str| text.find(word).unwrap() + word.len();
+    let select = |anchor, focus| wordcraft_engine::Selection { anchor: Pos::body(0, anchor), focus: Pos::body(0, focus) };
+    let picture_end = text.len() + wordcraft_doc::para::OBJ.len_utf8();
+    for (word, row, sel) in [
+        ("zqalpha", "Ignore All", select(4, end("zqdelta"))),
+        ("zqbravo", "Add to Dictionary", select(end("zqdelta"), 4)),
+        ("wrld", "world", select(4, picture_end)),
+    ] {
+        h.state_mut().session.set_selection(sel.clone());
+        steps(&mut h, 2);
+        let mut left = marked(&mut h);
+        left.retain(|w| w != word);
+        let at = caret_point(&mut h, &Pos::body(0, end(word) - 2));
+        right_click(&mut h, at);
+        assert_eq!(h.state().session.sel, sel, "{row}: the selection stays");
+        pick(&mut h, &[row]);
+        assert_eq!(marked(&mut h), left, "{row} is for {word}");
+        assert_eq!(h.state().session.sel == sel, row != "world", "{row}: only a suggestion ends the selection");
+    }
+    assert!(h.state().session.doc.plain_text(StoryRef::Body).starts_with(&text.replace("wrld", "world")));
+}
+
+/// The spelling issue F7 selected stays the menu's when it is right-clicked, also where a longer
+/// grammar issue (here a repeated word) covers it.
+#[test]
+fn a_right_click_on_a_selected_issue_is_for_that_issue() {
+    let mut h = text_window("A sentense sentense.");
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, 11)));
+    h.state_mut().session.run("review.spelling", &json!({})).unwrap();
+    steps(&mut h, 2);
+    let at = caret_point(&mut h, &Pos::body(0, 14));
+    right_click(&mut h, at);
+    pick(&mut h, &["sentence"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A sentense sentence.");
+}
+
+/// The menu from the keyboard has no pointer: in a selection it is for the word at the caret, also
+/// after a right click on another word of it.
+#[test]
+fn the_keyboards_menu_in_a_selection_is_for_the_word_at_the_caret() {
+    let mut h = text_window("The helo and wrld there.");
+    h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) });
+    steps(&mut h, 2);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.event(key(egui::Key::Escape, egui::Modifiers::NONE));
+    steps(&mut h, 3);
+    assert!(!h.state().canvas.context_menu_open, "Escape closed the pointer's menu");
+    h.event(key(egui::Key::F10, egui::Modifiers::SHIFT));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "Shift+F10 opened the menu");
+    pick(&mut h, &["world"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "The helo and world there.");
+}
+
+/// A double-click selects a word with the space after it, so the selection ends at the next word.
+/// The Synonyms of a right click on the word are its own all the same, and replace it.
+#[test]
+fn the_synonyms_of_a_double_clicked_word_are_its_own() {
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A good big dog.")), Default::default());
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    let at = caret_point(&mut h, &Pos::body(0, 4));
+    double_click_at(&mut h, at);
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 7), "the selection ends at the next word");
+    right_click(&mut h, at);
+    pick(&mut h, &["Synonyms", "fine"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine big dog.");
+}
+
+/// The right half of the space a double-click selected hits the selection's end, where the next
+/// word starts: the Synonyms are still those of the selected word.
+#[test]
+fn the_right_half_of_a_double_clicked_trailing_space_is_for_the_selected_word() {
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A good big dog.")), Default::default());
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    let word = caret_point(&mut h, &Pos::body(0, 4));
+    double_click_at(&mut h, word);
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 7), "the selection ends at the next word");
+    let end = caret_point(&mut h, &Pos::body(0, 7));
+    right_click(&mut h, end - egui::vec2(3.0, 0.0));
+    pick(&mut h, &["Synonyms", "fine"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine big dog.");
+}
+
+/// A double-click selects every space after the word: the right half of the last of two spaces is
+/// still for the selected word.
+#[test]
+fn the_right_half_of_two_selected_trailing_spaces_is_for_the_selected_word() {
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A good  big dog.")), Default::default());
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    let word = caret_point(&mut h, &Pos::body(0, 4));
+    double_click_at(&mut h, word);
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 8), "the selection ends at the next word");
+    let end = caret_point(&mut h, &Pos::body(0, 8));
+    right_click(&mut h, end - egui::vec2(3.0, 0.0));
+    pick(&mut h, &["Synonyms", "fine"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A fine  big dog.");
+}
+
+/// A selection of spaces only has no word in it: the right click on it has no proofing rows, and no
+/// Synonyms for the words around it.
+#[test]
+fn a_selection_of_spaces_has_no_synonyms() {
+    let mut h = text_window("A good  big dog.");
+    let sel = wordcraft_engine::Selection { anchor: Pos::body(0, 6), focus: Pos::body(0, 7) };
+    h.state_mut().session.set_selection(sel.clone());
+    steps(&mut h, 2);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    assert!(h.state().canvas.context_menu_open, "the menu is open");
+    assert_eq!(h.state().session.sel, sel, "the selection is kept");
+    assert!(menu_entry(&h, "Cut").is_some(), "the menu's rows are shown");
+    assert!(menu_entry(&h, "Synonyms").is_none(), "but not Synonyms");
+}
+
+/// A suggestion the engine refuses (a read-only document) leaves the selection as it was.
+#[test]
+fn a_refused_suggestion_keeps_the_selection() {
+    let mut h = text_window("The helo and wrld there.");
+    let sel = wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) };
+    h.state_mut().session.set_selection(sel.clone());
+    steps(&mut h, 2);
+    let at = caret_point(&mut h, &Pos::body(0, 15));
+    right_click(&mut h, at);
+    h.state_mut().session.doc.settings.protection = Some("readOnly".into());
+    pick(&mut h, &["world"]);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "The helo and wrld there.", "the text is protected");
+    assert_eq!(h.state().session.sel, sel, "and the selection is as it was");
+}
+
 /// With just the caret in a cell, right-click › Delete › Delete Table removes the table, in
 /// one undo step (#1198: the menu offered only Delete Cells there).
 #[test]
