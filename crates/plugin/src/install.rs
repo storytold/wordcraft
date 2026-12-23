@@ -220,7 +220,15 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
             if rel.as_os_str().is_empty() || f.is_symlink() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
                 continue;
             }
-            if !written.insert(rel.to_string_lossy().to_lowercase()) {
+            let key: String = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if !written.insert(key) {
                 return Err(format!("{}: listed twice in the download", rel.display()));
             }
             let out = staging.join(rel);

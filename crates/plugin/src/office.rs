@@ -297,6 +297,9 @@ fn https_url(s: &str) -> Option<String> {
     if s.len() > MAX_URL || !s.starts_with("https://") || s.contains(char::is_whitespace) || s.contains('\\') {
         return None;
     }
+    if s.get("https://".len()..).is_none_or(|rest| rest.starts_with('/')) {
+        return None;
+    }
     // Reject malformed percent-escapes even where the parser would pass them through.
     let bytes = s.as_bytes();
     let mut i = 0;

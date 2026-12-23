@@ -53,11 +53,12 @@ pub fn start() {
         // sets both flags.
         let unsent = Rc::new(Cell::new(false));
         let retained = Rc::new(Cell::new(false));
+        let doc_dirty = Rc::new(Cell::new(false));
         let refused = Rc::new(Cell::new(false));
         let guarded: Box<dyn Fn() -> bool> = if live.is_some() {
-            let (unsent, retained, refused, dirty) = (unsent.clone(), retained.clone(), refused.clone(), dirty.clone());
+            let (unsent, retained, refused, dirty, doc_dirty) = (unsent.clone(), retained.clone(), refused.clone(), dirty.clone(), doc_dirty.clone());
             let _ = (&retained, &refused);
-            Box::new(move || unsent.get() || (dirty.get() && !retained.get()))
+            Box::new(move || unsent.get() || (dirty.get() && (!retained.get() || !doc_dirty.get())))
         } else {
             let dirty = dirty.clone();
             Box::new(move || dirty.get())
@@ -252,6 +253,8 @@ struct LiveShell {
     unsent: Rc<Cell<bool>>,
     /// The healthy room has retained the current revision: its unsaved changes are the room's.
     retained: Rc<Cell<bool>>,
+    /// The document itself is dirty (not only UI-only drafts such as comments).
+    doc_dirty: Rc<Cell<bool>>,
     /// The room refused the local edit: the dirty document holds work nobody else has.
     refused: Rc<Cell<bool>>,
     /// A Save arrived while the live configuration was still pending.
@@ -262,6 +265,7 @@ impl LiveShell {
     /// Feeds what happened to the session and carries out what it asks.
     fn step(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
         self.run(app, events);
+        self.doc_dirty.set(app.session.dirty);
         self.retained.set(app.session.active_room().is_some_and(|r| r.retains_rev(app.session.rev())));
         self.refused.set(app.session.active_room().is_some_and(|r| r.refused.is_some()));
         // The page owns the live room's document once that room joins (the initial join replaces

@@ -907,6 +907,9 @@ impl Live {
     // ---------------------------------------------------------------------- control messages
 
     fn control(&mut self, s: &mut Session, v: &Json) {
+        if matches!(self.phase, Phase::Closed | Phase::Expired) {
+            return;
+        }
         let b = |k: &str| v.get(k).and_then(Json::as_bool).unwrap_or(false);
         let text = |k: &str| v.get(k).and_then(Json::as_str).map(|t| clean(t, 600)).unwrap_or_default();
         match v.get("type").and_then(Json::as_str).unwrap_or("") {
