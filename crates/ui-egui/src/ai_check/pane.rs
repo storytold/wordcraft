@@ -58,6 +58,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             }
         } else {
             new.model = picker(&mut app.ai_check, &models, ui);
+            if Button::new(tl!("Change AI Server…")).tooltip(tl!("Find a server on this computer, or use OpenRouter")).show(ui).clicked() {
+                app.ai_check.setup = true;
+            }
             Text::new(i18n::fmt(tl!("Skill: {skill}"), &[("skill", &models.current_skill().name)])).shade(Shade::Muted).show(ui);
             if !stays_here(&models.address) {
                 let text = i18n::fmt(tl!("Your text is sent to {address}, which isn't this computer."), &[("address", &models.address)]);
