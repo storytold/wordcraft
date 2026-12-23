@@ -1017,6 +1017,9 @@ struct PartFacts {
     name: String,
     syntax: Completeness,
     malformed: bool,
+    /// True when the part had no separately detected XML corruption (`XML-INVALID-CHAR` or
+    /// `XML-UNDECLARED-PREFIX`) during `check_xml`.
+    role_xml_clean: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -1051,6 +1054,8 @@ impl PartFacts {
             name: name.to_string(),
             syntax,
             malformed,
+            // Fails closed until `check_xml` supplies the corruption scan outcome.
+            role_xml_clean: false,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1222,11 +1227,27 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// Complete, well-formed XML syntax with no separately reported `XML-INVALID-CHAR` or
+/// `XML-UNDECLARED-PREFIX`. Either corruption signal withholds.
+fn xml_role_source_clean(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "complete, uncorrupted XML source gate for role-established reads";
+        loss: "unavailable, malformed, budget-truncated, invalid-character, or undeclared-prefix XML";
+        fallback: "return false so strict role consumers withhold on known XML corruption";
+        package_loss: "independent";
+    }
+
+    !entry.content_unavailable
+        && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete && p.role_xml_clean && !p.malformed)
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
+        collections: "access.prefix*1,access.retain_budget*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*2,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1340,19 +1361,24 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                 facts_pooled_part = Some(e.name.clone());
             }
         }
+        let invalid_char = scan::invalid_literal_char(text);
+        let role_xml_clean = scanned.unknown_prefixes.is_empty() && !scanned.invalid_char_ref && invalid_char.is_none();
         let references_complete = scanned.facts_complete && !refs_pooled_capped && pooled_refs.saturating_add(scanned.refs.len()) <= acc.limits.facts;
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(
-                &e.name,
-                scanned.facts,
-                scanned.syntax_complete,
-                scanned.malformed.is_some(),
-                !role.conflicting(),
-                references_complete,
-                drawing_refs_complete,
-            ),
+            PartFacts {
+                role_xml_clean,
+                ..PartFacts::new(
+                    &e.name,
+                    scanned.facts,
+                    scanned.syntax_complete,
+                    scanned.malformed.is_some(),
+                    !role.conflicting(),
+                    references_complete,
+                    drawing_refs_complete,
+                )
+            },
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -1406,7 +1432,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                 refs.push((e.name.clone(), scanned.refs));
             }
         }
-        if let Some(desc) = scan::invalid_literal_char(text) {
+        if let Some(desc) = invalid_char {
             acc.add(&XML_INVALID_CHAR, Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
@@ -4037,12 +4063,17 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
         collections: "parser.parse_mark_as_final*1,parser.parse_multiple_picture_bullets*1";
-        scope: "join the established Boolean custom property with the main numbering part's complete picture-bullet count";
-        loss: "unknown or ambiguous role selection; missing, malformed or budget-truncated source XML";
+        scope: "join the established Boolean custom property with the readable, supported main owner's complete picture-bullet count";
+        loss: "unknown or ambiguous role or main-owner selection; unsupported main profile or root; missing, malformed, corrupted or budget-truncated source XML";
         fallback: "withhold on evidence loss; register completed evaluations only";
         package_loss: "independent";
     }
 
+    let main_entry = match established_main_owner(pkg, xml, acc) {
+        Resolution::One(entry) => Some(entry),
+        Resolution::Absent => None,
+        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason.into()),
+    };
     let custom = established_role_part(pkg, xml, "_rels/.rels", package::CUSTOM_PROPERTIES_REL, package::CUSTOM_PROPERTIES_CONTENT_TYPE);
     let mark_as_final = match custom {
         Resolution::One(entry) => {
@@ -4053,20 +4084,13 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
         Resolution::Absent => false,
         Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason.into()),
     };
-    let main = match &pkg.main {
-        Resolution::One(main) => main,
-        Resolution::Absent => {
-            acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
-            return Ok(());
-        }
-        _ => return Err("the main document identity could not be established".into()),
+    let Some(main_entry) = main_entry else {
+        acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
+        return Ok(());
     };
-    let numbering = established_role_part(pkg, xml, &rels_part_name(main), package::NUMBERING_REL, package::NUMBERING_CONTENT_TYPE);
-    // Competing records for the same main path share the same relationship source identity.
-    // A complete source can establish absence before we require a unique owner for a positive match.
+    let numbering = established_role_part(pkg, xml, &rels_part_name(&main_entry.name), package::NUMBERING_REL, package::NUMBERING_CONTENT_TYPE);
     let entry = match numbering {
-        Resolution::One(entry) if !part_identity_competes(pkg, main) => entry,
-        Resolution::One(_) => return Err("the main document owner is ambiguous because the selected part has competing records".into()),
+        Resolution::One(entry) => entry,
         Resolution::Absent => {
             acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
             return Ok(());
@@ -4087,8 +4111,73 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
     Ok(())
 }
 
+/// Establish the package's main document owner independently of glossary selection: complete
+/// package discovery, valid internal Transitional `officeDocument` relationship(s) to one unique
+/// part identity, readable clean complete XML, and a Transitional `{NS_W}document` root.
+fn established_main_owner<'a>(pkg: &'a Package, xml: &XmlScan, acc: &Acc) -> Resolution<&'a package::Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.rels*4,lookup.entry_by_name*1";
+        scope: "unique, readable, syntax-complete Transitional main document owner independent of glossary ambiguity";
+        loss: "unexamined entries, raw central-directory record cap, incomplete package relationships, unknown TargetMode, Strict profile, competing records or IDs, or unreadable/unsupported main XML";
+        fallback: "report Absent only when complete discovery shows no internal officeDocument edge; withhold otherwise";
+        package_loss: "independent";
+    }
+
+    let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated;
+    if !entries_complete || part_identity_competes(pkg, "_rels/.rels") {
+        return Resolution::Unknown("the package relationships part identity could not be established");
+    }
+    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) else {
+        return Resolution::discovered(None, entries_complete);
+    };
+    if rp.incomplete || !rp.inventory_complete {
+        return Resolution::Unknown("the package relationships inventory was not fully examined");
+    }
+    if rp.rels.iter().any(|rel| package::is_office_document_relationship(&rel.kind) && rel.target_mode == package::TargetMode::Invalid) {
+        return Resolution::Unknown("an officeDocument relationship declares an unknown TargetMode");
+    }
+    if rp.rels.iter().any(|rel| rel.target_mode == package::TargetMode::Internal && rel.kind == package::STRICT_OFFICE_DOCUMENT_REL) {
+        return Resolution::Unknown("the Strict OOXML profile is unsupported");
+    }
+    let mut candidates =
+        rp.rels.iter().filter(|rel| rel.target_mode == package::TargetMode::Internal && package::is_office_document_relationship(&rel.kind));
+    let Some(rel) = candidates.next() else {
+        return Resolution::discovered(None, rp.inventory_complete);
+    };
+    let Some(target) = rel.target_abs.as_deref().map(|name| name.trim_start_matches('/')).filter(|name| !name.is_empty()) else {
+        return Resolution::Unknown("the main document has no resolved target");
+    };
+    for other in candidates {
+        if !other.target_abs.as_deref().is_some_and(|name| name.trim_start_matches('/').eq_ignore_ascii_case(target)) {
+            return Resolution::Ambiguous("the main document owner is ambiguous because distinct officeDocument targets compete");
+        }
+    }
+    if package::selected_relationship_ids_compete(rp, package::is_office_document_relationship) {
+        return Resolution::Ambiguous("the main document owner is ambiguous because an officeDocument relationship ID is duplicated");
+    }
+    if part_identity_competes(pkg, target) {
+        return Resolution::Ambiguous("the main document owner is ambiguous because the selected part has competing records");
+    }
+    let entry = match entry_by_name(pkg, target) {
+        Resolution::One(entry) => entry,
+        Resolution::Absent => return Resolution::Unknown("the main document part is missing"),
+        Resolution::Unknown(reason) => return Resolution::Unknown(reason),
+        Resolution::Ambiguous(reason) => return Resolution::Ambiguous(reason),
+    };
+    let Some(text) = established_role_xml(xml, entry) else {
+        return Resolution::Unknown("the main document XML was not fully examined");
+    };
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    if !scan::has_supported_root(text, NS_W, "document", &mut guard) {
+        return Resolution::Unknown("the main document root element is not a supported Transitional w:document");
+    }
+    Resolution::One(entry)
+}
+
 /// A related singleton needs a complete declaration source, one internal target identity and a
-/// matching content type. Other declarations may still be useful to checks over retained prefixes.
+/// canonical, uncontested matching content type. Other declarations may still be useful to checks
+/// over retained prefixes.
 fn established_role_part<'a>(
     pkg: &'a Package,
     xml: &XmlScan,
@@ -4098,10 +4187,10 @@ fn established_role_part<'a>(
 ) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*2,field.incomplete*2,field.rels*2,lookup.entry_by_name*2";
-        scope: "singleton selected by its owning relationships part and the target's effective content type";
-        loss: "unexamined entry identities, raw central-directory record cap, an incomplete relationships inventory, competing sources or declarations, or an untyped or missing target";
-        fallback: "report established absence only after complete relationship discovery; never use a typed orphan or an observed prefix to select the singleton";
+        collections: "field.content_types*2,field.incomplete*2,field.rels*3,lookup.entry_by_name*2";
+        scope: "singleton selected by its owning relationships part and the target's canonical effective content type";
+        loss: "unexamined entry identities, raw central-directory record cap, an incomplete relationships inventory, unknown TargetMode, competing sources or malformed declarations, or an untyped or missing target";
+        fallback: "report established absence only after complete relationship discovery; never use a typed orphan, an unknown relationship mode, or an observed prefix to select the singleton";
         package_loss: "independent";
     }
 
@@ -4116,11 +4205,16 @@ fn established_role_part<'a>(
         return Resolution::Unknown("the relationships inventory was not fully examined");
     }
     let matches_kind = |kind: &str| kind == relationship_type;
-    let mut candidates = rp.rels.iter().filter(|rel| !rel.external && matches_kind(&rel.kind));
+    if rp.rels.iter().any(|rel| matches_kind(&rel.kind) && rel.target_mode == package::TargetMode::Invalid) {
+        return Resolution::Unknown("a related relationship declares an unknown TargetMode");
+    }
+    let mut candidates = rp.rels.iter().filter(|rel| rel.target_mode == package::TargetMode::Internal && matches_kind(&rel.kind));
     let Some(rel) = candidates.next() else { return Resolution::discovered(None, rp.inventory_complete) };
-    let Some(target) = rel.target_abs.as_deref() else { return Resolution::Unknown("the related part has no resolved target") };
+    let Some(target) = rel.target_abs.as_deref().map(|name| name.trim_start_matches('/')).filter(|name| !name.is_empty()) else {
+        return Resolution::Unknown("the related part has no resolved target");
+    };
     for other in candidates {
-        if !other.target_abs.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(target)) {
+        if !other.target_abs.as_deref().is_some_and(|name| name.trim_start_matches('/').eq_ignore_ascii_case(target)) {
             return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
         }
     }
@@ -4137,7 +4231,7 @@ fn established_role_part<'a>(
     if part_identity_competes(pkg, declaration)
         || !manifest_complete
         || pkg.content_types.incomplete
-        || !pkg.content_types.established(target, content_type)
+        || !pkg.content_types.established_strict(target, content_type)
     {
         return Resolution::Unknown("the related part's content type could not be established");
     }
@@ -4153,19 +4247,20 @@ fn part_identity_competes(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.collapsed_names*1,field.entries*1";
-        scope: "case-insensitive OPC part identity, including ZIP reader-collapsed records";
+        scope: "case-insensitive OPC part identity (leading slash stripped), including ZIP reader-collapsed records";
         loss: "the entry list may be a prefix";
         fallback: "only establishes observed collisions; callers separately require complete entry discovery";
         package_loss: "independent";
     }
 
-    pkg.collapsed_names.iter().any(|other| other.eq_ignore_ascii_case(name))
-        || pkg.entries.iter().filter(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(name)).nth(1).is_some()
+    let target = name.trim_start_matches('/');
+    pkg.collapsed_names.iter().any(|other| other.trim_start_matches('/').eq_ignore_ascii_case(target))
+        || pkg.entries.iter().filter(|entry| !entry.is_dir && entry.name.trim_start_matches('/').eq_ignore_ascii_case(target)).nth(1).is_some()
 }
 
-/// Reuse the existing XML syntax and budget gate before extracting either fact.
+/// Reuse the XML syntax, budget, and corruption gate before extracting role facts.
 fn established_role_xml<'a>(xml: &XmlScan, entry: &'a package::Entry) -> Option<&'a str> {
-    if !xml_source_complete(xml, entry) {
+    if !xml_role_source_clean(xml, entry) {
         return None;
     }
     entry.decoded.as_deref()

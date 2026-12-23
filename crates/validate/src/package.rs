@@ -47,6 +47,8 @@ pub(crate) const ENDNOTES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-o
 pub(crate) const NUMBERING_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
 /// Transitional package custom-properties relationship.
 pub(crate) const CUSTOM_PROPERTIES_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
+/// Strict OOXML package `officeDocument` relationship.
+pub(crate) const STRICT_OFFICE_DOCUMENT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
 /// The numbering part's content type.
 pub(crate) const NUMBERING_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 /// The styles part's content type.
@@ -134,6 +136,12 @@ pub(crate) struct ContentTypes {
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
     pub dup_overrides: BTreeSet<String>,
+    /// Part names (lowercased, leading `/` stripped) that have a malformed or non-canonical
+    /// `<Override>` declaration (e.g. missing/repeated leading `/`, invalid/extra attributes,
+    /// invalid `ContentType`, or disallowed content inside a paired `<Override>`).
+    malformed_overrides: HashSet<String>,
+    /// Extensions (lowercased) that have a malformed `<Default>` declaration.
+    malformed_defaults: HashSet<String>,
 }
 
 impl ContentTypes {
@@ -227,6 +235,39 @@ impl ContentTypes {
         }
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
         self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
+    }
+
+    /// Strict counterpart to [`ContentTypes::established`] for rules requiring a canonical,
+    /// uncontested manifest declaration: requires a complete manifest, rejects any malformed or
+    /// non-canonical `<Override>` for `part` (including missing or repeated leading `/`, extra
+    /// attributes, or disqualified paired content) even when a matching `<Default>` exists, and
+    /// rejects any malformed `<Default>` for `part`'s extension when falling back to defaults.
+    /// Unrelated malformed keys do not poison `part`.
+    pub fn established_strict(&self, part: &str, ct: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,field.malformed_defaults*1,field.malformed_overrides*1,field.override_values*1";
+            scope: "strict manifest establishment for one package part without poisoning unrelated keys";
+            loss: "unexamined content-type declarations, malformed declarations for the selected key, non-canonical Override PartName spelling, or disagreeing selecting values";
+            fallback: "withhold roles and grades that require a canonical, uncontested effective type";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return false;
+        }
+        let norm = part.trim_start_matches('/').to_ascii_lowercase();
+        if self.malformed_overrides.contains(&norm) {
+            return false;
+        }
+        if self.override_values.contains_key(&norm) {
+            return self.established(part, ct);
+        }
+        let Some(ext) = norm.rsplit_once('.').map(|(_, e)| e) else { return false };
+        if self.malformed_defaults.contains(ext) {
+            return false;
+        }
+        self.established(part, ct)
     }
 }
 
@@ -1041,9 +1082,6 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 /// Package-level `core-properties` is handled separately in [`classified_xml_parts`] so only
 /// `_rels/.rels` can grant that role.
 fn is_xml_relationship_kind(kind: &str) -> bool {
-    if kind == CUSTOM_PROPERTIES_REL {
-        return true;
-    }
     relationship_kind(kind).is_some_and(|kind| {
         matches!(
             kind,
@@ -2305,7 +2343,7 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 /// Only the Transitional and Strict officeDocument URIs establish a package entry point.
-fn is_office_document_relationship(kind: &str) -> bool {
+pub(crate) fn is_office_document_relationship(kind: &str) -> bool {
     matches!(
         kind,
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
@@ -2483,28 +2521,28 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
                 // XML-whitespace-only character content (space, tab, CR, LF) is ignorable
                 // whitespace in paired `<Default>` / `<Override>` elements.
                 if !crate::scan::is_whitespace(&e) {
-                    walk.pending = None;
+                    walk.disqualify_pending(ct);
                 }
             }
             Event::GeneralRef(e) => {
-                walk.pending = None;
+                walk.disqualify_pending(ct);
                 let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
                 walk.unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
             }
             // Any CDATA section (including whitespace-only) is explicit character data and disqualifies.
-            Event::CData(_) | Event::Decl(_) => walk.pending = None,
+            Event::CData(_) | Event::Decl(_) => walk.disqualify_pending(ct),
             Event::Comment(e) => {
                 if !valid_xml_comment(e.as_ref()) {
-                    walk.pending = None;
+                    walk.disqualify_pending(ct);
                 }
             }
             Event::PI(e) => {
                 if !valid_xml_pi_target(e.target()) || !std::str::from_utf8(e.as_ref()).is_ok_and(|s| s.chars().all(craft_xml::is_xml_char)) {
-                    walk.pending = None;
+                    walk.disqualify_pending(ct);
                 }
             }
             Event::DocType(e) => {
-                walk.pending = None;
+                walk.disqualify_pending(ct);
                 walk.unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
             }
             Event::Eof => {
@@ -2529,7 +2567,35 @@ struct ContentTypesWalk {
 }
 
 impl ContentTypesWalk {
+    fn disqualify_pending(&mut self, ct: &mut ContentTypes) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.malformed_defaults*1,field.malformed_overrides*1";
+            scope: "disqualified paired content-type declaration key recording";
+            loss: "disallowed child or character content inside a paired Override or Default";
+            fallback: "record the disqualified key so strict manifest establishment withholds on it";
+            package_loss: "independent";
+        }
+
+        if let Some(pending) = self.pending.take() {
+            if pending.is_override {
+                ct.malformed_overrides.insert(pending.key);
+            } else {
+                ct.malformed_defaults.insert(pending.key);
+            }
+        }
+    }
+
     fn on_open(&mut self, res: &NamespaceResolver, e: &BytesStart, opens: bool, cap: usize, ct: &mut ContentTypes) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.malformed_defaults*1,field.malformed_overrides*2";
+            scope: "bounded declaration collection for [Content_Types].xml start and empty tags";
+            loss: "declaration cap, non-canonical Override PartName, or schema-invalid manifest element";
+            fallback: "record non-canonical and rejected declaration keys for strict consumers while retaining valid prefix entries";
+            package_loss: "independent";
+        }
+
         const CT_NS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/content-types";
         let ns = crate::xml::resolve_element(res, e.name()).0;
         let local = e.local_name();
@@ -2545,15 +2611,28 @@ impl ContentTypesWalk {
             } else {
                 // Count recognized declarations at their opening event even when later rejected.
                 self.count += 1;
-                let candidate = extract_content_type_entry(e);
-                if opens {
-                    self.pending = candidate;
-                } else if let Some(entry) = candidate {
-                    record_content_type(entry, ct);
+                match extract_content_type_entry(e) {
+                    Some(ExtractedContentType::Valid(pending, canonical_key)) => {
+                        if !canonical_key {
+                            ct.malformed_overrides.insert(pending.key.clone());
+                        }
+                        if opens {
+                            self.pending = Some(pending);
+                        } else {
+                            record_content_type(pending, ct);
+                        }
+                    }
+                    Some(ExtractedContentType::Malformed(is_override, keys)) => {
+                        let target = if is_override { &mut ct.malformed_overrides } else { &mut ct.malformed_defaults };
+                        for key in keys {
+                            target.insert(key);
+                        }
+                    }
+                    None => {}
                 }
             }
         } else if self.depth >= 2 {
-            self.pending = None;
+            self.disqualify_pending(ct);
         }
         self.depth += usize::from(opens);
     }
@@ -2845,6 +2924,15 @@ struct PendingContentType {
     entry: ContentTypeEntry,
 }
 
+enum ExtractedContentType {
+    /// Valid declaration plus `canonical_key` (`true` for any valid `Default`, and for an
+    /// `Override` whose raw `PartName` starts with exactly one `/`).
+    Valid(PendingContentType, bool),
+    /// A rejected `<Override>` (`true`) or `<Default>` (`false`) declaration together with any
+    /// readable target keys it attempted to declare.
+    Malformed(bool, Vec<String>),
+}
+
 /// Record a validated `Override` or `Default` content type declaration once its empty content
 /// model is established (immediately for self-closing elements, or at `Event::End` for paired ones).
 fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
@@ -2872,63 +2960,96 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
 /// Enforces element QName validity, local attribute syntax (separating whitespace and trailing
 /// bytes), attribute value readability (including `xmlns` bindings), legal/unique `xmlns`
 /// declarations, exact non-namespace attribute set, key grammar, and `ST_ContentType` syntax.
-fn extract_content_type_entry(e: &BytesStart) -> Option<PendingContentType> {
+/// When rejected, preserves any readable key attribute(s) so strict consumers know the key had a
+/// malformed declaration without affecting unrelated keys or existing prefix lookups.
+fn extract_content_type_entry(e: &BytesStart) -> Option<ExtractedContentType> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashSet*1";
+        collections: "type.HashSet*1,type.Vec*1";
         scope: "attributes on one byte-bounded [Content_Types].xml declaration element";
         loss: "malformed names, syntax or values, illegal or duplicate bindings, or schema-invalid manifest fields";
-        fallback: "omit only the invalid declaration; valid sibling declarations remain observable";
+        fallback: "omit the invalid declaration from prefix maps while recording its readable key(s) for strict establishment; valid sibling declarations remain observable";
         package_loss: "independent";
     }
 
-    if !valid_element_name(e.name().as_ref()) {
-        return None;
-    }
     let is_override = match e.local_name().as_ref() {
         b"Override" => true,
         b"Default" => false,
         _ => return None,
     };
     let expected_key: &[u8] = if is_override { b"PartName" } else { b"Extension" };
+    let mut valid = valid_element_name(e.name().as_ref());
     let mut key: Option<String> = None;
+    let mut canonical_key = true;
     let mut content_type: Option<String> = None;
     let mut seen_ns = HashSet::new();
+    let mut malformed_keys = Vec::new();
     let mut raw = e.attributes_raw();
+    let mut raw_syntax_ok = true;
     for attr in e.attributes().with_checks(false) {
-        let attr = attr.ok()?;
-        raw = opc_attribute_tail(raw, &attr)?;
+        let Ok(attr) = attr else {
+            valid = false;
+            break;
+        };
+        if raw_syntax_ok {
+            if let Some(tail) = opc_attribute_tail(raw, &attr) {
+                raw = tail;
+            } else {
+                valid = false;
+                raw_syntax_ok = false;
+            }
+        }
         let raw_key = attr.key.into_inner();
         if !valid_qname(raw_key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
-            return None;
+            valid = false;
         }
-        let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?;
+        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+            valid = false;
+            continue;
+        };
         if !value.chars().all(craft_xml::is_xml_char) {
-            return None;
+            valid = false;
         }
         if let Some(prefix) = attr.key.as_namespace_binding() {
             if illegal_binding(&prefix, value.as_ref()) || !seen_ns.insert(raw_key) {
-                return None;
+                valid = false;
             }
             continue;
         }
-        let slot = if raw_key == expected_key {
-            &mut key
+        if raw_key == expected_key {
+            if is_override {
+                let trimmed = value.trim_start_matches('/');
+                if !trimmed.is_empty() {
+                    malformed_keys.push(trimmed.to_ascii_lowercase());
+                }
+                if !(value.starts_with('/') && !value.starts_with("//")) {
+                    canonical_key = false;
+                }
+            } else if !value.is_empty() {
+                malformed_keys.push(value.to_ascii_lowercase());
+            }
+            if key.replace(value.into_owned()).is_some() {
+                valid = false;
+            }
         } else if raw_key == b"ContentType" {
-            &mut content_type
+            if content_type.replace(value.into_owned()).is_some() {
+                valid = false;
+            }
         } else {
-            return None;
-        };
-        if slot.replace(value.into_owned()).is_some() {
-            return None;
+            valid = false;
         }
     }
-    if !raw.iter().all(xml_space) {
-        return None;
+    if !raw_syntax_ok || !raw.iter().all(xml_space) {
+        valid = false;
     }
-    let key = normalize_manifest_key(is_override, &key?)?;
-    let entry = normalize_content_type(&content_type?)?;
-    Some(PendingContentType { is_override, key, entry })
+    if valid
+        && let (Some(key), Some(content_type)) = (key, content_type)
+        && let Some(key) = normalize_manifest_key(is_override, &key)
+        && let Some(entry) = normalize_content_type(&content_type)
+    {
+        return Some(ExtractedContentType::Valid(PendingContentType { is_override, key, entry }, canonical_key));
+    }
+    Some(ExtractedContentType::Malformed(is_override, malformed_keys))
 }
 
 /// Validate and normalize a manifest entry key (`PartName` for `Override`, `Extension` for `Default`).

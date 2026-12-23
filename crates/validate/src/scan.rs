@@ -406,6 +406,8 @@ pub(crate) enum DmlWarnEvidence {
 pub(crate) struct PartScan {
     pub malformed: Option<String>,
     pub unknown_prefixes: Vec<String>,
+    /// At least one character reference to an illegal XML 1.0 code point was reported (`XML-INVALID-CHAR`).
+    pub invalid_char_ref: bool,
     /// Every `r:id`/`r:embed`/`r:link` value in the part, with element identity.
     pub refs: Vec<RefFact>,
     /// The supported reference attributes cover all observed drawing-reference syntax.
@@ -1504,6 +1506,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut out = PartScan {
         malformed: None,
         unknown_prefixes: Vec::new(),
+        invalid_char_ref: false,
         refs: Vec::new(),
         drawing_refs_complete: true,
         facts: StoryFacts::default(),
@@ -1859,6 +1862,10 @@ fn handle_general_ref_event(
     }
     match outcome {
         GeneralRefOutcome::Ok => false,
+        GeneralRefOutcome::InvalidChar => {
+            out.invalid_char_ref = true;
+            false
+        }
         GeneralRefOutcome::Malformed(msg) => {
             out.malformed = Some(msg);
             true
@@ -2011,7 +2018,7 @@ fn open_checked_attributes<'a>(
         push_unknown_prefix(out, scope.declared, &own_declarations(e), scope.unknown);
         return None;
     };
-    scan_attr_refs(part, &attrs, acc);
+    out.invalid_char_ref |= scan_attr_refs(part, &attrs, acc);
     if check_attr_general_refs(part, &attrs, entity_refs, out, acc, resolve) {
         let decls = declarations(&attrs);
         push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
@@ -5472,6 +5479,7 @@ pub(crate) fn is_whitespace(e: &quick_xml::events::BytesText) -> bool {
 
 enum GeneralRefOutcome {
     Ok,
+    InvalidChar,
     Malformed(String),
     UnresolvedSubset,
     UncheckedReplacement,
@@ -6000,6 +6008,7 @@ fn scan_general_ref(
     if content.first() == Some(&b'#') {
         if let Some(desc) = bad_char_ref(&format!("&{body};")) {
             acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+            return GeneralRefOutcome::InvalidChar;
         }
         return GeneralRefOutcome::Ok;
     }
@@ -6113,7 +6122,8 @@ fn attr_ref_body_ok(body: &str) -> bool {
 }
 
 /// `XML-INVALID-CHAR` for an illegal character reference inside any attribute value.
-fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
+/// Returns `true` when any attribute carried an illegal character reference.
+fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "XML-INVALID-CHAR";
         collections: "-";
@@ -6123,6 +6133,7 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
         package_loss: "independent";
     }
 
+    let mut found = false;
     for a in attrs {
         let value = String::from_utf8_lossy(a.value.as_ref()).into_owned();
         let mut rest: &str = &value;
@@ -6130,11 +6141,13 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
             let after = &rest[idx..];
             if let Some(desc) = bad_char_ref(after) {
                 acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+                found = true;
                 break;
             }
             rest = &after[2..];
         }
     }
+    found
 }
 
 /// Return a description of the first character in `text` that is illegal in XML 1.0. XML 1.0 §2.2
@@ -7372,14 +7385,62 @@ fn append_bounded_timestamp(ts: &mut CoreTimestamp, chunk: &str) {
 /// The custom-property variant-types namespace (ECMA-376 Part 1 §22.4).
 const NS_VARIANT_TYPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
 
+/// Bounded streaming matcher for XML Schema boolean literals (`1`, `0`, `true`, `false`)
+/// with optional surrounding XML whitespace. Rejects overlong or internally split tokens
+/// immediately without heap allocation.
+#[derive(Default)]
+struct BoolToken {
+    buf: [u8; 5],
+    len: usize,
+    trailing_ws: bool,
+}
+
+impl BoolToken {
+    fn reset(&mut self) {
+        self.len = 0;
+        self.trailing_ws = false;
+    }
+
+    fn push_char(&mut self, ch: char) -> Option<()> {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            if self.len > 0 {
+                self.trailing_ws = true;
+            }
+            return Some(());
+        }
+        if self.trailing_ws || !ch.is_ascii() || self.len >= self.buf.len() {
+            return None;
+        }
+        self.buf[self.len] = ch as u8;
+        self.len += 1;
+        Some(())
+    }
+
+    fn push_str(&mut self, s: &str) -> Option<()> {
+        for ch in s.chars() {
+            self.push_char(ch)?;
+        }
+        Some(())
+    }
+
+    fn finish(&self) -> Option<bool> {
+        match &self.buf[..self.len] {
+            b"1" | b"true" => Some(true),
+            b"0" | b"false" => Some(false),
+            _ => None,
+        }
+    }
+}
+
 /// Read the unique Mark-as-Final property and its direct typed value. A duplicate name,
-/// unrecognized or unreadable value, or unexamined suffix leaves the flag unknown.
+/// unrecognized or unreadable value, `mc:AlternateContent`, or unexamined suffix leaves the
+/// flag unknown.
 pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<bool, Cow<'static, str>> {
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
         collections: "parser.parse_mark_as_final*1";
         scope: "the direct property entries in a complete custom-properties XML part";
-        loss: "unresolved namespace or name, duplicate property, or unrecognized or unreadable typed value";
+        loss: "unresolved namespace or name, duplicate property, AlternateContent, or unrecognized or unreadable typed value";
         fallback: "return unknown on evidence loss; establish a Boolean flag or a known negative on complete input";
         package_loss: "independent";
     }
@@ -7389,8 +7450,16 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<
     let mut flag = None;
     let mut in_property = false;
     let mut is_bool = None;
-    let mut value = String::new();
+    let mut value = BoolToken::default();
     walk_role_xml(text, NS_CUSTOM_PROPS, "Properties", guard, |event, namespaces, depth| {
+        if let Event::Start(e) | Event::Empty(e) = event
+            && depth >= 1
+        {
+            let id = resolve_elem(namespaces, e.name());
+            if id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unknown.is_some() || id.unresolved) {
+                return None;
+            }
+        }
         match event {
             Event::Start(e) | Event::Empty(e) if depth == 1 => {
                 let id = resolve_elem(namespaces, e.name());
@@ -7406,6 +7475,8 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<
                             }
                             flag = Some(name == "_MarkAsFinal");
                             in_property = true;
+                            is_bool = None;
+                            value.reset();
                         }
                     }
                 }
@@ -7446,21 +7517,13 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<
                         return None;
                     }
                 } else {
-                    value.push(character);
+                    value.push_char(character)?;
                 }
             }
-            Event::Text(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?),
-            Event::CData(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?),
+            Event::Text(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?)?,
+            Event::CData(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?)?,
             Event::End(_) if in_property && depth == 1 => {
-                let is_true = if is_bool? {
-                    match value.trim_matches([' ', '\t', '\r', '\n']) {
-                        "1" | "true" => true,
-                        "0" | "false" => false,
-                        _ => return None,
-                    }
-                } else {
-                    false
-                };
+                let is_true = if is_bool? { value.finish()? } else { false };
                 flag = flag.map(|exact_name| exact_name && is_true);
                 in_property = false;
             }
@@ -7472,34 +7535,137 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<
     Ok(flag.unwrap_or(false))
 }
 
-/// Count namespace-qualified picture-bullet elements through EOF. The scalar only retains
-/// whether the count reached two, independent of list references or numbering-ID budgets.
+enum BulletFrame {
+    /// Ordinary element (or an `mc:Choice` / `mc:Fallback` branch): children coexist and their
+    /// `(min, max)` picture-bullet bounds add (clamped to 2).
+    Group(u8, u8),
+    /// An `mc:AlternateContent` block `(branch_min, branch_max, saw_fallback)`: direct child
+    /// branches are mutually exclusive, so the block supplies at most `branch_max` and at least
+    /// `branch_min` when a `Fallback` is present (else 0).
+    AlternateContent(Option<u8>, u8, bool),
+}
+
+/// Count coexisting namespace-qualified picture-bullet elements through EOF, respecting mutually
+/// exclusive `mc:AlternateContent` branches. Returns `Some(true)` only when every valid branch
+/// selection supplies at least two coexisting `w:numPicBullet` definitions, `Some(false)` when
+/// every selection supplies fewer than two, and `None` when branch selection, malformed/unresolved
+/// Markup Compatibility structure, or incomplete traversal could change the threshold.
 pub(crate) fn parse_multiple_picture_bullets(text: &str, guard: &mut ParseGuard) -> Option<bool> {
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
-        collections: "parser.parse_multiple_picture_bullets*1";
-        scope: "all namespace-qualified picture bullets in the selected numbering part";
-        loss: "unresolved picture-bullet namespace or incomplete traversal";
-        fallback: "return unknown; prefix presence alone cannot establish the count";
+        collections: "parser.parse_multiple_picture_bullets*1,type.Vec*2";
+        scope: "coexisting namespace-qualified picture bullets across mc:AlternateContent branches in the selected numbering part";
+        loss: "unresolved picture-bullet or AlternateContent namespace, malformed AlternateContent structure, branch-dependent threshold, or incomplete traversal";
+        fallback: "return unknown; mutually exclusive branches never sum and prefix presence alone cannot establish the count";
         package_loss: "independent";
     }
 
-    let mut count = 0usize;
+    let mut stack: Vec<BulletFrame> = Vec::new();
+    let mut root_range: Option<(u8, u8)> = None;
     walk_role_xml(text, NS_W, "numbering", guard, |event, namespaces, _| {
-        if let Event::Start(e) | Event::Empty(e) = event {
-            let id = resolve_elem(namespaces, e.name());
-            if id.local == "numPicBullet" {
-                if id.unknown.is_some() || id.unresolved {
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                let opens = matches!(event, Event::Start(_));
+                let id = resolve_elem(namespaces, e.name());
+                if id.local == "numPicBullet" && (id.unknown.is_some() || id.unresolved) {
                     return None;
                 }
-                if id.w() {
-                    count = (count + 1).min(2);
+                if id.local == "AlternateContent" && (id.unknown.is_some() || id.unresolved) {
+                    return None;
+                }
+                if let Some(BulletFrame::AlternateContent(branch_min, _, saw_fallback)) = stack.last_mut() {
+                    if id.ns != Some(NS_MC.as_bytes()) {
+                        return None;
+                    }
+                    match id.local.as_str() {
+                        "Choice" if !*saw_fallback => {}
+                        "Fallback" if !*saw_fallback => *saw_fallback = true,
+                        _ => return None,
+                    }
+                    if opens {
+                        stack.push(BulletFrame::Group(0, 0));
+                    } else {
+                        *branch_min = Some(0);
+                    }
+                } else if id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent" {
+                    if opens {
+                        stack.push(BulletFrame::AlternateContent(None, 0, false));
+                    }
+                } else {
+                    let own = u8::from(id.w() && id.local == "numPicBullet");
+                    if opens {
+                        stack.push(BulletFrame::Group(own, own));
+                    } else if let Some(BulletFrame::Group(min, max)) = stack.last_mut() {
+                        *min = (*min + own).min(2);
+                        *max = (*max + own).min(2);
+                    } else {
+                        root_range = Some((own, own));
+                    }
                 }
             }
+            Event::Text(t) if matches!(stack.last(), Some(BulletFrame::AlternateContent(..))) && !is_whitespace(t) => return None,
+            Event::CData(_) if matches!(stack.last(), Some(BulletFrame::AlternateContent(..))) => return None,
+            Event::End(_) => {
+                let (child_min, child_max) = match stack.pop()? {
+                    BulletFrame::Group(min, max) => (min, max),
+                    BulletFrame::AlternateContent(branch_min, branch_max, saw_fallback) => {
+                        (if saw_fallback { branch_min.unwrap_or(0) } else { 0 }, branch_max)
+                    }
+                };
+                match stack.last_mut() {
+                    Some(BulletFrame::Group(min, max)) => {
+                        *min = (*min + child_min).min(2);
+                        *max = (*max + child_max).min(2);
+                    }
+                    Some(BulletFrame::AlternateContent(branch_min, branch_max, _)) => {
+                        *branch_min = Some(branch_min.map_or(child_min, |m| m.min(child_min)));
+                        *branch_max = (*branch_max).max(child_max);
+                    }
+                    None => root_range = Some((child_min, child_max)),
+                }
+            }
+            _ => {}
         }
         Some(())
     })?;
-    Some(count >= 2)
+    let (min, max) = root_range?;
+    if min >= 2 {
+        Some(true)
+    } else if max < 2 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Check that the document root element of `text` resolves to `{namespace}root` within the event
+/// budget, rejecting unsupported, wrong, missing, or unresolved roots independently of glossary
+/// selection.
+pub(crate) fn has_supported_root(text: &str, namespace: &str, root: &str, guard: &mut ParseGuard) -> bool {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "type.Vec*1";
+        scope: "document root element namespace and local name for a syntax-checked owner part";
+        loss: "unresolved root namespace, missing root, or XML event budget";
+        fallback: "return false so the caller withholds when the expected Transitional root cannot be established";
+        package_loss: "independent";
+    }
+
+    let mut reader = XmlReader::new(text);
+    let mut buf = Vec::new();
+    while guard.tick() {
+        let Ok(event) = reader.read_event_into(&mut buf) else { return false };
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                let id = resolve_elem(reader.resolver(), e.name());
+                return id.unknown.is_none() && !id.unresolved && id.local_w(namespace) && id.local == root;
+            }
+            Event::Eof => return false,
+            _ => {}
+        }
+        buf.clear();
+    }
+    false
 }
 
 /// Walk a syntax-checked part with its expected root and give the visitor each event's

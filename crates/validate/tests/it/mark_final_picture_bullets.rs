@@ -1,9 +1,12 @@
 //! Original synthetic OOXML packages built in memory from the #8261 shape.
 
-use crate::common::{CT_CUSTOM_PROPS, CT_NUMBERING, Doc, NS, rels_xml};
+use std::io::{Cursor, Read};
+
+use crate::common::{CT_CUSTOM_PROPS, CT_GLOSSARY, CT_NUMBERING, Doc, NS, rels_xml, replace_all};
 use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 const RULE: &str = "NUM-MARK-FINAL-PICTURE-BULLETS";
+const S1_BYTES: &[u8] = include_bytes!("../../corpus/calibration/30-markfinal-2bullets.docx");
 const NUMBERING: &str = "word/lists/data.xml";
 const PROPERTIES: &str = "properties/flags.xml";
 const CUSTOM_REL: &str = r#"<Relationship Id="rProps" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="properties/flags.xml"/>"#;
@@ -420,4 +423,355 @@ fn a_malformed_suffix_withholds_even_after_two_picture_bullets() {
     let numbering = std::str::from_utf8(doc.get(NUMBERING)).unwrap().replace("</w:numbering>", "<w:num></w:other></w:numbering>");
     doc.set(NUMBERING, numbering);
     assert_independent_failure(doc, "XML-MALFORMED");
+}
+
+fn s1_fixture() -> Doc {
+    let mut archive = zip::ZipArchive::new(Cursor::new(S1_BYTES)).expect("valid S1 zip");
+    let mut entries = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).expect("readable S1 entry");
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("read S1 entry");
+        entries.push((entry.name().to_string(), bytes));
+    }
+    Doc { entries }
+}
+
+fn replace_part_text(doc: &mut Doc, part: &str, from: &str, to: &str) {
+    let original = std::str::from_utf8(doc.get(part)).expect("utf-8 part").to_string();
+    assert!(original.contains(from), "{part} did not contain {from:?}");
+    doc.set(part, original.replacen(from, to, 1));
+}
+
+fn set_s1_flag(doc: &mut Doc, value: bool) {
+    let custom = std::str::from_utf8(doc.get("docProps/custom.xml")).expect("utf-8 custom.xml").to_string();
+    let updated = if value {
+        custom.replace("<vt:bool>false</vt:bool>", "<vt:bool>true</vt:bool>")
+    } else {
+        custom.replace("<vt:bool>true</vt:bool>", "<vt:bool>false</vt:bool>")
+    };
+    doc.set("docProps/custom.xml", updated);
+}
+
+fn assert_s1_observed_error(report: &Report) {
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert_eq!(report.findings.len(), 1, "{report:?}");
+    let finding = &report.findings[0];
+    assert_eq!((finding.rule, finding.severity, finding.evidence), (RULE, Severity::Error, Evidence::Observed));
+    assert_eq!(finding.part.as_deref(), Some("word/numbering.xml"));
+    assert!(report.checks_run.contains(&RULE), "{report:?}");
+    assert!(report.coverage_notes.is_empty(), "{report:?}");
+}
+
+#[test]
+fn f1_encoded_separator_custom_case_collision_withholds_in_both_orders() {
+    let true_custom = s1_fixture().get("docProps/custom.xml").to_vec();
+    let false_custom = std::str::from_utf8(&true_custom).unwrap().replace("<vt:bool>true</vt:bool>", "<vt:bool>false</vt:bool>").into_bytes();
+
+    for first_is_true in [true, false] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "_rels/.rels", r#"Target="docProps/custom.xml""#, r#"Target="%2FdocProps/custom.xml""#);
+        doc.remove("docProps/custom.xml");
+        if first_is_true {
+            doc.entries.push(("docProps/custom.xml".to_string(), true_custom.clone()));
+            doc.entries.push(("DOCPROPS/CUSTOM.XML".to_string(), false_custom.clone()));
+        } else {
+            doc.entries.push(("DOCPROPS/CUSTOM.XML".to_string(), false_custom.clone()));
+            doc.entries.push(("docProps/custom.xml".to_string(), true_custom.clone()));
+        }
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "first_is_true={first_is_true}: {report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "first_is_true={first_is_true}: {report:?}");
+        assert_rule_skipped(&report);
+    }
+
+    // Collapsed duplicate ZIP records with the same encoded target must also withhold.
+    let mut dup_doc = s1_fixture();
+    replace_part_text(&mut dup_doc, "_rels/.rels", r#"Target="docProps/custom.xml""#, r#"Target="%2FdocProps/custom.xml""#);
+    dup_doc.entries.push(("docProps/custox.xml".to_string(), false_custom));
+    let dup_bytes = replace_all(&dup_doc.build(), b"docProps/custox.xml", b"docProps/custom.xml");
+    let dup_report = validate_bytes(&dup_bytes);
+    assert_eq!(dup_report.verdict, Verdict::Fail, "{dup_report:?}");
+    assert!(dup_report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{dup_report:?}");
+    assert_rule_skipped(&dup_report);
+}
+
+#[test]
+fn f1_encoded_separator_numbering_case_collision_withholds_in_both_orders() {
+    let two_bullets = s1_fixture().get("word/numbering.xml").to_vec();
+    let empty_numbering = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:numbering {NS}/>"#).into_bytes();
+
+    for first_has_bullets in [true, false] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "word/_rels/document.xml.rels", r#"Target="numbering.xml""#, r#"Target="/%2Fword/numbering.xml""#);
+        doc.remove("word/numbering.xml");
+        if first_has_bullets {
+            doc.entries.push(("word/numbering.xml".to_string(), two_bullets.clone()));
+            doc.entries.push(("WORD/NUMBERING.XML".to_string(), empty_numbering.clone()));
+        } else {
+            doc.entries.push(("WORD/NUMBERING.XML".to_string(), empty_numbering.clone()));
+            doc.entries.push(("word/numbering.xml".to_string(), two_bullets.clone()));
+        }
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "first_has_bullets={first_has_bullets}: {report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "first_has_bullets={first_has_bullets}: {report:?}");
+        assert_rule_skipped(&report);
+    }
+}
+
+#[test]
+fn f2_non_canonical_override_part_name_withholds() {
+    for (orig, bad) in [
+        (r#"PartName="/docProps/custom.xml""#, r#"PartName="docProps/custom.xml""#),
+        (r#"PartName="/docProps/custom.xml""#, r#"PartName="//docProps/custom.xml""#),
+        (r#"PartName="/word/numbering.xml""#, r#"PartName="word/numbering.xml""#),
+        (r#"PartName="/word/numbering.xml""#, r#"PartName="//word/numbering.xml""#),
+    ] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "[Content_Types].xml", orig, bad);
+            let report = validate_bytes(&doc.build());
+            assert_withheld(&report);
+        }
+    }
+}
+
+#[test]
+fn f2_malformed_competing_override_withholds_for_both_flag_values() {
+    let malformed_siblings = [
+        r#"<Override PartName="/docProps/custom.xml" ContentType="application/xml" extra="x"/>"#,
+        r#"<Override extra="x" PartName="/docProps/custom.xml" ContentType="application/xml"/>"#,
+        r#"<Override PartName="/docProps/custom.xml" ContentType="application/xml"><child/></Override>"#,
+        r#"<Override PartName="/word/numbering.xml" ContentType="application/xml" extra="x"/>"#,
+    ];
+    for sibling in malformed_siblings {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{sibling}</Types>"));
+            let report = validate_bytes(&doc.build());
+            assert_withheld(&report);
+        }
+    }
+
+    // An unrelated malformed Override must leave the selected custom/numbering keys unaffected.
+    let mut unrelated = s1_fixture();
+    replace_part_text(
+        &mut unrelated,
+        "[Content_Types].xml",
+        "</Types>",
+        r#"<Override PartName="/word/unrelated.xml" ContentType="application/xml" extra="x"/></Types>"#,
+    );
+    assert_s1_observed_error(&validate_bytes(&unrelated.build()));
+}
+
+#[test]
+fn f2_malformed_override_cannot_expose_matching_default() {
+    let build_default_doc = || {
+        let mut doc = s1_fixture();
+        let custom = doc.get("docProps/custom.xml").to_vec();
+        doc.remove("docProps/custom.xml");
+        doc.set("docProps/custom.props", custom);
+        replace_part_text(&mut doc, "_rels/.rels", r#"Target="docProps/custom.xml""#, r#"Target="docProps/custom.props""#);
+        replace_part_text(
+            &mut doc,
+            "[Content_Types].xml",
+            &format!(r#"<Override PartName="/docProps/custom.xml" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+            &format!(r#"<Default Extension="props" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+        );
+        doc
+    };
+
+    // Control: valid Default establishes the custom-properties type.
+    assert_s1_observed_error(&validate_bytes(&build_default_doc().build()));
+
+    for bad in [
+        r#"<Override PartName="/docProps/custom.props" ContentType="application/xml" extra="x"/>"#,
+        r#"<Default Extension="props" ContentType="application/xml" extra="x"/>"#,
+    ] {
+        let mut doc = build_default_doc();
+        replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{bad}</Types>"));
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
+}
+
+#[test]
+fn f3_unreadable_main_document_withholds_for_both_flag_values() {
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(&mut doc, "word/document.xml", r#"encoding="UTF-8""#, r#"encoding="unsupported-test-encoding""#);
+        let report = validate_bytes(&doc.build());
+        assert_withheld(&report);
+        assert!(report.findings.is_empty(), "flag={flag}: {report:?}");
+    }
+}
+
+#[test]
+fn f3_competing_glossary_cannot_bypass_strict_main_or_wrong_main_root() {
+    let add_competing_glossaries = |doc: &mut Doc| {
+        let glossary_xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:glossaryDocument {NS}/>"#);
+        doc.add_with_override("word/g0.xml", CT_GLOSSARY, glossary_xml.clone());
+        doc.add_with_override("word/g1.xml", CT_GLOSSARY, glossary_xml);
+        replace_part_text(
+            doc,
+            "word/_rels/document.xml.rels",
+            "</Relationships>",
+            concat!(
+                r#"<Relationship Id="rG0" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" Target="g0.xml"/>"#,
+                r#"<Relationship Id="rG1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" Target="g1.xml"/>"#,
+                "</Relationships>",
+            ),
+        );
+    };
+
+    for flag in [true, false] {
+        // Strict officeDocument + competing Transitional glossaries.
+        let mut strict_doc = s1_fixture();
+        set_s1_flag(&mut strict_doc, flag);
+        replace_part_text(
+            &mut strict_doc,
+            "_rels/.rels",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+        );
+        add_competing_glossaries(&mut strict_doc);
+        let strict_report = validate_bytes(&strict_doc.build());
+        assert_withheld(&strict_report);
+        assert!(strict_report.findings.is_empty(), "strict flag={flag}: {strict_report:?}");
+
+        // Transitional officeDocument with w:styles main root + competing glossaries.
+        let mut wrong_root = s1_fixture();
+        set_s1_flag(&mut wrong_root, flag);
+        wrong_root.set("word/document.xml", format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:styles {NS}/>"#));
+        add_competing_glossaries(&mut wrong_root);
+        let root_report = validate_bytes(&wrong_root.build());
+        assert_withheld(&root_report);
+        assert!(root_report.findings.is_empty(), "wrong_root flag={flag}: {root_report:?}");
+    }
+}
+
+#[test]
+fn f4_unknown_target_mode_withholds_on_all_three_edges_while_explicit_internal_succeeds() {
+    let edges = [
+        ("word/_rels/document.xml.rels", r#"Target="numbering.xml""#),
+        ("_rels/.rels", r#"Target="docProps/custom.xml""#),
+        ("_rels/.rels", r#"Target="word/document.xml""#),
+    ];
+    for (rels_part, target_attr) in edges {
+        for flag in [true, false] {
+            // Explicit TargetMode="Internal" control establishes the internal edge.
+            let mut internal = s1_fixture();
+            set_s1_flag(&mut internal, flag);
+            replace_part_text(&mut internal, rels_part, target_attr, &format!(r#"{target_attr} TargetMode="Internal""#));
+            let internal_report = validate_bytes(&internal.build());
+            if flag {
+                assert_s1_observed_error(&internal_report);
+            } else {
+                assert_eq!(internal_report.verdict, Verdict::Pass, "{rels_part} {target_attr}: {internal_report:?}");
+                assert!(internal_report.findings.is_empty(), "{rels_part} {target_attr}: {internal_report:?}");
+                assert!(internal_report.checks_run.contains(&RULE), "{rels_part} {target_attr}: {internal_report:?}");
+                assert!(internal_report.coverage_notes.is_empty(), "{rels_part} {target_attr}: {internal_report:?}");
+            }
+
+            // Unknown TargetMode="Other" must withhold for both flag values.
+            let mut other = s1_fixture();
+            set_s1_flag(&mut other, flag);
+            replace_part_text(&mut other, rels_part, target_attr, &format!(r#"{target_attr} TargetMode="Other""#));
+            let other_report = validate_bytes(&other.build());
+            assert_withheld(&other_report);
+            assert!(other_report.findings.is_empty(), "{rels_part} {target_attr} flag={flag}: {other_report:?}");
+        }
+    }
+}
+
+#[test]
+fn f5_mutually_exclusive_alternate_content_bullets_do_not_sum() {
+    let mut one_bullet_doc = s1_fixture();
+    let orig = std::str::from_utf8(one_bullet_doc.get("word/numbering.xml")).unwrap().to_string();
+    let b0_start = orig.find(r#"<w:numPicBullet w:numPicBulletId="0">"#).expect("bullet 0 start");
+    let b1_start = orig.find(r#"<w:numPicBullet w:numPicBulletId="1">"#).expect("bullet 1 start");
+    let b1_end_rel = orig[b1_start..].find("</w:numPicBullet>").expect("bullet 1 end") + "</w:numPicBullet>".len();
+    let b0 = &orig[b0_start..b1_start];
+    let prefix = &orig[..b0_start];
+    let suffix = orig[b1_start + b1_end_rel..].replace(r#"<w:lvlPicBulletId w:val="1"/>"#, r#"<w:lvlPicBulletId w:val="0"/>"#);
+
+    // Control: one bullet referenced by both levels passes.
+    one_bullet_doc.set("word/numbering.xml", format!("{prefix}{b0}{suffix}"));
+    let control = validate_bytes(&one_bullet_doc.build());
+    assert_eq!(control.verdict, Verdict::Pass, "{control:?}");
+    assert!(control.findings.is_empty(), "{control:?}");
+    assert!(control.checks_run.contains(&RULE), "{control:?}");
+
+    // Mutually exclusive copies in mc:Choice and mc:Fallback each supply only one bullet.
+    let mut alt_doc = s1_fixture();
+    alt_doc.set(
+        "word/numbering.xml",
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}</mc:Choice><mc:Fallback>{b0}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+    );
+    let report = validate_bytes(&alt_doc.build());
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(report.checks_run.contains(&RULE), "{report:?}");
+}
+
+#[test]
+fn f5_alternate_content_crossing_threshold_withholds() {
+    let orig = std::str::from_utf8(s1_fixture().get("word/numbering.xml")).unwrap().to_string();
+    let b0_start = orig.find(r#"<w:numPicBullet w:numPicBulletId="0">"#).expect("bullet 0 start");
+    let b1_start = orig.find(r#"<w:numPicBullet w:numPicBulletId="1">"#).expect("bullet 1 start");
+    let b1_end_rel = orig[b1_start..].find("</w:numPicBullet>").expect("bullet 1 end") + "</w:numPicBullet>".len();
+    let b0 = &orig[b0_start..b1_start];
+    let b1 = &orig[b1_start..b1_start + b1_end_rel];
+    let prefix = &orig[..b0_start];
+    let suffix = &orig[b1_start + b1_end_rel..];
+
+    let cases = [
+        // Choice has 2 bullets, Fallback has 1.
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback>{b0}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+        // Choice has 2 bullets, no Fallback (so 0 or 2).
+        format!(r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice></mc:AlternateContent>{suffix}"#),
+        // 1 bullet outside + Choice has 1, Fallback has 0.
+        format!(r#"{prefix}{b0}<mc:AlternateContent><mc:Choice Requires="w14">{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>{suffix}"#),
+    ];
+    for numbering in cases {
+        let mut doc = s1_fixture();
+        doc.set("word/numbering.xml", numbering);
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
+}
+
+#[test]
+fn f6_non_package_custom_properties_relationship_to_png_leaves_whole_report_clean() {
+    let mut doc = s1_fixture();
+    let custom_rel = r#"<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/>"#;
+    replace_part_text(&mut doc, "_rels/.rels", custom_rel, "");
+    replace_part_text(
+        &mut doc,
+        "word/_rels/document.xml.rels",
+        "</Relationships>",
+        r#"<Relationship Id="rCustomPng" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="media/image1.png"/></Relationships>"#,
+    );
+    let report = validate_bytes(&doc.build());
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(report.coverage_notes.is_empty(), "{report:?}");
+    assert!(report.checks_run.contains(&RULE), "{report:?}");
+}
+
+#[test]
+fn f7_xml_corruption_in_numbering_withholds_mark_final_rule() {
+    for (injection, expected_rule) in [("\u{0001}", "XML-INVALID-CHAR"), ("<u:other/>", "XML-UNDECLARED-PREFIX"), ("&#x0001;", "XML-INVALID-CHAR")] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "word/numbering.xml", "</w:numbering>", &format!("{injection}</w:numbering>"));
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "injection={injection:?}: {report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == expected_rule), "injection={injection:?}: {report:?}");
+        assert_rule_skipped(&report);
+    }
 }
