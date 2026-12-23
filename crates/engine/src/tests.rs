@@ -3432,8 +3432,8 @@ fn new_table_rows_type_in_the_rows_font() {
 }
 
 /// A new row types in the font of the first character of the cell it was copied from. A bookmark's
-/// or a comment's start in front of it is no character and has no font, and a content control's
-/// placeholder doesn't pass on its style.
+/// or a comment's start in front of it is no character and has no font, and neither a content
+/// control's placeholder nor a link passes on its style.
 #[test]
 fn new_table_rows_type_in_the_font_of_the_first_character() {
     // What is done to the "A2" of a cell "A2 sum" after it is set in Courier New.
@@ -3441,6 +3441,7 @@ fn new_table_rows_type_in_the_font_of_the_first_character() {
         ("a bookmark and a comment on it", vec![("insert.bookmark", json!({"name": "Total"})), ("review.newComment", json!({"text": "Check"}))]),
         ("a field in its place", vec![("insert.field", json!({"instr": "AUTHOR", "result": "Ann"}))]),
         ("an empty content control in its place", vec![("developer.datePicker", json!({}))]),
+        ("a link on it", vec![("insert.link", json!({"url": "https://example.com"}))]),
     ] {
         let mut s = table_doc();
         run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 0, 0], "off": 2}}));
