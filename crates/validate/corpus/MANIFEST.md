@@ -86,3 +86,4 @@ fixture are recorded in EVIDENCE.md.
 | `35-coreprop-modified-lowerz.docx` | COREPROP-TIMESTAMP | dcterms:modified 7-digit fraction with lowercase `z` | 1999 | `fd16e9b4733f9d5b1b61ede34c8893f1a0610b1b36b5c676fe6791767e5d82ef` |
 | `36-coreprop-modified-tab-leading.docx` | COREPROP-TIMESTAMP | dcterms:modified with leading literal TAB before canonical UTC | 1992 | `655dfe7ccf42ee54a873863414d4502e28a71e28d395c5f6bbe0464ff0cbba8c` |
 | `37-coreprop-created-frac9.docx` | COREPROP-TIMESTAMP | dcterms:created 9-digit fraction with Z (`2026-12-02T15:04:05.123456789Z`) | 2000 | `9c0ff27db86d034d15726b51ab85e137837d929214ae1a02b337d3ad5efd7015` |
+| `30-markfinal-2bullets.docx` | NUM-MARK-FINAL-PICTURE-BULLETS | _MarkAsFinal=true + two w:numPicBullet elements (clean-room synthetic) | 4583 | `11335475137fdd6048320d25367644fa2f00501f9f7fd94b060d54b050097ceb` |

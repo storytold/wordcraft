@@ -1009,6 +1009,28 @@ for this grade).
 
 ### Anchored Windows measurement records (`reubgr/word-oracles`, 2026-12-23)
 
+- **Clean-room package (LEG VALID; the anchored record in `evidence.json`):**
+  branch `build/8261-cleanroom`, leg record commit
+  `bef68dbf` (package `5b55950`, independent review
+  SOUND `8910981`, review fixes `dcf52d8`), record at
+  `measurements/8261-markfinal-cleanroom/windows-leg-2026-12-23/MANIFEST.md`,
+  run `verdicts2-a8261c-20261223-210012`, verdicts JSONL SHA-256
+  `1c3d4cd8999dbca561ce9db39aca641406daa3e6ee7b9ca51693f40b5e5d27db`.
+  Every byte of the fixture is synthetic and authored for this measurement
+  (placeholder prose, self-drawn PNG image parts; no third-party content).
+  `S1-trigger.docx` (`_MarkAsFinal=true` plus two fully wired
+  `w:numPicBullet` elements) is committed to this repository as
+  `corpus/calibration/30-markfinal-2bullets.docx`, SHA-256
+  `11335475137fdd6048320d25367644fa2f00501f9f7fd94b060d54b050097ceb`, and
+  was refused `0x800A16A0` on Word for Windows `16.0.20625.20232` (stock
+  probe v2). All controls opened: the probe sentinel, `C0-control.docx`
+  (package base), `S2-markfalse.docx` (the one-variable `_MarkAsFinal=false`
+  contrast), and `S3-markfinal-nobullets.docx` (`_MarkAsFinal=true` with a
+  zero-bullet numbering part and no dangling `lvlPicBulletId` — the
+  iteration-2 side observation below is a separate construction and is not
+  part of this rule).
+
+
 Both packages below were built by the recorded transplant method from real
 corpus donors (including corpus file `acdf18f5411794c0bc4dbde4bb33419825fd89b7393fdd8b8f2429406bbb97b8`,
 which carries `_MarkAsFinal=true` and seven `w:numPicBullet` elements with
@@ -1043,5 +1065,7 @@ stock probe v2 (`word-com-probe2.ps1`, SHA-256
 
 The transplant `.docx` fixtures contain third-party corpus text, images, and
 document metadata and are therefore not committed to this repository; the
-regression tests in `tests/it/mark_final_picture_bullets.rs` assemble original
-synthetic OOXML packages in memory under the repository licence.
+grade's anchored fixture is the clean-room `S1-trigger.docx` above, committed
+as `corpus/calibration/30-markfinal-2bullets.docx`. The regression tests in
+`tests/it/mark_final_picture_bullets.rs` assemble original synthetic OOXML
+packages in memory under the repository licence.

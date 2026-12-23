@@ -595,7 +595,7 @@
     },
     {
       "id": "probe-8261-markfinal-2bullets-win",
-      "status": "attested-external",
+      "status": "anchored",
       "shape_key": "NUM-MARK-FINAL-PICTURE-BULLETS::default",
       "combined_shapes": [],
       "consumer": "WordWindows",
@@ -603,10 +603,10 @@
       "date": "2026-12-23",
       "outcome": "RefusedOpen",
       "control": "Clean",
-      "fixture_path": null,
-      "fixture_sha256": "98413d2a2ef6a5dd2ddb492d3db95c05af8554a8cf16f775d0d6e55714cabe28",
+      "fixture_path": "corpus/calibration/30-markfinal-2bullets.docx",
+      "fixture_sha256": "11335475137fdd6048320d25367644fa2f00501f9f7fd94b060d54b050097ceb",
       "source_filename_sha256": null,
-      "run_id": "verdicts2-a8261d-20261223-193622",
+      "run_id": "verdicts2-a8261c-20261223-210012",
       "harness_version": "word-com-probe2.ps1 (stock probe v2, sha256:00cf21d18e8640a3bb08616227da7365e882b5bbc2a21d07c87442d9e2a541c6)"
     },
     {
