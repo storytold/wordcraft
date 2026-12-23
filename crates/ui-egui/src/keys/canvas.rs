@@ -98,6 +98,10 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
             crate::crop::leave(app);
             continue;
         }
+        // Space right after a click on a check box is for the box, wherever the caret is.
+        if matches!(e, EditorInput::Text(t) if &**t == " ") && !batch.committing && crate::content_controls::space(app) {
+            continue;
+        }
         if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
             continue;
         }

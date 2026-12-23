@@ -148,6 +148,9 @@ pub struct CanvasState {
     pub(crate) ruler_gesture: Option<craft::behavior::GestureId>,
     /// The content control's open popup, until it closes.
     pub(crate) control_popup: Option<crate::content_controls::ControlPopup>,
+    /// The check box that was clicked and the selection, which the click left alone: Space is for the box until the
+    /// user's next command ([`WordApp::run`]).
+    pub(crate) clicked_check_box: Option<(wordcraft_doc::ControlRange, wordcraft_engine::Selection)>,
     /// The SmartArt text typing run in progress.
     // PLAN: assumed `dialogs_smart_art::TypingRun` (dialogs-w17).
     pub(crate) smart_art_run: Option<crate::dialogs_smart_art::TypingRun>,
@@ -491,6 +494,7 @@ impl Default for CanvasState {
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
+            clicked_check_box: None,
             table_dragging: false,
             table_resize: None,
             smart_art_run: None,
