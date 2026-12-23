@@ -418,7 +418,7 @@ pub(crate) fn run_actions(
                 result_bytes = result_bytes.saturating_add(serde_json::to_vec(&v).map_or(0, |b| b.len()));
                 if result_bytes > 32 << 20 {
                     restore_settings(&settings_key, settings_had, settings_before.clone());
-                    return Err(json!({"code": "GeneralException", "message": "this sync's results are too large; split the batch"}));
+                    return Err(json!({"code": "GeneralException", "message": "this sync's results are too large; split the batch", "action": i}));
                 }
                 results.push(v);
             }
@@ -1198,7 +1198,6 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         // Replacing across paragraphs can merge their topology: reject ids handed out before it
         // instead of letting a later reference name the wrong paragraph (#8297).
         note(Edit::Reset);
-        note(Edit::Merge { at: at.path.clone(), at_start: at.off, at_after: at.off + text.len(), from: to.path.clone(), from_off: to.off });
         log::debug!("office.sync: a cross-paragraph insert; earlier ids in this sync name nothing");
     } else if to.off > at.off {
         if s.doc.settings.track_changes || !text.is_empty() {
@@ -1220,15 +1219,21 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         let insert_at = if at == to { s.doc.past_field_ends(&at) } else { at.clone() };
         let before_len = para_len(s, &insert_at.path);
         run(s, "edit.pasteText", json!({"text": text}))?;
-        if !text.contains('\n') && !text.contains('\r') && s.sel.focus.path == insert_at.path {
+        if at.path == to.path && !text.contains('\n') && !text.contains('\r') && s.sel.focus.path == insert_at.path {
             let delta = para_len(s, &insert_at.path) as isize - before_len as isize;
             if delta != 0 {
                 note(Edit::Text(insert_at.path.clone(), insert_at.off, delta));
             }
         }
+        if at.path != to.path && paths(s).len() < paras_before {
+            note(Edit::Merge { at: at.path.clone(), at_start: at.off, at_after: at.off + text.len(), from: to.path.clone(), from_off: to.off });
+        }
         note_topology(s, paras_before, &at.path);
         let end = s.sel.focus.clone();
         return Ok(json!({"id": range_id(&insert_at, &end), "text": text}));
+    }
+    if at.path != to.path && paths(s).len() < paras_before {
+        note(Edit::Merge { at: at.path.clone(), at_start: at.off, at_after: at.off, from: to.path.clone(), from_off: to.off });
     }
     note_topology(s, paras_before, &at.path);
     let end = s.sel.focus.clone();

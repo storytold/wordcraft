@@ -585,8 +585,9 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recovery_slots(&self) -> impl Iterator<Item = (bool, u64, &crate::recovery::Slot)> {
         let encrypted_doc = self.collab.room.as_ref().filter(|r| r.is_encrypted()).map(|r| r.document);
-        std::iter::once((self.dirty && self.password.is_none() && encrypted_doc != Some(self.document_id), self.rev, &self.recovery_slot))
-            .chain(self.others.iter().map(|d| (d.dirty && d.password.is_none(), d.rev, &d.recovery_slot)))
+        std::iter::once((self.dirty && self.password.is_none() && encrypted_doc != Some(self.document_id), self.rev, &self.recovery_slot)).chain(
+            self.others.iter().map(move |d| (d.dirty && d.password.is_none() && encrypted_doc != Some(d.document_id), d.rev, &d.recovery_slot)),
+        )
     }
 
     /// Close document `id` without asking: its unsaved changes are lost (callers ask first),

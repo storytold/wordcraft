@@ -91,7 +91,7 @@ impl Session {
         {
             crate::cmd::md_source::before_command(self, id, mutates)?;
         }
-        if self.live_config_pending && self.registry.get(id).is_some_and(|spec| spec.mutates) {
+        if self.live_config_pending && (self.registry.get(id).is_some_and(|spec| spec.mutates) || id.starts_with("chat.")) {
             return Err(CmdError::Disabled(format!("{id}: waiting for the live session configuration")));
         }
         if self.collab.room.is_some() {

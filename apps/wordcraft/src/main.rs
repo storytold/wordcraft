@@ -372,9 +372,10 @@ fn documents_to_open(before: Vec<String>, after: Vec<String>) -> Vec<String> {
 fn text_args(arguments: Vec<std::ffi::OsString>) -> (Vec<String>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     match split_args(arguments.into_iter()) {
         Ok(split) => split,
-        Err((n, lossy)) => {
+        Err((n, message, unicode)) => {
             // Unlike `eprintln!`, never panics.
-            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("wordcraft: argument {n} is not valid Unicode: {lossy}\n"));
+            let text = if unicode { format!("argument {n} is not valid Unicode: {message}") } else { format!("argument {n}: {message}") };
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("wordcraft: {text}\n"));
             std::process::exit(2);
         }
     }
@@ -385,7 +386,7 @@ fn text_args(arguments: Vec<std::ffi::OsString>) -> (Vec<String>, Vec<std::path:
 /// `--control-token-file` value that isn't text.
 fn split_args(
     raw: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(Vec<String>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), (usize, String)> {
+) -> Result<(Vec<String>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), (usize, String, bool)> {
     let (mut args, mut files, mut plugins) = (Vec::new(), Vec::new(), Vec::new());
     // After `--` nothing is an option's operand: a non-Unicode name there is a document to open,
     // not a folder for `--plugin` (#8297).
@@ -402,7 +403,7 @@ fn split_args(
                         Some("--control" | "--control-token" | "--control-token-file")
                     ) =>
             {
-                return Err((i, format!("--plugin needs a folder, not {a}")));
+                return Err((i, format!("--plugin needs a folder, not {a}"), false));
             }
             Ok(a)
                 if !ended
@@ -423,7 +424,7 @@ fn split_args(
                 args.push(a);
             }
             Err(a) if !ended && args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
-                return Err((i + 1, a.to_string_lossy().into_owned()));
+                return Err((i + 1, a.to_string_lossy().into_owned(), true));
             }
             // The folder `--plugin` names: kept as one, and the flag goes too, so it doesn't
             // take the next argument instead.
