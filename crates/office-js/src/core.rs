@@ -138,6 +138,9 @@ pub struct Ctx {
     set_at: std::collections::HashMap<(String, String), u64>,
     /// Confirmed baseline values to restore when overlapping pending batches reject.
     baseline: std::collections::HashMap<(String, String), Option<Json>>,
+    /// Stamp of the newest confirmed write/load for each property; older delayed replies must
+    /// not replace a newer confirmed baseline.
+    confirmed_at: std::collections::HashMap<(String, String), u64>,
     stamp: u64,
     queue: Vec<Json>,
     loads: Vec<(usize, Path, Option<Named>, u64)>,
@@ -476,10 +479,16 @@ impl Ctx {
         // confirmed-or-possible baseline so a later rejection does not restore the pre-timeout
         // value while the host may hold the new one.
         let mut possible = Vec::new();
-        for (k, prop, _stamp, _old, value) in pending.optimistic {
+        for (k, prop, stamp, _old, value) in pending.optimistic {
+            let kp = (k, prop);
+            // A later sync may already have confirmed this property; never replace its baseline
+            // with an older timed-out write.
+            if self.confirmed_at.get(&kp).is_some_and(|s| *s > stamp) {
+                continue;
+            }
             // A later write may own the cache stamp; still retain this timed-out write's value
             // as the possible confirmed baseline without replacing the visible optimistic value.
-            possible.push(((k, prop), Some(value)));
+            possible.push((kp, Some(value)));
         }
         for (kp, v) in possible {
             self.baseline.insert(kp, v);
@@ -562,7 +571,11 @@ impl Ctx {
                 {
                     let at = named.path(json!(id));
                     for (p, v) in fields {
-                        self.baseline.insert((key(&at), p.clone()), Some(v.clone()));
+                        let kp = (key(&at), p.clone());
+                        if self.confirmed_at.get(&kp).is_none_or(|s| stamp >= *s) {
+                            self.baseline.insert(kp.clone(), Some(v.clone()));
+                            self.confirmed_at.insert(kp, stamp);
+                        }
                     }
                     let fresh = fresh_at(&self.set_at, &at, fields);
                     self.cache.entry(key(&at)).or_default().extend(fresh);
@@ -570,7 +583,11 @@ impl Ctx {
             }
         }
         for (p, v) in props {
-            self.baseline.insert((key(path), p.clone()), Some(v.clone()));
+            let kp = (key(path), p.clone());
+            if self.confirmed_at.get(&kp).is_none_or(|s| stamp >= *s) {
+                self.baseline.insert(kp.clone(), Some(v.clone()));
+                self.confirmed_at.insert(kp, stamp);
+            }
         }
         let fresh = fresh_at(&self.set_at, path, props);
         self.cache.entry(key(path)).or_default().extend(fresh);
@@ -620,8 +637,12 @@ impl Ctx {
             }
         }
         if touched {
-            for (k, prop, ..) in &pending.optimistic {
-                self.baseline.remove(&(k.clone(), prop.clone()));
+            for (k, prop, stamp, ..) in &pending.optimistic {
+                let kp = (k.clone(), prop.clone());
+                if self.confirmed_at.get(&kp).is_none_or(|s| *stamp >= *s) {
+                    self.baseline.remove(&kp);
+                    self.confirmed_at.insert(kp, *stamp);
+                }
             }
         }
         Ok(Json::Array(results.to_vec()))
@@ -1069,6 +1090,22 @@ mod tests {
         let (_, second) = c.take();
         assert!(c.apply(second, &json!({"error": {"code": "ItemNotFound"}})).is_err());
         assert_eq!(c.get(&at, "bold"), Some(&json!(true)), "host may have committed the timed-out write");
+    }
+
+    #[test]
+    fn delayed_timeout_does_not_replace_newer_confirmed_baseline() {
+        let at = body();
+        let mut c = Ctx::new();
+        c.set(&at, "bold", json!(true));
+        let (_, first) = c.take();
+        c.set(&at, "bold", json!(false));
+        let (_, second) = c.take();
+        c.apply(second, &json!({"results": []})).unwrap();
+        c.fail(first);
+        c.set(&at, "bold", json!(true));
+        let (_, third) = c.take();
+        assert!(c.apply(third, &json!({"error": {"code": "ItemNotFound"}})).is_err());
+        assert_eq!(c.get(&at, "bold"), Some(&json!(false)), "newer confirmed value stays");
     }
 
     #[test]
