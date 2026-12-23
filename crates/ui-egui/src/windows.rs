@@ -151,6 +151,21 @@ impl Windows {
         }
     }
 
+    /// Unsaved Visual Basic module drafts in parked windows for one document.
+    pub(crate) fn dirty_vba_sources(&self, doc: u64) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (_, w) in self.list.iter() {
+            if w.doc != doc {
+                continue;
+            }
+            let Some(ui) = w.ui.as_ref() else { continue };
+            if let Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e))) = &ui.dialog {
+                out.extend(crate::dialogs::dialogs_developer::dirty_sources(&e));
+            }
+        }
+        out
+    }
+
     /// Documents whose parked native window holds unsaved VBA editor drafts.
     pub(crate) fn dirty_vba_documents(&self) -> Vec<u64> {
         self.list

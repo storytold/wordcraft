@@ -313,6 +313,20 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
     e
 }
 
+/// Unsaved module drafts carried by an editor: new module name and source.
+pub(crate) fn dirty_sources(e: &Editor) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if e.dirty
+        && let Some((name, _, _)) = e.modules.get(e.current)
+    {
+        out.push((name.clone(), e.text.clone()));
+    }
+    for (name, source) in &e.parked {
+        out.push((name.clone(), source.clone()));
+    }
+    out
+}
+
 /// Commits the open Visual Basic editor's current and parked drafts before a document save.
 pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
     let Some(mut dialog) = app.dialog.take() else { return Ok(()) };

@@ -670,6 +670,24 @@ impl WordApp {
     /// to write has nowhere to save without asking, so that is an error, not a prompt.
     pub(crate) fn commit_vba_drafts(&mut self) -> Result<(), String> {
         let doc = self.session.document_id();
+        // Two editors on one document must not overwrite each other's unsaved copy of a module.
+        let mut seen = std::collections::HashMap::<String, String>::new();
+        let mut check = |sources: Vec<(String, String)>| -> Result<(), String> {
+            for (name, source) in sources {
+                if let Some(prev) = seen.get(&name) {
+                    if prev != &source {
+                        return Err(format!("two Visual Basic editors have unsaved changes to module {name}; save or close one first"));
+                    }
+                } else {
+                    seen.insert(name, source);
+                }
+            }
+            Ok(())
+        };
+        if let Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e))) = &self.dialog {
+            check(crate::dialogs::dialogs_developer::dirty_sources(e))?;
+        }
+        check(self.windows.dirty_vba_sources(doc))?;
         let foreign_editor = matches!(
             &self.dialog,
             Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e))) if e.document != Some(doc)

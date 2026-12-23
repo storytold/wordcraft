@@ -227,8 +227,17 @@ mod native {
                                 let method = msg.get("method").and_then(Json::as_str);
                                 // A response with no request in flight is junk: keeping it in the
                                 // inbox would let an idle plugin retain memory indefinitely.
-                                if method.is_none() && msg.get("id").is_some() && !busy.load(Ordering::SeqCst) {
-                                    log::debug!("plugin {rid}: dropped an unsolicited response");
+                                // A real terminal response ends the synchronous routing phase here,
+                                // before any following `host/…` line is read, so messages after it
+                                // go to the push queue rather than being stranded in the inbox.
+                                if method.is_none() && msg.get("id").is_some() {
+                                    if !busy.swap(false, Ordering::SeqCst) {
+                                        log::debug!("plugin {rid}: dropped an unsolicited response");
+                                        continue;
+                                    }
+                                    if inbox.send(Ok(msg)).is_err() {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 // `host/…` requests during one of the app's requests are still
