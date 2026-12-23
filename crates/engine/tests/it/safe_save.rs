@@ -168,3 +168,48 @@ fn replacement_keeps_existing_unix_permissions() {
     saved(&path);
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn reopen_and_save_persists_latest_edits_across_sessions() {
+    let d = Scratch::new();
+    let path = d.path("contract.docx");
+    let mut s = Session::new(Document::from_text("First paragraph."));
+    s.run("file.saveAs", &json!({"path": path})).unwrap();
+    assert!(!s.dirty);
+    s.run("file.closeDocument", &json!({})).unwrap();
+
+    s.run("file.open", &json!({"path": path})).unwrap();
+    assert!(!s.dirty);
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " Second paragraph."})).unwrap();
+    assert!(s.dirty);
+    s.run("file.save", &json!({})).unwrap();
+    assert!(!s.dirty);
+    s.run("file.closeDocument", &json!({})).unwrap();
+
+    let external = io::open_path(&path).unwrap();
+    assert_eq!(external.plain_text(StoryRef::Body), "First paragraph. Second paragraph.");
+    assert_eq!(d.names(), ["contract.docx"]);
+}
+
+#[test]
+fn failed_save_keeps_session_dirty_and_preserves_existing_content() {
+    let d = Scratch::new();
+    let path = d.path("contract.docx");
+    let bytes = original(&path);
+    let mut s = Session::new(Document::new());
+    s.run("file.open", &json!({"path": path})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " Unsaved edit."})).unwrap();
+    assert!(s.dirty);
+
+    let backup = d.path("original-copy.docx");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("sentinel"), b"Keep this folder.").unwrap();
+
+    assert!(s.run("file.save", &json!({})).is_err());
+    assert!(s.dirty);
+    assert_eq!(std::fs::read(path.join("sentinel")).unwrap(), b"Keep this folder.");
+    assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+}
