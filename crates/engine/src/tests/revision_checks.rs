@@ -1039,3 +1039,81 @@ fn eraser_and_drawn_lines_are_refused_while_tracking() {
         assert_ne!(accepted.doc.body, before.body, "{id}");
     }
 }
+
+/// Whether each cell of the table is a tracked insertion, row by row.
+fn inserted_cells(s: &Session) -> Vec<Vec<bool>> {
+    table(s).unwrap().rows.iter().map(|r| r.cells.iter().map(|c| c.props.ins.is_some()).collect()).collect()
+}
+
+/// #11732: tracked paragraph formatting of text in an inserted cell, as Next Change selects it or
+/// selected by hand, is resolved by itself; the column stays pending.
+#[test]
+fn paragraph_formatting_in_an_inserted_column_resolves_alone() {
+    for command in ["review.accept", "review.reject"] {
+        for navigate in [true, false] {
+            let mut s = table_session();
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "table.insertColumnRight", json!({}));
+            run(&mut s, "review.trackChanges", json!({"value": false}));
+            caret_in(&mut s, 1, 1, 0);
+            run(&mut s, "text.insert", json!({"text": "new"}));
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "para.alignCenter", json!({}));
+            let pending = |s: &Session| table(s).unwrap().rows[1].cells[1].blocks[0].as_para().unwrap().props.fmt_change.is_some();
+            assert!(pending(&s));
+            let marks = inserted_cells(&s);
+            if navigate {
+                caret_in(&mut s, 1, 0, 0);
+                run(&mut s, "review.nextChange", json!({}));
+            } else {
+                let at = |off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 1, 1, 0]), off };
+                s.sel = Selection { anchor: at(0), focus: at(3) };
+            }
+            run(&mut s, command, json!({}));
+            assert_eq!(inserted_cells(&s), marks, "{command} navigate={navigate}");
+            assert!(!pending(&s), "{command} navigate={navigate}");
+        }
+    }
+}
+
+/// #11732: a selected inserted cell resolves its column, even with tracked text in it.
+#[test]
+fn a_selected_inserted_cell_with_tracked_text_resolves_the_column() {
+    for command in ["review.accept", "review.reject"] {
+        let mut s = table_session();
+        let before = shape_of(&s);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "table.insertColumnRight", json!({}));
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "text.insert", json!({"text": "new"}));
+        run(&mut s, "table.selectCell", json!({}));
+        run(&mut s, command, json!({}));
+        assert!(inserted_cells(&s).iter().flatten().all(|x| !x), "{command}");
+        assert_eq!(shape_of(&s) == before, command == "review.reject", "{command}");
+    }
+}
+
+/// #11732: Accept and Reject over part of several columns take every selected cell, and nothing in
+/// the cells between the corners.
+#[test]
+fn a_cell_rectangle_resolves_every_selected_insertion() {
+    for command in ["review.accept", "review.reject"] {
+        let mut s = table_session();
+        run(&mut s, "table.insertRowBelow", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        // Two authors, so two revisions.
+        for (author, c) in [("Ann", 0), ("Bo", 1)] {
+            s.author = author.into();
+            caret_in(&mut s, 0, c, 0);
+            run(&mut s, "table.insertColumnRight", json!({}));
+        }
+        caret_in(&mut s, 1, 0, 0);
+        run(&mut s, "text.insert", json!({"text": "x"}));
+        let tracked = |s: &Session| table(s).unwrap().rows[1].cells[0].blocks[0].as_para().unwrap().runs.iter().any(|r| r.props.ins.is_some());
+        crate::cmd::table::select_range(&mut s, StoryRef::Body, &wordcraft_doc::Path(vec![0]), (0, 1), (1, 2)).unwrap();
+        run(&mut s, command, json!({}));
+        assert!(inserted_cells(&s).iter().flatten().all(|x| !x), "{command}");
+        assert_eq!(table(&s).unwrap().grid.len(), if command == "review.accept" { 4 } else { 2 }, "{command}");
+        assert!(tracked(&s), "{command}");
+    }
+}

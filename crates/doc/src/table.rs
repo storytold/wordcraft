@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::ControlWrap;
+use crate::control::{ContentControl, ControlWrap};
 use crate::props::{CellProps, RowProps, TableProps, VMerge};
 use crate::{Blocks, Paragraph, para_block};
 
@@ -710,7 +710,8 @@ impl Table {
     /// Reject tracked cell insertions: the cells `rejected` picks go. The grid columns they added
     /// go too, and cells merged across one narrow back. A picked cell whose column has to stay (a
     /// kept cell lies in it) leaves a gap at that end of its row, or an empty cell between kept
-    /// ones, so the kept cells stay in their columns. Rows left without kept cells go.
+    /// ones, so the kept cells stay in their columns. Rows left without kept cells go, leaving
+    /// content controls that reach past them around the rows that stay.
     /// Returns whether a grid column went.
     pub fn remove_inserted_cells(&mut self, rejected: impl Fn(&Cell) -> bool) -> bool {
         let cols = self.cols();
@@ -738,6 +739,42 @@ impl Table {
                 goes.get_mut(extent.clone()).into_iter().flatten().for_each(|k| *k = false);
             }
         }
+        // A vertical merge whose first cell is picked starts at the next one, before rows or
+        // columns go and it could join the merge above. Top-down, so it moves past several.
+        for r in 0..self.rows.len() {
+            let starts: Vec<usize> = (0..self.rows.get(r).map_or(0, |row| row.cells.len()))
+                .filter(|&c| self.rows.get(r).and_then(|row| row.cells.get(c)).is_some_and(|x| rejected(x) && x.props.vmerge == VMerge::Restart))
+                .map(|c| self.grid_col(r, c))
+                .collect();
+            for g in starts {
+                let below = self.cell_at_grid(r + 1, g).filter(|&i| self.grid_col(r + 1, i) == g);
+                if let Some(x) = below.and_then(|i| self.rows.get_mut(r + 1)?.cells.get_mut(i))
+                    && x.props.vmerge == VMerge::Continue
+                {
+                    x.props.vmerge = VMerge::Restart;
+                }
+            }
+        }
+        // Rows go before `delete_col`, which would drop an emptied row with its controls. Those
+        // open across a removed row pass to the rows that stay.
+        let mut pending: Vec<ContentControl> = Vec::new();
+        let mut kept_rows: Vec<Row> = Vec::with_capacity(self.rows.len());
+        for mut row in std::mem::take(&mut self.rows) {
+            if row.cells.iter().all(&rejected) {
+                pending.append(&mut row.controls.open);
+                let close = usize::try_from(row.controls.close).unwrap_or(usize::MAX);
+                let paired = close.min(pending.len());
+                pending.truncate(pending.len() - paired);
+                if let Some(last) = kept_rows.last_mut() {
+                    last.controls.close = last.controls.close.saturating_add(u32::try_from(close - paired).unwrap_or(u32::MAX));
+                }
+            } else {
+                let own = std::mem::replace(&mut row.controls.open, std::mem::take(&mut pending));
+                row.controls.open.extend(own);
+                kept_rows.push(row);
+            }
+        }
+        self.rows = kept_rows;
         let mut narrowed = false;
         for g in (0..cols).rev() {
             if goes.get(g) == Some(&true) && self.cols() > 1 {
@@ -745,7 +782,6 @@ impl Table {
                 narrowed = true;
             }
         }
-        self.rows.retain(|r| !r.cells.iter().all(&rejected));
         for row in &mut self.rows {
             let kept = |c: &Cell| !rejected(c);
             let (Some(first), Some(last)) = (row.cells.iter().position(kept), row.cells.iter().rposition(kept)) else { continue };
@@ -769,7 +805,7 @@ impl Table {
                 *c = Cell { props, ..Cell::empty() };
             }
         }
-        // A vertical merge whose first cell went starts at the next one.
+        // A vertical merge cut by a blanked cell starts again below it.
         for r in 0..self.rows.len() {
             for c in 0..self.rows.get(r).map_or(0, |row| row.cells.len()) {
                 let g = self.grid_col(r, c);
@@ -1109,5 +1145,38 @@ mod tests {
         assert!(t.split_cell_grid(0, 0, 1, 2));
         let records = t.rows.iter().map(|r| r.cells.iter().filter(|c| c.props.merge_change.is_some()).count()).collect::<Vec<_>>();
         assert_eq!(records, [2, 0, 0, 2], "the row the split adds takes none");
+    }
+
+    /// #11732: a vertical merge whose first cell is rejected starts at the next one, and doesn't
+    /// join the merge above.
+    #[test]
+    fn a_merge_whose_first_cell_is_rejected_stays_apart() {
+        let mut t = Table::new(4, 1, 100.0);
+        t.merge(0, 1, 0, 0);
+        t.merge(2, 3, 0, 0);
+        t.rows[2].cells[0].props.ins = Some(0);
+        t.remove_inserted_cells(|c| c.props.ins.is_some());
+        let merges: Vec<VMerge> = t.rows.iter().map(|r| r.cells[0].props.vmerge).collect();
+        assert_eq!(merges, [VMerge::Restart, VMerge::Continue, VMerge::Restart]);
+    }
+
+    /// #11732: a content control reaching past a rejected row stays around the rows left; one only
+    /// around rejected rows goes with them.
+    #[test]
+    fn rejected_rows_pass_their_controls_on() {
+        let mut t = Table::new(5, 1, 100.0);
+        let control = |id| ContentControl { id: Some(id), ..Default::default() };
+        // 1 around rows 0 and 1, 2 around row 2 alone, 3 around rows 3 and 4.
+        t.rows[0].controls.open = vec![control(1)];
+        t.rows[1].controls.close = 1;
+        t.rows[2].controls = ControlWrap { open: vec![control(2)], close: 1 };
+        t.rows[3].controls.open = vec![control(3)];
+        t.rows[4].controls.close = 1;
+        for r in [0, 2, 4] {
+            t.rows[r].cells[0].props.ins = Some(0);
+        }
+        t.remove_inserted_cells(|c| c.props.ins.is_some());
+        let wraps: Vec<(Vec<Option<i64>>, u32)> = t.rows.iter().map(|r| (r.controls.open.iter().map(|c| c.id).collect(), r.controls.close)).collect();
+        assert_eq!(wraps, [(vec![Some(1)], 1), (vec![Some(3)], 1)]);
     }
 }

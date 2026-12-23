@@ -192,11 +192,13 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     Ok(true)
 }
 
-/// The change Next / Previous Change selected when the selection alone can't say which one it is,
-/// for the Accept or Reject that follows, while the selection stays where the navigation left it:
-/// a style-definition change (`style`; every one sits at the same collapsed anchor at the start
-/// of the document, #2697), or a table's, row's or cell's change (`style` `None`: formatting, or
+/// The change Next / Previous Change selected, for the Accept or Reject that follows, while the
+/// selection stays where the navigation left it. The selection alone can't say which one it is
+/// for a style-definition change (`style`; every one sits at the same collapsed anchor at the
+/// start of the document, #2697) or a table's, row's or cell's change (`scope`: formatting, or
 /// a cell's tracked merge or split, at the start of the cell, where tracked text may start too).
+/// With neither, it is text or paragraph formatting: the selection is resolved, never the column
+/// an inserted cell around it belongs to.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReviewTarget {
     document: u64,
@@ -220,7 +222,7 @@ pub(crate) enum Scope {
     Insert(u32),
 }
 
-/// The navigated style change, when the selection is still the one navigation made.
+/// The navigated change, when the selection is still the one navigation made.
 fn navigated_target(s: &Session) -> Option<ReviewTarget> {
     s.review_target.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
 }
@@ -238,16 +240,12 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     true
 }
 
-/// Select change `c` and remember which style or table change it is, if it is one.
+/// Select change `c` and remember it.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
-        document: s.document_id(),
-        sel: s.sel.clone(),
-        style: c.style.clone(),
-        rev,
-        scope: c.scope,
-    });
+    // Cells selected earlier with the same ends aren't what is selected now.
+    s.column = None;
+    s.review_target = c.rev.map(|rev| ReviewTarget { document: s.document_id(), sel: s.sel.clone(), style: c.style.clone(), rev, scope: c.scope });
 }
 
 /// Whether `c` is the change target `t` names.
@@ -1122,6 +1120,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // document start any other way resolves no style change.
     let navigated = navigated_target(s);
     s.review_target = None;
+    let plain = navigated.as_ref().is_some_and(|t| t.style.is_none() && t.scope.is_none());
     if let Some(t) = navigated {
         let done = match &t.style {
             Some(style) => resolve_style_change(s, style, t.rev, accept),
@@ -1177,12 +1176,18 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     } else {
         (a, b)
     };
+    let mut paths = s.doc.paths_between(&a, &b);
+    // Cells that aren't one run of the text: not those between the corners.
+    let cells = s.cell_range().is_some();
+    if cells && let Some(segments) = s.column_segments() {
+        let picked: std::collections::BTreeSet<_> = segments.iter().map(|(x, _)| &x.path).collect();
+        paths.retain(|path| picked.contains(path));
+    }
     // Moves with an end in the range: their other ends go with them.
-    let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, caret_mark.as_ref());
+    let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, &paths, caret_mark.as_ref());
     let resolution = if accept { Resolution::AcceptSelection(&move_revisions) } else { Resolution::Reject };
-    let paths = s.doc.paths_between(&a, &b);
-    // Tracked text selected inside one cell is resolved by itself: rejecting a word typed into an
-    // inserted column must not take the column out.
+    // Tracked text or paragraph formatting selected inside one cell is resolved by itself:
+    // rejecting a word typed into an inserted column must not take the column out.
     let in_one_cell = a.path.cell().is_some_and(|x| b.path.cell() == Some(x));
     let own_text = in_one_cell
         && paths.iter().any(|path| {
@@ -1190,13 +1195,19 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             let to = if *path == b.path { b.off } else { usize::MAX };
             s.doc.para(a.story, path).is_some_and(|p| {
                 p.run_ranges().any(|(r, c)| r.end > from && r.start < to && (c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some()))
-                    || (*path != b.path && (p.mark.ins.is_some() || p.mark.del.is_some()))
+                    || ((*path != b.path || to > from) && (p.props.fmt_change.is_some() || p.props.num_change.is_some()))
+                    || (*path != b.path
+                        && (p.mark.ins.is_some()
+                            || p.mark.del.is_some()
+                            || p.mark.fmt_change.is_some()
+                            || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())))
             })
         });
-    if ranged && !own_text {
+    // Whole cells take their insertion with them, whatever else they hold.
+    if !plain && (cells || (ranged && !own_text)) {
         // A range that only reaches the start of its last paragraph has nothing of that cell in
         // it, unless whole cells are selected (an empty cell ends where it starts).
-        let reaches_end = b.off > 0 || a.path == b.path || s.cell_range().is_some();
+        let reaches_end = b.off > 0 || a.path == b.path || cells;
         for path in paths.iter().filter(|path| reaches_end || **path != b.path) {
             pick_inserted(s, a.story, path)?;
         }
@@ -1453,8 +1464,9 @@ pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
 pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
     let list = changes(s);
     let caret = s.sel.ordered();
-    // From a navigated style change, the one next to it in the list (they share their anchor).
-    let at = navigated_target(s).and_then(|t| list.iter().position(|c| is_target(c, &t)));
+    // From a navigated style or table change, the one next to it in the list (they share their
+    // anchor). Not from a plain one: several share anchor and revision, and it would loop.
+    let at = navigated_target(s).filter(|t| t.style.is_some() || t.scope.is_some()).and_then(|t| list.iter().position(|c| is_target(c, &t)));
     let t = match at {
         Some(i) if dir > 0 && i + 1 < list.len() => list.get(i + 1),
         Some(i) if dir < 0 && i > 0 => list.get(i - 1),

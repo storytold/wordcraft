@@ -185,6 +185,8 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         // Paste can lay a copied table over the selected cells. Let it inspect the selection
         // before the ordinary column replacement deletes it.
         "edit.paste" if cells => run(s, v),
+        // Accept and Reject take every selected cell.
+        "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
             let r = copy(s, &segs)?;

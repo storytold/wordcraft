@@ -90,9 +90,15 @@ pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     Some((s.doc.revisions.len() - 1) as u32)
 }
 
-/// The move names and revision IDs in `a..b` (and on the paragraph marks it
+/// The move names and revision IDs in the paragraphs `paths` of `a..b` (and on the paragraph marks it
 /// covers; `caret_mark` = the mark of the paragraph at that path, for a caret before it).
-pub fn selected_moves(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc::Path>) -> (BTreeSet<String>, BTreeSet<u32>) {
+pub fn selected_moves(
+    s: &Session,
+    a: &Pos,
+    b: &Pos,
+    paths: &[wordcraft_doc::Path],
+    caret_mark: Option<&wordcraft_doc::Path>,
+) -> (BTreeSet<String>, BTreeSet<u32>) {
     let mut names = BTreeSet::new();
     let mut revisions = BTreeSet::new();
     let mut add = |r: Option<u32>| {
@@ -101,17 +107,17 @@ pub fn selected_moves(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcra
             revisions.insert(id);
         }
     };
-    for path in s.doc.paths_between(a, b) {
-        let Some(p) = s.doc.para(a.story, &path) else { continue };
-        let from = if path == a.path { a.off } else { 0 };
-        let to = if path == b.path { b.off } else { p.len() };
+    for path in paths {
+        let Some(p) = s.doc.para(a.story, path) else { continue };
+        let from = if *path == a.path { a.off } else { 0 };
+        let to = if *path == b.path { b.off } else { p.len() };
         for (r, c) in p.run_ranges() {
             if (r.end > from && r.start < to) || (from == to && r.start <= from && from <= r.end) {
                 add(c.ins);
                 add(c.del);
             }
         }
-        if path != b.path || caret_mark == Some(&path) {
+        if *path != b.path || caret_mark == Some(path) {
             add(p.mark.ins);
             add(p.mark.del);
         }
