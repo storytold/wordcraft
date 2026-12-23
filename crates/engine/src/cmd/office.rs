@@ -349,6 +349,7 @@ pub(crate) fn run_actions(
         EDITS.with(|e| e.borrow_mut().0 = i);
         // An object made earlier in the same sync is named by that action's result.
         let a = with_results(a, &results);
+        let pending_before = s.pending.clone();
         let r = run_action(s, addin, perm, &a);
         match r {
             Ok((v, keep_selection)) => {
@@ -370,6 +371,8 @@ pub(crate) fn run_actions(
                     s.sel = user_sel.clone();
                     s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                     s.sel.focus = s.doc.clamp(&s.sel.focus);
+                    // Temporary Office selections must not clear the user's pending caret format.
+                    s.pending = pending_before.clone();
                 }
                 reconciled = EDITS.with(|e| e.borrow().1.len());
                 result_bytes = result_bytes.saturating_add(serde_json::to_vec(&v).map_or(0, |b| b.len()));
@@ -839,7 +842,7 @@ fn load(s: &mut Session, addin: &str, obj: &Obj, props: &[String]) -> R<Value> {
                 }
             }
             (Obj::Paragraphs(within), "count") => json!(match within {
-                Some((a, b)) => paths_in(s, a, b).len(),
+                Some((a, b)) => paths_in_all(s, a, b).len(),
                 None => paths(s).len(),
             }),
             (Obj::Paragraphs(within), "items") => {
