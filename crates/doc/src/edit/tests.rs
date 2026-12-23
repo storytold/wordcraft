@@ -513,6 +513,23 @@ fn fragment_extracts_text_box_stories_in_object_order() {
 }
 
 #[test]
+fn fragment_counted_text_leaves_out_boxes_nested_in_a_box() {
+    let mut p = Paragraph::new();
+    p.insert_object(0, box_shape(Some(10)), &CharProps::default()).unwrap();
+    p.insert_object(p.text.len(), box_shape(Some(20)), &CharProps::default()).unwrap();
+    let mut outer = Paragraph::with_text("Outer", CharProps::default());
+    outer.insert_object(0, box_shape(Some(30)), &CharProps::default()).unwrap();
+    let part = |blocks| crate::Part { kind: PartKind::TextBox, blocks, body: Default::default() };
+    let mut parts = BTreeMap::new();
+    parts.insert(10, part(vec![para_block(outer)]));
+    parts.insert(20, part(vec![para_block(Paragraph::with_text("Second", CharProps::default()))]));
+    parts.insert(30, part(vec![para_block(Paragraph::with_text("Nested", CharProps::default()))]));
+    let f = Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() };
+    assert_eq!(f.counted_text().lines().count(), 2, "{:?}", f.counted_text());
+    assert!(!f.counted_text().contains("Nested"));
+}
+
+#[test]
 fn self_nested_text_box_paste_is_bounded() {
     let mut d = doc(&["x"]);
     let id = text_box(&mut d, &Pos::body(0, 1), "loop");

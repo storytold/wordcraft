@@ -127,6 +127,28 @@ fn word_count_leaves_out_the_number_of_an_item_deleted_whole() {
     }
 }
 
+/// An item deleted whole is gone once accepted, so it doesn't advance the numbers after it.
+#[test]
+fn word_count_numbers_follow_an_item_deleted_whole() {
+    let mut d = Document::new();
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let aid = d.numbering.num(num).expect("list num exists").abstract_id;
+    let a = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).expect("abstract num exists");
+    a.levels[0].format = section::NumFormat::CardinalText;
+    a.levels[0].start = 99;
+    let deleted = CharProps { del: Some(0), ..Default::default() };
+    let mut first = Paragraph::with_text("Apple", deleted.clone());
+    first.mark = deleted;
+    let mut second = Paragraph::with_text("Banana", CharProps::default());
+    for p in [&mut first, &mut second] {
+        p.props.numbering = Some(props::NumRef { num, level: 0 });
+    }
+    d.body = vec![Arc::new(Block::Para(first)), Arc::new(Block::Para(second.clone()))];
+    let tracked = d.word_count();
+    d.body = vec![Arc::new(Block::Para(second))];
+    assert_eq!(tracked, d.word_count());
+}
+
 /// #4547: a generated CJK list label such as 第十二章 still counts as one word.
 #[test]
 fn word_count_keeps_a_cjk_list_label_one_word() {

@@ -190,11 +190,13 @@ pub(crate) fn story_word_count_of(
         match &**b {
             Block::Para(p) => {
                 let n = p.props.numbering.or_else(|| styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
+                // The number stays while the item's mark or any of its text does, as on the page. An
+                // item deleted whole is gone once accepted, so it doesn't advance the later numbers.
+                let kept = p.mark.del.is_none() || p.runs.iter().any(|r| r.len > 0 && r.props.del.is_none());
                 if let Some(n) = n
+                    && kept
                     && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
                     && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
-                    // The number stays while the item's mark or any of its text does, as on the page.
-                    && (p.mark.del.is_none() || p.runs.iter().any(|r| r.len > 0 && r.props.del.is_none()))
                 {
                     total = total.saturating_add(count_label_words(&label));
                 }
