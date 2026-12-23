@@ -4219,22 +4219,28 @@ fn a_measuring_run_leaves_the_page_as_the_window_shows_it() {
 }
 
 /// A pass that measures the page first, as one with a new window size does, runs it twice: in a measuring run, then in
-/// the run the window shows. Insert › Table's grid and the mini toolbar ask for a preview once, before both, so the first
-/// run leaves the request to the second.
+/// the run the window shows. Insert › Table's grid and the mini toolbar ask for a preview once a pass, so the first run
+/// leaves the request to the second.
 #[test]
 fn a_measuring_run_leaves_the_preview_to_the_run_the_window_shows() {
     let app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), Default::default());
+    let asked = std::cell::Cell::new(None::<fn(&mut CanvasState)>);
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
+            // In every pass, not once a frame: a test beside this one can change the dictionary, which is one for the
+            // whole process, and the frame then takes a second pass.
+            if let Some(ask) = asked.get() {
+                ask(&mut app.canvas);
+            }
             app.ui(ui);
         },
         app,
     );
-    steps(&mut h, 6);
+    crate::test_harness::frames(&mut h, 6);
     let mut previews_at = |height: f32, ask: fn(&mut CanvasState)| {
-        ask(&mut h.state_mut().canvas);
+        asked.set(Some(ask));
         h.set_size(egui::vec2(1440.0, height));
         h.app_frame();
         page_doc(h.state()) != &h.state().session.doc
