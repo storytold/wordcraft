@@ -31,6 +31,7 @@ mod numeral;
 mod pages;
 mod picture_glue;
 mod picture_glue_touching;
+mod row_spacing;
 mod styleref;
 mod table_contact;
 mod table_first_line;
@@ -8372,11 +8373,15 @@ fn row_content_pieces(text: &str, props: ParaProps, room: f32) -> Vec<(usize, us
         .collect()
 }
 
+/// A paragraph's last line needs room for the space after it too, or its row moves on whole
+/// rather than leave the cell empty.
 #[test]
-fn row_split_ignores_afterspace() {
+fn row_split_counts_afterspace() {
     crate::test_fonts();
     let two = ["Top", "Bottom"].join(&wordcraft_doc::para::LINE_BREAK.to_string());
-    for (text, room, expected) in [("Label", 18.0, vec![(0, 1), (1, 3)]), (two.as_str(), 32.0, vec![(0, 2), (2, 2)])] {
+    for (text, room, expected) in
+        [("Label", 24.0, vec![(1, 1), (0, 3)]), ("Label", 18.0, vec![(0, 0), (1, 4)]), (two.as_str(), 32.0, vec![(0, 0), (2, 4)])]
+    {
         let props = ParaProps { space_after: Some(8.0), widow_control: Some(true), ..Default::default() };
         assert_eq!(row_content_pieces(text, props, room), expected, "text={text:?}, room={room}");
     }
@@ -8608,6 +8613,7 @@ fn split_row_rejects_a_hostile_cut() {
         bottom,
         cells: vec![CellPart { top: 2.0, items: 0..2, content: 0..1, end: Some(170.0), align: None }],
         merge: Default::default(),
+        spacing: Default::default(),
     };
     for cut in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, 200.0] {
         assert!(split_row(&row(200.0, 4.0), cut).is_none(), "{cut}");
@@ -15041,6 +15047,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         bottom: 0.0,
         cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None }],
         merge: Default::default(),
+        spacing: Default::default(),
     };
     let (a, b) = split_row(&row, 100.0).expect("splits");
     let fills = |r: &RowLayout| {
@@ -20289,6 +20296,7 @@ fn split_cell_moves_image_frame() {
             items: vec![kept, image, frame],
             cells: vec![CellPart { top, items: 0..3, content: 0..1, end: Some(170.0), align: None }],
             merge: Default::default(),
+            spacing: Default::default(),
         };
         let (first, rest) = split_row(&row, 100.0).unwrap();
         assert_eq!(first.items.len(), 1);

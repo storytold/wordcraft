@@ -624,6 +624,15 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
+            // Its first lines can't move on from here to get more room.
+            if !first_part
+                && !obstructed
+                && (splittable || too_tall_to_keep)
+                && let Some(raised) = table::raise_first_lines(cur, room)
+            {
+                rest = Some(raised);
+            }
+            let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
