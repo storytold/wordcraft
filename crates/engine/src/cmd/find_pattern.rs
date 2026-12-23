@@ -251,7 +251,9 @@ fn wildcards(query: &str) -> Result<(String, bool), String> {
             }
             '[' => {
                 let end = chars.get(i..).and_then(|r| r.iter().position(|c| *c == ']')).ok_or("a [ needs a closing ]")?;
-                out.push_str(&class(chars.get(i..i + end).unwrap_or(&[]))?);
+                let (list, marks) = class(chars.get(i..i + end).unwrap_or(&[]))?;
+                spans |= marks;
+                out.push_str(&list);
                 i += end + 1;
             }
             '\\' => match chars.get(i) {
@@ -312,8 +314,39 @@ fn count(body: &str) -> Result<String, String> {
     }
 }
 
-/// `[abc]`, `[a-z]`, `[!x]`: the characters inside are literal.
-fn class(inner: &[char]) -> Result<String, String> {
+/// One member of a `[ ]` list.
+enum Member {
+    Char(char),
+    /// `^#` (a digit) or `^$` (a letter), as a regex class nested in the list.
+    Set(&'static str),
+}
+
+/// Read the member at `inner[i]`: a character, an escaped one (`\^`) or a `^` code; also returns
+/// how many characters it took. A `^` that starts no code is itself.
+fn member(inner: &[char], i: usize) -> Option<(Member, usize)> {
+    let &c = inner.get(i)?;
+    let next = inner.get(i + 1).copied();
+    match (c, next) {
+        ('\\', Some(n)) => return Some((Member::Char(n), 2)),
+        ('^', Some(n @ ('#' | '$'))) => return find_code(n).map(|set| (Member::Set(set), 2)),
+        ('^', Some('b')) => return Some((Member::Char(SECT_MARK), 2)),
+        ('^', Some('g')) => return Some((Member::Char('\u{FFFC}'), 2)),
+        ('^', Some(n)) => {
+            if let Some(ch) = replace_code(n) {
+                return Some((Member::Char(ch), 2));
+            }
+            if let Some((ch, used)) = numeric_code(inner, i + 1) {
+                return Some((Member::Char(ch), used + 1));
+            }
+        }
+        _ => {}
+    }
+    Some((Member::Char(c), 1))
+}
+
+/// `[abc]`, `[a-z]`, `[!x]`: the characters inside are literal, apart from `^` codes. Also says
+/// whether the list matches a paragraph mark.
+fn class(inner: &[char]) -> Result<(String, bool), String> {
     let (neg, inner) = match inner.split_first() {
         Some(('!', rest)) => (true, rest),
         _ => (false, inner),
@@ -322,29 +355,34 @@ fn class(inner: &[char]) -> Result<String, String> {
         return Err("[ ] needs at least one character".into());
     }
     let mut out = String::from(if neg { r"[^\r\x{1D}" } else { "[" });
+    let mut spans = false;
     let mut i = 0;
-    while let Some(&c) = inner.get(i) {
-        let c = if c == '\\' && i + 1 < inner.len() {
-            i += 1;
-            inner.get(i).copied().unwrap_or(c)
-        } else {
-            c
+    while let Some((m, used)) = member(inner, i) {
+        i += used;
+        let c = match m {
+            Member::Char(c) => c,
+            Member::Set(set) => {
+                out.push_str(set);
+                continue;
+            }
         };
-        i += 1;
+        spans |= !neg && matches!(c, PARA_MARK | SECT_MARK);
+        out.push_str(&lit(c));
+        // `a-z`: a `-` between two characters makes a range.
         if inner.get(i) == Some(&'-')
-            && let Some(&hi) = inner.get(i + 1)
+            && let Some((Member::Char(hi), used)) = member(inner, i + 1)
         {
             if hi < c {
                 return Err(format!("[{c}-{hi}] is not in ascending order"));
             }
-            out.push_str(&format!("{}-{}", lit(c), lit(hi)));
-            i += 2;
-        } else {
-            out.push_str(&lit(c));
+            spans |= !neg && matches!(hi, PARA_MARK | SECT_MARK);
+            out.push('-');
+            out.push_str(&lit(hi));
+            i += 1 + used;
         }
     }
     out.push(']');
-    Ok(out)
+    Ok((out, spans))
 }
 
 /// A piece of Replace with text.
