@@ -106,7 +106,7 @@ impl Exporter<'_> {
                     {
                         // A picture's own link follows its `Image`: its Figure goes inside the Link.
                         if let Some(prev) = i.checked_sub(1).and_then(|p| draws.get(p))
-                            && matches!(prev, Draw::Image { .. })
+                            && matches!(prev, Draw::Image { rect: r, .. } if r == rect)
                         {
                             self.picture_link_at.insert(std::ptr::from_ref(prev).addr(), self.links.len());
                         }
