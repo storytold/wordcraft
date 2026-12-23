@@ -13061,6 +13061,23 @@ fn a_page_break_before_an_empty_section_mark_starts_one_page() {
     assert_eq!((on, page_of(&l, 3)), (Some(1), Some(2)), "the section's endnotes are on the break's page");
 }
 
+/// Read view starts every section as the first one starts: where that is on the same page, no page
+/// follows the section's mark there, and the page break before it starts its own.
+#[test]
+fn a_page_break_before_a_section_mark_counts_in_read_view() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    for first in [SectionStart::Continuous, SectionStart::NextPage] {
+        let mut d = Document::from_text("Before\n\u{000C}\n\nAfter");
+        d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = Some(Box::new(SectionProps { start: first, ..Default::default() }));
+        d.last_section.start = SectionStart::NextPage;
+        let l =
+            layout(&d, &mut LayoutCache::new(), &LayoutOptions { view: ViewMode::Read, web_width: 300.0, read_height: 600.0, ..Default::default() });
+        let page_of =
+            |block: u32| l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [block])));
+        assert_eq!((page_of(0), page_of(3)), (Some(0), Some(1)), "first section starts {first:?}");
+    }
+}
+
 /// #534: indents in characters (`w:firstLineChars`) are measured in the paragraph mark's font
 /// size and win over the indent in points.
 #[test]
