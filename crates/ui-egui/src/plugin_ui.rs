@@ -474,6 +474,9 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) -> Result<(), 
             app.session.dirty |= was_dirty;
         }
         if let Err(e) = joined {
+            if result.get("undoable").and_then(Value::as_bool) == Some(true) {
+                let _ = app.run("edit.undo", json!({}));
+            }
             app.status(e.clone());
             return Err(e);
         }

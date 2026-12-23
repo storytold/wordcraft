@@ -261,14 +261,26 @@ pub fn pieces<'a>(line: &'a str, names: &[String]) -> Vec<Piece<'a>> {
         let mut take: Option<(usize, bool)> = None;
         if at_word && (rest.starts_with("http://") || rest.starts_with("https://")) {
             let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let mut opens = 0usize;
+            let mut closes = 0usize;
+            for ch in rest.get(..end).unwrap_or("").chars() {
+                if ch == '(' {
+                    opens += 1;
+                } else if ch == ')' {
+                    closes += 1;
+                }
+            }
             while end > 0 {
                 let Some(c) = rest.get(..end).and_then(|s| s.chars().next_back()) else { break };
                 if !".,;:!?)]}'\"".contains(c) {
                     break;
                 }
                 // A closing parenthesis that balances one inside the URL belongs to it.
-                if c == ')' && rest.get(..end).is_some_and(|s| s.matches('(').count() >= s.matches(')').count()) {
+                if c == ')' && opens >= closes {
                     break;
+                }
+                if c == ')' {
+                    closes = closes.saturating_sub(1);
                 }
                 end -= c.len_utf8();
             }
@@ -390,7 +402,7 @@ fn message(ui: &mut Ui, cx: &Ctx, m: &Message) -> Option<Act> {
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&m.author.name).font(semibold(12.0)).color(color(&m.author.color)));
+                    ui.label(RichText::new(&m.author.name).font(semibold(12.0)).color(t.text));
                     ui.label(RichText::new(when(m.at, now)).font(regular(10.5)).color(t.text_dim));
                     if m.edited.is_some() && !m.deleted {
                         ui.label(RichText::new(tl!("edited")).font(regular(10.5)).color(t.text_dim));
@@ -622,7 +634,10 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     if std::mem::take(&mut app.collab.chat.focus_input) {
         resp.request_focus();
     }
-    if app.collab.chat.draft != before && !app.collab.chat.draft.is_empty() && app.session.active_room().is_some() {
+    if app.collab.chat.draft != before
+        && !app.collab.chat.draft.is_empty()
+        && app.session.active_room().is_some_and(|r| r.document == app.session.document_id())
+    {
         if app.collab.chat.typed_at == 0.0 {
             let _ = app.session.run("chat.typing", &json!({"typing": true}));
         }

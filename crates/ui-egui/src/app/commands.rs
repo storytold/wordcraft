@@ -240,6 +240,22 @@ impl WordApp {
         {
             return Err(e.to_string());
         }
+        if matches!(
+            id,
+            "file.save"
+                | "file.saveAs"
+                | "file.saveTemplate"
+                | "file.exportPdf"
+                | "file.exportPng"
+                | "file.print"
+                | "file.printPdf"
+                | "file.share"
+                | "ui.print"
+                | "ui.printSubmit"
+        ) && let Err(e) = self.commit_vba_drafts()
+        {
+            return Err(e);
+        }
         if let Some(r) = self.host_command(id, &params) {
             return r;
         }

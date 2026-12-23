@@ -561,18 +561,18 @@ impl Session {
     /// document's slot to update. Nothing is cloned or laid out.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recovery_docs(&mut self) -> impl Iterator<Item = crate::recovery::DocRecovery<'_>> {
-        let encrypted_room = self.collab.room.as_ref().is_some_and(|r| r.is_encrypted() && r.document == self.document_id);
+        let encrypted_doc = self.collab.room.as_ref().filter(|r| r.is_encrypted()).map(|r| r.document);
         let active = crate::recovery::DocRecovery {
             id: self.document_id,
-            wants_copy: self.dirty && self.password.is_none() && !encrypted_room,
+            wants_copy: self.dirty && self.password.is_none() && encrypted_doc != Some(self.document_id),
             rev: self.rev,
             doc: &self.doc,
             path: self.path.as_deref(),
             slot: &mut self.recovery_slot,
         };
-        std::iter::once(active).chain(self.others.iter_mut().map(|d| crate::recovery::DocRecovery {
+        std::iter::once(active).chain(self.others.iter_mut().map(move |d| crate::recovery::DocRecovery {
             id: d.document_id,
-            wants_copy: d.dirty && d.password.is_none(),
+            wants_copy: d.dirty && d.password.is_none() && encrypted_doc != Some(d.document_id),
             rev: d.rev,
             doc: &d.doc,
             path: d.path.as_deref(),
@@ -584,8 +584,8 @@ impl Session {
     /// its revision.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recovery_slots(&self) -> impl Iterator<Item = (bool, u64, &crate::recovery::Slot)> {
-        let encrypted_room = self.collab.room.as_ref().is_some_and(|r| r.is_encrypted() && r.document == self.document_id);
-        std::iter::once((self.dirty && self.password.is_none() && !encrypted_room, self.rev, &self.recovery_slot))
+        let encrypted_doc = self.collab.room.as_ref().filter(|r| r.is_encrypted()).map(|r| r.document);
+        std::iter::once((self.dirty && self.password.is_none() && encrypted_doc != Some(self.document_id), self.rev, &self.recovery_slot))
             .chain(self.others.iter().map(|d| (d.dirty && d.password.is_none(), d.rev, &d.recovery_slot)))
     }
 
