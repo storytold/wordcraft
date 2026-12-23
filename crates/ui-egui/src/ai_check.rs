@@ -172,8 +172,6 @@ pub(crate) struct AiCheck {
     check: Option<Check>,
     /// The document the cards are for.
     document: u64,
-    /// How many blocks its body had when it was checked.
-    blocks: usize,
     cards: Vec<Card>,
     last_id: u64,
     /// How the last check went, or what is wrong.
@@ -280,10 +278,7 @@ pub(crate) fn command(app: &mut WordApp, params: &Value) -> Result<Value, String
     } else if params.get("stop").and_then(Value::as_bool) == Some(true) {
         stop(app);
     } else if let Some(card) = id("accept") {
-        if let Some(text) = params.get("text").and_then(Value::as_str) {
-            edit(app, card, text);
-        }
-        accept(app, card)?;
+        accept(app, card, params.get("text").and_then(Value::as_str))?;
     } else if let Some(card) = id("ignore") {
         app.ai_check.cards.retain(|c| c.id != card);
     } else if let Some(card) = id("show") {
@@ -347,7 +342,6 @@ fn start(app: &mut WordApp, scope: Scope, model: Box<dyn Model>) -> Result<(), S
     // The connection works out: make room for the cards.
     state.setup = false;
     state.document = app.session.document_id();
-    state.blocks = app.session.doc.body.len();
     state.check = Some(Check { answers, halt, total: parts.len(), parts: parts.into(), address, name, wide, dropped: 0, unread: 0 });
     Ok(())
 }
@@ -448,8 +442,12 @@ fn finish(app: &mut WordApp, check: &Check, how: &str, bad: bool) {
 /// Changes the words card `id` suggests. A fix stays inside its paragraph, so a line break becomes a space.
 fn edit(app: &mut WordApp, id: u64, text: &str) {
     if let Some(card) = app.ai_check.cards.iter_mut().find(|c| c.id == id) {
-        card.fix.fix = text.replace(['\r', '\n'], " ");
+        card.fix.fix = one_line(text);
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
 }
 
 /// Selects the words card `id` is about, where they are now: the document may have changed since the check. Returns
@@ -461,7 +459,7 @@ fn select(app: &mut WordApp, id: u64) -> Result<(Fix, usize), String> {
         return Err(tl!("These suggestions are for another document.").to_string());
     }
     let now = text::paragraphs(&app.session.doc);
-    let para = text::locate(&fix.para, &now, app.session.doc.body.len() == app.ai_check.blocks);
+    let para = text::locate(&fix.para, &now);
     let (index, (from, to)) = para.and_then(|p| Some((p.index, p.find(&fix.quote)?))).ok_or_else(changed)?;
     let range = json!({"anchor": Pos::body(index, from), "focus": Pos::body(index, to)});
     app.execute("select.range", range)?;
@@ -469,20 +467,23 @@ fn select(app: &mut WordApp, id: u64) -> Result<(Fix, usize), String> {
     Ok((fix, index))
 }
 
-/// Puts the fix of card `id` in the document as a tracked change, in one undo step, and takes the card away.
-fn accept(app: &mut WordApp, id: u64) -> Result<(), String> {
+/// Puts the fix of card `id` in the document as a tracked change, in one undo step, and takes the card away. `instead` replaces
+/// the suggested words.
+fn accept(app: &mut WordApp, id: u64, instead: Option<&str>) -> Result<(), String> {
     let (fix, index) = select(app, id)?;
+    // The card keeps the words it had if this fails.
+    let words = instead.map_or_else(|| fix.fix.clone(), one_line);
     let tracked = app.session.doc.settings.track_changes;
     if !tracked {
         app.execute("review.trackChanges", json!({"value": true}))?;
         app.session.join_next_undo();
     }
-    let done = if fix.fix.is_empty() {
+    let done = if words.is_empty() {
         app.execute("text.delete", json!({}))
     } else {
         // This isn't typing: the words are replaced even with "Typing replaces selected text" off.
         let replaces = std::mem::replace(&mut app.session.prefs.typing_replaces_selection, true);
-        let done = app.execute("text.insert", json!({"text": fix.fix, "raw": true}));
+        let done = app.execute("text.insert", json!({"text": words, "raw": true}));
         app.session.prefs.typing_replaces_selection = replaces;
         done
     };

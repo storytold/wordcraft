@@ -121,6 +121,17 @@ fn a_suggestion_stays_with_its_own_paragraph() {
     let before = shown(&app);
     assert!(command(&mut app, &json!({"accept": id})).is_err());
     assert_eq!(shown(&app), before);
+    // Its own paragraph is deleted and another copy added: there are two again, neither of them its own.
+    let mut app = checked(&twice, "and opened.", "and opened it.");
+    let id = app.ai_check.cards[0].id;
+    app.run("select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 0)})).unwrap();
+    app.run("text.delete", json!({})).unwrap();
+    app.run("select.range", json!({"anchor": Pos::body(0, WINDOW.len()), "focus": Pos::body(0, WINDOW.len())})).unwrap();
+    app.run("text.insert", json!({"text": format!("\n{WINDOW}"), "paragraphs": true})).unwrap();
+    assert_eq!(shown(&app), twice);
+    assert!(command(&mut app, &json!({"accept": id, "text": "and left."})).is_err());
+    assert_eq!(shown(&app), twice);
+    assert_eq!(app.ai_check.cards[0].fix.fix, "and opened it.", "a failed Accept leaves the suggestion as it was");
     // A paragraph more above both: it is still the first of the two.
     let mut app = checked(&twice, "and opened.", "and opened it.");
     let id = app.ai_check.cards[0].id;

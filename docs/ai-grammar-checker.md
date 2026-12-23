@@ -20,7 +20,7 @@ You need a model with an OpenAI-style address (`/v1/chat/completions` and `/v1/m
 
 ## Checking
 
-1. Press **AI Grammar Checker**. The pane opens; nothing is sent yet.
+1. Press **AI Grammar Checker**. The pane opens; no document text is sent yet.
 2. Press **Paragraph**, **Chapter** or **Document**. The button's menu starts the same checks.
 3. Cards appear as each part of the text comes back. **Stop** ends the check and keeps the cards so far.
 
@@ -41,7 +41,7 @@ Each card shows the kind of problem, the old words in red and struck through, th
 | Edit | Opens a box to change the suggested words; Accept then uses yours |
 | Ignore | Drops the card |
 
-If the words have changed since the check, Accept does nothing and says so. A suggestion never moves to another paragraph with the same words.
+Accept puts a fix only in the paragraph it was made for. If those words have changed since the check, or WordCraft can't tell which paragraph it was, Accept does nothing and says so.
 
 ## Skills
 
@@ -70,7 +70,7 @@ The built-in instructions are in `crates/ui-egui/skills/`.
 
 ## Stop
 
-With a server on this computer, Stop closes the connection, which tells the server that nobody is waiting for the answer. Whether it then stops generating is up to the server. With a server elsewhere, Stop keeps the next part from being sent; the part already sent finishes there and may be charged.
+With an `http://` server on this computer, Stop closes the connection, which tells the server that nobody is waiting for the answer. Whether it then stops generating is up to the server. With any other server (one elsewhere, or `https://`), Stop keeps the next part from being sent; the part already sent finishes there and may be charged.
 
 ## When something goes wrong
 
@@ -98,7 +98,7 @@ Details are in [control-protocol.md](control-protocol.md).
 ## Limits
 
 - Suggestions are only as good as the model. Small models miss errors, suggest wrong fixes and lose the answer format more often.
-- In testing on book chapters, Qwen 35B-A3B gave the best results. Glimmer 1.2 also worked well but ran slower. Other models may do better or worse on your text.
+- In testing on book chapters, Qwen 35B-A3B gave the best results. Qwen4 Max, a hosted model used with an API key, also worked well. So did Glimmer 1.5, though it ran slower. Other models may do better or worse on your text.
 - Text goes in parts of about 3,000 bytes, so the model doesn't see a whole chapter at once and won't catch a contradiction between distant pages.
 - There is no filter by kind of problem yet.
 - The model's thinking level can't be set in WordCraft; set it in the server.

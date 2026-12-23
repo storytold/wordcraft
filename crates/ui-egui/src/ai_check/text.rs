@@ -2,7 +2,6 @@
 //! and the fixes in a model's answer. The model's answer is hostile input: only a fix whose words are in its
 //! paragraph exactly once becomes a card.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -24,8 +23,10 @@ pub(crate) struct Para {
     pub text: String,
     /// The pieces between tracked deletions: where each starts in `text` and in the paragraph, and its length.
     pieces: Vec<(usize, usize, usize)>,
-    /// Which of the paragraphs with this same text it is, and how many there are.
-    copy: (usize, usize),
+    /// The document's change counter for it: no other paragraph has it, and any edit gives a new one.
+    rev: u64,
+    /// The counters of the paragraphs before and after it.
+    near: (Option<u64>, Option<u64>),
 }
 
 /// The body's paragraphs outside tables.
@@ -34,7 +35,7 @@ pub(crate) fn paragraphs(doc: &Document) -> Vec<Para> {
     let mut paras: Vec<Para> = paras
         .map(|(index, p)| {
             let level = doc.styles.resolve_para(&p.props).outline_level.filter(|l| *l < 9).map(|l| l + 1);
-            let mut para = Para { index, level, text: String::new(), pieces: Vec::new(), copy: (0, 1) };
+            let mut para = Para { index, level, text: String::new(), pieces: Vec::new(), rev: p.rev, near: (None, None) };
             let mut at = 0;
             for run in &p.runs {
                 if run.props.del.is_none()
@@ -51,27 +52,24 @@ pub(crate) fn paragraphs(doc: &Document) -> Vec<Para> {
             para
         })
         .collect();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for para in &mut paras {
-        let count = seen.entry(para.text.clone()).or_default();
-        para.copy.0 = *count;
-        *count += 1;
-    }
-    for para in &mut paras {
-        para.copy.1 = seen.get(&para.text).copied().unwrap_or(1);
+    let revs: Vec<u64> = paras.iter().map(|p| p.rev).collect();
+    for (n, para) in paras.iter_mut().enumerate() {
+        para.near = (n.checked_sub(1).and_then(|n| revs.get(n)).copied(), revs.get(n + 1).copied());
     }
     paras
 }
 
-/// The paragraph `old` was in `now`, or `None` when that isn't certain. Identical paragraphs (a scene break, a
-/// repeated line) are told apart by their order while there are as many as before. A paragraph whose own text changed
-/// is found by its place, while no paragraph came or went (`same_length`).
-pub(crate) fn locate<'a>(old: &Para, now: &'a [Para], same_length: bool) -> Option<&'a Para> {
-    let same: Vec<&Para> = now.iter().filter(|p| p.text == old.text).collect();
-    if same.len() == old.copy.1 {
-        return same.get(old.copy.0).copied();
+/// The paragraph `old` was in `now`, or `None` when that isn't certain: an identical paragraph is not the same one.
+/// Untouched, it still has its change counter, wherever it is. Changed, it is the one beside a neighbor it had, if
+/// it is mostly what it was.
+pub(crate) fn locate<'a>(old: &Para, now: &'a [Para]) -> Option<&'a Para> {
+    let only = |mut found: Vec<&'a Para>| if found.len() == 1 { found.pop() } else { None };
+    let same: Vec<&Para> = now.iter().filter(|p| p.rev == old.rev && p.text == old.text).collect();
+    if !same.is_empty() {
+        return only(same);
     }
-    now.iter().find(|p| same_length && p.index == old.index && p.resembles(old))
+    let beside = |p: &Para| (old.near.0.is_some() && p.near.0 == old.near.0) || (old.near.1.is_some() && p.near.1 == old.near.1);
+    only(now.iter().filter(|p| beside(p) && p.resembles(old)).collect())
 }
 
 impl Para {
@@ -287,7 +285,8 @@ mod tests {
             level: (*level > 0).then_some(*level),
             text: (*text).into(),
             pieces: vec![(0, 0, text.len())],
-            copy: (0, 1),
+            rev: 0,
+            near: (None, None),
         };
         [(1, "Book"), (2, "Part"), (3, "One"), (0, "a"), (4, "Inside"), (0, "b"), (0, ""), (3, "Two"), (0, "c")]
             .iter()
@@ -315,7 +314,8 @@ mod tests {
     #[test]
     fn words_are_found_around_tracked_deletions() {
         // "Zoë [old ]went home" with "old " deleted.
-        let para = Para { index: 0, level: None, text: "Zoë went home went".into(), pieces: vec![(0, 0, 5), (5, 9, 14)], copy: (0, 1) };
+        let para =
+            Para { index: 0, level: None, text: "Zoë went home went".into(), pieces: vec![(0, 0, 5), (5, 9, 14)], rev: 0, near: (None, None) };
         assert_eq!(para.find("home"), Some((14, 18)));
         assert_eq!(para.find("Zoë"), Some((0, 4)));
         assert_eq!(para.find("Zoë went"), None, "a deletion is between them");
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn an_answer_gives_only_fixes_that_match_the_text() {
         let text = "He walked the the dog.";
-        let part = parts(vec![Para { index: 4, level: None, text: text.into(), pieces: vec![(0, 0, 22)], copy: (0, 1) }]).remove(0);
+        let part = parts(vec![Para { index: 4, level: None, text: text.into(), pieces: vec![(0, 0, 22)], rev: 0, near: (None, None) }]).remove(0);
         let answer = r#"<think>{"fixes": 1}</think>Sure: {"x"} {"fixes": [
             {"p": 4, "quote": "the the", "fix": "the", "kind": "repeated word", "why": "twice"},
             {"p": "4", "quote": "the the", "fix": "the"},
@@ -347,7 +347,7 @@ mod tests {
     fn a_long_paragraph_is_sent_in_stretches() {
         for text in ["Zoë went home. ".repeat(900) + "Then teh end.", "é".repeat(5000)] {
             let len = text.len();
-            let para = Para { index: 2, level: None, text: text.clone(), pieces: vec![(0, 0, len)], copy: (0, 1) };
+            let para = Para { index: 2, level: None, text: text.clone(), pieces: vec![(0, 0, len)], rev: 0, near: (None, None) };
             let parts = parts(vec![para]);
             assert!(parts.len() > 1 && parts.iter().flatten().all(|p| p.text.len() <= PART));
             assert_eq!(parts.iter().flatten().map(|p| p.text.as_str()).collect::<String>(), text);

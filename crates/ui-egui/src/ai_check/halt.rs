@@ -1,7 +1,7 @@
 //! Stop, for a request a model is still working on. The AI client can't be interrupted while it waits for an answer,
-//! so a request to a server on this computer goes through a pair of sockets held here: closing them tells the server
-//! that nobody waits any more, and it stops generating. A request to another computer isn't routed this way (its
-//! encryption belongs to that address); there Stop only keeps the next part from being sent.
+//! so a request to a plain-http server on this computer goes through a pair of sockets held here: closing them tells
+//! the server that nobody waits any more. An https request isn't routed this way (its encryption belongs to the
+//! address), nor is one to another computer; there Stop only keeps the next part from being sent.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, ErrorKind};
