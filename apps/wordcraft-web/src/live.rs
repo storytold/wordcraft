@@ -489,6 +489,8 @@ pub struct Live {
     message: Option<String>,
     /// Outstanding Save requests: each `saved`/`saveFailed` shell result consumes one.
     saves_outstanding: usize,
+    /// Save-request ids created for user-requested saves; completion is reported once per id.
+    pending_user_saves: std::collections::HashSet<u64>,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
@@ -536,6 +538,7 @@ impl Live {
             others: Vec::new(),
             message: None,
             saves_outstanding: 0,
+            pending_user_saves: std::collections::HashSet::new(),
             copied: false,
             pending: Vec::new(),
             inflight: 0,
@@ -970,9 +973,6 @@ impl Live {
                     self.engine_status(s, "online");
                 }
                 self.out.push(Action::Status(tl!("Saved to Nextcloud").to_string()));
-                if had_save_req {
-                    self.saved(true);
-                }
                 self.set_modified(s, modified);
                 self.saved_rev = (!server_modified && !newer && kept && (had_save_req || !s.dirty)).then(|| s.rev());
             }
@@ -1260,6 +1260,7 @@ impl Live {
     /// true, format}`), then it's uploaded.
     fn save_request(&mut self, s: &mut Session, v: &Json) {
         let Some(id) = v.get("id").and_then(Json::as_u64) else { return };
+        let user_save = self.saves_outstanding > self.pending_user_saves.len() && v.get("autosave").and_then(Json::as_bool) != Some(true);
         let url = v.get("url").and_then(Json::as_str).unwrap_or("").to_string();
         let upload = v.get("mode").and_then(Json::as_str) == Some("upload");
         // Never hand the session bearer token to a different origin named by the server.
@@ -1274,6 +1275,9 @@ impl Live {
         if self.inflight >= MAX_PENDING_SAVES {
             self.save_result(id, "too many saves are waiting");
             return;
+        }
+        if user_save {
+            self.pending_user_saves.insert(id);
         }
         self.save_rev = Some(s.rev());
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
@@ -1330,18 +1334,24 @@ impl Live {
 
     fn uploaded(&mut self, save: u64, r: Result<(u16, String), String>) {
         self.inflight = self.inflight.saturating_sub(1);
+        let user_save = self.pending_user_saves.remove(&save);
         match r {
             Ok((200, body)) => {
                 let v: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
                 if v.get("copy").and_then(Json::as_str).is_some() {
                     self.copied = true;
-                    self.saved(true);
                 } else {
                     // A successful overwrite (or ordinary save) settles the earlier copy.
                     self.copied = false;
                 }
+                if user_save {
+                    self.saved(true);
+                }
             }
             Ok((status, body)) => {
+                if user_save {
+                    self.saved(false);
+                }
                 let v: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
                 let why = v.get("error").and_then(Json::as_str).map(str::to_string).unwrap_or_else(|| format!("HTTP {status}"));
                 log::warn!("craft-live: upload {save}: {why}");
