@@ -1262,7 +1262,7 @@ fn linked_headers(s: &OriginalSection, before: (HeaderSet, HeaderSet)) -> (Heade
 
 /// Keeps the final section, whose properties are `doc.last_section` and are the original's, showing
 /// the original's headers and footers: one it inherits would show an earlier section's or none
-/// when the break that defines it is gone from `out` (its paragraph was edited).
+/// when the break that defines it is gone from `out` (the revised document dropped it from an edited paragraph).
 fn keep_final_section_headers(last: &mut SectionProps, original: &[Arc<Block>], out: &[Arc<Block>]) {
     let Some(s) = original_sections(original, last).pop() else {
         return;
@@ -4007,6 +4007,19 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
+    // A section break both paragraphs carry stays, with the original's headers and footers (the
+    // revised ids name another document's stories). Plain text can't carry breaks (#11097).
+    p.section = match (a.section.as_deref(), b.section.as_deref()) {
+        (Some(sa), Some(sb)) if ctx.opts.formatting => {
+            let mut sec = wordcraft_doc::section::SectionProps { fmt_change: None, headers: sa.headers, footers: sa.footers, ..sb.clone() };
+            sec.fmt_change = fmt_prop_change(doc, ctx, strip_section_props(sa), &strip_section_props(&sec))
+                .or_else(|| preserve_base_fmt(sa, &sec, strip_section_props, |s| &s.fmt_change));
+            Some(Box::new(sec))
+        }
+        (Some(_), Some(_)) => a.section.clone(),
+        _ if plain_revised => a.section.clone(),
+        _ => None,
+    };
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
