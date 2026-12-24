@@ -217,6 +217,7 @@ pub(crate) struct SelectionDelete {
 /// Under Track Changes an all-already-deleted range is a real no-op: no revision record is
 /// created and the effect says so.
 pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete, CmdError> {
+    controls::take_whole_check_box(s);
     let (a, b) = s.sel.ordered();
     if a == b {
         return Ok(SelectionDelete { at: a, content_changed: false, state_changed: false });

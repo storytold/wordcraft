@@ -75,6 +75,7 @@ fn locked(s: &mut Session, msg: &str) -> CmdError {
 
 const CANT_DELETE: &str = "This content control can't be deleted.";
 const CANT_EDIT: &str = "The contents of this content control can't be edited.";
+const CLICK_CHECK_BOX: &str = "Click the check box (or use Toggle Check Box) to change it.";
 
 /// A string param, trimmed to what a control keeps.
 fn short(v: &Value, k: &str) -> Option<String> {
@@ -334,7 +335,7 @@ pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
     }
     if !r.control.kind.takes_typing() {
         let msg = match r.control.kind {
-            ControlKind::CheckBox { .. } => "Click the check box (or use Toggle Check Box) to change it.",
+            ControlKind::CheckBox { .. } => CLICK_CHECK_BOX,
             ControlKind::DropDown { .. } => "Choose an entry from the list.",
             _ => "This content control holds a picture.",
         };
@@ -360,8 +361,47 @@ pub fn refuses_paragraph(s: &Session) -> bool {
     })
 }
 
+/// Before a deletion or a cut: a selection from in front of a check box to behind its mark takes
+/// the control's end too, one more step that nobody sees, so that the box goes whole. One whose
+/// contents are locked is left to [`check_delete`], which refuses.
+pub fn take_whole_check_box(s: &mut Session) {
+    let (a, b) = s.sel.ordered();
+    // Cheap test first: finding the control reads the whole story.
+    if s.doc.para_at(&b).is_some_and(|p| matches!(p.object_at(b.off), Some(InlineObject::ControlEnd)))
+        && let Some(r) = s.doc.control_at(&b)
+        && matches!(r.control.kind, ControlKind::CheckBox { .. })
+        && r.control.lock.can_edit()
+        && !r.is_empty()
+        && a <= r.start
+    {
+        s.sel = Selection { anchor: a, focus: after(&b) };
+    }
+}
+
+/// Whether deleting `a..b` takes the mark of check box `r`: the first text in the control. A
+/// picture or another control can stand beside it (the caret is still in there after Developer ›
+/// Check Box), and those may go. Under Track Changes a mark that is already deleted is stepped
+/// over, as other text is.
+fn takes_mark(s: &Session, controls: &[ControlRange], r: &ControlRange, a: &Pos, b: &Pos) -> bool {
+    let story = r.start.story;
+    for path in s.doc.paths_between(&r.start, &r.end) {
+        let Some(p) = s.doc.para(story, &path) else { continue };
+        let from = if path == r.start.path { r.start.off } else { 0 };
+        let to = if path == r.end.path { r.end.off } else { p.len() };
+        for (i, c) in p.text.get(from..to).unwrap_or_default().char_indices() {
+            let at = Pos { story, path: path.clone(), off: from + i };
+            if c != OBJ && !controls.iter().any(|inner| inner.start > r.start && inner.contains(&at)) {
+                let deleted = s.doc.settings.track_changes && p.props_of_char(at.off).del.is_some();
+                return *a <= at && at < *b && !deleted;
+            }
+        }
+    }
+    false
+}
+
 /// Before a deletion of `a..b`: refuse deleting a control that can't be deleted, or editing
-/// content that can't be edited.
+/// content that can't be edited. A check box's mark goes only with its control: without it there
+/// is nothing to see or to click.
 pub fn check_delete(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
     check_deletions(s, a.story, std::iter::once((a, b)))
 }
@@ -387,6 +427,9 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
             }
             if !whole && touches && !r.control.lock.can_edit() {
                 return Err(locked(s, CANT_EDIT));
+            }
+            if !whole && touches && matches!(r.control.kind, ControlKind::CheckBox { .. }) && takes_mark(s, &controls, r, a, b) {
+                return Err(locked(s, CLICK_CHECK_BOX));
             }
         }
     }
@@ -854,8 +897,8 @@ mod editing_tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use wordcraft_doc::StoryRef;
     use wordcraft_doc::control::ControlKind;
+    use wordcraft_doc::{Pos, StoryRef};
 
     use crate::Session;
 
@@ -1027,6 +1070,227 @@ mod editing_tests {
         run(&mut s, "select.all", json!({}));
         run(&mut s, "text.delete", json!({}));
         assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    }
+
+    const CLICK: &str = "Click the check box";
+
+    /// `Agree `, a ticked check box, `now`: the control starts at 6, its mark at 9, its end is at
+    /// 12 and the text behind it at 15.
+    fn agree() -> Session {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Agree now"));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
+        run(&mut s, "developer.checkBox", json!({"tag": "ok", "checked": true}));
+        s
+    }
+
+    fn select(s: &mut Session, a: usize, b: usize) {
+        run(s, "select.range", json!({"anchor": Pos::body(0, a), "focus": Pos::body(0, b)}));
+    }
+
+    fn boxes(s: &Session) -> usize {
+        s.doc.control_ranges(StoryRef::Body).len()
+    }
+
+    /// The command is refused, the status bar says `why`, and there is nothing new to undo.
+    fn refused(s: &mut Session, id: &str, v: serde_json::Value, why: &str) {
+        let (before, depth) = (s.doc.clone(), s.undo_depth());
+        assert!(s.run(id, &v).is_err(), "{id} is refused");
+        assert!(s.status.contains(why), "{id} says: {}", s.status);
+        assert_eq!(s.doc, before, "{id}");
+        assert_eq!(s.undo_depth(), depth, "{id}");
+    }
+
+    /// Without its mark a check box is an empty control that nobody sees (#11897).
+    #[test]
+    fn delete_and_backspace_leave_a_check_box_its_mark() {
+        let settings = [
+            ("review.trackChanges", json!({"value": false})),
+            ("review.trackChanges", json!({"value": true})),
+            ("review.restrict", json!({"mode": "forms"})),
+        ];
+        for (setting, value) in settings {
+            for checked in [false, true] {
+                for (id, caret) in [("text.delete", 9), ("text.backspace", 12)] {
+                    let mut s = agree();
+                    run(&mut s, "developer.toggleCheckBox", json!({"control": "ok", "value": checked}));
+                    run(&mut s, setting, value.clone());
+                    select(&mut s, caret, caret);
+                    refused(&mut s, id, json!({}), CLICK);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_that_starts_at_a_check_box_mark_is_refused_as_for_typing() {
+        for b in [12, 15, 18] {
+            for (id, v) in [("text.insert", json!({"text": "x"})), ("text.delete", json!({})), ("edit.cut", json!({}))] {
+                let mut s = agree();
+                select(&mut s, 9, b);
+                refused(&mut s, id, v, CLICK);
+            }
+        }
+        // A guide over the mark would put an object in its place.
+        let mut s = agree();
+        select(&mut s, 9, 12);
+        refused(&mut s, "format.phonetic", json!({"ruby": "x"}), CLICK);
+        // Under Track Changes a sentence is cut in a way of its own, so that it can be moved.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Yes to all of this."));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        run(&mut s, "developer.checkBox", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        let end = s.doc.end_of(StoryRef::Body).off;
+        select(&mut s, 3, end);
+        refused(&mut s, "edit.cut", json!({}), CLICK);
+    }
+
+    /// Up to behind the mark looks like the whole box, whose end is one more step.
+    #[test]
+    fn a_check_box_selected_from_in_front_goes_whole_in_one_undo_step() {
+        for (a, left) in [(0, "now"), (6, "Agree now")] {
+            for (id, v, typed) in [("text.delete", json!({}), ""), ("edit.cut", json!({}), ""), ("text.insert", json!({"text": "x"}), "x")] {
+                let mut s = agree();
+                select(&mut s, a, 12);
+                let before = s.doc.clone();
+                run(&mut s, id, v);
+                assert_eq!(text(&s), left.replace("now", &format!("{typed}now")), "{id}");
+                assert_eq!(boxes(&s), 0, "{id} leaves no empty control");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(s.doc, before, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_box_cut_from_in_front_comes_back_as_a_check_box() {
+        for (cut, back) in [("edit.cut", "edit.paste"), ("edit.spike", "edit.insertSpike")] {
+            let mut s = agree();
+            select(&mut s, 0, 12);
+            run(&mut s, cut, json!({}));
+            run(&mut s, back, json!({}));
+            run(&mut s, "developer.toggleCheckBox", json!({"control": "ok"}));
+            // The Spike gives back what it collected as paragraphs.
+            assert_eq!(text(&s).replace('\n', ""), "Agree \u{2610}now", "{cut}");
+        }
+    }
+
+    #[test]
+    fn a_locked_check_box_selected_from_in_front_stays() {
+        for (lock, why) in [("lockEdit", "can't be edited"), ("lockDelete", "can't be deleted")] {
+            let mut s = agree();
+            run(&mut s, "developer.properties", json!({"control": "ok", lock: true}));
+            select(&mut s, 0, 12);
+            refused(&mut s, "text.delete", json!({}), why);
+        }
+    }
+
+    #[test]
+    fn replace_all_leaves_check_boxes_their_marks() {
+        for track_changes in [false, true] {
+            let mut s = agree();
+            s.doc.settings.track_changes = track_changes;
+            refused(&mut s, "edit.replaceAll", json!({"text": "\u{2612}", "with": "x"}), CLICK);
+        }
+    }
+
+    /// A block selection is deleted row by row, the last one first, and each row asks as any
+    /// selection does. With the lock in the first row the other box is gone when the refusal
+    /// comes, and has to be back.
+    #[test]
+    fn a_block_selection_takes_check_boxes_whole_and_heeds_their_locks() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Agree now\nAgree now"));
+        for (row, tag) in [(0, "first"), (1, "second")] {
+            run(&mut s, "caret.set", json!({"pos": Pos::body(row, 6)}));
+            run(&mut s, "developer.checkBox", json!({"tag": tag}));
+        }
+        let marks = json!({"anchor": Pos::body(0, 9), "focus": Pos::body(1, 12)});
+        for locked in ["second", "first"] {
+            run(&mut s, "developer.properties", json!({"control": locked, "lockEdit": true}));
+            run(&mut s, "select.column", marks.clone());
+            refused(&mut s, "text.delete", json!({}), "can't be edited");
+            run(&mut s, "developer.properties", json!({"control": locked, "lockEdit": false}));
+        }
+        run(&mut s, "select.column", marks);
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(text(&s), "Agree now\nAgree now");
+        assert_eq!(boxes(&s), 0);
+    }
+
+    #[test]
+    fn the_keys_step_over_a_check_box_that_is_marked_as_deleted() {
+        let mut s = agree();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        select(&mut s, 6, 15);
+        run(&mut s, "text.delete", json!({}));
+        for (id, from, to) in [("text.delete", 6, 15), ("text.backspace", 15, 6)] {
+            select(&mut s, from, from);
+            for _ in 0..3 {
+                run(&mut s, id, json!({}));
+            }
+            assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, to)), "{id}");
+        }
+    }
+
+    /// After Developer › Check Box the caret is still in the control, so what is put in next
+    /// stands beside the mark.
+    #[test]
+    fn what_stands_beside_a_check_box_mark_can_be_deleted_and_the_mark_stays() {
+        let picture = json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png()), "width": 20});
+        for (id, v) in [("insert.picture", picture.clone()), ("developer.plainText", json!({})), ("insert.table", json!({"rows": 1, "cols": 1}))] {
+            let mut s = agree();
+            select(&mut s, 9, 9);
+            run(&mut s, id, v);
+            let find = |s: &Session| {
+                let mut paths = s.doc.para_paths(StoryRef::Body).into_iter();
+                paths.find_map(|path| {
+                    let off = s.doc.para(StoryRef::Body, &path)?.text.find('\u{2612}')?;
+                    Some(Pos { story: StoryRef::Body, path, off })
+                })
+            };
+            s.sel = crate::Selection::caret(find(&s).unwrap());
+            refused(&mut s, "text.delete", json!({}), CLICK);
+        }
+        // The picture goes again.
+        let mut s = agree();
+        select(&mut s, 9, 9);
+        run(&mut s, "insert.picture", picture);
+        select(&mut s, 9, 12);
+        run(&mut s, "text.delete", json!({}));
+        let line = |s: &Session| s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).map(|p| p.text.clone());
+        assert_eq!(line(&s), line(&agree()));
+        // The text in the other control can be typed and corrected.
+        select(&mut s, 9, 9);
+        run(&mut s, "developer.plainText", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Ada"}));
+        run(&mut s, "text.backspace", json!({}));
+        assert_eq!(text(&s), "Agree Ad\u{2612}now");
+    }
+
+    #[test]
+    fn what_does_not_take_a_check_box_mark_is_deleted_as_before() {
+        // The text in front, up to the mark: the box stays.
+        let mut s = agree();
+        select(&mut s, 0, 9);
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!((text(&s).as_str(), boxes(&s)), ("\u{2612}now", 1));
+        // The text of another control, from in front of it: that control stays.
+        let mut s = replacement_control();
+        select(&mut s, 0, 6);
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!((text(&s).as_str(), boxes(&s)), (" cat", 1));
+        // A box that an earlier version left empty: Delete in front of it doesn't take it away.
+        let mut s = agree();
+        s.doc.delete_range(&Pos::body(0, 9), &Pos::body(0, 12)).unwrap();
+        select(&mut s, 6, 6);
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!((text(&s).as_str(), boxes(&s)), ("Agree now", 1));
+        // Only a caret behind the mark: what is put in there marks nothing of the box as deleted.
+        let mut s = agree();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        select(&mut s, 12, 12);
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(boxes(&s), 1);
     }
 
     fn replacement_control() -> Session {

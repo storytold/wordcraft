@@ -272,11 +272,9 @@ fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
         if a == b || a.path != b.path || a.story != b.story {
             continue;
         }
-        if s.doc.settings.track_changes {
-            super::track_delete(s, &a, &b)?;
-        } else {
-            s.doc.delete_range(&a, &b)?;
-        }
+        // Like any selection, so that a content control in it can refuse.
+        s.sel = Selection { anchor: a, focus: b };
+        super::delete_selection_effect(s)?;
     }
     let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
     s.sel = Selection::caret(at);
