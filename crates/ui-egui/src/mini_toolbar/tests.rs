@@ -768,6 +768,20 @@ fn a_match_of_the_find_dialog_gets_no_bar_when_the_dialog_closes() {
     }
 }
 
+/// Ctrl+A over a match that is the whole document selects the same text, and is the user's own selection.
+#[test]
+fn select_all_brings_the_bar_back_over_a_match_that_is_everything() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("lazy")), Default::default());
+    a.run("edit.find", json!({"text": "lazy"})).unwrap();
+    let mut h = bar_over_app(a);
+    assert_eq!(h.state().session.selected_text(), "lazy");
+    assert!(!bar_shown(&h), "no bar over the match");
+    h.state_mut().run("select.all", json!({})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().session.selected_text(), "lazy");
+    assert!(bar_shown(&h), "the same text, selected by the user");
+}
+
 /// A search that finds nothing moves nothing: the selection the user made keeps its bar.
 #[test]
 fn a_find_without_a_match_leaves_the_bar() {

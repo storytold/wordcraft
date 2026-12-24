@@ -109,6 +109,11 @@ impl WordApp {
         };
         let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
+        // A selection the user makes brings back a mini toolbar that was put away, also over the same text (Ctrl+A in a
+        // document that holds the match alone).
+        if id.starts_with("select.") {
+            self.canvas.mini_dismissed = None;
+        }
         let previous = std::mem::replace(&mut self.user_origin, true);
         // Find goes to a match to show it, from the dialog, the ribbon or a shortcut alike.
         let searched = matches!(id, "edit.find" | "edit.findNext" | "edit.findPrevious" | "edit.replace").then(|| self.session.sel.clone());
