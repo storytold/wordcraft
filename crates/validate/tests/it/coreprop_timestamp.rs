@@ -1868,3 +1868,201 @@ fn finding3_genuine_core_properties_root_empty_and_no_timestamps_preserve_pass()
         alt_report.coverage_notes
     );
 }
+
+fn core_xml_with_elements(doctype: Option<&str>, body: &str) -> String {
+    let dt = doctype.unwrap_or("");
+    format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            "{dt}",
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+            r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+            r#"xmlns:probe="urn:wordcraft:probe">"#,
+            r#"<dc:title>Test</dc:title>"#,
+            "{body}",
+            r#"</cp:coreProperties>"#,
+        ),
+        dt = dt,
+        body = body,
+    )
+}
+
+fn assert_abstain_note(label: &str, report: &Report, part: &str, elem: &str, detail: &str) {
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains(part) && n.contains(elem) && n.contains(detail) && n.contains("COREPROP-TIMESTAMP")),
+        "{label}: expected coverage note naming ({part}, {elem}, {detail}), got {:?}",
+        report.coverage_notes
+    );
+}
+
+#[test]
+fn coreprop_timestamp_single_abstain_controls_remain_named() {
+    const DOCTYPE_ENTITY: &str = r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "2026-12-02T15:04:05Z">]>"#;
+    let elem_a = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:created>"#;
+    let elem_b = format!(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#, "x".repeat(257));
+    let elem_c = format!(r#"<dcterms:created xsi:type="dcterms:W3CDTF">{}</dcterms:created>"#, "\u{00E9}".repeat(130));
+    let elem_d = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">&t;</dcterms:modified>"#;
+    let clean_created = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#;
+    let clean_modified = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#;
+
+    for (label, body, elem, detail) in [
+        ("A only (created nested child)", format!("{elem_a}{clean_modified}"), "dcterms:created", "contains a nested child element"),
+        ("B only (modified ASCII capture loss)", format!("{clean_created}{elem_b}"), "dcterms:modified", "exceeds the capture budget"),
+        ("C only (created non-ASCII capture loss)", format!("{elem_c}{clean_modified}"), "dcterms:created", "exceeds the capture budget"),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_elements(None, &body)));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert_eq!(report.coverage_notes.len(), 1, "{label}: {:?}", report.coverage_notes);
+        assert_abstain_note(label, &report, "docProps/core.xml", elem, detail);
+    }
+
+    // D alone (with DOCTYPE): XML-DOCTYPE Error remains unchanged and D + DOCTYPE notes both appear.
+    let rep_d = validate(&doc_with_core_xml(&core_xml_with_elements(Some(DOCTYPE_ENTITY), &format!("{clean_created}{elem_d}"))));
+    assert_eq!(rep_d.verdict, Verdict::Fail, "D only: {rep_d:?}");
+    assert_eq!(rep_d.findings.len(), 1, "D only: {:?}", rep_d.findings);
+    assert!(has(&rep_d, "XML-DOCTYPE"), "D only: {:?}", rep_d.findings);
+    assert!(!has(&rep_d, "COREPROP-TIMESTAMP"), "D only: {:?}", rep_d.findings);
+    assert!(!rep_d.checks_run.contains(&"COREPROP-TIMESTAMP"), "D only: {rep_d:?}");
+    assert_abstain_note("D only", &rep_d, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
+    assert!(
+        rep_d.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")),
+        "D only: {:?}",
+        rep_d.coverage_notes
+    );
+
+    // Negative control: ordinary unmeasured value passes cleanly with no coverage notes.
+    let neg_body = format!(r#"{clean_created}<dcterms:modified xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:modified>"#);
+    let rep_neg = validate(&doc_with_core_xml(&core_xml_with_elements(None, &neg_body)));
+    assert_eq!(rep_neg.verdict, Verdict::Pass, "ordinary unmeasured control: {rep_neg:?}");
+    assert!(rep_neg.findings.is_empty(), "{:?}", rep_neg.findings);
+    assert!(rep_neg.coverage_notes.is_empty(), "{:?}", rep_neg.coverage_notes);
+    assert!(rep_neg.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_neg:?}");
+}
+
+#[test]
+fn coreprop_timestamp_two_abstains_name_every_value_in_both_orders() {
+    let elem_a = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:created>"#;
+    let elem_b = format!(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#, "x".repeat(257));
+
+    for (label, body) in [
+        ("A then B (nested child then capture budget)", format!("{elem_a}{elem_b}")),
+        ("B then A (capture budget then nested child)", format!("{elem_b}{elem_a}")),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_elements(None, &body)));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+    }
+
+    // Custom core-properties part path is named on every abstaining value's note.
+    let custom_part = "custom/meta.xml";
+    let custom_report = validate(&doc_with_core_xml_at(custom_part, &core_xml_with_elements(None, &format!("{elem_a}{elem_b}"))));
+    assert_eq!(custom_report.verdict, Verdict::Incomplete, "custom part A+B: {custom_report:?}");
+    assert!(custom_report.findings.is_empty(), "{:?}", custom_report.findings);
+    assert!(!custom_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{custom_report:?}");
+    assert_abstain_note("custom part A+B", &custom_report, custom_part, "dcterms:created", "contains a nested child element");
+    assert_abstain_note("custom part A+B", &custom_report, custom_part, "dcterms:modified", "exceeds the capture budget");
+}
+
+#[test]
+fn coreprop_timestamp_three_abstains_name_every_value_in_both_orders() {
+    const DOCTYPE_ENTITY: &str = r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "2026-12-02T15:04:05Z">]>"#;
+    let elem_a = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:created>"#;
+    let elem_b = format!(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#, "x".repeat(257));
+    let elem_c = format!(r#"<dcterms:created xsi:type="dcterms:W3CDTF">{}</dcterms:created>"#, "\u{00E9}".repeat(130));
+    let elem_d = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">&t;</dcterms:modified>"#;
+
+    // Three DOCTYPE-free abstaining values (A, B, C) in forward and reverse document orders.
+    for (label, body) in [("A, B, C forward", format!("{elem_a}{elem_b}{elem_c}")), ("C, B, A reversed", format!("{elem_c}{elem_b}{elem_a}"))] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_elements(None, &body)));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:created", "exceeds the capture budget");
+    }
+
+    // Three distinct detail strings (A, B, D) with DOCTYPE in forward, D-first, and reversed orders.
+    for (label, body) in [
+        ("A, B, D forward (with DOCTYPE)", format!("{elem_a}{elem_b}{elem_d}")),
+        ("D, A, B D-first (with DOCTYPE)", format!("{elem_d}{elem_a}{elem_b}")),
+        ("D, B, A reversed (with DOCTYPE)", format!("{elem_d}{elem_b}{elem_a}")),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_elements(Some(DOCTYPE_ENTITY), &body)));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{label}: {:?}", report.findings);
+        assert!(has(&report, "XML-DOCTYPE"), "{label}: {:?}", report.findings);
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")),
+            "{label}: expected DOCTYPE coverage note, got {:?}",
+            report.coverage_notes
+        );
+    }
+}
+
+#[test]
+fn coreprop_timestamp_repeated_abstains_account_for_all_without_exhausting_notes() {
+    let elem_a = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:created>"#;
+    let elem_b = format!(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#, "x".repeat(257));
+
+    // Two identical-shape abstains explicitly account for both values rather than reporting a single value.
+    let dup_report = validate(&doc_with_core_xml(&core_xml_with_elements(None, &format!("{elem_a}{elem_a}"))));
+    assert_eq!(dup_report.verdict, Verdict::Incomplete, "2x A: {dup_report:?}");
+    assert!(dup_report.findings.is_empty(), "{:?}", dup_report.findings);
+    assert!(!dup_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{dup_report:?}");
+    assert!(
+        dup_report.coverage_notes.iter().any(|n| n.contains("docProps/core.xml")
+            && n.contains("2 dcterms:created values")
+            && n.contains("contains a nested child element")
+            && n.contains("COREPROP-TIMESTAMP")),
+        "expected count-bearing coverage note for two identical abstains, got {:?}",
+        dup_report.coverage_notes
+    );
+
+    // 15,000 repeated abstaining elements followed by a second abstain shape must not exhaust the
+    // 10,000-note budget and must still name the trailing distinct abstain.
+    let flood_body = format!("{}{elem_b}", elem_a.repeat(15_000));
+    let flood_report = validate(&doc_with_core_xml(&core_xml_with_elements(None, &flood_body)));
+    assert_eq!(flood_report.verdict, Verdict::Incomplete, "15000x A + B: {flood_report:?}");
+    assert!(flood_report.findings.is_empty(), "{:?}", flood_report.findings);
+    assert!(!flood_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{flood_report:?}");
+    assert!(
+        flood_report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("15000 dcterms:created values") && n.contains("contains a nested child element") && n.contains("COREPROP-TIMESTAMP")),
+        "expected aggregated note for 15,000 abstains, got {:?}",
+        flood_report.coverage_notes
+    );
+    assert_abstain_note("15000x A + B", &flood_report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+    assert!(
+        !flood_report.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")),
+        "repeated abstains must not exhaust coverage-note budget: {:?}",
+        flood_report.coverage_notes
+    );
+
+    // Combined measured refusal + multiple abstains keeps the Fail verdict/finding unchanged while
+    // naming every abstaining value.
+    let refusal = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#;
+    let mixed = validate(&doc_with_core_xml(&core_xml_with_elements(None, &format!("{refusal}{elem_a}{elem_b}"))));
+    assert_eq!(mixed.verdict, Verdict::Fail, "refusal + A + B: {mixed:?}");
+    assert_eq!(mixed.findings.len(), 1, "{:?}", mixed.findings);
+    let f = assert_finding(&mixed, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
+    assert!(f.message.starts_with("coreprops/dcterms-modified/lexical:"), "{:?}", f.message);
+    assert!(!mixed.checks_run.contains(&"COREPROP-TIMESTAMP"), "{mixed:?}");
+    assert_abstain_note("refusal + A + B", &mixed, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+    assert_abstain_note("refusal + A + B", &mixed, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+}
