@@ -51,12 +51,37 @@ pub fn names_picture_files(text: &str) -> bool {
 /// Whether the clipboard holds copied picture files and `text` is only their names, as Finder puts
 /// them beside the files. Any other text beside files is text to paste (#6609).
 pub(crate) fn names_copied_pictures(clip: &ClipboardHandle, text: &str) -> bool {
-    let names: Vec<&str> = text.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).take(MAX_FILES + 1).collect();
+    // Spaces at the ends of a line can belong to a file name, so each line stays as it is; a line of
+    // nothing but white space is no name.
+    let names: Vec<&str> = text.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).take(MAX_FILES + 1).collect();
     if names.is_empty() || names.len() > MAX_FILES {
         return false;
     }
     let files = clip.read_files().ok().flatten().unwrap_or_default();
-    files.len() == names.len() && files.iter().all(|f| is_picture_file(f) && names.iter().any(|n| is_name_of(n, f)))
+    if files.len() != names.len() || !files.iter().all(|f| is_picture_file(f)) {
+        return false;
+    }
+    // Each name is of one file and each file has one name: two files that share a stem don't let
+    // one bare name stand for both and leave another line of the text unaccounted for.
+    let of: Vec<Vec<usize>> =
+        files.iter().map(|f| (0..names.len()).filter(|&i| is_name_of(names[i], f) || is_name_of(names[i].trim(), f)).collect()).collect();
+    let mut file_of_name = vec![None; names.len()];
+    (0..files.len()).all(|f| assign(f, &of, &mut file_of_name, &mut vec![false; names.len()]))
+}
+
+/// Give file `f` a name of its own, moving the names already given where that frees one
+/// (augmenting-path matching). `of[f]` lists the names that fit file `f`.
+fn assign(f: usize, of: &[Vec<usize>], file_of_name: &mut [Option<usize>], seen: &mut [bool]) -> bool {
+    for &n in &of[f] {
+        if std::mem::replace(&mut seen[n], true) {
+            continue;
+        }
+        if file_of_name[n].is_none_or(|other| assign(other, of, file_of_name, seen)) {
+            file_of_name[n] = Some(f);
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `name` is the name of `file`, with or without its extension (Finder can hide it). The file
@@ -509,6 +534,38 @@ mod tests {
                 let r = a.run("edit.paste", params);
                 let body = a.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
                 (r.is_ok(), pictures(&mut a), body.contains(&text[..4]), *want, *text)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        for (ok, inserted, as_text, want, text) in results {
+            assert_eq!((ok, inserted, as_text), (true, want, want == 0), "{text:?}");
+        }
+    }
+
+    /// Names match the copied files one to one, keep the spaces of a file name, and fall back to
+    /// text when no picture can be inserted.
+    #[test]
+    fn copied_names_match_files_one_to_one() {
+        use craft::platform::clipboard::TEXT;
+        let dir = std::env::temp_dir().join(format!("wc-copied-names-1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = png_from_rgba(4, 4, vec![200; 64]).unwrap();
+        let (a_png, a_jpg, spaced, broken) = (dir.join("a.png"), dir.join("a.jpg"), dir.join(" shot.png"), dir.join("broken.png"));
+        for f in [&a_png, &a_jpg, &spaced] {
+            std::fs::write(f, &png).unwrap();
+        }
+        std::fs::write(&broken, b"not a picture").unwrap();
+        let ab = [a_png.clone(), a_jpg.clone()];
+        let (one, bad) = ([spaced.clone()], [broken.clone()]);
+        let cases: [(&[PathBuf], &str, usize); 5] =
+            [(&ab, "a.png\na.jpg", 2), (&ab, "a\na", 2), (&ab, "a\ncaption", 0), (&one, " shot.png", 1), (&bad, "broken.png", 0)];
+        let results: Vec<_> = cases
+            .iter()
+            .map(|(files, text, want)| {
+                let mut a = app_holding(&[Flavor::new(TEXT, text.as_bytes().to_vec()), uri_list(files)]);
+                let r = a.run("edit.paste", json!({}));
+                let body = a.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+                (r.is_ok(), pictures(&mut a), body.contains(text.lines().last().unwrap().trim()), *want, *text)
             })
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
