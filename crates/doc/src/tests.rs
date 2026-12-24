@@ -19,6 +19,15 @@ fn word_count() {
     assert_eq!(count_words(" -- "), 0);
 }
 
+/// Every break in a paragraph separates words, without spaces too. The column break (U+000E) is
+/// the one that Unicode doesn't class as whitespace.
+#[test]
+fn word_count_splits_at_line_page_and_column_breaks() {
+    for brk in [para::LINE_BREAK, para::PAGE_BREAK, para::COLUMN_BREAK] {
+        assert_eq!(count_words(&format!("left{brk}right")), 2, "{brk:?}");
+    }
+}
+
 /// #7223: em and en dashes separate words (without spaces too); hyphens and apostrophes don't.
 #[test]
 fn word_count_splits_at_em_and_en_dashes() {

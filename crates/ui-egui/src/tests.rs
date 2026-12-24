@@ -3364,6 +3364,27 @@ fn web_save_that_writes_a_document_shown_behind_another_saves_it() {
     }
 }
 
+/// A Save that ends while another document is shown leaves the shape picked in that document's
+/// drawing canvas picked: Delete takes the shape and not the whole canvas (#11742).
+#[test]
+fn web_save_that_ends_behind_another_document_keeps_its_picked_canvas_shape() {
+    for ended in [Ended::Saved, Ended::Cancelled] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        a.execute("file.new", json!({})).unwrap();
+        a.execute("insert.canvas", json!({})).unwrap();
+        for kind in ["rectangle", "ellipse"] {
+            a.execute("insert.shape", json!({"kind": kind})).unwrap();
+        }
+        a.execute("select.member", json!({"index": 0})).unwrap();
+        saves.finish(saves.last(), ended.clone());
+        a.settle_saves();
+        a.execute("text.delete", json!({})).unwrap();
+        let left = a.session.run("canvas.member", &json!({}));
+        assert!(matches!(&left, Ok(v) if v["members"].as_array().is_some_and(|m| m.len() == 1)), "{ended:?}: {left:?}");
+    }
+}
+
 /// A password set while a Save is in the picker isn't in the file that Save writes: the
 /// document stays unsaved (#8349 review).
 #[test]

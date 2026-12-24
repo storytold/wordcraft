@@ -3906,6 +3906,19 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
+    // A section break both paragraphs carry stays, with the original's headers and footers (the
+    // revised ids name another document's stories). Plain text can't carry breaks (#11097).
+    p.section = match (a.section.as_deref(), b.section.as_deref()) {
+        (Some(sa), Some(sb)) if ctx.opts.formatting => {
+            let mut sec = wordcraft_doc::section::SectionProps { fmt_change: None, headers: sa.headers, footers: sa.footers, ..sb.clone() };
+            sec.fmt_change = fmt_prop_change(doc, ctx, strip_section_props(sa), &strip_section_props(&sec))
+                .or_else(|| preserve_base_fmt(sa, &sec, strip_section_props, |s| &s.fmt_change));
+            Some(Box::new(sec))
+        }
+        (Some(_), Some(_)) => a.section.clone(),
+        _ if plain_revised => a.section.clone(),
+        _ => None,
+    };
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
