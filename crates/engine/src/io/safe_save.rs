@@ -157,8 +157,9 @@ fn write_checked_with_ops(
                 preserve_permissions(file, permissions)?;
             }
             // Synchronize the prepared staged file before replacing the destination. Directory
-            // durability and network/FUSE/portal sync guarantees are outside this contract.
-            sync_file_best_effort(file)
+            // durability and network/power-loss guarantees are outside this contract; non-Apple
+            // `fsync` errors are never ignored.
+            sync_staged_file(file)
         },
         ops,
     );
@@ -207,20 +208,52 @@ fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result
     keep_permissions(file.set_permissions(permissions))
 }
 
-/// Strict flush for recovery backups (`backup.bin`, `staged.bin`) and in-place writes/rollbacks.
-/// On Apple platforms `sync_all` is `F_FULLFSYNC` and falls back to plain `fsync` when unsupported
-/// (#6155); on non-Apple platforms `sync_all` is already plain `fsync` and errors are **never**
-/// ignored.
-fn sync_file_strict(file: &File) -> io::Result<()> {
-    sync_file_strict_with(|| file.sync_all(), || plain_fsync(file))
+/// Flushes `file` to stable storage (`sync_all`). On Apple platforms `sync_all` is `F_FULLFSYNC`
+/// and falls back to plain `fsync` when unsupported (#6155); on non-Apple platforms `sync_all` is
+/// already plain `fsync` and errors are **never** ignored.
+fn sync_file(file: &File) -> io::Result<()> {
+    sync_file_with(|| file.sync_all(), || plain_fsync(file))
 }
 
-/// Best-effort flush for staged destination temporary files only. On Apple platforms this behaves
-/// identically to [`sync_file_strict`] (`F_FULLFSYNC` -> plain `fsync`); on non-Apple targets it
-/// ignores unsupported-operation errors from virtual/FUSE/portal descriptors (see
-/// [`is_sync_unsupported`]) while still propagating all real I/O errors.
-fn sync_file_best_effort(file: &File) -> io::Result<()> {
-    sync_file_best_effort_with(|| file.sync_all(), || plain_fsync(file))
+#[cfg(not(test))]
+fn sync_staged_file(file: &File) -> io::Result<()> {
+    sync_file(file)
+}
+
+#[cfg(test)]
+struct StagedSyncFault {
+    sync_all: io::Error,
+    plain_fsync: Option<io::Error>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STAGED_SYNC_FAULT: std::cell::RefCell<Option<StagedSyncFault>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_staged_sync_error<R>(sync_all: io::Error, plain_fsync_err: Option<io::Error>, f: impl FnOnce() -> R) -> R {
+    struct ClearGuard;
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            TEST_STAGED_SYNC_FAULT.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    TEST_STAGED_SYNC_FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(StagedSyncFault { sync_all, plain_fsync: plain_fsync_err });
+    });
+    let _guard = ClearGuard;
+    f()
+}
+
+#[cfg(test)]
+fn sync_staged_file(file: &File) -> io::Result<()> {
+    if let Some(fault) = TEST_STAGED_SYNC_FAULT.with(|slot| slot.borrow_mut().take()) {
+        return sync_file_with(|| Err(fault.sync_all), || fault.plain_fsync.map_or_else(|| plain_fsync(file), Err));
+    }
+    sync_file(file)
 }
 
 fn plain_fsync(file: &File) -> io::Result<()> {
@@ -235,21 +268,18 @@ fn plain_fsync(file: &File) -> io::Result<()> {
     }
 }
 
-fn sync_file_strict_with(sync_all: impl FnOnce() -> io::Result<()>, apple_plain_fsync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn sync_file_with(sync_all: impl FnOnce() -> io::Result<()>, apple_plain_fsync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     match sync_all() {
-        Err(e) if cfg!(target_vendor = "apple") && is_sync_unsupported(&e) => apple_plain_fsync(),
+        Err(e) if is_apple_full_flush_unsupported(&e) => apple_plain_fsync(),
         other => other,
     }
 }
 
-fn sync_file_best_effort_with(sync_all: impl FnOnce() -> io::Result<()>, apple_plain_fsync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    if cfg!(target_vendor = "apple") {
-        return sync_file_strict_with(sync_all, apple_plain_fsync);
-    }
-    match sync_all() {
-        Err(e) if is_sync_unsupported(&e) => Ok(()),
-        other => other,
-    }
+/// Whether `e` is an Apple file system refusing `F_FULLFSYNC` (#6155): `ENOTSUP` (45),
+/// `EOPNOTSUPP` (102), `EINVAL` (22), `ENOTTY` (25), or `ErrorKind::Unsupported`. Always `false`
+/// on non-Apple platforms so plain `fsync` errors are never ignored.
+fn is_apple_full_flush_unsupported(e: &io::Error) -> bool {
+    cfg!(target_vendor = "apple") && (e.kind() == io::ErrorKind::Unsupported || matches!(e.raw_os_error(), Some(45 | 102 | 22 | 25)))
 }
 
 /// A folder that keeps no Unix modes refuses to set one with "Operation not supported": a NAS
@@ -293,24 +323,6 @@ fn is_chmod_unsupported(e: &io::Error) -> bool {
         &[]
     };
     e.kind() == io::ErrorKind::Unsupported || e.raw_os_error().is_some_and(|code| CODES.contains(&code))
-}
-
-/// Whether `e` means the filesystem does not support `sync_all` (`F_FULLFSYNC` on Apple #6155,
-/// `fsync` on non-syncable/FUSE/portal descriptors on Linux): [`is_chmod_unsupported`] plus
-/// `EINVAL` (22) on Linux/Android and `EINVAL` (22) / `ENOTTY` (25) on Apple platforms.
-///
-/// Strictly forbid using this helper for `open`, `write_all`, `metadata`, `rename`, or `close`:
-/// real errors (`EIO`, `ENOSPC`, `EDQUOT`, `EACCES`, `EPERM`, `EROFS`, `EXDEV`) must always fail
-/// loudly so data is never silently lost.
-fn is_sync_unsupported(e: &io::Error) -> bool {
-    let extra = if cfg!(any(target_os = "linux", target_os = "android")) {
-        e.raw_os_error() == Some(22)
-    } else if cfg!(target_vendor = "apple") {
-        matches!(e.raw_os_error(), Some(22 | 25))
-    } else {
-        false
-    };
-    is_chmod_unsupported(e) || extra
 }
 
 #[cfg(test)]
@@ -1352,7 +1364,7 @@ impl PrivateBackup {
                 ));
             }
             backup_file.flush()?;
-            sync_file_strict(&backup_file)?;
+            sync_file(&backup_file)?;
             drop(backup_file);
 
             let manifest_path = record_dir.join("manifest.json");
@@ -1387,7 +1399,7 @@ impl PrivateBackup {
         let mut file = open_private_file_rw(&self.staged_path, true)?;
         file.write_all(bytes)?;
         file.flush()?;
-        sync_file_strict(&file)?;
+        sync_file(&file)?;
         drop(file);
         let _ = sync_dir(&self.record_dir);
         Ok(self.staged_path.clone())
@@ -1533,7 +1545,7 @@ impl WriteNewError {
 fn copy_and_sync(src: &mut File, dst: &mut File) -> io::Result<()> {
     let written = io::copy(src, dst)?;
     dst.set_len(written)?;
-    sync_file_strict(dst)
+    sync_file(dst)
 }
 
 fn streams_equal(a: &mut File, b: &mut File) -> Result<(), WriteNewError> {
@@ -1582,7 +1594,7 @@ fn default_write_new(src_path: &Path, dst: &mut File) -> Result<(), WriteNewErro
 fn default_write_new_bytes(bytes: &[u8], dst: &mut File) -> Result<(), WriteNewError> {
     dst.write_all(bytes).map_err(WriteNewError::Io)?;
     dst.set_len(bytes.len() as u64).map_err(WriteNewError::Io)?;
-    sync_file_strict(dst).map_err(WriteNewError::Io)?;
+    sync_file(dst).map_err(WriteNewError::Io)?;
     file_equals_bytes(dst, bytes)
 }
 
@@ -2793,75 +2805,41 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"Saved again.");
     }
 
-    /// `sync_file_strict` preserves Apple `F_FULLFSYNC -> plain fsync` fallback (#6155) and never
-    /// ignores `fsync` errors on non-Apple targets (protecting `backup.bin` and in-place rollback).
-    /// `sync_file_best_effort` tolerates unsupported-op errors on non-Apple targets while still
-    /// propagating real errors.
+    /// `sync_file` preserves Apple `F_FULLFSYNC -> plain fsync` fallback (#6155) and never ignores
+    /// `fsync` errors on non-Apple targets.
     #[test]
-    fn sync_file_strict_and_best_effort_enforce_contracts() {
+    fn sync_file_enforces_strict_non_apple_and_apple_fallback_contracts() {
         use std::cell::Cell;
         let refused = |errno| Err(io::Error::from_raw_os_error(errno));
-        let expect_unsupported_sync = |errno: i32| {
-            if cfg!(any(target_os = "linux", target_os = "android")) {
-                matches!(errno, 95 | 25 | 22)
-            } else if cfg!(target_vendor = "apple") {
-                matches!(errno, 45 | 102 | 22 | 25)
-            } else if cfg!(target_os = "openbsd") {
-                matches!(errno, 45 | 91)
-            } else if cfg!(target_os = "netbsd") {
-                matches!(errno, 45 | 86)
-            } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-                errno == 45
-            } else {
-                false
-            }
-        };
         for (errno, name) in [(95, "EOPNOTSUPP/ENOTSUP linux"), (45, "ENOTSUP apple/bsd"), (102, "EOPNOTSUPP macos"), (22, "EINVAL"), (25, "ENOTTY")]
         {
-            // Strict sync: only Apple falls back to plain fsync; non-Apple must fail loudly.
-            let strict_called = Cell::new(false);
-            let strict = sync_file_strict_with(
+            let fallback_called = Cell::new(false);
+            let result = sync_file_with(
                 || refused(errno),
                 || {
-                    strict_called.set(true);
+                    fallback_called.set(true);
                     Ok(())
                 },
             );
-            let expect_apple_fallback = cfg!(target_vendor = "apple") && expect_unsupported_sync(errno);
-            assert_eq!(strict.is_ok(), expect_apple_fallback, "strict {name} (errno {errno})");
-            assert_eq!(strict_called.get(), expect_apple_fallback, "strict {name} (errno {errno})");
-
-            // Best-effort sync: Apple uses strict fallback; non-Apple tolerates unsupported errnos.
-            let best_called = Cell::new(false);
-            let best = sync_file_best_effort_with(
-                || refused(errno),
-                || {
-                    best_called.set(true);
-                    Ok(())
-                },
-            );
-            assert_eq!(best.is_ok(), expect_unsupported_sync(errno), "best_effort {name} (errno {errno})");
-            assert_eq!(best_called.get(), expect_apple_fallback, "best_effort {name} (errno {errno})");
+            let expect_apple_fallback = cfg!(target_vendor = "apple") && matches!(errno, 45 | 102 | 22 | 25);
+            assert_eq!(result.is_ok(), expect_apple_fallback, "sync_file {name} (errno {errno})");
+            assert_eq!(fallback_called.get(), expect_apple_fallback, "sync_file {name} (errno {errno})");
         }
-        // `ErrorKind::Unsupported`: strict fails on non-Apple (Apple falls back); best-effort succeeds.
-        let strict_unsupported = sync_file_strict_with(|| Err(io::Error::from(io::ErrorKind::Unsupported)), || Ok(()));
-        assert_eq!(strict_unsupported.is_ok(), cfg!(target_vendor = "apple"));
-        assert!(sync_file_best_effort_with(|| Err(io::Error::from(io::ErrorKind::Unsupported)), || Ok(())).is_ok());
+        // `ErrorKind::Unsupported`: Apple falls back to plain fsync; non-Apple fails loudly.
+        let unsupported = sync_file_with(|| Err(io::Error::from(io::ErrorKind::Unsupported)), || Ok(()));
+        assert_eq!(unsupported.is_ok(), cfg!(target_vendor = "apple"));
 
         // Plain fsync failure on Apple is always reported.
         if cfg!(target_vendor = "apple") {
-            let r = sync_file_strict_with(|| refused(45), || Err(io::Error::from_raw_os_error(5)));
+            let r = sync_file_with(|| refused(45), || Err(io::Error::from_raw_os_error(5)));
             assert_eq!(r.map_err(|e| e.raw_os_error()), Err(Some(5)));
         }
-        // Real errors (EPERM, EIO, EACCES, ENOSPC, EROFS, EDQUOT) always fail in both contracts.
+        // Real errors (EPERM, EIO, EACCES, ENOSPC, EROFS, EDQUOT) always fail without fallback.
         for errno in [1, 5, 13, 28, 30, 69, 122] {
-            let r_strict = sync_file_strict_with(|| refused(errno), || panic!("no fallback for errno {errno}"));
-            assert_eq!(r_strict.map_err(|e| e.raw_os_error()), Err(Some(errno)));
-            let r_best = sync_file_best_effort_with(|| refused(errno), || panic!("no fallback for errno {errno}"));
-            assert_eq!(r_best.map_err(|e| e.raw_os_error()), Err(Some(errno)));
+            let r = sync_file_with(|| refused(errno), || panic!("no fallback for errno {errno}"));
+            assert_eq!(r.map_err(|e| e.raw_os_error()), Err(Some(errno)));
         }
-        assert!(sync_file_strict_with(|| Ok(()), || panic!("no fallback after a successful sync")).is_ok());
-        assert!(sync_file_best_effort_with(|| Ok(()), || panic!("no fallback after a successful sync")).is_ok());
+        assert!(sync_file_with(|| Ok(()), || panic!("no fallback after a successful sync")).is_ok());
     }
 
     /// `keep_permissions` rejects `EINVAL` (22) on all platforms so genuine mode errors never drop
@@ -2874,12 +2852,17 @@ mod tests {
             assert!(keep_permissions_on(false, Err(io::Error::from_raw_os_error(95))).is_ok());
             assert!(keep_permissions_on(false, Err(io::Error::from_raw_os_error(25))).is_ok());
         }
+        if cfg!(target_vendor = "apple") {
+            assert!(keep_permissions_on(false, Err(io::Error::from_raw_os_error(45))).is_ok());
+            assert!(keep_permissions_on(false, Err(io::Error::from_raw_os_error(102))).is_ok());
+        }
     }
 
-    /// Best-effort `keep_permissions` and `sync_file_best_effort_with` tolerate unsupported-op
-    /// errors and let the staged save commit exact target bytes.
+    /// Unsupported `chmod` errors allow staged saves to commit exact target bytes, while
+    /// unsupported `sync_all` errors fail cleanly on non-Apple targets (and propagate plain
+    /// `fsync` errors on Apple) without replacing the target or leaking temp files.
     #[test]
-    fn best_effort_unsupported_metadata_and_sync_errors_preserve_save() {
+    fn unsupported_chmod_preserves_save_and_non_apple_unsupported_sync_fails_cleanly() {
         let d = Scratch::new();
         let path = d.target();
         fs::write(&path, b"Original bytes.").unwrap();
@@ -2888,13 +2871,6 @@ mod tests {
             &[95, 25]
         } else if cfg!(target_vendor = "apple") {
             &[45, 102]
-        } else {
-            &[]
-        };
-        const SYNC_ERRNOS: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
-            &[95, 25, 22]
-        } else if cfg!(target_vendor = "apple") {
-            &[45, 102, 22, 25]
         } else {
             &[]
         };
@@ -2909,26 +2885,45 @@ mod tests {
             replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
                 file.write_all(payload.as_bytes())?;
                 keep_permissions_on(false, Err(make_err()))?;
-                sync_file_best_effort_with(|| Ok(()), || Ok(()))
+                sync_file_with(|| Ok(()), || Ok(()))
             })
             .unwrap();
             assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
             assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
         }
-        for (i, err) in std::iter::once(io::Error::from(io::ErrorKind::Unsupported))
-            .chain(SYNC_ERRNOS.iter().copied().map(io::Error::from_raw_os_error))
-            .enumerate()
-        {
-            let payload = format!("Saved sync case {i}.");
+
+        // Reset target before testing unsupported sync behavior.
+        fs::write(&path, b"Original bytes.").unwrap();
+        for err in [
+            io::Error::from(io::ErrorKind::Unsupported),
+            io::Error::from_raw_os_error(95),
+            io::Error::from_raw_os_error(25),
+            io::Error::from_raw_os_error(22),
+        ] {
             let kind = err.kind();
             let raw = err.raw_os_error();
             let make_err = || raw.map_or_else(|| io::Error::from(kind), io::Error::from_raw_os_error);
-            replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
-                file.write_all(payload.as_bytes())?;
-                sync_file_best_effort_with(|| Err(make_err()), || Ok(()))
+            let res = replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
+                file.write_all(b"Attempted sync save.")?;
+                sync_file_with(|| Err(make_err()), || Ok(()))
+            });
+            let expect_ok = cfg!(target_vendor = "apple") && raw != Some(95);
+            assert_eq!(res.is_ok(), expect_ok, "unsupported sync {kind:?} raw={raw:?}");
+            let expected_bytes = if expect_ok { b"Attempted sync save.".as_slice() } else { b"Original bytes.".as_slice() };
+            assert_eq!(fs::read(&path).unwrap(), expected_bytes);
+            assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+            if expect_ok {
+                fs::write(&path, b"Original bytes.").unwrap();
+            }
+        }
+        if cfg!(target_vendor = "apple") {
+            let err = replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
+                file.write_all(b"Attempted apple plain fsync fail.")?;
+                sync_file_with(|| Err(io::Error::from_raw_os_error(45)), || Err(io::Error::from_raw_os_error(5)))
             })
-            .unwrap();
-            assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(5));
+            assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
             assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
         }
     }
@@ -2959,21 +2954,15 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
             assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
 
-            // Sync failure (both strict and best-effort)
-            for best_effort in [false, true] {
-                let err = replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
-                    file.write_all(b"Attempted sync save.")?;
-                    if best_effort {
-                        sync_file_best_effort_with(|| Err(io::Error::from_raw_os_error(errno)), || panic!("no fallback for errno {errno}"))
-                    } else {
-                        sync_file_strict_with(|| Err(io::Error::from_raw_os_error(errno)), || panic!("no fallback for errno {errno}"))
-                    }
-                })
-                .unwrap_err();
-                assert_eq!(err.raw_os_error(), Some(errno));
-                assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
-                assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
-            }
+            // Sync failure
+            let err = replace_with(&path, true, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), |file| {
+                file.write_all(b"Attempted sync save.")?;
+                sync_file_with(|| Err(io::Error::from_raw_os_error(errno)), || panic!("no fallback for errno {errno}"))
+            })
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno));
+            assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
+            assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
         }
 
         // Rename blocked by a directory at the destination
@@ -2992,8 +2981,7 @@ mod tests {
         let d = Scratch::new();
         let path = d.0.join("f.bin");
         let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-        sync_file_strict(&file).unwrap();
-        sync_file_best_effort(&file).unwrap();
+        sync_file(&file).unwrap();
     }
 
     #[test]

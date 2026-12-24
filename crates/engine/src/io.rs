@@ -10,6 +10,8 @@ pub(crate) use safe_save::backup_file_fingerprint;
 pub(crate) use safe_save::backup_open_file_fingerprint;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use safe_save::recovery_record_events;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use safe_save::with_staged_sync_error;
 
 /// Formats WordCraft opens.
 pub const OPEN_EXTS: &[&str] = &[
