@@ -1023,8 +1023,15 @@ pub(crate) enum DoctypeForm {
     Other,
 }
 
+/// The bytes `quick_xml::Reader` counts `buffer_position` against: it strips one leading U+FEFF
+/// without advancing the offset, so a second BOM left by `xml_encoding` shifts raw-text offsets.
+fn reader_counted_bytes(text: &str) -> &[u8] {
+    text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
+}
+
 /// Look for a declaration at its XML prolog position and identify its form for grading.
 pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
+    let counted = reader_counted_bytes(text);
     let mut reader = quick_xml::Reader::from_str(text);
     loop {
         let offset = reader.buffer_position() as usize;
@@ -1033,7 +1040,7 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
             Ok(Event::DocType(decl)) => {
                 // The reader accepts a case-insensitive keyword. XML requires the exact keyword
                 // followed by XML whitespace.
-                if !matches!(text.as_bytes()[offset..].strip_prefix(b"<!DOCTYPE"), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
                     return None;
                 }
                 let form = std::str::from_utf8(&decl).map_or(DoctypeForm::Other, doctype_form);
@@ -6839,6 +6846,27 @@ mod tests {
         branch_zero_pair[len as usize - 1].1 = 1;
         assert!(paths_conflict(&a, &branch_zero_pair), "branch 0 in either occurrence does not excuse a collision");
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "deep path comparison took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn doctype_in_prolog_tracks_reader_stripped_leading_bom() {
+        let decl = r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY e "v">]><w15:commentsEx/>"#;
+        assert!(matches!(doctype_in_prolog(decl), Some(DoctypeForm::InternalEntity)));
+        assert!(matches!(doctype_in_prolog(&format!("\u{feff}{decl}")), Some(DoctypeForm::InternalEntity)));
+        assert!(matches!(
+            doctype_in_prolog("\u{feff}<!DOCTYPE w15:commentsEx [<!ENTITY e \"v\">]><w15:commentsEx/>"),
+            Some(DoctypeForm::InternalEntity)
+        ));
+        // A triple raw BOM leaves two U+FEFF chars in decoded text; the reader strips only the first.
+        assert!(matches!(doctype_in_prolog(&format!("\u{feff}\u{feff}{decl}")), Some(DoctypeForm::InternalEntity)));
+        // A non-leading U+FEFF is not stripped by the reader and must stay counted.
+        assert!(matches!(
+            doctype_in_prolog(" \u{feff}<!DOCTYPE w15:commentsEx [<!ENTITY e \"v\">]><w15:commentsEx/>"),
+            Some(DoctypeForm::InternalEntity)
+        ));
+        // Keyword casing and whitespace checks still apply behind a leading U+FEFF.
+        assert!(doctype_in_prolog("\u{feff}<?xml version=\"1.0\"?><!doctype w15:commentsEx [<!ENTITY e \"v\">]><w15:commentsEx/>").is_none());
+        assert!(doctype_in_prolog("\u{feff}<!DOCTYPE[<!ENTITY e \"v\">]><w15:commentsEx/>").is_none());
     }
 
     #[test]
