@@ -175,7 +175,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     {
         if ordinary
             && app.session.math.is_none()
-            && paste_picture::names_picture_files(&text)
+            && (paste_picture::names_picture_files(&text) || paste_picture::names_copied_pictures(&clip, &text))
             && let Some(r) = paste_picture::paste(app, true)
         {
             return PasteFill::Handled(r);

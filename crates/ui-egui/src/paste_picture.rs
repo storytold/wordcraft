@@ -48,6 +48,34 @@ pub fn names_picture_files(text: &str) -> bool {
         })
 }
 
+/// Whether the clipboard holds copied picture files and `text` is only their names, as Finder puts
+/// them beside the files. Any other text beside files is text to paste (#6609).
+pub(crate) fn names_copied_pictures(clip: &ClipboardHandle, text: &str) -> bool {
+    let names: Vec<&str> = text.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).take(MAX_FILES + 1).collect();
+    if names.is_empty() || names.len() > MAX_FILES {
+        return false;
+    }
+    let files = clip.read_files().ok().flatten().unwrap_or_default();
+    files.len() == names.len() && files.iter().all(|f| is_picture_file(f) && names.iter().any(|n| is_name_of(n, f)))
+}
+
+/// Whether `name` is the name of `file`, with or without its extension (Finder can hide it). The file
+/// system is asked too, as it can take another spelling of an accent for the same name.
+fn is_name_of(name: &str, file: &Path) -> bool {
+    let name = std::ffi::OsStr::new(name);
+    if file.file_name() == Some(name) || file.file_stem() == Some(name) {
+        return true;
+    }
+    let Ok(own) = std::fs::canonicalize(file) else { return false };
+    let mut with_extension = name.to_owned();
+    with_extension.push(".");
+    with_extension.push(file.extension().unwrap_or_default());
+    // One name in the file's own folder, never a path to somewhere else.
+    [name, &with_extension]
+        .into_iter()
+        .any(|n| Path::new(n).file_name() == Some(n) && std::fs::canonicalize(file.with_file_name(n)).is_ok_and(|p| p == own))
+}
+
 /// Insert the picture files among `files`. `None` when none of them is a picture, so the usual
 /// paste applies.
 fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, String>> {
@@ -437,6 +465,56 @@ mod tests {
         let focus = a.session.sel.focus.clone();
         assert_eq!(a.session.doc.para_at(&focus).map(|p| p.text.contains("wc-ribbon-paste")), Some(false));
         assert_eq!(none.unwrap_err(), system_clipboard::nothing_to_paste(&b));
+    }
+
+    /// Finder's Copy puts the names of the files beside them as text: Paste inserts the pictures.
+    /// Text that is more than their names is pasted, and so is the name of a file that is no picture.
+    #[test]
+    fn copied_picture_files_win_over_their_names() {
+        use craft::platform::clipboard::TEXT;
+        let dir = std::env::temp_dir().join(format!("wc-copied-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (shot, scan, notes) = (dir.join("Screenshot 13.08.png"), dir.join("scan.jpg"), dir.join("notes.txt"));
+        for f in [&shot, &scan, &notes] {
+            std::fs::write(f, png_from_rgba(4, 4, vec![200; 64]).unwrap()).unwrap();
+        }
+        // Another name for the same file, as an accent spelled in another way is on macOS.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shot, dir.join("other.png")).unwrap();
+        let one = std::slice::from_ref(&shot);
+        let both = [shot.clone(), scan.clone()];
+        let mut cases: Vec<(&[PathBuf], &str, usize)> = vec![
+            (one, "Screenshot 13.08.png", 1),
+            (one, "Screenshot 13.08", 1),
+            (&both, "Screenshot 13.08.png\nscan.jpg", 2),
+            (&both, "scan\rScreenshot 13.08\r", 2),
+            (one, "See Screenshot 13.08.png", 0),
+            (one, "Screenshot 13.08.png\nfrom Monday", 0),
+            (&both, "scan.jpg", 0),
+            (&[], "Screenshot 13.08.png", 0),
+        ];
+        #[cfg(unix)]
+        cases.extend([(one, "other.png", 1), (one, "other", 1)]);
+        let (no_picture, mixed) = ([notes.clone()], [shot.clone(), notes.clone()]);
+        cases.extend([(&no_picture[..], "notes.txt", 0), (&mixed[..], "Screenshot 13.08.png\nnotes.txt", 0)]);
+        let results: Vec<_> = cases
+            .iter()
+            .flat_map(|(files, text, want)| [(files, text, want, json!({})), (files, text, want, json!({system_clipboard::PASTE_EVENT_TEXT: text}))])
+            .map(|(files, text, want, params)| {
+                let mut flavors = vec![Flavor::new(TEXT, text.as_bytes().to_vec())];
+                if !files.is_empty() {
+                    flavors.push(uri_list(files));
+                }
+                let mut a = app_holding(&flavors);
+                let r = a.run("edit.paste", params);
+                let body = a.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+                (r.is_ok(), pictures(&mut a), body.contains(&text[..4]), *want, *text)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        for (ok, inserted, as_text, want, text) in results {
+            assert_eq!((ok, inserted, as_text), (true, want, want == 0), "{text:?}");
+        }
     }
 
     /// A pasted picture is selected, with handles (#965); several copied files are all kept and
