@@ -10,7 +10,7 @@ use craft::automation::control::ControlChannel;
 use craft::host::{Files, Host, Wake};
 use craft::platform::appearance::SystemReader;
 use craft::platform::browser_files::BrowserFiles;
-use craft::platform::clipboard::{Clipboard, ClipboardError, EventClipboard, Flavor, LateOffers, TEXT};
+use craft::platform::clipboard::{Clipboard, ClipboardError, EventClipboard, Flavor, HTML, LateOffers, RTF, TEXT};
 use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
 use craft::print::spool::Spool;
 use craft::settings::SharedSettings;
@@ -64,16 +64,16 @@ pub fn start() {
                     // Fonts the user added on an earlier visit (#582); the app notices them arrive.
                     font_store::load_all(ctx.clone());
 
-                    // The clipboard: the browser's paste event feeds it; a late paste (a picture read
-                    // asynchronously) arrives through `late_offers`. The pass clock counts frames, so a late
+                    // The clipboard: the browser's paste event feeds it; a paste's formats, and a late paste (a
+                    // picture read asynchronously), arrive through `late_offers`. The pass clock counts frames, so a late
                     // offer is readable in every pass of its frame.
                     let frame_ctx = ctx.clone();
                     let copy_ctx = ctx.clone();
                     let event_clipboard = EventClipboard::new(move || frame_ctx.cumulative_frame_nr(), move |flavors| copy_out(&copy_ctx, flavors))
                         .with_wake(waker(&ctx));
                     let late_offers = event_clipboard.late_offers();
-                    if let Err(e) = listen_for_pasted_pictures(late_offers) {
-                        log::error!("pasting pictures is unavailable: {e}");
+                    if let Err(e) = listen_for_pastes(late_offers) {
+                        log::error!("pasting pictures and formatted text is unavailable: {e}");
                     }
 
                     // The browser's locale picks the new document's paper, the units and the
@@ -255,15 +255,20 @@ const MAX_PASTED_PICTURES: u32 = 20;
 
 /// Pasting a picture (#45): eframe's paste handler only reads text, so a clipboard holding just
 /// pictures (a screenshot, a browser's Copy Image) is read here and offered to the clipboard as a
-/// late paste; the app inserts it only when the page is the edit target (#1349). A clipboard with
-/// text is left to eframe.
-fn listen_for_pasted_pictures(late: LateOffers) -> Result<(), String> {
+/// late paste; the app inserts it only when the page is the edit target (#1349). Text is pasted by
+/// eframe's event; the formats it came with are offered for that paste to read (#4537).
+fn listen_for_pastes(late: LateOffers) -> Result<(), String> {
     let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let late = Rc::new(late);
     let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
         // The target is always eframe's hidden text input while the page has focus; the app decides (#1349).
         let Some(data) = e.clipboard_data() else { return };
-        if !data.get_data("text").unwrap_or_default().is_empty() {
+        let text = data.get_data("text").unwrap_or_default();
+        if !text.is_empty() {
+            let format = |mime: &str| data.get_data(mime).unwrap_or_default();
+            if let Some(formats) = crate::paste_offer::formats(text, format(HTML), format(RTF)) {
+                late.offer(formats);
+            }
             return;
         }
         let Some(files) = data.files() else { return };
