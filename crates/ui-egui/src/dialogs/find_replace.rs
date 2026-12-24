@@ -90,8 +90,12 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     Settle::Keep
 }
 
+/// The dialog has no Format button yet, so every search it runs says `"format": null`: a
+/// formatting filter set over MCP or the control channel does not silently limit what the user
+/// searches here (#6147).
 fn params(query: &str, with: &str, o: &FindOptions) -> Value {
     json!({
+        "format": null,
         "text": query,
         "with": with,
         "matchCase": o.match_case,
@@ -146,5 +150,26 @@ fn go(app: &mut WordApp, p: Value) -> String {
     match app.run("edit.goto", p) {
         Ok(_) => String::new(),
         Err(e) => e,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wordcraft_engine::Session;
+
+    use super::*;
+    use crate::Services;
+
+    /// A formatting filter set over MCP (#6147) does not limit what the dialog searches: its
+    /// Find Next, Replace and Replace All clear it, as the dialog has no Format button yet.
+    #[test]
+    fn dialog_searches_clear_a_format_filter_set_over_mcp() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("plain words")), Services::default());
+        for command in ["edit.findNext", "edit.replace", "edit.replaceAll"] {
+            app.run("edit.find", json!({"text": "", "format": {"bold": true}})).unwrap();
+            assert!(app.session.find.format.is_some());
+            let _ = app.run(command, params("plain", "x", &FindOptions::default()));
+            assert!(app.session.find.format.is_none(), "{command} keeps the filter");
+        }
     }
 }
