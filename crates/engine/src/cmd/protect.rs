@@ -437,7 +437,8 @@ enum HoleMode {
 }
 
 /// Did a command leave everything outside the editable regions as it was? Compares the text,
-/// run formatting and paragraph formatting outside the ranges `author` may edit, in every story,
+/// run formatting and paragraph formatting outside the ranges `author` may edit, in every story
+/// (filling in forms: and that every field is still there, around its interior),
 /// and the formatting of every table, row and cell that holds any of that protected content, and what
 /// reaches the whole document: page setup, the document defaults and the existing styles
 /// (applying a style may add one), the glossary's building blocks, the document's settings and
@@ -492,6 +493,10 @@ fn sections(doc: &Document) -> Vec<&wordcraft_doc::SectionProps> {
 enum Piece {
     Text(String, CharProps),
     Object(Option<InlineObject>),
+    /// A marker of a content control that stays in the form (filling in forms): the fields
+    /// themselves are protected content, only their interiors are open. The control's own
+    /// state (a ticked box, a placeholder that is gone) is not compared.
+    Field,
     Mark(Box<wordcraft_doc::ParaProps>, CharProps),
     /// Tables nested deeper than the paragraph walk reaches, compared as a whole.
     Deep(String),
@@ -563,12 +568,19 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
                             HoleMode::Controls => match obj {
                                 Some(InlineObject::ControlStart { control }) if paired.contains(&(path.clone(), r.start + i)) => {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
+                                    // A field that is not inside another's interior must stay.
+                                    if !in_hole(&open, &fillable) {
+                                        out.push(Piece::Field);
+                                    }
                                     fillable.push(control.lock.can_edit());
                                     boundary = true;
                                 }
                                 Some(InlineObject::ControlEnd) if paired.contains(&(path.clone(), r.start + i)) => {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
                                     fillable.pop();
+                                    if !in_hole(&open, &fillable) {
+                                        out.push(Piece::Field);
+                                    }
                                     boundary = true;
                                 }
                                 _ => {}

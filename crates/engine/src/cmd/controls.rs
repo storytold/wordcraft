@@ -1185,6 +1185,31 @@ mod editing_tests {
         }
     }
 
+    /// A protected form keeps its fields: a selection that takes the box whole, or up to behind
+    /// its mark, is refused there, and ticking the box still works.
+    #[test]
+    fn a_form_keeps_its_check_boxes_when_a_selection_takes_them() {
+        // The text beside the box is no help to the check of the form: with the box last in its
+        // line, nothing but the box itself goes.
+        for (a, b) in [(6, 12), (6, 15), (9, 12)] {
+            for id in ["text.delete", "edit.cut"] {
+                let mut s = Session::new(wordcraft_doc::Document::from_text("Agree "));
+                run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
+                run(&mut s, "developer.checkBox", json!({"tag": "ok", "checked": true}));
+                run(&mut s, "review.restrict", json!({"mode": "forms"}));
+                select(&mut s, a, b);
+                let (before, depth) = (s.doc.clone(), s.undo_depth());
+                assert!(s.run(id, &json!({})).is_err(), "{id} {a}..{b}");
+                assert_eq!(s.doc, before, "{id} {a}..{b}");
+                assert_eq!(s.undo_depth(), depth, "{id} {a}..{b}");
+            }
+        }
+        let mut s = agree();
+        run(&mut s, "review.restrict", json!({"mode": "forms"}));
+        run(&mut s, "developer.toggleCheckBox", json!({"control": "ok", "value": false}));
+        assert_eq!(boxes(&s), 1);
+    }
+
     #[test]
     fn a_check_box_cut_from_in_front_comes_back_as_a_check_box() {
         for (cut, back) in [("edit.cut", "edit.paste"), ("edit.spike", "edit.insertSpike")] {
