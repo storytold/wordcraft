@@ -192,12 +192,16 @@ fn placeholder_props(s: &mut Session, base: &CharProps) -> CharProps {
     CharProps { style: Some(placeholder_style_id(&s.doc)), link: None, ..base.clone() }
 }
 
-/// `base` without the placeholder style (for real content), whatever its localized id.
+/// `base` without the placeholder style or tracked revisions (for real content), whatever its
+/// localized id.
 fn content_props(doc: &wordcraft_doc::Document, base: &CharProps) -> CharProps {
     let mut p = base.clone();
     if p.style.as_deref().is_some_and(|id| id == PLACEHOLDER_STYLE || id == placeholder_style_id(doc)) {
         p.style = None;
     }
+    p.ins = None;
+    p.del = None;
+    p.fmt_change = None;
     p
 }
 
@@ -1027,6 +1031,42 @@ mod editing_tests {
         run(&mut s, "select.all", json!({}));
         run(&mut s, "text.delete", json!({}));
         assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    }
+
+    #[test]
+    fn toggling_a_check_box_drops_tracked_revisions_from_the_old_mark() {
+        use wordcraft_doc::props::{CharProps, PropChange};
+        use wordcraft_doc::{Revision, RevisionKind};
+        for track_changes in [false, true] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            run(&mut s, "developer.checkBox", json!({"tag": "ok"}));
+            let del_id = s.doc.revisions.len() as u32;
+            s.doc.revisions.push(Revision::new(RevisionKind::Delete, "Ada", "2026-12-01T00:00:00Z"));
+            let ins_id = s.doc.revisions.len() as u32;
+            s.doc.revisions.push(Revision::new(RevisionKind::Insert, "Ada", "2026-12-01T00:00:00Z"));
+            let fmt_id = s.doc.revisions.len() as u32;
+            s.doc.revisions.push(Revision::new(RevisionKind::Format, "Ada", "2026-12-01T00:00:00Z"));
+            let r = s.doc.control_ranges(StoryRef::Body)[0].clone();
+            // Old mark carries a tracked deletion and format change, followed by a tracked insertion.
+            s.doc
+                .format_range(&r.content_start(), &r.end, &|c| {
+                    c.del = Some(del_id);
+                    c.fmt_change = PropChange::boxed(fmt_id, CharProps::default());
+                })
+                .unwrap();
+            let ins_props = CharProps { ins: Some(ins_id), ..Default::default() };
+            s.doc.insert_text(&r.end, "\u{2612}", &ins_props).unwrap();
+            s.doc.settings.track_changes = track_changes;
+            run(&mut s, "developer.toggleCheckBox", json!({"control": "ok"}));
+            let r = s.doc.control_ranges(StoryRef::Body)[0].clone();
+            let props = s.doc.para_at(&r.content_start()).unwrap().props_of_char(r.content_start().off).clone();
+            assert_eq!(props.del, None, "track_changes={track_changes}: new mark must not inherit del");
+            assert_eq!(props.ins, None, "track_changes={track_changes}: new mark must not inherit ins");
+            assert_eq!(props.fmt_change, None, "track_changes={track_changes}: new mark must not inherit fmt_change");
+            run(&mut s, "review.acceptAll", json!({}));
+            assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1, "track_changes={track_changes}: control stays");
+            assert_eq!(text(&s), "\u{2612}", "track_changes={track_changes}: new mark survives Accept All");
+        }
     }
 
     fn replacement_control() -> Session {
