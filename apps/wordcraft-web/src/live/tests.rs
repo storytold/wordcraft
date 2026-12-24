@@ -984,3 +984,24 @@ fn shell_delegated_save_success_reaches_the_shell() {
     let t = &room.tabs[a];
     assert!(t.shell.iter().any(|m| m["type"] == "craft-live:saved" && m["success"] == true), "shell Save success must be terminal");
 }
+
+#[test]
+fn shell_save_upload_settles_once_and_does_not_consume_a_later_save() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    room.tabs[a].live.shell_saves_waiting = 1;
+    room.tabs[a].live.begin_save();
+    room.tabs[a].live.pending_user_saves.insert(5);
+    room.tabs[a].live.outstanding_save_ids.insert(5);
+    room.tabs[a].live.uploaded(5, Ok((200, "{}".into())));
+    room.step();
+    let saved_true = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == true).count();
+    assert_eq!(saved_true(&room.tabs[a]), 1, "upload settled the shell Save");
+    assert_eq!(room.tabs[a].live.shell_saves_waiting, 0);
+    room.tabs[a].live.begin_save();
+    room.control_all(json!({"type": "saved", "modified": false}));
+    room.settle();
+    assert_eq!(saved_true(&room.tabs[a]), 1, "provider saved echo must not settle a later Save");
+    assert_eq!(room.tabs[a].live.saves_outstanding, 1);
+}
