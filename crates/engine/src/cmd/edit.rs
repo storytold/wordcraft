@@ -126,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("edit.find", "Find", "Home › Editing", find)
             .key("Mod+F")
-            .params(r#"{"text"?: string (omit to open Navigation), "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool}"#)
+            .params(r#"{"text"?: string (omit to open Navigation), "fromStart"?: bool (first match in the current story), "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool}"#)
             .pure(),
         CommandSpec::new("edit.advancedFind", "Advanced Find", "Home › Editing › Find", advanced_find)
             .params(r#"{"text"?: string, …options of edit.find, "in"?: "main|selection", "highlight"?: bool}"#)
@@ -835,9 +835,7 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.set_results(search(s, story)?, story, false);
     s.find.results_revision = Some((s.rev(), story));
     s.find.results_selection = None;
-    // Select the first match after the caret.
-    let caret = s.sel.focus.clone();
-    let idx = s.find.results.iter().position(|(a, _)| *a >= caret).unwrap_or(0);
+    let idx = if p::bool(v, "fromStart") == Some(true) { 0 } else { s.find.results.iter().position(|(a, _)| *a >= s.sel.focus).unwrap_or(0) };
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
@@ -956,9 +954,10 @@ const SEARCH_BOOL_PARAMS: &[&str] =
 
 /// Validate search options before mutating retained search state or the document. `null`
 /// parameters or values count as absent, matching `p::props` and `read_opts`.
-fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Result<(), CmdError> {
+fn validate_search_params(s: &Session, v: &Value, replacing: bool) -> Result<(), CmdError> {
     let empty = serde_json::Map::new();
     let params = if v.is_null() { &empty } else { v.as_object().ok_or_else(|| CmdError::Params("parameters must be an object".into()))? };
+    let is_bool = |key: &str| SEARCH_BOOL_PARAMS.contains(&key) || (!replacing && key == "fromStart");
     for (key, value) in params {
         if value.is_null() {
             continue;
@@ -967,18 +966,18 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
             if !value.is_string() {
                 return Err(CmdError::Params(format!("`{key}` must be a string")));
             }
-        } else if SEARCH_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
+        } else if is_bool(key) && !value.is_boolean() {
             return Err(CmdError::Params(format!("`{key}` must be a boolean")));
         }
     }
     // Both replacement commands need a query (given or retained). Keep the established error
     // for a missing query even when the caller supplied a misspelled field instead.
-    if requires_query {
+    if replacing {
         need_query(s, v)?;
     }
     if let Some(key) = params.keys().find(|key| {
         let k = key.as_str();
-        !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k)
+        !SEARCH_STR_PARAMS.contains(&k) && !is_bool(k)
     }) {
         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
     }

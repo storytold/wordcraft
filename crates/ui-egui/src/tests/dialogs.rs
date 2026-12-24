@@ -728,6 +728,40 @@ fn advanced_find_with_same_text_but_different_scope_or_options_does_not_repaint_
 }
 
 #[test]
+fn nav_query_edits_select_the_first_match_until_explicit_navigation() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("A word. Another word. Last word.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+
+    let mut check_edit = |letter: Option<&str>, query: &str| {
+        if let Some(text) = letter {
+            h.event(egui::Event::Text(text.into()));
+        } else {
+            h.key_press(egui::Key::Backspace);
+        }
+        h.run_steps(2);
+        let s = &h.state().session;
+        assert_eq!(s.selected_text(), query);
+        assert_eq!(s.sel.ordered(), s.find.results[0], "query {query}");
+    };
+    check_edit(Some("w"), "w");
+    check_edit(Some("o"), "wo");
+    check_edit(Some("r"), "wor");
+    check_edit(Some("d"), "word");
+    check_edit(None, "wor");
+    check_edit(Some("d"), "word");
+
+    for (command, index) in [("edit.findNext", 1), ("edit.findPrevious", 0)] {
+        h.state_mut().run(command, json!({})).unwrap();
+        let s = &h.state().session;
+        assert_eq!(s.sel.ordered(), s.find.results[index], "{command}");
+    }
+}
+
+#[test]
 fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
     for command in ["edit.findNext", "edit.findPrevious"] {
         let mut app =
