@@ -253,6 +253,19 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
     matches!(result, Ok(Written::Written))
 }
 
+/// The text a paste event brings to a text field, with the vertical tab that stands for a manual
+/// line break turned into `\n` (#3383). The document page reads the clipboard itself and keeps the
+/// difference, so this is the one place the fields' text is made: call it on the frame's raw input.
+pub fn text_field_paste(raw: &mut egui::RawInput) {
+    for e in &mut raw.events {
+        if let egui::Event::Paste(text) = e
+            && text.contains('\u{B}')
+        {
+            *text = text.replace('\u{B}', "\n");
+        }
+    }
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
@@ -1047,6 +1060,16 @@ mod tests {
         put_result(&mut a, &ctx, &r);
         assert!(has_mathml(), "the equation alone has a MathML flavour");
         assert_eq!(flavor(TEXT).as_deref(), Some("y=2x_s"));
+    }
+
+    /// A paste into a text field reads a manual line break as a line feed; typed text is left as
+    /// it is (#3383).
+    #[test]
+    fn a_text_field_paste_turns_a_vertical_tab_into_a_line_feed() {
+        let events = vec![egui::Event::Paste("a\u{B}b\nc".into()), egui::Event::Text("x\u{B}".into())];
+        let mut raw = egui::RawInput { events, ..Default::default() };
+        text_field_paste(&mut raw);
+        assert_eq!(raw.events, [egui::Event::Paste("a\nb\nc".into()), egui::Event::Text("x\u{B}".into())]);
     }
 
     fn app_with_copied_picture() -> WordApp {

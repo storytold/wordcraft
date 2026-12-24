@@ -372,7 +372,7 @@ fn current(s: &Session) -> Result<MathEdit, CmdError> {
 /// inserts literal runs, while built-up form applies AutoCorrect and build-up before spaces and
 /// relational characters.
 fn type_text(s: &mut Session, v: &Value) -> CmdResult {
-    let text = p::req_str(v, "text")?.to_string();
+    let text = p::line_feeds(p::req_str(v, "text")?);
     let m = current(s)?;
     if text.is_empty() {
         // No normalization, no linear-cache rewrite, no revision: an empty commit is a no-op.
