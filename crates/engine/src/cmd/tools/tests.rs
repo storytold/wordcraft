@@ -2487,6 +2487,22 @@ fn macros_record_and_run() {
 }
 
 #[test]
+fn macro_failure_reports_completed_commands_and_stops() {
+    let mut s = Session::new(Document::new());
+    let steps = json!([
+        {"command": "text.insert", "params": {"text": "first"}},
+        {"command": "tools.macros", "params": {"run": "m"}},
+        {"command": "text.insert", "params": {"text": " second"}},
+        {"command": "missing.command"},
+        {"command": "text.insert", "params": {"text": " third"}}
+    ]);
+    s.run("tools.macros", &json!({"define": {"name": "m", "steps": steps}})).unwrap();
+    let error = s.run("tools.macros", &json!({"run": "m"})).unwrap_err().to_string();
+    assert!(error.contains("2 completed") && error.contains("step 4") && error.contains("missing.command"), "{error}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "first second");
+}
+
+#[test]
 fn autocorrect_on_space() {
     let mut s = Session::new(Document::new());
     for t in ["teh", " ", "Teh", " ", "(c)", " "] {

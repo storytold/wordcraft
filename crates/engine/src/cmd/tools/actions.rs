@@ -164,11 +164,14 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
-        for (id, params) in steps.iter().take(10_000) {
+        let mut completed = 0;
+        for (index, (id, params)) in steps.iter().take(10_000).enumerate() {
             if id == "tools.macros" {
                 continue;
             }
-            s.run(id, params)?;
+            s.run(id, params)
+                .map_err(|error| CmdError::Failed(format!("Macro `{n}` stopped at step {} ({completed} completed): {error}", index + 1)))?;
+            completed += 1;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));
     }
