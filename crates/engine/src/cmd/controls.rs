@@ -192,10 +192,15 @@ fn placeholder_props(s: &mut Session, base: &CharProps) -> CharProps {
     CharProps { style: Some(placeholder_style_id(&s.doc)), link: None, ..base.clone() }
 }
 
-/// `base` without the placeholder style (for real content), whatever its localized id.
+/// Whether `props` has the placeholder style, whatever its localized id.
+pub(super) fn is_placeholder(doc: &wordcraft_doc::Document, props: &CharProps) -> bool {
+    props.style.as_deref().is_some_and(|id| id == PLACEHOLDER_STYLE || id == placeholder_style_id(doc))
+}
+
+/// `base` without the placeholder style (for real content).
 fn content_props(doc: &wordcraft_doc::Document, base: &CharProps) -> CharProps {
     let mut p = base.clone();
-    if p.style.as_deref().is_some_and(|id| id == PLACEHOLDER_STYLE || id == placeholder_style_id(doc)) {
+    if is_placeholder(doc, &p) {
         p.style = None;
     }
     p

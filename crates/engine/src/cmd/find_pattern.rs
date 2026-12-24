@@ -533,12 +533,27 @@ fn as_inserted(s: &str) -> String {
 /// Fill in Replace with text for one match: `found` is the matched text, `group(n)` a group's.
 /// A typed quote is curled by what goes in before it: the replacement so far, else `before`.
 pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<String>, clip: &str, quotes: Quotes) -> String {
+    expand_with_groups(pieces, found, group, clip, quotes).0
+}
+
+/// [`expand`], and where each group's text starts in it, with the group's number.
+pub(super) fn expand_with_groups(
+    pieces: &[Piece],
+    found: &str,
+    group: &dyn Fn(usize) -> Option<String>,
+    clip: &str,
+    quotes: Quotes,
+) -> (String, Vec<(usize, usize)>) {
     let mut out = String::new();
+    let mut groups = Vec::new();
     for p in pieces {
         match p {
             Piece::Lit(t) => out.push_str(t),
             Piece::Found => out.push_str(&as_inserted(found)),
-            Piece::Group(n) => out.push_str(&as_inserted(&group(*n).unwrap_or_default())),
+            Piece::Group(n) => {
+                groups.push((out.len(), *n));
+                out.push_str(&as_inserted(&group(*n).unwrap_or_default()));
+            }
             Piece::Clip => out.push_str(&clip.replace("\r\n", "\r").replace('\n', "\r")),
             Piece::Named(_) => {}
             Piece::Quote(q) => {
@@ -553,7 +568,7 @@ pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<Str
             }
         }
     }
-    out
+    (out, groups)
 }
 
 /// Whether Replace with has a quote typed as itself, which smart quotes curl.
