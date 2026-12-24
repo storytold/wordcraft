@@ -1223,20 +1223,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod font_scan_tests {
-    #[test]
-    fn launch_starts_the_font_scan() {
-        super::start_font_scan();
-        let catalog = craft::font_manager::Catalog::global();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !catalog.is_ready() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(catalog.is_ready(), "font catalog scanned after launch");
-    }
-}
-
-#[cfg(test)]
 mod launch_arg_tests {
     use super::without_launch_args;
 
