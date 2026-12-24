@@ -550,6 +550,7 @@ mod tests {
     /// is refused and replaced by the catalog's icon of the same name.
     #[test]
     fn no_app_icon_is_shadowed_by_the_catalog() {
+        register();
         let catalog = craft::ui::primitives::icon_names();
         let names: Vec<&str> = WORDCRAFT_ICONS.icons.iter().map(|(name, _)| *name).collect();
         let shadowed: Vec<&&str> = names.iter().filter(|name| catalog.binary_search(name).is_ok()).collect();
