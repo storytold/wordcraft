@@ -100,8 +100,21 @@ impl WordApp {
             // PLAN: assumed shell-w8's `begin_closing(scope, documents, then, params) -> Result<Value, String>` opens the prompt.
             return self.begin_closing(CloseScope::Close, vec![self.session.document_id()], id.to_string(), params);
         }
-        // All ordinary Paste controls use the same system clipboard formats.
         let mut params = params;
+        // The engine works in document points. Measure the viewport inside the rulers using
+        // the scale of the page as drawn, including fit modes.
+        if matches!(id, "caret.pageUp" | "caret.pageDown")
+            && let Some(map) = params.as_object_mut()
+            && let Some(view) = self.canvas.view_rect()
+            && let Some(page) = self.canvas.shown.pages.first()
+            && page.scale > 0.0
+        {
+            let height = f64::from(view.height()) / page.scale;
+            if height.is_finite() && height > 0.0 {
+                map.entry("viewportHeight").or_insert_with(|| json!(height));
+            }
+        }
+        // All ordinary Paste controls use the same system clipboard formats.
         let bitmap_if_empty = match system_clipboard::fill(self, id, &mut params) {
             system_clipboard::PasteFill::Continue => false,
             system_clipboard::PasteFill::BitmapIfEmpty => true,
