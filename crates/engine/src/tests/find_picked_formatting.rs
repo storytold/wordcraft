@@ -57,7 +57,13 @@ fn text_typed_over_a_found_match_has_its_formatting() {
 /// Picked at the caret, or carried over by Backspace: it waits on where Replace All leaves the caret.
 #[test]
 fn replace_all_keeps_waiting_formatting_only_if_the_caret_stays() {
-    for (tracked, find, stays) in [(false, "one", true), (true, "head", true), (true, "one", false)] {
+    for (tracked, find, with, stays) in [
+        (false, "one", "1", true),
+        (true, "head", "1", true),
+        (true, "one", "1", false),
+        // The new text ends at the caret's old offset, and the caret has moved there all the same.
+        (true, "caret", "other", false),
+    ] {
         for carried in [false, true] {
             let mut s = bold_picked(tracked);
             if carried {
@@ -66,7 +72,7 @@ fn replace_all_keeps_waiting_formatting_only_if_the_caret_stays() {
             }
             let before = (s.pending.clone(), s.pending_at.clone());
             assert_eq!((before.0.is_some(), before.1.is_some()), (true, carried));
-            run(&mut s, "edit.replaceAll", json!({"text": find, "with": "1"}));
+            run(&mut s, "edit.replaceAll", json!({"text": find, "with": with}));
             let after = (s.pending.clone(), s.pending_at.clone());
             assert_eq!(after, if stays { before } else { (None, None) }, "{find}, tracked: {tracked}, carried: {carried}");
         }

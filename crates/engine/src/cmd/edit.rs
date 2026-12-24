@@ -1023,11 +1023,12 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
             orig_story_sel = Some(s.sel.clone());
         }
     }
-    if s.doc.settings.track_changes {
-        s.sel = orig_story_sel.unwrap_or_else(|| saved_sel.clone());
-    }
-    if s.sel == saved_sel {
+    // It waits on unless the caret has gone to a replacement, even one that ends at its old offset.
+    if orig_story_sel.is_none() {
         (s.pending, s.pending_at) = waiting;
+    }
+    if s.doc.settings.track_changes {
+        s.sel = orig_story_sel.unwrap_or(saved_sel);
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
