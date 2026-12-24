@@ -846,6 +846,7 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                 r.redo_order.pop_back();
             }
         }
+        let before_redo = (!undo).then(|| (s.doc.clone(), s.sel.clone()));
         let step = if undo { r.replica.undo() } else { r.replica.redo() };
         match step {
             Ok(Some(update)) => {
@@ -878,9 +879,12 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                     if undo {
                         s.retire_checkpoint_after_shared_undo(1);
                     } else {
-                        // Restore a content checkpoint so the next Undo asks the shared replica
-                        // instead of picking an older local formatting-only step.
-                        s.push_undo("Redo", s.doc.clone(), s.sel.clone());
+                        // Restore a content checkpoint (the pre-redo document, which differs from
+                        // the current one) so the next Undo reaches the shared replica instead of
+                        // an older formatting-only step, even after the caret moves.
+                        if let Some((doc, sel)) = &before_redo {
+                            s.push_undo("Redo", doc.clone(), sel.clone());
+                        }
                     }
                 } else if undo {
                     s.retire_checkpoint_after_shared_undo(1);
