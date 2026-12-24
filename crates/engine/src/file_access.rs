@@ -77,7 +77,7 @@ fn settings_folders(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     } else if cfg!(windows) {
         folder("LOCALAPPDATA")
     } else {
-        folder("XDG_CONFIG_HOME").or_else(|| folder("HOME").map(|h| h.join(".config")))
+        folder("XDG_CONFIG_HOME").filter(|dir| dir.is_absolute()).or_else(|| folder("HOME").map(|h| h.join(".config")))
     };
     [wordcraft_control_key::settings_dir(), suite.map(|s| s.join("ArtCraft")), folder("CRAFT_MCP_DIR")].into_iter().flatten().collect()
 }
@@ -116,6 +116,11 @@ impl AutomationRoots {
 
     /// May the file or folder at `path` be read (or written)? `Err` says why not.
     pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
+        self.check_for(path, access, false)
+    }
+
+    /// [`check`](Self::check); with `own_store` also in a folder no root opens ([`check_own_store`]).
+    fn check_for(&self, path: &str, access: Access, own_store: bool) -> Result<(), String> {
         let root = match access {
             Access::Read => self.read.as_ref(),
             Access::Write => self.write.as_ref(),
@@ -137,7 +142,7 @@ impl AutomationRoots {
         if inside(&target, folder) && entry_inside()? {
             // The entry too: a link in the settings folder is part of the settings, wherever it leads.
             let places = [Some(target), resolve_entry(path).ok()];
-            if places.iter().flatten().any(|place| self.is_closed(place, folder)) {
+            if !own_store && places.iter().flatten().any(|place| self.is_closed(place, folder)) {
                 return Err(format!("automation path rejected: WordCraft's settings are not open to agents: {path}"));
             }
             return Ok(());
@@ -242,6 +247,13 @@ pub fn check_read(path: &str) -> Result<(), String> {
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))
+}
+
+/// May a command change the app's own store at `path`, its font folder or default custom dictionary? It must lie inside
+/// the roots as any file, but may lie in the settings folder (#10028): the app picks the place and writes the file, and
+/// an agent gives a font or a word, never a path. A path an agent names goes through [`check_write`].
+pub(crate) fn check_own_store(path: &str, access: Access) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_for(path, access, true))
 }
 
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
@@ -495,6 +507,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// The app's own stores in the settings folder still take a font and a word inside the root, and nothing else does.
+    #[test]
+    fn the_apps_own_stores_in_the_settings_take_a_commands_change() {
+        let _guard = crate::custom_dict::DICT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, _) = folders("stores");
+        let settings = base.join("WordCraft");
+        std::fs::create_dir_all(settings.join("fonts")).unwrap();
+        std::fs::write(settings.join("config.toml"), "mine").unwrap();
+        let roots = |root: &Path| AutomationRoots::with_closed(Some(root), Some(root), vec![settings.clone()]).unwrap();
+        let fonts = s(settings.join("fonts"));
+        confine(roots(&base).as_ref(), || {
+            assert_eq!(check_own_store(&fonts, Access::Write), Ok(()));
+            assert!(check_write(&fonts).is_err(), "a path an agent names is refused there");
+        });
+        confine(roots(&base.join("in")).as_ref(), || assert!(check_own_store(&fonts, Access::Write).is_err(), "outside the root"));
+
+        let word = |dictionary: &str, default: &str| {
+            let mut session = crate::Session::new(wordcraft_doc::Document::new());
+            session.user_dict_path = Some(settings.join(dictionary));
+            session.default_user_dict_path = Some(settings.join(default));
+            confine(roots(&base).as_ref(), || session.run("review.addToDictionary", &serde_json::json!({"word": "zxqownstore"}))).unwrap();
+            std::fs::read_to_string(settings.join(dictionary)).unwrap_or_default()
+        };
+        assert!(word("custom-dictionary.txt", "custom-dictionary.txt").contains("zxqownstore"));
+        assert_eq!(word("config.toml", "custom-dictionary.txt"), "mine", "a dictionary that is not the app's own is refused there");
+        wordcraft_proof::remove_word("zxqownstore");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn the_settings_folders_are_the_apps_and_the_suites() {
         let env = |name: &str| match name {
@@ -505,6 +546,9 @@ mod tests {
         let found = settings_folders(env);
         assert!(found.contains(&PathBuf::from("/launcher")), "{found:?}");
         assert!(found.iter().any(|f| f.starts_with("/home/a") && f.ends_with("ArtCraft")), "{found:?}");
+        // A relative folder there is ignored, as the launcher ignores it.
+        let relative = |name: &str| if name == "XDG_CONFIG_HOME" { Some("cfg".into()) } else { env(name) };
+        assert_eq!(settings_folders(relative), found);
         assert!(wordcraft_control_key::settings_dir().is_none_or(|d| found.contains(&d)));
     }
 

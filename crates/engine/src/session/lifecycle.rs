@@ -1,3 +1,5 @@
+use crate::file_access::{Access, check_own_store, check_read, check_write, unconfined};
+
 use super::doc_state::MAX_UI_REQUESTS;
 use super::prefs::Prefs;
 use super::view::ViewState;
@@ -20,10 +22,21 @@ impl Session {
     pub(crate) fn persist_user_dictionary(&self, removed: &[String]) {
         let Some(path) = self.user_dict_path.as_deref() else { return };
         let name = path.to_string_lossy();
-        if let Err(e) = crate::file_access::check_read(&name)
-            .and_then(|()| crate::file_access::check_write(&name))
-            .and_then(|()| crate::custom_dict::save_custom_dictionary(path, removed))
-        {
+        // The default file is the app's own, in its settings folder; another one was chosen, perhaps by an agent.
+        let own = self.default_user_dict_path.as_deref() == Some(path);
+        let check = |access| {
+            if own {
+                check_own_store(&name, access)
+            } else if access == Access::Read {
+                check_read(&name)
+            } else {
+                check_write(&name)
+            }
+        };
+        // The save checks its path again, as one an agent named; the app's own file has passed its check here.
+        let save = || crate::custom_dict::save_custom_dictionary(path, removed);
+        let save = || if own { unconfined(save) } else { save() };
+        if let Err(e) = check(Access::Read).and_then(|()| check(Access::Write)).and_then(|()| save()) {
             log::warn!("custom dictionary: save failed: {e}");
         }
     }
