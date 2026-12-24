@@ -80,6 +80,15 @@ fn assert_withheld(report: &Report) {
     assert_rule_skipped(report);
 }
 
+fn assert_clean_withheld(report: &Report, expected_reason: &str) {
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(report.findings.is_empty(), "expected no independent findings on clean control: {report:?}");
+    assert!(!report.checks_run.contains(&RULE), "{report:?}");
+    let rule_notes: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|note| note.starts_with(RULE)).collect();
+    assert_eq!(rule_notes.len(), 1, "expected exactly one rule-specific skip note: {report:?}");
+    assert!(rule_notes[0].contains(expected_reason), "expected reason containing {expected_reason:?}, got {:?} in {report:?}", rule_notes[0]);
+}
+
 fn assert_rule_skipped(report: &Report) {
     assert!(!report.findings.iter().any(|finding| finding.rule == RULE), "{report:?}");
     assert!(!report.checks_run.contains(&RULE), "{report:?}");
@@ -704,18 +713,17 @@ fn f5_mutually_exclusive_alternate_content_bullets_do_not_sum() {
     assert!(control.findings.is_empty(), "{control:?}");
     assert!(control.checks_run.contains(&RULE), "{control:?}");
 
-    // Mutually exclusive copies in mc:Choice and mc:Fallback each supply only one bullet.
-    let mut alt_doc = s1_fixture();
-    alt_doc.set(
-        "word/numbering.xml",
-        format!(
-            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}</mc:Choice><mc:Fallback>{b0}</mc:Fallback></mc:AlternateContent>{suffix}"#
-        ),
+    // Mutually exclusive copies in mc:Choice and mc:Fallback are undecided under the conservative
+    // View (E1/E2) and withhold for both flag values.
+    let alt_numbering = format!(
+        r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}</mc:Choice><mc:Fallback>{b0}</mc:Fallback></mc:AlternateContent>{suffix}"#
     );
-    let report = validate_bytes(&alt_doc.build());
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-    assert!(report.findings.is_empty(), "{report:?}");
-    assert!(report.checks_run.contains(&RULE), "{report:?}");
+    for flag in [true, false] {
+        let mut alt_doc = s1_fixture();
+        set_s1_flag(&mut alt_doc, flag);
+        alt_doc.set("word/numbering.xml", alt_numbering.clone());
+        assert_clean_withheld(&validate_bytes(&alt_doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+    }
 }
 
 #[test]
@@ -832,7 +840,7 @@ fn n1_shadowed_duplicate_choice_preserves_established_pair() {
             let mut doc = s1_fixture();
             set_s1_flag(&mut doc, flag);
             doc.set("word/numbering.xml", numbering.clone());
-            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
         }
     }
 
@@ -845,7 +853,7 @@ fn n1_shadowed_duplicate_choice_preserves_established_pair() {
         let mut doc = s1_fixture();
         set_s1_flag(&mut doc, flag);
         doc.set("word/numbering.xml", rebound_second.clone());
-        assert_withheld(&validate_bytes(&doc.build()));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
     }
 }
 
@@ -887,7 +895,7 @@ fn n1_complementary_sibling_and_nested_alternate_blocks_establish_pair() {
             let mut doc = s1_fixture();
             set_s1_flag(&mut doc, flag);
             doc.set("word/numbering.xml", numbering.clone());
-            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
         }
     }
 
@@ -909,7 +917,7 @@ fn n1_complementary_sibling_and_nested_alternate_blocks_establish_pair() {
         let mut doc = s1_fixture();
         set_s1_flag(&mut doc, flag);
         doc.set("word/numbering.xml", independent_siblings.clone());
-        assert_withheld(&validate_bytes(&doc.build()));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
     }
 }
 
@@ -991,7 +999,8 @@ fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_ne
 fn n3_whitespace_character_data_inside_alternate_content_preserves_pair() {
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
 
-    // Whitespace-only direct content in any XML serialization preserves the established pair.
+    // Whitespace-only direct content in any XML serialization withholds under the conservative
+    // View (E1/E2) for both flag values.
     for ws in [" ", "&#32;", "&#x20;", "<![CDATA[ ]]>", "<![CDATA[\t\r\n]]>"] {
         let numbering = format!(
             r#"{prefix}<mc:AlternateContent>{ws}<mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
@@ -1000,8 +1009,42 @@ fn n3_whitespace_character_data_inside_alternate_content_preserves_pair() {
             let mut doc = s1_fixture();
             set_s1_flag(&mut doc, flag);
             doc.set("word/numbering.xml", numbering.clone());
-            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
         }
+    }
+
+    // N3b positive control: direct Boolean equivalence across text, CDATA, numeric references,
+    // and comments/PIs through the single character adapter.
+    for true_spelling in [
+        "<vt:bool>true</vt:bool>",
+        "<vt:bool><![CDATA[true]]></vt:bool>",
+        "<vt:bool>&#x74;rue</vt:bool>",
+        "<vt:bool>&#116;rue</vt:bool>",
+        "<vt:bool>tr<!-- -->ue</vt:bool>",
+        "<vt:bool>tr<?pi?>ue</vt:bool>",
+        "<vt:bool>1</vt:bool>",
+        "<vt:bool>&#x31;</vt:bool>",
+        "<vt:bool><![CDATA[ 1 ]]></vt:bool>",
+    ] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", true_spelling);
+        assert_s1_observed_error(&validate_bytes(&doc.build()));
+    }
+    for false_spelling in [
+        "<vt:bool>false</vt:bool>",
+        "<vt:bool><![CDATA[false]]></vt:bool>",
+        "<vt:bool>&#x66;alse</vt:bool>",
+        "<vt:bool>fa<!-- -->lse</vt:bool>",
+        "<vt:bool>fa<?pi?>lse</vt:bool>",
+        "<vt:bool>0</vt:bool>",
+        "<vt:bool>&#48;</vt:bool>",
+        "<vt:bool><![CDATA[\t0\n]]></vt:bool>",
+    ] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", false_spelling);
+        let report = validate_bytes(&doc.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "{false_spelling}: {report:?}");
     }
 }
 
@@ -1096,7 +1139,7 @@ fn reverse_direction_controls_remain_unchanged() {
         }
     }
 
-    // Coexisting definitions: one outside + one in each arm, and two in each arm.
+    // Coexisting definitions: one outside + one in each arm, and two in each arm (E2).
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
     for numbering in [
         format!(
@@ -1110,7 +1153,1087 @@ fn reverse_direction_controls_remain_unchanged() {
             let mut doc = s1_fixture();
             set_s1_flag(&mut doc, flag);
             doc.set("word/numbering.xml", numbering.clone());
-            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
         }
     }
+}
+
+#[test]
+fn u1_n2_separate_replay_and_controls() {
+    let bind_mc_w14 = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+    };
+
+    let other_with_inner_alt = concat!(
+        r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other">"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="w14"><vt:bool>true</vt:bool></mc:Choice><mc:Fallback><vt:bool>false</vt:bool></mc:Fallback></mc:AlternateContent>"#,
+        r#"</property>"#,
+    );
+    let whole_other_in_alt = concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>true</vt:bool></property></mc:Choice>"#,
+        r#"<mc:Fallback><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>false</vt:bool></property></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    );
+
+    // U-1 / D3 pending-MF-5 replay: all four N2a/N2b reports withhold cleanly (E:66-68).
+    for extra in [other_with_inner_alt, whole_other_in_alt] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            bind_mc_w14(&mut doc);
+            replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{extra}</Properties>"));
+            assert_clean_withheld(&validate_bytes(&doc.build()), "unsupported Markup Compatibility context");
+        }
+    }
+
+    // T:954-961 control (N2c): neither property named _MarkAsFinal -> credited negative in both shapes.
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+    for extra in [other_with_inner_alt, whole_other_in_alt] {
+        let mut doc = s1_fixture();
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, extra);
+        assert_s1_credited_negative_without_rule_skip(&validate_bytes(&doc.build()));
+    }
+
+    // T:963-976 control (N2d): competing second _MarkAsFinal in one arm -> W/W.
+    let competing_second_flag = concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="_MarkAsFinal"><vt:bool>false</vt:bool></property></mc:Choice>"#,
+        r#"<mc:Fallback><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>false</vt:bool></property></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{competing_second_flag}</Properties>"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <property> under <mc:Choice> was not decided");
+    }
+
+    // T:978-988 control: AlternateContent directly inside _MarkAsFinal -> W.
+    let mut alt_in_selected = s1_fixture();
+    bind_mc_w14(&mut alt_in_selected);
+    replace_part_text(
+        &mut alt_in_selected,
+        "docProps/custom.xml",
+        "<vt:bool>true</vt:bool>",
+        r#"<mc:AlternateContent><mc:Choice Requires="w14"><vt:bool>true</vt:bool></mc:Choice><mc:Fallback><vt:bool>false</vt:bool></mc:Fallback></mc:AlternateContent>"#,
+    );
+    assert_clean_withheld(&validate_bytes(&alt_in_selected.build()), "unsupported Markup Compatibility context");
+}
+
+#[test]
+fn n5_ignorable_box_inside_fallback_withholds_for_both_flag_values() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let prefix_with_x = prefix.replacen("mc:Ignorable=\"w14 w15\"", "xmlns:x=\"urn:example-x\" mc:Ignorable=\"w14 w15 x\"", 1);
+    let numbering = format!(
+        concat!(
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="x">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="x"/><mc:Fallback>{b0}<x:box>{b1}</x:box></mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix_with_x,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", numbering.clone());
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+    }
+}
+
+#[test]
+fn n6_process_content_wrapper_flag_withholds_with_and_without_direct_flag() {
+    let bind_process_content = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:x="urn:example-x" "#,
+                r#"mc:Ignorable="x" mc:ProcessContent="x:wrap""#,
+            ),
+        );
+    };
+    let wrapped_flag = |val: &str| {
+        format!(
+            concat!(
+                r#"<mc:AlternateContent><mc:Choice Requires="x"/>"#,
+                r#"<mc:Fallback><x:wrap><property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="3" name="_MarkAsFinal"><vt:bool>{val}</vt:bool></property></x:wrap></mc:Fallback>"#,
+                r#"</mc:AlternateContent>"#,
+            ),
+            val = val,
+        )
+    };
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+
+    // N6a: direct flag (true/false) + second flag in Fallback wrapper named by mc:ProcessContent.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        bind_process_content(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{}</Properties>", wrapped_flag("false")));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
+    }
+
+    // N6b: N6a without the direct flag (both true and false inside the wrapper).
+    for val in ["true", "false"] {
+        let mut doc = s1_fixture();
+        bind_process_content(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &wrapped_flag(val));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
+    }
+}
+
+#[test]
+fn n7_malformed_alternate_content_variants_withhold_for_both_flag_values() {
+    let bind_mc = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+            ),
+        );
+    };
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+
+    for val in ["true", "false"] {
+        let prop =
+            format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal"><vt:bool>{val}</vt:bool></property>"#);
+        let custom_variants = [
+            // No Choice at all.
+            format!(r#"<mc:AlternateContent><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#),
+            // Missing Requires.
+            format!(r#"<mc:AlternateContent><mc:Choice>{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#),
+            // Empty Requires.
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="">{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#),
+            // Unbound Requires prefix.
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="unbound">{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#
+            ),
+            // Invalid NCName Requires.
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="1bad">{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#),
+            // Reserved xmlns prefix in Requires.
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="xmlns">{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#),
+        ];
+        for block in custom_variants {
+            let mut doc = s1_fixture();
+            bind_mc(&mut doc);
+            replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &block);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <property> under <mc:");
+        }
+    }
+
+    // Same malformed block shapes in numbering with both flag values.
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let numbering_variants = [
+        format!(r#"{prefix}<mc:AlternateContent><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#),
+        format!(r#"{prefix}<mc:AlternateContent><mc:Choice>{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#),
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="unbound">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="1bad">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+    ];
+    for numbering in numbering_variants {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:");
+        }
+    }
+}
+
+#[test]
+fn n8_long_uri_required_many_times_withholds_across_series() {
+    use std::fmt::Write;
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let long_uri = format!("http://example.invalid/{}", "a".repeat(8_192));
+    let prefix_with_long = prefix.replacen("mc:Ignorable=", &format!(r#"xmlns:p="{long_uri}" mc:Ignorable="#), 1);
+
+    for arms in [1_024usize, 2_048, 4_096] {
+        let mut numbering = String::with_capacity(prefix_with_long.len() + arms * 40 + b0.len() * 2 + b1.len() * 2 + suffix.len() + 128);
+        numbering.push_str(&prefix_with_long);
+        numbering.push_str("<mc:AlternateContent>");
+        let _ = write!(numbering, r#"<mc:Choice Requires="p">{b0}{b1}</mc:Choice>"#);
+        for _ in 1..arms {
+            numbering.push_str(r#"<mc:Choice Requires="p"/>"#);
+        }
+        let _ = write!(numbering, "<mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>");
+        numbering.push_str(&suffix);
+
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+        }
+    }
+}
+
+#[test]
+fn n9_preceding_shadow_arm_namespaces_do_not_change_outcome() {
+    use std::fmt::Write;
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let mut ns_decls = String::new();
+    for i in 0..12 {
+        let _ = write!(ns_decls, r#" xmlns:c{i}="urn:example-cap-{i}""#);
+    }
+    let prefix_with_caps = prefix.replacen("mc:Ignorable=", &format!("{ns_decls} mc:Ignorable="), 1);
+    let shadow_block = concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"/>"#,
+        r#"<mc:Choice Requires="w14 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11"/>"#,
+        r#"<mc:Fallback/>"#,
+        r#"</mc:AlternateContent>"#,
+    );
+    let numbering = format!(
+        concat!(
+            r#"{prefix}{shadow}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix_with_caps,
+        shadow = shadow_block,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", numbering.clone());
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+    }
+}
+
+#[test]
+fn e2_whole_property_agreement_complementary_siblings_and_first_plus_other() {
+    let bind_mc_w14 = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+    };
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+
+    // 1. Whole-property agreement (including N3 whitespace spellings around Choice) -> W/W.
+    for val in ["true", "false"] {
+        let prop =
+            format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal"><vt:bool>{val}</vt:bool></property>"#);
+        for ws in ["", " ", "&#32;", "<![CDATA[ ]]>"] {
+            let block = format!(
+                r#"<mc:AlternateContent>{ws}<mc:Choice Requires="w14">{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#
+            );
+            let mut doc = s1_fixture();
+            bind_mc_w14(&mut doc);
+            replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &block);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <property> under <mc:Choice> was not decided");
+        }
+
+        // 2. Complementary property siblings supplying one flag -> W/W.
+        let siblings = format!(
+            concat!(
+                r#"<mc:AlternateContent><mc:Choice Requires="w14">{prop}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+                r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#,
+            ),
+            prop = prop,
+        );
+        let mut doc = s1_fixture();
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &siblings);
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <property> under <mc:Choice> was not decided");
+    }
+
+    // 3. First-plus-Other negative (no _MarkAsFinal anywhere) -> credited negative.
+    let first_plus_other = concat!(
+        r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="First"><vt:bool>true</vt:bool></property>"#,
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>true</vt:bool></property></mc:Choice>"#,
+        r#"<mc:Fallback><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>false</vt:bool></property></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    );
+    let mut doc = s1_fixture();
+    bind_mc_w14(&mut doc);
+    replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, first_plus_other);
+    assert_s1_credited_negative_without_rule_skip(&validate_bytes(&doc.build()));
+}
+
+#[test]
+fn addendum_1_approved_losses_withhold_conservatively() {
+    let bind_mc_w14 = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+    };
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+
+    // (i) Asymmetric whole-flag negatives (in one arm, absent in the other, both orders) -> W/W.
+    for val in ["true", "false"] {
+        let prop =
+            format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal"><vt:bool>{val}</vt:bool></property>"#);
+        for block in [
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="w14">{prop}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#),
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#),
+        ] {
+            let mut doc = s1_fixture();
+            bind_mc_w14(&mut doc);
+            replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &block);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <property> under <mc:");
+        }
+    }
+
+    // (ii) Extra root directives mc:PreserveElements / mc:PreserveAttributes on numbering and custom roots -> W/W.
+    for directive in [r#"mc:PreserveElements="w14:*""#, r#"mc:PreserveAttributes="w14:*""#] {
+        for flag in [true, false] {
+            let mut num_doc = s1_fixture();
+            set_s1_flag(&mut num_doc, flag);
+            replace_part_text(&mut num_doc, "word/numbering.xml", r#"mc:Ignorable="w14 w15""#, &format!(r#"mc:Ignorable="w14 w15" {directive}"#));
+            assert_clean_withheld(&validate_bytes(&num_doc.build()), "unsettled Markup Compatibility context");
+
+            let mut custom_doc = s1_fixture();
+            set_s1_flag(&mut custom_doc, flag);
+            bind_mc_w14(&mut custom_doc);
+            replace_part_text(
+                &mut custom_doc,
+                "docProps/custom.xml",
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+                &format!(r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" {directive}"#),
+            );
+            assert_clean_withheld(&validate_bytes(&custom_doc.build()), "unsettled Markup Compatibility context");
+        }
+    }
+
+    // (iii) MCE attribute on a selected non-Boolean value -> Withheld (plain non-Boolean stays Pass).
+    let mut mce_non_bool = s1_fixture();
+    bind_mc_w14(&mut mce_non_bool);
+    replace_part_text(&mut mce_non_bool, "docProps/custom.xml", "<vt:bool>true</vt:bool>", r#"<vt:lpwstr mc:Ignorable="w14">true</vt:lpwstr>"#);
+    assert_clean_withheld(&validate_bytes(&mce_non_bool.build()), "unsupported Markup Compatibility context");
+}
+
+#[test]
+fn e3_d5_case_variant_and_type_boundaries() {
+    // Case-variant with readable Boolean false -> credited negative.
+    for val in ["false", "0"] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", r#"name="_MarkAsFinal""#, r#"name="_markasfinal""#);
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", &format!("<vt:bool>{val}</vt:bool>"));
+        let report = validate_bytes(&doc.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "{val}: {report:?}");
+    }
+
+    // Case-variant with readable Boolean true -> Withheld pending MF-7.
+    for val in ["true", "1"] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", r#"name="_MarkAsFinal""#, r#"name="_markasfinal""#);
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", &format!("<vt:bool>{val}</vt:bool>"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "case-variant boolean true is unmeasured");
+    }
+
+    // Case-variant with recognized non-Boolean variant type -> credited negative.
+    {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", r#"name="_MarkAsFinal""#, r#"name="_markasfinal""#);
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", "<vt:lpwstr>true</vt:lpwstr>");
+        let report = validate_bytes(&doc.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "{report:?}");
+    }
+
+    // Case-variant with unrecognized value type -> Withheld naming the element.
+    {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", r#"name="_MarkAsFinal""#, r#"name="_markasfinal""#);
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", "<vt:bogus/>");
+        assert_clean_withheld(&validate_bytes(&doc.build()), "unrecognized value type <vt:bogus>");
+    }
+
+    // Case-variant competes with exact _MarkAsFinal -> independent PROP-DUP-NAME Fail + rule skipped.
+    {
+        let mut doc = s1_fixture();
+        replace_part_text(
+            &mut doc,
+            "docProps/custom.xml",
+            "</Properties>",
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="_markasfinal"><vt:bool>false</vt:bool></property></Properties>"#,
+        );
+        assert_independent_failure(doc, "PROP-DUP-NAME");
+    }
+}
+
+#[test]
+fn e4_deeper_bullets_without_mce_are_undecided() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let suffix_one = suffix.replace(r#"<w:lvlPicBulletId w:val="1"/>"#, r#"<w:lvlPicBulletId w:val="0"/>"#);
+
+    // 1 direct + 1 ordinary wrapped bullet -> W/W.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", format!("{prefix}{b0}<w:extra>{b1}</w:extra>{suffix}"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <w:extra> was not decided");
+    }
+
+    // 2 ordinary wrapped bullets -> W/W.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", format!("{prefix}<w:extra>{b0}{b1}</w:extra>{suffix}"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <w:extra> was not decided");
+    }
+
+    // 2 direct + 1 ordinary wrapped bullet -> fires / credited negative.
+    let b2 = b1.replace(r#"w:numPicBulletId="1""#, r#"w:numPicBulletId="2""#);
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", format!("{prefix}{b0}{b1}<w:extra>{b2}</w:extra>{suffix}"));
+        assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+    }
+
+    // 1 ordinary wrapped bullet total (0 direct, 1 undecided -> upper count < 2) -> credited negative.
+    let mut doc = s1_fixture();
+    doc.set("word/numbering.xml", format!("{prefix}<w:extra>{b0}</w:extra>{suffix_one}"));
+    let report = validate_bytes(&doc.build());
+    assert_s1_credited_negative_without_rule_skip(&report);
+    assert!(report.coverage_notes.is_empty(), "{report:?}");
+}
+
+#[test]
+fn e6_pinned_conservative_owner_alias_veto() {
+    let encoded_alias = r#"<Relationship Id="rAlias" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="%2Fword/document.xml"/>"#;
+    let plain_alias = r#"<Relationship Id="rAlias" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#;
+
+    // Pinned conservative loss: %2Fword/document.xml competes with word/document.xml -> W/W.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(&mut doc, "_rels/.rels", "</Relationships>", &format!("{encoded_alias}</Relationships>"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "main document owner is ambiguous because distinct officeDocument targets compete");
+    }
+
+    // Control: fresh ID with identical target word/document.xml -> fires / credited negative.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(&mut doc, "_rels/.rels", "</Relationships>", &format!("{plain_alias}</Relationships>"));
+        assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+    }
+}
+
+#[test]
+fn e7_unsupported_mce_context_and_s2_attributes() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let suffix_one = suffix.replace(r#"<w:lvlPicBulletId w:val="1"/>"#, r#"<w:lvlPicBulletId w:val="0"/>"#);
+
+    // R Major 1 required construction: S1 + <mc:AlternateContent>A<mc:Fallback/></mc:AlternateContent> appended.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(
+            &mut doc,
+            "word/numbering.xml",
+            "</w:numbering>",
+            "<mc:AlternateContent>A<mc:Fallback/></mc:AlternateContent></w:numbering>",
+        );
+        assert_clean_withheld(&validate_bytes(&doc.build()), "unsupported Markup Compatibility context");
+    }
+
+    // MF-6 shape: block inside direct bullet.
+    let inner_block = r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback/></mc:AlternateContent>"#;
+    let b0_with_block = b0.replacen("</w:numPicBullet>", &format!("{inner_block}</w:numPicBullet>"), 1);
+    let b1_with_block = b1.replacen("</w:numPicBullet>", &format!("{inner_block}</w:numPicBullet>"), 1);
+
+    // 2 direct bullets each containing a block -> W/W.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", format!("{prefix}{b0_with_block}{b1_with_block}{suffix}"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "unsupported Markup Compatibility context");
+    }
+
+    // 1 bullet total containing a block -> credited negative (structural exclusion 2).
+    {
+        let mut doc = s1_fixture();
+        doc.set("word/numbering.xml", format!("{prefix}{b0_with_block}{suffix_one}"));
+        assert_s1_credited_negative_without_rule_skip(&validate_bytes(&doc.build()));
+    }
+
+    // 2 clean direct bullets + 1 direct bullet containing a block (no external MCE) -> fires / negative.
+    let b2_with_block = b1_with_block.replace(r#"w:numPicBulletId="1""#, r#"w:numPicBulletId="2""#);
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", format!("{prefix}{b0}{b1}{b2_with_block}{suffix}"));
+        assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+    }
+
+    // 0 bullets + block inside <w:lvl> (corpus shape) -> credited negative (structural exclusion 2).
+    {
+        let mut doc = s1_fixture();
+        let suffix_no_pic = suffix.replace(r#"<w:lvlPicBulletId w:val="0"/>"#, "").replace(r#"<w:lvlPicBulletId w:val="1"/>"#, "").replacen(
+            "</w:lvl>",
+            &format!("{inner_block}</w:lvl>"),
+            1,
+        );
+        doc.set("word/numbering.xml", format!("{prefix}{suffix_no_pic}"));
+        assert_s1_credited_negative_without_rule_skip(&validate_bytes(&doc.build()));
+    }
+
+    // S-2: MCE attribute on unrelated element below root -> W/W.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(
+            &mut doc,
+            "word/numbering.xml",
+            r#"<w:abstractNum w:abstractNumId="0">"#,
+            r#"<w:abstractNum w:abstractNumId="0" mc:Ignorable="w14">"#,
+        );
+        assert_clean_withheld(&validate_bytes(&doc.build()), "unsupported Markup Compatibility context");
+    }
+
+    // E1(5): MCE attribute on direct bullet, on direct property, and on vt:bool -> W/W.
+    for flag in [true, false] {
+        let mut bullet_attr = s1_fixture();
+        set_s1_flag(&mut bullet_attr, flag);
+        replace_part_text(
+            &mut bullet_attr,
+            "word/numbering.xml",
+            r#"<w:numPicBullet w:numPicBulletId="0">"#,
+            r#"<w:numPicBullet w:numPicBulletId="0" mc:Ignorable="w14">"#,
+        );
+        assert_clean_withheld(&validate_bytes(&bullet_attr.build()), "unsupported Markup Compatibility context");
+
+        let mut prop_attr = s1_fixture();
+        set_s1_flag(&mut prop_attr, flag);
+        replace_part_text(
+            &mut prop_attr,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+        replace_part_text(&mut prop_attr, "docProps/custom.xml", r#"name="_MarkAsFinal">"#, r#"name="_MarkAsFinal" mc:Ignorable="w14">"#);
+        assert_clean_withheld(&validate_bytes(&prop_attr.build()), "unsupported Markup Compatibility context");
+
+        let mut bool_attr = s1_fixture();
+        set_s1_flag(&mut bool_attr, flag);
+        replace_part_text(
+            &mut bool_attr,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+        replace_part_text(&mut bool_attr, "docProps/custom.xml", "<vt:bool>", r#"<vt:bool mc:Ignorable="w14">"#);
+        assert_clean_withheld(&validate_bytes(&bool_attr.build()), "unsupported Markup Compatibility context");
+    }
+
+    // E1(6): Extra nested _MarkAsFinal inside unrelated property (no MCE):
+    // (a) alongside direct _MarkAsFinal -> independent PROP-DUP-NAME Fail + rule skipped;
+    // (b) without direct _MarkAsFinal -> clean W/W.
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+    for val in ["true", "false"] {
+        let nested_in_other = format!(
+            concat!(
+                r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="3" name="Other">"#,
+                r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="4" name="_MarkAsFinal"><vt:bool>{val}</vt:bool></property>"#,
+                r#"</property>"#,
+            ),
+            val = val,
+        );
+        let mut with_direct = s1_fixture();
+        set_s1_flag(&mut with_direct, val == "true");
+        replace_part_text(&mut with_direct, "docProps/custom.xml", "</Properties>", &format!("{nested_in_other}</Properties>"));
+        let rep = validate_bytes(&with_direct.build());
+        assert_eq!(rep.verdict, Verdict::Fail, "{rep:?}");
+        assert!(rep.findings.iter().any(|f| f.rule == "PROP-DUP-NAME"), "{rep:?}");
+        assert_rule_skipped(&rep);
+        assert!(rep.coverage_notes.iter().any(|n| n.contains("a possible <property> under <property> was not decided")), "{rep:?}");
+
+        let mut nested_only = s1_fixture();
+        replace_part_text(&mut nested_only, "docProps/custom.xml", direct_mark, &nested_in_other);
+        assert_clean_withheld(&validate_bytes(&nested_only.build()), "a possible <property> under <property> was not decided");
+    }
+}
+
+#[test]
+fn e8_root_ignorable_cap_boundaries_and_protected_namespaces() {
+    use std::fmt::Write;
+
+    // 1,024 vs 1,025 raw Ignorable bytes with bound prefix name (numbering root and custom root).
+    for (len, should_settle) in [(1_024usize, true), (1_025, false)] {
+        let pfx = "a".repeat(len);
+        for flag in [true, false] {
+            let mut num_doc = s1_fixture();
+            set_s1_flag(&mut num_doc, flag);
+            replace_part_text(
+                &mut num_doc,
+                "word/numbering.xml",
+                r#"mc:Ignorable="w14 w15""#,
+                &format!(r#"xmlns:{pfx}="urn:example-bound" mc:Ignorable="{pfx}""#),
+            );
+            let report = validate_bytes(&num_doc.build());
+            if should_settle {
+                assert_s1_established_for_flag(&report, flag);
+                assert!(report.coverage_notes.is_empty(), "len={len} flag={flag}: {report:?}");
+            } else {
+                assert_clean_withheld(&report, "unsettled Markup Compatibility context");
+            }
+
+            let mut custom_doc = s1_fixture();
+            set_s1_flag(&mut custom_doc, flag);
+            replace_part_text(
+                &mut custom_doc,
+                "docProps/custom.xml",
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+                &format!(
+                    r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:{pfx}="urn:example-bound" mc:Ignorable="{pfx}""#
+                ),
+            );
+            let report = validate_bytes(&custom_doc.build());
+            if should_settle {
+                assert_s1_established_for_flag(&report, flag);
+                assert!(report.coverage_notes.is_empty(), "custom len={len} flag={flag}: {report:?}");
+            } else {
+                assert_clean_withheld(&report, "unsettled Markup Compatibility context");
+            }
+        }
+    }
+
+    // 64 vs 65 bound prefixes in mc:Ignorable (numbering root and custom root).
+    for (count, should_settle) in [(64usize, true), (65, false)] {
+        let mut decls = String::new();
+        let mut list = String::new();
+        for i in 0..count {
+            let _ = write!(decls, r#" xmlns:p{i}="urn:example-p-{i}""#);
+            if i > 0 {
+                list.push(' ');
+            }
+            let _ = write!(list, "p{i}");
+        }
+        assert!(list.len() <= 1_024, "prefix list must stay under byte cap to isolate prefix-count cap");
+        for flag in [true, false] {
+            let mut num_doc = s1_fixture();
+            set_s1_flag(&mut num_doc, flag);
+            replace_part_text(&mut num_doc, "word/numbering.xml", r#"mc:Ignorable="w14 w15""#, &format!(r#"{decls} mc:Ignorable="{list}""#));
+            let report = validate_bytes(&num_doc.build());
+            if should_settle {
+                assert_s1_established_for_flag(&report, flag);
+                assert!(report.coverage_notes.is_empty(), "count={count} flag={flag}: {report:?}");
+            } else {
+                assert_clean_withheld(&report, "unsettled Markup Compatibility context");
+            }
+
+            let mut custom_doc = s1_fixture();
+            set_s1_flag(&mut custom_doc, flag);
+            replace_part_text(
+                &mut custom_doc,
+                "docProps/custom.xml",
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+                &format!(
+                    r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"{decls} mc:Ignorable="{list}""#
+                ),
+            );
+            let report = validate_bytes(&custom_doc.build());
+            if should_settle {
+                assert_s1_established_for_flag(&report, flag);
+                assert!(report.coverage_notes.is_empty(), "custom count={count} flag={flag}: {report:?}");
+            } else {
+                assert_clean_withheld(&report, "unsettled Markup Compatibility context");
+            }
+        }
+    }
+
+    // Protected namespaces in numbering mc:Ignorable: w, v, o, r (E8 S-1).
+    for pfx in ["w", "v", "o", "r"] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "word/numbering.xml", r#"mc:Ignorable="w14 w15""#, &format!(r#"mc:Ignorable="w14 {pfx}""#));
+            assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
+        }
+    }
+
+    // Protected namespaces in custom mc:Ignorable: custom-properties and variant types.
+    for (decl, pfx) in [(r#"xmlns:cp="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties""#, "cp"), ("", "vt")] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(
+                &mut doc,
+                "docProps/custom.xml",
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+                &format!(
+                    r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" {decl} mc:Ignorable="{pfx}""#
+                ),
+            );
+            assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
+        }
+    }
+
+    // Unbound or reserved prefix in mc:Ignorable -> independent XML-UNDECLARED-PREFIX Fail + rule skipped.
+    for replacement in [r#"mc:Ignorable="w14 unbound""#, r#"mc:Ignorable="w14 xmlns""#] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "word/numbering.xml", r#"mc:Ignorable="w14 w15""#, replacement);
+            assert_independent_failure(doc, "XML-UNDECLARED-PREFIX");
+        }
+    }
+
+    // mc:MustUnderstand and duplicate mc:Ignorable via aliased mc prefix -> clean W/W.
+    for replacement in [
+        r#"mc:Ignorable="w14 w15" mc:MustUnderstand="w14""#,
+        r#"xmlns:mc2="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14" mc2:Ignorable="w15""#,
+    ] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "word/numbering.xml", r#"mc:Ignorable="w14 w15""#, replacement);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
+        }
+    }
+
+    // Sentinel root context matching known corpus hit acdf18f541...: mc:Ignorable="w14 w15 w16se wp14".
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(
+            &mut doc,
+            "word/numbering.xml",
+            r#"mc:Ignorable="w14 w15""#,
+            concat!(
+                r#"xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex" "#,
+                r#"xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" "#,
+                r#"mc:Ignorable="w14 w15 w16se wp14""#,
+            ),
+        );
+        let report = validate_bytes(&doc.build());
+        assert_s1_established_for_flag(&report, flag);
+        assert!(report.coverage_notes.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn e13_depth_512_vs_513_start_and_empty_probes() {
+    let build_nested = |containers: usize, leaf: &str| -> String {
+        let mut s = String::with_capacity(containers * 11 + leaf.len());
+        for _ in 0..containers {
+            s.push_str("<w:x>");
+        }
+        s.push_str(leaf);
+        for _ in 0..containers {
+            s.push_str("</w:x>");
+        }
+        s
+    };
+
+    // 510 containers -> leaf is at logical level 512 (root=1 + 510 + 1) -> fires / negative for both spellings.
+    for leaf in ["<w:leaf></w:leaf>", "<w:leaf/>"] {
+        let nested = build_nested(510, leaf);
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "word/numbering.xml", "</w:numbering>", &format!("{nested}</w:numbering>"));
+            let report = validate_bytes(&doc.build());
+            assert_s1_established_for_flag(&report, flag);
+            assert!(report.coverage_notes.is_empty(), "leaf={leaf} flag={flag}: {report:?}");
+        }
+    }
+
+    // 511 containers -> leaf is at logical level 513 -> W/W for BOTH Start/End and Empty spellings!
+    for leaf in ["<w:leaf></w:leaf>", "<w:leaf/>"] {
+        let nested = build_nested(511, leaf);
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "word/numbering.xml", "</w:numbering>", &format!("{nested}</w:numbering>"));
+            assert_clean_withheld(&validate_bytes(&doc.build()), "numbering");
+        }
+    }
+
+    // Going past depth 512 on an Empty leaf is a View failure: no structural exclusion even with 0 bullets.
+    {
+        let (prefix, _b0, _b1, suffix) = s1_numbering_parts();
+        let suffix_no_pic = suffix.replace(r#"<w:lvlPicBulletId w:val="0"/>"#, "").replace(r#"<w:lvlPicBulletId w:val="1"/>"#, "");
+        let nested = build_nested(511, "<w:leaf/>");
+        let mut doc = s1_fixture();
+        doc.set("word/numbering.xml", format!("{prefix}{nested}{suffix_no_pic}"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), "the numbering picture-bullet count could not be established");
+    }
+
+    // Custom properties at level 512 vs 513 (Start/End and Empty).
+    let build_custom_nested = |containers: usize, leaf: &str| -> String {
+        let mut s = String::with_capacity(containers * 7 + leaf.len());
+        for _ in 0..containers {
+            s.push_str("<x>");
+        }
+        s.push_str(leaf);
+        for _ in 0..containers {
+            s.push_str("</x>");
+        }
+        s
+    };
+    for (containers, should_pass) in [(510usize, true), (511, false)] {
+        for leaf in ["<leaf></leaf>", "<leaf/>"] {
+            let nested = build_custom_nested(containers, leaf);
+            for flag in [true, false] {
+                let mut doc = s1_fixture();
+                set_s1_flag(&mut doc, flag);
+                replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{nested}</Properties>"));
+                let report = validate_bytes(&doc.build());
+                if should_pass {
+                    assert_s1_established_for_flag(&report, flag);
+                } else {
+                    assert_clean_withheld(
+                        &report,
+                        "custom-properties XML was not fully examined|the _MarkAsFinal property could not be established"
+                            .split('|')
+                            .nth(usize::from(leaf == "<leaf/>"))
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn e10_generic_early_exits_and_absent_main_behavior() {
+    // 1. Generic Strict profile (no owner conflict): existing general note ONLY, no rule-specific note.
+    {
+        let mut doc = s1_fixture();
+        replace_part_text(
+            &mut doc,
+            "_rels/.rels",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+        );
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")), "{report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.starts_with(RULE)), "must not emit rule note on generic exit: {report:?}");
+        assert!(!report.checks_run.contains(&RULE), "{report:?}");
+    }
+
+    // 2. Generic unsupported owner root (no owner conflict): existing general note ONLY, no rule-specific note.
+    {
+        let mut doc = s1_fixture();
+        doc.set("word/document.xml", format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:styles {NS}/>"#));
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(!report.coverage_notes.is_empty(), "{report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.starts_with(RULE)), "must not emit rule note on generic exit: {report:?}");
+        assert!(!report.checks_run.contains(&RULE), "{report:?}");
+    }
+
+    // 3. Main proven absent (NotEstablished) + custom clean -> rule credited (NoOwner answers False).
+    {
+        let mut doc = s1_fixture();
+        replace_part_text(
+            &mut doc,
+            "_rels/.rels",
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            "",
+        );
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+        assert!(report.checks_run.contains(&RULE), "clean custom with proven-absent main must credit rule: {report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.starts_with(RULE)), "{report:?}");
+    }
+
+    // 4. Main proven absent (NotEstablished) + custom withheld -> rule still withholds (E10).
+    {
+        let mut doc = s1_fixture();
+        replace_part_text(
+            &mut doc,
+            "_rels/.rels",
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            "",
+        );
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", "<vt:bogus/>");
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+        assert_rule_skipped(&report);
+    }
+}
+
+#[test]
+fn malformed_custom_suffix_f7_custom_main_and_clean_room_controls() {
+    // Malformed suffix in custom.xml after valid _MarkAsFinal -> XML-MALFORMED Fail + rule skipped.
+    {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", "<extra></wrong></Properties>");
+        assert_independent_failure(doc, "XML-MALFORMED");
+    }
+
+    // F7 in custom.xml and main document with both flag values.
+    for part in ["docProps/custom.xml", "word/document.xml"] {
+        let close = if part.ends_with("custom.xml") { "</Properties>" } else { "</w:document>" };
+        for (injection, expected_rule) in
+            [("\u{0001}", "XML-INVALID-CHAR"), ("<u:other/>", "XML-UNDECLARED-PREFIX"), ("&#x0001;", "XML-INVALID-CHAR")]
+        {
+            for flag in [true, false] {
+                let mut doc = s1_fixture();
+                set_s1_flag(&mut doc, flag);
+                replace_part_text(&mut doc, part, close, &format!("{injection}{close}"));
+                let report = validate_bytes(&doc.build());
+                assert_eq!(report.verdict, Verdict::Fail, "{part} {injection:?} flag={flag}: {report:?}");
+                assert!(report.findings.iter().any(|f| f.rule == expected_rule), "{part} {injection:?} flag={flag}: {report:?}");
+                assert_rule_skipped(&report);
+            }
+        }
+    }
+
+    // Predefined entity (&amp;) beside or inside vt:bool is normalized to non-whitespace '&' -> Withheld.
+    for replacement in ["&amp;<vt:bool>true</vt:bool>", "<vt:bool>&amp;</vt:bool>"] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", replacement);
+        assert_clean_withheld(&validate_bytes(&doc.build()), "the _MarkAsFinal property could not be established");
+    }
+
+    // Clean-room controls derived from S1: S2 (flag false), S3 (0 bullets), M2 (1 bullet), M3c (no numbering part).
+    {
+        let mut s2 = s1_fixture();
+        set_s1_flag(&mut s2, false);
+        let report = validate_bytes(&s2.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "S2: {report:?}");
+    }
+    {
+        let (prefix, _b0, _b1, suffix) = s1_numbering_parts();
+        let suffix_no_pic = suffix.replace(r#"<w:lvlPicBulletId w:val="0"/>"#, "").replace(r#"<w:lvlPicBulletId w:val="1"/>"#, "");
+        let mut s3 = s1_fixture();
+        s3.set("word/numbering.xml", format!("{prefix}{suffix_no_pic}"));
+        let report = validate_bytes(&s3.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "S3: {report:?}");
+    }
+    {
+        let (prefix, b0, _b1, suffix) = s1_numbering_parts();
+        let suffix_one = suffix.replace(r#"<w:lvlPicBulletId w:val="1"/>"#, r#"<w:lvlPicBulletId w:val="0"/>"#);
+        let mut m2 = s1_fixture();
+        m2.set("word/numbering.xml", format!("{prefix}{b0}{suffix_one}"));
+        let report = validate_bytes(&m2.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "M2: {report:?}");
+    }
+    {
+        let mut m3c = s1_fixture();
+        m3c.remove("word/numbering.xml");
+        replace_part_text(
+            &mut m3c,
+            "word/_rels/document.xml.rels",
+            r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
+            "",
+        );
+        replace_part_text(
+            &mut m3c,
+            "[Content_Types].xml",
+            r#"<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>"#,
+            "",
+        );
+        // Also remove numbering references in document.xml so NUM-DANGLING does not fire on M3c.
+        let doc_xml = std::str::from_utf8(m3c.get("word/document.xml")).unwrap().to_string();
+        if let (Some(start), Some(end)) = (doc_xml.find("<w:numPr>"), doc_xml.rfind("</w:numPr>")) {
+            let mut cleaned = String::new();
+            let mut rest = doc_xml.as_str();
+            while let Some(s) = rest.find("<w:numPr>") {
+                cleaned.push_str(&rest[..s]);
+                let after = &rest[s..];
+                if let Some(e) = after.find("</w:numPr>") {
+                    rest = &after[e + "</w:numPr>".len()..];
+                } else {
+                    break;
+                }
+            }
+            cleaned.push_str(rest);
+            let _ = (start, end);
+            m3c.set("word/document.xml", cleaned);
+        }
+        let report = validate_bytes(&m3c.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "M3c: {report:?}");
+    }
+}
+
+/// Addendum §5 boundary probes — NO advance approval for credit loss; recorded explicitly in REPORT.md.
+#[test]
+fn addendum_5_boundary_case_probes_withhold_conservatively() {
+    // §5(a): unnamed root MCE attribute (mc:Other) on numbering root -> W/W under E8.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(&mut doc, "word/numbering.xml", r#"mc:Ignorable="w14 w15""#, r#"mc:Ignorable="w14 w15" mc:Other="x""#);
+        assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
+    }
+
+    // §5(b): MCE block nested inside a non-Boolean value (vt:vector) -> W under E7.
+    let mut vec_doc = s1_fixture();
+    replace_part_text(
+        &mut vec_doc,
+        "docProps/custom.xml",
+        r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+        concat!(
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+            r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+        ),
+    );
+    replace_part_text(
+        &mut vec_doc,
+        "docProps/custom.xml",
+        "<vt:bool>true</vt:bool>",
+        r#"<vt:vector size="1" baseType="lpstr"><mc:AlternateContent><mc:Choice Requires="w14"><vt:lpstr>a</vt:lpstr></mc:Choice><mc:Fallback><vt:lpstr>b</vt:lpstr></mc:Fallback></mc:AlternateContent></vt:vector>"#,
+    );
+    assert_clean_withheld(&validate_bytes(&vec_doc.build()), "unsupported Markup Compatibility context");
 }

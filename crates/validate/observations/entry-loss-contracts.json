@@ -1,4 +1,7 @@
 {
+  "establish.rs::entry_discovery_complete": [
+    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated"
+  ],
   "grades.rs::set_unknown_unreadable": [
     "self . unknown_unreadable = true"
   ],
@@ -7,12 +10,6 @@
   ],
   "lib.rs::has_unique_rels_owner": [
     "pkg . entries_truncated || pkg . identity_incomplete || pkg . directory_truncated"
-  ],
-  "lib.rs::established_main_owner": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated"
-  ],
-  "lib.rs::established_role_part": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated"
   ],
   "lib.rs::discovery_incomplete": [
     "pkg . identity_incomplete || pkg . entries_truncated"

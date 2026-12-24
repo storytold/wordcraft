@@ -53,6 +53,7 @@ mod resolution;
 #[cfg(test)]
 mod resolution_tests;
 use resolution::Resolution;
+mod establish;
 mod media_boundary;
 mod media_workspace;
 mod scan;
@@ -61,7 +62,6 @@ mod xml;
 
 use scan::{DecimalId, HexId, RelId, StyleId};
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -94,6 +94,14 @@ pub(crate) const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/w
 pub(crate) const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
 /// The OPC custom-XML datastore namespace (`ds:schemaRef`).
 pub(crate) const NS_DS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+/// The OPC custom-properties namespace (`docProps/custom.xml`).
+pub(crate) const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+/// The custom-property variant-types namespace (ECMA-376 Part 1 §22.4).
+pub(crate) const NS_VARIANT_TYPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
+/// The VML namespace (`urn:schemas-microsoft-com:vml`).
+pub(crate) const NS_V: &str = "urn:schemas-microsoft-com:vml";
+/// The Office VML namespace (`urn:schemas-microsoft-com:office:office`).
+pub(crate) const NS_O: &str = "urn:schemas-microsoft-com:office:office";
 
 /// Resource budgets shared by every check. Exhausting a budget stops the affected check, records a
 /// coverage note and makes the verdict [`Verdict::Incomplete`] rather than letting the run grow
@@ -237,13 +245,14 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
 
     let mut profile_uncertain = false;
     // Disclose a known owner conflict even when the package profile prevents an XML scan.
-    let mark_final_owner_ambiguity = mark_final_main_relationship_ambiguity(pkg);
-    if let Some(reason) = mark_final_owner_ambiguity {
-        note_mark_final_picture_bullets_skipped(acc, reason);
+    let mut mark_final = establish::Establishment::begin(pkg);
+    if let Some(reason) = mark_final.early_owner_conflict() {
+        note_mark_final_picture_bullets_skipped(acc, &reason);
     }
     if !pkg.roots_ambiguous {
         match package::entry_point_profile(pkg) {
             Resolution::Ambiguous(_) => {
+                mark_final.record_generic_exit(establish::GenericExit::MixedProfile);
                 acc.note(
                     "mixed Transitional/Strict officeDocument entry points leave the package profile uncertain; document checks were skipped"
                         .to_string(),
@@ -252,6 +261,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
                 return;
             }
             Resolution::One(package::EntryPointProfile::Strict) => {
+                mark_final.record_generic_exit(establish::GenericExit::StrictProfile);
                 // The XML scanner understands Transitional WML only. Running it on Strict markup would
                 // silently skip its elements and could manufacture a PASS without checking that profile.
                 acc.note("the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string());
@@ -268,16 +278,20 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
             Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent => {}
         }
         if !owner_roots_supported(pkg, acc) {
+            mark_final.record_generic_exit(establish::GenericExit::UnsupportedOwnerRoot);
             return;
         }
     }
     check_content_types(pkg, acc);
     let xml = check_xml(pkg, acc);
+    if mark_final.early_owner_conflict().is_none() {
+        mark_final.finish(pkg, &xml, acc.limits);
+    }
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
     check_core_properties(pkg, &xml, acc);
-    if mark_final_owner_ambiguity.is_none() {
-        check_mark_final_picture_bullets(pkg, &xml, acc);
+    if mark_final.early_owner_conflict().is_none() {
+        check_mark_final_picture_bullets(&mark_final, acc);
     }
     if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
@@ -1006,7 +1020,7 @@ enum Compat {
     Unknown,
 }
 
-struct XmlScan {
+pub(crate) struct XmlScan {
     graph: PartGraph,
     parts: std::collections::BTreeMap<PartId, PartFacts>,
     compat: Compat,
@@ -4025,32 +4039,39 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
     Resolution::discovered(first, !discovery_unavailable(pkg, None))
 }
 
-/// Identify conflicts in the selection of the numbering owner before examining its relationships.
-fn mark_final_main_relationship_ambiguity(pkg: &Package) -> Option<&'static str> {
-    if part_identity_competes(pkg, "_rels/.rels") {
-        Some("the main document owner is ambiguous because the package relationships part is duplicated")
-    } else if matches!(pkg.main, Resolution::Ambiguous(_)) {
-        Some("the main document owner is ambiguous because distinct officeDocument targets compete")
-    } else if package::main_relationship_ids_compete(pkg) {
-        Some("the main document owner is ambiguous because an officeDocument relationship ID is duplicated")
-    } else {
-        None
-    }
-}
-
-/// Check the package-level flag against the main document's numbering part.
-fn check_mark_final_picture_bullets(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+/// Check the package-level flag against the main document's numbering part using only the staged
+/// establishment answers.
+fn check_mark_final_picture_bullets(est: &establish::Establishment, acc: &mut Acc) {
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
         collections: "-";
-        scope: "the package's related and typed custom properties and the main document's related and typed numbering";
-        loss: "unavailable or competing source identities, unreadable typed property, or incomplete numbering XML";
-        fallback: "withhold on unestablished evidence and mark Incomplete even when the flag is negative";
+        scope: "the staged establishment answers for main, custom properties, and main numbering";
+        loss: "withheld or blocked establishment on main, custom properties, or numbering";
+        fallback: "withhold on unestablished evidence and mark Incomplete even when another conjunct is false";
         package_loss: "independent";
     }
 
-    if let Err(reason) = check_mark_final_picture_bullets_inner(pkg, xml, acc) {
+    if let Some(reason) = est.main_withheld() {
         note_mark_final_picture_bullets_skipped(acc, &reason);
+        return;
+    }
+    let flag = est.flag();
+    let bullets = est.at_least_two_bullets();
+    if let establish::Answer::Withheld(reason) = flag {
+        note_mark_final_picture_bullets_skipped(acc, &reason);
+        return;
+    }
+    if let establish::Answer::Withheld(reason) = bullets {
+        note_mark_final_picture_bullets_skipped(acc, &reason);
+        return;
+    }
+    acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
+    if matches!(flag, establish::Answer::True) && matches!(bullets, establish::Answer::True) {
+        acc.add(
+            &NUM_MARK_FINAL_PICTURE_BULLETS,
+            est.numbering_part().map(str::to_owned),
+            "Word for Windows refuses to open a document with _MarkAsFinal set to boolean true and two or more picture bullets".to_string(),
+        );
     }
 }
 
@@ -4059,191 +4080,7 @@ fn note_mark_final_picture_bullets_skipped(acc: &mut Acc, reason: &str) {
     acc.set_incomplete();
 }
 
-fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> Result<(), Cow<'static, str>> {
-    observation_contract! {
-        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
-        collections: "parser.parse_mark_as_final*1,parser.parse_multiple_picture_bullets*1";
-        scope: "join the established Boolean custom property with the readable, supported main owner's complete picture-bullet count";
-        loss: "unknown or ambiguous role or main-owner selection; unsupported main profile or root; missing, malformed, corrupted or budget-truncated source XML";
-        fallback: "withhold on evidence loss; register completed evaluations only";
-        package_loss: "independent";
-    }
-
-    let main_entry = match established_main_owner(pkg, xml, acc) {
-        Resolution::One(entry) => Some(entry),
-        Resolution::Absent => None,
-        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason.into()),
-    };
-    let custom = established_role_part(pkg, xml, "_rels/.rels", package::CUSTOM_PROPERTIES_REL, package::CUSTOM_PROPERTIES_CONTENT_TYPE);
-    let mark_as_final = match custom {
-        Resolution::One(entry) => {
-            let text = established_role_xml(xml, entry).ok_or("custom-properties XML was not fully examined")?;
-            let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
-            scan::parse_mark_as_final(text, &mut guard)?
-        }
-        Resolution::Absent => false,
-        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason.into()),
-    };
-    let Some(main_entry) = main_entry else {
-        acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
-        return Ok(());
-    };
-    let numbering = established_role_part(pkg, xml, &rels_part_name(&main_entry.name), package::NUMBERING_REL, package::NUMBERING_CONTENT_TYPE);
-    let entry = match numbering {
-        Resolution::One(entry) => entry,
-        Resolution::Absent => {
-            acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
-            return Ok(());
-        }
-        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason.into()),
-    };
-    let text = established_role_xml(xml, entry).ok_or("numbering XML was not fully examined")?;
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
-    let multiple = scan::parse_multiple_picture_bullets(text, &mut guard).ok_or("the numbering picture-bullet count could not be established")?;
-    acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
-    if mark_as_final && multiple {
-        acc.add(
-            &NUM_MARK_FINAL_PICTURE_BULLETS,
-            Some(entry.name.clone()),
-            "Word for Windows refuses to open a document with _MarkAsFinal set to boolean true and two or more picture bullets".to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// Establish the package's main document owner independently of glossary selection: complete
-/// package discovery, valid internal Transitional `officeDocument` relationship(s) to one unique
-/// part identity, readable clean complete XML, and a Transitional `{NS_W}document` root.
-fn established_main_owner<'a>(pkg: &'a Package, xml: &XmlScan, acc: &Acc) -> Resolution<&'a package::Entry> {
-    observation_contract! {
-        rules: "-";
-        collections: "field.incomplete*1,field.rels*4,lookup.entry_by_name*1";
-        scope: "unique, readable, syntax-complete Transitional main document owner independent of glossary ambiguity";
-        loss: "unexamined entries, raw central-directory record cap, incomplete package relationships, unknown TargetMode, Strict profile, competing records or IDs, or unreadable/unsupported main XML";
-        fallback: "report Absent only when complete discovery shows no internal officeDocument edge; withhold otherwise";
-        package_loss: "independent";
-    }
-
-    let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated;
-    if !entries_complete || part_identity_competes(pkg, "_rels/.rels") {
-        return Resolution::Unknown("the package relationships part identity could not be established");
-    }
-    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) else {
-        return Resolution::discovered(None, entries_complete);
-    };
-    if rp.incomplete || !rp.inventory_complete {
-        return Resolution::Unknown("the package relationships inventory was not fully examined");
-    }
-    if rp.rels.iter().any(|rel| package::is_office_document_relationship(&rel.kind) && rel.target_mode == package::TargetMode::Invalid) {
-        return Resolution::Unknown("an officeDocument relationship declares an unknown TargetMode");
-    }
-    if rp.rels.iter().any(|rel| rel.target_mode == package::TargetMode::Internal && rel.kind == package::STRICT_OFFICE_DOCUMENT_REL) {
-        return Resolution::Unknown("the Strict OOXML profile is unsupported");
-    }
-    let mut candidates =
-        rp.rels.iter().filter(|rel| rel.target_mode == package::TargetMode::Internal && package::is_office_document_relationship(&rel.kind));
-    let Some(rel) = candidates.next() else {
-        return Resolution::discovered(None, rp.inventory_complete);
-    };
-    let Some(target) = rel.target_abs.as_deref().map(|name| name.trim_start_matches('/')).filter(|name| !name.is_empty()) else {
-        return Resolution::Unknown("the main document has no resolved target");
-    };
-    for other in candidates {
-        if !other.target_abs.as_deref().is_some_and(|name| name.trim_start_matches('/').eq_ignore_ascii_case(target)) {
-            return Resolution::Ambiguous("the main document owner is ambiguous because distinct officeDocument targets compete");
-        }
-    }
-    if package::selected_relationship_ids_compete(rp, package::is_office_document_relationship) {
-        return Resolution::Ambiguous("the main document owner is ambiguous because an officeDocument relationship ID is duplicated");
-    }
-    if part_identity_competes(pkg, target) {
-        return Resolution::Ambiguous("the main document owner is ambiguous because the selected part has competing records");
-    }
-    let entry = match entry_by_name(pkg, target) {
-        Resolution::One(entry) => entry,
-        Resolution::Absent => return Resolution::Unknown("the main document part is missing"),
-        Resolution::Unknown(reason) => return Resolution::Unknown(reason),
-        Resolution::Ambiguous(reason) => return Resolution::Ambiguous(reason),
-    };
-    let Some(text) = established_role_xml(xml, entry) else {
-        return Resolution::Unknown("the main document XML was not fully examined");
-    };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
-    if !scan::has_supported_root(text, NS_W, "document", &mut guard) {
-        return Resolution::Unknown("the main document root element is not a supported Transitional w:document");
-    }
-    Resolution::One(entry)
-}
-
-/// A related singleton needs a complete declaration source, one internal target identity and a
-/// canonical, uncontested matching content type. Other declarations may still be useful to checks
-/// over retained prefixes.
-fn established_role_part<'a>(
-    pkg: &'a Package,
-    xml: &XmlScan,
-    rels_name: &str,
-    relationship_type: &str,
-    content_type: &str,
-) -> Resolution<&'a package::Entry> {
-    observation_contract! {
-        rules: "-";
-        collections: "field.content_types*2,field.incomplete*2,field.rels*3,lookup.entry_by_name*2";
-        scope: "singleton selected by its owning relationships part and the target's canonical effective content type";
-        loss: "unexamined entry identities, raw central-directory record cap, an incomplete relationships inventory, unknown TargetMode, competing sources or malformed declarations, or an untyped or missing target";
-        fallback: "report established absence only after complete relationship discovery; never use a typed orphan, an unknown relationship mode, or an observed prefix to select the singleton";
-        package_loss: "independent";
-    }
-
-    let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated;
-    if !entries_complete || part_identity_competes(pkg, rels_name) {
-        return Resolution::Unknown("the relationships part identity could not be established");
-    }
-    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(rels_name)) else {
-        return Resolution::discovered(None, entries_complete);
-    };
-    if rp.incomplete || !rp.inventory_complete {
-        return Resolution::Unknown("the relationships inventory was not fully examined");
-    }
-    let matches_kind = |kind: &str| kind == relationship_type;
-    if rp.rels.iter().any(|rel| matches_kind(&rel.kind) && rel.target_mode == package::TargetMode::Invalid) {
-        return Resolution::Unknown("a related relationship declares an unknown TargetMode");
-    }
-    let mut candidates = rp.rels.iter().filter(|rel| rel.target_mode == package::TargetMode::Internal && matches_kind(&rel.kind));
-    let Some(rel) = candidates.next() else { return Resolution::discovered(None, rp.inventory_complete) };
-    let Some(target) = rel.target_abs.as_deref().map(|name| name.trim_start_matches('/')).filter(|name| !name.is_empty()) else {
-        return Resolution::Unknown("the related part has no resolved target");
-    };
-    for other in candidates {
-        if !other.target_abs.as_deref().is_some_and(|name| name.trim_start_matches('/').eq_ignore_ascii_case(target)) {
-            return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
-        }
-    }
-    if package::selected_relationship_ids_compete(rp, matches_kind) || part_identity_competes(pkg, target) {
-        return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
-    }
-    let declaration = "[Content_Types].xml";
-    let manifest_complete = match entry_by_name(pkg, declaration) {
-        Resolution::One(entry) => established_role_xml(xml, entry).is_some(),
-        Resolution::Absent => false,
-        Resolution::Unknown(reason) => return Resolution::Unknown(reason),
-        Resolution::Ambiguous(reason) => return Resolution::Ambiguous(reason),
-    };
-    if part_identity_competes(pkg, declaration)
-        || !manifest_complete
-        || pkg.content_types.incomplete
-        || !pkg.content_types.established_strict(target, content_type)
-    {
-        return Resolution::Unknown("the related part's content type could not be established");
-    }
-    match entry_by_name(pkg, target) {
-        Resolution::One(entry) => Resolution::One(entry),
-        Resolution::Absent => Resolution::Unknown("the related part is missing"),
-        Resolution::Unknown(reason) => Resolution::Unknown(reason),
-        Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
-    }
-}
-
-fn part_identity_competes(pkg: &Package, name: &str) -> bool {
+pub(crate) fn part_identity_competes(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.collapsed_names*1,field.entries*1";
@@ -4259,7 +4096,7 @@ fn part_identity_competes(pkg: &Package, name: &str) -> bool {
 }
 
 /// Reuse the XML syntax, budget, and corruption gate before extracting role facts.
-fn established_role_xml<'a>(xml: &XmlScan, entry: &'a package::Entry) -> Option<&'a str> {
+pub(crate) fn established_role_xml<'a>(xml: &XmlScan, entry: &'a package::Entry) -> Option<&'a str> {
     if !xml_role_source_clean(xml, entry) {
         return None;
     }
