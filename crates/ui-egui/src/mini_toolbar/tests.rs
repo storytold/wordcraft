@@ -723,6 +723,61 @@ fn a_click_on_the_ribbon_puts_the_bar_away_until_the_selection_changes() {
     assert!(bar_shown(&h), "a press in the document brings the bar back for the same text");
 }
 
+/// Find selects a match to show it, so no bar covers it (#5017): from a Navigation result, the search box and F3.
+#[test]
+fn a_find_match_gets_no_bar_until_the_next_selection() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().session.view.nav_pane = true;
+    h.state_mut().nav_search_focus = true;
+    steps(&mut h);
+    // Ctrl+F's search box holds the selected text; typing replaces it and goes to the first match.
+    h.event(egui::Event::Text("lazy".into()));
+    steps(&mut h);
+    assert_eq!(h.state().session.selected_text(), "lazy", "the search went to the match");
+    assert!(!bar_shown(&h), "no bar over the match of the search box");
+
+    h.state_mut().run("select.text", json!({"text": "quick"})).unwrap();
+    steps(&mut h);
+    assert!(bar_shown(&h), "the next selection gets the bar");
+    let row = h.query_all_by_label_contains("the lazy dog").map(|n| n.rect()).find(|r| r.right() < canvas(&h).left()).expect("a result row");
+    click_at(&mut h, row.center());
+    assert_eq!(h.state().session.selected_text(), "lazy", "the click went to the result");
+    assert!(!bar_shown(&h), "no bar over a clicked result");
+
+    h.state_mut().run("select.text", json!({"text": "quick"})).unwrap();
+    h.state_mut().canvas.focus_pending = true;
+    steps(&mut h);
+    assert!(bar_shown(&h));
+    press_key(&mut h, egui::Key::F3, Default::default());
+    assert_eq!(h.state().session.selected_text(), "lazy", "F3 went to the match");
+    assert!(!bar_shown(&h), "no bar over F3's match");
+}
+
+/// Closing Find and Replace leaves its match selected, and Replace the next one: no bar over either.
+#[test]
+fn a_match_of_the_find_dialog_gets_no_bar_when_the_dialog_closes() {
+    for (command, params) in [("edit.findNext", json!({"text": "lazy"})), ("edit.replace", json!({"text": "lazy", "with": "idle"}))] {
+        let mut h = bar_over("brown fox");
+        h.state_mut().run("ui.dialog", json!({"name": "find"})).unwrap();
+        steps(&mut h);
+        h.state_mut().run(command, params).unwrap();
+        press_key(&mut h, egui::Key::Escape, Default::default());
+        assert!(!h.state().modal_open(), "the dialog closed");
+        assert_eq!(h.state().session.selected_text(), "lazy", "{command} went to the match");
+        assert!(!bar_shown(&h), "no bar over the match of {command}");
+    }
+}
+
+/// A search that finds nothing moves nothing: the selection the user made keeps its bar.
+#[test]
+fn a_find_without_a_match_leaves_the_bar() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().run("edit.find", json!({"text": "nowhere"})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().session.selected_text(), "brown fox");
+    assert!(bar_shown(&h), "the bar stays");
+}
+
 /// The ribbon's size list hangs over the page: picking from it is no press in the document, so
 /// the bar stays away.
 #[test]

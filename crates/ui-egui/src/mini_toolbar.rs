@@ -105,6 +105,14 @@ pub fn visible(app: &WordApp) -> bool {
     !app.session.sel.is_collapsed()
 }
 
+/// Keeps the bar away from the current selection when it is no longer `before`: Find and the accessibility
+/// checker select text to show it, not to format it (#5017). The next selection gets the bar as usual.
+pub(crate) fn put_away_if_moved(app: &mut WordApp, before: &wordcraft_engine::Selection) {
+    if app.session.sel != *before {
+        app.canvas.mini_dismissed = Some(app.session.sel.clone());
+    }
+}
+
 /// Shows the bar over the selection's anchor (`CanvasState::mini_anchor`, computed in this pass
 /// from this pass's selection rects). It runs inside the page view's body, because the task bar
 /// maps its anchor through the canvas view of its environment, and stays inside the view's rect.
