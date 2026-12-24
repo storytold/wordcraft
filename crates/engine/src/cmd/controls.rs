@@ -528,7 +528,7 @@ fn insert_block(s: &mut Session, mut ctl: ContentControl, a: &Pos, b: &Pos) -> C
         s.doc.insert_text(&Pos::new(story, a.path.clone(), 0), &text, &props)?;
     }
     let end_off = s.doc.para(story, &last).map(|p| p.len()).unwrap_or(0);
-    let end_props = s.doc.para(story, &last).map(|p| p.props_at(end_off).clone()).unwrap_or_default();
+    let end_props = s.doc.para(story, &last).map(|p| content_props(&s.doc, p.props_at(end_off))).unwrap_or_default();
     let mut end = Pos::new(story, last.clone(), end_off);
     if item.is_some() {
         end = s.doc.insert_object(&end, InlineObject::ControlEnd, &end_props)?;
@@ -1067,6 +1067,53 @@ mod editing_tests {
             assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1, "track_changes={track_changes}: control stays");
             assert_eq!(text(&s), "\u{2612}", "track_changes={track_changes}: new mark survives Accept All");
         }
+    }
+
+    #[test]
+    fn inserting_a_block_control_drops_tracked_revisions_from_end_markers() {
+        use wordcraft_doc::props::{CharProps, PropChange};
+        use wordcraft_doc::{Revision, RevisionKind};
+
+        // Block rich text control over a tracked insertion: Reject All keeps both markers balanced.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("hello"));
+        let ins_id = s.doc.revisions.len() as u32;
+        s.doc.revisions.push(Revision::new(RevisionKind::Insert, "Ada", "2026-12-01T00:00:00Z"));
+        let fmt_id = s.doc.revisions.len() as u32;
+        s.doc.revisions.push(Revision::new(RevisionKind::Format, "Ada", "2026-12-01T00:00:00Z"));
+        let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let len = p.len();
+        p.format(0, len, &|c| {
+            c.ins = Some(ins_id);
+            c.fmt_change = PropChange::boxed(fmt_id, CharProps::default());
+        })
+        .unwrap();
+        s.sel = crate::Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, len) };
+        run(&mut s, "developer.richText", json!({"tag": "block"}));
+        let r = s.doc.control_ranges(StoryRef::Body)[0].clone();
+        let end_props = s.doc.para_at(&r.end).unwrap().props_of_char(r.end.off).clone();
+        assert_eq!((end_props.ins, end_props.del, end_props.fmt_change), (None, None, None));
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+        assert!(!s.doc.has_unbalanced_controls());
+
+        // Repeating section over a tracked deletion: Accept All keeps both control pairs balanced.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("item"));
+        let del_id = s.doc.revisions.len() as u32;
+        s.doc.revisions.push(Revision::new(RevisionKind::Delete, "Ada", "2026-12-01T00:00:00Z"));
+        let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let len = p.len();
+        p.format(0, len, &|c| c.del = Some(del_id)).unwrap();
+        s.sel = crate::Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, len) };
+        run(&mut s, "developer.repeatingSection", json!({"tag": "rep"}));
+        let ranges = s.doc.control_ranges(StoryRef::Body);
+        assert_eq!(ranges.len(), 2);
+        for r in &ranges {
+            let end_props = s.doc.para_at(&r.end).unwrap().props_of_char(r.end.off).clone();
+            assert_eq!((end_props.ins, end_props.del, end_props.fmt_change), (None, None, None));
+        }
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 2);
+        assert!(!s.doc.has_unbalanced_controls());
     }
 
     fn replacement_control() -> Session {
