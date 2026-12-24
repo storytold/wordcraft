@@ -69,15 +69,6 @@ impl WordApp {
             match step {
                 GuardStep::Ask(doc) => return self.ask_prompt(doc, reason.take()),
                 GuardStep::Cancelled => {
-                    let cancelled_path = self
-                        .closing
-                        .as_ref()
-                        .filter(|c| c.then == "file.open")
-                        .and_then(|c| c.params.get("path").and_then(Value::as_str))
-                        .map(str::to_string);
-                    if let Some(path) = cancelled_path {
-                        crate::plugin_ui::open_cancelled_path(self, &path);
-                    }
                     self.cancel_closing();
                     return Ok(json!({"done": false}));
                 }
@@ -264,10 +255,15 @@ impl WordApp {
 
     /// End the operation without running anything; its owning window's prompt closes with it.
     fn cancel_closing(&mut self) {
-        if let Some(closing) = self.closing.take()
-            && let Some(id) = closing.prompt
-        {
-            self.close_prompt(closing.window, id);
+        if let Some(closing) = self.closing.take() {
+            if closing.then == "file.open"
+                && let Some(path) = closing.params.get("path").and_then(Value::as_str)
+            {
+                crate::plugin_ui::open_cancelled_path(self, path);
+            }
+            if let Some(id) = closing.prompt {
+                self.close_prompt(closing.window, id);
+            }
         }
     }
 

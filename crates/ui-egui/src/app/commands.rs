@@ -172,6 +172,7 @@ impl WordApp {
         let password_retry = id == "file.open" && params.get("password").is_some();
         let deferred = if password_retry
             && let Some(path) = open_path.as_deref()
+            && self.plugin_open.iter().filter(|d| d.path == path).count() == 1
             && let Some(i) = self.plugin_open.iter().position(|d| d.path == path)
         {
             Some((i, self.plugin_open.remove(i)))

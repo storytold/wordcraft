@@ -862,6 +862,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                     if r.replica.is_ready() {
                         r.pinned = r.replica.sticky(&s.sel.anchor).zip(r.replica.sticky(&s.sel.focus));
                     }
+                    // Restore a content checkpoint so the next Undo asks the shared replica
+                    // instead of picking an older local formatting-only step.
+                    s.push_undo("Redo", s.doc.clone(), s.sel.clone());
                 }
             }
             Ok(None) => {

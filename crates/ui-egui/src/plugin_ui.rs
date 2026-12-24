@@ -428,6 +428,9 @@ fn show_dialog(app: &mut WordApp, plugin: &str, raw: Value) {
 pub(crate) fn finish_pending_open(app: &mut WordApp, path: &str, result: &Value) {
     let Some(i) = app.plugin_open.iter().position(|d| d.path == path) else { return };
     if result.get("pending").is_some() {
+        if app.plugin_open[i].prompt.is_none() {
+            app.plugin_open[i].prompt = app.dialog_host.open_dialogs().into_iter().rev().find(|d| d.key.as_deref() == Some("password")).map(|d| d.id);
+        }
         return;
     }
     let d = app.plugin_open.remove(i);

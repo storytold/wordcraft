@@ -38,6 +38,11 @@ pub struct ButtonsForm {
     pub document: Option<u64>,
     /// The document's macros, to pick one from.
     pub macros: Vec<String>,
+    /// The provider for each entry in `macros` (parallel vector).
+    pub macro_plugins: Vec<Option<String>>,
+    /// The index of the picked list entry, when one was selected from the list.
+    #[serde(skip)]
+    pub macro_pick: String,
     pub macro_name: String,
     /// The macro add-in the name belongs to, when the form came from one provider's list.
     pub plugin: Option<String>,
@@ -142,17 +147,24 @@ pub fn buttons_dialog(app: &mut WordApp, macro_name: Option<&str>, plugin: Optio
     if visible()
         && let Ok(r) = app.session.run("developer.macros", &json!({}))
     {
-        f.macros = r
-            .get("macros")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get("name").and_then(Value::as_str))
-            .map(str::to_string)
-            .take(1000)
-            .collect();
+        let list = r.get("macros").and_then(Value::as_array).into_iter().flatten().take(1000);
+        for m in list {
+            if let Some(name) = m.get("name").and_then(Value::as_str) {
+                f.macros.push(name.to_string());
+                f.macro_plugins.push(m.get("plugin").and_then(Value::as_str).map(str::to_string));
+            }
+        }
     }
     f.macro_name = macro_name.map(str::to_string).or_else(|| f.macros.first().cloned()).unwrap_or_default();
+    if let Some(i) = f.macros.iter().position(|n| n == &f.macro_name)
+        && f.plugin.is_none()
+    {
+        f.macro_pick = i.to_string();
+        f.plugin = f.macro_plugins.get(i).cloned().flatten();
+    }
+    if let Some(p) = plugin {
+        f.plugin = Some(p.to_string());
+    }
     DevDialog::RibbonButtons(f)
 }
 
@@ -480,11 +492,39 @@ fn buttons(app: &mut WordApp, ui: &mut Ui, f: &mut ButtonsForm) -> bool {
     ui.strong(tl!("New button"));
     egui::Grid::new("dev_button_form").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
         ui.label(tl!("Macro:"));
-        let macros: Vec<Entry<String>> = f.macros.iter().map(|m| Entry::new(m.clone(), m.clone())).collect();
-        ComboBox::new("", Bind::bound(&mut f.macro_name), &macros).show(ui);
+        let duplicate = f.macros.iter().enumerate().any(|(i, n)| f.macros.iter().enumerate().any(|(j, m)| i != j && m == n));
+        let macros: Vec<Entry<String>> = f
+            .macros
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let label = if duplicate {
+                    match f.macro_plugins.get(i).and_then(|p| p.as_deref()) {
+                        Some(p) if !p.is_empty() => format!("{m} ({p})"),
+                        _ => m.clone(),
+                    }
+                } else {
+                    m.clone()
+                };
+                Entry::new(label, i.to_string())
+            })
+            .collect();
+        let before_pick = f.macro_pick.clone();
+        ComboBox::new("", Bind::bound(&mut f.macro_pick), &macros).show(ui);
+        if f.macro_pick != before_pick
+            && let Ok(i) = f.macro_pick.parse::<usize>()
+            && let Some(name) = f.macros.get(i).cloned()
+        {
+            f.macro_name = name;
+            f.plugin = f.macro_plugins.get(i).cloned().flatten();
+        }
         ui.end_row();
         ui.label("");
-        ui.add(egui::TextEdit::singleline(&mut f.macro_name).hint_text(tl!("or type a name: Module1.Go")).desired_width(260.0));
+        let typed = ui.add(egui::TextEdit::singleline(&mut f.macro_name).hint_text(tl!("or type a name: Module1.Go")).desired_width(260.0));
+        if typed.changed() {
+            f.plugin = None;
+            f.macro_pick.clear();
+        }
         ui.end_row();
         ui.label(tl!("Label:"));
         ui.add(egui::TextEdit::singleline(&mut f.label).hint_text(tl!("the macro's name")).desired_width(260.0));
