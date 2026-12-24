@@ -1623,3 +1623,248 @@ fn n2_f6_nested_unresolved_entity_defeats_timestamp_grading() {
         );
     }
 }
+
+fn doc_with_core_xml_at(part: &str, core_xml: &str) -> Doc {
+    let mut d = Doc::minimal();
+    d.add_with_override(part, CT_CORE_PROPS, core_xml);
+    let root_rels = rels_xml(&format!(
+        concat!(
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{}" Target="{}"/>"#,
+        ),
+        REL_CORE_PROPS, part,
+    ));
+    d.set("_rels/.rels", root_rels);
+    d
+}
+
+fn assert_foreign_core_root_withheld(label: &str, part: &str, report: &Report) {
+    assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+    assert!(!has(report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+    assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains(part) && n.contains("COREPROP-TIMESTAMP") && n.contains("coreProperties")),
+        "{label}: expected coverage note naming {part}, coreProperties, and COREPROP-TIMESTAMP, got {:?}",
+        report.coverage_notes
+    );
+}
+
+#[test]
+fn finding3_start_form_foreign_root_withholds_check() {
+    let cases = [
+        (
+            "start foreign root with bad timestamp",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<x:root xmlns:x="urn:foreign" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T25:04:05Z</dcterms:modified>"#,
+                r#"</x:root>"#,
+            ),
+        ),
+        (
+            "start foreign root without timestamps",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><x:root xmlns:x="urn:foreign"></x:root>"#,
+        ),
+        ("start unprefixed foreign root", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><root></root>"#),
+        (
+            "start core-properties namespace with wrong local name",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:other xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"></cp:other>"#,
+            ),
+        ),
+        (
+            "start mc:AlternateContent foreign root",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                r#"<mc:Choice Requires="w14"/><mc:Fallback/>"#,
+                r#"</mc:AlternateContent>"#,
+            ),
+        ),
+    ];
+    for (label, xml) in cases {
+        let report = validate(&doc_with_core_xml(xml));
+        assert_foreign_core_root_withheld(label, "docProps/core.xml", &report);
+    }
+
+    let custom_part = "custom/meta.xml";
+    let custom_report = validate(&doc_with_core_xml_at(custom_part, cases[0].1));
+    assert_foreign_core_root_withheld("start foreign root at custom target path", custom_part, &custom_report);
+}
+
+#[test]
+fn finding3_empty_form_foreign_root_withholds_check() {
+    let cases = [
+        ("empty prefixed foreign root", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><x:root xmlns:x="urn:foreign"/>"#),
+        ("empty unprefixed foreign root", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><root/>"#),
+        (
+            "empty core-properties namespace with wrong local name",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:other xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
+            ),
+        ),
+        (
+            "empty mc:AlternateContent foreign root",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"/>"#,
+        ),
+    ];
+    for (label, xml) in cases {
+        let report = validate(&doc_with_core_xml(xml));
+        assert_foreign_core_root_withheld(label, "docProps/core.xml", &report);
+    }
+}
+
+#[test]
+fn finding3_core_properties_local_name_in_foreign_namespace_withholds_check() {
+    let cases = [
+        (
+            "start coreProperties in foreign namespace with bad timestamp",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<x:coreProperties xmlns:x="urn:foreign" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T25:04:05Z</dcterms:modified>"#,
+                r#"</x:coreProperties>"#,
+            ),
+        ),
+        (
+            "empty coreProperties in foreign namespace",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><x:coreProperties xmlns:x="urn:foreign"/>"#,
+        ),
+        (
+            "start coreProperties with foreign default namespace",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><coreProperties xmlns="urn:foreign"></coreProperties>"#,
+        ),
+        (
+            "empty coreProperties with foreign default namespace",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><coreProperties xmlns="urn:foreign"/>"#,
+        ),
+        ("start unnamespaced coreProperties", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><coreProperties></coreProperties>"#),
+        ("empty unnamespaced coreProperties", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><coreProperties/>"#),
+    ];
+    for (label, xml) in cases {
+        let report = validate(&doc_with_core_xml(xml));
+        assert_foreign_core_root_withheld(label, "docProps/core.xml", &report);
+    }
+}
+
+#[test]
+fn finding3_cp_prefix_bound_to_foreign_uri_withholds_check() {
+    let cases = [
+        (
+            "start cp:coreProperties bound to urn:foreign with bad timestamp",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="urn:foreign" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T25:04:05Z</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+        ),
+        (
+            "empty cp:coreProperties bound to urn:foreign",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="urn:foreign"/>"#,
+        ),
+        (
+            "empty cp:coreProperties bound to custom-properties URI",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"/>"#,
+            ),
+        ),
+        (
+            "empty cp:coreProperties bound to case-mismatched core-properties URI",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/Core-Properties"/>"#,
+            ),
+        ),
+    ];
+    for (label, xml) in cases {
+        let report = validate(&doc_with_core_xml(xml));
+        assert_foreign_core_root_withheld(label, "docProps/core.xml", &report);
+    }
+}
+
+#[test]
+fn finding3_genuine_core_properties_root_empty_and_no_timestamps_preserve_pass() {
+    let cases = [
+        (
+            "self-closing cp:coreProperties",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
+            ),
+        ),
+        (
+            "self-closing custom prefix coreProperties",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<p:coreProperties xmlns:p="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
+            ),
+        ),
+        (
+            "self-closing default-namespace coreProperties",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<coreProperties xmlns="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
+            ),
+        ),
+        (
+            "paired empty cp:coreProperties",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"></cp:coreProperties>"#,
+            ),
+        ),
+        (
+            "genuine cp:coreProperties with non-timestamp children only",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+                r#"<dc:title>Test</dc:title><dc:creator>Author</dc:creator>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+        ),
+        (
+            "genuine default-namespace coreProperties with non-timestamp child",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<coreProperties xmlns="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+                r#"<dc:title>Test</dc:title>"#,
+                r#"</coreProperties>"#,
+            ),
+        ),
+    ];
+    for (label, xml) in cases {
+        let report = validate(&doc_with_core_xml(xml));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
+        assert!(report.coverage_notes.is_empty(), "{label}: {:?}", report.coverage_notes);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
+    }
+
+    // Genuine cp:coreProperties containing a nested mc:AlternateContent must NOT be mistaken for
+    // a foreign root (AuxOpen::Skip only indicates a foreign root at the document element).
+    let nested_alt = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback/></mc:AlternateContent>"#,
+        r#"</cp:coreProperties>"#,
+    );
+    let alt_report = validate(&doc_with_core_xml(nested_alt));
+    assert_eq!(alt_report.verdict, Verdict::Pass, "nested mc:AlternateContent under genuine root: {alt_report:?}");
+    assert!(alt_report.findings.is_empty(), "{:?}", alt_report.findings);
+    assert!(alt_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{alt_report:?}");
+    assert!(
+        !alt_report.coverage_notes.iter().any(|n| n.contains("coreProperties") && n.contains("COREPROP-TIMESTAMP")),
+        "nested mc:AlternateContent must not emit foreign-root note: {:?}",
+        alt_report.coverage_notes
+    );
+}

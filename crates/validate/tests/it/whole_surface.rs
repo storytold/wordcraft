@@ -734,3 +734,32 @@ fn f8_combined_main_ambiguity_and_mixed_profile_case_collision_is_zip_order_inde
         assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("ambiguous")), "{r:?}");
     });
 }
+
+#[test]
+fn foreign_core_properties_root_is_incomplete_and_unclaimed() {
+    for (label, xml) in [
+        (
+            "start foreign root",
+            concat!(
+                r#"<x:root xmlns:x="urn:foreign" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T25:04:05Z</dcterms:modified>"#,
+                r#"</x:root>"#,
+            ),
+        ),
+        ("empty foreign root", r#"<x:root xmlns:x="urn:foreign"/>"#),
+        ("foreign-namespace coreProperties", r#"<x:coreProperties xmlns:x="urn:foreign"/>"#),
+        ("cp prefix bound to foreign URI", r#"<cp:coreProperties xmlns:cp="urn:foreign"/>"#),
+    ] {
+        both_orders(core_properties_doc(xml, false, false), |r| {
+            assert_eq!(r.verdict, Verdict::Incomplete, "{label}: {r:?}");
+            assert!(r.findings.is_empty(), "{label}: {:?}", r.findings);
+            assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {r:?}");
+            assert!(
+                r.coverage_notes.iter().any(|n| n.contains("docProps/core.xml") && n.contains("COREPROP-TIMESTAMP")),
+                "{label}: {:?}",
+                r.coverage_notes
+            );
+        });
+    }
+}

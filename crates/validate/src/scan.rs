@@ -6384,7 +6384,7 @@ pub(crate) fn parse_custom_prop_names(text: &str, cap: usize, guard: &mut ParseG
 /// The custom-properties namespace (docProps/custom.xml).
 const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
 /// The core-properties namespace (docProps/core.xml).
-const NS_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+pub(crate) const NS_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
 /// The Dublin Core Terms namespace (`dcterms:created`, `dcterms:modified`, `dcterms:W3CDTF`).
 const NS_DCTERMS: &str = "http://purl.org/dc/terms/";
 /// The XML Schema Instance namespace (`xsi:type`).
@@ -6450,11 +6450,17 @@ impl CoreTimestamp {
     }
 }
 
+/// Whether an element identity is the OOXML core-properties root `{NS_CORE_PROPS}coreProperties`.
+fn is_core_properties_root(id: &ElemId<'_>) -> bool {
+    id.ns == Some(NS_CORE_PROPS.as_bytes()) && id.local == "coreProperties"
+}
+
 /// Streaming state for [`parse_coreprops_timestamps`].
 struct CorePropsWalk {
     depth: usize,
     roots: usize,
     in_root: bool,
+    foreign_root: bool,
     active: Option<CoreTimestamp>,
     active_child_depth: usize,
 }
@@ -6478,10 +6484,15 @@ impl CorePropsWalk {
         }
         match aux_open(guard, alt, res, e, false)? {
             AuxOpen::Stop => return Some(false),
-            AuxOpen::Skip => {}
+            AuxOpen::Skip => {
+                if self.depth == 1 {
+                    self.foreign_root = true;
+                }
+            }
             AuxOpen::Process(id, attrs) => {
                 if self.depth == 1 {
-                    self.in_root = id.ns == Some(NS_CORE_PROPS.as_bytes()) && id.local == "coreProperties";
+                    self.in_root = is_core_properties_root(&id);
+                    self.foreign_root = !self.in_root;
                 } else if self.depth == 2
                     && self.in_root
                     && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
@@ -6518,9 +6529,15 @@ impl CorePropsWalk {
         guard.leave();
         match open? {
             AuxOpen::Stop => return Some((false, None)),
-            AuxOpen::Skip => {}
+            AuxOpen::Skip => {
+                if self.depth == 0 {
+                    self.foreign_root = true;
+                }
+            }
             AuxOpen::Process(id, attrs) => {
-                if self.depth == 1
+                if self.depth == 0 {
+                    self.foreign_root = !is_core_properties_root(&id);
+                } else if self.depth == 1
                     && self.in_root
                     && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
                 {
@@ -6562,6 +6579,7 @@ pub(crate) struct CorePropsLoss {
     pub(crate) capped: bool,
     pub(crate) ns_budget_exhausted: bool,
     pub(crate) doctype_unevaluated: bool,
+    pub(crate) foreign_root: bool,
 }
 
 /// Classification of a prolog `DOCTYPE` declaration in `core.xml`.
@@ -6583,6 +6601,15 @@ struct CorePropsParseState {
 }
 
 impl CorePropsParseState {
+    fn loss(&self, capped: bool) -> CorePropsLoss {
+        CorePropsLoss {
+            capped,
+            ns_budget_exhausted: self.ns_budget_exhausted,
+            doctype_unevaluated: self.doctype_unevaluated,
+            foreign_root: self.walk.foreign_root,
+        }
+    }
+
     /// Process one non-EOF XML event. Returns `None` on malformation, `Some((keep_going, finished))` otherwise.
     fn step(
         &mut self,
@@ -6806,7 +6833,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         rules: "COREPROP-TIMESTAMP";
         collections: "parser.parse_coreprops_timestamps*1,type.Vec*4";
         scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
-        loss: "source unavailable or malformed; XML event/depth/namespace budget; element count cap; per-value capture cap";
+        loss: "source unavailable or malformed; unexpected document element; XML event/depth/namespace budget; element count cap; per-value capture cap";
         fallback: "retain completed prefix elements on budget loss; return per-value truncation and bounded overflow-shape facts so caller abstains/marks Incomplete on unresolved entities first, grades modified with a nested child as an observed nested-child error, grades truncated modified matching a measured overlong shape (G82 300 digits / G86 canonical UTC + 260 digits) as an observed overlong error, and abstains/marks Incomplete on any other truncated value";
         package_loss: "independent";
     }
@@ -6819,7 +6846,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
     let mut out: Vec<CoreTimestamp> = Vec::new();
     let mut capped = false;
     let mut state = CorePropsParseState {
-        walk: CorePropsWalk { depth: 0, roots: 0, in_root: false, active: None, active_child_depth: 0 },
+        walk: CorePropsWalk { depth: 0, roots: 0, in_root: false, foreign_root: false, active: None, active_child_depth: 0 },
         alt: AltSuppress::new(),
         at_start: true,
         doctype_seen: false,
@@ -6837,8 +6864,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
             return None;
         };
         if matches!(event, Event::Eof) {
-            let loss = CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted, doctype_unevaluated: state.doctype_unevaluated };
-            return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, loss));
+            return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, state.loss(capped)));
         }
         let (keep_going, finished) = state.step(event, reader.resolver(), guard, text, offset)?;
         if let Some(ts) = finished {
@@ -6853,7 +6879,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         }
         buf.clear();
     }
-    Some((out, CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted, doctype_unevaluated: state.doctype_unevaluated }))
+    Some((out, state.loss(capped)))
 }
 
 /// Append raw UTF-8 text or CDATA bytes to an active core-property timestamp element.

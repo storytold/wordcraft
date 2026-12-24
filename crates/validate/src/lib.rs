@@ -3578,7 +3578,7 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         rules: "COREPROP-TIMESTAMP";
         collections: "parser.parse_coreprops_timestamps*1";
         scope: "source-local bounded extraction from the relationship-selected core-properties part; raw text without trimming";
-        loss: "source unavailable or malformed; XML event/depth/namespace budget; element count cap; per-value capture cap";
+        loss: "source unavailable or malformed; unexpected document element; XML event/depth/namespace budget; element count cap; per-value capture cap";
         fallback: "retain findings produced from complete prefix values; abstain on unmeasured shapes; return false so checks_run never claims an incomplete, malformed, or skipped scan";
         package_loss: "independent";
     }
@@ -3608,6 +3608,10 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         None
     };
     let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, acc);
+    if loss.foreign_root {
+        acc.note(format!("{part} does not have a {{{}}}coreProperties root element; COREPROP-TIMESTAMP was not checked", scan::NS_CORE_PROPS));
+        acc.set_incomplete();
+    }
     if loss.doctype_unevaluated {
         acc.note(format!("{part} contains an unevaluated DOCTYPE subset; COREPROP-TIMESTAMP coverage is incomplete"));
         acc.set_incomplete();
@@ -3621,7 +3625,7 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         acc.note(format!("{part} exceeded the {cap}-entry budget; later core-property timestamps were not recorded"));
         acc.set_incomplete();
     }
-    xml.part_syntax_complete(&part) && budget.is_none() && !loss.doctype_unevaluated && !loss.capped && !any_incomplete
+    xml.part_syntax_complete(&part) && budget.is_none() && !loss.foreign_root && !loss.doctype_unevaluated && !loss.capped && !any_incomplete
 }
 
 enum CoreTimestampStructural {
