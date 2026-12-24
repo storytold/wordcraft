@@ -4581,6 +4581,15 @@ fn compare_section_breaks_keep_inheriting_the_originals_headers() {
     let mut s = Session::new(build(&["A", "B"], &[0], true));
     s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(footers(&s), vec![footer(true)], "defining break dropped, final section");
+
+    // The break that inherits the footer is deleted, and the one that defines it is edited away.
+    crate::io::save_path(&path, &build(&["A edited", "C"], &[], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break deleted");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    // The edited paragraph's own break is not restored (#10404), the deleted one is, with the footer.
+    assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break deleted, rejected");
 }
 
 /// #11097: editing the paragraph that ends a section keeps its break, header and page setup.

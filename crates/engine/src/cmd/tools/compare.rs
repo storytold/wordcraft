@@ -1280,7 +1280,8 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
     };
     let ops = lcs_ops(&old.iter().map(key).collect::<Vec<_>>(), &new.iter().map(key).collect::<Vec<_>>(), ctx.budget);
     let mut out: Vec<Arc<Block>> = Vec::new();
-    let has_breaks = new.iter().any(|b| b.as_para().is_some_and(|p| p.section.is_some()));
+    let has_break = |b: &Arc<Block>| b.as_para().is_some_and(|p| p.section.is_some());
+    let has_breaks = old.iter().any(has_break) || new.iter().any(has_break);
     let sections = if has_breaks { original_sections(old, &doc.last_section) } else { Vec::new() };
     let mut result_headers = ResultHeaders::default();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
@@ -1352,12 +1353,21 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
                         _ => {
-                            if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| {
+                            if let Some(deleted) = a {
+                                let mut blk = mark_block(deleted, &|c| {
                                     // An existing deletion is another author's: keep their revision
                                     // stamp instead of re-attributing the paragraph to this compare.
                                     c.del.get_or_insert(ctx.del);
-                                })));
+                                });
+                                // A deleted break is the original's own, but the break that defines
+                                // what it inherits may be gone from the result (its paragraph was
+                                // edited), and Reject All would bring it back showing another header.
+                                if let Block::Para(p) = &mut blk
+                                    && let Some(sect) = p.section.as_deref_mut()
+                                {
+                                    use_original_headers(sect, &sections, i + x, result_headers.after(&out));
+                                }
+                                out.push(Arc::new(blk));
                             }
                             if let Some(x) = b {
                                 let mut blk = (**x).clone();
