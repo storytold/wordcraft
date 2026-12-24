@@ -9,11 +9,22 @@ const ONE_PAGE: Vec2 = vec2(1440.0, 900.0);
 /// Room for two pages side by side.
 const TWO_PAGES: Vec2 = vec2(1920.0, 1040.0);
 
+/// Text for `text.insert`, some fifteen pages of it for `n` = 1000.
+fn words(n: usize) -> serde_json::Value {
+    json!({"text": "plain words that fill the lines of many pages ".repeat(n)})
+}
+
 /// A window of `size` in the view `layout` over some fifteen pages of text.
 fn window(size: Vec2, layout: &str) -> H {
+    window_over(size, &[("text.insert", words(1000)), (layout, json!({}))])
+}
+
+/// A window of `size` over the document that `commands` make.
+fn window_over(size: Vec2, commands: &[(&str, serde_json::Value)]) -> H {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
-    a.run("text.insert", json!({"text": "plain words that fill the lines of many pages ".repeat(1000)})).unwrap();
-    a.run(layout, json!({})).unwrap();
+    for (id, params) in commands {
+        a.run(id, params.clone()).unwrap();
+    }
     a.ui.animations = crate::theme::Animations::Off;
     let mut h = crate::test_harness::builder().with_size(size).with_step_dt(1.0 / 60.0).build_ui_state(
         |ui, app: &mut WordApp| {
@@ -66,6 +77,14 @@ fn wheel(h: &mut H, by: f32) {
     h.app_frame();
 }
 
+/// Leaves the caret at the document's start, with the middle of the window `y` screen points below the top of page `page`.
+fn leave_the_caret(h: &mut H, page: usize, y: f32) {
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    steps(h, 2);
+    let by = h.state().canvas.laid_page_rects()[page].min.y + y - view(h).center().y;
+    wheel(h, by);
+}
+
 /// A press and a release of `key`, to come in one frame.
 fn tap(key: Key) -> [Event; 2] {
     [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE })
@@ -87,13 +106,13 @@ fn usual_step(h: &mut H) -> f64 {
     (0..4).map(|_| press(h, Modifiers::NONE, Key::PageDown)).fold(0.0, f64::max)
 }
 
-/// The view has left the caret: `key` moves the view on from where it is, by no more than the usual step, and the caret
-/// comes along, as far from the page's side as it was.
-fn goes_on_from_the_window(h: &mut H, what: &str, key: Key, step: f64) {
+/// The view has left the caret: `key` moves the view on from where it is, by no more than `farthest`, as a rule the usual
+/// step, and the caret comes along, as far from the page's side as it was.
+fn goes_on_from_the_window(h: &mut H, what: &str, key: Key, farthest: f64) {
     assert!(!caret_in_window(h), "{what}: the view has left the caret");
     let across = caret(h).x;
     let moved = press(h, Modifiers::NONE, key) * if key == Key::PageDown { 1.0 } else { -1.0 };
-    assert!(moved > 0.0 && moved <= step + 1.0, "{what}, {key:?}: the first press moves the view by {moved}, the next ones by {step}");
+    assert!(moved > 0.0 && moved <= farthest + 1.0, "{what}, {key:?}: the first press moves the view by {moved}, not by up to {farthest}");
     assert!(caret_in_window(h) && (caret(h).x - across).abs() < 10.0, "{what}, {key:?}: the caret comes along");
 }
 
@@ -118,6 +137,42 @@ fn the_first_page_key_goes_on_from_the_text_in_the_window() {
             goes_on_from_the_window(&mut h, what, key, step);
         }
     }
+
+    // A block made with the mouse is not in column mode: the key ends it, as it ends any selection.
+    put_caret(&mut h, 1, 300.0);
+    h.state_mut().run("select.column", json!({"from": {"page": 1, "x": 120, "y": 300}, "to": {"page": 1, "x": 300, "y": 380}})).unwrap();
+    wheel(&mut h, 5000.0);
+    goes_on_from_the_window(&mut h, "a block made with the mouse", Key::PageDown, step);
+    assert!(h.state().session.column_segments().is_none() && h.state().session.sel.is_collapsed(), "the key ends the block");
+}
+
+/// The caret can't stand on a page without text, which a section that starts on an odd page can leave before it, nor on a
+/// repeated table heading, which for the caret is the one on the table's first page. With either in the middle of the window
+/// the press goes on from the text beside it.
+#[test]
+fn the_first_page_key_goes_on_from_beside_an_empty_page_or_a_repeated_heading() {
+    let commands = [
+        ("text.insert", words(320)),
+        ("layout.break", json!({"kind": "oddPage"})),
+        ("text.insert", words(100)),
+        ("text.newParagraph", json!({})),
+        ("insert.table", json!({"rows": 250, "cols": 1})),
+        ("table.properties", json!({"headerRow": true})),
+    ];
+    let mut h = window_over(ONE_PAGE, &commands);
+    let step = usual_step(&mut h);
+    let layout = h.state_mut().session.layout();
+    let empty = layout.pages.iter().position(|page| page.items.is_empty()).expect("an empty page before the second section");
+    let headed = |page: &wordcraft_layout::Page| page.items.iter().any(|item| matches!(item, wordcraft_layout::Placed::Cell { row: 0, .. }));
+    let heading = layout.pages.iter().rposition(headed).expect("a table over several pages") - 1;
+    // At the middle of the empty page no text is in the window, and the press passes that page too. In the margin above the
+    // heading the heading is the nearest text.
+    for (what, page, y, farthest) in [("an empty page", empty, 528.0, 2.0 * step), ("a repeated heading", heading, 60.0, step)] {
+        for key in [Key::PageDown, Key::PageUp] {
+            leave_the_caret(&mut h, page, y);
+            goes_on_from_the_window(&mut h, what, key, farthest);
+        }
+    }
 }
 
 /// The same in Web Layout's one long page, with pages side by side, where the press leaves their row, and when a narrower
@@ -140,12 +195,12 @@ fn the_first_page_key_goes_on_from_the_window_in_other_layouts() {
     }
 }
 
-/// Shift and a block selection extend from the selection's own end, and Ctrl+Page Down (Find Next) goes on from there,
-/// wherever the view is.
+/// Shift, and a block selection in column mode, extend from the selection's own end, and Ctrl+Page Down (Find Next) goes on
+/// from there, wherever the view is.
 #[test]
 fn page_keys_of_a_selection_step_from_its_end() {
     let mut h = window(ONE_PAGE, "view.printLayout");
-    let cases = [("Shift", false, Modifiers::SHIFT), ("a block selection", true, Modifiers::NONE), ("Ctrl", false, Modifiers::COMMAND)];
+    let cases = [("Shift", false, Modifiers::SHIFT), ("column mode", true, Modifiers::NONE), ("Ctrl", false, Modifiers::COMMAND)];
     for (what, block, modifiers) in cases {
         put_caret(&mut h, 1, 300.0);
         h.state_mut().run("select.column", json!({"on": block})).unwrap();

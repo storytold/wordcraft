@@ -1,5 +1,6 @@
 use craft::behavior::editor::EditorInput;
 use craft::behavior::intent::{MoveMods, NavMove};
+use wordcraft_layout::hit::page_lines;
 
 use super::pages::page_render_options;
 use super::story::dims_body;
@@ -28,8 +29,9 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
     // Only the key alone: with Shift it extends the selection from its end, with Ctrl it finds the next match from there.
     // And only as the pass's first input: after another one the caret is where that put it.
     let Some(EditorInput::Move(key @ (NavMove::PageUp | NavMove::PageDown), MoveMods::PLAIN)) = pass.editor_input.first() else { return };
-    // A header, a note or a text box does not go on in the window. A block selection extends from its end too, KeyTips and
-    // an equation keep their keys, and a caret that a command has just moved has the view following it.
+    // A header, a note or a text box does not go on in the window. In column mode the key extends the block from its end too;
+    // any other block ends with the key, as a selection does. KeyTips and an equation keep their keys, and a caret that a
+    // command has just moved has the view following it.
     if app.session.sel.focus.story != StoryRef::Body
         || app.session.column_mode
         || app.keytips_active
@@ -52,9 +54,28 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
     let away = |placed: &PlacedPage| (placed.rect.min.y - middle).max(middle - placed.rect.max.y);
     let nearer = |a: &&PlacedPage, b: &&PlacedPage| away(a).total_cmp(&away(b));
     // Of pages side by side Page Down starts on the last and Page Up on the first, so the press leaves their row.
-    let placed = if *key == NavMove::PageDown { body.pages.iter().rev().min_by(nearer) } else { body.pages.iter().min_by(nearer) };
+    let down = *key == NavMove::PageDown;
+    let placed = if down { body.pages.iter().rev().min_by(nearer) } else { body.pages.iter().min_by(nearer) };
     let Some(placed) = placed else { return };
-    let place = json!({"page": placed.page, "x": caret.x, "y": placed.to_page(pos2(0.0, middle)).y});
+    let middle = placed.to_page(pos2(0.0, middle)).y as f32;
+    // The text on `page` nearest the middle, or the first line under a repeated table heading: in that heading the caret would
+    // be on the table's first page.
+    let text_on = |page: usize| {
+        let laid = layout.pages.get(page)?;
+        // The place at height `y`, if the caret stands on this page there.
+        let stands = |y: f32| {
+            let at = layout.hit(page, caret.x, y, StoryRef::Body)?;
+            (layout.caret_on(&at, page)?.page == page).then(|| json!({"page": page, "x": caret.x, "y": y}))
+        };
+        // The middle counted from this page's top, with the pages one under the other.
+        let nearest = middle + laid.h * (placed.page as f32 - page as f32);
+        stands(nearest).or_else(|| page_lines(laid, StoryRef::Body).iter().find_map(|line| stands(line.top + 1.0)))
+    };
+    // A page can be without text, as the one that a section starting on an odd page leaves before it. Then comes the next page
+    // the key's way that has some, and if none has, the nearest one the other way.
+    let (before, after) = ((0..placed.page).rev(), placed.page + 1..layout.pages.len());
+    let place = text_on(placed.page).or_else(|| if down { after.chain(before).find_map(text_on) } else { before.chain(after).find_map(text_on) });
+    let Some(place) = place else { return };
     // Part of the key press: a macro being recorded takes the key alone.
     let recording = app.session.recording.take();
     let _ = app.session.run("caret.set", &place);
