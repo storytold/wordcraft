@@ -828,6 +828,40 @@ fn picture_pipeline() {
     assert!(s.run("picture.crop", &json!({"left": 0.1})).is_err());
 }
 
+/// A picture from elsewhere never takes on the Reset Picture or look history of one with the same bytes.
+#[test]
+fn a_pasted_picture_does_not_take_on_the_history_of_a_stored_copy() {
+    for route in ["paste", "cells", "quick part"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+        s.run("picture.border", &json!({"width": 3})).unwrap();
+        let mut picture = selected(&s).unwrap().1;
+        let InlineObject::Image { media, .. } = &mut picture else { panic!("a picture") };
+        assert!(s.originals.contains_key(media) && s.picture_looks.contains_key(media), "the picture carries its history");
+        let bytes = std::collections::BTreeMap::from([("image99.png".to_string(), s.doc.media[media.as_str()].clone())]);
+        *media = "image99.png".into();
+        let mut p = wordcraft_doc::Paragraph::new();
+        p.insert_object(0, picture, &Default::default()).unwrap();
+        let mut block = wordcraft_doc::Block::Para(p.clone());
+        s.run("caret.docEnd", &json!({})).unwrap();
+        if route == "cells" {
+            let mut t = wordcraft_doc::Table::new(1, 1, 100.0);
+            t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+            block = wordcraft_doc::Block::Table(t);
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        }
+        let frag = wordcraft_doc::edit::Fragment::new(vec![block], Default::default(), bytes);
+        if route == "quick part" {
+            s.building_blocks.insert("logo".into(), frag);
+            s.run("insert.quickParts", &json!({"insert": "logo"})).unwrap();
+        } else {
+            super::super::paste::insert_spaced(&mut s, frag).unwrap();
+        }
+        assert!(s.doc.media.contains_key("image99.png"), "{route}: the picture keeps a key of its own");
+        assert!(!s.originals.contains_key("image99.png") && !s.picture_looks.contains_key("image99.png"), "{route}");
+    }
+}
+
 /// A `sharpen` too small to be a normal blur width must not reach the blur, which asserts on it.
 #[test]
 fn a_tiny_sharpen_value_does_not_panic() {

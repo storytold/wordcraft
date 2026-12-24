@@ -118,6 +118,55 @@ fn copy_paste_round_trip() {
     assert!(d.plain_text(StoryRef::Body).starts_with("XYalpha"));
 }
 
+/// Every use of a pasted picture (deep in groups, cell backgrounds) shares a stored copy not kept apart.
+#[test]
+fn adopt_fragment_reuses_media_with_the_same_bytes() {
+    let image = serde_json::json!({"type": "image", "media": "image9.png", "w": 10.0, "h": 10.0});
+    let mut obj: InlineObject = serde_json::from_value(image).unwrap();
+    for _ in 0..MAX_BOX_DEPTH + 4 {
+        let children = vec![crate::para::GroupChild { x: 0.0, y: 0.0, obj }];
+        obj = InlineObject::Group { w: 10.0, h: 10.0, ch_w: 10.0, ch_h: 10.0, float: Default::default(), children, canvas: None };
+    }
+    let mut p = Paragraph::new();
+    p.insert_object(0, obj, &CharProps::default()).unwrap();
+    let mut t = Table::new(1, 1, 100.0);
+    let picture = Some(Box::new(crate::props::CellPicture { media: "image9.png".into(), ..Default::default() }));
+    let old = crate::props::CellProps { picture: picture.clone(), ..Default::default() };
+    t.rows[0].cells[0].props = crate::props::CellProps { picture, fmt_change: crate::props::PropChange::boxed(0, old), ..Default::default() };
+    t.rows[0].cells[0].blocks = vec![para_block(p)];
+
+    let (same, other) = (Arc::new(vec![1; 3]), Arc::new(vec![2; 3]));
+    // (keys storing the same bytes, is the pasted key taken, keys kept apart, the key to use)
+    let cases: [(&[&str], bool, &[&str], Option<&str>); 5] = [
+        (&["image1.png"], false, &[], Some("image1.png")),
+        (&["image1.png"], false, &["image1.png"], Some("image9.png")),
+        (&["image1.png", "image2.png"], false, &["image1.png"], Some("image2.png")),
+        (&["image1.png"], true, &[], Some("image1.png")),
+        (&["image1.png"], true, &["image1.png"], None), // a key of its own
+    ];
+    for (stored, taken, apart, expected) in cases {
+        let mut d = doc(&["destination"]);
+        d.media.extend(stored.iter().map(|k| (k.to_string(), same.clone())));
+        d.media.extend(taken.then(|| ("image9.png".to_string(), other.clone())));
+        let media = BTreeMap::from([("image9.png".to_string(), same.clone())]);
+        let mut frag = Fragment { blocks: vec![Block::Table(t.clone())], media, ..Default::default() };
+        frag.keep_media_apart(apart.iter().map(|k| k.to_string()).collect());
+        let out = d.adopt_fragment(&frag);
+        let cell = &out[0].as_table().unwrap().rows[0].cells[0];
+        let mut deep = &cell.blocks[0].as_para().unwrap().objects[0];
+        while let InlineObject::Group { children, .. } = deep {
+            deep = &children[0].obj;
+        }
+        let InlineObject::Image { media: used, .. } = deep else { panic!("a picture") };
+        let fresh = !stored.contains(&used.as_str());
+        assert!(expected.map_or(fresh && used != "image9.png", |e| e == used), "{stored:?} {taken} {apart:?}: {used}");
+        assert_eq!((d.media.get(used), d.media.len()), (Some(&same), stored.len() + usize::from(taken) + usize::from(fresh)));
+        for background in [&cell.props.picture, &cell.props.fmt_change.as_ref().unwrap().old.picture] {
+            assert_eq!(&background.as_ref().unwrap().media, used, "{stored:?} {taken} {apart:?}");
+        }
+    }
+}
+
 /// Shading a pasted paragraph gets from its style is kept as direct shading on an empty unshaded destination (#6157).
 #[test]
 fn paste_keeps_source_style_shading() {
