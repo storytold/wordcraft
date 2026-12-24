@@ -841,6 +841,7 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
+        s.pending = None;
     }
     Ok(json!({
         "count": s.find.results.len(),
@@ -897,6 +898,7 @@ fn step(s: &mut Session, dir: i64) -> CmdResult {
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
+        s.pending = None;
     }
     Ok(json!({"index": idx, "count": n}))
 }
@@ -1008,6 +1010,8 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     }
     let n: usize = found.iter().map(Vec::len).sum();
     let saved_sel = s.sel.clone();
+    // Formatting that waits at the caret is for typing there: the replacements go in without it.
+    let waiting = (s.pending.take(), s.pending_at.take());
     let orig_story = saved_sel.focus.story;
     let mut orig_story_sel = None;
     // The main text comes last, so under Track Changes keep the selection from the caret's own
@@ -1020,7 +1024,10 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         }
     }
     if s.doc.settings.track_changes {
-        s.sel = orig_story_sel.unwrap_or(saved_sel);
+        s.sel = orig_story_sel.unwrap_or_else(|| saved_sel.clone());
+    }
+    if s.sel == saved_sel {
+        (s.pending, s.pending_at) = waiting;
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
