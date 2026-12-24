@@ -19,6 +19,7 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod gpu_limits;
 mod gpu_memory;
 mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
@@ -841,6 +842,7 @@ fn main() -> eframe::Result {
     // the GPU that drives the screen (#603, #2652, #5199).
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
+        gpu_limits::keep_within_adapter(setup);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         gpu_memory::configure_memory_hints(setup);
     }
