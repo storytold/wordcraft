@@ -15044,9 +15044,9 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
     let row = RowLayout {
         edge: 0.0,
         height: 200.0,
-        items: vec![line_row(0.0), line_row(150.0), fill(0.0, 200.0), fill(150.0, 50.0)],
+        items: vec![fill(0.0, 200.0), line_row(0.0), line_row(150.0), fill(150.0, 50.0)],
         bottom: 0.0,
-        cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None }],
+        cells: vec![CellPart { top: 2.0, items: 0..4, content: 1..4, end: None, align: None }],
         merge: Default::default(),
         spacing: Default::default(),
         least: 0.0,

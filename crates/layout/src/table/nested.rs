@@ -1,6 +1,6 @@
 //! The rows of tables nested in a cell when their own table's row is split at a page's end: one
 //! made tall by its paragraph spacing gets shorter when that spacing ends with the page.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{CellAlign, CellItems, CellMarks, ClippedCells, NestedCut, ParaSpacing, RowLayout, shorter, text_lines, valign_offset};
@@ -110,6 +110,41 @@ pub(super) fn owners(items: &[Placed], edges: &[Option<(usize, ParaEdge)>]) -> V
             last
         })
         .collect()
+}
+
+/// The highest text among a cell's `items` (its own table `own` deep) in each cell of the nested rows
+/// with nothing on the page above them: those that start no lower than `start`, where its text does.
+/// Moving it on would gain nothing, so it stays whatever its spacing, as in the page's own rows.
+pub(super) fn first_lines(items: &[Placed], own: usize, start: f32) -> HashSet<usize> {
+    let mut rows: HashSet<(StoryRef, &[u32], u32)> = HashSet::new();
+    for it in items {
+        if let Placed::Cell { rect, table, row, story, .. } = it
+            && table.0.len() > own
+            && rect.y <= start + 0.01
+        {
+            rows.insert((*story, table.0.as_slice(), *row as u32));
+        }
+    }
+    let mut first: HashMap<(StoryRef, &[u32]), (f32, usize)> = HashMap::new();
+    if rows.is_empty() {
+        return HashSet::new();
+    }
+    for (i, it) in items.iter().enumerate() {
+        let (Placed::Lines { story, path, .. }, Some((.., y))) = (it, text_lines(it)) else { continue };
+        // Its cell and those around it: each table's path is three longer than the one it is in.
+        for depth in (own + 3..path.0.len().saturating_sub(2)).step_by(3) {
+            let (Some(table), Some(&[row, _]), Some(cell)) = (path.0.get(..depth), path.0.get(depth..depth + 2), path.0.get(..depth + 2)) else {
+                continue;
+            };
+            if rows.contains(&(*story, table, row)) {
+                let highest = first.entry((*story, cell)).or_insert((y, i));
+                if y < highest.0 {
+                    *highest = (y, i);
+                }
+            }
+        }
+    }
+    first.into_values().map(|(_, i)| i).collect()
 }
 
 /// Where an item stands to a row of a nested table.
@@ -433,37 +468,31 @@ impl Raised {
     }
 }
 
-/// Raises what is in a cell of `row` from the first line's top `y` down by `by`, taken off the
-/// space before that line, and trims the paragraph's box to `top`, where that space started.
+/// Raises what is in a cell of `row` from the top `y` of the first line of the paragraph `item` down
+/// by `by`, taken off the space before that line, and trims its box to `top`, where that space started.
 /// `items` are the cell's content, ending at `end`. The nested rows around the line get that much
 /// shorter where nothing else makes them so tall, and what follows them moves up only with them.
-/// The nested cells beside the line's stay, but for those whose own first line is as low and has
-/// that much space before it.
+/// The nested cells beside the line's stay.
 pub(super) fn raise_from(
     row: &RowLayout,
     spacing: &mut Arc<ParaSpacing>,
     (items, end): (&mut [Placed], &mut Option<f32>),
-    (y, by, top): (f32, f32, f32),
+    (item, y, by, top): (usize, f32, f32, f32),
     own: Option<usize>,
 ) {
+    let Some(Placed::Lines { story, path, .. }) = items.get(item) else { return };
     let (edges, own) = (super::edges_of(row, items), own.unwrap_or(0));
     let cell_above = |story: &StoryRef, path: &Path| {
         let above = items.iter().filter(|it| matches!(it, Placed::Cell { rect, table, .. } if table.0.len() > own && rect.bottom() <= y + 0.01));
         above.filter_map(path_of).filter(|(s, cell)| s == story && path.0.starts_with(cell)).map(|(_, cell)| cell).min_by_key(Vec::len)
     };
-    let raised = |it: &Placed| match (it, text_lines(it)) {
-        (Placed::Lines { story, path, .. }, Some((_, 0, _, at))) if (at - y).abs() <= 0.01 && super::para_room(row, it)[0] >= by - 0.01 => {
-            Some(Raised { story: *story, path: path.0.clone(), within: cell_above(story, path) })
-        }
-        _ => None,
-    };
-    let lines: Vec<Raised> = items.iter().filter_map(raised).collect();
+    let line = Raised { story: *story, path: path.0.clone(), within: cell_above(story, path) };
     let through = nested_rows(items.iter().enumerate(), own, |top, bottom| top < y - 0.01 && bottom > y + 0.01);
     // What goes with something else moves with that: a paragraph's shading and borders with its
     // lines, and the borders of a nested table around the line stay with its area.
-    let moves = |it: &Placed| it.vertical_span().0 >= y - 0.01 && lines.iter().any(|line| line.takes(it, own, &through));
+    let moves = |it: &Placed| it.vertical_span().0 >= y - 0.01 && line.takes(it, own, &through);
     let mut around = through.clone();
-    around.retain(|(key, last)| lines.iter().any(|line| line.is_in(key)) && row_end(items, (key, *last)) > y + 0.01);
+    around.retain(|(key, last)| line.is_in(key) && row_end(items, (key, *last)) > y + 0.01);
     let owners = owners(items, &edges);
     let moves: Vec<bool> = owners.iter().map(|&owner| items.get(owner).is_some_and(moves)).collect();
     for (i, it) in items.iter_mut().enumerate().filter(|(i, _)| moves.get(*i) == Some(&true)) {
@@ -472,7 +501,7 @@ pub(super) fn raise_from(
             super::trim_top(it, top);
         }
     }
-    let moved = if lines.iter().any(|line| line.within.is_none()) { by } else { 0.0 };
+    let moved = if line.within.is_none() { by } else { 0.0 };
     *end = end.map(|e| e - moved);
     let closing = Closing { own, floor: f32::MIN, moved: by, needed: &|_, _| true, limit: None };
     closing.close((row, spacing), (items, &edges), end, &around);

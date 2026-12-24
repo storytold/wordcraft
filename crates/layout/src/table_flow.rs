@@ -649,9 +649,12 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 }
                 // Like Word, a row that does not fit on an empty page, or under the header rows
                 // repeated there, can run into the bottom margin. A drawing boundary requires
-                // another fragment before the rest of the row can be placed.
+                // another fragment before the rest of the row can be placed. One that is never
+                // split, of an exact height or a header, keeps its height: a header is as tall
+                // where it is repeated.
                 None if !obstructed && (pb.at_top() || fresh) => {
-                    rest = table::end_with_page(cur, room).or(raised).or(rest);
+                    let ended = if splittable || too_tall_to_keep { table::end_with_page(cur, room) } else { None };
+                    rest = ended.or(raised).or(rest);
                     break;
                 }
                 None => {}
