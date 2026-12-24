@@ -2578,3 +2578,110 @@ fn rejecting_a_section_format_change_keeps_the_compare_title_page() {
     crate::cmd::fmt_revisions::resolve_section(&mut s, false);
     assert_eq!(s.compare_title_page.0, Some(true));
 }
+
+/// #11930: resolving a tracked deletion or insertion that includes only one marker of a content
+/// control keeps that marker (and clears its revision) so the control stays intact; resolving a
+/// range that removes both markers still removes the whole control.
+#[test]
+fn resolving_tracked_changes_keeps_unpaired_control_markers() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef};
+
+    let make_doc = |kind: RevisionKind, tail_del: Option<u32>, tail_ins: Option<u32>| {
+        let mut doc = Document::from_text("Name: ");
+        doc.revisions.push(Revision::new(kind, "Ada", "2026-12-24T00:00:00Z"));
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+        p.insert_text(p.len(), "Ada", &CharProps::default()).unwrap();
+        let tail = CharProps { ins: tail_ins, del: tail_del, ..Default::default() };
+        p.insert_text(p.len(), "a", &tail).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlEnd, &tail).unwrap();
+        Session::new(doc)
+    };
+
+    // Accept All when a tracked deletion includes ControlEnd (e.g. reopened DOCX).
+    let mut s = make_doc(RevisionKind::Delete, Some(0), None);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.revisions.is_empty());
+
+    // Single-change Accept when a tracked deletion includes ControlEnd.
+    let mut s = make_doc(RevisionKind::Delete, Some(0), None);
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().all(|r| r.props.del.is_none()));
+
+    // Reject All when a tracked insertion includes ControlEnd.
+    let mut s = make_doc(RevisionKind::Insert, None, Some(0));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.revisions.is_empty());
+
+    // Tracked deletion crossing a control's end marker, then Accept All.
+    let mut s = Session::new(Document::from_text("Name:  please"));
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 6}})).unwrap();
+    s.run("developer.plainText", &json!({"title": "Name"})).unwrap();
+    s.run("text.insert", &json!({"text": "Ada"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    for _ in 0..3 {
+        s.run("caret.right", &json!({"extend": true})).unwrap();
+    }
+    s.run("text.delete", &json!({})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text().ends_with("Adalease"));
+    assert!(!s.doc.has_unbalanced_controls());
+
+    // Control case: deleting a whole control across two adjacent deletion runs removes it.
+    let mut doc = Document::from_text("Name: ");
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Ada", "2026-12-24T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Bea", "2026-12-24T00:00:00Z"));
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let first_del = CharProps { del: Some(0), ..Default::default() };
+    let second_del = CharProps { del: Some(1), ..Default::default() };
+    let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+    p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &first_del).unwrap();
+    p.insert_text(p.len(), "Ada", &first_del).unwrap();
+    p.insert_object(p.len(), InlineObject::ControlEnd, &second_del).unwrap();
+    let mut s = Session::new(doc);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.is_empty());
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Name: ");
+}
+
+/// #11930: resolving a block-level control where only its end paragraph's closing marker is in a
+/// tracked deletion keeps the control intact.
+#[test]
+fn resolving_block_control_end_deletion_keeps_control() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef};
+
+    let mut doc = Document::from_text("first\nsecond");
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Ada", "2026-12-24T00:00:00Z"));
+    let mut ctl = ContentControl::new(ControlKind::RichText);
+    ctl.block = true;
+    let p0 = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.insert_object(0, InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+    let p1 = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let del = CharProps { del: Some(0), ..Default::default() };
+    p1.format(0, p1.len(), &|c| c.del = Some(0)).unwrap();
+    p1.insert_object(p1.len(), InlineObject::ControlEnd, &del).unwrap();
+    let mut s = Session::new(doc);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "first\n");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.revisions.is_empty());
+}
