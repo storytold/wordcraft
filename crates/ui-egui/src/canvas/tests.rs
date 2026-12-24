@@ -4827,6 +4827,168 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
 
+/// #1934: a middle click on the canvas pastes the primary selection instead of starting the
+/// autoscroll gesture.
+#[test]
+fn middle_click_pastes_the_primary_selection_instead_of_scrolling() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A line of text.")), Default::default());
+    a.session.prefs.middle_click_paste = true;
+    a.services.primary_selection_text = Some(Box::new(|| Some("pasted words".to_string())));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let at = h.state().canvas.shown.rect.center();
+    let before = h.state().session.doc.clone();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_ne!(h.state().session.doc, before, "the primary selection was pasted");
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("pasted words"), "the selection's text is in the document: {text:?}");
+}
+
+/// #1934: the paste goes in at the caret, not over the text selected here.
+#[test]
+fn a_middle_click_pastes_at_the_caret_not_over_the_selection() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A line of text.")), Default::default());
+    a.session.prefs.middle_click_paste = true;
+    a.services.primary_selection_text = Some(Box::new(|| Some("pasted words".to_string())));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    // Select the start of the line, leaving the caret ten characters in.
+    h.state_mut().session.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 10}})).unwrap();
+    for _ in 0..2 {
+        h.app_frame();
+    }
+    let at = h.state().canvas.shown.rect.center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    // The selection was collapsed, not replaced: the paste went in at the caret, ten characters
+    // into the line.
+    assert_eq!(text, "A line of pasted wordstext.", "the paste went in at the caret");
+}
+
+/// #1934: a middle click off the canvas (over the ribbon) pastes nothing.
+#[test]
+fn a_middle_click_off_the_canvas_pastes_nothing() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A line of text.")), Default::default());
+    a.session.prefs.middle_click_paste = true;
+    a.services.primary_selection_text = Some(Box::new(|| Some("pasted words".to_string())));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let before = h.state().session.doc.clone();
+    // The ribbon's top left corner, above the canvas.
+    let at = egui::pos2(4.0, 4.0);
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc, before, "a middle click off the canvas pastes nothing");
+}
+
+/// #1934: a middle click with nothing to paste leaves the document and its selection alone. The
+/// text is read before anything in the document changes, so a platform with no primary selection
+/// service — every platform but Linux — loses neither the selection nor the text.
+#[test]
+fn a_middle_click_with_nothing_to_paste_leaves_the_selection_alone() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A line of text.")), Default::default());
+    a.session.prefs.middle_click_paste = true;
+    a.services.primary_selection_text = Some(Box::new(|| None));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    // Select the start of the line, so a collapse would be visible.
+    h.state_mut().session.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 10}})).unwrap();
+    for _ in 0..2 {
+        h.app_frame();
+    }
+    let before = h.state().session.doc.clone();
+    let selection = h.state().session.sel.ordered();
+    let at = h.state().canvas.shown.rect.center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc, before, "nothing was pasted");
+    assert_eq!(h.state().session.sel.ordered(), selection, "the selection is still there");
+}
+
+/// #1934: a middle click that arrives as a press and a release in one frame is a click all the
+/// same, and it pastes. The harness delivers one event per frame, so the frame is built here:
+/// the press and the release are in one raw input, as a fast click arrives.
+#[test]
+fn a_middle_click_delivered_in_one_frame_pastes() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A line of text.")), Default::default());
+    a.session.prefs.middle_click_paste = true;
+    a.services.primary_selection_text = Some(Box::new(|| Some("pasted words".to_string())));
+    let ctx = egui::Context::default();
+    let at = egui::pos2(100.0, 100.0);
+    let mut input = egui::RawInput::default();
+    input.events.push(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() });
+    input.events.push(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Default::default() });
+    ctx.run_ui(input, |ui| {
+        super::paste_primary_selection(&mut a, ui, egui::Rect::from_min_size(at, egui::vec2(50.0, 50.0)));
+    })
+    .drop_without_applying_deltas();
+    let text = a.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("pasted words"), "the selection's text is in the document: {text:?}");
+}
+
 /// #7802: on native Windows the system crosshair is a monochrome XOR cursor that turns white over a
 /// white page, so every Draw tool that draws or erases on the page shows a painted pointer there.
 #[test]
