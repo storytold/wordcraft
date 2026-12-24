@@ -68,15 +68,20 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
             let (top, bottom) = text.vertical_span();
             (top - y).max(y - bottom).max(0.0)
         };
-        // Only where the caret stands on this page: in a repeated table heading it would be on the table's first page.
+        // Only text that the caret stands in on this page: in a repeated table heading it would be on the table's first page.
+        let stands = |text: &&Placed| {
+            let Placed::Lines { story: StoryRef::Body, path, para, l0, .. } = text else { return false };
+            let start = Pos { story: StoryRef::Body, path: path.clone(), off: para.lines.get(*l0).map_or(0, |line| line.start) };
+            layout.caret_on(&start, page).is_some_and(|at| at.page == page)
+        };
+        // A point beside a table can find the heading above the row all the same.
         let place = |text: &&Placed| {
             let (top, bottom) = text.vertical_span();
             let (x, y) = (x_on(text), y.min(bottom - 1.0).max(top + 1.0));
             let at = layout.hit(page, x, y, StoryRef::Body)?;
             (layout.caret_on(&at, page)?.page == page).then(|| json!({"page": page, "x": x, "y": y}))
         };
-        let items = &layout.pages.get(page)?.items;
-        let mut texts: Vec<&Placed> = items.iter().filter(|item| matches!(item, Placed::Lines { story: StoryRef::Body, .. })).collect();
+        let mut texts: Vec<&Placed> = layout.pages.get(page)?.items.iter().filter(stands).collect();
         texts.sort_by(|a, b| away(a).total_cmp(&away(b)));
         let (top, bottom) = texts.iter().find(|text| place(text).is_some())?.vertical_span();
         // Of the text beside that, as in the cells of a row, the nearest to the caret's x.

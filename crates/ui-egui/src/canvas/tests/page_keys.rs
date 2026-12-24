@@ -175,25 +175,30 @@ fn the_first_page_key_goes_on_from_beside_an_empty_page_or_a_repeated_heading() 
     }
 }
 
-/// After an empty page the press starts from the first text that follows, whatever heights the pages have: here the empty
-/// page is a portrait page, and landscape pages come after it.
+/// With an empty page in the middle of the window Page Down starts from the first text that follows and Page Up from the last
+/// text before it, whatever heights the pages have: here the empty page is a portrait page, and landscape pages come after it.
 #[test]
-fn the_first_page_key_starts_from_the_first_text_after_an_empty_page() {
+fn the_first_page_key_starts_from_the_text_next_to_an_empty_page() {
     let commands = [
-        ("text.insert", words(50)),
+        ("text.insert", words(180)),
         ("layout.break", json!({"kind": "oddPage"})),
         ("layout.orientation", json!({"value": "landscape"})),
         ("text.insert", words(200)),
     ];
     let mut h = window_over(ONE_PAGE, &commands);
     let layout = h.state_mut().session.layout();
-    assert!(layout.pages[1].items.is_empty() && layout.pages[2].h < layout.pages[1].h, "an empty page before a shorter one");
-    let foot = h.state().canvas.laid_page_rects()[1].height() - 16.0;
-    leave_the_caret(&mut h, 1, foot);
-    press(&mut h, Modifiers::NONE, Key::PageDown);
-    let at = caret(&mut h);
-    let first_line = layout.pages[3].body.y..layout.pages[3].body.y + at.height;
-    assert!(at.page == 3 && first_line.contains(&at.top), "from the first line of page 2 to page 3, not to page {} at {}", at.page, at.top);
+    assert!(layout.pages[3].items.is_empty() && layout.pages[4].h < layout.pages[3].h, "three pages, an empty one, and shorter ones");
+    let top_of = |line: Option<&wordcraft_layout::hit::LineHit>| line.expect("a line of text").top;
+    let first = top_of(wordcraft_layout::hit::page_lines(&layout.pages[4], StoryRef::Body).first());
+    let last = top_of(wordcraft_layout::hit::page_lines(&layout.pages[2], StoryRef::Body).last());
+    let foot = h.state().canvas.laid_page_rects()[3].height() - 16.0;
+    // The press goes a page on from there, to the same height.
+    for (key, page, top) in [(Key::PageDown, 5, first), (Key::PageUp, 1, last)] {
+        leave_the_caret(&mut h, 3, foot);
+        press(&mut h, Modifiers::NONE, key);
+        let at = caret(&mut h);
+        assert!(at.page == page && (at.top - top).abs() < at.height, "{key:?}: to page {} at {}, not to page {page} at {top}", at.page, at.top);
+    }
 }
 
 /// A table of 60 rows, 60 points high, after some text. The cells of the first column from row `from` on have turned text.
@@ -238,6 +243,22 @@ fn the_first_page_key_goes_on_from_turned_text() {
             at.page,
             at.top
         );
+    }
+}
+
+/// Left of a table a click finds the nearest upright text, and beside a row with a turned label that can be the repeated heading
+/// above it. The press does not go to the heading, which is on the table's first page.
+#[test]
+fn the_first_page_key_stays_off_a_heading_that_is_nearer_than_the_row() {
+    let mut h = window_over(ONE_PAGE, &turned_table(2, 1, json!({"headerRow": true, "indent": 72})));
+    let layout = h.state_mut().session.layout();
+    let row = wordcraft_layout::hit::page_lines(&layout.pages[2], StoryRef::Body)[2].top;
+    let beside = layout.hit(2, 72.0, row + 1.0, StoryRef::Body).expect("text on the page");
+    assert_eq!(layout.caret_on(&beside, 2).map(|at| at.page), Some(0), "a click beside the first row finds the heading");
+    for (key, to) in [(Key::PageDown, 3), (Key::PageUp, 1)] {
+        leave_the_caret(&mut h, 2, row / 0.75);
+        press(&mut h, Modifiers::NONE, key);
+        assert_eq!(caret(&mut h).page, to, "{key:?} with the first row of page 2 in the middle of the window");
     }
 }
 
