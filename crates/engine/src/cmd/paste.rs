@@ -767,9 +767,12 @@ fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), 
     Ok(())
 }
 
-/// The media keys with Reset Picture or picture look history, see [`Fragment::keep_media_apart`].
-pub(super) fn media_with_picture_history(s: &Session) -> std::collections::BTreeSet<String> {
-    s.originals.keys().chain(s.picture_looks.keys()).cloned().collect()
+/// The media keys whose Reset Picture or picture look history may be another picture's than those in
+/// `frag`, see [`Fragment::keep_media_apart`]. A picture copied here and pasted after its edit was
+/// undone finds its key free, with its own history.
+pub(super) fn media_with_picture_history(s: &Session, frag: &Fragment) -> std::collections::BTreeSet<String> {
+    let own = |k: &String| frag.source == Some(s.document_id()) && frag.media.contains_key(k) && !s.doc.media.contains_key(k);
+    s.originals.keys().chain(s.picture_looks.keys()).filter(|k| !own(k)).cloned().collect()
 }
 
 /// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
@@ -805,7 +808,7 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
-    frag.keep_media_apart(media_with_picture_history(s));
+    frag.keep_media_apart(media_with_picture_history(s, &frag));
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.

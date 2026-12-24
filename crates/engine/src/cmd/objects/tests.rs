@@ -862,6 +862,29 @@ fn a_pasted_picture_does_not_take_on_the_history_of_a_stored_copy() {
     }
 }
 
+/// A picture copied here keeps its own history when it is pasted after the edit was undone.
+#[test]
+fn a_picture_pasted_after_an_undo_keeps_its_own_history() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+    let media = |s: &Session| match selected(s).unwrap().1 {
+        InlineObject::Image { media, .. } => media,
+        _ => panic!("a picture"),
+    };
+    let original = s.doc.media[&media(&s)].clone();
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    let bordered = s.doc.media[&media(&s)].clone();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let pasted = all_objects(&s).into_iter().find(|(_, o)| matches!(o, InlineObject::Image { media, .. } if s.doc.media[media] == bordered));
+    select_object(&mut s, &pasted.expect("the bordered copy").0);
+    s.run("picture.reset", &json!({})).unwrap();
+    assert_eq!(s.doc.media[&media(&s)], original, "Reset takes the border off");
+}
+
 /// A `sharpen` too small to be a normal blur width must not reach the blur, which asserts on it.
 #[test]
 fn a_tiny_sharpen_value_does_not_panic() {
