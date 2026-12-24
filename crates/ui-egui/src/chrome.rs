@@ -643,4 +643,4 @@ pub(crate) fn status_count_text(unit: StatusCount, total: usize, selected: Optio
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
