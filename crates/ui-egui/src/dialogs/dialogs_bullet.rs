@@ -19,7 +19,7 @@ use wordcraft_doc::props::Align;
 
 use super::dialogs_insert::symbol::SymbolRequest;
 use super::font::FontRequest;
-use super::host::{Asks, ChildAnswer, WordForm, captioned, open_form};
+use super::host::{Asks, ChildAnswer, Filed, WordForm, captioned, open_form};
 use crate::WordApp;
 
 /// The alignments the dialog offers: `para.defineBullet`'s `align` and their names.
@@ -235,6 +235,13 @@ impl WordForm for DefineBulletForm {
         vec![("para.defineBullet".into(), self.params())]
     }
 
+    /// Once the bullet is applied it goes first in the Bullet Library (#11245).
+    fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
+        if filed == Filed::Ok && outcome.is_ok() {
+            crate::bullet_library::add(&mut app.ui.bullet_library, self);
+        }
+    }
+
     fn answer(&mut self, answer: ChildAnswer) {
         match answer {
             ChildAnswer::Symbol(pick) => {
@@ -379,5 +386,28 @@ mod tests {
         assert_eq!(open.last().unwrap().id, id);
         let back = form_of(&h, id).unwrap();
         assert_eq!((back.ch.as_str(), back.align.as_str()), ("▪", "center"));
+    }
+
+    /// #11245: OK puts the bullet first in the Bullet Library; the same one again moves to the front
+    /// instead of repeating, and a refused definition adds nothing.
+    #[test]
+    fn ok_adds_the_bullet_to_the_library_once() {
+        let mut h = harness(app_with_bullet());
+        h.run_steps(3);
+        let mut define = |ch: &str, size: &str| {
+            let id = crate::dialogs::open(h.state_mut(), "defineBullet", &json!({})).unwrap();
+            h.run_steps(3);
+            set(&mut h, id, "ch", json!(ch));
+            set(&mut h, id, "size", json!(size));
+            confirm(&mut h, id);
+            crate::bullet_library::shown(&h.state().ui.bullet_library).into_iter().map(|d| d.ch).collect::<Vec<_>>()
+        };
+        define("†", "");
+        let two = define("‡", "");
+        assert_eq!(two[..2], ["‡", "†"]);
+        let again = define("†", "");
+        assert_eq!(again[..2], ["†", "‡"], "defined again: moved to the front");
+        assert_eq!(again.len(), two.len(), "and not repeated");
+        assert_eq!(define("§", "abc"), again, "a refused definition is not added");
     }
 }

@@ -1,16 +1,18 @@
 use craft::behavior::{EditEvent, IconId, keyed};
 use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
+use craft::theme::Mode;
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
 };
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{HAlign, TextRun};
+use craft::ui::runtime::env::Env;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
@@ -206,9 +208,6 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     }
 }
 
-/// The bullets of the Bullet Library, in tile order.
-const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
-
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
 /// changes (a style's numbering it leaves alone).
@@ -226,23 +225,36 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
 
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
 fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    use crate::bullet_library as library;
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
-    let source = keyed(&BULLETS, |c| *c);
+    let dark = Env::of(ui).view().mode() == Mode::Dark;
+    let defs = library::shown(&app.ui.bullet_library);
+    let key = |d: &crate::dialogs_bullet::DefineBulletForm| d.params().to_string();
+    let source = keyed(&defs, key);
     let out = TileGrid::new(tl!("Bullet Library").to_string())
         .caption(CaptionPlace::None)
         .select(SelectMode::None)
         .activate(ActivateOn::Click)
-        .card_columns(BULLETS.len())
+        .card_columns(library::BUILTIN.len())
+        // No wider than its columns: the menu is, and a grid as wide would show more in a row than it has the height for.
+        .sizing(Sizing::Content)
         .thumb_size(ThumbSize::Small)
-        // One row, all shown; the menu's body is the one scroll.
+        // The rows, all shown; the menu's body is the one scroll.
         .natural_height(true)
-        .show_items(ui, &source, &mut |c, _| {
-            let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
+        .show_items(ui, &source, &mut |k, _| {
+            let Some(def) = defs.iter().find(|d| key(d) == *k).cloned() else { return Tile::new("") };
+            let (name, tip) = (library::describe(&def, def.ch.clone()), library::describe(&def, symbol_tip(&def.ch, "")));
+            let paint = move |cx: &craft::ui::primitives::ContentPainterCx<'_>, r| {
+                if library::is_builtin(&def) { paint_bullet(cx, r, &def.ch) } else { library::paint(cx, r, &def, dark) }
+            };
+            Tile::new(name).thumb(ThumbAspect::SQUARE, paint).tooltip(tip)
         });
     for event in &out.response.events {
-        if let CollectionEvent::Activate(c) = event {
-            let _ = app.run("para.bullets", json!({"kind": c}));
+        if let CollectionEvent::Activate(k) = event
+            && let Some(def) = defs.iter().find(|d| key(d) == *k)
+        {
+            let (id, params) = library::apply_command(def);
+            let _ = app.run(id, params);
             cx.request_close();
         }
     }
@@ -250,7 +262,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     bullet_list_items(ui, app);
 }
 
-/// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
+/// One built-in Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
 fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect, c: &str) {
     let ink = cx.ink();
     if c == "➢" {
