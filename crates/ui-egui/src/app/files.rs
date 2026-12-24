@@ -422,6 +422,25 @@ impl WordApp {
         }
     }
 
+    /// `save` was written: whether to the document's own file. The page now holds the document as the
+    /// file it wrote (a hosted Save As or first Save, S-L159), so the next Save goes back to it, but an
+    /// older Save As doesn't replace the file of a newer one (#11743). A download names nothing the app
+    /// could reopen: it leaves the document's file alone and counts as a save of it.
+    fn wrote_documents_file(&mut self, save: &crate::SaveInFlight, picked: &Picked) -> bool {
+        if !picked.records_file() {
+            return true;
+        }
+        let written = picked.first_path();
+        let mut own = true;
+        self.on_document(save.document, |s| {
+            if !save.path_superseded && written.is_some() {
+                s.path.clone_from(&written);
+            }
+            own = s.path == written;
+        });
+        own
+    }
+
     /// `save` was written over what a later save wrote: the file is behind the document again,
     /// until a save still unanswered (from `i` in the list on) writes it (#11743).
     fn reopen_overtaken(&mut self, save: &crate::SaveInFlight, i: usize) {
@@ -490,8 +509,10 @@ impl WordApp {
             // A download the browser accepted is a finished save too: the page holds no file of it.
             if matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
                 log::info!("saved {} through the save picker", save.name);
-                // The text is in a file now: a later save of the same text that fails leaves it saved.
-                if save.marked_saved {
+                // A save that wrote another file than the document's says nothing about what that one
+                // holds: it changes neither the edited mark nor what the other saves put back (#11743).
+                if save.marked_saved && self.wrote_documents_file(&save, &picked) {
+                    // The text is in the file now: a later save of the same text that fails leaves it saved.
                     // An earlier save of other text that fails later finds this text written.
                     for (j, other) in self.saves_in_flight.iter_mut().enumerate().filter(|(_, s)| s.document == save.document) {
                         other.overtaken |= j < i;
@@ -502,32 +523,16 @@ impl WordApp {
                             other.written_rev = Some(save.rev);
                         }
                     }
-                    // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
-                    // the next Save goes back to it. A download names nothing the app could reopen, and an
-                    // older Save As doesn't replace the file of a newer one (#11743).
-                    if !save.path_superseded
-                        && picked.records_file()
-                        && let Some(path) = picked.first_path()
-                    {
-                        self.on_document(save.document, |s| s.path = Some(path));
-                    }
-                    // A save that wrote another file than the document's says nothing about what that
-                    // one holds: it neither clears nor sets the edited mark (#11743).
-                    let mut elsewhere = false;
-                    if picked.records_file() {
-                        let written = picked.first_path();
-                        self.on_document(save.document, |s| elsewhere = s.path != written);
-                    }
                     // An earlier save of the same text that failed put `dirty` back: this one wrote it.
                     // Only then: a change made since that leaves the revision alone (Markdown Source text) isn't in it.
-                    if save.after_failed && !elsewhere {
+                    if save.after_failed {
                         self.on_document(save.document, |s| {
                             if save_state(s) == save.rev && !source_pending(s) {
                                 s.dirty = false;
                             }
                         });
                     }
-                    if save.overtaken && !elsewhere && !matches!(picked, Picked::Downloaded(_)) {
+                    if save.overtaken && !matches!(picked, Picked::Downloaded(_)) {
                         self.reopen_overtaken(&save, i);
                     }
                 }

@@ -3279,7 +3279,7 @@ fn web_older_save_written_last_leaves_the_document_unsaved() {
 }
 
 /// #11743: an older save leaves the document unsaved only when it wrote over the document's file,
-/// and a later answer for another file doesn't mark it saved again.
+/// and a later answer for another file doesn't mark it saved again, not even once one more save fails.
 #[test]
 fn web_older_save_counts_only_against_the_documents_file() {
     for same_pass in [false, true] {
@@ -3294,6 +3294,7 @@ fn web_older_save_counts_only_against_the_documents_file() {
             let second = save_as(&mut a, "second.docx");
             // With a third save back to the first name, it is answered first and the second last.
             let answers = if back_to_first { vec![save_as(&mut a, "first.docx"), older, second] } else { vec![second, older] };
+            let unanswered = back_to_first.then(|| save_as(&mut a, "first.docx").0);
             for (ticket, name) in answers {
                 assert!(saves.0.answer_to(ticket, Picked::Saved { path: name.into(), file_type: None }));
                 if !same_pass {
@@ -3306,6 +3307,11 @@ fn web_older_save_counts_only_against_the_documents_file() {
             assert_eq!(a.session.dirty, back_to_first, "{case}");
             let file = if back_to_first { "first.docx" } else { "second.docx" };
             assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new(file)), "{case}");
+            if let Some(ticket) = unanswered {
+                saves.finish(ticket, Ended::Failed("the disk is full".into()));
+                a.settle_saves();
+                assert!(a.session.dirty, "the first file still holds the older text: {case}");
+            }
         }
     }
 }
