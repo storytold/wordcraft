@@ -2399,29 +2399,6 @@ fn bullet_tiles_name_the_character_in_the_tip() {
     assert!(tip.contains("U+27A2") && tip.contains("Dingbats"), "{tip}");
 }
 
-/// #11245: a right click on a Bullet Library tile offers Remove, which takes the bullet out of the library
-/// (and so off its tile); the other tiles stay.
-#[test]
-fn removing_a_bullet_tile_from_its_menu_takes_it_out_of_the_library() {
-    use egui::accesskit::Role;
-
-    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
-    let mut h = tab_harness(app, "Home");
-    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
-    h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets menu arrow").click();
-    crate::test_harness::frames(&mut h, 3);
-    let before = crate::bullet_library::shown(&h.state().ui.bullet_library).len();
-    h.query_all(By::new().role(Role::ListItem).label("○")).next().expect("the ○ tile").click_secondary();
-    crate::test_harness::frames(&mut h, 3);
-    h.get_by_label("Remove").click();
-    crate::test_harness::frames(&mut h, 3);
-    let left = crate::bullet_library::shown(&h.state().ui.bullet_library);
-    assert_eq!(left.len() + 1, before, "one bullet went");
-    assert!(left.iter().all(|d| d.ch != "○"));
-    assert!(h.query_all(By::new().role(Role::ListItem).label("○")).next().is_none(), "its tile is gone");
-    assert!(h.query_all(By::new().role(Role::ListItem).label("•")).next().is_some(), "the others stay");
-}
-
 /// Characters outside the common list still say what they are: code point and block.
 #[test]
 fn symbol_tip_names_known_characters_and_falls_back_to_the_code_point() {

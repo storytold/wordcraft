@@ -131,11 +131,6 @@ pub struct Prefs {
     pub caption_labels: Vec<String>,
     /// The label of the last caption inserted, picked again next time (#3120).
     pub last_caption_label: String,
-    /// Home › Paragraph › Bullets › Bullet Library (#11245): the bullets the drop-down offers. `None`
-    /// (never saved) is the built-in library; a saved list, even an empty one, is the person's own.
-    /// Entries that are no bullet are dropped on reading.
-    #[serde(deserialize_with = "crate::bullet_library::lenient", skip_serializing_if = "Option::is_none")]
-    pub bullet_library: Option<Vec<crate::dialogs_bullet::DefineBulletForm>>,
     /// Draw › Add Pen: the pens added to the pen gallery; the session owns them while running.
     /// Entries that aren't pens are dropped on reading.
     #[serde(deserialize_with = "wordcraft_engine::cmd::draw::lenient_pens")]
@@ -245,7 +240,6 @@ impl Default for Prefs {
             ribbon: wordcraft_engine::RibbonLayout::default(),
             caption_labels: Vec::new(),
             last_caption_label: String::new(),
-            bullet_library: None,
             ink_pens: Vec::new(),
             initials: String::new(),
             options_pane: "general".into(),

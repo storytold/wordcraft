@@ -239,7 +239,7 @@ pub(super) struct Undo {
     /// Whether this step replaced the whole body (`document.setText`).
     pub(super) replaces_body: bool,
     /// What an automatic "AutoFormat" step did, for the AutoCorrect Options button after it.
-    pub(super) auto: Option<AutoFormatKind>,
+    pub(super) auto: Option<(AutoFormatKind, u64)>,
 }
 
 /// What an automatic AutoFormat As You Type rewrite did, so a front end can offer to undo it or
@@ -289,6 +289,8 @@ impl AutoFormatKind {
 pub struct AutoFormatNote {
     pub kind: AutoFormatKind,
     pub anchor: Pos,
+    /// Unique among this session's conversions; the same conversion keeps it for as long as it is noted.
+    pub id: u64,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

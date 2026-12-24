@@ -112,7 +112,9 @@ impl Session {
     /// Mark the newest undo step, the one [`Self::push_undo`] just recorded, as the AutoFormat `kind`.
     pub(crate) fn note_autoformat(&mut self, kind: crate::doc_state::AutoFormatKind) {
         if let Some(last) = self.history.last_mut() {
-            Arc::make_mut(last).auto = Some(kind);
+            self.autoformat_seq += 1;
+            self.autoformat_live = Some(self.autoformat_seq);
+            Arc::make_mut(last).auto = Some((kind, self.autoformat_seq));
         }
     }
 
@@ -122,7 +124,8 @@ impl Session {
     pub fn autoformat_note(&self) -> Option<crate::doc_state::AutoFormatNote> {
         let last = self.history.last()?;
         let anchor = last.edit_after.as_ref().filter(|a| a.is_collapsed() && *a == &self.sel)?.focus.clone();
-        Some(crate::doc_state::AutoFormatNote { kind: last.auto?, anchor })
+        let (kind, id) = last.auto.filter(|(_, id)| self.autoformat_live == Some(*id))?;
+        Some(crate::doc_state::AutoFormatNote { kind, anchor, id })
     }
 
     /// Make the next mutating command part of the previous undo step instead of a new one, so a
@@ -304,6 +307,7 @@ impl Session {
     /// the redo snapshot, replaces the body identity, refreshes equation editing and touches layout.
     pub fn undo(&mut self) -> bool {
         self.typing_open = false;
+        self.autoformat_live = None;
         // Undoing the automatic capitalisation's own step makes its word an exception; any
         // other Undo forgets the capital.
         let steps = self.history.len() as u64 + self.undo_evicted;
@@ -348,6 +352,7 @@ impl Session {
     /// refreshing equation editing and touching layout.
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
+        self.autoformat_live = None;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
         let bounds = self.find.results_selection.clone();
         let cur = Undo {

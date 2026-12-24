@@ -5,7 +5,7 @@ use wordcraft_engine::Session;
 
 use super::*;
 use crate::Services;
-use crate::dialogs::host::{FormHost, WordForm, close_all, open_form};
+use crate::dialogs::host::{Filed, FormHost, WordForm, close_all, open_form};
 
 fn app(text: &str) -> WordApp {
     WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default())
@@ -63,6 +63,24 @@ fn caption_dialog_numbers_with_chapters() {
     // The label is offered next time and saved with the preferences.
     assert!(CaptionForm::read(&a).labels.contains(&"Plate".to_string()));
     assert_eq!(a.prefs().caption_labels, vec!["Plate".to_string()]);
+}
+
+/// Delete Label drops the label the form deleted, not a custom label that the app took in (from
+/// another WordCraft process) after the form opened.
+#[test]
+fn delete_label_keeps_a_label_added_after_the_form_opened() {
+    let mut a = app("A chart");
+    a.ui.caption_labels = vec!["Plate".into(), "Chart".into()];
+    let mut f = CaptionForm::read(&a);
+    a.ui.caption_labels.push("Map".into());
+    // Delete Label on "Plate", as the button does.
+    f.labels.retain(|l| l != "Plate");
+    f.deleted.push("Plate".into());
+    f.applied(&mut a, Filed::Act(caption::DELETE_LABEL), Ok(&[]));
+    assert_eq!(a.ui.caption_labels, vec!["Chart".to_string(), "Map".to_string()]);
+    // A second Delete Label with nothing new to delete changes nothing.
+    f.applied(&mut a, Filed::Act(caption::DELETE_LABEL), Ok(&[]));
+    assert_eq!(a.ui.caption_labels, vec!["Chart".to_string(), "Map".to_string()]);
 }
 
 #[test]

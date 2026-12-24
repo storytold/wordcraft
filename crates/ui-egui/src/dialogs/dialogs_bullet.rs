@@ -19,7 +19,7 @@ use wordcraft_doc::props::Align;
 
 use super::dialogs_insert::symbol::SymbolRequest;
 use super::font::FontRequest;
-use super::host::{Asks, ChildAnswer, Filed, WordForm, captioned, open_form};
+use super::host::{Asks, ChildAnswer, WordForm, captioned, open_form};
 use crate::WordApp;
 
 /// The alignments the dialog offers: `para.defineBullet`'s `align` and their names.
@@ -235,17 +235,6 @@ impl WordForm for DefineBulletForm {
         vec![("para.defineBullet".into(), self.params())]
     }
 
-    /// Once the bullet is applied it goes first in the Bullet Library (#11245).
-    fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
-        if filed == Filed::Ok && outcome.is_ok() {
-            let mut add = self.params();
-            add["action"] = json!("add");
-            if let Err(e) = app.run("ui.bulletLibrary", add) {
-                app.status(e);
-            }
-        }
-    }
-
     fn answer(&mut self, answer: ChildAnswer) {
         match answer {
             ChildAnswer::Symbol(pick) => {
@@ -390,31 +379,5 @@ mod tests {
         assert_eq!(open.last().unwrap().id, id);
         let back = form_of(&h, id).unwrap();
         assert_eq!((back.ch.as_str(), back.align.as_str()), ("▪", "center"));
-    }
-
-    /// #11245: OK adds the bullet it applied to the front of the Bullet Library; defining the same one again
-    /// moves it to the front instead of repeating it, and a refused definition adds nothing.
-    #[test]
-    fn ok_adds_the_bullet_to_the_library_once() {
-        let mut h = harness(app_with_bullet());
-        h.run_steps(3);
-        let define = |h: &mut egui_kittest::Harness<'static, WordApp>, ch: &str, size: &str| {
-            let id = crate::dialogs::open(h.state_mut(), "defineBullet", &json!({})).unwrap();
-            h.run_steps(3);
-            set(h, id, "ch", json!(ch));
-            set(h, id, "size", json!(size));
-            confirm(h, id);
-        };
-        define(&mut h, "†", "");
-        define(&mut h, "‡", "");
-        let first = |h: &egui_kittest::Harness<'static, WordApp>| crate::bullet_library::shown(&h.state().ui.bullet_library);
-        assert_eq!(first(&h)[0].ch, "‡");
-        assert_eq!(first(&h)[1].ch, "†");
-        define(&mut h, "†", "");
-        let list = first(&h);
-        assert_eq!(list[0].ch, "†", "defined again: moved to the front");
-        assert_eq!(list.iter().filter(|d| d.ch == "†").count(), 1, "and not repeated");
-        define(&mut h, "§", "abc");
-        assert!(first(&h).iter().all(|d| d.ch != "§"), "a refused definition is not added");
     }
 }

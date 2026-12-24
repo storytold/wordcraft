@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use wordcraft_doc::{Block, Document, SectionProps};
+use wordcraft_doc::para::{InlineObject, PTabAlign, PTabBase};
+use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+use wordcraft_doc::styles::StyleSheet;
+use wordcraft_doc::{Block, Document, PartKind, SectionProps};
 
 use crate::shared_section;
 
@@ -80,13 +83,96 @@ pub fn import_flat_on(bytes: &[u8], page: &SectionProps) -> Result<Document, Str
 /// means UTC), so a tracked change is dated by its UTC time where it is known: its `date` is the
 /// local wall-clock time Word writes in `w:date` (#6851).
 fn odf_model(doc: &Document) -> Result<craft_wordmodel::Document, String> {
-    let mut shared = crate::to_shared(doc)?;
+    let mut shared = crate::to_shared(&with_ptab_stops(doc))?;
     for r in &mut shared.revisions {
         if let Some(utc) = &r.date_utc {
             r.date = utc.clone();
         }
     }
     Ok(shared)
+}
+
+/// The document with a tab stop for each positional tab (`w:ptab`). ODF has no positional tab:
+/// one is written as a plain `text:tab`, so without a stop where it lands the text after it moves
+/// back to the next default stop and loses its alignment and leader (#7293). As Word does when it
+/// saves an ODT, each paragraph that has one gets an ordinary stop at the tab's place (as
+/// [`ptab_stop`] works it out), with its alignment and leader. Body paragraphs and those of
+/// headers and footers are covered; a positional tab in a table cell or text box, whose width
+/// isn't known here, stays a plain tab.
+fn with_ptab_stops(doc: &Document) -> std::borrow::Cow<'_, Document> {
+    let has_ptab = |b: &Arc<Block>| b.as_para().is_some_and(|p| p.objects.iter().any(|o| matches!(o, InlineObject::PositionalTab { .. })));
+    if !doc.body.iter().any(has_ptab) && !doc.parts.values().any(|part| part.blocks.iter().any(has_ptab)) {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let mut out = doc.clone();
+    let styles = Arc::clone(&doc.styles);
+    // A body paragraph is in the section the next section break (or the last section) ends.
+    let mut sec = &doc.last_section;
+    for i in (0..out.body.len()).rev() {
+        if let Some(s) = doc.body[i].as_para().and_then(|p| p.section.as_deref()) {
+            sec = s;
+        }
+        if has_ptab(&out.body[i]) {
+            let width = sec.column_boxes().first().map_or_else(|| sec.text_width(), |&(_, w)| w);
+            add_ptab_stops(&mut out.body[i], &styles, width);
+        }
+    }
+    let sections: Vec<&SectionProps> =
+        doc.body.iter().filter_map(|b| b.as_para().and_then(|p| p.section.as_deref())).chain(std::iter::once(&doc.last_section)).collect();
+    for (&id, part) in &mut out.parts {
+        if !matches!(part.kind, PartKind::Header | PartKind::Footer) {
+            continue;
+        }
+        let shows = |s: &SectionProps| [&s.headers, &s.footers].iter().any(|h| [h.default, h.first, h.even].contains(&Some(id)));
+        let width = sections.iter().copied().find(|s| shows(s)).unwrap_or(&doc.last_section).text_width();
+        for b in &mut part.blocks {
+            if has_ptab(b) {
+                add_ptab_stops(b, &styles, width);
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Adds to paragraph `b`, in a text column `width` points wide, a stop for each of its positional
+/// tabs, replacing any stop of its own at the same place.
+fn add_ptab_stops(b: &mut Arc<Block>, styles: &StyleSheet, width: f32) {
+    let Block::Para(p) = Arc::make_mut(b) else { return };
+    let rp = styles.resolve_para(&p.props);
+    let stops: Vec<TabStop> = p
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::PositionalTab { align, relative_to, leader } => {
+                Some(ptab_stop(*align, *relative_to, *leader, width, (rp.indent_left, rp.indent_right)))
+            }
+            _ => None,
+        })
+        .collect();
+    let tabs = p.props.tabs.get_or_insert_with(Vec::new);
+    for stop in stops {
+        // Layout ignores the paragraph's own stops for a positional tab, so a stop of its own at
+        // the same place gives way to the positional tab's alignment and leader.
+        tabs.retain(|t| (t.pos - stop.pos).abs() >= 0.5);
+        tabs.push(stop);
+    }
+    tabs.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+}
+
+/// Where a positional tab lands in a text column `width` points wide, given the paragraph's left
+/// and right indents, as layout places it: the left edge, centre or right edge of the margins or
+/// of the indents.
+fn ptab_stop(align: PTabAlign, base: PTabBase, leader: TabLeader, width: f32, indents: (f32, f32)) -> TabStop {
+    let (lo, hi) = match base {
+        PTabBase::Margin => (0.0, width),
+        PTabBase::Indent => (indents.0, width - indents.1),
+    };
+    let (pos, align) = match align {
+        PTabAlign::Left => (lo, TabAlign::Left),
+        PTabAlign::Center => ((lo + hi) / 2.0, TabAlign::Center),
+        PTabAlign::Right => (hi, TabAlign::Right),
+    };
+    TabStop { pos, align, leader }
 }
 
 pub fn export(doc: &Document) -> Result<Vec<u8>, String> {

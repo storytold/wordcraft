@@ -1,7 +1,7 @@
 //! The AutoCorrect Options button (#11245): after an automatic list, dash, line, table or heading
 //! the engine notes what it did ([`Session::autoformat_note`](wordcraft_engine::Session::autoformat_note)),
 //! and this small button below the caret offers to undo it, stop that option, or open the options.
-//! It never takes the keyboard from the page: it is reached by Tab, by Alt+Shift+F10 or
+//! It never takes the keyboard from the page: its menu opens by Alt+Shift+F10 or
 //! `ui.autoFormatOptions`, and typing, a caret move or Esc puts it away.
 
 use craft::theme::{ControlSize, CustomVariant, RadiusStep, Rgba, States, Tokens, Variant, VariantLook};
@@ -12,30 +12,29 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Toolt
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{Glyph, IconSpec, paint_icon};
 use craft::ui::runtime::env::Env;
+use craft::ui::runtime::focus;
+use craft::ui::runtime::keys::{Intent, with_window_intents};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::style::{DataColor, UiTokens};
-use egui::{Key, Modifiers, Rect, Ui, UiBuilder, pos2, vec2};
+use egui::{Key, Modifiers, Pos2, Rect, Ui, UiBuilder, pos2, vec2};
 use serde_json::json;
-use wordcraft_doc::Pos;
-use wordcraft_engine::{AutoFormatKind, AutoFormatNote};
+use wordcraft_engine::AutoFormatKind;
 
 use crate::WordApp;
-
-/// Which AutoFormat the button was last handled for: its anchor and the undo steps then, which
-/// change with any edit.
-type Key2 = (Pos, usize);
 
 /// The button's state between passes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AutoFormatButton {
     /// The AutoFormat put away with Esc or by a choice: its button stays hidden.
-    dismissed: Option<Key2>,
+    dismissed: Option<u64>,
     /// The AutoFormat whose appearance was announced.
-    announced: Option<Key2>,
+    announced: Option<u64>,
     /// The menu is open.
     menu_open: bool,
     /// Alt+Shift+F10 or `ui.autoFormatOptions` asked for the menu.
     request: bool,
+    /// The AutoFormat whose button the last pass drew, and the button's id.
+    shown: Option<(u64, egui::Id)>,
 }
 
 impl AutoFormatButton {
@@ -45,15 +44,42 @@ impl AutoFormatButton {
     }
 }
 
-fn key(app: &WordApp, note: &AutoFormatNote) -> Key2 {
-    (note.anchor.clone(), app.session.undo_depth())
+/// Where the button goes, below the caret; `None` while it can't show: Read Mode, the File page or a
+/// modal dialog is up, or the caret is out of view.
+pub(crate) fn spot(app: &mut WordApp) -> Option<(Pos2, f32)> {
+    if app.session.view.read_mode || app.ui.backstage || app.modal_open() {
+        return None;
+    }
+    let (caret, height) = super::cursor::caret_screen(app)?;
+    let line = Rect::from_min_size(caret, vec2(1.0, height));
+    app.canvas.shown.view.intersects(line).then_some((caret, height))
 }
 
-/// Takes Alt+Shift+F10 while there is an AutoFormat to offer options for, before the page treats
-/// Shift+F10 as the context menu.
+/// The keys the button takes before the page reads them: Alt+Shift+F10 (the page would treat it as
+/// the context menu's Shift+F10), and the Esc that puts a showing button away.
 pub(super) fn take_shortcut(app: &mut WordApp, ui: &Ui) {
-    if app.session.autoformat_note().is_some() && ui.input_mut(|i| i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F10)) {
+    let shown = app.canvas.autoformat.shown.take();
+    let Some(note) = app.session.autoformat_note() else { return };
+    if spot(app).is_some() && ui.input_mut(|i| i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F10)) {
         app.canvas.autoformat.ask();
+    }
+    // Only an Esc meant for the page or the button: not one for a menu, dialog or field, one that ends
+    // a drag or an input method's composition.
+    let Some((id, button)) = shown else { return };
+    let ctx = ui.ctx();
+    if id != note.id
+        || app.canvas.autoformat.menu_open
+        || !app.escape_free
+        || !app.canvas.ime_preedit.is_empty()
+        || ctx.input(|i| i.pointer.any_down())
+        || (focus::has_any(ctx) && !focus::has(ctx, button) && !app.canvas.shown.canvas.is_some_and(|page| focus::has(ctx, page)))
+        || spot(app).is_none()
+    {
+        return;
+    }
+    // The framework has already routed Esc to the focused component as a cancel: take it from there.
+    if with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
+        app.canvas.autoformat.dismissed = Some(note.id);
     }
 }
 
@@ -116,26 +142,29 @@ enum Pick {
 
 /// Shows the button below the caret while the newest step is an AutoFormat the caret has not left.
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
+    // A request holds for this pass only: what can't show now does not open later.
+    let request = std::mem::take(&mut app.canvas.autoformat.request);
     let Some(note) = app.session.autoformat_note() else {
         app.canvas.autoformat = AutoFormatButton::default();
         return;
     };
-    let here = key(app, &note);
-    if app.canvas.autoformat.dismissed.as_ref() == Some(&here) || app.modal_open() || app.session.view.read_mode {
-        app.canvas.autoformat.request = false;
-        return;
+    // Each conversion has its own id, so a dismissed one never hides a later one.
+    let here = note.id;
+    // Automatic display stays hidden after Esc or a choice; an explicit request shows the button and its menu again.
+    if app.canvas.autoformat.dismissed == Some(here) {
+        if !request {
+            return;
+        }
+        app.canvas.autoformat.dismissed = None;
     }
-    let Some((caret, height)) = super::cursor::caret_screen(app) else { return };
-    if app.canvas.autoformat.announced.as_ref() != Some(&here) {
-        app.canvas.autoformat.announced = Some(here.clone());
+    let Some((caret, height)) = spot(app) else {
+        app.canvas.autoformat.menu_open = false;
+        return;
+    };
+    if app.canvas.autoformat.announced != Some(here) {
+        app.canvas.autoformat.announced = Some(here);
         crate::announce::say(app, tl!("AutoCorrect Options available").to_string());
     }
-    // Esc puts the button away while its menu is closed; with the menu open, Esc closes the menu.
-    if !app.canvas.autoformat.menu_open && escape_pressed(ui) {
-        app.canvas.autoformat.dismissed = Some(here);
-        return;
-    }
-
     let tokens = &Env::of(ui).tokens;
     // The standard control size, so the button reads at a glance without covering much of the page.
     let side = tokens.size.control.md;
@@ -153,13 +182,14 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
                 .show(ui)
         })
         .inner;
+    app.canvas.autoformat.shown = Some((here, button.response.id));
     // The button takes the pointer but not the keyboard: a click leaves typing where it was.
     let ctx = ui.ctx().clone();
     let mut open = app.canvas.autoformat.menu_open;
     if button.response.clicked() {
         open = !open;
     }
-    if std::mem::take(&mut app.canvas.autoformat.request) {
+    if request {
         open = true;
     }
 
@@ -202,10 +232,4 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
     } else if button.response.clicked() || matches!(menu.closed, Some(CloseReason::Outside | CloseReason::Escape)) {
         app.canvas.focus_page_after_menu(&ctx, button.response.id);
     }
-}
-
-/// Was Esc pressed this pass? The framework keeps key events for its own handling, so read them as it passes them on.
-fn escape_pressed(ui: &Ui) -> bool {
-    ui.input(|i| i.key_pressed(Key::Escape))
-        || craft::ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, e)| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. }))
 }
