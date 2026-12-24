@@ -797,27 +797,19 @@ fn coreprop_timestamp_truncated_and_structural_shapes_match_measured_boundaries(
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "{:?}", report.findings);
         assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("capture budget")),
-            "{:?}",
-            report.coverage_notes
-        );
+        assert_abstain_note("unmeasured oversized modified", &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
     }
 
-    for (label, inner, expected_note) in [
-        ("created oversized", "1".repeat(300), "capture budget"),
-        ("created oversized + child", format!("{}<probe:child/>", "1".repeat(300)), "capture budget"),
-        ("created nested child", "2026-12-02T15:04:05Z<probe:child/>".to_string(), "nested child"),
+    for (label, inner, expected_detail) in [
+        ("created oversized", "1".repeat(300), "exceeds the capture budget"),
+        ("created oversized + child", format!("{}<probe:child/>", "1".repeat(300)), "exceeds the capture budget"),
+        ("created nested child", "2026-12-02T15:04:05Z<probe:child/>".to_string(), "contains a nested child element"),
     ] {
         let report = validate(&doc_with_core_xml(&core_xml_with_created_probe(&inner)));
         assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
         assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains(expected_note)),
-            "{label}: {:?}",
-            report.coverage_notes
-        );
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:created", expected_detail);
     }
 }
 
@@ -961,11 +953,7 @@ fn coreprop_timestamp_non_ascii_abstains_without_panicking() {
     assert_eq!(mod_report.verdict, Verdict::Incomplete, "overlong non-ASCII modified must abstain: {mod_report:?}");
     assert!(!has(&mod_report, "COREPROP-TIMESTAMP"), "{:?}", mod_report.findings);
     assert!(!mod_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{mod_report:?}");
-    assert!(
-        mod_report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("capture budget")),
-        "{:?}",
-        mod_report.coverage_notes
-    );
+    assert_abstain_note("overlong non-ASCII modified", &mod_report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
 
     let cre_report = validate(&doc_with_core_xml(&core_xml_with_created(&overlong_unicode)));
     assert_eq!(cre_report.verdict, Verdict::Incomplete, "overlong non-ASCII created: {cre_report:?}");
@@ -1199,11 +1187,7 @@ fn f3_capture_loss_alone_abstains_with_incomplete_coverage() {
         assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
         assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("capture budget")),
-            "{label}: {:?}",
-            report.coverage_notes
-        );
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
     }
 
     // Supported long measured shapes (G82: 300 digits; G86: canonical UTC + 260 digits) still fail
@@ -1273,11 +1257,7 @@ fn f6_unresolved_entity_takes_precedence_over_structural_errors() {
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: must not emit structural COREPROP-TIMESTAMP: {:?}", report.findings);
         assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: must withhold checks_run: {report:?}");
         assert!(has(&report, "XML-DOCTYPE"), "{label}: independent DOCTYPE finding must remain: {:?}", report.findings);
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unresolved entity")),
-            "{label}: {:?}",
-            report.coverage_notes
-        );
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
     }
 }
 
@@ -1383,11 +1363,7 @@ fn f9_overflow_notes_once_and_preserves_independent_coverage_loss() {
         "expected exactly one overflow note, got {} notes",
         r_15000.coverage_notes.len()
     );
-    assert!(
-        r_15000.coverage_notes.iter().any(|n| n.contains("dcterms:created") && n.contains("capture budget")),
-        "explanation for unchecked created value must survive: {:?}",
-        r_15000.coverage_notes
-    );
+    assert_abstain_note("15000x modified + created oversized", &r_15000, "docProps/core.xml", "dcterms:created", "exceeds the capture budget");
     assert!(!r_15000.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
     assert!(!r_15000.checks_run.contains(&"COREPROP-TIMESTAMP"));
 }
@@ -1597,11 +1573,7 @@ fn n2_f6_nested_unresolved_entity_defeats_timestamp_grading() {
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: must not emit COREPROP-TIMESTAMP: {:?}", report.findings);
         assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: must withhold checks_run: {report:?}");
         assert!(has(&report, "XML-DOCTYPE"), "{label}: independent DOCTYPE finding must remain: {:?}", report.findings);
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unresolved entity")),
-            "{label}: expected unresolved-entity note, got {:?}",
-            report.coverage_notes
-        );
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
     }
 
     // Controls: nested children with no unresolved reference (empty child, resolved numeric char
@@ -1891,12 +1863,73 @@ fn core_xml_with_elements(doctype: Option<&str>, body: &str) -> String {
     )
 }
 
+/// Matches a `COREPROP-TIMESTAMP` abstention coverage note emitted by `CoreTimestampAbstains::emit`
+/// (single-bucket, compacted multi-bucket summary, or exhaustion-marker folded form) where `elem`
+/// is bound to its own `detail` as one complete clause for `part`.
+fn note_has_abstain_clause(note: &str, part: &str, count: usize, elem: &str, detail: &str) -> bool {
+    const EXHAUSTED_PREFIX: &str = "coverage-note budget exhausted; additional explanations omitted; ";
+    const SINGULAR_SUFFIX: &str = "; that value was not checked for COREPROP-TIMESTAMP";
+    const PLURAL_SUFFIX: &str = "; those values were not checked for COREPROP-TIMESTAMP";
+
+    if count == 0 {
+        return false;
+    }
+    let body = note.strip_prefix(EXHAUSTED_PREFIX).unwrap_or(note);
+    let Some(rest) = body.strip_prefix(part).and_then(|s| s.strip_prefix(" contains ")) else {
+        return false;
+    };
+    let (clauses_str, plural_suffix) = if let Some(s) = rest.strip_suffix(SINGULAR_SUFFIX) {
+        (s, false)
+    } else if let Some(s) = rest.strip_suffix(PLURAL_SUFFIX) {
+        (s, true)
+    } else {
+        return false;
+    };
+
+    let expected_clause = if count == 1 { format!("a {elem} value that {detail}") } else { format!("{count} {elem} values where each {detail}") };
+
+    if let Some((head, last)) = clauses_str.split_once(", and ") {
+        if !plural_suffix
+            || !head.contains(", ")
+            || head.contains(" and ")
+            || last.is_empty()
+            || last.contains(", ")
+            || last.contains(" and ")
+            || head.split(", ").any(str::is_empty)
+        {
+            return false;
+        }
+        head.split(", ").any(|c| c == expected_clause) || last == expected_clause
+    } else if let Some((first, second)) = clauses_str.split_once(" and ") {
+        if !plural_suffix || first.is_empty() || second.is_empty() || first.contains(", ") || second.contains(", ") || second.contains(" and ") {
+            return false;
+        }
+        first == expected_clause || second == expected_clause
+    } else {
+        if clauses_str.contains(", ") || plural_suffix != (count > 1) {
+            return false;
+        }
+        clauses_str == expected_clause
+    }
+}
+
+fn assert_abstain_note_count(label: &str, report: &Report, part: &str, count: usize, elem: &str, detail: &str) {
+    let expected_clause = if count == 1 { format!("a {elem} value that {detail}") } else { format!("{count} {elem} values where each {detail}") };
+    if !report.coverage_notes.iter().any(|n| note_has_abstain_clause(n, part, count, elem, detail)) {
+        let shown: Vec<&String> = if report.coverage_notes.len() <= 20 {
+            report.coverage_notes.iter().collect()
+        } else {
+            report.coverage_notes.iter().filter(|n| n.contains("COREPROP-TIMESTAMP") || n.contains(part)).collect()
+        };
+        panic!(
+            "{label}: expected abstention coverage note for {part} containing clause {expected_clause:?}, got {} note(s) (relevant: {shown:?})",
+            report.coverage_notes.len()
+        );
+    }
+}
+
 fn assert_abstain_note(label: &str, report: &Report, part: &str, elem: &str, detail: &str) {
-    assert!(
-        report.coverage_notes.iter().any(|n| n.contains(part) && n.contains(elem) && n.contains(detail) && n.contains("COREPROP-TIMESTAMP")),
-        "{label}: expected coverage note naming ({part}, {elem}, {detail}), got {:?}",
-        report.coverage_notes
-    );
+    assert_abstain_note_count(label, report, part, 1, elem, detail);
 }
 
 #[test]
@@ -2024,14 +2057,7 @@ fn coreprop_timestamp_repeated_abstains_account_for_all_without_exhausting_notes
     assert_eq!(dup_report.verdict, Verdict::Incomplete, "2x A: {dup_report:?}");
     assert!(dup_report.findings.is_empty(), "{:?}", dup_report.findings);
     assert!(!dup_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{dup_report:?}");
-    assert!(
-        dup_report.coverage_notes.iter().any(|n| n.contains("docProps/core.xml")
-            && n.contains("2 dcterms:created values")
-            && n.contains("contains a nested child element")
-            && n.contains("COREPROP-TIMESTAMP")),
-        "expected count-bearing coverage note for two identical abstains, got {:?}",
-        dup_report.coverage_notes
-    );
+    assert_abstain_note_count("2x A", &dup_report, "docProps/core.xml", 2, "dcterms:created", "contains a nested child element");
 
     // 15,000 repeated abstaining elements followed by a second abstain shape must not exhaust the
     // 10,000-note budget and must still name the trailing distinct abstain.
@@ -2040,14 +2066,7 @@ fn coreprop_timestamp_repeated_abstains_account_for_all_without_exhausting_notes
     assert_eq!(flood_report.verdict, Verdict::Incomplete, "15000x A + B: {flood_report:?}");
     assert!(flood_report.findings.is_empty(), "{:?}", flood_report.findings);
     assert!(!flood_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{flood_report:?}");
-    assert!(
-        flood_report
-            .coverage_notes
-            .iter()
-            .any(|n| n.contains("15000 dcterms:created values") && n.contains("contains a nested child element") && n.contains("COREPROP-TIMESTAMP")),
-        "expected aggregated note for 15,000 abstains, got {:?}",
-        flood_report.coverage_notes
-    );
+    assert_abstain_note_count("15000x A + B", &flood_report, "docProps/core.xml", 15_000, "dcterms:created", "contains a nested child element");
     assert_abstain_note("15000x A + B", &flood_report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
     assert!(
         !flood_report.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")),
@@ -2272,4 +2291,76 @@ fn coreprop_timestamp_abstain_survives_finding_cap_and_note_budget_pressure() {
     );
     assert_abstain_note("pre-exhausted A", &exhausted, "docProps/core.xml", "dcterms:created", "contains a nested child element");
     assert_abstain_note("pre-exhausted B", &exhausted, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+}
+
+#[test]
+fn coreprop_timestamp_abstain_note_matcher_binds_element_to_own_reason() {
+    const PART: &str = "docProps/core.xml";
+    const NESTED: &str = "contains a nested child element";
+    const CAPTURE: &str = "exceeds the capture budget";
+    const ENTITY: &str = "contains an unresolved entity reference";
+
+    // Correctly paired 2-bucket combined summary (2a) accepts true pairs and rejects swapped pairs.
+    let combined_ab = "docProps/core.xml contains a dcterms:created value that contains a nested child element and a dcterms:modified value that exceeds the capture budget; those values were not checked for COREPROP-TIMESTAMP";
+    assert!(note_has_abstain_clause(combined_ab, PART, 1, "dcterms:created", NESTED));
+    assert!(note_has_abstain_clause(combined_ab, PART, 1, "dcterms:modified", CAPTURE));
+    assert!(!note_has_abstain_clause(combined_ab, PART, 1, "dcterms:created", CAPTURE));
+    assert!(!note_has_abstain_clause(combined_ab, PART, 1, "dcterms:modified", NESTED));
+
+    // Swapped 2-bucket combined summary (2b) rejects the expected element-reason pairs.
+    let swapped_ab = "docProps/core.xml contains a dcterms:created value that exceeds the capture budget and a dcterms:modified value that contains a nested child element; those values were not checked for COREPROP-TIMESTAMP";
+    assert!(!note_has_abstain_clause(swapped_ab, PART, 1, "dcterms:created", NESTED));
+    assert!(!note_has_abstain_clause(swapped_ab, PART, 1, "dcterms:modified", CAPTURE));
+
+    // Swapped exhaustion-marker folded note (2c) rejects the expected element-reason pairs.
+    let swapped_folded_ab = format!("coverage-note budget exhausted; additional explanations omitted; {swapped_ab}");
+    assert!(!note_has_abstain_clause(&swapped_folded_ab, PART, 1, "dcterms:created", NESTED));
+    assert!(!note_has_abstain_clause(&swapped_folded_ab, PART, 1, "dcterms:modified", CAPTURE));
+
+    // Swapped 3-bucket combined note (2d) rejects all three expected element-reason pairs.
+    let swapped_abd = "docProps/core.xml contains a dcterms:created value that contains an unresolved entity reference, a dcterms:modified value that contains a nested child element, and a dcterms:created value that exceeds the capture budget; those values were not checked for COREPROP-TIMESTAMP";
+    assert!(!note_has_abstain_clause(swapped_abd, PART, 1, "dcterms:created", NESTED));
+    assert!(!note_has_abstain_clause(swapped_abd, PART, 1, "dcterms:modified", CAPTURE));
+    assert!(!note_has_abstain_clause(swapped_abd, PART, 1, "dcterms:modified", ENTITY));
+
+    // Separate per-bucket notes (2e) match only their own pair and enforce singular suffix.
+    let sep_a =
+        "docProps/core.xml contains a dcterms:created value that contains a nested child element; that value was not checked for COREPROP-TIMESTAMP";
+    let sep_b =
+        "docProps/core.xml contains a dcterms:modified value that exceeds the capture budget; that value was not checked for COREPROP-TIMESTAMP";
+    assert!(note_has_abstain_clause(sep_a, PART, 1, "dcterms:created", NESTED));
+    assert!(!note_has_abstain_clause(sep_a, PART, 1, "dcterms:modified", CAPTURE));
+    assert!(note_has_abstain_clause(sep_b, PART, 1, "dcterms:modified", CAPTURE));
+    assert!(!note_has_abstain_clause(sep_b, PART, 1, "dcterms:created", NESTED));
+
+    // Counted-bucket clause binding rejects swapped reasons and prefix-substring counts (2 vs 12).
+    let combined_counted = "docProps/core.xml contains 2 dcterms:created values where each contains a nested child element and 12 dcterms:modified values where each exceeds the capture budget; those values were not checked for COREPROP-TIMESTAMP";
+    assert!(note_has_abstain_clause(combined_counted, PART, 2, "dcterms:created", NESTED));
+    assert!(note_has_abstain_clause(combined_counted, PART, 12, "dcterms:modified", CAPTURE));
+    assert!(!note_has_abstain_clause(combined_counted, PART, 2, "dcterms:modified", CAPTURE));
+    assert!(!note_has_abstain_clause(combined_counted, PART, 2, "dcterms:created", CAPTURE));
+    assert!(!note_has_abstain_clause(combined_counted, PART, 12, "dcterms:modified", NESTED));
+
+    // End-to-end folded C+D package (2g): real validate_bytes output accepts the true C+D pairs
+    // and rejects swapped expectations on the same folded coverage note.
+    const DOCTYPE_ENTITY: &str = r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "2026-12-02T15:04:05Z">]>"#;
+    let elem_c = format!(r#"<dcterms:created xsi:type="dcterms:W3CDTF">{}</dcterms:created>"#, "\u{00E9}".repeat(130));
+    let elem_d = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">&t;</dcterms:modified>"#;
+    let plain_body = r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+    let rep_cd =
+        validate_bytes(&build_early_encoding_zip(9_999, &core_xml_with_elements(Some(DOCTYPE_ENTITY), &format!("{elem_c}{elem_d}")), plain_body));
+    assert_eq!(rep_cd.verdict, Verdict::Fail);
+    assert_eq!(rep_cd.coverage_notes.len(), 10_000);
+    assert_abstain_note("real C+D folded C", &rep_cd, PART, "dcterms:created", CAPTURE);
+    assert_abstain_note("real C+D folded D", &rep_cd, PART, "dcterms:modified", ENTITY);
+    assert!(
+        !rep_cd.coverage_notes.iter().any(|n| note_has_abstain_clause(n, PART, 1, "dcterms:created", ENTITY)),
+        "swapped (dcterms:created, unresolved entity) must not match real C+D folded note: {:?}",
+        rep_cd.coverage_notes.last()
+    );
+    assert!(
+        !rep_cd.coverage_notes.iter().any(|n| note_has_abstain_clause(n, PART, 1, "dcterms:modified", CAPTURE)),
+        "swapped (dcterms:modified, capture budget) must not match real C+D folded note: {:?}",
+        rep_cd.coverage_notes.last()
+    );
 }
