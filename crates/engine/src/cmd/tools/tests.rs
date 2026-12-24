@@ -4575,4 +4575,10 @@ fn compare_section_breaks_keep_inheriting_the_originals_headers() {
     let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));
     s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(footers(&s), vec![footer(true), footer(false)], "defining break edited");
+
+    // The same, with no break after it: the final section inherits the footer from the edited one.
+    crate::io::save_path(&path, &build(&["A edited", "B"], &[], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B"], &[0], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(footers(&s), vec![footer(true)], "defining break edited, final section");
 }

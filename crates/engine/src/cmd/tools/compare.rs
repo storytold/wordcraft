@@ -174,6 +174,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
             plain_revised,
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
+        keep_final_section_headers(&mut s.doc.last_section, &old, &out);
         s.doc.body = out;
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
@@ -1241,6 +1242,13 @@ fn use_original_headers(sect: &mut SectionProps, sections: &[OriginalSection], a
         (sect.headers, sect.footers) = Default::default();
         return;
     };
+    (sect.headers, sect.footers) = linked_headers(s, before);
+}
+
+/// The headers and footers a section of the result names, given the original section `s` it takes
+/// them from and what the result's earlier sections pass on (`before`): the ones `s` names, and the
+/// ones it leaves out that the earlier sections no longer give as the original shows them.
+fn linked_headers(s: &OriginalSection, before: (HeaderSet, HeaderSet)) -> (HeaderSet, HeaderSet) {
     let link = |named: HeaderSet, shown: HeaderSet, before: HeaderSet| {
         let pick = |named: Option<u32>, shown: Option<u32>, before: Option<u32>| named.or(shown.filter(|_| shown != before));
         HeaderSet {
@@ -1249,8 +1257,18 @@ fn use_original_headers(sect: &mut SectionProps, sections: &[OriginalSection], a
             even: pick(named.even, shown.even, before.even),
         }
     };
-    sect.headers = link(s.named.0, s.shown.0, before.0);
-    sect.footers = link(s.named.1, s.shown.1, before.1);
+    (link(s.named.0, s.shown.0, before.0), link(s.named.1, s.shown.1, before.1))
+}
+
+/// Keeps the final section, whose properties are `doc.last_section` and are the original's, showing
+/// the original's headers and footers: one it inherits would show an earlier section's or none
+/// when the break that defines it is gone from `out` (its paragraph was edited).
+fn keep_final_section_headers(last: &mut SectionProps, original: &[Arc<Block>], out: &[Arc<Block>]) {
+    let Some(s) = original_sections(original, last).pop() else {
+        return;
+    };
+    let before = ResultHeaders::default().after(out);
+    (last.headers, last.footers) = linked_headers(&s, before);
 }
 
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
