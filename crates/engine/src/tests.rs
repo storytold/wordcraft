@@ -5507,6 +5507,44 @@ fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     assert!(st.para_change.is_none() && st.chr_change.is_none());
 }
 
+#[test]
+fn modify_style_parent_updates_inheritance_and_can_clear_it() {
+    let mut s = s();
+    run(&mut s, "styles.create", json!({"name":"Inset", "fromSelection":false}));
+    run(&mut s, "styles.modify", json!({"style":"Heading1", "para":{"indentLeft":32.0, "spaceBeforeLines":1.0}}));
+    run(&mut s, "styles.modify", json!({"style":"Inset", "basedOn":"Heading 1", "para":{"spaceBefore":6.0}}));
+    let props = s.doc.styles.para_style_props("Inset").0;
+    assert_eq!(props.indent_left, Some(32.0));
+    assert_eq!(props.space_before_lines, Some(0.0));
+    run(&mut s, "styles.modify", json!({"style":"Inset", "basedOn":null}));
+    assert_ne!(s.doc.styles.para_style_props("Inset").0.indent_left, Some(32.0));
+    assert!(s.undo());
+    assert_eq!(s.doc.styles.get("Inset").unwrap().based_on.as_deref(), Some("Heading1"));
+
+    let emphasis = wordcraft_doc::CharProps { style: Some("Emphasis".into()), ..Default::default() };
+    run(&mut s, "styles.modify", json!({"style":"Emphasis", "basedOn":"Strong"}));
+    assert!(s.doc.styles.resolve_char(None, &emphasis).bold);
+    run(&mut s, "styles.modify", json!({"style":"Emphasis", "basedOn":null}));
+    assert!(!s.doc.styles.resolve_char(None, &emphasis).bold);
+}
+
+#[test]
+fn modify_style_parent_refuses_cycles_and_invalid_parents_before_other_edits() {
+    let mut s = s();
+    // A descendant beyond the formatting lookup depth still closes a cycle.
+    let mut child = String::from("Heading1");
+    for i in 0..40 {
+        let id = format!("Child{i}");
+        Arc::make_mut(&mut s.doc.styles).upsert(wordcraft_doc::styles::Style { id: id.clone(), based_on: Some(child), ..Default::default() });
+        child = id;
+    }
+    let before = s.doc.styles.clone();
+    for parent in [json!("Heading 1"), json!("Child0"), json!(child), json!("Strong"), json!("Missing"), json!(42)] {
+        assert!(s.run("styles.modify", &json!({"style":"Heading1", "basedOn":parent, "name":"Changed"})).is_err(), "{parent}");
+        assert_eq!(s.doc.styles.get("Heading1"), before.get("Heading1"));
+    }
+}
+
 /// #5841: Giving a style an explicit list via `styles.modify` or `list.define` clears `numbering_from_base`.
 #[test]
 fn setting_style_numbering_clears_numbering_from_base() {

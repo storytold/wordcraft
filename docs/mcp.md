@@ -349,6 +349,10 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 
 ## Character and paragraph properties
 
+For paragraph and character styles, `styles.modify` also accepts a top-level `basedOn`.
+Pass a style name or id of the same kind to change the parent, or `null` to remove it.
+Omitting `basedOn` keeps the parent. A cycle or unknown parent rejects the whole edit.
+
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
