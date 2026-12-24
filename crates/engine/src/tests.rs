@@ -1518,6 +1518,50 @@ fn a_style_created_from_formatted_text_carries_its_formatting() {
 }
 
 #[test]
+fn create_character_style_only_formats_the_selection() {
+    use wordcraft_doc::styles::StyleKind;
+
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "first second"}));
+    run(&mut s, "para.alignCenter", json!({}));
+    select(&mut s, (0, 0), (0, 5));
+    run(&mut s, "format.bold", json!({}));
+    let before = s.doc.para_at(&s.sel.focus).unwrap().props.clone();
+    let result = run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character"}));
+    let id = result["id"].as_str().unwrap();
+    let style = s.doc.styles.get(id).unwrap();
+    assert_eq!(style.kind, StyleKind::Character);
+    assert_eq!(style.chr.bold, Some(true));
+    assert_eq!(style.para, Default::default());
+    assert!(style.next.is_none());
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
+    assert_eq!(props_at(&s, 0).style.as_deref(), Some(id));
+    assert!(props_at(&s, 6).style.is_none());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.styles.get(id).is_none());
+    assert!(props_at(&s, 0).style.is_none());
+}
+
+#[test]
+fn create_character_style_checks_the_kind_and_parent_before_editing() {
+    let mut s = s();
+    for params in [
+        json!({"name": "Accent", "kind": "table"}),
+        json!({"name": "Accent", "kind": false}),
+        json!({"name": "Accent", "kind": "character", "basedOn": "Normal"}),
+        json!({"name": "Accent", "kind": "character", "para": {"spaceAfter": 6}}),
+        json!({"name": "Accent", "kind": "character", "next": "Normal"}),
+    ] {
+        assert!(s.run("styles.create", &params).is_err(), "{params}");
+        assert!(s.doc.styles.find("Accent").is_none());
+    }
+    let result = run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character", "basedOn": "Emphasis", "fromSelection": false}));
+    let style = s.doc.styles.get(result["id"].as_str().unwrap()).unwrap();
+    assert_eq!(style.based_on.as_deref(), Some("Emphasis"));
+    assert_eq!(style.chr, Default::default());
+}
+
+#[test]
 fn find_replace() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "cat dog cat\nCat bird"}));
