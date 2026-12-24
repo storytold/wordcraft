@@ -156,6 +156,7 @@ impl WordApp {
         if stale(self) {
             return ShellRegions::new(egui::Rect::NOTHING);
         }
+        crate::canvas::autoformat_options::settle(self);
         // `follow_screen_mode` maps one mode onto three view flags: write it back only on a change.
         if out.screen_mode != mode {
             self.follow_screen_mode(out.screen_mode);

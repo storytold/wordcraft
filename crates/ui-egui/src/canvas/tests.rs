@@ -5035,6 +5035,58 @@ fn esc_that_hides_the_autocorrect_button_stays_off_the_page() {
     assert_eq!(h.state().session.sel.focus.story, wordcraft_doc::StoryRef::Body, "the next Esc closes it");
 }
 
+/// An accepted request, and a menu already open, end with the page view: neither opens when the page comes back.
+#[test]
+fn autocorrect_menu_does_not_outlive_the_page_view() {
+    let views = [
+        ("view.readMode", json!({"value": true}), "view.printLayout", json!({})),
+        ("ui.backstage", json!({"value": true}), "ui.backstage", json!({"value": false})),
+        ("view.markdownSource", json!({"value": true}), "view.markdownSource", json!({"value": false})),
+    ];
+    for (leave, on, back, off) in views {
+        for already_open in [false, true] {
+            let mut h = after_automatic_bullet();
+            // Only a Markdown file has the source view.
+            h.state_mut().session.path = Some("notes.md".into());
+            h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+            if already_open {
+                steps(&mut h, 3);
+                assert!(menu_is_open(&h));
+            }
+            // In the same pass as the request when the menu is not open yet.
+            h.state_mut().run(leave, on.clone()).unwrap();
+            steps(&mut h, 4);
+            assert!(h.state_mut().run("ui.autoFormatOptions", json!({})).is_err(), "{leave}: the menu can't show there");
+            h.state_mut().run(back, off.clone()).unwrap();
+            steps(&mut h, 6);
+            assert!(!menu_is_open(&h), "{leave}, menu open before: {already_open}");
+        }
+    }
+}
+
+/// The menu belongs to the AutoFormat it was opened for: a newer one that comes in its place starts closed.
+#[test]
+fn autocorrect_menu_does_not_pass_to_a_newer_autoformat() {
+    for drawn in [false, true] {
+        let mut h = after_automatic_bullet();
+        h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+        if drawn {
+            steps(&mut h, 3);
+            assert!(menu_is_open(&h));
+        }
+        let first = h.state().session.autoformat_note().map(|n| n.id);
+        for (id, params) in
+            [("edit.undo", json!({})), ("edit.undo", json!({})), ("text.insert", json!({"text": "-"})), ("text.insert", json!({"text": " "}))]
+        {
+            h.state_mut().run(id, params).unwrap();
+        }
+        let second = h.state().session.autoformat_note().map(|n| n.id);
+        assert!(second.is_some() && second != first, "{first:?} then {second:?}");
+        steps(&mut h, 4);
+        assert!(!menu_is_open(&h), "drawn before: {drawn}");
+    }
+}
+
 /// A menu asked for while the button can't show is refused and forgotten: it does not open later.
 #[test]
 fn autocorrect_menu_request_that_cannot_show_is_not_kept() {

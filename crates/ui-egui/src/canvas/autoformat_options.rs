@@ -29,30 +29,40 @@ pub(crate) struct AutoFormatButton {
     dismissed: Option<u64>,
     /// The AutoFormat whose appearance was announced.
     announced: Option<u64>,
-    /// The menu is open.
-    menu_open: bool,
-    /// Alt+Shift+F10 or `ui.autoFormatOptions` asked for the menu.
-    request: bool,
+    /// The AutoFormat whose menu is open.
+    menu: Option<u64>,
+    /// The AutoFormat whose menu Alt+Shift+F10 or `ui.autoFormatOptions` asked for.
+    request: Option<u64>,
     /// The AutoFormat whose button the last pass drew, and the button's id.
     shown: Option<(u64, egui::Id)>,
 }
 
 impl AutoFormatButton {
-    /// Asks for the menu to open in the next pass.
-    pub(crate) fn ask(&mut self) {
-        self.request = true;
+    /// Asks for the menu of the AutoFormat `id` to open in the next pass.
+    pub(crate) fn ask(&mut self, id: u64) {
+        self.request = Some(id);
     }
 }
 
-/// Where the button goes, below the caret; `None` while it can't show: Read Mode, the File page or a
-/// modal dialog is up, or the caret is out of view.
+/// Where the button goes, below the caret; `None` while it can't show: Read Mode, the Markdown source,
+/// the File page or a modal dialog is up, or the caret is out of view.
 pub(crate) fn spot(app: &mut WordApp) -> Option<(Pos2, f32)> {
-    if app.session.view.read_mode || app.ui.backstage || app.modal_open() {
+    if app.session.view.read_mode || app.session.md_source.is_some() || app.ui.backstage || app.modal_open() {
         return None;
     }
     let (caret, height) = super::cursor::caret_screen(app)?;
     let line = Rect::from_min_size(caret, vec2(1.0, height));
     app.canvas.shown.view.intersects(line).then_some((caret, height))
+}
+
+/// Ends a request and an open menu in the pass that can't show them, whatever took the page's place, so that
+/// they don't come back with the page.
+pub(crate) fn settle(app: &mut WordApp) {
+    let button = &app.canvas.autoformat;
+    if (button.request.is_some() || button.menu.is_some()) && spot(app).is_none() {
+        app.canvas.autoformat.request = None;
+        app.canvas.autoformat.menu = None;
+    }
 }
 
 /// The keys the button takes before the page reads them: Alt+Shift+F10 (the page would treat it as
@@ -61,14 +71,14 @@ pub(super) fn take_shortcut(app: &mut WordApp, ui: &Ui) {
     let shown = app.canvas.autoformat.shown.take();
     let Some(note) = app.session.autoformat_note() else { return };
     if spot(app).is_some() && ui.input_mut(|i| i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F10)) {
-        app.canvas.autoformat.ask();
+        app.canvas.autoformat.ask(note.id);
     }
     // Only an Esc meant for the page or the button: not one for a menu, dialog or field, one that ends
     // a drag or an input method's composition.
     let Some((id, button)) = shown else { return };
     let ctx = ui.ctx();
     if id != note.id
-        || app.canvas.autoformat.menu_open
+        || app.canvas.autoformat.menu.is_some()
         || !app.escape_free
         || !app.canvas.ime_preedit.is_empty()
         || ctx.input(|i| i.pointer.any_down())
@@ -143,13 +153,15 @@ enum Pick {
 /// Shows the button below the caret while the newest step is an AutoFormat the caret has not left.
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
     // A request holds for this pass only: what can't show now does not open later.
-    let request = std::mem::take(&mut app.canvas.autoformat.request);
+    let request = app.canvas.autoformat.request.take();
     let Some(note) = app.session.autoformat_note() else {
         app.canvas.autoformat = AutoFormatButton::default();
         return;
     };
     // Each conversion has its own id, so a dismissed one never hides a later one.
     let here = note.id;
+    // A request and an open menu are for the AutoFormat they were made for, not for one that took its place.
+    let request = request == Some(here);
     // Automatic display stays hidden after Esc or a choice; an explicit request shows the button and its menu again.
     if app.canvas.autoformat.dismissed == Some(here) {
         if !request {
@@ -158,7 +170,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
         app.canvas.autoformat.dismissed = None;
     }
     let Some((caret, height)) = spot(app) else {
-        app.canvas.autoformat.menu_open = false;
+        app.canvas.autoformat.menu = None;
         return;
     };
     if app.canvas.autoformat.announced != Some(here) {
@@ -185,7 +197,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
     app.canvas.autoformat.shown = Some((here, button.response.id));
     // The button takes the pointer but not the keyboard: a click leaves typing where it was.
     let ctx = ui.ctx().clone();
-    let mut open = app.canvas.autoformat.menu_open;
+    let mut open = app.canvas.autoformat.menu == Some(here);
     if button.response.clicked() {
         open = !open;
     }
@@ -208,9 +220,9 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui) {
                 picked = Some(Pick::Options);
             }
         });
-    app.canvas.autoformat.menu_open = open;
+    app.canvas.autoformat.menu = open.then_some(here);
     if let Some(pick) = picked {
-        app.canvas.autoformat.menu_open = false;
+        app.canvas.autoformat.menu = None;
         match pick {
             Pick::Undo => {
                 let _ = app.run("edit.undo", json!({}));
