@@ -72,7 +72,8 @@ pub fn start() {
                     let event_clipboard = EventClipboard::new(move || frame_ctx.cumulative_frame_nr(), move |flavors| copy_out(&copy_ctx, flavors))
                         .with_wake(waker(&ctx));
                     let late_offers = event_clipboard.late_offers();
-                    if let Err(e) = listen_for_pastes(late_offers) {
+                    let pending = crate::paste_offer::Pending::default();
+                    if let Err(e) = listen_for_pastes(late_offers.clone(), pending.clone()) {
                         log::error!("pasting pictures and formatted text is unavailable: {e}");
                     }
 
@@ -153,7 +154,7 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, late_offers, pending }))
                 }),
             )
             .await;
@@ -203,6 +204,9 @@ struct WebShell {
     settings: SharedSettings<Prefs>,
     /// Set when a host page named the user: its name is not kept in the stored preferences.
     author: Option<crate::prefs::HostAuthor>,
+    /// Where a frame offers the formats of its paste (#4537), with the formats the page's listener left for it.
+    late_offers: LateOffers,
+    pending: crate::paste_offer::Pending,
 }
 
 impl eframe::App for WebShell {
@@ -238,6 +242,10 @@ impl eframe::App for WebShell {
                 }
             });
         }
+        // One offer for the frame's paste event, the last one when several arrived (#4537).
+        if let Some(formats) = self.pending.take_for(&raw.events) {
+            self.late_offers.offer(formats);
+        }
         embed::before_input(ctx, |out| self.app.frame_input(out));
     }
 
@@ -256,8 +264,9 @@ const MAX_PASTED_PICTURES: u32 = 20;
 /// Pasting a picture (#45): eframe's paste handler only reads text, so a clipboard holding just
 /// pictures (a screenshot, a browser's Copy Image) is read here and offered to the clipboard as a
 /// late paste; the app inserts it only when the page is the edit target (#1349). Text is pasted by
-/// eframe's event; the formats it came with are offered for that paste to read (#4537).
-fn listen_for_pastes(late: LateOffers) -> Result<(), String> {
+/// eframe's event; the formats it came with wait in `pending` for the frame of that event, which offers them for
+/// that paste to read (#4537).
+fn listen_for_pastes(late: LateOffers, pending: crate::paste_offer::Pending) -> Result<(), String> {
     let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let late = Rc::new(late);
     let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
@@ -266,9 +275,7 @@ fn listen_for_pastes(late: LateOffers) -> Result<(), String> {
         let text = data.get_data("text").unwrap_or_default();
         if !text.is_empty() {
             let format = |mime: &str| data.get_data(mime).unwrap_or_default();
-            if let Some(formats) = crate::paste_offer::formats(text, format(HTML), format(RTF)) {
-                late.offer(formats);
-            }
+            pending.pasted(crate::paste_offer::formats(text, format(HTML), format(RTF)));
             return;
         }
         let Some(files) = data.files() else { return };
