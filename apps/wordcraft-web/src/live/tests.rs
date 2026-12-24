@@ -1067,3 +1067,24 @@ fn terminal_transition_keeps_inflight_file_upload_for_actual_result() {
     room.step();
     assert_eq!(saved_true(&room.tabs[a]), 1, "upload completion reports only once");
 }
+
+#[test]
+fn provider_failure_cancels_snapshot_pending_upload() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    room.tabs[a].live.saves_outstanding = 1;
+    room.tabs[a].live.pending_user_saves.insert(9);
+    room.tabs[a].live.outstanding_save_ids.insert(9);
+    room.tabs[a].live.pending_origins.insert(9, SaveOrigin::File);
+    room.tabs[a].live.pending.push(PendingSave { request: "craft-live-save-9".into(), save: 9, url: "http://live.test/upload".into() });
+    room.tabs[a].live.inflight = 1;
+    room.control_all(json!({"type": "saveFailed", "id": 9, "message": "provider failed"}));
+    room.settle();
+    assert!(room.tabs[a].live.pending.is_empty(), "failed Save's pending snapshot is cancelled");
+    assert_eq!(room.tabs[a].live.inflight, 0);
+    let file = wordcraft_collab::b64_encode(b"payload");
+    room.tabs[a].live.snapshot_answer("craft-live-save-9", &json!({"result": {"file": file, "name": "Plan.docx"}}));
+    room.step();
+    assert!(room.uploads.is_empty(), "a cancelled snapshot cannot start an upload");
+}

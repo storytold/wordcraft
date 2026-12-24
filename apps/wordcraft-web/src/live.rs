@@ -1023,13 +1023,21 @@ impl Live {
                 if !echoed {
                     // Only settle a Save this browser actually delegated with this numeric id;
                     // an id-less or stale provider failure must not consume a newer outstanding Save.
-                    if let Some(id) = id.filter(|id| self.outstanding_save_ids.remove(id)) {
-                        let origin = self.pending_origins.remove(&id).unwrap_or(SaveOrigin::File);
-                        self.pending_user_saves.remove(&id);
-                        if origin == SaveOrigin::Shell {
-                            self.settle_shell_obligation();
+                    if let Some(id) = id.filter(|id| self.outstanding_save_ids.contains(id)) {
+                        if !self.active_uploads.contains(&id) {
+                            // Before the PUT starts, cancel the pending snapshot so a provider
+                            // failure cannot later be followed by an upload from the same Save.
+                            self.outstanding_save_ids.remove(&id);
+                            let origin = self.pending_origins.remove(&id).unwrap_or(SaveOrigin::File);
+                            self.pending_user_saves.remove(&id);
+                            let before = self.pending.len();
+                            self.pending.retain(|p| p.save != id);
+                            self.inflight = self.inflight.saturating_sub(before - self.pending.len());
+                            if origin == SaveOrigin::Shell {
+                                self.settle_shell_obligation();
+                            }
+                            self.saved(false);
                         }
-                        self.saved(false);
                     } else if id.is_some() && self.shell_saves_waiting > 0 && self.outstanding_save_ids.is_empty() {
                         // A provider-identified failure for a shell-delegated Save.
                         self.settle_shell_obligation();
