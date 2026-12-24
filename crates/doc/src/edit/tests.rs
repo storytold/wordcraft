@@ -2283,6 +2283,40 @@ fn copy_range_from_cell_into_para_after_table() {
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
 
+#[test]
+fn inserting_a_document_relinks_cell_backgrounds() {
+    use crate::props::{CellPicture, CellProps, PropChange};
+    use crate::{Revision, RevisionKind};
+
+    let (mut src, mut dst) = (doc(&["source"]), doc(&["destination"]));
+    let picture = |doc: &mut Document, bytes: &[u8]| {
+        let media = doc.add_media(bytes.to_vec(), "png");
+        Some(Box::new(CellPicture { media, ..Default::default() }))
+    };
+    let mut outer = Table::new(1, 1, 100.0);
+    let cell = &mut outer.rows[0].cells[0];
+    cell.props.picture = picture(&mut src, b"current");
+    src.revisions.push(Revision { kind: RevisionKind::Format, ..Revision::default() });
+    let old = CellProps { picture: picture(&mut src, b"previous"), ..Default::default() };
+    cell.props.fmt_change = PropChange::boxed(0, old);
+    let mut nested = Table::new(1, 1, 50.0);
+    nested.rows[0].cells[0].props.picture = picture(&mut src, b"nested");
+    cell.blocks.insert(0, Arc::new(Block::Table(nested)));
+    src.insert_block(StoryRef::Body, &Path::top(0), Block::Table(outer)).unwrap();
+    for bytes in [b"one", b"two", b"abc"] {
+        dst.add_media(bytes.to_vec(), "png");
+    }
+
+    let fragment = dst.adopt(src);
+    dst.insert_fragment(&Pos::body(0, 0), &fragment).unwrap();
+    let cell = &dst.body.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0];
+    let previous = &cell.props.fmt_change.as_ref().unwrap().old;
+    let nested = &cell.blocks[0].as_table().unwrap().rows[0].cells[0].props;
+    for (props, expected) in [(&cell.props, "current"), (previous, "previous"), (nested, "nested")] {
+        assert_eq!(dst.media[&props.picture.as_ref().unwrap().media].as_slice(), expected.as_bytes());
+    }
+}
+
 /// Cell backgrounds (in a nested table, a text box and a tracked change) come with a copy, under
 /// new keys where the other document already uses theirs for something else.
 #[test]
