@@ -306,12 +306,42 @@ pub(super) fn fix_caret(s: &mut Session, tp: &Path, r: usize, c: usize) -> CmdRe
     sel_result(s)
 }
 
+/// The border kinds `table.borders` draws.
+const BORDER_KINDS: [&str; 10] = ["all", "outside", "inside", "insideH", "insideV", "none", "top", "bottom", "left", "right"];
+
+/// Table Design › Borders. With whole cells selected (a block of cells, rows, columns or the
+/// table) the border goes on those cells as one block (#2859), as Home › Borders does; with only a
+/// caret it goes on the whole table. `applyTo` picks one outright: `"cells"` with only a caret
+/// borders the caret's cell, `"table"` sets the table's own borders whatever is selected.
 pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     let kind = p::str(v, "kind").unwrap_or("all");
+    if matches!(kind, "diagonalDown" | "diagonalUp") {
+        // No diagonal lines in the document model or the DOCX codec yet: say so, don't pretend.
+        return Err(CmdError::Disabled("diagonal cell borders aren't supported yet".into()));
+    }
+    if !BORDER_KINDS.contains(&kind) {
+        return Err(CmdError::Params(format!("unknown border kind `{kind}`")));
+    }
     let w = p::f32(v, "width").unwrap_or(0.5).clamp(0.25, 6.0);
     let color = p::str(v, "color").and_then(Rgb::parse);
     let b = Border { style: BorderStyle::Single, width: w, color, space: 0.0 };
     let none = Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 };
+    let (tp, r, c) = cell(s)?;
+    let story = s.sel.focus.story;
+    // The whole cells selected in the caret's table, if the selection is that.
+    let picked = s.cell_range().filter(|x| x.story == story && x.table == tp).cloned();
+    let range = match p::str(v, "applyTo") {
+        None => picked,
+        Some("table") => None,
+        Some("cells") => picked.or_else(|| {
+            let cols = super::grid_cols(s.doc.table(story, &tp)?, r, c);
+            Some(crate::CellRange { story, table: tp.clone(), rows: (r, r), cols, stream: true })
+        }),
+        Some(x) => return Err(CmdError::Params(format!("unknown applyTo `{x}`"))),
+    };
+    if let Some(range) = range {
+        return cell_block_borders(s, &range, kind, b);
+    }
     with_table(s, |t| {
         let mut cur = t.props.borders.unwrap_or_default();
         match kind {
@@ -335,6 +365,8 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
                 cur.left = Some(none);
                 cur.right = Some(none);
             }
+            "insideH" => cur.between = Some(b),
+            "insideV" => cur.inside_v = Some(b),
             "top" => cur.top = Some(b),
             "bottom" => cur.bottom = Some(b),
             "left" => cur.left = Some(b),
@@ -353,13 +385,13 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
 /// Home › Paragraph › Borders with whole cells selected (the table, rows, columns or a block of
 /// cells): the border goes on the cells as one block, as in Word, not on the paragraphs in them
 /// (#7874). `all` borders every cell, `outside` the block's edges, `inside` the lines between its
-/// cells, `none` clears every side, and one side toggles along that edge of the block. Other kinds
-/// change nothing.
+/// cells (`insideH` only those between its rows, `insideV` only those between its columns), `none`
+/// clears every side, and one side toggles along that edge of the block. Other kinds change nothing.
 pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind: &str, b: Border) -> CmdResult {
     let nil = Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 };
     let b = Border { space: 0.0, ..b };
     let one_side = ["top", "left", "bottom", "right"].iter().position(|k| *k == kind);
-    if one_side.is_none() && !matches!(kind, "all" | "none" | "outside" | "inside") {
+    if one_side.is_none() && !matches!(kind, "all" | "none" | "outside" | "inside" | "insideH" | "insideV") {
         return sel_result(s);
     }
     let t = s.doc.table(range.story, &range.table).ok_or_else(|| CmdError::Disabled("the selection isn't in a table".into()))?;
@@ -423,6 +455,9 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
                 "none" => Some(nil),
                 "outside" if on_edge => Some(b),
                 "inside" if !on_edge => Some(b),
+                // Sides 0 and 2 (top, bottom) are the lines between rows, 1 and 3 between columns.
+                "insideH" if !on_edge && i % 2 == 0 => Some(b),
+                "insideV" if !on_edge && i % 2 == 1 => Some(b),
                 _ if one_side == Some(i) && on_edge => Some(if shown { nil } else { b }),
                 _ => None,
             };

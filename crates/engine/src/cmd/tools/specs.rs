@@ -309,7 +309,13 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("table.borderPainter", "Border Painter", "Table Design › Borders", |s, v| {
             s.run(
                 "table.borders",
-                &json!({"kind": p::str(v, "kind").unwrap_or("all"), "width": p::f32(v, "width").unwrap_or(0.5), "color": p::str(v, "color")}),
+                // The painter restyles the whole table, whatever cells are selected.
+                &json!({
+                    "kind": p::str(v, "kind").unwrap_or("all"),
+                    "applyTo": "table",
+                    "width": p::f32(v, "width").unwrap_or(0.5),
+                    "color": p::str(v, "color"),
+                }),
             )
         }),
         CommandSpec::new("para.setNumberingValue", "Set Numbering Value", "Home › Paragraph › Numbering", |s, v| {

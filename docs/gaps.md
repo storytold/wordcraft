@@ -94,6 +94,8 @@ Native save reliability: synthetic cases on macOS reproduced loss through the pr
 
 Row table border exceptions (`w:tblPrEx/w:tblBorders`) are read, drawn and saved. Other row table exceptions, including widths and cell margins, remain unsupported.
 
+Diagonal cell borders (`w:tl2br`, `w:tr2bl`) are not read, drawn or saved; `table.borders` refuses `diagonalDown` and `diagonalUp` and the Borders menu does not offer them (#2859).
+
 Floating tables count exact contact with a line's bottom edge (#3977); shapes keep strict overlap. Original synthetic regressions cover the boundary and narrow-strip word skipping in modes 11/12/14/15, based on the reporter's Word measurements. Exact-spacing table checks use the specified height even when paragraph-mark metrics differ, including when a word skips a narrow strip. This narrows gap #4; wrapping earlier text around a later table remains #3790's scope.
 
 An otherwise empty section at page start retains its line before continuous content. Shared-section page totals and wrapping earlier text around later floating tables remain open.

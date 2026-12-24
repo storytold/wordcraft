@@ -102,6 +102,10 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 ("No Border", "none"),
                 ("Top Border", "top"),
                 ("Bottom Border", "bottom"),
+                ("Left Border", "left"),
+                ("Right Border", "right"),
+                ("Inside Horizontal Border", "insideH"),
+                ("Inside Vertical Border", "insideV"),
             ] {
                 MenuItem::command(CommandRef::with_params("table.borders", json!({"kind": kind}))).label(tl!(label).to_string()).show(ui);
             }
