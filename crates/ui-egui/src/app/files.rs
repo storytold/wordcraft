@@ -616,9 +616,8 @@ impl WordApp {
         if self.closes_only_its_window("file.close", params) {
             // The closing window's document stays open: commit any dirty VBA drafts before the
             // window (and its editor) goes away.
-            let doc = self.session.document_id();
             self.commit_vba_drafts()?;
-            if self.vba_drafts_remain(doc) {
+            if self.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
                 return Err("some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save or close that editor first".into());
             }
             if self.close_window_only() {
@@ -727,7 +726,11 @@ impl WordApp {
     }
 
     fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+        let doc = self.session.document_id();
         self.commit_vba_drafts()?;
+        if self.vba_drafts_remain(doc) {
+            return Err("some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save or close that editor first".into());
+        }
         if !self.document_unsaved() {
             return Ok(None);
         }

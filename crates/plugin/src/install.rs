@@ -519,6 +519,9 @@ fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock:
                     }
                     let _ = std::fs::remove_file(&settled);
                 }
+                if still_current() {
+                    let _ = std::fs::remove_file(&rollback);
+                }
             } else {
                 let _ = std::fs::remove_file(&settled);
             }
@@ -628,6 +631,8 @@ pub(crate) fn recover_settlements_for(root: &Path, only_id: Option<&str>) {
                     if old.exists() {
                         remove_marker = false;
                     }
+                } else if root.join(format!(".settled-{token}")).exists() {
+                    // A later successful startup supersedes the earlier rollback record.
                 } else if old.exists() {
                     let moved = !target.exists() || std::fs::rename(&target, &aside).is_ok();
                     if moved && std::fs::rename(&old, &target).is_ok() {

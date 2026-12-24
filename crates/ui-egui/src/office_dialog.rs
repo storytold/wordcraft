@@ -139,7 +139,16 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
                 app.status(e);
                 close = false;
             } else if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
-                app.status("some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save first");
+                let foreign = matches!(
+                    &app.dialog,
+                    Some(OfficeDialog::Developer(crate::dialogs_developer::DevDialog::VisualBasic(e)))
+                        if e.document.is_some_and(|d| d != app.session.document_id())
+                );
+                app.status(if foreign {
+                    "this Visual Basic editor belongs to another document; switch to that document to save or close it"
+                } else {
+                    "some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save first"
+                });
                 close = false;
             } else {
                 app.dialog = None;
