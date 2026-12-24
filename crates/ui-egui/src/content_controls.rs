@@ -333,6 +333,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     // Check boxes are clickable wherever they are, framed or not.
     let all = if design { shown.clone() } else { app.session.doc.control_ranges(story) };
     let mut checks = Vec::new();
+    // What the toggle refuses, gathered once for every box shown; a refused box is reported as
+    // not changeable.
+    let edits = wordcraft_engine::cmd::controls::CheckBoxEdits::of(&app.session, story);
     let mut check_at = Vec::new();
     for r in all.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { .. })).take(MAX_FRAMED) {
         if let Some(rect) = frames(app, layout, body, r).first().copied() {
@@ -341,7 +344,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
                 label: if r.control.title.is_empty() { tl!("Radio choice").to_string() } else { r.control.title.clone() },
                 locked: !r.control.lock.can_edit(),
             });
-            let enabled = wordcraft_engine::cmd::controls::check_box_editable(&app.session, &r.content_start(), &r.end, false);
+            let enabled = edits.allows(&r.content_start(), &r.end, false);
             checks.push(CheckTarget { rect, checked, enabled, radio });
             check_at.push(r.content_start());
         }
@@ -355,8 +358,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         }
         let end = Pos { off: at.off + OBJ.len_utf8(), ..at.clone() };
         if let Some(rect) = spans(app, layout, body, &at, &end).into_iter().find(|r| r.width() > 0.0) {
-            // What the toggle would refuse is reported as not changeable.
-            let enabled = wordcraft_engine::cmd::controls::check_box_editable(&app.session, &at, &end, true);
+            let enabled = edits.allows(&at, &end, true);
             checks.push(CheckTarget { rect, checked, enabled, radio: None });
             check_at.push(at);
         }

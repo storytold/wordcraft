@@ -403,34 +403,60 @@ pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
 
 /// Whether a control locked against edits overlaps `a..b` (see [`check_edit`]).
 fn locked_over(s: &Session, a: &Pos, b: &Pos) -> bool {
-    if a.story != b.story {
-        return false;
-    }
-    s.doc.control_ranges(a.story).into_iter().any(|r| {
-        let cs = r.content_start();
-        !r.control.lock.can_edit() && (&a.path, a.off) < (&r.end.path, r.end.off) && (&b.path, b.off) > (&cs.path, cs.off)
-    })
+    a.story == b.story && overlaps_lock(&edit_locks(s, a.story), a, b)
 }
 
-/// Whether `developer.toggleCheckBox` may change the check box spanning `a..b`, by what refuses
-/// it: Restrict Editing (outside the ranges it leaves this author), a control locked against
-/// edits around it and, for a legacy check box (`legacy`), changes being tracked. The page
-/// reports it in the access tree; the command itself still decides.
-pub fn check_box_editable(s: &Session, a: &Pos, b: &Pos, legacy: bool) -> bool {
-    if legacy && s.doc.settings.track_changes {
-        return false;
-    }
-    if s.why_disabled("developer.toggleCheckBox").is_some() {
-        return false;
-    }
-    if let Some(ranges) = super::protect::editable_ranges(s) {
-        let within =
-            |p: &Pos, lo: &Pos, hi: &Pos| p.story == lo.story && (&lo.path, lo.off) <= (&p.path, p.off) && (&p.path, p.off) <= (&hi.path, hi.off);
-        if !ranges.iter().any(|(lo, hi)| within(a, lo, hi) && within(b, lo, hi)) {
-            return false;
+/// The content of every control in `story` locked against edits.
+fn edit_locks(s: &Session, story: StoryRef) -> Vec<(Pos, Pos)> {
+    s.doc.control_ranges(story).into_iter().filter(|r| !r.control.lock.can_edit()).map(|r| (r.content_start(), r.end)).collect()
+}
+
+fn overlaps_lock(locks: &[(Pos, Pos)], a: &Pos, b: &Pos) -> bool {
+    locks.iter().any(|(cs, end)| (&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off))
+}
+
+/// Whether changes are tracked for the next command: on, or enforced by Restrict Editing (which
+/// turns tracking on before a command runs).
+fn tracks_changes(s: &Session) -> bool {
+    s.doc.settings.track_changes || s.doc.settings.protection.as_deref() == Some("trackedChanges")
+}
+
+/// What `developer.toggleCheckBox` refuses in one story, gathered once so the page can ask about
+/// every check box it shows ([`CheckBoxEdits::allows`]). The page reports it in the access tree;
+/// the command itself still decides.
+pub struct CheckBoxEdits {
+    refused: bool,
+    tracked: bool,
+    editable: Option<Vec<(Pos, Pos)>>,
+    locks: Vec<(Pos, Pos)>,
+}
+
+impl CheckBoxEdits {
+    pub fn of(s: &Session, story: StoryRef) -> CheckBoxEdits {
+        CheckBoxEdits {
+            refused: s.why_disabled("developer.toggleCheckBox").is_some(),
+            tracked: tracks_changes(s),
+            editable: super::protect::editable_ranges(s),
+            locks: edit_locks(s, story),
         }
     }
-    !locked_over(s, a, b)
+
+    /// Whether the check box spanning `a..b` may change: Restrict Editing (outside the ranges it
+    /// leaves this author), a control locked against edits over it and, for a legacy check box
+    /// (`legacy`), changes being tracked.
+    pub fn allows(&self, a: &Pos, b: &Pos, legacy: bool) -> bool {
+        if self.refused || (legacy && self.tracked) {
+            return false;
+        }
+        if let Some(ranges) = &self.editable {
+            let within =
+                |p: &Pos, lo: &Pos, hi: &Pos| p.story == lo.story && (&lo.path, lo.off) <= (&p.path, p.off) && (&p.path, p.off) <= (&hi.path, hi.off);
+            if !ranges.iter().any(|(lo, hi)| within(a, lo, hi) && within(b, lo, hi)) {
+                return false;
+            }
+        }
+        !overlaps_lock(&self.locks, a, b)
+    }
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.
@@ -742,7 +768,7 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
     if p::str(v, "control").is_none() {
         let at = v.get("at").and_then(super::parse_pos).unwrap_or_else(|| s.sel.focus.clone());
         if let Some((pos, checked)) = legacy_check_box_target(s, &at) {
-            if s.doc.settings.track_changes {
+            if tracks_changes(s) {
                 return Err(locked(s, TRACKED_LEGACY));
             }
             // A control around it that can't be edited keeps the box as it is. The field's whole
@@ -799,6 +825,8 @@ fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<()
     if !r.control.lock.can_edit() {
         return Err(locked(s, CANT_EDIT));
     }
+    // A control around it locked against edits keeps it as it is too.
+    check_edit(s, &r.content_start(), &r.end)?;
     let (ch, font) = if now { (*checked_char, checked_font) } else { (*unchecked_char, unchecked_font) };
     let mut props = replacement_props(s, r);
     if !font.is_empty() {
@@ -1020,6 +1048,37 @@ mod editing_tests {
         assert!(s.run("developer.toggleCheckBox", &json!({"at": at})).is_err());
         assert!(!legacy_ticked(&s));
         assert!(!s.status.is_empty(), "the refusal is told");
+    }
+
+    /// A check box control inside a rich text control locked against edits stays as it is, as a
+    /// legacy box there does, and [`CheckBoxEdits`] says so; a legacy box in a document that
+    /// enforces tracked changes is refused, and reported so too. Both were let through.
+    #[test]
+    fn a_check_box_under_a_lock_or_enforced_tracking_is_refused_and_reported() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Agree"));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "developer.richText", json!({"tag": "outer"}));
+        let inside = s.doc.control_ranges(StoryRef::Body)[0].content_start();
+        run(&mut s, "caret.set", json!({"pos": inside}));
+        run(&mut s, "developer.checkBox", json!({"tag": "inner"}));
+        let inner = || s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "inner").unwrap();
+        let (a, b) = (inner().content_start(), inner().end);
+        assert!(super::CheckBoxEdits::of(&s, StoryRef::Body).allows(&a, &b, false));
+        run(&mut s, "developer.properties", json!({"control": "outer", "lockEdit": true}));
+        assert!(!super::CheckBoxEdits::of(&s, StoryRef::Body).allows(&a, &b, false));
+        assert!(s.run("developer.toggleCheckBox", &json!({"control": "inner"})).is_err());
+        let inner = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "inner").unwrap();
+        assert!(matches!(inner.control.kind, ControlKind::CheckBox { checked: false, .. }), "the locked control keeps it as it was");
+
+        let (mut s, at) = with_legacy_box();
+        let end = wordcraft_doc::Pos { off: at.off + wordcraft_doc::para::OBJ.len_utf8(), ..at.clone() };
+        run(&mut s, "review.restrict", json!({"mode": "trackedChanges"}));
+        // As a document opened with that protection but tracking off: tracking comes on when a
+        // command runs.
+        s.doc.settings.track_changes = false;
+        assert!(!super::CheckBoxEdits::of(&s, StoryRef::Body).allows(&at, &end, true));
+        assert!(s.run("developer.toggleCheckBox", &json!({"at": at})).is_err());
+        assert!(!legacy_ticked(&s));
     }
 
     /// A legacy form check box (`FORMCHECKBOX`) in a table cell, as a form generator writes
