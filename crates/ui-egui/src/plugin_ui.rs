@@ -385,6 +385,7 @@ fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Resul
 /// (shown then, bound to the opened document) and its read-only notice. Stored while the open
 /// waits for a password prompt; dropped if that prompt is cancelled (#8297).
 pub(crate) struct DeferredOpen {
+    pub(crate) request: u64,
     pub(crate) path: String,
     plugin: String,
     read_only: bool,
@@ -425,8 +426,16 @@ fn show_dialog(app: &mut WordApp, plugin: &str, raw: Value) {
 
 /// A deferred `open` finished opening `path` (a later action or the password prompt answered);
 /// show its dialog and read-only notice now, or keep waiting while another step is pending.
-pub(crate) fn finish_pending_open(app: &mut WordApp, path: &str, result: &Value) {
-    let Some(i) = app.plugin_open.iter().position(|d| d.path == path) else { return };
+fn open_request_id(params: &Value) -> Option<u64> {
+    params.get("pluginOpenRequest").and_then(Value::as_u64)
+}
+
+pub(crate) fn finish_pending_open(app: &mut WordApp, params: &Value, result: &Value) {
+    let request = open_request_id(params);
+    let path = params.get("path").and_then(Value::as_str);
+    let Some(i) = app.plugin_open.iter().position(|d| request.map_or_else(|| path == Some(d.path.as_str()), |r| d.request == r)) else {
+        return;
+    };
     if result.get("pending").is_some() {
         if app.plugin_open[i].prompt.is_none() {
             app.plugin_open[i].prompt = app.dialog_host.open_dialogs().into_iter().rev().find(|d| d.key.as_deref() == Some("password")).map(|d| d.id);
@@ -454,8 +463,10 @@ pub(crate) fn complete_deferred(app: &mut WordApp, d: DeferredOpen, result: &Val
 
 /// The pending open for `path` was cancelled (password prompt cancelled, open refused): discard
 /// only that request's dialog and notice, keeping other windows' pending opens (#8297).
-pub(crate) fn open_cancelled_path(app: &mut WordApp, path: &str) {
-    app.plugin_open.retain(|d| d.path != path);
+pub(crate) fn open_cancelled_params(app: &mut WordApp, params: &Value) {
+    let request = open_request_id(params);
+    let path = params.get("path").and_then(Value::as_str);
+    app.plugin_open.retain(|d| request.map_or_else(|| Some(d.path.as_str()) != path, |r| d.request != r));
 }
 
 /// Cancels only the deferred open waiting on password prompt `prompt`.
@@ -499,7 +510,11 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) -> Result<(), 
                 if let Some(label) = o.label {
                     params["label"] = json!(label);
                 }
-                let mut deferred = DeferredOpen { path: o.path.clone(), plugin: plugin.to_string(), read_only: o.read_only, dialog, prompt: None };
+                static OPEN_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let request = OPEN_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                params["pluginOpenRequest"] = json!(request);
+                let mut deferred =
+                    DeferredOpen { request, path: o.path.clone(), plugin: plugin.to_string(), read_only: o.read_only, dialog, prompt: None };
                 match app.run("file.open", params) {
                     Err(e) => {
                         // The reply's edits committed before this open failed; undo them so a

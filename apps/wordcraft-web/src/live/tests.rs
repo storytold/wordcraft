@@ -945,3 +945,24 @@ fn a_frame_the_socket_refused_waits_and_keeps_the_page_guarded() {
     live.handle(&mut s, Event::Unsent(Frame::Update(vec![1, 2, 3]).encode()));
     assert!(live.has_unsent());
 }
+
+#[test]
+fn genuine_provider_save_failed_is_not_swallowed_by_an_unrelated_local_failure() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    // A local failure for save 7 remains pending; a provider failure for a later save must still
+    // reach the shell as a terminal craft-live:saved result.
+    room.tabs[a].live.local_save_failures.insert(7);
+    room.tabs[a].live.begin_save();
+    room.control_all(json!({"type": "saveFailed", "message": "real provider failure"}));
+    room.settle();
+    let saved_false = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == false).count();
+    assert_eq!(saved_false(&room.tabs[a]), 1, "genuine provider failure must send shell result");
+    assert!(room.tabs[a].live.local_save_failures.contains(&7), "unrelated pending local failure stays tracked");
+    room.tabs[a].live.begin_save();
+    room.control_all(json!({"type": "saveFailed", "id": 7, "message": "echo"}));
+    room.settle();
+    assert_eq!(saved_false(&room.tabs[a]), 1, "matching id echo is suppressed");
+    assert!(room.tabs[a].live.local_save_failures.is_empty());
+}

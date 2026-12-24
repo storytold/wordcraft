@@ -491,8 +491,8 @@ pub struct Live {
     saves_outstanding: usize,
     /// Save-request ids created for user-requested saves; completion is reported once per id.
     pending_user_saves: std::collections::HashSet<u64>,
-    /// Locally reported user-save failures awaiting a possible provider `saveFailed` echo.
-    local_save_failures: usize,
+    /// Locally reported user-save failure ids awaiting a matching provider `saveFailed` echo.
+    local_save_failures: std::collections::HashSet<u64>,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
@@ -541,7 +541,7 @@ impl Live {
             message: None,
             saves_outstanding: 0,
             pending_user_saves: std::collections::HashSet::new(),
-            local_save_failures: 0,
+            local_save_failures: std::collections::HashSet::new(),
             copied: false,
             pending: Vec::new(),
             inflight: 0,
@@ -984,10 +984,9 @@ impl Live {
                 self.out.push(Action::Status(msg.clone()));
                 self.message = Some(msg);
                 self.engine_status(s, "online");
-                if self.local_save_failures > 0 {
-                    // Echo of a failure already reported locally; do not consume another Save.
-                    self.local_save_failures -= 1;
-                } else {
+                let echoed = v.get("id").and_then(Json::as_u64).is_some_and(|id| self.local_save_failures.remove(&id));
+                if !echoed {
+                    // No matching local failure id: this is a genuine provider Save failure.
                     self.saved(false);
                 }
             }
@@ -1277,7 +1276,7 @@ impl Live {
             let why = "this client can only upload the file to its own server";
             self.save_result(id, why);
             if user_save {
-                self.local_save_failures = self.local_save_failures.saturating_add(1);
+                self.local_save_failures.insert(id);
                 self.saved(false);
                 self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", why)])));
             }
@@ -1290,7 +1289,7 @@ impl Live {
             let why = "too many saves are waiting";
             self.save_result(id, why);
             if user_save {
-                self.local_save_failures = self.local_save_failures.saturating_add(1);
+                self.local_save_failures.insert(id);
                 self.saved(false);
                 self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", why)])));
             }
@@ -1333,7 +1332,7 @@ impl Live {
                     .to_string();
                 self.save_result(p.save, &why);
                 if self.pending_user_saves.remove(&p.save) {
-                    self.local_save_failures = self.local_save_failures.saturating_add(1);
+                    self.local_save_failures.insert(id);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
                 }
@@ -1380,7 +1379,7 @@ impl Live {
                 log::warn!("craft-live: upload {save}: {why}");
                 self.save_result(save, &why);
                 if user_save {
-                    self.local_save_failures = self.local_save_failures.saturating_add(1);
+                    self.local_save_failures.insert(id);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
                 }
@@ -1389,7 +1388,7 @@ impl Live {
                 log::warn!("craft-live: upload {save}: {e}");
                 self.save_result(save, &e);
                 if user_save {
-                    self.local_save_failures = self.local_save_failures.saturating_add(1);
+                    self.local_save_failures.insert(id);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &e)])));
                 }

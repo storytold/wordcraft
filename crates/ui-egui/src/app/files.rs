@@ -207,18 +207,18 @@ impl WordApp {
             return Err("the document the prompt asked about has been replaced".into());
         }
         let then_open = closing.then == "file.open";
-        let open_path = then_open.then(|| closing.params.get("path").and_then(Value::as_str).map(str::to_string)).flatten();
+        let open_request = then_open.then(|| closing.params.clone());
         let r = match self.execute_held_back(&closing.then, closing.params) {
             Ok(r) => r,
             Err(e) => {
-                if let Some(path) = &open_path {
-                    crate::plugin_ui::open_cancelled_path(self, path);
+                if let Some(params) = &open_request {
+                    crate::plugin_ui::open_cancelled_params(self, params);
                 }
                 return Err(e);
             }
         };
-        if then_open && let Some(path) = open_path {
-            crate::plugin_ui::finish_pending_open(self, &path, &r);
+        if let Some(params) = &open_request {
+            crate::plugin_ui::finish_pending_open(self, params, &r);
         }
         Ok(json!({"done": true, "result": r}))
     }
@@ -260,10 +260,8 @@ impl WordApp {
     /// End the operation without running anything; its owning window's prompt closes with it.
     fn cancel_closing(&mut self) {
         if let Some(closing) = self.closing.take() {
-            if closing.then == "file.open"
-                && let Some(path) = closing.params.get("path").and_then(Value::as_str)
-            {
-                crate::plugin_ui::open_cancelled_path(self, path);
+            if closing.then == "file.open" {
+                crate::plugin_ui::open_cancelled_params(self, &closing.params);
             }
             if let Some(id) = closing.prompt {
                 self.close_prompt(closing.window, id);
@@ -608,7 +606,7 @@ impl WordApp {
         if self.closes_only_its_window("file.close", params) {
             // `save: true` still writes the document, which stays open in the other windows.
             if params.get("save").and_then(Value::as_bool) == Some(true)
-                && let Some(pending) = self.save_for_close()?
+                && let Some(pending) = self.save_for_close(false)?
             {
                 return Ok(pending);
             }
@@ -630,7 +628,7 @@ impl WordApp {
                 return Err(e.into());
             }
             // Automation's `save: true`: write the document, then close it. Never a prompt (spec rule 8).
-            if let Some(pending) = self.save_for_close()? {
+            if let Some(pending) = self.save_for_close(true)? {
                 return Ok(pending);
             }
         }
@@ -725,10 +723,10 @@ impl WordApp {
         Ok(())
     }
 
-    fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+    fn save_for_close(&mut self, check_remaining_drafts: bool) -> Result<Option<Value>, String> {
         let doc = self.session.document_id();
         self.commit_vba_drafts()?;
-        if self.vba_drafts_remain(doc) {
+        if check_remaining_drafts && self.vba_drafts_remain(doc) {
             return Err("some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save or close that editor first".into());
         }
         if !self.document_unsaved() {
