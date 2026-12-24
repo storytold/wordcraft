@@ -1049,6 +1049,7 @@ fn terminal_transition_keeps_inflight_file_upload_for_actual_result() {
     room.tabs[a].live.pending_user_saves.insert(7);
     room.tabs[a].live.outstanding_save_ids.insert(7);
     room.tabs[a].live.pending_origins.insert(7, SaveOrigin::File);
+    room.tabs[a].live.active_uploads.insert(7);
     let t = &mut room.tabs[a];
     t.live.expired(&mut t.s);
     room.step();

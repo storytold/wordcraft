@@ -509,6 +509,8 @@ pub struct Live {
     pending_origins: std::collections::HashMap<u64, SaveOrigin>,
     /// Successful user uploads whose provider `saved` echo should not settle another Save.
     upload_echo_pending: usize,
+    /// Save ids whose snapshot finished and whose HTTP upload is actually in flight.
+    active_uploads: std::collections::HashSet<u64>,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
@@ -563,6 +565,7 @@ impl Live {
             save_origins: std::collections::VecDeque::new(),
             pending_origins: std::collections::HashMap::new(),
             upload_echo_pending: 0,
+            active_uploads: std::collections::HashSet::new(),
             copied: false,
             pending: Vec::new(),
             inflight: 0,
@@ -1131,9 +1134,9 @@ impl Live {
         }
         if let Some(msg) = deferred_save {
             if self.send_now(&Frame::Control(msg)) {
-                self.begin_save();
                 self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
             } else {
+                self.saved(false);
                 self.out.push(Action::Status(tl!("Not connected: Nextcloud saves the document once the connection is back").to_string()));
             }
         }
@@ -1209,23 +1212,31 @@ impl Live {
     }
 
     fn settle_pending_shell_saves(&mut self, success: bool) {
-        while self.shell_saves_waiting > 0 {
-            self.shell_saves_waiting -= 1;
+        // An already-delegated PUT still reports its own outcome later; do not pre-empt it.
+        let active_shell = self.pending_origins.iter().filter(|(id, o)| **o == SaveOrigin::Shell && self.active_uploads.contains(id)).count();
+        let mut shell_to_settle = self.shell_saves_waiting.saturating_sub(active_shell);
+        while shell_to_settle > 0 {
+            shell_to_settle -= 1;
+            self.settle_shell_obligation();
             self.saved(success);
         }
-        // Settle File Saves too before clearing their ids: their HTTP uploads may still finish
-        // after this terminal transition, and must not be left without a shell result.
         let waiting_files = self.save_origins.iter().filter(|o| **o == SaveOrigin::File).count();
         for _ in 0..waiting_files {
             self.saved(success);
         }
+        let snapshot_pending_files =
+            self.pending_origins.iter().filter(|(id, o)| **o == SaveOrigin::File && !self.active_uploads.contains(id)).count();
+        for _ in 0..snapshot_pending_files {
+            self.saved(success);
+        }
         self.save_origins.clear();
-        // In-flight File uploads are reported when their HTTP outcome arrives; keep their ids
-        // and origin bookkeeping so uploaded() can emit the actual result once.
-        self.pending_origins.retain(|_, o| *o == SaveOrigin::File);
+        self.save_when_ready = None;
+        // Only real in-flight PUTs stay tracked for their actual outcome.
+        self.pending_origins.retain(|id, _| self.active_uploads.contains(id));
         let keep: std::collections::HashSet<u64> = self.pending_origins.keys().copied().collect();
         self.pending_user_saves.retain(|id| keep.contains(id));
         self.outstanding_save_ids.retain(|id| keep.contains(id));
+        self.active_uploads.retain(|id| keep.contains(id));
         self.upload_echo_pending = 0;
     }
 
@@ -1423,7 +1434,10 @@ impl Live {
         let file = r.and_then(|r| r.get("file")).and_then(Json::as_str).and_then(|t| wordcraft_collab::b64_decode(t).ok());
         let name = r.and_then(|r| r.get("name")).and_then(Json::as_str).unwrap_or(&self.cfg.name).to_string();
         match file {
-            Some(bytes) => self.out.push(Action::Upload { save: p.save, url: p.url, token: self.cfg.token.clone(), name: pct(&name), bytes }),
+            Some(bytes) => {
+                self.active_uploads.insert(p.save);
+                self.out.push(Action::Upload { save: p.save, url: p.url, token: self.cfg.token.clone(), name: pct(&name), bytes });
+            }
             None => {
                 self.inflight = self.inflight.saturating_sub(1);
                 let why = msg
@@ -1463,6 +1477,7 @@ impl Live {
     }
 
     fn uploaded(&mut self, save: u64, r: Result<(u16, String), String>) {
+        self.active_uploads.remove(&save);
         self.inflight = self.inflight.saturating_sub(1);
         let user_save = self.pending_user_saves.remove(&save);
         if user_save {
@@ -1523,6 +1538,7 @@ impl Live {
             msg["force"] = json!(true);
         }
         if !self.welcomed {
+            self.begin_save_origin(SaveOrigin::File);
             self.save_when_ready = Some(msg);
             return;
         }
