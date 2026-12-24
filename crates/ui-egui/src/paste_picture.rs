@@ -58,13 +58,20 @@ pub(crate) fn names_copied_pictures(clip: &ClipboardHandle, text: &str) -> Optio
         return None;
     }
     let files = clip.read_files().ok().flatten()?;
-    if files.len() != names.len() || !files.iter().all(|f| is_picture_file(f)) {
+    if files.len() > MAX_FILES || !files.iter().all(|f| is_picture_file(f)) {
+        return None;
+    }
+    let fits = |name: &str, file: &Path| is_name_of(name, file) || is_name_of(name.trim(), file);
+    // On macOS each copied file is an item of its own, and the clipboard's text is that of the first item alone.
+    if let ([name], [first, _, ..]) = (&names[..], &files[..]) {
+        return fits(name, first).then_some(files);
+    }
+    if files.len() != names.len() {
         return None;
     }
     // Each name is of one file and each file has one name: two files that share a stem don't let
     // one bare name stand for both and leave another line of the text unaccounted for.
-    let of: Vec<Vec<usize>> =
-        files.iter().map(|f| (0..names.len()).filter(|&i| is_name_of(names[i], f) || is_name_of(names[i].trim(), f)).collect()).collect();
+    let of: Vec<Vec<usize>> = files.iter().map(|f| (0..names.len()).filter(|&i| fits(names[i], f)).collect()).collect();
     let mut file_of_name = vec![None; names.len()];
     (0..files.len()).all(|f| assign(f, &of, &mut file_of_name, &mut vec![false; names.len()])).then_some(files)
 }
@@ -519,6 +526,8 @@ mod tests {
             (one, "Screenshot 13.08", 1),
             (&both, "Screenshot 13.08.png\nscan.jpg", 2),
             (&both, "scan\rScreenshot 13.08\r", 2),
+            // What the macOS read gives for both: the text of the first.
+            (&both, "Screenshot 13.08.png", 2),
             (one, "See Screenshot 13.08.png", 0),
             (one, "Screenshot 13.08.png\nfrom Monday", 0),
             (&both, "scan.jpg", 0),
@@ -526,6 +535,9 @@ mod tests {
         ];
         #[cfg(unix)]
         cases.extend([(one, "other.png", 1), (one, "other", 1)]);
+        // More files than one paste inserts stay their names, instead of being cut short.
+        let many: Vec<PathBuf> = std::iter::once(shot.clone()).chain((0..MAX_FILES).map(|i| dir.join(format!("{i}.png")))).collect();
+        cases.push((&many, "Screenshot 13.08.png", 0));
         let (no_picture, mixed) = ([notes.clone()], [shot.clone(), notes.clone()]);
         cases.extend([(&no_picture[..], "notes.txt", 0), (&mixed[..], "Screenshot 13.08.png\nnotes.txt", 0)]);
         let results: Vec<_> = cases
