@@ -858,6 +858,24 @@ fn a_pasted_picture_does_not_take_on_the_history_of_a_stored_copy() {
     }
 }
 
+/// A picture this document already has is not stored again when it is pasted from another one.
+#[test]
+fn a_picture_copied_between_documents_is_stored_once() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let insert = |s: &mut Session, w| s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(w, 10))})).unwrap();
+    insert(&mut s, 20);
+    insert(&mut s, 30);
+    // The second picture alone: the other document has its bytes, and nothing under its key.
+    let second = all_objects(&s).pop().unwrap().0;
+    select_object(&mut s, &second);
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("file.new", &json!({})).unwrap();
+    insert(&mut s, 30);
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!((all_objects(&s).len(), s.doc.media.len()), (2, 1));
+}
+
 /// A picture copied here keeps its own history when it is pasted after the edit was undone.
 #[test]
 fn a_picture_pasted_after_an_undo_keeps_its_own_history() {

@@ -2368,35 +2368,48 @@ impl Document {
         }
     }
 
-    /// Copies `media` into `self.media`, renaming keys taken by other bytes; returns the remap. With
-    /// `apart`, shares bytes stored under a key not in it instead ([`Fragment::share_media`]).
+    /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
+    /// existing entry under the same key, or with `apart` that share an entry ([`Fragment::share_media`]).
     fn adopt_media(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>, apart: Option<&BTreeSet<String>>) -> BTreeMap<String, String> {
-        let kept_apart = |key: &String| apart.is_some_and(|a| a.contains(key));
         let mut media_remap = BTreeMap::new();
         for (k, v) in media {
             if self.media.get(k) == Some(v) {
                 continue;
             }
-            // The indexed copy, or when that one is kept apart, any other stored copy.
-            let share = apart.is_some() || self.media.contains_key(k);
-            let stored = share.then(|| self.find_media(v)).flatten().and_then(|key| match kept_apart(&key) {
-                false => Some(key),
-                true => self.media.iter().find(|(key, bytes)| *bytes == v && !kept_apart(key)).map(|(key, _)| key.clone()),
-            });
-            let key = stored.or_else(|| {
-                // Its own key, or a free one: `add_media` would hand back a copy that is kept apart. A key can be
-                // kept apart and free, when the edit that made it was undone.
-                let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
-                let mut keys = std::iter::once(k.clone()).chain((self.media.len() + 1..).map(|i| format!("image{i}.{ext}")));
-                let key = keys.find(|key| !self.media.contains_key(key) && !kept_apart(key))?;
-                self.insert_media(key.clone(), v.clone());
-                Some(key)
-            });
-            if let Some(key) = key.filter(|key| key != k) {
+            let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
+            let key = match apart {
+                Some(apart) => self.share_media(k, v, ext, apart),
+                None if self.media.contains_key(k) => self.add_media((**v).clone(), ext),
+                None => {
+                    self.media.insert(k.clone(), v.clone());
+                    continue;
+                }
+            };
+            if key != *k {
                 media_remap.insert(k.clone(), key);
             }
         }
         media_remap
+    }
+
+    /// A key not in `apart` that has `bytes`: a stored one, else `key` or a new one, stored now. A key
+    /// can be in `apart` and free, when the edit that made it was undone.
+    fn share_media(&mut self, key: &str, bytes: &Arc<Vec<u8>>, ext: &str, apart: &BTreeSet<String>) -> String {
+        if let Some(stored) = self.find_media(bytes) {
+            if !apart.contains(&stored) {
+                return stored;
+            }
+            if let Some((stored, _)) = self.media.iter().find(|(k, b)| *b == bytes && !apart.contains(*k)) {
+                return stored.clone();
+            }
+        }
+        let (mut free, mut i) = (key.to_string(), self.media.len());
+        while self.media.contains_key(&free) || apart.contains(&free) {
+            i = i.saturating_add(1);
+            free = format!("image{i}.{ext}");
+        }
+        self.insert_media(free.clone(), bytes.clone());
+        free
     }
 
     /// The blocks of `frag`, a fragment of another document, with its media copied (remapping
