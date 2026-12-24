@@ -195,6 +195,28 @@ fn the_first_page_key_goes_on_from_the_window_in_other_layouts() {
     }
 }
 
+/// Pages side by side can have different heights: here rows of a portrait and a landscape page, either of them first. At the
+/// foot of such a row only the taller page is beside the middle of the window. The press leaves the row all the same.
+#[test]
+fn the_first_page_key_leaves_a_row_of_pages_of_different_heights() {
+    let mut commands = vec![("view.zoom", json!({"value": 80}))];
+    for page in 0..8 {
+        if page > 0 {
+            commands.push(("layout.break", json!({"kind": "nextPage"})));
+        }
+        let turned = page % 4 == 1 || page % 4 == 2;
+        commands.push(("layout.orientation", json!({"value": if turned { "landscape" } else { "portrait" }})));
+        commands.push(("text.insert", words(60)));
+    }
+    let mut h = window_over(TWO_PAGES, &commands);
+    let step = usual_step(&mut h);
+    for (key, taller) in [(Key::PageDown, 4), (Key::PageUp, 7)] {
+        let foot = h.state().canvas.laid_page_rects()[taller].height() - 60.0;
+        leave_the_caret(&mut h, taller, foot);
+        goes_on_from_the_window(&mut h, "a row of pages of different heights", key, step);
+    }
+}
+
 /// Shift, and a block selection in column mode, extend from the selection's own end, and Ctrl+Page Down (Find Next) goes on
 /// from there, wherever the view is.
 #[test]

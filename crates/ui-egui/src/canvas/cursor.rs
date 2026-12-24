@@ -52,10 +52,12 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
     }
     let middle = window.center().y;
     let away = |placed: &PlacedPage| (placed.rect.min.y - middle).max(middle - placed.rect.max.y);
-    let nearer = |a: &&PlacedPage, b: &&PlacedPage| away(a).total_cmp(&away(b));
-    // Of pages side by side Page Down starts on the last and Page Up on the first, so the press leaves their row.
+    let Some(nearest) = body.pages.iter().min_by(|a, b| away(a).total_cmp(&away(b))) else { return };
+    // Of pages side by side Page Down starts on the last and Page Up on the first, so the press leaves their row. The pages
+    // of a row have their tops at one height, whatever their own heights are.
+    let in_row = |placed: &&PlacedPage| (placed.rect.min.y - nearest.rect.min.y).abs() < 1.0;
     let down = *key == NavMove::PageDown;
-    let placed = if down { body.pages.iter().rev().min_by(nearer) } else { body.pages.iter().min_by(nearer) };
+    let placed = if down { body.pages.iter().rev().find(in_row) } else { body.pages.iter().find(in_row) };
     let Some(placed) = placed else { return };
     let middle = placed.to_page(pos2(0.0, middle)).y as f32;
     // The text on `page` nearest the middle, or the first line under a repeated table heading: in that heading the caret would
@@ -68,8 +70,8 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
             (layout.caret_on(&at, page)?.page == page).then(|| json!({"page": page, "x": caret.x, "y": y}))
         };
         // The middle counted from this page's top, with the pages one under the other.
-        let nearest = middle + laid.h * (placed.page as f32 - page as f32);
-        stands(nearest).or_else(|| page_lines(laid, StoryRef::Body).iter().find_map(|line| stands(line.top + 1.0)))
+        let y = middle + laid.h * (placed.page as f32 - page as f32);
+        stands(y).or_else(|| page_lines(laid, StoryRef::Body).iter().find_map(|line| stands(line.top + 1.0)))
     };
     // A page can be without text, as the one that a section starting on an odd page leaves before it. Then comes the next page
     // the key's way that has some, and if none has, the nearest one the other way.
