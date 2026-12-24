@@ -44,10 +44,6 @@ impl WordApp {
     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        // Space is for a check box that was clicked until the user's next command (#11844). Undo and Redo of its tick leave it so.
-        if !matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
-            self.canvas.clicked_check_box = None;
-        }
         if id == "file.close"
             && let Some(result) = self.raise_closing()
         {

@@ -1,5 +1,5 @@
 //! Content controls on the page: the frame and title tab of the control the caret is in (every
-//! control in Design Mode), check boxes that tick on a click or a Space after it, and the list or calendar of a
+//! control in Design Mode), check boxes that tick on a click or Space, and the list or calendar of a
 //! drop-down, combo box or date picker. Everything ends in a `developer.*` command.
 
 use craft::behavior::kurbo::Point;
@@ -204,7 +204,7 @@ impl Component for ContentControls<'_> {
                 .sense(Sense::CLICK | Sense::KEEP_FOCUS)
                 .priority(handle)
                 .cursor(CursorIcon::PointingHand)
-                .pointer_only("Developer > Check Box ticks the control the caret is in");
+                .pointer_only("Space ticks the check box the caret is at");
         }
         if let Some(b) = self.button.map(|last| button_rect(last, cx.style)) {
             cx.part(PartRef::from(BUTTON), HitShape::Rect(b))
@@ -336,7 +336,11 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         app.canvas.focus_page(ui.ctx());
     }
     if let Some(at) = out.toggled.and_then(|i| check_at.get(i)) {
-        tick(app, at);
+        // The caret goes to the box, as it does to a text or list control that is clicked, so the next keys are for the
+        // box and the view stays here instead of following a caret elsewhere. The toggle names the box too: a click never
+        // ticks another one, wherever the caret is.
+        let _ = app.run_keep_view("caret.set", json!({"pos": at}));
+        let _ = app.run_keep_view("developer.toggleCheckBox", json!({"at": at}));
     }
     let Some((_, range)) = button else {
         app.canvas.control_popup = None;
@@ -400,26 +404,16 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     }
 }
 
-/// Ticks or clears the check box at `at` (its content start) and leaves the caret and the view where they are. The next
-/// Space is for this box too. The new state, or `None` when the box refuses.
-fn tick(app: &mut WordApp, at: &Pos) -> Option<bool> {
-    let done = app.run_keep_view("developer.toggleCheckBox", json!({"at": at}));
-    app.canvas.clicked_check_box = app.session.doc.control_at(at).map(|r| (r, app.session.sel.clone()));
-    done.ok()?["checked"].as_bool()
-}
-
-/// Space, while it is for the check box that was clicked: ticks or clears the box and says so. `false` when it is not,
-/// and Space is typed. A box that refuses takes the key as well, so that no other text changes.
+/// Space with the caret in front of a check box's mark, where a click on the box puts it: ticks or clears the box and
+/// says so. `false` when the caret is elsewhere, and Space is typed; also behind the mark, where a click beside the box
+/// puts it. A box that refuses takes the key as well, so that nothing is typed beside it.
 pub(crate) fn space(app: &mut WordApp) -> bool {
-    // Undo leaves the box remembered. When it goes back further than the tick, the selection is another one.
-    let Some((r, _)) = app.canvas.clicked_check_box.clone().filter(|(_, sel)| *sel == app.session.sel) else { return false };
-    let at = r.content_start();
-    // An edit by an agent may have brought another control to its place.
-    if app.session.doc.control_at(&at).is_none_or(|now| now.control.id != r.control.id) {
-        return false;
-    }
-    if let Some(on) = tick(app, &at) {
-        // The page has the keyboard and the caret is elsewhere, so a screen reader hears nothing from the box itself.
+    let sel = &app.session.sel;
+    let at_box = |r: &ControlRange| matches!(r.control.kind, ControlKind::CheckBox { .. }) && sel.is_collapsed() && sel.focus == r.content_start();
+    let Some(r) = app.session.doc.control_at(&sel.focus).filter(at_box) else { return false };
+    let answer = app.run("developer.toggleCheckBox", json!({}));
+    if let Some(on) = answer.ok().and_then(|state| state["checked"].as_bool()) {
+        // The page has the keyboard, so a screen reader hears nothing from the box itself.
         let name = if r.control.title.is_empty() { tl!("Check box") } else { r.control.title.as_str() };
         crate::announce::say(app, format!("{name} {}", if on { tl!("On") } else { tl!("Off") }));
     }
@@ -788,7 +782,6 @@ mod tests {
         h.state_mut().run("select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)})).unwrap();
         click_check_box(&mut h, 1);
         assert_eq!(body(&h), "Keep this\nOne[ ]\nTwo[x]", "the click ticks the box");
-        h.state_mut().execute("document.text", json!({})).unwrap(); // an agent reads
         press_space(&mut h);
         assert_eq!(body(&h), "Keep this\nOne[ ]\nTwo[ ]", "Space clears the box that was clicked");
         assert_eq!(said(&h).as_deref(), Some("Check box Off"));
@@ -796,44 +789,92 @@ mod tests {
         assert_eq!(body(&h), "Keep this\nOne[ ]\nTwo[x]", "Undo takes back the Space alone");
         h.state_mut().run("edit.redo", json!({})).unwrap();
         press_space(&mut h);
-        assert_eq!(body(&h), "Keep this\nOne[ ]\nTwo[x]", "after Undo and Redo, Space is still for the box");
-        assert_eq!(h.state().session.selected_text(), "Keep");
+        assert_eq!(body(&h), "Keep this\nOne[ ]\nTwo[x]", "after Undo and Redo, the caret is still at the box");
+        assert_eq!(said(&h).as_deref(), Some("Check box On"));
         assert!(page_focused(&h));
     }
 
+    /// Nothing refuses `caret.set` at a box that is on the page, so the test makes the command unavailable.
     #[test]
-    fn space_is_typed_once_something_else_has_followed_the_click_on_a_check_box() {
-        let mut h = check_box_harness("Keep this\nOne\nTwo", &[1, 2]);
+    fn a_click_ticks_the_check_box_it_is_on_even_when_the_caret_stays_at_another() {
+        let mut h = check_box_harness("One\nTwo", &[0, 1]);
+        let mut specs = h.state().session.registry.all().to_vec();
+        specs.iter_mut().find(|spec| spec.id == "caret.set").unwrap().enabled = |_| Some("refused by the test");
+        h.state_mut().session.registry = std::sync::Arc::new(wordcraft_engine::Registry::new(specs));
+        let caret = h.state().session.sel.clone();
+        click_check_box(&mut h, 0);
+        assert_eq!(h.state().session.sel, caret, "the caret is still at the second box");
+        assert_eq!(body(&h), "One[x]\nTwo[ ]");
+    }
+
+    #[test]
+    fn the_arrow_keys_reach_a_check_box_and_space_ticks_it() {
+        let mut h = check_box_harness("One", &[0]);
+        h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 3)})).unwrap();
+        press_space(&mut h);
+        assert_eq!(body(&h), "One [ ]", "the caret is in front of the control, not in it");
+        h.key_press(egui::Key::ArrowRight);
+        crate::test_harness::frames(&mut h, 2);
+        press_space(&mut h);
+        assert_eq!(body(&h), "One [x]");
+    }
+
+    #[test]
+    fn space_is_typed_when_the_caret_is_not_at_a_check_box() {
+        let mut h = check_box_harness("Keep this\nOne\n", &[1]);
         h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 4)})).unwrap();
-        click_check_box(&mut h, 1);
-        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft] {
-            h.key_press(key);
+        let (top, height) = crate::canvas::caret_screen(h.state_mut()).unwrap();
+        let text = top + vec2(0.0, height / 2.0);
+        click_check_box(&mut h, 0);
+        h.key_press(egui::Key::ArrowRight);
+        crate::test_harness::frames(&mut h, 2);
+        press_space(&mut h);
+        assert_eq!(body(&h), "Keep this\nOne[x] \n", "an arrow key took the caret past the mark");
+        click_check_box(&mut h, 0);
+        click_at(&mut h, text);
+        press_space(&mut h);
+        assert_eq!(body(&h), "Keep  this\nOne[ ] \n", "a click took it to other text");
+        click_check_box(&mut h, 0);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: text, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
             crate::test_harness::frames(&mut h, 2);
         }
-        press_space(&mut h);
-        assert_eq!(body(&h), "Keep  this\nOne[ ]\nTwo[x]", "the arrow keys took the caret away and back");
-        click_check_box(&mut h, 1);
-        let (top, height) = crate::canvas::caret_screen(h.state_mut()).unwrap();
-        click_at(&mut h, top + vec2(0.0, height / 2.0));
-        press_space(&mut h);
-        assert_eq!(body(&h), "Keep   this\nOne[ ]\nTwo[ ]", "a click put the caret where it was");
-        click_check_box(&mut h, 1);
-        h.event(egui::Event::Ime(egui::ImeEvent::Commit(" ".into())));
+        h.key_press(egui::Key::Escape);
         crate::test_harness::frames(&mut h, 2);
-        assert_eq!(body(&h), "Keep    this\nOne[ ]\nTwo[x]", "an input method sent text, not the key");
-        click_check_box(&mut h, 1);
-        for _ in 0..2 {
-            h.state_mut().run("edit.undo", json!({})).unwrap();
+        press_space(&mut h);
+        assert_eq!(body(&h), "Keep   this\nOne[x] \n", "so did a right click, whose menu was closed again");
+        click_check_box(&mut h, 0);
+        for at in [Pos::body(1, 0), Pos::body(0, 4)] {
+            h.state_mut().execute("caret.set", json!({"pos": at})).unwrap();
         }
         press_space(&mut h);
-        assert_eq!(body(&h), "Keep    this\nOne[ ]\nTwo[x]", "Undo went back further than the click");
-        click_check_box(&mut h, 1);
-        let sel = h.state().session.sel.clone();
-        h.state_mut().execute("caret.set", json!({"pos": Pos::body(1, 0)})).unwrap();
-        h.state_mut().execute("text.newParagraph", json!({})).unwrap();
-        h.state_mut().session.set_selection(sel);
+        assert_eq!(body(&h), "Keep    this\nOne[ ] \n", "so did an agent, to where it was before the click");
+        let at = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body)[0].content_start();
+        h.state_mut().run("select.range", json!({"anchor": Pos::body(1, 0), "focus": at})).unwrap();
         press_space(&mut h);
-        assert_eq!(body(&h), "Keep     this\n\nOne[ ]\nTwo[ ]", "an agent's edit brought the other box to that place");
+        assert_eq!(body(&h), "Keep    this\n [ ] \n", "text selected up to the box is replaced");
+        h.state_mut().run("caret.docEnd", json!({})).unwrap();
+        h.state_mut().run("developer.plainText", json!({})).unwrap();
+        press_space(&mut h);
+        assert_eq!(body(&h), "Keep    this\n [ ] \n ", "the caret is in a text control");
+    }
+
+    #[test]
+    fn text_other_than_the_space_key_is_typed_in_front_of_the_check_box() {
+        let mut h = check_box_harness("One", &[0]);
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit(" ".into()));
+        let erase = egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 2, after_chars: 0 });
+        let steps = [
+            (vec![egui::Event::Text("x".into())], "Onex[x]", "a letter"),
+            (vec![commit], "Onex [ ]", "an input method's space"),
+            (vec![erase, egui::Event::Text(" ".into())], "One [x]", "a space in place of what an input method erased"),
+        ];
+        for (events, text, what) in steps {
+            click_check_box(&mut h, 0);
+            h.input_mut().events.extend(events);
+            crate::test_harness::frames(&mut h, 2);
+            assert_eq!(body(&h), text, "{what}");
+        }
     }
 
     #[test]
@@ -842,11 +883,15 @@ mod tests {
         h.state_mut().run("caret.docStart", json!({})).unwrap();
         h.state_mut().run("insert.equation", json!({"linear": "x"})).unwrap();
         crate::test_harness::frames(&mut h, 2);
-        let before = body(&h);
         click_check_box(&mut h, 0);
+        assert!(h.state().session.math.is_none(), "the caret has left the equation");
         press_space(&mut h);
-        assert_eq!(body(&h), before, "ticked and cleared");
-        assert!(h.state().session.math.is_some(), "the equation stays open");
+        assert_eq!(body(&h), "x\nOne[ ]", "ticked and cleared");
+        // An open equation would refuse this deletion and drop the text that comes with it.
+        let replace = [egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 }, egui::ImeEvent::Commit(" ".into())];
+        h.input_mut().events.extend(replace.map(egui::Event::Ime));
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(body(&h), "x\nOn [ ]", "an input method's replacement goes to the text");
     }
 
     #[test]
@@ -867,8 +912,12 @@ mod tests {
         click_check_box(&mut h, 0);
         assert!(check_box_is_ticked(&h));
         assert_eq!(h.state().canvas.view.offset, shown, "the click leaves the view, with the caret pages away");
+        h.state_mut().canvas.view.offset = Default::default();
+        crate::test_harness::frames(&mut h, 2);
         press_space(&mut h);
+        crate::test_harness::frames(&mut h, 4);
         assert!(!check_box_is_ticked(&h));
-        assert_eq!(h.state().canvas.view.offset, shown, "and so does Space");
+        let shown = h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Check box").is_some();
+        assert!(shown, "Space brings the view back to the box it clears");
     }
 }
