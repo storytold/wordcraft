@@ -115,6 +115,40 @@ pub enum NumFormat {
     DollarText,
 }
 
+/// Chapter separator for page numbers (`w:chapSep`, ECMA-376 §17.18.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChapterSep {
+    Hyphen,
+    Period,
+    Colon,
+    EmDash,
+    EnDash,
+}
+
+impl ChapterSep {
+    pub fn from_ooxml(value: &str) -> Option<Self> {
+        match value {
+            "hyphen" => Some(Self::Hyphen),
+            "period" => Some(Self::Period),
+            "colon" => Some(Self::Colon),
+            "emDash" => Some(Self::EmDash),
+            "enDash" => Some(Self::EnDash),
+            _ => None,
+        }
+    }
+
+    pub const fn ooxml(self) -> &'static str {
+        match self {
+            Self::Hyphen => "hyphen",
+            Self::Period => "period",
+            Self::Colon => "colon",
+            Self::EmDash => "emDash",
+            Self::EnDash => "enDash",
+        }
+    }
+}
+
 impl NumFormat {
     /// Every format, in the order ST_NumberFormat lists them (which is also the order of the
     /// binary .doc number format codes up to 0x27).
@@ -255,13 +289,17 @@ impl NumFormat {
     pub fn from_ooxml(s: &str) -> NumFormat {
         NumFormat::ALL.into_iter().find(|f| f.ooxml() == s).unwrap_or(NumFormat::Decimal)
     }
-    /// Format `n` (1-based). Formats WordCraft doesn't draw yet (Hebrew, Hindi, Thai,
-    /// Vietnamese, text amounts) show decimal, as do values past a sequence's end
-    /// (the 21st item of ①…⑳).
+    /// Format `n` (1-based). Formats WordCraft doesn't draw yet (Hebrew, Hindi, Thai letters
+    /// and counting, Vietnamese, text amounts) show decimal, as do values past a sequence's end
+    /// (the 21st item of ①…⑳). Cardinal and ordinal text keep decimal digits above 999,999,
+    /// as field results do; list labels apply their own omission rule. Thai numbers are the
+    /// decimal number in Thai digits (๑, ๒ … ๑๐).
     pub fn format(self, n: u32) -> String {
         use crate::cjk_numbers as cjk;
         match self {
             NumFormat::DecimalZero => format!("{n:02}"),
+            NumFormat::Hex => format!("{n:X}"),
+            NumFormat::ThaiNumbers => thai_digits(n),
             NumFormat::UpperRoman => roman(n).to_uppercase(),
             NumFormat::LowerRoman => roman(n),
             NumFormat::UpperLetter => letters(n).to_uppercase(),
@@ -271,6 +309,7 @@ impl NumFormat {
             NumFormat::ArabicAlpha => repeated_letter(&ARABIC_ALPHA, n),
             NumFormat::ArabicAbjad => repeated_letter(&ARABIC_ABJAD, n),
             NumFormat::Ordinal => format!("{n}{}", ordinal_suffix(n)),
+            NumFormat::CardinalText | NumFormat::OrdinalText if n > 999_999 => n.to_string(),
             NumFormat::CardinalText => cardinal_text(n),
             NumFormat::OrdinalText => ordinal_text(n),
             NumFormat::Bullet | NumFormat::None => String::new(),
@@ -306,7 +345,6 @@ impl NumFormat {
             NumFormat::Chosung => cjk::chosung(n),
             NumFormat::Decimal
             | NumFormat::DecimalHalfWidth
-            | NumFormat::Hex
             | NumFormat::VietnameseCounting
             | NumFormat::Hebrew1
             | NumFormat::Hebrew2
@@ -315,12 +353,16 @@ impl NumFormat {
             | NumFormat::HindiNumbers
             | NumFormat::HindiCounting
             | NumFormat::ThaiLetters
-            | NumFormat::ThaiNumbers
             | NumFormat::ThaiCounting
             | NumFormat::BahtText
             | NumFormat::DollarText => n.to_string(),
         }
     }
+}
+
+/// `n` in Thai digits, ๐ (U+0E50) to ๙ (#5757).
+fn thai_digits(n: u32) -> String {
+    n.to_string().chars().filter_map(|c| c.to_digit(10).and_then(|d| char::from_u32(0x0E50 + d))).collect()
 }
 
 /// Chicago Manual of Style note marks: *, †, ‡, §, then doubled (**, ††, …) and so on.
@@ -457,13 +499,21 @@ pub fn cardinal_text(n: u32) -> String {
                 let h = format!("{} hundred", words(n / 100));
                 if n.is_multiple_of(100) { h } else { format!("{h} {}", words(n % 100)) }
             }
-            _ => {
+            1_000..=999_999 => {
                 let th = format!("{} thousand", words(n / 1000));
                 if n.is_multiple_of(1000) { th } else { format!("{th} {}", words(n % 1000)) }
             }
+            1_000_000..=999_999_999 => {
+                let m = format!("{} million", words(n / 1_000_000));
+                if n.is_multiple_of(1_000_000) { m } else { format!("{m} {}", words(n % 1_000_000)) }
+            }
+            _ => {
+                let b = format!("{} billion", words(n / 1_000_000_000));
+                if n.is_multiple_of(1_000_000_000) { b } else { format!("{b} {}", words(n % 1_000_000_000)) }
+            }
         }
     }
-    capitalize(&words(n.min(999_999)))
+    capitalize(&words(n))
 }
 
 /// English ordinal words (`Twenty-First`).
@@ -600,6 +650,19 @@ pub struct HeaderSet {
     pub even: Option<u32>,
 }
 
+/// A section's `title_page` as it was before Compare changed it (#5837).
+///
+/// Carried on the section itself, so adding or removing section breaks keeps it with the section
+/// that owned it. Ignored by `==` and not serialized.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompareTitlePage(pub Option<bool>);
+
+impl PartialEq for CompareTitlePage {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Columns {
@@ -726,6 +789,10 @@ pub struct SectionProps {
     pub page_w: f32,
     pub page_h: f32,
     pub landscape: bool,
+    /// Top and bottom margins, points. Negative is Word's exact margin (`w:pgMar` `w:top` /
+    /// `w:bottom` below zero, ECMA-376 §17.6.11; DOC `dyaTop` / `dyaBottom`): the text starts
+    /// (ends) at the absolute value from the page edge even when the header (footer) is taller,
+    /// and overlaps it.
     pub margin_top: f32,
     pub margin_bottom: f32,
     pub margin_left: f32,
@@ -749,6 +816,9 @@ pub struct SectionProps {
     pub title_page: bool,
     pub page_num_start: Option<u32>,
     pub page_num_format: NumFormat,
+    /// Chapter heading level and separator in `w:pgNumType`.
+    pub chapter_style: Option<u8>,
+    pub chapter_sep: Option<ChapterSep>,
     /// The file carries a `w:pgNumType` element that sets nothing else (no start, decimal
     /// format), so saving writes it back rather than dropping it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -779,11 +849,21 @@ pub struct SectionProps {
     pub footnote_pr: NoteProps,
     #[serde(skip_serializing_if = "NoteProps::is_empty")]
     pub endnote_pr: NoteProps,
+    /// First-page and other-page printer trays (`w:paperSrc`).
+    pub paper_src_first: Option<u16>,
+    pub paper_src_other: Option<u16>,
+    /// Section-specific suppression of endnotes (`w:noEndnote`).
+    pub no_endnote: Option<bool>,
+    /// Independent footnote column count (`w15:footnoteColumns`).
+    pub footnote_columns: Option<u32>,
     /// Whether its columns end balanced (an ODF section's `text:dont-balance-text-columns`):
     /// `None` is Word's rule, balanced when a continuous section follows; `Some(true)` also at
     /// the end of the document, `Some(false)` never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_columns: Option<bool>,
+    /// `title_page` before Compare changed it (#5837).
+    #[serde(skip)]
+    pub compare_title_page: CompareTitlePage,
 }
 
 impl Default for SectionProps {
@@ -809,6 +889,8 @@ impl Default for SectionProps {
             title_page: false,
             page_num_start: None,
             page_num_format: NumFormat::Decimal,
+            chapter_style: None,
+            chapter_sep: None,
             page_num_set: false,
             line_numbers: None,
             valign: PageVAlign::Top,
@@ -821,7 +903,12 @@ impl Default for SectionProps {
             doc_grid: None,
             footnote_pr: NoteProps::default(),
             endnote_pr: NoteProps::default(),
+            paper_src_first: None,
+            paper_src_other: None,
+            no_endnote: None,
+            footnote_columns: None,
             balance_columns: None,
+            compare_title_page: CompareTitlePage::default(),
         }
     }
 }
@@ -849,17 +936,21 @@ impl SectionProps {
     pub fn text_width(&self) -> f32 {
         (self.page_w - self.margin_left - self.margin_right - self.gutter).max(18.0)
     }
+    /// Height of the text area between the margins, points (a negative, exact margin counts at
+    /// its size).
     pub fn text_height(&self) -> f32 {
-        (self.page_h - self.margin_top - self.margin_bottom).max(18.0)
+        (self.page_h - self.margin_top.abs() - self.margin_bottom.abs()).max(18.0)
     }
     /// Swap to landscape/portrait (keeps margins relative to the paper as Word does: rotates them).
+    /// An exact (negative) top or bottom turns into a side at its size, as in Word: only the top
+    /// and bottom can be exact.
     pub fn set_landscape(&mut self, on: bool) {
         if on == self.landscape {
             return;
         }
         self.landscape = on;
         std::mem::swap(&mut self.page_w, &mut self.page_h);
-        let (t, b, l, r) = (self.margin_top, self.margin_bottom, self.margin_left, self.margin_right);
+        let (t, b, l, r) = (self.margin_top.abs(), self.margin_bottom.abs(), self.margin_left, self.margin_right);
         if on {
             self.margin_top = l;
             self.margin_bottom = r;
@@ -947,6 +1038,39 @@ mod tests {
             assert!(f == NumFormat::Bullet || f == NumFormat::None || !f.format(u32::MAX).is_empty(), "{f:?}");
         }
         assert_eq!(NumFormat::from_ooxml("klingon"), NumFormat::Decimal, "unknown formats are decimal");
+    }
+
+    #[test]
+    fn hexadecimal_numbers() {
+        assert_eq!(NumFormat::Hex.format(10), "A");
+        assert_eq!(NumFormat::Hex.format(15), "F");
+        assert_eq!(NumFormat::Hex.format(16), "10");
+        assert_eq!(NumFormat::Hex.format(255), "FF");
+    }
+
+    #[test]
+    fn spelled_out_numbers_keep_their_digits_past_999999() {
+        for (format, last_text) in [
+            (NumFormat::CardinalText, "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Nine"),
+            (NumFormat::OrdinalText, "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Ninth"),
+        ] {
+            assert_eq!(format.format(999_999), last_text);
+            for n in [1_000_000, 1_000_001, 2_000_000_000, u32::MAX] {
+                assert_eq!(format.format(n), NumFormat::Decimal.format(n), "{format:?} at {n}");
+            }
+        }
+    }
+
+    /// #5757: Thai numbers are the decimal number in Thai digits, every digit, at any length.
+    #[test]
+    fn thai_numbers_use_thai_digits() {
+        let labels: Vec<String> = [1, 2, 3, 9, 10, 11, 20, 105, 2569].iter().map(|n| NumFormat::ThaiNumbers.format(*n)).collect();
+        assert_eq!(labels.join(" "), "๑ ๒ ๓ ๙ ๑๐ ๑๑ ๒๐ ๑๐๕ ๒๕๖๙");
+        assert_eq!(NumFormat::ThaiNumbers.format(0), "๐");
+        assert_eq!(NumFormat::ThaiNumbers.format(u32::MAX), "๔๒๙๔๙๖๗๒๙๕");
+        assert_eq!(NumFormat::from_ooxml("thaiNumbers"), NumFormat::ThaiNumbers);
+        // Formats not drawn yet still show decimal.
+        assert_eq!(NumFormat::ThaiLetters.format(3), "3");
     }
 
     #[test]

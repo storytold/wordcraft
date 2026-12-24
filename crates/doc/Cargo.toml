@@ -13,10 +13,12 @@ workspace = true
 # `zip_guard::zip64_entry_count_sample`) and the step count of
 # `work::count`; turned on only as a dev-dependency, so never built into
 # the app.
-test-support = []
+test-support = ["craft-zip/test-support"]
 
 [dependencies]
+craft-codepage = { workspace = true }
 wordcraft-geom = { workspace = true }
+craft-zip = { workspace = true }
 base64 = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
@@ -24,5 +26,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 unicode-segmentation = { workspace = true }
 
+# Followed links are parsed for the desktop opener (`link::followable_url`); the web build's
+# `window.open` reads links itself, and `url` would add about 235 KB to its wasm.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+url = { workspace = true }
+
 [dev-dependencies]
+craft-zip = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }

@@ -4,6 +4,7 @@
 //! invoked through `std::process::Command`.
 
 mod assets;
+mod docx_corpus;
 mod ico;
 mod layers;
 mod parity;
@@ -19,8 +20,8 @@ usage: cargo xtask <command>
 
 commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
-  layers          enforce the crate dependency layering (plan/architecture.md §3)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (one call)
+  layers          enforce the crate dependency layering (docs/architecture.md, Layers)
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and their wasm-safe test targets
   test            workspace tests (cargo nextest when installed, else cargo test), the interface
                   audit with its missing-translation report, then doctests
   i18n-report     the interface audit: fails on text that skips the catalog, and prints the
@@ -32,8 +33,14 @@ commands:
                   (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
+  docx-corpus --dir <path> [--out <report.json>] [--all-pages] [--timeout <secs>] [--cli <path>]
+                  open, render and round-trip every .docx under a local corpus; writes JSON + Markdown
+                  (--all-pages renders every page; --cli uses an existing wordcraft-cli;
+                  `docx-corpus --help` lists all options)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   parity          recompute the Word feature-parity summary in docs/parity-checklist.md
+  version [set X.Y.Z[-pre]]
+                  show the workspace version, or set it and update Cargo.lock
   visual-diff <ref.pdf> <test.pdf> <outdir> [--private] [--dpi N]
                   compare two PDFs of a document page by page (SSIM, line breaks, offsets);
                   needs poppler (pdftoppm, pdftotext)
@@ -53,6 +60,7 @@ fn main() -> ExitCode {
         Some("language") => cmd_language(),
         Some("ci") => cmd_ci(),
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("docx-corpus") => docx_corpus::run(&rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("parity") => parity::run(&root()),
         Some("ico") => ico::run(&rest),
@@ -98,9 +106,22 @@ pub fn metadata() -> Result<serde_json::Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
 }
 
+/// Resolve each lower-layer consumer separately. Resolving the whole workspace would
+/// also enable the UI features requested by the app and the egui shell.
+fn craft_tree(package: &str) -> Result<String, String> {
+    let out = cargo()
+        .args(["tree", "-p", package, "--all-features", "--target", "all", "--prefix", "depth", "--format", " {p} [{f}]", "--color", "never"])
+        .output()
+        .map_err(|e| format!("cargo tree for {package}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo tree for {package} failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("cargo tree for {package}: {e}"))
+}
+
 fn cmd_layers() -> Result<(), String> {
     let crates = layers::from_metadata(&metadata()?)?;
-    println!("Dependency layering (plan/architecture.md §3)\n");
+    println!("Dependency layering (docs/architecture.md, Layers)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
         let ws: Vec<String> = c
@@ -118,7 +139,10 @@ fn cmd_layers() -> Result<(), String> {
             .collect();
         println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
     }
-    let violations = layers::check(&crates);
+    let mut violations = layers::check(&crates);
+    if violations.is_empty() {
+        violations = layers::check_craft_trees(&crates, craft_tree)?;
+    }
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering violations.", crates.len());
@@ -147,9 +171,22 @@ fn wasm_set() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// One `cargo check` for the whole set: each crate is checked once, and
-/// `--keep-going` still reports every failing crate. Features unify across the
-/// set, so each crate is checked with the union of the features the set enables.
+/// Crates in `wasm_set()` whose test targets still rely on native-only APIs or
+/// dev-dependencies (`proptest` -> `wait-timeout`, `rayon`, `egui_kittest`, `load_system_fonts`).
+const WASM_TEST_EXCLUDED: &[&str] = &["doc", "docx", "fonts", "formats", "ui-egui", "validate", "zotero"];
+
+fn wasm_test_set(set: &[String]) -> Vec<String> {
+    set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
+}
+
+fn wasm_summary(set: &[String], test_set: &[String]) -> String {
+    format!("wasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "))
+}
+
+/// Checks the wasm-safe crates for `wasm32-unknown-unknown` (first all library
+/// targets together so features unify across the set, then `--tests` for the
+/// subset whose test targets compile on wasm32). `--keep-going` still reports
+/// every failing crate.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
     if set.is_empty() {
@@ -161,7 +198,16 @@ fn cmd_wasm() -> Result<(), String> {
         c.args(["-p", pkg]);
     }
     run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going -p {}", set.join(" -p ")))?;
-    println!("\nwasm32-unknown-unknown check: ok ({} crates: {})", set.len(), set.join(", "));
+    let test_set = wasm_test_set(&set);
+    if !test_set.is_empty() {
+        let mut t = cargo();
+        t.args(["check", "--target", "wasm32-unknown-unknown", "--tests", "--keep-going"]);
+        for pkg in &test_set {
+            t.args(["-p", pkg]);
+        }
+        run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
+    }
+    println!("\n{}", wasm_summary(&set, &test_set));
     Ok(())
 }
 
@@ -266,6 +312,175 @@ fn cmd_ci() -> Result<(), String> {
 }
 
 const PNGSUITE_URL: &str = "http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz";
+/// The real archive is 68 KB, 178 entries and 256 KB expanded; the site has no HTTPS, so what
+/// arrives is bounded instead of trusted: compressed size, entries, and expanded bytes.
+const PNGSUITE_MAX_ARCHIVE: u64 = 1 << 20;
+const PNGSUITE_MAX_ENTRIES: usize = 1000;
+const PNGSUITE_MAX_EXTRACTED: u64 = 16 << 20;
+
+/// Makes every directory under `dir` (and `dir`) owner-writable, so a read-only directory that tar
+/// restored from the archive doesn't stop the removal of the tree.
+#[cfg(unix)]
+fn make_dirs_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(m) = std::fs::symlink_metadata(&d) else { continue };
+        if !m.is_dir() {
+            continue;
+        }
+        let mut perms = m.permissions();
+        perms.set_mode(perms.mode() | 0o700);
+        let _ = std::fs::set_permissions(&d, perms);
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            stack.extend(rd.flatten().map(|e| e.path()));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_dirs_writable(_dir: &Path) {}
+
+/// Moves every file under `src` to the same relative path under `dst`, creating directories as
+/// needed and replacing a file already there (a symlink is replaced, not followed). Files of `dst`
+/// that `src` doesn't have are left alone. A file where the other side has a directory is an error.
+fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        let existing_is_dir = std::fs::symlink_metadata(&target).map(|m| m.is_dir());
+        if entry.file_type()?.is_dir() {
+            if existing_is_dir.is_ok_and(|d| !d) {
+                return Err(std::io::Error::other(format!("{} is not a directory", target.display())));
+            }
+            merge_tree(&entry.path(), &target)?;
+        } else {
+            if existing_is_dir.unwrap_or(false) {
+                return Err(std::io::Error::other(format!("{} is a directory", target.display())));
+            }
+            std::fs::rename(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the tree at `path` (nothing to do when it is absent), first making its directories writable.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    make_dirs_writable(path);
+    std::fs::remove_dir_all(path)
+}
+
+/// Bytes of the files under `dir`; `u64::MAX` when any part of it cannot be read, so the caller refuses it.
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { return u64::MAX };
+        for e in rd {
+            let Ok(e) = e else { return u64::MAX };
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) => total = total.saturating_add(m.len()),
+                Err(_) => return u64::MAX,
+            }
+        }
+    }
+    total
+}
+
+/// The most bytes of a tar listing read before the archive is refused: far above the real
+/// archive's, so a long-named member can't make the listing itself the memory cost.
+const PNGSUITE_MAX_LISTING: u64 = 1 << 20;
+
+/// The member listing of the tar.gz at `tgz` (`tar -tzf`, or `-tvzf` when `verbose`), read line by
+/// line: tar is killed and the archive refused as soon as the listing passes `PNGSUITE_MAX_ENTRIES`
+/// lines or `PNGSUITE_MAX_LISTING` bytes, so the whole listing is never held in memory.
+fn tar_listing(tgz: &Path, verbose: bool) -> Result<String, String> {
+    use std::io::{BufRead, Read};
+    let flags = if verbose { "-tvzf" } else { "-tzf" };
+    let mut child = Command::new("tar")
+        .arg(flags)
+        .arg(tgz)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("tar {flags}: failed to spawn: {e}"))?;
+    let Some(out) = child.stdout.take() else { return Err(format!("tar {flags}: no stdout")) };
+    let mut reader = std::io::BufReader::new(out.take(PNGSUITE_MAX_LISTING + 1));
+    let mut text = Vec::new();
+    let mut lines = 0usize;
+    let mut stop = None;
+    loop {
+        match reader.read_until(b'\n', &mut text) {
+            Ok(0) => break,
+            Ok(_) => {
+                lines += 1;
+                if lines > PNGSUITE_MAX_ENTRIES || text.len() as u64 > PNGSUITE_MAX_LISTING {
+                    stop = Some("the listing is too long".to_string());
+                    break;
+                }
+            }
+            Err(e) => {
+                stop = Some(format!("tar {flags}: {e}"));
+                break;
+            }
+        }
+    }
+    if let Some(why) = stop {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(why);
+    }
+    let status = child.wait().map_err(|e| format!("tar {flags}: {e}"))?;
+    if status.success() { Ok(String::from_utf8_lossy(&text).into_owned()) } else { Err(format!("tar {flags} failed ({status})")) }
+}
+
+/// Whether the file bytes of the tar.gz at `tgz` add up to at most `max`, found by streaming them
+/// through `tar -xzOf` and counting: nothing is written to disk, and a decompression bomb is cut
+/// off (the child is killed) as soon as it passes `max`.
+fn expands_within(tgz: &Path, max: u64) -> Result<bool, String> {
+    use std::io::Read;
+    let mut child = Command::new("tar")
+        .arg("-xzOf")
+        .arg(tgz)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("tar -xzOf: failed to spawn: {e}"))?;
+    let Some(out) = child.stdout.take() else { return Err("tar -xzOf: no stdout".into()) };
+    let n = std::io::copy(&mut out.take(max.saturating_add(1)), &mut std::io::sink()).map_err(|e| format!("tar -xzOf: {e}"))?;
+    if n > max {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(false);
+    }
+    // Within the cap only counts when tar read the whole archive: an early exit proves nothing.
+    let status = child.wait().map_err(|e| format!("tar -xzOf: {e}"))?;
+    if status.success() { Ok(true) } else { Err(format!("tar -xzOf {} failed ({status}); archive refused", tgz.display())) }
+}
+
+/// Why a tar listing can't be extracted safely, if it can't: `names` is the `tar -tzf` output (one
+/// member name per line) and `verbose` the `tar -tvzf` output, whose first character on each line is the
+/// member type. Only regular files (`-`) and directories (`d`) with relative names that never climb
+/// out of the target (`..`) are allowed, so a symlink, hard link or device can't be planted.
+fn unsafe_tar_member(names: &str, verbose: &str) -> Option<String> {
+    for name in names.lines() {
+        let climbs = name.split(['/', '\\']).any(|part| part == "..");
+        if climbs || name.starts_with(['/', '\\']) || name.as_bytes().get(1) == Some(&b':') {
+            return Some(format!("name {name:?}"));
+        }
+    }
+    for line in verbose.lines() {
+        if !matches!(line.chars().next(), Some('-' | 'd')) {
+            return Some(format!("entry type in {line:?}"));
+        }
+    }
+    None
+}
 
 fn cmd_corpus(download: bool) -> Result<(), String> {
     let corpus = root().join("corpus");
@@ -287,16 +502,190 @@ Tests that use a corpus skip cleanly when it is absent.
         return Ok(());
     }
     let dest = corpus.join("pngsuite");
-    std::fs::create_dir_all(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
-    let tgz = corpus.join("PngSuite-2017jul19.tgz");
+    std::fs::create_dir_all(&corpus).map_err(|e| format!("create {}: {e}", corpus.display()))?;
+    // Every path this attempt writes carries its process id, so a second download in the same
+    // checkout can't swap the archive between the checks and the extraction, and a failed or refused
+    // attempt only ever removes what it made: files reach `corpus/pngsuite` only from a checked copy.
+    let pid = std::process::id();
+    let tgz = corpus.join(format!("PngSuite-2017jul19.{pid}.tgz"));
+    let staging = corpus.join(format!(".pngsuite-staging-{pid}"));
+    let refuse = |why: String| {
+        let _ = std::fs::remove_file(&tgz);
+        Err(why)
+    };
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "-o"]).arg(&tgz).arg(PNGSUITE_URL);
-    run(curl, &format!("curl {PNGSUITE_URL}"))?;
+    curl.args(["-fsSL", "--max-filesize"]).arg(PNGSUITE_MAX_ARCHIVE.to_string()).arg("-o").arg(&tgz).arg(PNGSUITE_URL);
+    if let Err(e) = run(curl, &format!("curl {PNGSUITE_URL}")) {
+        return refuse(e);
+    }
+    if std::fs::metadata(&tgz).map_or(true, |m| m.len() > PNGSUITE_MAX_ARCHIVE) {
+        return refuse(format!("the PngSuite download is larger than {PNGSUITE_MAX_ARCHIVE} bytes"));
+    }
+    let names = match tar_listing(&tgz, false) {
+        Ok(l) => l,
+        Err(e) => return refuse(format!("the PngSuite download isn't a tar.gz of at most {PNGSUITE_MAX_ENTRIES} entries ({e})")),
+    };
+    let verbose = match tar_listing(&tgz, true) {
+        Ok(l) => l,
+        Err(e) => return refuse(format!("the PngSuite download isn't a readable tar.gz ({e})")),
+    };
+    if let Some(why) = unsafe_tar_member(&names, &verbose) {
+        return refuse(format!("the PngSuite archive has an unsafe member ({why}); nothing was extracted"));
+    }
+    match expands_within(&tgz, PNGSUITE_MAX_EXTRACTED) {
+        Ok(true) => {}
+        Ok(false) => return refuse(format!("the PngSuite archive expands to more than {PNGSUITE_MAX_EXTRACTED} bytes; nothing was extracted")),
+        Err(e) => return refuse(e),
+    }
+    if let Err(e) = remove_tree(&staging) {
+        return refuse(format!("remove the stale {}: {e}", staging.display()));
+    }
+    let discard = |why: String| {
+        if let Err(e) = remove_tree(&staging) {
+            eprintln!("warning: could not remove {}: {e}", staging.display());
+        }
+        refuse(why)
+    };
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        return discard(format!("create {}: {e}", staging.display()));
+    }
     let mut tar = Command::new("tar");
-    tar.arg("-xzf").arg(&tgz).arg("-C").arg(&dest);
-    run(tar, "tar -xzf PngSuite-2017jul19.tgz")?;
+    tar.arg("-xzf").arg(&tgz).arg("-C").arg(&staging);
+    if let Err(e) = run(tar, "tar -xzf PngSuite-2017jul19.tgz") {
+        return discard(e);
+    }
     let _ = std::fs::remove_file(&tgz);
-    let n = std::fs::read_dir(&dest).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
+    if dir_bytes(&staging) > PNGSUITE_MAX_EXTRACTED {
+        return discard(format!("the PngSuite archive expanded to more than {PNGSUITE_MAX_EXTRACTED} bytes; {} is unchanged", dest.display()));
+    }
+    let n = std::fs::read_dir(&staging)
+        .map(|d| d.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.path().extension().is_some_and(|x| x == "png")).count())
+        .unwrap_or(0);
+    if n == 0 {
+        return discard(format!("no PNG files extracted; {} is unchanged", dest.display()));
+    }
+    // Move the checked files into place one by one: `dest` is never moved aside, so it is always
+    // there for the tests, and files in it that the archive doesn't carry stay.
+    make_dirs_writable(&staging);
+    if let Err(e) = merge_tree(&staging, &dest) {
+        return discard(format!("install the extracted PngSuite into {}: {e}; files already moved stay in place", dest.display()));
+    }
+    if let Err(e) = remove_tree(&staging) {
+        eprintln!("warning: could not remove {}: {e}", staging.display());
+    }
     println!("PngSuite: {n} PNG files in {}", dest.display());
-    if n == 0 { Err("no PNG files extracted".into()) } else { Ok(()) }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_summary_lists_only_crates_with_checked_test_targets() {
+        let included = "wordcraft-geom".to_string();
+        let excluded: Vec<String> = WASM_TEST_EXCLUDED.iter().map(|s| format!("wordcraft-{s}")).collect();
+        let mut set = vec![included.clone()];
+        set.extend(excluded.iter().cloned());
+
+        let test_set = wasm_test_set(&set);
+        assert!(test_set.contains(&included));
+        for pkg in &excluded {
+            assert!(!test_set.contains(pkg), "{pkg} should be excluded from wasm_test_set");
+        }
+
+        let summary = wasm_summary(&set, &test_set);
+        for pkg in &test_set {
+            assert!(summary.contains(pkg), "summary should include {pkg}: {summary}");
+        }
+        for pkg in &excluded {
+            assert!(!summary.contains(pkg), "summary should omit excluded {pkg}: {summary}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+
+    #[test]
+    fn a_tarball_that_expands_past_the_cap_is_refused_without_extracting() {
+        let dir = std::env::temp_dir().join(format!("wc-xtask-corpus-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("big"), vec![0u8; 100_000]).unwrap();
+        let tgz = dir.join("a.tgz");
+        let made = Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(&dir).arg("big").status();
+        assert!(made.is_ok_and(|s| s.success()), "tar could not create the test archive");
+        assert_eq!(expands_within(&tgz, 100_000), Ok(true));
+        assert_eq!(expands_within(&tgz, 99_999), Ok(false));
+        // A truncated archive makes tar fail: not a within-cap answer.
+        let bytes = std::fs::read(&tgz).unwrap();
+        std::fs::write(&tgz, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(expands_within(&tgz, 1 << 20).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_listing_past_the_entry_limit_is_refused_while_read() {
+        let dir = std::env::temp_dir().join(format!("wc-xtask-listing-{}", std::process::id()));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..=PNGSUITE_MAX_ENTRIES {
+            std::fs::write(src.join(format!("f{i}")), b"").unwrap();
+        }
+        let tgz = dir.join("many.tgz");
+        let made = Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(&src).arg(".").status();
+        assert!(made.is_ok_and(|s| s.success()), "tar could not create the test archive");
+        assert!(tar_listing(&tgz, false).is_err());
+        assert!(tar_listing(&tgz, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tree_with_a_read_only_directory_is_removed() {
+        let dir = std::env::temp_dir().join(format!("wc-xtask-readonly-{}", std::process::id()));
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("a.png"), b"x").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        assert!(remove_tree(&dir).is_ok());
+        assert!(!dir.exists());
+        assert!(remove_tree(&dir).is_ok(), "an absent tree is not an error");
+    }
+
+    #[test]
+    fn merging_replaces_archive_files_and_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!("wc-xtask-merge-{}", std::process::id()));
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(src.join("a.png"), b"new").unwrap();
+        std::fs::write(src.join("sub/b.png"), b"new").unwrap();
+        std::fs::write(dst.join("a.png"), b"old").unwrap();
+        std::fs::write(dst.join("sub/local.png"), b"mine").unwrap();
+        merge_tree(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("a.png")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("sub/b.png")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("sub/local.png")).unwrap(), b"mine");
+        // A file against a directory is refused rather than replaced.
+        std::fs::create_dir_all(src.join("clash")).unwrap();
+        std::fs::write(dst.join("clash"), b"file").unwrap();
+        assert!(merge_tree(&src, &dst).is_err());
+        assert_eq!(std::fs::read(dst.join("clash")).unwrap(), b"file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsafe_tar_members_are_refused() {
+        let ok_names = "PngSuite/\nPngSuite/basn0g01.png\n";
+        let ok_verbose = "drwxr-xr-x 0/0 0 2017-07-19 00:00 PngSuite/\n-rw-r--r-- 0/0 164 2017-07-19 00:00 PngSuite/basn0g01.png\n";
+        assert_eq!(unsafe_tar_member(ok_names, ok_verbose), None);
+        assert!(unsafe_tar_member("../evil.png\n", "-rw-r--r-- 0/0 1 2017-07-19 00:00 ../evil.png\n").is_some());
+        assert!(unsafe_tar_member("a/../../evil.png\n", "-rw-r--r-- 0/0 1 2017-07-19 00:00 a/../../evil.png\n").is_some());
+        assert!(unsafe_tar_member("/etc/evil.png\n", "-rw-r--r-- 0/0 1 2017-07-19 00:00 /etc/evil.png\n").is_some());
+        assert!(unsafe_tar_member("link\n", "lrwxrwxrwx 0/0 0 2017-07-19 00:00 link -> /etc\n").is_some());
+        assert!(unsafe_tar_member("dev\n", "crw-r--r-- 0/0 0 2017-07-19 00:00 dev\n").is_some());
+    }
 }
