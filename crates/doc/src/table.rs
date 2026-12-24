@@ -247,7 +247,8 @@ impl Table {
         for (nc, c) in row.cells.iter_mut().zip(&src.cells) {
             let mark = c.blocks.iter().find_map(|b| b.as_para()).map(|p| {
                 let markers = p.text.chars().zip(&p.objects).take_while(|(ch, o)| *ch == OBJ && skip(o)).count();
-                p.props_of_char(markers * OBJ.len_utf8()).formatting().without_symbol()
+                // `unlinked` first: it drops the link's style only while the link is still there.
+                p.props_of_char(markers * OBJ.len_utf8()).unlinked().formatting().without_symbol()
             });
             if let Some(mark) = mark
                 && let Some(crate::Block::Para(p)) = nc.blocks.first_mut().map(std::sync::Arc::make_mut)
