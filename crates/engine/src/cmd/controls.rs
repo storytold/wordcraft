@@ -668,19 +668,37 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
     }
 }
 
-/// The legacy form check box (a `FORMCHECKBOX` field) at `at` or just before it, as the caret
-/// stands after a box that was clicked; its position and whether it is ticked.
-fn legacy_check_box_near(s: &Session, at: &Pos) -> Option<(Pos, bool)> {
-    let para = s.doc.para_at(at)?;
-    let w = OBJ.len_utf8();
-    [Some(at.off), at.off.checked_sub(w)].into_iter().flatten().find_map(|off| match para.object_at(off)? {
+/// The legacy form check box (a `FORMCHECKBOX` field) at byte `off` of `at`'s paragraph: its
+/// position and whether it is ticked.
+fn legacy_check_box_at(s: &Session, at: &Pos, off: usize) -> Option<(Pos, bool)> {
+    match s.doc.para_at(at)?.object_at(off)? {
         InlineObject::Field { form, .. } => match LegacyForm::parse(form)? {
             LegacyForm::CheckBox { checked, .. } => Some((Pos { off, ..at.clone() }, checked)),
             _ => None,
         },
         _ => None,
-    })
+    }
 }
+
+/// The legacy check box `developer.toggleCheckBox` acts on at `at`, if any: the one at `at` (where
+/// a click names it), even inside a control that isn't a check box; else, when no check box
+/// control is at or beside `at`, the one just before it, as the caret stands after a box.
+fn legacy_check_box_target(s: &Session, at: &Pos) -> Option<(Pos, bool)> {
+    let is_box = |r: &ControlRange| matches!(r.control.kind, ControlKind::CheckBox { .. });
+    if !s.doc.control_at(at).is_some_and(|r| is_box(&r))
+        && let Some(found) = legacy_check_box_at(s, at, at.off)
+    {
+        return Some(found);
+    }
+    if control_near(s, at).is_some_and(|r| is_box(&r)) {
+        return None;
+    }
+    legacy_check_box_at(s, at, at.off.checked_sub(OBJ.len_utf8())?)
+}
+
+/// What a legacy check box says while changes are tracked: its state is in the field's form data,
+/// which a tracked change doesn't record, so it isn't changed rather than changed out of review.
+const TRACKED_LEGACY: &str = "A legacy form check box can't be changed while changes are tracked.";
 
 /// Tick or clear the legacy check box at `at`: only its `w:ffData` changes (see
 /// [`LegacyForm::with_check_box_state`]); the field's code, result and bookmark stay.
@@ -698,9 +716,10 @@ fn set_legacy_check_box(s: &mut Session, at: &Pos, now: bool) -> CmdResult {
 fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
     if p::str(v, "control").is_none() {
         let at = v.get("at").and_then(super::parse_pos).unwrap_or_else(|| s.sel.focus.clone());
-        if s.doc.control_at(&at).is_none()
-            && let Some((pos, checked)) = legacy_check_box_near(s, &at)
-        {
+        if let Some((pos, checked)) = legacy_check_box_target(s, &at) {
+            if s.doc.settings.track_changes {
+                return Err(locked(s, TRACKED_LEGACY));
+            }
             return set_legacy_check_box(s, &pos, p::bool(v, "value").unwrap_or(!checked));
         }
     }
@@ -903,6 +922,70 @@ mod editing_tests {
     }
     fn info(s: &mut Session) -> serde_json::Value {
         run(s, "developer.control", json!({}))
+    }
+
+    /// A paragraph "Agree" with a legacy check box before it, and where the box is.
+    fn with_legacy_box() -> (Session, wordcraft_doc::Pos) {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Agree"));
+        let form = r#"<w:ffData><w:name w:val="Box1"/><w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox></w:ffData>"#.to_string();
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: " FORMCHECKBOX ".into(),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form,
+        };
+        s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(0, field, &Default::default()).unwrap();
+        (s, wordcraft_doc::Pos::body(0, 0))
+    }
+
+    /// Whether the legacy check box in paragraph 0 is ticked.
+    fn legacy_ticked(s: &Session) -> bool {
+        use wordcraft_doc::legacy_form::LegacyForm;
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.objects_with_offsets().any(|(_, o)| match o {
+            wordcraft_doc::InlineObject::Field { form, .. } => matches!(LegacyForm::parse(form), Some(LegacyForm::CheckBox { checked: true, .. })),
+            _ => false,
+        })
+    }
+
+    /// Which box `developer.toggleCheckBox` takes when a legacy check box stands beside or
+    /// inside a content control: a check box control named by its start still ticks itself, not
+    /// the legacy box before it; a legacy box inside a rich text control ticks itself rather than
+    /// being refused as "not a check box"; and with changes tracked, a legacy box is refused and
+    /// left as it was, since the change would not be recorded for review.
+    #[test]
+    fn a_legacy_check_box_beside_or_inside_a_control_toggles_the_right_box() {
+        let w = wordcraft_doc::para::OBJ.len_utf8();
+        let (mut s, _) = with_legacy_box();
+        run(&mut s, "caret.set", json!({"pos": wordcraft_doc::Pos::body(0, w)}));
+        run(&mut s, "developer.checkBox", json!({"tag": "cc"}));
+        let start = s.doc.control_ranges(StoryRef::Body)[0].start.clone();
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({"at": start}))["checked"], true);
+        assert!(matches!(s.doc.control_ranges(StoryRef::Body)[0].control.kind, ControlKind::CheckBox { checked: true, .. }));
+        assert!(!legacy_ticked(&s), "the legacy box before the control is left alone");
+
+        let (mut s, at) = with_legacy_box();
+        s.sel = crate::Selection { anchor: at.clone(), focus: wordcraft_doc::Pos::body(0, w) };
+        run(&mut s, "developer.richText", json!({"tag": "rt"}));
+        let field = s
+            .doc
+            .para(StoryRef::Body, &wordcraft_doc::Path::top(0))
+            .unwrap()
+            .objects_with_offsets()
+            .find(|(_, o)| matches!(o, wordcraft_doc::InlineObject::Field { .. }))
+            .map(|(off, _)| wordcraft_doc::Pos::body(0, off))
+            .unwrap();
+        assert!(s.doc.control_at(&field).is_some(), "the box is inside the rich text control");
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({"at": field}))["checked"], true);
+        assert!(legacy_ticked(&s));
+
+        let (mut s, at) = with_legacy_box();
+        s.doc.settings.track_changes = true;
+        assert!(s.run("developer.toggleCheckBox", &json!({"at": at})).is_err());
+        assert!(!legacy_ticked(&s));
+        assert!(!s.status.is_empty(), "the refusal is told");
     }
 
     /// A legacy form check box (`FORMCHECKBOX`) in a table cell, as a form generator writes

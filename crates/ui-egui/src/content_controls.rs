@@ -334,7 +334,12 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         }
     }
     // Legacy form check boxes (`FORMCHECKBOX` fields) tick on a click too.
-    for (at, checked) in legacy_check_boxes(&app.session.doc, story).into_iter().take(MAX_FRAMED.saturating_sub(checks.len())) {
+    // The limit counts the boxes on the pages shown, so a box after the first few hundred in a
+    // long form still takes a click.
+    for (at, checked) in legacy_check_boxes(&app.session.doc, story) {
+        if checks.len() >= MAX_FRAMED {
+            break;
+        }
         let end = Pos { off: at.off + OBJ.len_utf8(), ..at.clone() };
         if let Some(rect) = spans(app, layout, body, &at, &end).first().copied() {
             checks.push(CheckTarget { rect, checked, radio: None });
