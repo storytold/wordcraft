@@ -29,3 +29,6 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
     with:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      # The x86_64 guest already runs this workspace test command. On the daily run,
+      # opt into the complete rendered locale matrices; other events keep the default.
+      custom-test-command: ${{ github.event_name == 'schedule' && 'CARGO_PROFILE_DEV_DEBUG=0 WORDCRAFT_FULL_LOCALE_AUDIT=1 cargo test --workspace --locked' || '' }}
