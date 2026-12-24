@@ -1,3 +1,6 @@
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+
 use super::bidi::{even_row, reorder_line};
 use super::grid::{Exclusion, Grid};
 use super::justify::{HYPHENATION_ZONE, hyphen_glyph, shrink_line_spaces, space_room};
@@ -58,6 +61,8 @@ struct Breaker<'e> {
     grid: Option<Grid>,
     bidi: bool,
     est_h: f32,
+    /// [`common_text_height`], found when a line slot first needs it.
+    text_h: OnceCell<Option<f32>>,
     table_h: f32,
     first_x0: Option<f32>,
     hcache: Vec<(u32, u32, f32)>,
@@ -140,6 +145,21 @@ struct Scan {
     behind_float: Option<f32>,
 }
 
+/// The single-spaced line height that most of the paragraph's text has. Spaces, tabs, pictures
+/// and a drop cap's letter don't count.
+fn common_text_height(pl: &ParaLayout) -> Option<f32> {
+    // Keyed by the height's bits, which order as positive heights do: a tie takes the taller.
+    let mut counts = BTreeMap::new();
+    let dropped = pl.drop_cap.map_or(0, |d| d.0);
+    for c in pl.clusters.iter().skip(dropped).filter(|c| c.kind == ClKind::Text) {
+        if let Some(st) = pl.styles.get(c.style as usize) {
+            let (a, d) = st.line_extent();
+            *counts.entry((a + d).to_bits()).or_insert(0usize) += 1;
+        }
+    }
+    counts.into_iter().max_by_key(|&(_, n)| n).map(|(h, _)| f32::from_bits(h))
+}
+
 /// The stop of the positional tab at cluster `j`, if it is one.
 fn ptab_at(bk: &Breaker, pl: &ParaLayout, j: usize) -> Option<TabStop> {
     let rp = &bk.rp;
@@ -201,7 +221,7 @@ pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, l
         let mut sc = bk.begin_line(pl);
         sc.scan(&mut bk, pl);
         if sc.skip {
-            bk.skip_row(&sc);
+            bk.skip_row(pl, &sc);
             continue;
         }
         let end = bk.close_line(pl, sc);
@@ -263,6 +283,7 @@ impl<'e> Breaker<'e> {
             grid: Some(env.grid).filter(|g| g.line.is_some() && rp.snap_to_grid),
             bidi: rp.bidi || !pl.bidi_levels.is_empty(),
             est_h,
+            text_h: OnceCell::new(),
             // Exact spacing fixes the table-contact boundary even when the mark has other metrics.
             // Keep the existing estimate for shapes and for non-exact spacing.
             table_h: if let LineSpacing::Exactly(h) = rp.line_spacing { h } else { est_h },
@@ -353,7 +374,7 @@ impl<'e> Breaker<'e> {
                     return (a, b.max(a + MIN_LINE_WIDTH), narrowed);
                 }
                 Err(below) if below > self.top && guard < 50 => {
-                    if let Some((top, snapped)) = self.tight_slot(lo, below, slots) {
+                    if let Some((top, snapped)) = self.tight_slot(pl, lo, below, slots) {
                         self.top = top;
                         // Single steps down the slots have their own budget: they don't use up
                         // the guard the objects stacked below this one need.
@@ -450,7 +471,7 @@ impl<'e> Breaker<'e> {
 
     /// The first word doesn't fit the span beside a floating object: try the row's next span,
     /// or the next row.
-    fn skip_row(&mut self, sc: &Scan) {
+    fn skip_row(&mut self, pl: &ParaLayout, sc: &Scan) {
         self.skipped += 1;
         if !self.row_rest.is_empty() {
             // The word goes on to the row's next span, still from the carried place.
@@ -470,25 +491,27 @@ impl<'e> Breaker<'e> {
                 .map(|e| e.bottom)
                 .reduce(f32::min);
             match below {
-                Some(b) => self.tight_slot(sc.row_lo, b, 0).map_or(b, |t| t.0),
+                Some(b) => self.tight_slot(pl, sc.row_lo, b, 0).map_or(b, |t| t.0),
                 None => self.top + self.est_h,
             }
         };
     }
 
-    /// The pitch of the line slots below an object: the last line laid out here, else the first
-    /// line's height from the spacing (at-least spacing keeps its minimum, the document grid
-    /// rounds up to its pitch).
-    fn line_pitch(&self) -> f32 {
-        if let Some(l) = self.lines.last().filter(|l| l.height > 0.0) {
-            return l.height;
-        }
+    /// The pitch of the line slots below an object, from the paragraph's spacing and the line
+    /// height of most of its text (at-least spacing keeps its minimum, the document grid rounds
+    /// up to its pitch). Not the last line's height: one tall line would move every slot (#11483).
+    fn line_pitch(&self, pl: &ParaLayout) -> f32 {
+        // With no text to go by, the paragraph mark's height (`est_h`).
+        let text_h = || {
+            let m = if let LineSpacing::Multiple(m) = self.rp.line_spacing { m } else { 1.0 };
+            self.text_h.get_or_init(|| common_text_height(pl)).map_or(self.est_h, |h| (h * m).max(1.0))
+        };
         match (self.rp.line_spacing, self.grid.as_ref()) {
             (LineSpacing::Exactly(v), _) => v,
-            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(self.est_h).max(v),
-            (LineSpacing::AtLeast(v), None) => self.est_h.max(v),
-            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(self.est_h / m.max(f32::EPSILON)) * m,
-            (LineSpacing::Multiple(..), None) => self.est_h,
+            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(text_h()).max(v),
+            (LineSpacing::AtLeast(v), None) => text_h().max(v),
+            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(text_h() / m.max(f32::EPSILON)) * m,
+            (LineSpacing::Multiple(..), None) => text_h(),
         }
     }
 
@@ -498,14 +521,14 @@ impl<'e> Breaker<'e> {
     /// at the object's bottom. Any other object in the way (square, a table) keeps the jump
     /// below (`None`). `used` single steps taken so far; a tall object takes more than a small
     /// budget of them and goes straight to its first slot at or below its bottom (`true`).
-    fn tight_slot(&self, lo: f32, below: f32, used: usize) -> Option<(f32, bool)> {
+    fn tight_slot(&self, pl: &ParaLayout, lo: f32, below: f32, used: usize) -> Option<(f32, bool)> {
         const STEPS: usize = 16;
-        let pitch = self.line_pitch();
-        if !(pitch > 0.0 && pitch.is_finite()) {
-            return None;
-        }
         let mut hit = self.exclusions.iter().filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, lo, self.base_right)).peekable();
         if hit.peek().is_none() || !hit.all(|e| e.tight && !e.top_bottom && !e.table) {
+            return None;
+        }
+        let pitch = self.line_pitch(pl);
+        if !(pitch > 0.0 && pitch.is_finite()) {
             return None;
         }
         let steps = ((below - self.top) / pitch - 1e-4).ceil().max(1.0);

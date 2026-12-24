@@ -15693,6 +15693,90 @@ fn tight_text_below_an_object_starts_on_a_line_slot() {
     }
 }
 
+/// #11483: the slot pitch below a Tight object is the line height of most of the paragraph's
+/// text, whatever the line above it, the mark, spaces or a drop cap measure.
+#[test]
+fn tight_slot_pitch_follows_most_of_the_text() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::{CharProps, LineSpacing, VertAlign};
+    use wordcraft_doc::{Rgb, TextColor};
+    crate::test_fonts();
+    let words = "Words flow around the shape here. ".repeat(40);
+    let base = |text: &str, spacing: LineSpacing| {
+        let mut d = Document::from_text(text);
+        in_wrap_test_font(&mut d);
+        Arc::make_mut(&mut d.styles).default_chr.size = Some(12.0);
+        Arc::make_mut(&mut d.styles).default_para.line_spacing = Some(spacing);
+        d.settings.compat_mode = Some(15);
+        d
+    };
+    let format = |d: &mut Document, from: usize, to: usize, f: &dyn Fn(&mut CharProps)| {
+        d.format_range(&Pos::body(0, from), &Pos::body(0, to), &|c| f(c)).unwrap();
+    };
+    let para = |d: &mut Document, f: &dyn Fn(&mut wordcraft_doc::Paragraph)| {
+        let Some(Block::Para(p)) = d.body.get_mut(0).map(Arc::make_mut) else { panic!("no paragraph") };
+        f(p);
+    };
+    let superscript_mark = |d: &mut Document| para(d, &|p| p.mark.vert_align = Some(VertAlign::Superscript));
+    let tall_run = |d: &mut Document| format(d, 0, 10, &|c| c.size = Some(36.0));
+    let small_mark = |d: &mut Document| {
+        superscript_mark(d);
+        para(d, &|p| p.mark.size = Some(10.0));
+    };
+    // 24pt has more letters than any one colour of 12pt text, but fewer than all of them.
+    let colours = |d: &mut Document| {
+        for i in 0..24 {
+            format(d, i * 40, i * 40 + 40, &|c| c.color = Some(TextColor::Rgb(Rgb(i as u8 * 10, 0, 0))));
+        }
+        format(d, 960, words.len(), &|c| c.size = Some(24.0));
+    };
+    let spaced = "Word ".repeat(80) + &" ".repeat(800);
+    let big_spaces = |d: &mut Document| format(d, 400, 1200, &|c| c.size = Some(24.0));
+    let drop_cap = |d: &mut Document| para(d, &|p| p.props.drop_cap = Some(3));
+    type Case<'a> = (&'a str, &'a str, LineSpacing, usize, &'a dyn Fn(&mut Document));
+    // The name, text, spacing, the number of lines above the object, and the formatting.
+    let cases: [Case; 7] = [
+        ("tall line, at least", &words, LineSpacing::AtLeast(5.0), 1, &tall_run),
+        ("tall line, multiple", &words, LineSpacing::Multiple(1.5), 1, &tall_run),
+        ("smaller mark", &words, LineSpacing::Multiple(1.2), 2, &small_mark),
+        ("one size, many styles", &words, LineSpacing::Multiple(1.2), 2, &colours),
+        ("spaces", &spaced, LineSpacing::Multiple(1.2), 2, &big_spaces),
+        ("drop cap alone", "A ", LineSpacing::Multiple(1.2), 0, &drop_cap),
+        ("empty, superscript mark", "", LineSpacing::Multiple(1.0), 0, &superscript_mark),
+    ];
+    for (name, text, spacing, above, edit) in cases {
+        let mut d = base(text, spacing);
+        edit(&mut d);
+        // The pitch of plain text; an empty paragraph keeps its own mark's height.
+        let plain = if text.is_empty() { d.clone() } else { base(&words, spacing) };
+        let plain = line_spans(&lay(&plain))[0];
+        let pitch = plain.1 - plain.0;
+        let y = if above == 0 { 0.0 } else { line_spans(&lay(&d))[above - 1].1 + 2.0 };
+        let h = pitch * 6.5;
+        let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
+        let shape = InlineObject::Shape {
+            kind: ShapeKind::Rectangle,
+            w: 468.0,
+            h,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float,
+            story: None,
+            effects: Default::default(),
+            freeform: None,
+            extra: Default::default(),
+        };
+        // With nothing above the object, anchored after the text, so the drop cap stays the first cluster.
+        d.insert_object(&Pos::body(0, if above == 0 { text.len() } else { 0 }), shape, &Default::default()).unwrap();
+        let spans = line_spans(&lay(&d));
+        let row = spans.iter().rfind(|l| l.0 < y).map_or(0.0, |l| l.1);
+        let slot = row + ((y + h - row) / pitch - 1e-3).ceil() * pitch;
+        let below = spans.iter().map(|l| l.0).find(|t| *t >= y + h - 0.01).unwrap();
+        assert!((below - slot).abs() < 0.5, "{name}: slot {slot} (pitch {pitch}), got {below}");
+    }
+}
+
 /// #6354: many Tight objects one under the other (more single steps than the loop's guard) all
 /// are cleared: text never runs over the last of them.
 #[test]
