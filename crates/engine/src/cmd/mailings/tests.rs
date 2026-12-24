@@ -176,6 +176,51 @@ fn finishing_a_protected_merge_to_an_unencryptable_format_is_refused() {
     assert!(path.exists());
 }
 
+/// A list with more recipients than a merge takes is refused; it used to lose the ones after the 100,000th without a word.
+#[test]
+fn a_recipient_list_over_the_record_limit_is_refused_not_cut() {
+    let mut s = Session::new(Document::from_text("Hello"));
+    s.run("mailings.recipients", &json!({"csv": "Name\nKeep"})).unwrap();
+    for extra in ["x\n", "x"] {
+        let csv = format!("Name\n{}{extra}", "x\n".repeat(100_000));
+        let e = s.run("mailings.recipients", &json!({"csv": csv})).unwrap_err();
+        assert!(e.to_string().contains("more than 100000 records"), "{e}");
+        let e = s.run("mailings.recipients", &json!({"csv": csv, "headers": false})).unwrap_err();
+        assert!(e.to_string().contains("more than 100000 records"), "{e}");
+    }
+    let rows = vec![json!(["x"]); 100_001];
+    let e = s.run("mailings.recipients", &json!({"fields": ["Name"], "rows": rows})).unwrap_err();
+    assert!(e.to_string().contains("more than 100000 records"), "{e}");
+    assert_eq!((s.merge.headers.join(","), s.merge.rows.len()), ("Name".into(), 1), "the list there stays");
+}
+
+/// 100,000 recipients with 25 fields each, an ordinary customer export, load.
+#[test]
+fn a_full_recipient_list_of_ordinary_width_loads() {
+    let mut s = Session::new(Document::from_text("Hello"));
+    let line = |cell: &str| [cell; 25].join(",");
+    let csv = format!("{}\n{}", line("F"), format!("{}\n", line("v")).repeat(100_000));
+    let r = s.run("mailings.recipients", &json!({"csv": csv})).unwrap();
+    assert_eq!(r["records"], json!(100_000));
+    assert!(s.merge.rows.iter().all(|row| row.len() == 25));
+}
+
+/// Short records under many fields are refused before they are padded, from JSON and from a workbook's rows.
+#[test]
+fn a_sparse_recipient_list_is_refused_before_it_is_padded() {
+    let fields: Vec<String> = (0..MAX_FIELDS).map(|i| format!("F{i}")).collect();
+    let records = MAX_CELLS / MAX_FIELDS + 1;
+    let mut s = Session::new(Document::from_text("Hello"));
+    let e = s.run("mailings.recipients", &json!({"fields": fields, "rows": vec![json!(["x"]); records]})).unwrap_err();
+    assert!(e.to_string().contains(&format!("{MAX_CELLS} cells")), "{e}");
+    let sheet: Vec<Vec<String>> = std::iter::once(fields.clone()).chain((0..records).map(|_| vec!["x".to_string()])).collect();
+    let e = super::recipients::header_split(sheet, true).unwrap_err();
+    assert!(e.to_string().contains(&format!("{MAX_CELLS} cells")), "{e}");
+    let wide: Vec<String> = (0..=MAX_FIELDS).map(|i| format!("F{i}")).collect();
+    let e = s.run("mailings.recipients", &json!({"fields": wide, "rows": [["x"]]})).unwrap_err();
+    assert!(e.to_string().contains("1000 fields"), "{e}");
+}
+
 #[test]
 fn csv_delimiter_reads_complete_header_record() {
     for sep in [',', ';', '\t'] {
