@@ -207,6 +207,7 @@ pub(in crate::cmd) fn is_list_entry(p: &Paragraph) -> bool {
 pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
+    let mut unwrapped = false;
     while i < s.doc.body.len() {
         // A list held as a field around its entries (as Word and ODT files hold them): made the
         // field's own paragraph, as WordCraft inserts one, its old entries rebuilt below.
@@ -216,6 +217,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         let mut converted = None;
         let mut index_leader = None;
         if let Some((instr, start, last, end)) = wrapped_list(s, i) {
+            unwrapped = true;
             if instr.starts_with("INDEX") {
                 index_leader = crate::cmd::index::wrapped_entry_leader(s, i, start, last, end);
             }
@@ -273,12 +275,19 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             continue;
         };
         add_entry_style(s);
+        let old_count = entry_count(&s.doc, i);
         if kind.starts_with("INDEX") {
             let index_leader = index_leader.or_else(|| {
                 let rev = s.doc.body.get(i)?.as_para()?.rev;
                 relocated_index_leader.take_if(|(relocated, _)| *relocated == rev).map(|(_, leader)| leader)
             });
             crate::cmd::index::rebuild_from(s, i, index_leader, kind)?;
+            // Making a list held as a field around its entries into a plain one removes blocks
+            // without moving the selection; moving it for the new entries alone would take it
+            // further from its text, so from there on it is left as it is.
+            if !unwrapped {
+                follow_rebuilt_list(s, i, old_count);
+            }
             i += 1;
             continue;
         }
@@ -333,11 +342,39 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             }
             s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
         }
+        if !unwrapped {
+            follow_rebuilt_list(s, i, old_count);
+        }
         s.touch();
         i += 1;
     }
     s.touch();
     Ok(())
+}
+
+/// How many entry paragraphs follow the list field's paragraph `list`.
+pub(in crate::cmd) fn entry_count(doc: &Document, list: usize) -> usize {
+    doc.body.iter().skip(list + 1).take_while(|b| b.as_para().is_some_and(is_list_entry)).count()
+}
+
+/// Keep the selection on its text once the `old` entries of the list at body block `list` are
+/// rebuilt: an end below them moves with its block; one inside them stays in the entry at the
+/// same place, or the last one left (the list's own paragraph when none are).
+pub(in crate::cmd) fn follow_rebuilt_list(s: &mut Session, list: usize, old: usize) {
+    let new = entry_count(&s.doc, list);
+    for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
+        if pos.story != StoryRef::Body {
+            continue;
+        }
+        let Some(top) = pos.path.0.first_mut() else { continue };
+        let at = *top as usize;
+        if at > list + old {
+            *top = u32::try_from(at - old + new).unwrap_or(u32::MAX);
+        } else if at > list {
+            pos.path = Path::top(list + new.min(at - list));
+            *pos = s.doc.clamp(pos);
+        }
+    }
 }
 
 /// Add the style generated list entries take, if the document doesn't have it yet. Only when a

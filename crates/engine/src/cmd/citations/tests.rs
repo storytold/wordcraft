@@ -1042,3 +1042,79 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
 }
+
+/// The first place `word` is in the main text.
+fn pos_of(s: &Session, word: &str) -> Pos {
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let found = paths.into_iter().find_map(|path| {
+        let off = s.doc.para(StoryRef::Body, &path)?.text.find(word)?;
+        Some(Pos { story: StoryRef::Body, path, off })
+    });
+    found.unwrap_or_else(|| panic!("no {word}"))
+}
+
+/// Updating lists that gain or lose entries leaves each end of the selection on its text: above,
+/// between and below two lists, in a list's own paragraph, in a table cell, and in an entry of
+/// the second list.
+#[test]
+fn updating_lists_keeps_the_selection_on_its_text() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Above\n"));
+    two_sources(&mut s, "Shared Spaces");
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for (title, after) in [("First", "Middle"), ("Second", "Below")] {
+        s.run("references.bibliography", &json!({"title": title})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": after})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.run("text.insert", &json!({"text": "Cell"})).unwrap();
+    // "Studio" is in the second list's entry for source B, which stays.
+    let words = ["Above", "First", "Middle", "Second", "Below", "Cell", "Studio"];
+    let both = s.doc.sources.clone();
+    let mut more = both.clone();
+    more.extend(["C", "D"].map(|tag| wordcraft_doc::Source { tag: tag.into(), author: "Young, Yu".into(), ..both[0].clone() }));
+    for sources in [more, both] {
+        for (k, word) in words.iter().enumerate() {
+            let other = words[(k + 1) % words.len()];
+            let before = s.doc.clone();
+            s.sel.anchor = pos_of(&s, word);
+            // The last "Studio" is the second list's.
+            if *word == "Studio" {
+                let entry = s.doc.body.iter().rposition(|b| b.as_para().is_some_and(|p| p.text.contains(word))).unwrap();
+                s.sel.anchor.path = Path::top(entry);
+            }
+            s.sel.focus = pos_of(&s, other);
+            s.doc.sources = sources.clone();
+            s.run("references.updateFigures", &json!({})).unwrap();
+            for (pos, word) in [(&s.sel.anchor, word), (&s.sel.focus, &other)] {
+                let text = &s.doc.para(StoryRef::Body, &pos.path).unwrap().text;
+                assert!(text.get(pos.off..).is_some_and(|t| t.starts_with(word)), "{word}: {pos:?} in {text:?}");
+            }
+            s.doc = before;
+        }
+        s.doc.sources = sources;
+        s.run("references.updateFigures", &json!({})).unwrap();
+    }
+}
+
+/// A caret in an entry that no longer exists goes to the last entry left, or with none left to
+/// the list's own paragraph, not into the text after the list.
+#[test]
+fn a_caret_in_a_removed_entry_stays_with_the_list() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    two_sources(&mut s, "Shared Spaces");
+    s.run("references.bibliography", &json!({"title": "Refs"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "After"})).unwrap();
+    let full = s.doc.clone();
+    for (left, word) in [(1, "Okafor"), (0, "Refs")] {
+        s.doc = full.clone();
+        s.sel = crate::Selection::caret(pos_of(&s, "Rivera"));
+        s.doc.sources.retain(|x| x.tag == "B");
+        s.doc.sources.truncate(left);
+        s.run("references.updateFigures", &json!({})).unwrap();
+        let text = &s.doc.para(StoryRef::Body, &s.sel.focus.path).unwrap().text;
+        assert!(text.starts_with(word), "{left} left: {text:?}");
+    }
+}

@@ -286,7 +286,8 @@ fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
     // An index Word wrote as a range field is first made a plain field in its own paragraph, as
     // Update Index makes it, so it takes the new settings rather than a second index being added
     // beside it (#8034).
-    if index_field(s).is_none() && has_index(s, true) {
+    let wrapped = index_field(s).is_none() && has_index(s, true);
+    if wrapped {
         super::citations::update_generated(s)?;
         if index_field(s).is_none() {
             return Err(CmdError::Failed("the document already has an index; use Update Index to rebuild it".into()));
@@ -308,7 +309,12 @@ fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
         None => super::citations::generated_list(s, &instr, "Index")?,
     }
     if let Some((i, _)) = index_field(s) {
+        // After that conversion the selection is left as it is, as Update Index leaves it.
+        let kept = wrapped.then(|| s.sel.clone());
         rebuild(s, i, Some(leader))?;
+        if let Some(sel) = kept {
+            s.sel = sel;
+        }
     }
     s.clamp_selection();
     sel_result(s)
@@ -426,7 +432,10 @@ pub fn rebuild(s: &mut Session, i: usize, leader: Option<TabLeader>) -> Result<(
     }) else {
         return Ok(());
     };
-    rebuild_from(s, i, leader, instr)
+    let old_count = super::citations::entry_count(&s.doc, i);
+    rebuild_from(s, i, leader, instr)?;
+    super::citations::follow_rebuilt_list(s, i, old_count);
+    Ok(())
 }
 
 /// [`rebuild`] the index at body block `i` from field code `instr` (that of the index field in
@@ -873,5 +882,22 @@ End.",
             .unwrap();
         assert!(s.run("references.updateIndex", &json!({})).is_err());
         assert!(s.run("references.index", &json!({})).is_err());
+    }
+
+    /// The paragraph after an index in columns that ends the document keeps the caret when Update
+    /// Index adds entries, and when new settings leave fewer.
+    #[test]
+    fn rebuilding_an_index_keeps_the_caret_after_it() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("references.markEntry", &json!({"entry": "Alpha"})).unwrap();
+        s.run("references.index", &json!({"columns": 2})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": "Tail"})).unwrap();
+        s.run("references.markEntry", &json!({"entry": "Alpha", "subentry": "one"})).unwrap();
+        let tail = |s: &Session| s.doc.para(StoryRef::Body, &s.sel.focus.path).map(|p| p.plain_text());
+        s.run("references.updateIndex", &json!({})).unwrap();
+        assert_eq!(tail(&s).as_deref(), Some("Tail"));
+        s.run("references.index", &json!({"type": "runIn", "columns": 2})).unwrap();
+        assert_eq!(tail(&s).as_deref(), Some("Tail"));
     }
 }
