@@ -234,6 +234,7 @@ impl Session {
             view: ViewMode::Print,
             hide_deleted: final_text,
             comment_balloons: markup && self.prefs.markup.comments,
+            author_colors: self.prefs.markup.author_colors.clone(),
             // Deletions Track Changes Options mark Hidden take no space, as on screen.
             hide_marked: self.prefs.markup.hidden_deletions(),
             numeral: self.view.numeral.resolve(SYSTEM_LOCALE.get().map(String::as_str)),

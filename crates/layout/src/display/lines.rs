@@ -213,7 +213,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         let shown = opts.markup && m.insertions_deletions;
         let del = rc.del.filter(|_| shown);
         let ins = rc.ins.filter(|_| shown && del.is_none());
-        let author = |r: u32| authors.color(r);
+        let author = |r: u32| authors.color(r, m);
         // Moved text: the Moves marks and colours (by default green, double strikethrough
         // where it was, double underline where it went).
         let moved_to = doc.move_name(ins).is_some();
@@ -548,7 +548,7 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     // Moved-away text marked (none) is plain text, and so is its number.
     let plain_move = moved && del_mark == Some(DeleteMark::None);
     let del_color =
-        deleted.filter(|_| !plain_move).map(|r| if moved { m.move_from_color } else { m.delete_color }.unwrap_or_else(|| ctx.authors.color(r)));
+        deleted.filter(|_| !plain_move).map(|r| if moved { m.move_from_color } else { m.delete_color }.unwrap_or_else(|| ctx.authors.color(r, m)));
     if ctx.li == ctx.pl.label_line()
         && !hidden
         && let Some(label) = &ctx.pl.label
@@ -683,7 +683,7 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             let mx = if line.rtl { ex - 1.0 - size * 0.6 } else { ex + 1.0 };
             // A tracked (inserted or deleted) paragraph mark is drawn in its author's colour.
             let m = &opts.revisions;
-            let by_author = |r: u32| authors.color(r);
+            let by_author = |r: u32| authors.color(r, m);
             let color = para.filter(|_| opts.markup && m.insertions_deletions).and_then(|p| match (p.mark.ins, p.mark.del) {
                 (_, Some(r)) if doc.move_name(Some(r)).is_some() => Some(m.move_from_color.unwrap_or_else(|| by_author(r))),
                 (Some(r), None) if doc.move_name(Some(r)).is_some() => Some(m.move_to_color.unwrap_or_else(|| by_author(r))),

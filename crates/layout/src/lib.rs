@@ -222,6 +222,9 @@ pub struct LayoutOptions {
     /// and show the comments there in balloons joined to their anchors, as Word prints them.
     /// The editor draws its own interactive balloons and leaves this off.
     pub comment_balloons: bool,
+    /// The colours the user chose for authors (Track Changes Options,
+    /// [`display::MarkupOptions::author_colors`]): a comment balloon of one of them is drawn in it.
+    pub author_colors: std::collections::BTreeMap<String, Rgb>,
     /// Show field codes (`{ PAGE }`, shaded) instead of field results (View › Field Codes, Alt+F9).
     /// A field whose own `code` flag is set shows the other one.
     pub field_codes: bool,

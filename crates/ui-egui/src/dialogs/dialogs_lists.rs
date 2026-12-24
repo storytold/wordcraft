@@ -3,13 +3,15 @@
 //! (`list.define`, `review.trackingOptions`), so agents get the same result without the dialog.
 
 use craft::behavior::{EditEvents, Selection, SelectionChange, keyed};
+use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::DialogId;
 use craft::ui::display::{Picture, PictureSize, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::primitives::{ContentPainterCx, TextRun};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
@@ -474,14 +476,51 @@ pub struct TrackForm {
     pub move_from_color: String,
     pub move_to_mark: String,
     pub move_to_color: String,
+    /// The authors a colour can be chosen for (#3362): the document's, the user, and anyone with a colour already.
+    pub author_colors: Vec<AuthorColor>,
+    /// Which of them the Author colors rows show.
+    pub author_at: usize,
     /// The colours the colour fields offer, filled every pass by `prepare`.
     // PLAN: assumed `Palette` derives Clone, Debug, Default and PartialEq (ribbon-w11, S-L284)
     #[serde(skip)]
     palette: Palette,
 }
 
+/// One author of Track Changes Options › Author colors.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorColor {
+    /// The name as the document records it (empty for changes that name nobody).
+    pub author: String,
+    /// Hex, empty = automatic.
+    pub color: String,
+    /// The colour when the form was read: OK sends only the authors whose colour changed.
+    #[serde(skip)]
+    was: String,
+}
+
+impl AuthorColor {
+    /// The name the form shows: a change that names nobody is by "Author", as on its balloon.
+    fn shown(&self) -> Label {
+        if self.author.is_empty() { word(tl!("Author")) } else { word(&self.author) }
+    }
+
+    /// Whether the chosen colour is one `review.authorColor` refuses as too light for the page.
+    fn unreadable(&self) -> bool {
+        wordcraft_doc::Rgb::parse(&self.color).is_some_and(|c| !wordcraft_engine::cmd::review::author_color_readable(c))
+    }
+}
+
 impl TrackForm {
     pub fn read(app: &WordApp) -> TrackForm {
+        let markup = &app.session.prefs.markup;
+        let author_colors = wordcraft_engine::cmd::review::color_authors(&app.session.doc, markup, &app.session.author)
+            .into_iter()
+            .map(|author| {
+                let color = markup.author_colors.get(&author).map(|c| c.hex()).unwrap_or_default();
+                AuthorColor { author, was: color.clone(), color }
+            })
+            .collect();
         let v = wordcraft_engine::cmd::review::tracking_json(&app.session.prefs.markup);
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let c = |k: &str| wordcraft_doc::Rgb::parse(&s(k)).map(|c| c.hex()).unwrap_or_default();
@@ -504,6 +543,8 @@ impl TrackForm {
             move_from_color: c("moveFromColor"),
             move_to_mark: s("moveToMark"),
             move_to_color: c("moveToColor"),
+            author_colors,
+            author_at: 0,
             palette: Palette::default(),
         }
     }
@@ -530,6 +571,12 @@ impl TrackForm {
             "moveToMark": self.move_to_mark,
             "moveToColor": or(&self.move_to_color, "byAuthor"),
         })
+    }
+
+    /// The `review.authorColor` parameters of each author whose colour the form changed.
+    pub fn author_params(&self) -> Vec<Value> {
+        let changed = self.author_colors.iter().filter(|a| a.color != a.was);
+        changed.map(|a| json!({"author": a.author, "color": if a.color.is_empty() { "auto" } else { a.color.as_str() }})).collect()
     }
 }
 
@@ -652,12 +699,32 @@ impl WordForm for TrackForm {
             choose(ui, "move-to-mark", word(tl!("Moved to:")), MOVE_TO_MARKS, &mut self.move_to_mark);
             color_row(ui, "moveTo", &word(tl!("Color:")), &mut self.move_to_color, &by_author(tl!("By author")), &palette, asks);
         });
+        // Author colors: one author at a time, so the form stays as short with fifty reviewers as with two.
+        let mut readable = true;
+        section(ui, word(tl!("Author colors")), |ui| {
+            let names: Vec<Label> = self.author_colors.iter().map(AuthorColor::shown).collect();
+            let at = self.author_at.min(names.len().saturating_sub(1));
+            if let Some(picked) = pick(ui, "author-name", word(tl!("Author:")), &names, Some(at), !names.is_empty()) {
+                self.author_at = picked;
+            }
+            if let Some(author) = self.author_colors.get_mut(self.author_at) {
+                color_row(ui, "author", &word(tl!("Author color:")), &mut author.color, &by_author(tl!("Automatic")), &palette, asks);
+            }
+            // Every author's colour is checked, not only the one shown: OK sends them all.
+            if self.author_colors.iter().any(AuthorColor::unreadable) {
+                readable = false;
+                let note = word(tl!("An author color is too light to read on the page. Choose a darker color."));
+                Notice::new(Tone::Bad, note).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+            }
+        });
         toggle(ui, word(tl!("Track formatting")), &mut self.track_formatting, true);
-        true
+        readable
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
-        vec![("review.trackingOptions".to_string(), self.params())]
+        let mut commands = vec![("review.trackingOptions".to_string(), self.params())];
+        commands.extend(self.author_params().into_iter().map(|params| ("review.authorColor".to_string(), params)));
+        commands
     }
 
     fn answer(&mut self, answer: ChildAnswer) {
@@ -668,6 +735,11 @@ impl WordForm for TrackForm {
                 "lines" => self.changed_lines_color = hex,
                 "moveFrom" => self.move_from_color = hex,
                 "moveTo" => self.move_to_color = hex,
+                "author" => {
+                    if let Some(author) = self.author_colors.get_mut(self.author_at) {
+                        author.color = hex;
+                    }
+                }
                 _ => {}
             }
         }
@@ -887,6 +959,55 @@ mod tests {
                 .collect();
             assert!(!black_text_samples.is_empty(), "{theme}: preview text samples must override text color with black");
         }
+    }
+
+    /// #3362: Author colors offers the document's authors by name; the colour chosen for one is saved for that author
+    /// alone, and a colour too light to read on the page says so and is not saved.
+    #[test]
+    fn track_changes_options_author_colours_are_saved_for_the_chosen_author() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable as _;
+        let mut a = app();
+        a.session.run("document.setText", &json!({"text": "base"})).unwrap();
+        a.session.run("review.trackChanges", &json!({"value": true})).unwrap();
+        for who in ["Ana", "Ben"] {
+            a.session.author = who.into();
+            a.session.run("caret.docStart", &json!({})).unwrap();
+            a.session.run("text.insert", &json!({"text": "new "})).unwrap();
+        }
+        let mut h = harness(a);
+        let id = crate::dialogs::open(h.state_mut(), "trackChangesOptions", &json!({})).expect("the dialog opens");
+        h.run_steps(2);
+        // The rows are there for a screen reader: the author drop-down by its label, the colour speaking its choice.
+        assert!(h.query_by_label("Author:").is_some(), "the author drop-down is labelled");
+        assert!(h.query_all_by_role_and_label(Role::Button, "Author color: Automatic").next().is_some(), "the colour speaks its choice");
+        let form = h.state_mut().dialog_host.get_mut_by_id::<FormHost<TrackForm>>(id).expect("the form is hosted").form_mut();
+        let at = |form: &TrackForm, who: &str| form.author_colors.iter().position(|a| a.author == who).expect("the document's author is offered");
+        let (ana, ben) = (at(form, "Ana"), at(form, "Ben"));
+        assert!(form.author_colors.iter().all(|a| a.color.is_empty()), "nobody has a colour of their own yet");
+        // Too light: the form says why and OK saves nothing.
+        form.author_at = ana;
+        form.author_colors[ana].color = "FFFF00".into();
+        h.run_steps(2);
+        assert!(h.query_all_by_label_contains("too light to read").next().is_some(), "the refusal is shown");
+        confirm(&mut h, id);
+        assert!(h.state().session.prefs.markup.author_colors.is_empty(), "an unreadable colour is not saved");
+        // A readable colour for Ben; Ana goes back to automatic.
+        let form = h.state_mut().dialog_host.get_mut_by_id::<FormHost<TrackForm>>(id).expect("the form is still open").form_mut();
+        form.author_colors[ana].color = String::new();
+        form.author_at = ben;
+        form.author_colors[ben].color = "800020".into();
+        h.run_steps(2);
+        confirm(&mut h, id);
+        let saved = &h.state().session.prefs.markup.author_colors;
+        assert_eq!(saved.iter().map(|(a, c)| (a.as_str(), c.hex())).collect::<Vec<_>>(), [("Ben", "800020".to_string())]);
+        // Saved and restored with the preferences, and shown again when the dialog reopens.
+        let prefs = h.state_mut().prefs();
+        let mut b = app();
+        b.apply_prefs(prefs);
+        assert_eq!(b.session.prefs.markup.author_colors, h.state().session.prefs.markup.author_colors);
+        let again = TrackForm::read(h.state());
+        assert_eq!(again.author_colors[at(&again, "Ben")].color, "800020");
     }
 
     /// The By author colour choice's swatch shows the first three author colours side by side, as it did before the
