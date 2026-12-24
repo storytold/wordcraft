@@ -806,6 +806,10 @@ impl Live {
                     // The engine left on its own (another document replaced this one).
                     if matches!(self.phase, Phase::Live | Phase::Waiting | Phase::Fetching) {
                         self.settle_pending_shell_saves(false);
+                        self.save_origins.clear();
+                        self.pending_origins.clear();
+                        self.pending_user_saves.clear();
+                        self.outstanding_save_ids.clear();
                         self.send_now(&Frame::Control(json!({"type": "bye"})));
                         self.disconnect(1000, "left");
                         self.phase = Phase::Closed;
@@ -855,6 +859,7 @@ impl Live {
     }
 
     fn disconnect(&mut self, code: u16, reason: &str) {
+        self.upload_echo_pending = 0;
         if self.socket != Socket::Down {
             self.closing = true;
             self.socket = Socket::Down;
@@ -878,6 +883,7 @@ impl Live {
         match Frame::decode(&frame) {
             Some(Frame::Control(msg)) => {
                 if msg.get("type").and_then(Json::as_str) == Some("saveNow") {
+                    self.retire_origin(SaveOrigin::File);
                     self.saved(false);
                     self.out.push(Action::Status(tl!("The Save did not reach Nextcloud: try again when the connection is back").to_string()));
                 }
@@ -1003,6 +1009,7 @@ impl Live {
                     self.upload_echo_pending -= 1;
                 } else if self.shell_saves_waiting > 0 {
                     self.settle_shell_obligation();
+                    self.retire_origin(SaveOrigin::Shell);
                     self.saved(true);
                 }
                 self.saved_rev = (!server_modified && !newer && kept && (had_save_req || !s.dirty)).then(|| s.rev());
@@ -1023,6 +1030,7 @@ impl Live {
                     } else if id.is_some() && self.shell_saves_waiting > 0 && self.outstanding_save_ids.is_empty() {
                         // A provider-identified failure for a shell-delegated Save.
                         self.settle_shell_obligation();
+                        self.retire_origin(SaveOrigin::Shell);
                         self.saved(false);
                     }
                 }
@@ -1175,6 +1183,12 @@ impl Live {
         }
     }
 
+    fn retire_origin(&mut self, origin: SaveOrigin) {
+        if let Some(pos) = self.save_origins.iter().rposition(|o| *o == origin) {
+            self.save_origins.remove(pos);
+        }
+    }
+
     fn settle_origin(&mut self, id: u64) {
         if self.pending_origins.remove(&id) == Some(SaveOrigin::Shell) {
             self.settle_shell_obligation();
@@ -1200,6 +1214,9 @@ impl Live {
             self.saved(success);
         }
         self.pending_origins.clear();
+        self.pending_user_saves.clear();
+        self.outstanding_save_ids.clear();
+        self.save_origins.clear();
         self.upload_echo_pending = 0;
     }
 
