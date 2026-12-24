@@ -2450,6 +2450,7 @@ fn bookmark_destination_is_the_page_of_its_start() {
         vectors: HashMap::new(),
         tags: Vec::new(),
         tag_index: HashMap::new(),
+        frames: Vec::new(),
         objects: crate::exporter::ObjectLookup::new(&d),
         at: (0, 0),
         links: Vec::new(),
@@ -3944,12 +3945,12 @@ fn a_text_box_anchored_in_a_table_cell_is_a_section_of_that_cell() {
     let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
     d.body = vec![one_row([anchoring("", vec![floating_box(part, Wrap::InFrontOfText)]), anchoring("B", vec![])])];
     assert_eq!(structure(&d), "Table[TR[TD[Sect[P]] TD[P]]]");
-    // A box anchored straight in that box's text goes with it.
+    // A box anchored straight in that box's text is inside its section.
     let mut d = Document::new();
     let inner = box_part(&mut d, vec![anchoring("Inner", vec![])]);
     let outer = box_part(&mut d, vec![anchoring("Outer", vec![floating_box(inner, Wrap::InFrontOfText)])]);
     d.body = vec![one_row([anchoring("A", vec![floating_box(outer, Wrap::InFrontOfText)]), anchoring("B", vec![])])];
-    assert_eq!(structure(&d), "Table[TR[TD[P Sect[P] Sect[P]] TD[P]]]");
+    assert_eq!(structure(&d), "Table[TR[TD[P Sect[P Sect[P]]] TD[P]]]");
     // A note's table stands at the root as the body's does.
     let mut d = Document::from_text("Body");
     let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
@@ -3961,24 +3962,27 @@ fn a_text_box_anchored_in_a_table_cell_is_a_section_of_that_cell() {
     assert!(tree.ends_with("Table[TR[TD[P Sect[P]] TD[P]]]"), "{tree}");
 }
 
-/// Where no one cell can be told from the story alone, the section stays at the root: a box in a
-/// table inside a text box (no second table there), linked boxes, one story shown twice.
+/// Each frame of a box has its own section where it is anchored: a box in a table inside a text
+/// box, and linked boxes. One story shown twice has no one cell, so stays at the root.
 #[test]
-fn some_text_boxes_in_table_cells_keep_their_section_at_the_root() {
+fn a_text_box_section_is_anchored_by_its_frame() {
     use wordcraft_doc::para::Wrap;
     let boxed = |part| floating_box(part, Wrap::InFrontOfText);
-    let mut d = Document::new();
-    let inner = box_part(&mut d, vec![anchoring("Inner", vec![])]);
-    let outer = box_part(&mut d, vec![one_row([anchoring("A", vec![]), anchoring("B", vec![boxed(inner)])])]);
-    d.body = vec![anchoring("Body", vec![boxed(outer)])];
-    assert_eq!(structure(&d), "P Sect[Table[TR[TD[P] TD[P]]]] Sect[P]");
+    for (wrap, cell) in [(Wrap::InFrontOfText, "P Sect[P]"), (Wrap::BehindText, "Sect[P] P")] {
+        let mut d = Document::new();
+        let inner = box_part(&mut d, vec![anchoring("Inner", vec![])]);
+        let table = one_row([anchoring("A", vec![floating_box(inner, wrap)]), anchoring("B", vec![])]);
+        let outer = box_part(&mut d, vec![table]);
+        d.body = vec![anchoring("Body", vec![boxed(outer)])];
+        assert_eq!(structure(&d), format!("P Sect[Table[TR[TD[{cell}] TD[P]]]]"));
+    }
 
     let mut d = Document::new();
     let head = box_part(&mut d, vec![anchoring(&"word ".repeat(40), vec![])]);
     let next = box_part(&mut d, Vec::new());
     d.parts.get_mut(&head).unwrap().body.next = Some(next);
     d.body = vec![one_row([anchoring("A", vec![boxed(head)]), anchoring("B", vec![boxed(next)])])];
-    assert_eq!(structure(&d), "Table[TR[TD[P] TD[P]]] Sect[P]");
+    assert_eq!(structure(&d), "Table[TR[TD[P Sect[P]] TD[P Sect[P]]]]");
 
     let mut d = Document::new();
     let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
@@ -4453,6 +4457,7 @@ fn figure_tag_lookups_do_not_rescan_long_paragraphs() {
                 path: DocPath::top(0),
                 off,
                 spin: Spin::default(),
+                frames: Vec::new(),
             });
         }
         p.runs = vec![Run { len: p.len(), props: CharProps::default() }];
@@ -4528,6 +4533,7 @@ fn figure_tags_keep_story_paths_and_reordered_pages() {
         path,
         off,
         spin: Spin::default(),
+        frames: Vec::new(),
     };
     lay.pages[0].items = vec![
         placed(StoryRef::Body, DocPath::top(0), 5),
@@ -4538,6 +4544,7 @@ fn figure_tags_keep_story_paths_and_reordered_pages() {
             path: DocPath(vec![1, 0, 0, 0]),
             off: 2,
             spin: Spin::default(),
+            frames: Vec::new(),
         },
         placed(StoryRef::Body, DocPath::top(0), 2),
     ];

@@ -1759,7 +1759,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 continue;
             }
             match it {
-                Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
+                Placed::Lines { story, path, para, l0, l1, x, y, turn, frames } => {
                     let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
                     if split > *l0 {
                         a.push(Placed::Lines {
@@ -1771,6 +1771,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                             x: *x,
                             y: *y,
                             turn: *turn,
+                            frames: frames.clone(),
                         });
                     }
                     if split < *l1 {
@@ -1784,6 +1785,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                             x: *x,
                             y: top - shift,
                             turn: *turn,
+                            frames: frames.clone(),
                         });
                     }
                 }
@@ -1906,7 +1908,7 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
                 // too-many-tiles fallback), so refit it to the shortened clip; tiles keep their
                 // original geometry and only drop any that no longer intersect.
                 let items = match items.as_slice() {
-                    [Placed::Image { rect: image, media, crop, story, path, off, spin: img_spin, fx }] if *image == orig => {
+                    [Placed::Image { rect: image, media, crop, story, path, off, spin: img_spin, fx, frames }] if *image == orig => {
                         vec![Placed::Image {
                             rect,
                             media: media.clone(),
@@ -1916,6 +1918,7 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
                             off: *off,
                             spin: *img_spin,
                             fx: *fx,
+                            frames: frames.clone(),
                         }]
                     }
                     _ => items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect(),
@@ -2102,6 +2105,7 @@ fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: Stor
         off: usize::MAX,
         spin: wordcraft_geom::Spin::default(),
         fx: Default::default(),
+        frames: Vec::new(),
     };
     let sized = w.is_finite() && h.is_finite() && w > 0.1 && h > 0.1;
     match pic.repeat {

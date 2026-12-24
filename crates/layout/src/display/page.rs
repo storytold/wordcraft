@@ -513,7 +513,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
     match it {
         Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
         Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
-        Placed::Image { rect, media, crop, spin, fx, story, path, off } => {
+        Placed::Image { rect, media, crop, spin, fx, story, path, off, .. } => {
             let alpha = alpha * fx.opacity();
             // A floating picture keeps its anchor character's link, as an inline picture keeps its
             // run's; a group's members (anchored at the group) and cell pictures carry none. The
@@ -557,7 +557,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             spun(*spin, *rect, vec![Draw::Clip { rect: *rect, items: inner }], out)
         }
         Placed::Cell { .. } | Placed::Object { .. } => {}
-        Placed::Lines { story, path, para, l0, l1, x, y, turn } if turn.is_turned() => {
+        Placed::Lines { story, path, para, l0, l1, x, y, turn, .. } if turn.is_turned() => {
             let mut items = Vec::new();
             lines(
                 LineRender {
