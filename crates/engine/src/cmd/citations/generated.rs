@@ -207,11 +207,12 @@ pub(in crate::cmd) fn is_list_entry(p: &Paragraph) -> bool {
 pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
-    // Set when a converted list is moved to the next block, so that block's turn leaves the
-    // selection as it was too.
-    let mut relocated_unwrapped = false;
+    // The paragraph of a converted list that was moved to a block of its own, so that its turn
+    // leaves the selection as it was too. Matched by `rev`, not by position: rebuilding the list
+    // before it inserts entries that push it further down.
+    let mut relocated_unwrapped = None;
     while i < s.doc.body.len() {
-        let mut unwrapped = std::mem::take(&mut relocated_unwrapped);
+        let mut unwrapped = relocated_unwrapped.is_some_and(|rev| s.doc.body.get(i).and_then(|b| b.as_para()).is_some_and(|p| p.rev == rev));
         // A list held as a field around its entries (as Word and ODT files hold them): made the
         // field's own paragraph, as WordCraft inserts one, its old entries rebuilt below.
         // What follows its closing field end, and its first paragraph's properties and section
@@ -264,11 +265,11 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             if p.objects_with_offsets().any(|(off, o)| off < start && list_field(o).is_some()) {
                 let list = p.split_off(start)?;
                 // Rebuilding the preceding list can shift the new paragraph's block index.
+                relocated_unwrapped = Some(list.rev);
                 if let Some(leader) = index_leader.take() {
                     relocated_index_leader = Some((list.rev, leader));
                 }
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(list))?;
-                relocated_unwrapped = true;
                 converted = None;
             }
             s.touch();
@@ -627,6 +628,31 @@ mod tests {
             let lists: Vec<Option<String>> = s.doc.body.iter().filter_map(|b| b.as_para()).filter_map(list_kind).map(Some).collect();
             assert_eq!(lists, [Some("INDEX".to_string()), Some("BIBLIOGRAPHY".to_string())]);
         }
+    }
+
+    /// A converted list split off from another list's paragraph keeps the selection as it was
+    /// even when the list before it gains entries that push it down.
+    #[test]
+    fn a_relocated_converted_list_leaves_the_selection_as_it_was() {
+        let mut s = wrapped("Old one\nOld two\nBelow\nEnd", 0, 1, "Old two".len());
+        s.doc.sources.push(wordcraft_doc::Source { tag: "a".into(), kind: "book".into(), title: "Listed Source".into(), ..Default::default() });
+        let before = InlineObject::Field {
+            instr: "BIBLIOGRAPHY".into(),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        if let Ok(p) = s.doc.para_mut(StoryRef::Body, &Path::top(0)) {
+            p.insert_object(0, before, &CharProps::default()).unwrap();
+        }
+        s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path::top(3), off: 0 });
+        update_generated(&mut s).unwrap();
+        let paras: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        assert_eq!(paras.iter().filter(|p| p.plain_text().contains("Listed Source")).count(), 2);
+        assert_eq!(s.sel.focus.path, Path::top(3));
+        assert_eq!(s.sel.anchor.path, Path::top(3));
     }
 
     #[test]
