@@ -763,7 +763,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             .on_hover_text(tl!("Saves the module into the document (save the document as .docm to keep it)"))
             .clicked()
         {
-            e.confirm_reload = false;
+            e.confirm_reload = None;
             let name = e.modules.get(e.current).map(|(n, _, _)| n.clone()).unwrap_or_else(|| "Module1".into());
             if elsewhere {
                 crossed(e);
@@ -819,13 +819,23 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                     .map(|m| if m.0 == current_name { m } else { old_modules.iter().find(|o| o.0 == m.0).cloned().unwrap_or(m) })
                                     .collect();
                                 fresh.current = fresh.modules.iter().position(|m| m.0 == current_name).unwrap_or(0);
-                                fresh.text = fresh.modules.get(fresh.current).map(|m| m.2.clone()).unwrap_or_default();
                                 let mut parked = std::mem::take(&mut e.parked);
                                 parked.retain(|(n, _)| n != &current_name);
+                                let selected = fresh.modules.get(fresh.current).map(|m| m.0.clone()).unwrap_or_default();
+                                if let Some(pos) = parked.iter().position(|(n, _)| *n == selected) {
+                                    fresh.text = parked.remove(pos).1;
+                                    fresh.dirty = true;
+                                } else {
+                                    fresh.text = fresh.modules.get(fresh.current).map(|m| m.2.clone()).unwrap_or_default();
+                                    fresh.dirty = false;
+                                }
                                 fresh.parked = parked;
+                                fresh.confirm_reload = None;
+                                *e = fresh;
+                            } else {
+                                e.confirm_reload = None;
+                                e.error = fresh.error.or_else(|| Some(tl!("the provider returned a malformed module list").to_string()));
                             }
-                            fresh.confirm_reload = None;
-                            *e = fresh;
                         }
                         Err(err) => e.error = Some(err.to_string()),
                     }

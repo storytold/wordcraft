@@ -463,17 +463,26 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
         let _ = std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy()));
         if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
             if still_current() {
-                let _ = std::fs::remove_dir_all(&old);
-                // Superseded backups from earlier interrupted publications are no longer needed.
-                let prefix = format!(".replaced-{}-", name.to_string_lossy());
-                if let Ok(entries) = std::fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                            let _ = std::fs::remove_dir_all(entry.path());
+                if old.exists() {
+                    let _ = std::fs::remove_dir_all(&old);
+                }
+                if !old.exists() {
+                    // Superseded backups from earlier interrupted publications are no longer
+                    // needed; match only complete numeric suffixes of this exact plugin id.
+                    let prefix = format!(".replaced-{}-", name.to_string_lossy());
+                    if let Ok(entries) = std::fs::read_dir(root) {
+                        for entry in entries.flatten() {
+                            let entry_name = entry.file_name().to_string_lossy().into_owned();
+                            if let Some(suffix) = entry_name.strip_prefix(&prefix)
+                                && !suffix.is_empty()
+                                && suffix.chars().all(|c| c.is_ascii_digit())
+                            {
+                                let _ = std::fs::remove_dir_all(entry.path());
+                            }
                         }
                     }
+                    let _ = std::fs::remove_file(&settled);
                 }
-                let _ = std::fs::remove_file(&settled);
             } else {
                 let _ = std::fs::remove_file(&settled);
             }
