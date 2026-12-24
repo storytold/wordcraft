@@ -42,6 +42,11 @@ impl AutoFormatButton {
     pub(crate) fn ask(&mut self, id: u64) {
         self.request = Some(id);
     }
+
+    /// Drops a request whose pass ended before the page drew.
+    pub(crate) fn forget_request(&mut self) {
+        self.request = None;
+    }
 }
 
 /// Where the button goes, below the caret; `None` while it can't show: Read Mode, the Markdown source,

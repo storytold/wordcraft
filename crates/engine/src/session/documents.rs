@@ -92,6 +92,7 @@ pub struct DocState {
     pub(super) widened: Option<Widened>,
     pub(super) edit_marks: Vec<Pos>,
     pub(super) go_back_step: usize,
+    pub(super) autoformat_live: Option<u64>,
 }
 
 impl DocState {
@@ -153,6 +154,7 @@ impl DocState {
             widened: None,
             edit_marks: Vec::new(),
             go_back_step: 0,
+            autoformat_live: None,
         }
     }
 
@@ -261,6 +263,7 @@ impl Session {
             widened: _,
             edit_marks: _,
             go_back_step: _,
+            autoformat_live: _,
             // Shared by every open document.
             // Names the document it belongs to, so it never applies to another one.
             review_target: _,
@@ -315,8 +318,8 @@ impl Session {
             pending_ime_application_change: _,
             ime_origin: _,
             edit_after: _,
+            // Counts in every document, so that an AutoFormat's id is one of a kind.
             autoformat_seq: _,
-            autoformat_live: _,
             others: _,
             order: _,
             untitled_count: _,
@@ -377,6 +380,7 @@ impl Session {
             widened,
             edit_marks,
             go_back_step,
+            autoformat_live,
         } = d;
         swap(&mut self.doc, doc);
         swap(&mut self.sel, sel);
@@ -431,6 +435,7 @@ impl Session {
         swap(&mut self.widened, widened);
         swap(&mut self.edit_marks, edit_marks);
         swap(&mut self.go_back_step, go_back_step);
+        swap(&mut self.autoformat_live, autoformat_live);
     }
 
     /// Make document `id` active without anything else a switch by the user does.

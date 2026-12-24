@@ -145,7 +145,7 @@ pub struct Session {
     redo: Vec<Arc<Undo>>,
     /// Conversions noted so far, which gives each AutoFormat its own id.
     autoformat_seq: u64,
-    /// The id of the AutoFormat whose note is still offered: the next edit, caret move, Undo or
+    /// The id of this document's AutoFormat whose note is still offered: the next edit, caret move, Undo or
     /// Redo ends it for good, so the same caret place later cannot bring it back.
     autoformat_live: Option<u64>,
     /// Typing is coalesced into one undo step until something else happens.

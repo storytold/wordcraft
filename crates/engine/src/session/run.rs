@@ -100,8 +100,9 @@ impl Session {
         let (seq_before, rev_before) = (self.autoformat_seq, self.rev);
         let result = self.run_command(id, params);
         // An AutoFormat note lasts only until the next thing the user does: a command that did not
-        // make a new one and moved the caret, edited, or undid or redid ends it for good.
-        if self.autoformat_seq == seq_before && (self.sel != sel_before || self.rev != rev_before || self.document_id != document_before) {
+        // make a new one and moved the caret, edited, or undid or redid ends it for good. A command
+        // that made another document active did none of that in this one, whose note is its own.
+        if self.autoformat_seq == seq_before && self.document_id == document_before && (self.sel != sel_before || self.rev != rev_before) {
             self.autoformat_live = None;
         }
         // A command that moves the selection (a caret or select command, Next Comment, Find…)

@@ -154,6 +154,10 @@ impl WordApp {
         // The output belongs to the window that drew it: another window swapped in mid-draw
         // must not take its flags.
         if stale(self) {
+            // The page of the window that left did not draw, and its state is parked by now.
+            if let Some(canvas) = self.window_canvas_mut(window) {
+                canvas.autoformat.forget_request();
+            }
             return ShellRegions::new(egui::Rect::NOTHING);
         }
         crate::canvas::autoformat_options::settle(self);

@@ -300,6 +300,10 @@ impl WordApp {
         if key == self.windows.shown() { Some(&mut self.dialog_host) } else { self.windows.get_mut(key)?.ui.as_mut().map(|ui| &mut ui.dialog_host) }
     }
 
+    pub(crate) fn window_canvas_mut(&mut self, key: u64) -> Option<&mut crate::canvas::CanvasState> {
+        if key == self.windows.shown() { Some(&mut self.canvas) } else { self.windows.get_mut(key)?.ui.as_mut().map(|ui| &mut ui.canvas) }
+    }
+
     pub(crate) fn window_file_dialog_mut(&mut self, key: u64) -> Option<&mut crate::file_dialogs::PendingDialog> {
         if key == self.windows.shown() { self.file_dialog.as_mut() } else { self.windows.get_mut(key)?.ui.as_mut()?.file_dialog.as_mut() }
     }

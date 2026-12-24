@@ -1042,6 +1042,54 @@ fn a_second_windows_text_field_hides_the_windows_system_ibeam() {
     assert_eq!(cursor_over_field(Os::Linux), Some(egui::CursorIcon::Text), "other shells keep the system text cursor");
 }
 
+/// Switch Windows in the ribbon ends this window's pass before its page draws. The AutoCorrect Options menu asked for in
+/// that pass does not open in a later one.
+#[test]
+fn an_autoformat_menu_request_ends_with_a_pass_another_window_took() {
+    let mut rig = Rig::new();
+    let mut a = app("-");
+    a.run("text.insert", json!({"text": " "})).unwrap();
+    a.run("view.newWindow", json!({})).unwrap();
+    rig.frames(&mut a, 3);
+    let (child, key) = (a.active_viewport(), a.windows.shown());
+    assert_ne!(child, ViewportId::ROOT);
+    a.ui.tab = "View".into();
+    // Wide enough for the ribbon's Window group.
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2400.0, 900.0));
+    rig.focus(child);
+    let frames = |rig: &mut Rig, a: &mut WordApp, events: Vec<egui::Event>, n: usize| {
+        rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+        rig.kit.send(child, events);
+        for _ in 0..n {
+            rig.frame_with_reported_info(a, Vec::new(), Vec::new());
+        }
+    };
+    let bounds = |rig: &Rig, name: &str| {
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == child)?;
+        tree.keys().into_iter().find(|k| tree.name_of(*k).is_some_and(|n| n.starts_with(name))).and_then(|k| tree.bounds_of(k))
+    };
+    frames(&mut rig, &mut a, Vec::new(), 6);
+    for name in ["Switch Windows options", "Document1:1"] {
+        let pos = bounds(&rig, name).unwrap_or_else(|| panic!("no {name}")).center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frames(&mut rig, &mut a, vec![egui::Event::PointerMoved(pos)], 2);
+        frames(&mut rig, &mut a, vec![button(true)], 1);
+        if name == "Document1:1" {
+            assert_eq!(a.windows.shown(), key);
+            a.run("ui.autoFormatOptions", json!({})).unwrap();
+        }
+        frames(&mut rig, &mut a, vec![button(false)], 1);
+        if name != "Document1:1" {
+            frames(&mut rig, &mut a, Vec::new(), 6);
+        }
+    }
+    assert_ne!(a.windows.shown(), key, "the row switched to the other window");
+    assert!(bounds(&rig, "Control AutoFormat Options…").is_none(), "the menu opened behind the other window");
+    frames(&mut rig, &mut a, Vec::new(), 4);
+    assert!(bounds(&rig, "AutoCorrect Options").is_some(), "this window still offers it");
+    assert!(bounds(&rig, "Control AutoFormat Options…").is_none(), "the menu opened by itself");
+}
+
 /// Closing one of two windows on a document asks nothing, even with unsaved changes, and the
 /// other window goes back to the plain name; closing the last one asks. Quitting with a
 /// document in two windows asks once.
