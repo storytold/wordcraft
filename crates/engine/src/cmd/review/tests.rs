@@ -2685,3 +2685,68 @@ fn resolving_block_control_end_deletion_keeps_control() {
     assert!(!s.doc.has_unbalanced_controls());
     assert!(s.doc.revisions.is_empty());
 }
+
+/// #11930: selecting only one marker of a content control inside a moved range and accepting (for
+/// the move source) or rejecting (for the move destination) accounts for the whole move, so both
+/// markers are removed instead of leaving an orphan marker behind.
+#[test]
+fn resolving_one_marker_in_a_move_removes_the_whole_control() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef, para::OBJ};
+
+    let w = OBJ.len_utf8();
+    let make_moved = |kind: RevisionKind, moved_del: Option<u32>, moved_ins: Option<u32>| {
+        let mut doc = Document::from_text("Lead ");
+        let mut rev = Revision::new(kind, "Ada", "2026-12-24T00:00:00Z");
+        rev.move_name = Some("move1".into());
+        doc.revisions.push(rev);
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let props = CharProps { ins: moved_ins, del: moved_del, ..Default::default() };
+        let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &props).unwrap();
+        p.insert_text(p.len(), "Ada", &props).unwrap();
+        let end_off = p.len();
+        p.insert_object(end_off, InlineObject::ControlEnd, &props).unwrap();
+        (Session::new(doc), end_off)
+    };
+
+    // Select only ControlEnd inside a move source and Accept.
+    let (mut s, end_off) = make_moved(RevisionKind::Delete, Some(0), None);
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": end_off}, "focus": {"block": 0, "off": end_off + w}})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.is_empty());
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Lead ");
+
+    // Select only ControlEnd inside a move destination and Reject.
+    let (mut s, end_off) = make_moved(RevisionKind::Insert, None, Some(0));
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": end_off}, "focus": {"block": 0, "off": end_off + w}})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.is_empty());
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Lead ");
+
+    // Move source deletes only the trailing text and ControlEnd (ControlStart is untouched):
+    // accepting keeps ControlEnd intact rather than breaking the control.
+    let mut doc = Document::from_text("Lead ");
+    let mut rev = Revision::new(RevisionKind::Delete, "Ada", "2026-12-24T00:00:00Z");
+    rev.move_name = Some("move1".into());
+    doc.revisions.push(rev);
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+    p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+    p.insert_text(p.len(), "Ada", &CharProps::default()).unwrap();
+    let tail = CharProps { del: Some(0), ..Default::default() };
+    p.insert_text(p.len(), "x", &tail).unwrap();
+    let end_off = p.len();
+    p.insert_object(end_off, InlineObject::ControlEnd, &tail).unwrap();
+    let mut s = Session::new(doc);
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": end_off}, "focus": {"block": 0, "off": end_off + w}})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().all(|r| r.props.del.is_none()));
+}

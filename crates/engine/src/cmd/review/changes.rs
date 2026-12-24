@@ -23,9 +23,9 @@ impl Resolution<'_> {
     }
 }
 
-/// Byte offsets of control markers in `para` that sit in a run of `from..to` scheduled for
-/// removal by `resolution`.
-fn removed_control_offsets(para: &Paragraph, from: usize, to: usize, resolution: Resolution<'_>) -> Vec<usize> {
+/// Byte offsets of control markers in `para` that sit in a run of `from..to` where `removes`
+/// returns `true`.
+fn removed_control_offsets(para: &Paragraph, from: usize, to: usize, removes: impl Fn(&wordcraft_doc::CharProps) -> bool) -> Vec<usize> {
     if !para.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd)) {
         return Vec::new();
     }
@@ -37,7 +37,7 @@ fn removed_control_offsets(para: &Paragraph, from: usize, to: usize, resolution:
             continue;
         }
         while runs.next_if(|(r, _)| r.end <= off).is_some() {}
-        if runs.peek().is_some_and(|(r, c)| r.contains(&off) && resolution.removes(c.ins.is_some(), c.del)) {
+        if runs.peek().is_some_and(|(r, c)| r.contains(&off) && removes(c)) {
             out.push(off);
         }
     }
@@ -73,26 +73,50 @@ fn kept_in_blocks(
     kept
 }
 
-/// Control markers in `story` scheduled for removal within `targets` (`(path, from, to)`) whose
-/// partner stays, grouped by paragraph path with sorted byte offsets. Matches
-/// `Document::kept_control_markers` so resolving a revision across a control's edge empties rather
-/// than breaks it.
-fn kept_control_markers_for_story(
+/// Control markers in `story` scheduled for removal by `targets` (`(path, from, to)`) under
+/// `target_removes` or by resolving `moves` (in `accept` or reject direction), whose partner stays,
+/// grouped by paragraph path with sorted byte offsets.
+fn collect_kept_control_markers(
     doc: &wordcraft_doc::Document,
     story: StoryRef,
     targets: &[(wordcraft_doc::Path, usize, usize)],
-    resolution: Resolution<'_>,
+    moves: &std::collections::BTreeSet<String>,
+    accept: bool,
+    target_removes: impl Fn(&wordcraft_doc::CharProps) -> bool,
 ) -> std::collections::BTreeMap<wordcraft_doc::Path, Vec<usize>> {
     use std::collections::{BTreeMap, BTreeSet};
+    let move_removes = |c: &wordcraft_doc::CharProps| {
+        (accept && doc.move_name(c.del).is_some_and(|n| moves.contains(n))) || (!accept && doc.move_name(c.ins).is_some_and(|n| moves.contains(n)))
+    };
     let mut by_container: BTreeMap<Vec<u32>, BTreeSet<(usize, usize)>> = BTreeMap::new();
+    let mut visited: BTreeSet<wordcraft_doc::Path> = BTreeSet::new();
     for (path, from, to) in targets {
         let Some(para) = doc.para(story, path) else { continue };
-        let offs = removed_control_offsets(para, *from, *to, resolution);
-        if offs.is_empty() {
-            continue;
-        }
+        visited.insert(path.clone());
         let block = path.last();
-        by_container.entry(path.parent().to_vec()).or_default().extend(offs.into_iter().map(|off| (block, off)));
+        let offs = removed_control_offsets(para, *from, *to, &target_removes);
+        if !offs.is_empty() {
+            by_container.entry(path.parent().to_vec()).or_default().extend(offs.into_iter().map(|off| (block, off)));
+        }
+        if !moves.is_empty() {
+            let move_offs = removed_control_offsets(para, 0, para.len(), move_removes);
+            if !move_offs.is_empty() {
+                by_container.entry(path.parent().to_vec()).or_default().extend(move_offs.into_iter().map(|off| (block, off)));
+            }
+        }
+    }
+    if !moves.is_empty() {
+        for path in doc.para_paths(story) {
+            if visited.contains(&path) {
+                continue;
+            }
+            let Some(para) = doc.para(story, &path) else { continue };
+            let offs = removed_control_offsets(para, 0, para.len(), move_removes);
+            if !offs.is_empty() {
+                let block = path.last();
+                by_container.entry(path.parent().to_vec()).or_default().extend(offs.into_iter().map(|off| (block, off)));
+            }
+        }
     }
     let mut out: BTreeMap<wordcraft_doc::Path, Vec<usize>> = BTreeMap::new();
     for (parent, removed) in by_container {
@@ -106,6 +130,31 @@ fn kept_control_markers_for_story(
         }
     }
     out
+}
+
+/// Control markers in `story` scheduled for removal within `targets` (`(path, from, to)`) or
+/// selected `moves` whose partner stays, grouped by paragraph path with sorted byte offsets.
+/// Matches `Document::kept_control_markers` so resolving a revision across a control's edge
+/// empties rather than breaks it.
+fn kept_control_markers_for_story(
+    doc: &wordcraft_doc::Document,
+    story: StoryRef,
+    targets: &[(wordcraft_doc::Path, usize, usize)],
+    resolution: Resolution<'_>,
+    moves: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeMap<wordcraft_doc::Path, Vec<usize>> {
+    collect_kept_control_markers(doc, story, targets, moves, resolution.accepts(), |c| resolution.removes(c.ins.is_some(), c.del))
+}
+
+/// Control markers in `story` scheduled for removal by resolving `moves` whose partner stays,
+/// grouped by paragraph path with sorted byte offsets.
+pub(crate) fn kept_move_control_markers(
+    doc: &wordcraft_doc::Document,
+    story: StoryRef,
+    moves: &std::collections::BTreeSet<String>,
+    accept: bool,
+) -> std::collections::BTreeMap<wordcraft_doc::Path, Vec<usize>> {
+    collect_kept_control_markers(doc, story, &[], moves, accept, |_| false)
 }
 
 /// Accept or reject the tracked formatting and text of `from..to` in one paragraph (not its mark).
@@ -449,7 +498,7 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, resolution: Resoluti
     let mut removed: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
     for (i, b) in blocks.iter().enumerate() {
         let wordcraft_doc::Block::Para(p) = &**b else { continue };
-        removed.extend(removed_control_offsets(p, 0, p.len(), resolution).into_iter().map(|off| (i, off)));
+        removed.extend(removed_control_offsets(p, 0, p.len(), |c| resolution.removes(c.ins.is_some(), c.del)).into_iter().map(|off| (i, off)));
     }
     let kept = kept_in_blocks(blocks, &removed);
     for (i, b) in blocks.iter_mut().enumerate() {
@@ -521,6 +570,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let resolution = if accept { Resolution::AcceptAll } else { Resolution::Reject };
     let mut offsets = [s.sel.anchor.off, s.sel.focus.off];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
+    let no_moves = std::collections::BTreeSet::new();
     for st in stories {
         let targets: Vec<_> = s
             .doc
@@ -531,7 +581,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
                 Some((path, 0, len))
             })
             .collect();
-        let kept = kept_control_markers_for_story(&s.doc, st, &targets, resolution);
+        let kept = kept_control_markers_for_story(&s.doc, st, &targets, resolution, &no_moves);
         if s.sel.anchor.story == st {
             let keep = kept.get(&s.sel.anchor.path).map(Vec::as_slice).unwrap_or(&[]);
             offsets[0] = resolved_offset(&s.doc, &s.sel.anchor, resolution, keep);
@@ -1275,7 +1325,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             (path, from, to)
         })
         .collect();
-    let kept = kept_control_markers_for_story(&s.doc, a.story, &targets, resolution);
+    let kept = kept_control_markers_for_story(&s.doc, a.story, &targets, resolution, &moves);
     for (path, from, to) in targets.into_iter().rev() {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
