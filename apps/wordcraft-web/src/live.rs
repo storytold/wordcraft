@@ -1024,6 +1024,14 @@ impl Live {
                     // Only settle a Save this browser actually delegated with this numeric id;
                     // an id-less or stale provider failure must not consume a newer outstanding Save.
                     if let Some(id) = id.filter(|id| self.outstanding_save_ids.contains(id)) {
+                        let queued_upload = self.out.iter().any(|a| matches!(a, Action::Upload { save, .. } if *save == id));
+                        if queued_upload {
+                            // Snapshot was pumped earlier in this batch, but the executor has not
+                            // started the PUT yet: remove the queued upload with the Save.
+                            self.out.retain(|a| !matches!(a, Action::Upload { save, .. } if *save == id));
+                            self.active_uploads.remove(&id);
+                            self.inflight = self.inflight.saturating_sub(1);
+                        }
                         if !self.active_uploads.contains(&id) {
                             // Before the PUT starts, cancel the pending snapshot so a provider
                             // failure cannot later be followed by an upload from the same Save.
@@ -1385,7 +1393,8 @@ impl Live {
     fn save_request(&mut self, s: &mut Session, v: &Json) {
         let Some(id) = v.get("id").and_then(Json::as_u64) else { return };
         let user_save = self.saves_outstanding > self.pending_user_saves.len() && v.get("autosave").and_then(Json::as_bool) != Some(true);
-        let request = format!("craft-live-save-{id}");
+        static SAVE_REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = format!("craft-live-save-{id}-{}", SAVE_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         if self.pending.iter().any(|p| p.save == id) || self.active_uploads.contains(&id) || self.pending_user_saves.contains(&id) {
             // Duplicate provider id: reject without disturbing the original Save's bookkeeping.
             self.save_result(id, "a save with this id is already waiting");

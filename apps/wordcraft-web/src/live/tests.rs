@@ -1088,3 +1088,25 @@ fn provider_failure_cancels_snapshot_pending_upload() {
     room.step();
     assert!(room.uploads.is_empty(), "a cancelled snapshot cannot start an upload");
 }
+
+#[test]
+fn provider_failure_cancels_queued_upload_pumped_before_failure() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    room.tabs[a].live.saves_outstanding = 1;
+    room.tabs[a].live.pending_user_saves.insert(11);
+    room.tabs[a].live.outstanding_save_ids.insert(11);
+    room.tabs[a].live.pending_origins.insert(11, SaveOrigin::File);
+    room.tabs[a].live.pending.push(PendingSave { request: "req-11".into(), save: 11, url: "http://live.test/upload".into() });
+    room.tabs[a].live.inflight = 1;
+    let file = wordcraft_collab::b64_encode(b"payload");
+    room.tabs[a].live.snapshot_answer("req-11", &json!({"result": {"file": file, "name": "Plan.docx"}}));
+    assert!(room.tabs[a].live.active_uploads.contains(&11));
+    let t = &mut room.tabs[a];
+    t.live.control(&mut t.s, &json!({"type": "saveFailed", "id": 11, "message": "provider failed"}));
+    assert!(!room.tabs[a].live.out.iter().any(|a| matches!(a, Action::Upload { save, .. } if *save == 11)), "queued PUT removed");
+    assert!(!room.tabs[a].live.active_uploads.contains(&11));
+    room.step();
+    assert!(room.uploads.is_empty(), "cancelled PUT never starts");
+}
