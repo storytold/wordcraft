@@ -26,7 +26,7 @@ use generated::ENTRY_STYLE;
 pub(crate) use generated::generated_list;
 use generated::table_of_figures;
 pub use generated::{figures_instr, update_generated};
-pub(super) use generated::{is_list_entry, wrapped_list};
+pub(super) use generated::{is_list_entry, restore_entry_pos, save_entry_pos, shift_sel_body_block, wrapped_list};
 pub use render::{cite, entry};
 pub use sources::update_citations;
 use sources::{citation, sources};
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"title"?: string}"#),
         CommandSpec::new("references.tableOfFigures", "Insert Table of Figures", "References › Captions", table_of_figures).params(
-            r#"{"label"?: "Figure|Table|Equation" or a caption label of your own, "includeLabel"?: bool, "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none"}"#,
+            r#"{"label"?: "Figure|Table|Equation" or a caption label of your own, "includeLabel"?: bool, "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "hyperlinks"?: bool}"#,
         ),
         CommandSpec::new("references.updateFigures", "Update Generated Lists", "References › Captions", |s, _| {
             update_generated(s)?;

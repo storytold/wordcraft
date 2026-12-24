@@ -426,22 +426,27 @@ pub fn rebuild(s: &mut Session, i: usize, leader: Option<TabLeader>) -> Result<(
     }) else {
         return Ok(());
     };
-    rebuild_from(s, i, leader, instr)
+    rebuild_from(s, i, leader, instr)?;
+    Ok(())
 }
 
 /// [`rebuild`] the index at body block `i` from field code `instr` (that of the index field in
-/// it, when the paragraph holds more than one).
-pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr: String) -> Result<(), CmdError> {
+/// it, when the paragraph holds more than one). Returns how many entry paragraphs it now has.
+pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr: String) -> Result<usize, CmdError> {
     let f = FieldCode::parse(&instr);
     // Old entries go; keep their leader and the section their columns had.
     let leader = leader.or_else(|| inline_entry_leader(s, i)).unwrap_or(TabLeader::Dot);
     let old_len = s.doc.body.len();
+    let old_count = s.doc.body.iter().skip(i + 1).take_while(|b| b.as_para().is_some_and(super::citations::is_list_entry)).count();
+    let saved_anchor = super::citations::save_entry_pos(&s.sel.anchor, i, old_count);
+    let saved_focus = super::citations::save_entry_pos(&s.sel.focus, i, old_count);
     let mut old_sect = None;
     while let Some(p) = s.doc.body.get(i + 1).and_then(|b| b.as_para()).filter(|p| super::citations::is_list_entry(p)) {
         if p.section.is_some() {
             old_sect = p.section.clone();
         }
         s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+        super::citations::shift_sel_body_block(s, i + 1, -1);
     }
     if s.doc.body.len() != old_len {
         s.touch();
@@ -508,10 +513,13 @@ pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr:
             para.props.tabs = Some(vec![TabStop { pos: (col_w - 0.5).max(18.0), align: TabAlign::Right, leader }]);
         }
         s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+        super::citations::shift_sel_body_block(s, i + 1 + k, 1);
     }
     columns(s, i, n, cols, old_sect.map(|b| *b))?;
+    super::citations::restore_entry_pos(&s.doc, &mut s.sel.anchor, saved_anchor, i, n);
+    super::citations::restore_entry_pos(&s.doc, &mut s.sel.focus, saved_focus, i, n);
     s.touch();
-    Ok(())
+    Ok(n)
 }
 
 /// Put the `n` entries after the index field's paragraph `i` in a continuous section with `cols`
@@ -523,6 +531,7 @@ fn columns(s: &mut Session, i: usize, n: usize, cols: u32, old: Option<wordcraft
         // A paragraph after the index keeps the following section from being empty.
         if last + 1 >= s.doc.body.len() {
             s.doc.insert_block(StoryRef::Body, &Path::top(last + 1), Block::Para(Paragraph::new()))?;
+            super::citations::shift_sel_body_block(s, last + 1, 1);
         }
         let after = s.doc.sections().get(s.doc.section_index_of(last + 1)).map(|(_, x)| (*x).clone()).unwrap_or_default();
         let head = s.doc.para_mut(StoryRef::Body, &Path::top(i))?;

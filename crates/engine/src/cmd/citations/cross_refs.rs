@@ -179,19 +179,29 @@ fn ref_bookmark(s: &mut Session, pos: &Pos, number_only: bool, mut at: Pos) -> R
     let end = if number_only { para.text.find(':').unwrap_or(para.len()) } else { para.len() };
     // The bookmark starts after the leading page breaks, so `PAGEREF` reads the page the text is on.
     let start = leading_breaks(&s.doc, pos).min(end);
+    // The offset past the markers from `off` on: other bookmarks (a list's `_Toc`) can start or end
+    // at the same text.
+    let past_markers = |mut off: usize| {
+        while para.object_at(off).is_some_and(InlineObject::is_marker) {
+            off = off.saturating_add(MARK);
+        }
+        off
+    };
     // Reuse one that starts there or at the paragraph's start (before the breaks): the field's
     // result still reads the page the text is on.
     for from in [start, 0] {
-        if let Some(InlineObject::BookmarkStart { name }) = para.object_at(from)
-            && name.starts_with("_Ref")
-        {
-            // Reuse it when it covers the same extent: up to the colon, or the whole paragraph.
-            let same = para.object_offsets().into_iter().any(|o| {
-                matches!(para.object_at(o), Some(InlineObject::BookmarkEnd { name: n }) if n == name)
-                    && para.text.get(o.saturating_add(MARK)..).is_some_and(|rest| if number_only { rest.starts_with(':') } else { rest.is_empty() })
-            });
-            if same {
-                return Ok((name.clone(), at));
+        for off in (from..past_markers(from)).step_by(MARK) {
+            if let Some(InlineObject::BookmarkStart { name }) = para.object_at(off)
+                && name.starts_with("_Ref")
+            {
+                // Reuse it when it covers the same extent: up to the colon, or the whole paragraph.
+                let same = para.object_offsets().into_iter().any(|o| {
+                    matches!(para.object_at(o), Some(InlineObject::BookmarkEnd { name: n }) if n == name)
+                        && para.text.get(past_markers(o)..).is_some_and(|rest| if number_only { rest.starts_with(':') } else { rest.is_empty() })
+                });
+                if same {
+                    return Ok((name.clone(), at));
+                }
             }
         }
     }
