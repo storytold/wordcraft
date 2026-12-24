@@ -1036,3 +1036,24 @@ fn file_save_upload_does_not_consume_a_pending_shell_save() {
     assert_eq!(saved_true(&room.tabs[a]), 2, "shell Save settles on its own saved");
     assert_eq!(room.tabs[a].live.shell_saves_waiting, 0);
 }
+
+#[test]
+fn terminal_transition_settles_pending_file_upload_once() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    let saved_false = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == false).count();
+    room.tabs[a].live.begin_save_origin(SaveOrigin::File);
+    room.tabs[a].live.pending_user_saves.insert(7);
+    room.tabs[a].live.outstanding_save_ids.insert(7);
+    room.tabs[a].live.pending_origins.insert(7, SaveOrigin::File);
+    let t = &mut room.tabs[a];
+    t.live.expired(&mut t.s);
+    room.step();
+    assert_eq!(saved_false(&room.tabs[a]), 1, "expiry settles the pending File Save");
+    // The already-running upload finishing later must not emit a second result.
+    let t = &mut room.tabs[a];
+    t.live.uploaded(7, Ok((200, "{}".into())));
+    room.step();
+    assert_eq!(saved_false(&room.tabs[a]), 1);
+}

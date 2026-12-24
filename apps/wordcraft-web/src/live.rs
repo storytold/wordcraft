@@ -1213,6 +1213,13 @@ impl Live {
             self.shell_saves_waiting -= 1;
             self.saved(success);
         }
+        // Settle File Saves too before clearing their ids: their HTTP uploads may still finish
+        // after this terminal transition, and must not be left without a shell result.
+        let pending_files = self.save_origins.iter().filter(|o| **o == SaveOrigin::File).count()
+            + self.pending_origins.values().filter(|o| **o == SaveOrigin::File).count();
+        for _ in 0..pending_files {
+            self.saved(success);
+        }
         self.pending_origins.clear();
         self.pending_user_saves.clear();
         self.outstanding_save_ids.clear();
