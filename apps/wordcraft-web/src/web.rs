@@ -238,6 +238,7 @@ impl eframe::App for WebShell {
                 }
             });
         }
+        wordcraft_ui_egui::system_clipboard::text_field_paste(raw);
         embed::before_input(ctx, |out| self.app.frame_input(out));
     }
 

@@ -204,7 +204,7 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
                 break;
             }
             EditorInput::Edit(EditCommand::Copy) => {
-                let selected = app.session.selected_text();
+                let selected = read_mode_copy_text(&app.session, cfg!(target_arch = "wasm32"));
                 if !selected.is_empty() {
                     let _ = crate::system_clipboard::offer_or_copy_text(ctx, &[ClipItem::Text(selected.as_str().into())], &selected);
                 }
@@ -212,6 +212,13 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
             _ => {}
         }
     }
+}
+
+/// What Copy in Read Mode puts on the clipboard as text: as `edit.copy` writes it, or on the web
+/// with a line feed for a manual line break, as `put_result` does (#3383).
+fn read_mode_copy_text(session: &wordcraft_engine::Session, line_feeds: bool) -> String {
+    let text = session.selected_clipboard_text();
+    if line_feeds { text.replace('\u{B}', "\n") } else { text }
 }
 
 /// An input that is the queued replacement for an interrupted pre-edit: dropped.
@@ -842,6 +849,16 @@ fn inserted_literal_at(app: &WordApp, text: &str, start: &wordcraft_doc::Pos) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_mode_copy_tells_a_line_break_from_a_paragraph_mark() {
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        for (id, v) in [("text.insert", "one\ntwo"), ("text.newParagraph", ""), ("text.insert", "three"), ("select.all", "")] {
+            s.run(id, &serde_json::json!({"text": v})).unwrap();
+        }
+        assert_eq!(super::read_mode_copy_text(&s, false), "one\u{B}two\nthree");
+        assert_eq!(super::read_mode_copy_text(&s, true), "one\ntwo\nthree");
+    }
+
     use super::*;
 
     /// #7675: Cut and Copy with only a caret are silent (no "not available" status line) and change nothing.
