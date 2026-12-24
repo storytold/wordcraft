@@ -124,9 +124,9 @@ pub struct Windows {
 
 impl Windows {
     /// Removes and returns the dialog of a parked window on `doc` that holds dirty VBA drafts.
-    pub(crate) fn take_dirty_vba_dialog(&mut self, doc: u64) -> Option<(WindowId, crate::office_dialog::OfficeDialog)> {
+    pub(crate) fn take_dirty_vba_dialog(&mut self, doc: u64, skip: &[WindowId]) -> Option<(WindowId, crate::office_dialog::OfficeDialog)> {
         for (id, w) in self.list.iter_mut() {
-            if w.doc != doc {
+            if w.doc != doc || skip.contains(&id) {
                 continue;
             }
             let Some(ui) = w.ui.as_mut() else { continue };

@@ -1460,15 +1460,22 @@ fn read_recovery(s: &Session, plugin: &str, room: &str, lease: u64) -> Option<(V
     let dir = s.collab.recovery_dir.as_ref()?;
     let name = recovery_name(plugin, room);
     let text = room_file::read_leased(dir, &name, lease, 120_000)?;
-    let v: Json = serde_json::from_str(&text).ok()?;
-    if v.get("room").and_then(Json::as_str) != Some(room) || v.get("plugin").and_then(Json::as_str) != Some(plugin) {
-        return None;
+    let parsed = (|| -> Option<(Vec<u8>, u64)> {
+        let v: Json = serde_json::from_str(&text).ok()?;
+        if v.get("room").and_then(Json::as_str) != Some(room) || v.get("plugin").and_then(Json::as_str) != Some(plugin) {
+            return None;
+        }
+        let state = wordcraft_collab::b64_decode(v.get("update")?.as_str()?).ok()?;
+        let owner = v.get("owner").and_then(Json::as_u64).unwrap_or(0);
+        Some((state, owner))
+    })();
+    if parsed.is_none() {
+        // We never adopt this checkpoint, so release the provisional read lease immediately.
+        room_file::drop_lease(dir, &name, lease);
     }
-    let state = wordcraft_collab::b64_decode(v.get("update")?.as_str()?).ok()?;
-    let owner = v.get("owner").and_then(Json::as_u64).unwrap_or(0);
     // Restoring a checkpoint is a live claim on it: renew a lease so a departing writer does
     // not delete the file before this session finishes restoring.
-    Some((state, owner))
+    parsed
 }
 
 fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64, lease: u64) {

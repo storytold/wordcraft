@@ -436,42 +436,43 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
     let Some(mut dialog) = app.dialog.take() else { return Ok(()) };
     let doc = app.session.document_id();
     if let crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(mut e)) = dialog {
-        if e.document != Some(doc) {
-            app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
-            return Err("this Visual Basic editor belongs to another document: open that document to save its drafts".into());
-        }
-        let mut committed = false;
-        if e.dirty
-            && let Some(m) = e.modules.get(e.current).cloned()
-            && !module_removed_while_parked(app, &e, &m.0)?
-        {
-            let text = e.text.clone();
-            if let Err(err) = save_module(app, &mut e, m.0.clone(), text) {
-                app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
-                return Err(err);
+        let result = (|| -> Result<(), String> {
+            if e.document != Some(doc) {
+                return Err("this Visual Basic editor belongs to another document: open that document to save its drafts".into());
             }
-            e.parked.retain(|(name, _)| name != &m.0);
-            e.parked_baselines.retain(|(name, _)| name != &m.0);
-            e.dirty = false;
-            committed = true;
-        }
-        while let Some((name, source)) = e.parked.pop() {
-            if module_removed_while_parked(app, &e, &name)? {
-                e.parked.push((name, source));
-                continue;
+            let mut committed = false;
+            if e.dirty
+                && let Some(m) = e.modules.get(e.current).cloned()
+                && !module_removed_while_parked(app, &e, &m.0)?
+            {
+                let text = e.text.clone();
+                save_module(app, &mut e, m.0.clone(), text)?;
+                e.parked.retain(|(name, _)| name != &m.0);
+                e.parked_baselines.retain(|(name, _)| name != &m.0);
+                e.dirty = false;
+                committed = true;
             }
-            if let Err(err) = save_module(app, &mut e, name.clone(), source.clone()) {
-                e.parked.push((name, source));
-                app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
-                return Err(err);
+            let mut rest = std::mem::take(&mut e.parked);
+            let mut index = 0;
+            while index < rest.len() {
+                let (name, source) = rest[index].clone();
+                if module_removed_while_parked(app, &e, &name)? {
+                    index += 1;
+                    continue;
+                }
+                save_module(app, &mut e, name.clone(), source)?;
+                rest.remove(index);
+                e.parked_baselines.retain(|(n, _)| n != &name);
+                committed = true;
             }
-            e.parked_baselines.retain(|(n, _)| n != &name);
-            committed = true;
-        }
-        if committed {
-            e.error = None;
-        }
+            e.parked = rest;
+            if committed {
+                e.error = None;
+            }
+            Ok(())
+        })();
         app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
+        result?;
     } else {
         app.dialog = Some(dialog);
     }
@@ -772,11 +773,11 @@ fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> Opti
             return None;
         }
     };
-    let module1 = read
-        .get("modules")
-        .and_then(Value::as_array)
-        .cloned()
-        .and_then(|m| m.into_iter().find(|x| x.get("name").and_then(Value::as_str) == Some("Module1")));
+    let Some(entries) = read.get("modules").and_then(Value::as_array) else {
+        *err = Some("the provider returned a malformed module list".into());
+        return None;
+    };
+    let module1 = entries.iter().find(|x| x.get("name").and_then(Value::as_str) == Some("Module1")).cloned();
     let existing = match module1 {
         None => String::new(),
         Some(m) => match m.get("source").and_then(Value::as_str) {

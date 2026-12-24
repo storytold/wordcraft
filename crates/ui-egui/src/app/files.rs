@@ -692,7 +692,9 @@ impl WordApp {
         if !foreign_editor {
             crate::dialogs::dialogs_developer::save_drafts(self)?;
         }
-        while let Some((wid, dialog)) = self.windows.take_dirty_vba_dialog(doc) {
+        let mut attempted = Vec::new();
+        while let Some((wid, dialog)) = self.windows.take_dirty_vba_dialog(doc, &attempted) {
+            attempted.push(wid);
             let shown = self.dialog.take();
             self.dialog = Some(dialog);
             let res = crate::dialogs::dialogs_developer::save_drafts(self);

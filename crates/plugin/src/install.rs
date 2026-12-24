@@ -542,13 +542,19 @@ fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock:
         if !still_current() {
             return false;
         }
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(dir);
+        let aside = root.join(format!(".discard-{current}"));
+        if aside.exists() {
+            let _ = std::fs::remove_dir_all(&aside);
         }
-        let ok = std::fs::rename(&old, dir).is_ok();
+        let moved = !dir.exists() || std::fs::rename(dir, &aside).is_ok();
+        let ok = moved && std::fs::rename(&old, dir).is_ok();
         if ok {
+            let _ = std::fs::remove_dir_all(&aside);
             let _ = std::fs::remove_file(&rollback);
             let _ = std::fs::remove_file(&settled);
+        } else if moved && aside.exists() && !dir.exists() {
+            let _ = std::fs::rename(&aside, dir);
+            let _ = std::fs::write(&rollback, format!("{}\t{backup}\t{current}", name.to_string_lossy()));
         }
         ok
     } else if still_current() {
@@ -604,7 +610,12 @@ pub(crate) fn recover_settlements_for(root: &Path, only_id: Option<&str>) {
         let old = root.join(backup);
         let aside = root.join(format!(".discard-{token}"));
         let mut remove_marker = true;
-        if let Some((current, _)) = read_publication(&target) {
+        if let Some((current, published_backup)) = read_publication(&target) {
+            if current == token && *backup != published_backup {
+                // A parent-directory record cannot substitute a different same-ID backup.
+                let _ = std::fs::remove_file(e.path());
+                continue;
+            }
             if current == token {
                 if kind {
                     if old.exists() {
