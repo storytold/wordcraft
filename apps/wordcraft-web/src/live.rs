@@ -504,8 +504,8 @@ pub struct Live {
     saved_rev: Option<u64>,
     /// Terminal save results that could not be sent because the socket was down.
     pending_save_results: Vec<Json>,
-    /// A Save was requested before the connection welcomed us; run it on welcome.
-    save_when_ready: bool,
+    /// A Save requested before welcome, with the overwrite decision current at press time.
+    save_when_ready: Option<Json>,
     /// Room and document that started the seed fetch, to reject a stale response.
     fetch_origin: Option<(String, u64)>,
     loaded: bool,
@@ -544,7 +544,7 @@ impl Live {
             document_unsent: false,
             saved_rev: None,
             pending_save_results: Vec::new(),
-            save_when_ready: false,
+            save_when_ready: None,
             fetch_origin: None,
             loaded: false,
             denied: None,
@@ -1051,7 +1051,7 @@ impl Live {
             self.fetch(s);
         }
         self.welcomed = true;
-        let deferred_save = std::mem::take(&mut self.save_when_ready);
+        let deferred_save = self.save_when_ready.take();
         if seeded && self.seeding {
             self.seeding = false;
             if !self.cfg.view
@@ -1067,8 +1067,13 @@ impl Live {
         for msg in std::mem::take(&mut self.pending_save_results) {
             self.out.push(Action::Send(Frame::Control(msg).encode()));
         }
-        if deferred_save {
-            self.save_now();
+        if let Some(msg) = deferred_save {
+            if self.send_now(&Frame::Control(msg)) {
+                self.save_asked = true;
+                self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
+            } else {
+                self.out.push(Action::Status(tl!("Not connected: Nextcloud saves the document once the connection is back").to_string()));
+            }
         }
         self.queued_bytes = 0;
         self.engine_status(s, "online");
@@ -1349,7 +1354,7 @@ impl Live {
             msg["force"] = json!(true);
         }
         if !self.welcomed {
-            self.save_when_ready = true;
+            self.save_when_ready = Some(msg);
             return;
         }
         if self.send_now(&Frame::Control(msg)) {
