@@ -1346,6 +1346,13 @@ impl Document {
         if bl.is_empty() || matches!(bl.last().map(|b| &**b), Some(Block::Table(_))) {
             bl.push(para_block(Paragraph::new()));
         }
+        if story == crate::StoryRef::Body
+            && path.0.len() == 1
+            && let Some(sec) = b.as_para().and_then(|p| p.section.as_ref())
+            && (sec.compare_title_page.0.is_some() || self.has_live_compare_title_page())
+        {
+            self.sync_compare_hf_title_page();
+        }
         Ok(Arc::try_unwrap(b).unwrap_or_else(|a| (*a).clone()))
     }
 
@@ -1467,6 +1474,10 @@ impl Document {
                 let following = self.section_mut(a.path.last());
                 for s in between.iter().rev().chain(before.iter()) {
                     following.absorb(s);
+                }
+                let mut dropped = between.iter().chain(before.iter()).peekable();
+                if dropped.peek().is_some() && (dropped.any(|s| s.compare_title_page.0.is_some()) || self.has_live_compare_title_page()) {
+                    self.sync_compare_hf_title_page();
                 }
             }
             return Ok(a);
@@ -1956,25 +1967,24 @@ impl Document {
     /// `blocks`, nested text box stories included.
     pub fn media_of_blocks(&self, blocks: &[Block]) -> BTreeMap<String, Arc<Vec<u8>>> {
         let mut keys = std::collections::BTreeSet::new();
-        /// Collect media keys from an inline object recursively.
-        fn collect_object(o: &InlineObject, keys: &mut std::collections::BTreeSet<String>, depth: usize) {
-            match o {
-                InlineObject::Image { media, .. } => {
-                    keys.insert(media.clone());
-                }
-                InlineObject::Graphic { graphic, .. } => {
-                    for item in &graphic.items {
-                        if let crate::graphic::GraphicItem::Image { media, .. } = item {
-                            keys.insert(media.clone());
+        /// Collect media keys from an inline object, however many groups deep (no recursion).
+        fn collect_object(o: &InlineObject, keys: &mut std::collections::BTreeSet<String>) {
+            let mut todo = vec![o];
+            while let Some(o) = todo.pop() {
+                match o {
+                    InlineObject::Image { media, .. } => {
+                        keys.insert(media.clone());
+                    }
+                    InlineObject::Graphic { graphic, .. } => {
+                        for item in &graphic.items {
+                            if let crate::graphic::GraphicItem::Image { media, .. } = item {
+                                keys.insert(media.clone());
+                            }
                         }
                     }
+                    InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                    _ => {}
                 }
-                InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => {
-                    for child in children {
-                        collect_object(&child.obj, keys, depth + 1);
-                    }
-                }
-                _ => {}
             }
         }
         let parts = self.text_box_parts(blocks);
@@ -1983,7 +1993,7 @@ impl Document {
             match b {
                 Block::Para(p) => {
                     for o in &p.objects {
-                        collect_object(o, &mut keys, 0);
+                        collect_object(o, &mut keys);
                     }
                 }
                 Block::Table(t) => {

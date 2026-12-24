@@ -83,6 +83,7 @@ impl Document {
             kept: Default::default(),
             missing_pictures: Default::default(),
             fit_state: None,
+            compare_hf: None,
         }
     }
 
@@ -162,6 +163,7 @@ impl Document {
             kept: _,
             missing_pictures: _,
             fit_state: _,
+            compare_hf,
         } = self;
         let Document {
             body: other_body,
@@ -184,6 +186,7 @@ impl Document {
             kept: _,
             missing_pictures: _,
             fit_state: _,
+            compare_hf: other_compare_hf,
         } = other;
         same_blocks(body, other_body)
             && same_parts(parts, other_parts)
@@ -201,6 +204,7 @@ impl Document {
             && same_bytes(media, other_media)
             && same_bytes(passthrough, other_passthrough)
             && same_glossary(glossary, other_glossary)
+            && compare_hf == other_compare_hf
     }
 
     pub fn story(&self, s: StoryRef) -> Option<&Blocks> {
@@ -461,6 +465,9 @@ impl Document {
         let Some(before) = p.section.take() else { return false };
         p.touch();
         self.section_mut(block).absorb(&before);
+        if before.compare_title_page.0.is_some() || self.has_live_compare_title_page() {
+            self.sync_compare_hf_title_page();
+        }
         true
     }
 
