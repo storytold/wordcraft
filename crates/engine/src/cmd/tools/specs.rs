@@ -136,13 +136,15 @@ pub fn specs() -> Vec<CommandSpec> {
             // A .dotm keeps its name (#2852); anything else becomes a .dotx.
             let path = if crate::cmd::user_templates::is_template_name(path) { path.to_string() } else { format!("{path}.dotx") };
             let written = std::path::Path::new(&path);
-            let stamp = crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
+            let saved = crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
             // A template over the document's own file is the file now: what AutoSave checks against
             // (#9865), as for a copy saved there.
             if s.path.as_deref() == Some(written) {
-                s.disk_stamp = Some(stamp);
+                s.disk_stamp = Some(saved.stamp);
             }
-            Ok(json!({"path": path}))
+            let mut result = json!({"path": path});
+            crate::cmd::file::note_kept_previous(&mut result, saved.kept_previous.as_deref());
+            Ok(result)
         })
         .params(r#"{"path": string}"#)
         .pure(),

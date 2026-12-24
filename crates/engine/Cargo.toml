@@ -64,7 +64,8 @@ libc = { workspace = true }
 [target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
-# `GetDriveType` for network-volume detection before in-place fallback (`safe_save.rs`).
+# `GetDriveType` for network-volume detection before in-place fallback, and the non-replacing
+# rename (`MoveFileEx`), without `unsafe` here (`safe_save.rs`).
 # Already in Cargo.lock (`apps/wordcraft`), so this adds no new crate.
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
