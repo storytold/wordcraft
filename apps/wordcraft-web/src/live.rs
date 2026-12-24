@@ -1332,7 +1332,7 @@ impl Live {
                     .to_string();
                 self.save_result(p.save, &why);
                 if self.pending_user_saves.remove(&p.save) {
-                    self.local_save_failures.insert(id);
+                    self.local_save_failures.insert(p.save);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
                 }
@@ -1379,7 +1379,7 @@ impl Live {
                 log::warn!("craft-live: upload {save}: {why}");
                 self.save_result(save, &why);
                 if user_save {
-                    self.local_save_failures.insert(id);
+                    self.local_save_failures.insert(save);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
                 }
@@ -1388,7 +1388,7 @@ impl Live {
                 log::warn!("craft-live: upload {save}: {e}");
                 self.save_result(save, &e);
                 if user_save {
-                    self.local_save_failures.insert(id);
+                    self.local_save_failures.insert(save);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &e)])));
                 }
