@@ -1638,6 +1638,62 @@ fn ctrl_space_clears_formatting_on_windows() {
     assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }
 
+#[test]
+fn windows_ctrl_shift_arrows_extend_to_paragraph_boundaries() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, Pos, para_block};
+
+    // A synthetic paragraph with automatic wraps, between two separate paragraphs.
+    let wrapped = "The middle paragraph has several words. ".repeat(20);
+    let last = "Final paragraph";
+    let mut doc = Document::new();
+    doc.body =
+        ["First paragraph", wrapped.as_str(), last].into_iter().map(|text| para_block(Paragraph::with_text(text, CharProps::default()))).collect();
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        let mut h = app_harness(WordApp::new(wordcraft_engine::Session::new(doc.clone()), Default::default()));
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frames(&mut h, 2);
+
+        let middle = Pos::body(1, wrapped.len() / 2);
+        let before = body(h.state());
+        let layout = h.state_mut().session.layout();
+        let chord = Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for (key, dir, boundary, repeated) in
+            [(Key::ArrowUp, -1, Pos::body(1, 0), Pos::body(0, 0)), (Key::ArrowDown, 1, Pos::body(2, 0), Pos::body(2, last.len()))]
+        {
+            // A one-line move from the middle stays in this paragraph in both directions.
+            let line = layout.vertical(&middle, None, dir, 0).expect("another wrapped line").0;
+            assert_eq!(line.path, middle.path);
+            assert_ne!(line, boundary);
+
+            run(&mut h, "caret.set", json!({"pos": &middle}));
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(chord), key_event(key, true, chord)]);
+            assert_eq!(h.state().session.sel.anchor, middle, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, boundary, "{os:?} {key:?}");
+
+            batch_frame(&mut h, vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: true, modifiers: chord }]);
+            assert_eq!(h.state().session.sel.anchor, middle, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, repeated, "{os:?} {key:?}");
+            batch_frame(&mut h, vec![key_event(key, false, chord), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+
+            // Without Shift the caret moves to the paragraph boundary.
+            run(&mut h, "caret.set", json!({"pos": &middle}));
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(ctrl), key_event(key, true, ctrl), key_event(key, false, ctrl)]);
+            assert_eq!(h.state().session.sel.anchor, boundary, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, boundary, "{os:?} {key:?}");
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+
+            run(&mut h, "caret.set", json!({"pos": &middle}));
+            let shift = Modifiers::SHIFT;
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(shift), key_event(key, true, shift), key_event(key, false, shift)]);
+            assert_eq!(h.state().session.sel.anchor, middle, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, line, "{os:?} {key:?}");
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+        assert_eq!(body(h.state()), before);
+    }
+}
+
 /// #6940: the native paste event's text reaches `fill`, so a clipboard that no longer matches it
 /// (restored by an external tool) contributes no stale rich formats.
 #[test]
