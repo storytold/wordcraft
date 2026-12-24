@@ -322,7 +322,15 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
             Some(st) => {
                 let (style_pp, style_cp) = s.doc.styles.para_style_props(st);
                 let (_, normal_cp) = s.doc.styles.para_style_props("Normal");
-                (wordcraft_doc::ParaProps { style: None, ..style_pp.overlaid(&pp) }, style_cp.minus(&normal_cp))
+                // Tab stops add up, as `resolve_para` adds them: a direct one replaces the style's at its place alone.
+                let tabs = match (&style_pp.tabs, &pp.tabs) {
+                    (Some(base), Some(own)) => {
+                        let kept = base.iter().filter(|t| !own.iter().any(|o| (o.pos - t.pos).abs() < 0.5));
+                        Some(kept.chain(own).cloned().collect())
+                    }
+                    (base, own) => own.clone().or_else(|| base.clone()),
+                };
+                (wordcraft_doc::ParaProps { style: None, tabs, ..style_pp.overlaid(&pp) }, style_cp.minus(&normal_cp))
             }
             None => (pp, CharProps::default()),
         }

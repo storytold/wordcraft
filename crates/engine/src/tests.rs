@@ -6774,7 +6774,7 @@ fn update_table_keeps_the_text_after_the_field_end() {
     let updated = text(&s);
     assert!(!updated.contains("Old"), "{updated}");
     assert!(updated.contains("Overview\t"), "{updated}");
-    assert!(updated.contains("Between"), "{updated}");
+    assert!(updated.contains(&format!("{}Between", wordcraft_doc::para::PAGE_BREAK)), "the text stays on its new page: {updated:?}");
 }
 
 /// The same with the field's end in the last entry's paragraph, styled as an entry: the text after
@@ -6787,11 +6787,19 @@ fn update_table_keeps_the_text_after_a_field_end_in_an_entry() {
     let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
     let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
     let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:t>Between</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Plain"/></w:rPr><w:t>Unbolded</w:t></w:r>"#;
-    let last = format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:spacing w:before="240"/></w:pPr>{}{end}</w:p>"#, t("Older\t1"));
+    let last = format!(
+        r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:tabs><w:tab w:val="left" w:pos="4320"/></w:tabs><w:spacing w:before="240"/></w:pPr>{}{end}</w:p>"#,
+        t("Older\t1")
+    );
     let body = [p("TOC1", &format!("{begin}{}", t("Old\t1"))), last, p("Heading1", &t("Overview"))].concat();
     let styles = [
         style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
-        style_xml("TOC1", "toc 1", r#"<w:ind w:left="720"/><w:jc w:val="center"/>"#, "<w:b/>"),
+        style_xml(
+            "TOC1",
+            "toc 1",
+            r#"<w:tabs><w:tab w:val="left" w:pos="1440"/><w:tab w:val="left" w:pos="2880"/></w:tabs><w:ind w:left="720"/><w:jc w:val="center"/>"#,
+            "<w:b/>",
+        ),
         r#"<w:style w:type="character" w:styleId="Plain"><w:name w:val="Plain"/><w:rPr><w:b w:val="0"/></w:rPr></w:style>"#.to_string(),
     ]
     .concat();
@@ -6802,11 +6810,12 @@ fn update_table_keeps_the_text_after_a_field_end_in_an_entry() {
         let updated = text(&s);
         assert!(!updated.contains("Old"), "round {round}: {updated}");
         assert!(updated.contains("Overview\t"), "round {round}: {updated}");
-        assert!(updated.contains("Between"), "round {round}: {updated}");
+        assert!(updated.contains(&format!("{}Between", wordcraft_doc::para::PAGE_BREAK)), "round {round}: {updated:?}");
         let between = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.text.contains("Between")).unwrap();
         let pp = s.doc.styles.resolve_para(&between.props);
         let normal = s.doc.styles.resolve_para(&wordcraft_doc::ParaProps::default());
         assert_eq!(pp.align, wordcraft_doc::Align::Center, "round {round}");
+        assert_eq!(pp.tabs.iter().map(|t| t.pos).collect::<Vec<_>>(), [72.0, 144.0, 216.0], "round {round}: the style's stops and its own");
         assert!(pp.indent_left > normal.indent_left, "round {round}");
         assert!(pp.space_before > normal.space_before, "round {round}");
         let at = between.text.find("Between").unwrap();
