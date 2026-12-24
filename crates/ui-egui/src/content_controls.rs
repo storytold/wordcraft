@@ -226,8 +226,10 @@ impl Component for ContentControls<'_> {
         for (i, target) in self.checks.iter().enumerate() {
             let part = CHECK.at(i as u64);
             let primary_click = cx.part_if_declared(part).is_some_and(|r| clicked(&r.press.phase));
+            // A screen reader's Click ticks a box as a pointer click does; only a locked radio
+            // choice ignores it.
             let access_click =
-                target.radio.as_ref().is_some_and(|radio| !radio.locked) && matches!(cx.part_activated(part), Some(FireSource::Access));
+                !target.radio.as_ref().is_some_and(|radio| radio.locked) && matches!(cx.part_activated(part), Some(FireSource::Access));
             if primary_click || access_click {
                 self.toggled = Some(i);
             }
@@ -289,13 +291,16 @@ impl Component for ContentControls<'_> {
     }
 }
 
-/// Every legacy form check box in `story`, in order: where it is and whether it is ticked.
-fn legacy_check_boxes(doc: &wordcraft_doc::Document, story: StoryRef) -> Vec<(Pos, bool)> {
+/// Every legacy form check box in `story` drawn as a box, in order: where it is and whether it is
+/// ticked. With field codes shown (`field_codes`), a field showing its code is drawn as text, as
+/// layout draws it, so it is left out.
+fn legacy_check_boxes(doc: &wordcraft_doc::Document, story: StoryRef, field_codes: bool) -> Vec<(Pos, bool)> {
     let mut out = Vec::new();
     for path in doc.para_paths(story) {
         let Some(para) = doc.para(story, &path) else { continue };
         for (off, object) in para.objects_with_offsets() {
-            if let InlineObject::Field { form, .. } = object
+            if let InlineObject::Field { form, code, .. } = object
+                && *code == field_codes
                 && let Some(LegacyForm::CheckBox { checked, .. }) = LegacyForm::parse(form)
             {
                 out.push((Pos::new(story, path.clone(), off), checked));
@@ -336,7 +341,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     // Legacy form check boxes (`FORMCHECKBOX` fields) tick on a click too.
     // The limit counts the boxes on the pages shown, so a box after the first few hundred in a
     // long form still takes a click.
-    for (at, checked) in legacy_check_boxes(&app.session.doc, story) {
+    for (at, checked) in legacy_check_boxes(&app.session.doc, story, app.session.view.field_codes) {
         if checks.len() >= MAX_FRAMED {
             break;
         }
@@ -613,8 +618,9 @@ mod tests {
         assert!(page_focused(&h), "the page keeps the keyboard");
     }
 
-    /// A legacy form check box (a `FORMCHECKBOX` field) ticks and clears on a click, as a check
-    /// box control does, and says in the access tree whether it is ticked. A click did nothing.
+    /// A legacy form check box (a `FORMCHECKBOX` field) ticks and clears on a click, or on a screen
+    /// reader's Click, as a check box control does, and says in the access tree whether it is
+    /// ticked; with field codes shown it offers no box. A click did nothing.
     #[test]
     fn a_click_ticks_and_clears_a_legacy_form_check_box() {
         use egui::accesskit::{Role, Toggled};
@@ -623,7 +629,8 @@ mod tests {
         let field = InlineObject::Field { instr: " FORMCHECKBOX ".into(), result: String::new(), locked: false, dirty: false, code: false, form };
         doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(0, field, &Default::default()).unwrap();
         let mut h = harness(WordApp::new(wordcraft_engine::Session::new(doc), Default::default()));
-        let ticked = |h: &egui_kittest::Harness<'static, WordApp>| legacy_check_boxes(&h.state().session.doc, StoryRef::Body).first().map(|b| b.1);
+        let ticked =
+            |h: &egui_kittest::Harness<'static, WordApp>| legacy_check_boxes(&h.state().session.doc, StoryRef::Body, false).first().map(|b| b.1);
         for now in [true, false] {
             let at = h.get_by_role_and_label(Role::CheckBox, "Check box").rect().center();
             click_at(&mut h, at);
@@ -631,6 +638,14 @@ mod tests {
             let toggled = h.get_by_role_and_label(Role::CheckBox, "Check box").accesskit_node().toggled();
             assert_eq!(toggled, Some(if now { Toggled::True } else { Toggled::False }));
         }
+        // A screen reader's Click ticks it once, as a pointer click does.
+        h.get_by_role_and_label(Role::CheckBox, "Check box").click_accesskit();
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!(ticked(&h), Some(true), "the Click ticks the box");
+        // With field codes shown the field is drawn as its code, so there is no box to click.
+        h.state_mut().run("view.fieldCodes", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Check box").is_none(), "no box is offered over the field code");
     }
 
     /// #11882: a screen reader learns from a check box's node whether the box is ticked.

@@ -720,6 +720,9 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
             if s.doc.settings.track_changes {
                 return Err(locked(s, TRACKED_LEGACY));
             }
+            // A control around it that can't be edited keeps the box as it is. The field's whole
+            // span is checked, so a box first in a locked control is inside it too.
+            check_edit(s, &pos, &Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() })?;
             return set_legacy_check_box(s, &pos, p::bool(v, "value").unwrap_or(!checked));
         }
     }
@@ -953,7 +956,8 @@ mod editing_tests {
     /// Which box `developer.toggleCheckBox` takes when a legacy check box stands beside or
     /// inside a content control: a check box control named by its start still ticks itself, not
     /// the legacy box before it; a legacy box inside a rich text control ticks itself rather than
-    /// being refused as "not a check box"; and with changes tracked, a legacy box is refused and
+    /// being refused as "not a check box", unless the control is locked against edits; and with
+    /// changes tracked, a legacy box is refused and
     /// left as it was, since the change would not be recorded for review.
     #[test]
     fn a_legacy_check_box_beside_or_inside_a_control_toggles_the_right_box() {
@@ -980,6 +984,11 @@ mod editing_tests {
         assert!(s.doc.control_at(&field).is_some(), "the box is inside the rich text control");
         assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({"at": field}))["checked"], true);
         assert!(legacy_ticked(&s));
+
+        // The same box in a rich text control locked against edits is refused and kept.
+        run(&mut s, "developer.properties", json!({"control": "rt", "lockEdit": true}));
+        assert!(s.run("developer.toggleCheckBox", &json!({"at": field})).is_err());
+        assert!(legacy_ticked(&s), "the locked control keeps the box as it was");
 
         let (mut s, at) = with_legacy_box();
         s.doc.settings.track_changes = true;
