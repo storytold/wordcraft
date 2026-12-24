@@ -102,6 +102,8 @@ pub struct Session {
     pub clipboard_rtf: String,
     /// Items collected by Copy and Cut this session, for the Clipboard pane.
     pub clip_history: crate::cmd::edit::ClipHistory,
+    /// Automatic corrections being looked for, and those waiting to be taken or left.
+    pub corrections: crate::cmd::review::Corrections,
     pub find: FindState,
     /// Page x the caret tries to keep on Up/Down.
     pub goal_x: Option<f32>,

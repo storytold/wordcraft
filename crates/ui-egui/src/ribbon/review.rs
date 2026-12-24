@@ -18,6 +18,33 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .icon(crate::icons::spec("spelling"))
             .arrangement(Arrangement::Stacked)
             .show(ui);
+        Button::command(CommandRef::with_params("review.correctAll", json!({"background": true})))
+            .label(tl!("Correct\nAutomatically").to_string())
+            .icon(crate::icons::spec("spelling"))
+            .arrangement(Arrangement::Stacked)
+            .show(ui);
+        ToggleButton::command(CommandRef::new("view.correctionPane"))
+            .label(tl!("Correction\nPane").to_string())
+            .icon(crate::icons::spec("editor"))
+            .arrangement(Arrangement::Stacked)
+            .selected(app.session.view.correction_pane)
+            .show(ui);
+        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+            ToggleButton::command(CommandRef::new("review.correctAsYouType"))
+                .label(tl!("Correct as You Type").to_string())
+                .icon(crate::icons::spec("spelling"))
+                .selected(app.session.prefs.correct_as_you_type)
+                .show(ui);
+            ToggleButton::command(CommandRef::new("review.showCorrections"))
+                .label(tl!("Show Corrections").to_string())
+                .icon(crate::icons::spec("preview"))
+                .selected(!app.session.prefs.markup.hide_corrections)
+                .show(ui);
+            Button::command(CommandRef::new("review.clearCorrectionMarks"))
+                .label(tl!("Clear Correction Marks").to_string())
+                .icon(IconId::new("deleteComment"))
+                .show(ui);
+        });
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             Button::command(CommandRef::new("review.thesaurus")).label(tl!("Thesaurus").to_string()).icon(crate::icons::spec("thesaurus")).show(ui);
             Button::command(CommandRef::with_params("ui.dialog", json!({"name": "wordCount"})))

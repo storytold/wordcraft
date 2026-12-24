@@ -433,6 +433,7 @@ impl WordApp {
         v.table_gridlines.hash(&mut h);
         v.nav_pane.hash(&mut h);
         v.styles_pane.hash(&mut h);
+        v.correction_pane.hash(&mut h);
         v.style_inspector.hash(&mut h);
         v.comments_pane.hash(&mut h);
         v.clipboard_pane.hash(&mut h);

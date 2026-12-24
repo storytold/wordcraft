@@ -568,6 +568,7 @@ fn tracked_separator_session(slot: Slot) -> Session {
         author: "Alice".into(),
         date: String::new(),
         move_name: None,
+        screen_only: false,
         date_utc: None,
     });
     let props = wordcraft_doc::CharProps { ins: Some(0), ..Default::default() };

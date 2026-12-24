@@ -105,6 +105,7 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
     {
         f.off = 0;
     }
+    f.off = crate::cmd::caret::past_corrected(s, &f, f.off, true);
     if f.off > 0 {
         let a = Pos { off: para.backspace_from(f.off), ..f.clone() };
         let carried = deleted_char_props(s, &a, &f);
@@ -229,7 +230,8 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
         });
         return sel_result(s);
     }
-    let f = s.sel.focus.clone();
+    let mut f = s.sel.focus.clone();
+    f.off = crate::cmd::caret::past_corrected(s, &f, f.off, false);
     let Some(para) = s.doc.para_at(&f) else { return sel_result(s) };
     let len = para.len();
     if f.off < len {
@@ -300,7 +302,7 @@ pub(super) fn delete_word_back(s: &mut Session, v: &Value) -> CmdResult {
     if f.off == 0 {
         return backspace(s, v);
     }
-    let a = Pos { off: para.word_start(f.off), ..f.clone() };
+    let a = Pos { off: crate::cmd::caret::kept_word_start(s, para, f.off), ..f.clone() };
     // Formatting a Backspace just carried over belongs to that deletion, not this one.
     s.pending = None;
     s.pending_at = None;
@@ -320,7 +322,7 @@ pub(super) fn delete_word_fwd(s: &mut Session, v: &Value) -> CmdResult {
         return delete(s, v);
     }
     let len = para.len();
-    let b = Pos { off: para.word_end(f.off), ..f.clone() };
+    let b = Pos { off: crate::cmd::caret::kept_word_end(s, para, f.off), ..f.clone() };
     let selected_bytes = b.off.saturating_sub(f.off);
     s.sel = Selection { anchor: f, focus: b };
     let effect = delete_text_selection_effect(s)?;

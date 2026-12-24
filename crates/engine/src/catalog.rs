@@ -294,6 +294,15 @@ Mailings|Preview Results|Check for Errors|mailings.checkErrors
 Mailings|Finish|Finish & Merge|mailings.finish
 Mailings|Finish|Print Documents|mailings.printDocuments
 Review|Proofing|Spelling & Grammar|review.spelling
+Review|Proofing|Correct Automatically|review.correctAll
+Review|Proofing|Clear Correction Marks|review.clearCorrectionMarks
+Review|Proofing|Correction Pane|view.correctionPane
+Review|Proofing|Correction Mode|review.correctionMode
+Review|Proofing|Suggest Corrections|review.suggestCorrections
+Review|Proofing|Take Correction|review.takeCorrection
+Review|Proofing|Leave Correction|review.leaveCorrection
+Review|Proofing|Show Corrections|review.showCorrections
+Review|Proofing|Correct as You Type|review.correctAsYouType
 Review|Proofing|Thesaurus|review.thesaurus
 Review|Proofing|Word Count|review.wordCount
 Review|Speech|Read Aloud|review.readAloud

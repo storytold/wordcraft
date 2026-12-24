@@ -385,7 +385,9 @@ fn changed(doc: &wordcraft_doc::Document, mut results: Vec<FieldResult>) -> Vec<
 /// ([`crate::set_reference_error`]).
 pub fn output_fields(doc: &wordcraft_doc::Document) -> Option<wordcraft_doc::Document> {
     let error = crate::locale::reference_error();
-    output_fields_with(doc, error.as_deref().unwrap_or(REFERENCE_NOT_FOUND))
+    // The marks of an automatic correction are on screen only.
+    let clean = crate::cmd::review::correct::without_marks(doc);
+    output_fields_with(clean.as_ref().unwrap_or(doc), error.as_deref().unwrap_or(REFERENCE_NOT_FOUND)).or(clean)
 }
 
 /// [`output_fields`], with `ref_error` for a `REF` to a missing bookmark.

@@ -465,7 +465,10 @@ impl Session {
             return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).plain_text()).collect::<Vec<_>>().join("\n");
         }
         let (a, b) = self.sel.ordered();
-        self.doc.copy_range(&a, &b).plain_text()
+        match crate::cmd::review::correct::copy_source(self, &a, &b) {
+            Some((doc, a, b)) => doc.copy_range(&a, &b).plain_text(),
+            None => self.doc.copy_range(&a, &b).plain_text(),
+        }
     }
 
     /// The selected text as a copy puts it on the clipboard: [`Session::selected_text`]'s pieces
@@ -476,7 +479,10 @@ impl Session {
             return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).clipboard_text()).collect::<Vec<_>>().join("\n");
         }
         let (a, b) = self.sel.ordered();
-        self.doc.copy_range(&a, &b).clipboard_text()
+        match crate::cmd::review::correct::copy_source(self, &a, &b) {
+            Some((doc, a, b)) => doc.copy_range(&a, &b).clipboard_text(),
+            None => self.doc.copy_range(&a, &b).clipboard_text(),
+        }
     }
 }
 

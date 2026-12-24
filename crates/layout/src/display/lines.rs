@@ -207,12 +207,12 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         let m = &opts.revisions;
         // Without markup a deletion is never drawn as ordinary text, even in a layout that
         // kept it; nor when its mark is Hidden.
-        if rc.del.is_some() && (!opts.markup || m.hides_deletion(doc.move_name(rc.del).is_some())) {
+        if rc.del.is_some() && (!opts.markup || m.hidden_deletions().hides(doc, rc.del)) {
             continue;
         }
         let shown = opts.markup && m.insertions_deletions;
         let del = rc.del.filter(|_| shown);
-        let ins = rc.ins.filter(|_| shown && del.is_none());
+        let ins = rc.ins.filter(|r| shown && del.is_none() && !(m.hide_corrections && doc.screen_only(*r)));
         let author = |r: u32| authors.color(r);
         // Moved text: the Moves marks and colours (by default green, double strikethrough
         // where it was, double underline where it went).
@@ -224,14 +224,33 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             _ if plain_move => text_color(&rc.color, rc.shading.or(rc.highlight)),
             (_, Some(r)) if moved_from => m.move_from_color.unwrap_or_else(|| author(r)),
             (Some(r), _) if moved_to => m.move_to_color.unwrap_or_else(|| author(r)),
+            // An automatic correction: green in, red out, whatever Track Changes Options say.
+            (Some(r), _) if doc.screen_only(r) => super::page::CORRECTED_COLOR,
+            (None, Some(r)) if doc.screen_only(r) => super::page::REMOVED_COLOR,
             (Some(r), _) => m.insert_color.unwrap_or_else(|| author(r)),
             (None, Some(r)) => m.delete_color.unwrap_or_else(|| author(r)),
             _ => ctx.ink(&rc.color, rc.shading.or(rc.highlight)),
         };
         // The highlight or shading drawn under this run (as filled in the backgrounds pass).
         let text_bg = rc.highlight.or(rc.shading);
-        let ins_mark = ins.map(|_| if moved_to { m.move_to_mark } else { m.insert_mark });
-        let del_mark = del.map(|_| if moved_from { m.move_from_mark } else { m.delete_mark });
+        let ins_mark = ins.map(|r| {
+            if doc.screen_only(r) {
+                InsertMark::ColorOnly
+            } else if moved_to {
+                m.move_to_mark
+            } else {
+                m.insert_mark
+            }
+        });
+        let del_mark = del.map(|r| {
+            if doc.screen_only(r) {
+                DeleteMark::Strikethrough
+            } else if moved_from {
+                m.move_from_mark
+            } else {
+                m.delete_mark
+            }
+        });
         if del_mark == Some(DeleteMark::Caret) {
             // A caret where the text was, instead of the text.
             if let Some(cx) = line.cl_left(run_start).map(|c| x + c) {

@@ -195,6 +195,8 @@ named! {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MarkupOptions {
+    /// Show automatically corrected text clean, without its green and red.
+    pub hide_corrections: bool,
     pub comments: bool,
     pub ink: bool,
     pub insertions_deletions: bool,
@@ -225,6 +227,7 @@ pub struct MarkupOptions {
 impl Default for MarkupOptions {
     fn default() -> Self {
         MarkupOptions {
+            hide_corrections: false,
             comments: true,
             ink: true,
             insertions_deletions: true,
@@ -259,6 +262,6 @@ impl MarkupOptions {
 
     /// The deletions the layout leaves out with markup shown ([`crate::LayoutOptions::hide_marked`]).
     pub fn hidden_deletions(&self) -> crate::HideDeleted {
-        crate::HideDeleted { plain: self.hides_deletion(false), moved_from: self.hides_deletion(true) }
+        crate::HideDeleted { plain: self.hides_deletion(false), moved_from: self.hides_deletion(true), corrected: self.hide_corrections }
     }
 }

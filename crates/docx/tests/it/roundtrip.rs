@@ -328,6 +328,7 @@ fn tracked_style_definition_change_round_trips() {
         kind: RevisionKind::Format,
         author: "Ana".into(),
         date: "2026-10-17T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1023,6 +1024,7 @@ fn tracked_changes_round_trip() {
         kind: RevisionKind::Insert,
         author: "Alice".into(),
         date: "2026-05-01T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1030,6 +1032,7 @@ fn tracked_changes_round_trip() {
         kind: RevisionKind::Delete,
         author: "Bob".into(),
         date: "2026-05-02T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1064,6 +1067,7 @@ fn tracked_equations_round_trip() {
         kind: RevisionKind::Insert,
         author: "Alice".into(),
         date: "2026-05-01T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1071,6 +1075,7 @@ fn tracked_equations_round_trip() {
         kind: RevisionKind::Delete,
         author: "Bob".into(),
         date: "2026-05-02T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1131,6 +1136,7 @@ fn nested_omath_para_revisions_read() {
         kind: RevisionKind::Insert,
         author: "Ada".into(),
         date: "2026-05-01T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1138,6 +1144,7 @@ fn nested_omath_para_revisions_read() {
         kind: RevisionKind::Delete,
         author: "Charles".into(),
         date: "2026-05-02T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1162,6 +1169,7 @@ fn tracked_paragraph_marks_round_trip() {
         kind: RevisionKind::Insert,
         author: "Alice".into(),
         date: "2026-05-01T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1169,6 +1177,7 @@ fn tracked_paragraph_marks_round_trip() {
         kind: RevisionKind::Delete,
         author: "Bob".into(),
         date: "2026-05-02T10:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1925,7 +1934,14 @@ fn kitchen_sink() -> Document {
     let f = d.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text("Note", CharProps::default()))]);
     let c = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("Comment", CharProps::default()))]);
     d.comments.insert(3, Comment { author: "X".into(), part: c, ..Default::default() });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "A".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "A".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
     d.last_section.headers.default = Some(h);
     let mut blocks: Blocks = Vec::new();
     let mut p = para_runs(&[
@@ -3048,6 +3064,7 @@ fn style_definition_property_changes_roundtrip() {
         kind: RevisionKind::Format,
         author: "Editor".into(),
         date: "2026-11-07T00:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -3164,6 +3181,7 @@ fn style_revisions_continue_xml_id_sequence_past_body() {
         kind: RevisionKind::Insert,
         author: "Author1".into(),
         date: "2026-11-07T00:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -3171,6 +3189,7 @@ fn style_revisions_continue_xml_id_sequence_past_body() {
         kind: RevisionKind::Format,
         author: "Editor".into(),
         date: "2026-11-07T00:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });

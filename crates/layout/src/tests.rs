@@ -3424,6 +3424,7 @@ fn a_deleted_list_items_number_is_drawn_as_deleted_text() {
         kind: wordcraft_doc::RevisionKind::Delete,
         author: "Ana".into(),
         date: String::new(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -6145,6 +6146,7 @@ fn a_tracked_paragraph_mark_shows_in_its_authors_colour() {
         kind: wordcraft_doc::RevisionKind::Insert,
         author: "Ana".into(),
         date: String::new(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -6168,6 +6170,7 @@ fn a_style_definition_format_change_does_not_draw_change_bars_on_every_line() {
         kind: wordcraft_doc::RevisionKind::Format,
         author: "Editor".into(),
         date: String::new(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -20095,9 +20098,9 @@ fn a_paragraph_left_out_whole_takes_no_room() {
     assert!((three_top(&d, &fin, 2) - without).abs() < 0.01, "no blank line in the final text");
     assert!(three_top(&d, &LayoutOptions::default(), 2) > without + 1.0, "with markup it keeps its line");
     // Only moved-away text hidden: an ordinary deletion keeps its line.
-    let moves = LayoutOptions { hide_marked: HideDeleted { plain: false, moved_from: true }, ..Default::default() };
+    let moves = LayoutOptions { hide_marked: HideDeleted { moved_from: true, ..Default::default() }, ..Default::default() };
     assert!(three_top(&d, &moves, 2) > without + 1.0);
-    let plain = LayoutOptions { hide_marked: HideDeleted { plain: true, moved_from: false }, ..Default::default() };
+    let plain = LayoutOptions { hide_marked: HideDeleted { plain: true, ..Default::default() }, ..Default::default() };
     assert!((three_top(&d, &plain, 2) - without).abs() < 0.01);
 }
 

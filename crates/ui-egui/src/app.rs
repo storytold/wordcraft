@@ -57,6 +57,7 @@ impl WordApp {
         let window_ui::WindowUi {
             canvas,
             restrict,
+            correction,
             spelling_review,
             status,
             announcement,
@@ -164,6 +165,7 @@ impl WordApp {
             chooser_parents: Vec::new(),
             canvas,
             restrict,
+            correction,
             spelling_review,
             status,
             announcement,
@@ -449,6 +451,10 @@ impl WordApp {
         }
         zotero::poll(self, ctx);
         read_aloud::poll(self, ctx);
+        wordcraft_engine::cmd::review::poll(&mut self.session);
+        if self.session.corrections.under_way() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
         self.poll_open_with();

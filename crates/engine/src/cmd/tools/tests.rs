@@ -2391,7 +2391,14 @@ fn compare_mark_block_records_paragraph_mark_revisions_on_whole_block_changes() 
 fn compare_accept_resolves_a_foreign_del_on_an_inserted_paragraphs_mark() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut rev = Document::from_text("Keep start.\nNew line.\nKeep end.");
-    rev.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
+    rev.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Other".into(),
+        date: String::new(),
+        screen_only: false,
+        date_utc: None,
+        move_name: None,
+    });
     if let Some(Block::Para(p)) = rev.body.get_mut(1).map(Arc::make_mut) {
         p.mark.del = Some(0);
     }
@@ -2444,7 +2451,14 @@ fn compare_accept_resolves_a_foreign_del_on_an_inserted_paragraphs_mark() {
 fn compare_inserted_table_cell_paragraph_mark_drops_a_foreign_del() {
     use wordcraft_doc::{Revision, RevisionKind, Table};
     let mut rev = Document::from_text("Keep start.\nKeep end.");
-    rev.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
+    rev.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Other".into(),
+        date: String::new(),
+        screen_only: false,
+        date_utc: None,
+        move_name: None,
+    });
     let mut t = Table::new(1, 1, 200.0);
     if let Some(c) = t.rows.first_mut().and_then(|r| r.cells.first_mut())
         && let Some(Block::Para(p)) = c.blocks.first_mut().map(Arc::make_mut)
@@ -3879,6 +3893,7 @@ fn compare_strips_source_revisions_from_adopted_notes() {
         author: "Other".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        screen_only: false,
         date_utc: None,
     });
     rev.doc.revisions.push(wordcraft_doc::Revision {
@@ -3886,6 +3901,7 @@ fn compare_strips_source_revisions_from_adopted_notes() {
         author: "Other".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        screen_only: false,
         date_utc: None,
     });
     for part in rev.doc.parts.values_mut() {
@@ -4242,6 +4258,7 @@ fn compare_maps_revision_ranges_across_lowercase_expansions() {
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        screen_only: false,
         date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
@@ -4285,6 +4302,7 @@ fn compare_maps_revision_ranges_across_greek_final_sigma() {
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        screen_only: false,
         date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {

@@ -684,7 +684,8 @@ fn strict_report(s: &mut Session, v: &Value) -> CmdResult {
             // The page image `file.exportPng` writes: the printed page, tracked changes marked as
             // Track Changes Options mark them.
             let display = crate::io_ext::page_image_options(&opts).display;
-            crate::strict::strict_report(&s.doc, &l, &display, Some(page..=page), wordcraft_layout::StrictOutput::Png)
+            let out = super::references::output_fields(&s.doc);
+            crate::strict::strict_report(out.as_ref().unwrap_or(&s.doc), &l, &display, Some(page..=page), wordcraft_layout::StrictOutput::Png)
         }
         None => {
             let out = super::references::output_fields(&s.doc);
@@ -706,6 +707,8 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
     let scale = p::f32(v, "scale").unwrap_or(2.0).clamp(0.1, 8.0);
     let export = export_options(s, v);
     let l = s.export_layout_with(export.markup);
+    let out = super::references::output_fields(&s.doc);
+    let doc = out.as_ref().unwrap_or(&s.doc);
     let pg = l.pages.get(page).ok_or_else(|| CmdError::Params(format!("no page {}", page + 1)))?;
     // A page image is the printed page: headers and footers at full strength. Dimming them is
     // the on-screen cue while editing the body, not part of the page. Tracked changes are marked
@@ -715,12 +718,12 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("path must end in .png".into()));
     }
     if strict {
-        let report = crate::strict::strict_report(&s.doc, &l, &opts.display, Some(page..=page), wordcraft_layout::StrictOutput::Png);
+        let report = crate::strict::strict_report(doc, &l, &opts.display, Some(page..=page), wordcraft_layout::StrictOutput::Png);
         if !report.passed() {
             return Err(CmdError::Failed(report.refusal()));
         }
     }
-    let img = wordcraft_render::render_page(&s.doc, pg, scale, &opts);
+    let img = wordcraft_render::render_page(doc, pg, scale, &opts);
     let png = img.to_png();
     crate::io::write_file(path, &png).map_err(CmdError::Failed)?;
     Ok(json!({"path": path, "width": img.width, "height": img.height, "bytes": png.len()}))

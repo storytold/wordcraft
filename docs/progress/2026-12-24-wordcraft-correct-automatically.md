@@ -1,0 +1,1 @@
+- 2026-12-24 · Review › Correct Automatically corrects spelling and grammar in one go. What went in shows green and what came out red and struck through, on screen only: a saved, exported, printed or copied document has the corrections without the marks. The Correction pane turns Correct as You Type on and chooses between automatic, one by one and on demand.

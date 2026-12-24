@@ -253,14 +253,9 @@ pub fn new_revision(s: &mut Session, kind: RevisionKind) -> u32 {
     let date = now_iso();
     // Never one end of a move, nor the deletion a cut may still turn into one.
     let held = s.pending_move.as_ref().map(|m| m.rev);
-    if let Some((i, _)) = s
-        .doc
-        .revisions
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(i, r)| r.kind == kind && r.author == s.author && r.instant() == date && r.move_name.is_none() && held != Some(*i as u32))
-    {
+    if let Some((i, _)) = s.doc.revisions.iter().enumerate().rev().find(|(i, r)| {
+        r.kind == kind && r.author == s.author && r.instant() == date && r.move_name.is_none() && !r.screen_only && held != Some(*i as u32)
+    }) {
         return i as u32;
     }
     s.doc.revisions.push(made_revision(kind, s.author.clone(), date));

@@ -5,7 +5,7 @@ use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
-use wordcraft_layout::ViewMode;
+use wordcraft_layout::{HideDeleted, ViewMode};
 
 use super::{parse_pos, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -84,6 +84,7 @@ fn extend(v: &Value) -> bool {
 }
 
 fn apply(s: &mut Session, to: Pos, ext: bool) {
+    let to = beside_corrected(s, to);
     let moved = if ext { s.sel.focus != to } else { s.sel.anchor != to || s.sel.focus != to };
     if ext {
         s.sel.focus = to;
@@ -173,7 +174,7 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     let from = s.sel.focus.clone();
     // Equation entry and the grapheme step start at the same visible edge.
     let hidden = s.layout_hides_deleted(from.story);
-    let edge = logical_edge(s, &from, is_left, hidden);
+    let edge = past_corrected(s, &from, logical_edge(s, &from, is_left, hidden), is_left);
     if !ext
         && !s.math_left
         && let Some(r) = into_equation(s, &from, edge, is_left, hidden)
@@ -190,7 +191,7 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
 /// left, as in Word (#4138). Leaving it puts the caret on the far side, so the same arrow then
 /// moves on instead of going back in. A caret.left/right that itself left an equation (sent
 /// while editing one) moves on too.
-fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> Option<CmdResult> {
+fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden: HideDeleted) -> Option<CmdResult> {
     let off = if is_left { edge.checked_sub(OBJ.len_utf8())? } else { edge };
     let para = s.doc.para_at(from)?;
     if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (hidden.any() && hidden.hides(&s.doc, para.props_of_char(off).del)) {
@@ -263,7 +264,7 @@ fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl
     }
 }
 
-fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> usize {
+fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: HideDeleted) -> usize {
     if hidden.any()
         && let Some(para) = s.doc.para_at(from)
     {
@@ -272,8 +273,31 @@ fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout
     from.off
 }
 
+/// `off` on the far side of what an automatic correction took out there: that text is only shown,
+/// so the caret passes over it as one.
+pub(super) fn past_corrected(s: &Session, at: &Pos, off: usize, is_left: bool) -> usize {
+    match s.doc.para_at(at) {
+        Some(para) if super::review::correct::has_marks(&s.doc) => {
+            hidden_deletion_edge(para, off, is_left, |del| HideDeleted::CORRECTED.hides(&s.doc, del))
+        }
+        _ => off,
+    }
+}
+
+/// `to` out of the middle of what an automatic correction took out: at its end.
+fn beside_corrected(s: &Session, mut to: Pos) -> Pos {
+    if super::review::correct::has_marks(&s.doc)
+        && let Some(para) = s.doc.para_at(&to)
+        && let Some((_, range)) = run_at_byte(para, to.off)
+        && range.start < to.off
+    {
+        to.off = past_corrected(s, &to, to.off, false);
+    }
+    to
+}
+
 fn logical_step(s: &Session, from: &Pos, is_left: bool) -> Pos {
-    let edge = logical_edge(s, from, is_left, s.layout_hides_deleted(from.story));
+    let edge = past_corrected(s, from, logical_edge(s, from, is_left, s.layout_hides_deleted(from.story)), is_left);
     step_from_edge(s, from, edge, is_left)
 }
 
@@ -372,10 +396,21 @@ fn visible_word_end(para: &Paragraph, off: usize, hides: impl Fn(Option<u32>) ->
     last_end
 }
 
+/// The word before or after `off` for a deletion, without what an automatic correction took out.
+pub(super) fn kept_word_start(s: &Session, para: &Paragraph, off: usize) -> usize {
+    let kept = visible_word_start(para, off, |del| HideDeleted::CORRECTED.hides(&s.doc, del));
+    kept.filter(|_| super::review::correct::has_marks(&s.doc)).unwrap_or_else(|| para.word_start(off))
+}
+
+pub(super) fn kept_word_end(s: &Session, para: &Paragraph, off: usize) -> usize {
+    let kept = visible_word_end(para, off, |del| HideDeleted::CORRECTED.hides(&s.doc, del));
+    kept.filter(|_| super::review::correct::has_marks(&s.doc)).unwrap_or_else(|| para.word_end(off))
+}
+
 fn word_left(s: &mut Session, p: &Pos) -> Pos {
-    let hidden = s.layout_hides_deleted(p.story);
+    let hidden = HideDeleted { corrected: true, ..s.layout_hides_deleted(p.story) };
     if let Some(para) = s.doc.para_at(p) {
-        if hidden.any() {
+        if hidden.any() && para.runs.iter().any(|r| hidden.hides(&s.doc, r.props.del)) {
             if let Some(off) = visible_word_start(para, p.off, |del| hidden.hides(&s.doc, del)) {
                 return Pos { off, ..p.clone() };
             }
@@ -387,9 +422,9 @@ fn word_left(s: &mut Session, p: &Pos) -> Pos {
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
-    let hidden = s.layout_hides_deleted(p.story);
+    let hidden = HideDeleted { corrected: true, ..s.layout_hides_deleted(p.story) };
     if let Some(para) = s.doc.para_at(p) {
-        if hidden.any() {
+        if hidden.any() && para.runs.iter().any(|r| hidden.hides(&s.doc, r.props.del)) {
             if let Some(off) = visible_word_end(para, p.off, |del| hidden.hides(&s.doc, del)) {
                 return Pos { off, ..p.clone() };
             }

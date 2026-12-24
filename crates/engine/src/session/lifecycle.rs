@@ -114,6 +114,7 @@ impl Session {
             clipboard_html: String::new(),
             clipboard_rtf: String::new(),
             clip_history: Default::default(),
+            corrections: Default::default(),
             find,
             goal_x,
             page_hint,

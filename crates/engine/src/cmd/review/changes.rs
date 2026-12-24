@@ -977,6 +977,10 @@ fn rewrite_doc_revisions(doc: &mut wordcraft_doc::Document, remap: &[Option<u32>
 /// non-nested inline objects (an iterative stack allocates only for tables inside tables or groups
 /// inside groups), `BTreeSet::new()` never allocates, and `doc.revisions.clear()` runs directly
 /// without allocating `remap`/`kept` or running the rewrite pass.
+pub(super) fn drop_unused_revisions(doc: &mut wordcraft_doc::Document) {
+    retain_referenced_revisions(doc);
+}
+
 fn retain_referenced_revisions(doc: &mut wordcraft_doc::Document) {
     let old_len = doc.revisions.len();
     let mut used = std::collections::BTreeSet::new();

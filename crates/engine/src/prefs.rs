@@ -66,6 +66,10 @@ pub struct Prefs {
     /// Check spelling as you type (File › Options › Proofing). The live value is
     /// `ViewState::proofing`; this is the copy that is saved and restored (#1792).
     pub check_spelling: bool,
+    /// Correct each paragraph as Enter ends it (`review.correctAsYouType`).
+    pub correct_as_you_type: bool,
+    /// How corrections are made (`review.correctionMode`).
+    pub correction_mode: crate::cmd::review::CorrectionMode,
     /// Read Mode's Page Color. The live value is `ViewState::read_page_color`.
     #[serde(deserialize_with = "lenient_read_page_color")]
     pub read_page_color: crate::cmd::view::ReadPageColor,
@@ -100,6 +104,8 @@ impl Default for Prefs {
             marks: Default::default(),
             mark_grammar: true,
             check_spelling: true,
+            correct_as_you_type: false,
+            correction_mode: Default::default(),
             read_page_color: Default::default(),
             ignore_uppercase: true,
             ignore_numbers: true,

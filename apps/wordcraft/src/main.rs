@@ -977,6 +977,8 @@ fn main() -> eframe::Result {
             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
         }
         let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
+        // The window puts the corrections in once they are found.
+        app.session.corrections.in_background = true;
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
