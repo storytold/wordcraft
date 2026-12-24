@@ -487,8 +487,8 @@ pub struct Live {
     others: Vec<Json>,
     /// What's wrong, for the session's status (a save that failed, a copy, the session expired).
     message: Option<String>,
-    /// The person (or Nextcloud) asked for a save: the shell hears how it went.
-    save_asked: bool,
+    /// Outstanding Save requests: each `saved`/`saveFailed` shell result consumes one.
+    saves_outstanding: usize,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
@@ -535,7 +535,7 @@ impl Live {
             modified: None,
             others: Vec::new(),
             message: None,
-            save_asked: false,
+            saves_outstanding: 0,
             copied: false,
             pending: Vec::new(),
             inflight: 0,
@@ -970,7 +970,9 @@ impl Live {
                     self.engine_status(s, "online");
                 }
                 self.out.push(Action::Status(tl!("Saved to Nextcloud").to_string()));
-                self.saved(true);
+                if had_save_req {
+                    self.saved(true);
+                }
                 self.set_modified(s, modified);
                 self.saved_rev = (!server_modified && !newer && kept && (had_save_req || !s.dirty)).then(|| s.rev());
             }
@@ -1077,7 +1079,7 @@ impl Live {
         }
         if let Some(msg) = deferred_save {
             if self.send_now(&Frame::Control(msg)) {
-                self.save_asked = true;
+                self.begin_save();
                 self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
             } else {
                 self.out.push(Action::Status(tl!("Not connected: Nextcloud saves the document once the connection is back").to_string()));
@@ -1117,8 +1119,13 @@ impl Live {
         }
     }
 
+    fn begin_save(&mut self) {
+        self.saves_outstanding = self.saves_outstanding.saturating_add(1);
+    }
+
     fn saved(&mut self, success: bool) {
-        if std::mem::take(&mut self.save_asked) {
+        if self.saves_outstanding > 0 {
+            self.saves_outstanding -= 1;
             self.out.push(Action::Shell(json!({"type": "craft-live:saved", "success": success})));
         }
     }
@@ -1366,7 +1373,7 @@ impl Live {
             return;
         }
         if self.send_now(&Frame::Control(msg)) {
-            self.save_asked = true;
+            self.begin_save();
             self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
         } else {
             self.out.push(Action::Status(tl!("Not connected: Nextcloud saves the document once the connection is back").to_string()));
@@ -1379,7 +1386,7 @@ impl Live {
         match m.get("type").and_then(Json::as_str).unwrap_or("") {
             // The shell already told the server: nothing to do but show it.
             "craft-live:save" if !self.cfg.view => {
-                self.save_asked = true;
+                self.begin_save();
                 self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
             }
             "craft-live:close" => self.close(s),
