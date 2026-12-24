@@ -29,14 +29,8 @@ const MAX_URL: usize = 2048;
 /// The requirement sets WordCraft's Office.js library (`crates/office-js`) supports, with the
 /// highest version of each: an add-in whose `<Requirements>` ask for more is blocked. The
 /// library's `isSetSupported` answers from the same table (a test there keeps them equal).
-pub const API_SETS: &[(&str, (u64, u64))] = &[
-    ("WordApi", (1, 3)),
-    ("Settings", (1, 1)),
-    ("Selection", (1, 1)),
-    ("TextCoercion", (1, 1)),
-    ("DocumentEvents", (1, 1)),
-    ("AddinCommands", (1, 1)),
-];
+pub const API_SETS: &[(&str, (u64, u64))] =
+    &[("Settings", (1, 1)), ("Selection", (1, 1)), ("TextCoercion", (1, 1)), ("DocumentEvents", (1, 1)), ("AddinCommands", (1, 1))];
 
 /// The Common API methods the library implements (`<Requirements><Methods>`).
 pub const API_METHODS: &[&str] =

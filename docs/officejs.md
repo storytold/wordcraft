@@ -36,12 +36,11 @@ the version in `Cargo.lock`); the macOS package carries it in `Resources/office-
 
 ## What the API covers
 
-WordCraft reports **WordApi 1.3** (plus Settings, Selection, TextCoercion, DocumentEvents and
-AddinCommands 1.1) to `isSetSupported` and to the manifest's `<Requirements>` check, with **only
-these objects** of WordApi. That's what add-ins check before they start, and what
-the other craft apps do with their partial ExcelApi and PowerPointApi; the honest picture is the
-table below. Anything else either isn't defined (a `TypeError` in the page) or answers
-`NotImplemented`.
+WordCraft reports **Settings, Selection, TextCoercion, DocumentEvents and AddinCommands 1.1** to
+`isSetSupported` and to the manifest's `<Requirements>` check. The partial WordApi subset (listed
+below) is **not** reported as a supported requirement set, so add-ins that require WordApi are
+blocked rather than starting with missing members. Anything else either isn't defined (a
+`TypeError` in the page) or answers `NotImplemented`.
 
 | Object | Properties | Methods |
 |---|---|---|

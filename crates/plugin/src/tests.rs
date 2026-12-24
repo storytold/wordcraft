@@ -600,7 +600,7 @@ mod office {
         let p = crate::get(&id).unwrap();
         assert_eq!(p.state(), "blocked");
         let why: Vec<String> = p.blocked_by().iter().map(|b| b.message.clone()).collect();
-        assert_eq!(why, ["Needs WordApi 1.9; WordCraft supports up to 1.3", "Needs Document.goToByIdAsync, which WordCraft doesn't support"]);
+        assert_eq!(why, ["Needs WordApi 1.9, which WordCraft doesn't support", "Needs Document.goToByIdAsync, which WordCraft doesn't support"]);
         assert!(run_command(&id, "Acme.Text", serde_json::json!({}), serde_json::json!({})).unwrap_err().contains("blocked"));
         assert!(crate::unload(&id));
     }

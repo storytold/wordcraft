@@ -773,20 +773,12 @@ impl FunctionCall {
 }
 
 /// The requirement sets reported as supported, with the highest version.
-/// WordApi is answered as 1.3 although only its text, paragraph, range, font and properties
-/// objects are there (no content controls, pictures, tables or HTML/OOXML): add-ins check the set
-/// before they start, and the other craft apps report their partial ExcelApi and PowerPointApi
-/// sets the same way. What's missing is listed in docs/officejs.md. The plugin host checks Office
-/// add-ins' `<Requirements>` against the same table (`wordcraft_plugin::office::API_SETS`; a test
-/// there keeps them equal).
-pub const REQUIREMENT_SETS: &[(&str, (u32, u32))] = &[
-    ("WordApi", (1, 3)),
-    ("Settings", (1, 1)),
-    ("Selection", (1, 1)),
-    ("TextCoercion", (1, 1)),
-    ("DocumentEvents", (1, 1)),
-    ("AddinCommands", (1, 1)),
-];
+/// Only requirement sets that are fully implemented are reported: the partial WordApi subset
+/// (text, paragraph, range, font and properties; no content controls, pictures, tables or HTML)
+/// is not reported as supported. The plugin host checks Office add-ins' `<Requirements>` against
+/// the same table (`wordcraft_plugin::office::API_SETS`; a test there keeps them equal).
+pub const REQUIREMENT_SETS: &[(&str, (u32, u32))] =
+    &[("Settings", (1, 1)), ("Selection", (1, 1)), ("TextCoercion", (1, 1)), ("DocumentEvents", (1, 1)), ("AddinCommands", (1, 1))];
 
 /// The Common API methods this library implements (`<Requirements><Methods>`), as the plugin
 /// host checks them (`wordcraft_plugin::office::API_METHODS`).
@@ -1078,9 +1070,8 @@ mod tests {
         assert_eq!(load_props(&json!({"select": "a,b"})), ["a", "b"]);
         assert_eq!(load_props(&json!({"text": true, "style": false})), ["text"]);
         assert!(is_set_supported("Settings", Some("1.1")) && is_set_supported("textcoercion", None));
-        assert!(is_set_supported("WordApi", Some("1.3")) && is_set_supported("WordApi", None));
+        assert!(!is_set_supported("WordApi", Some("1.1")) && !is_set_supported("WordApi", None));
         assert!(is_set_supported("AddinCommands", Some("1.1")) && is_set_supported("DocumentEvents", None));
-        assert!(!is_set_supported("WordApi", Some("1.4")));
         assert!(!is_set_supported("Settings", Some("1.2")) && !is_set_supported("ExcelApi", Some("1.1")));
         assert_eq!(id_string(&json!(3)), Some("3".into()));
     }

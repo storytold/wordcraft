@@ -631,7 +631,11 @@ fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wo
         if part_taken(document, part) {
             return Err(DocxError::Xml(format!("{part} is taken by a kept part; the chat can't be saved")));
         } else {
-            keep_modelled_part(document, part, source.chat.to_part_bytes(), wordcraft_doc::chat::CONTENT_TYPE, wordcraft_doc::chat::RELATIONSHIP)?;
+            let bytes = source.chat.to_part_bytes();
+            if bytes.len() > wordcraft_doc::chat::MAX_PART_BYTES {
+                return Err(DocxError::Xml(format!("the chat is larger than {} MiB and can't be saved", wordcraft_doc::chat::MAX_PART_BYTES >> 20)));
+            }
+            keep_modelled_part(document, part, bytes, wordcraft_doc::chat::CONTENT_TYPE, wordcraft_doc::chat::RELATIONSHIP)?;
         }
     }
     Ok(())

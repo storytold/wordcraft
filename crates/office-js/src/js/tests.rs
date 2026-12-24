@@ -916,8 +916,8 @@ async fn settings_requirements_and_the_globals() {
     let supported = |name: &str, v: &str| call_js(&req, "isSetSupported", &[s(name), s(v)]).as_bool();
     assert_eq!(supported("Settings", "1.1"), Some(true));
     assert_eq!(supported("TextCoercion", "1.1"), Some(true));
-    assert_eq!(supported("WordApi", "1.3"), Some(true), "reported as the other craft apps report theirs");
-    assert_eq!(supported("WordApi", "1.4"), Some(false));
+    assert_eq!(supported("WordApi", "1.1"), Some(false), "partial WordApi is not reported as supported");
+    assert_eq!(supported("WordApi", "1.3"), Some(false));
     assert_eq!(supported("PowerPointApi", "1.1"), Some(false));
     // The globals can't be replaced or deleted by a later script (Microsoft's office.js, say).
     for name in ["Word", "Office", "OfficeExtension", "OfficeRuntime"] {

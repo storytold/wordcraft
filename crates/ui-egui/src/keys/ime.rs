@@ -261,7 +261,7 @@ impl ImeRollback {
         // carried it over (#6518).
         app.session.sel = self.original.clone();
         app.session.goal_x = self.goal_x;
-        app.session.end_ime_batch(false);
+        let _ = app.session.end_ime_batch(false);
         refuse_ime_request(app);
     }
 }
@@ -457,7 +457,10 @@ fn delete_surrounding_common(
         anchor: wordcraft_doc::Pos { off: anchor_off, ..cursor.clone() },
         focus: wordcraft_doc::Pos { off: focus_off, ..cursor },
     };
-    app.session.end_ime_batch(join);
+    if !app.session.end_ime_batch(join) {
+        rollback.apply(app);
+        return;
+    }
     if deleted {
         // Only the next `text.insert` at this exact selection may join the deletion; any
         // intervening ordinary command consumes and discards the promise and owns its own Undo

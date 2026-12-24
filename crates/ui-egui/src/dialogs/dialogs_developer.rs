@@ -86,6 +86,9 @@ pub struct Editor {
     /// Whether `developer.modules` succeeded; insertion would otherwise show a partial list.
     pub loaded: bool,
     pub new_module: String,
+    /// Second click on Reload confirms discarding the current module's conflicting draft.
+    #[serde(skip)]
+    pub confirm_reload: bool,
 }
 
 impl DevDialog {
@@ -760,6 +763,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             .on_hover_text(tl!("Saves the module into the document (save the document as .docm to keep it)"))
             .clicked()
         {
+            e.confirm_reload = false;
             let name = e.modules.get(e.current).map(|(n, _, _)| n.clone()).unwrap_or_else(|| "Module1".into());
             if elsewhere {
                 crossed(e);
@@ -784,6 +788,31 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                             Err(err) => e.error = Some(err),
                         }
                     }
+                }
+            }
+        }
+        ui.separator();
+        let can_reload = e.plugin.is_some() && e.error.is_some();
+        if ui
+            .add_enabled(can_reload, egui::Button::new(tl!("Reload")))
+            .on_hover_text(tl!("Discards this module's draft and reloads the provider's version"))
+            .clicked()
+        {
+            if elsewhere {
+                crossed(e);
+            } else if !e.confirm_reload {
+                e.confirm_reload = true;
+                e.error = Some(tl!("Press Reload again to discard this module's draft and load the provider's version.").to_string());
+            } else {
+                let params = e.plugin.as_deref().map_or_else(|| json!({}), |p| json!({"plugin": p}));
+                match app.session.run("developer.modules", &params) {
+                    Ok(r) => {
+                        let mut fresh = editor_of(app, None, e.plugin.as_deref());
+                        fresh.parked = std::mem::take(&mut e.parked);
+                        fresh.confirm_reload = false;
+                        *e = fresh;
+                    }
+                    Err(err) => e.error = Some(err.to_string()),
                 }
             }
         }
