@@ -951,18 +951,36 @@ fn genuine_provider_save_failed_is_not_swallowed_by_an_unrelated_local_failure()
     let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
     let a = room.open("ada", true);
     room.settle();
-    // A local failure for save 7 remains pending; a provider failure for a later save must still
-    // reach the shell as a terminal craft-live:saved result.
-    room.tabs[a].live.local_save_failures.insert(7);
-    room.tabs[a].live.begin_save();
-    room.control_all(json!({"type": "saveFailed", "message": "real provider failure"}));
-    room.settle();
     let saved_false = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == false).count();
-    assert_eq!(saved_false(&room.tabs[a]), 1, "genuine provider failure must send shell result");
+    room.tabs[a].live.local_save_failures.insert(7);
+    room.tabs[a].live.outstanding_save_ids.insert(9);
+    room.tabs[a].live.begin_save();
+    room.control_all(json!({"type": "saveFailed", "id": 9, "message": "real provider failure"}));
+    room.settle();
+    assert_eq!(saved_false(&room.tabs[a]), 1, "genuine identified failure sends shell result");
     assert!(room.tabs[a].live.local_save_failures.contains(&7), "unrelated pending local failure stays tracked");
     room.tabs[a].live.begin_save();
     room.control_all(json!({"type": "saveFailed", "id": 7, "message": "echo"}));
     room.settle();
     assert_eq!(saved_false(&room.tabs[a]), 1, "matching id echo is suppressed");
     assert!(room.tabs[a].live.local_save_failures.is_empty());
+    room.tabs[a].live.outstanding_save_ids.insert(10);
+    room.tabs[a].live.begin_save();
+    room.control_all(json!({"type": "saveFailed", "message": "late unrelated"}));
+    room.settle();
+    assert_eq!(saved_false(&room.tabs[a]), 1, "id-less failure does not settle an unrelated Save");
+    assert!(room.tabs[a].live.outstanding_save_ids.contains(&10));
+}
+
+#[test]
+fn shell_delegated_save_success_reaches_the_shell() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    room.tabs[a].events.push(Event::Shell(json!({"type": "craft-live:save"})));
+    room.settle();
+    room.control_all(json!({"type": "saved", "modified": false}));
+    room.settle();
+    let t = &room.tabs[a];
+    assert!(t.shell.iter().any(|m| m["type"] == "craft-live:saved" && m["success"] == true), "shell Save success must be terminal");
 }

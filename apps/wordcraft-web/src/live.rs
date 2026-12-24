@@ -493,6 +493,10 @@ pub struct Live {
     pending_user_saves: std::collections::HashSet<u64>,
     /// Locally reported user-save failure ids awaiting a matching provider `saveFailed` echo.
     local_save_failures: std::collections::HashSet<u64>,
+    /// Numeric save ids currently delegated to this browser and awaiting upload/settlement.
+    outstanding_save_ids: std::collections::HashSet<u64>,
+    /// Shell-initiated Save obligations that settle when craft-live reports `saved`.
+    shell_saves_waiting: usize,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
@@ -542,6 +546,8 @@ impl Live {
             saves_outstanding: 0,
             pending_user_saves: std::collections::HashSet::new(),
             local_save_failures: std::collections::HashSet::new(),
+            outstanding_save_ids: std::collections::HashSet::new(),
+            shell_saves_waiting: 0,
             copied: false,
             pending: Vec::new(),
             inflight: 0,
@@ -977,6 +983,10 @@ impl Live {
                 }
                 self.out.push(Action::Status(tl!("Saved to Nextcloud").to_string()));
                 self.set_modified(s, modified);
+                if self.shell_saves_waiting > 0 {
+                    self.shell_saves_waiting -= 1;
+                    self.saved(true);
+                }
                 self.saved_rev = (!server_modified && !newer && kept && (had_save_req || !s.dirty)).then(|| s.rev());
             }
             "saveFailed" => {
@@ -984,10 +994,14 @@ impl Live {
                 self.out.push(Action::Status(msg.clone()));
                 self.message = Some(msg);
                 self.engine_status(s, "online");
-                let echoed = v.get("id").and_then(Json::as_u64).is_some_and(|id| self.local_save_failures.remove(&id));
+                let id = v.get("id").and_then(Json::as_u64);
+                let echoed = id.is_some_and(|id| self.local_save_failures.remove(&id));
                 if !echoed {
-                    // No matching local failure id: this is a genuine provider Save failure.
-                    self.saved(false);
+                    // Only settle a Save this browser actually delegated with this numeric id;
+                    // an id-less or stale provider failure must not consume a newer outstanding Save.
+                    if id.is_some_and(|id| self.outstanding_save_ids.remove(&id)) {
+                        self.saved(false);
+                    }
                 }
             }
             "modified" => match v.get("modified").and_then(Json::as_bool) {
@@ -1297,6 +1311,7 @@ impl Live {
         }
         if user_save {
             self.pending_user_saves.insert(id);
+            self.outstanding_save_ids.insert(id);
         }
         self.save_rev = Some(s.rev());
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
@@ -1332,6 +1347,7 @@ impl Live {
                     .to_string();
                 self.save_result(p.save, &why);
                 if self.pending_user_saves.remove(&p.save) {
+                    self.outstanding_save_ids.remove(&p.save);
                     self.local_save_failures.insert(p.save);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
@@ -1360,6 +1376,9 @@ impl Live {
     fn uploaded(&mut self, save: u64, r: Result<(u16, String), String>) {
         self.inflight = self.inflight.saturating_sub(1);
         let user_save = self.pending_user_saves.remove(&save);
+        if user_save {
+            self.outstanding_save_ids.remove(&save);
+        }
         match r {
             Ok((200, body)) => {
                 let v: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
@@ -1428,6 +1447,7 @@ impl Live {
         match m.get("type").and_then(Json::as_str).unwrap_or("") {
             // The shell already told the server: nothing to do but show it.
             "craft-live:save" if !self.cfg.view => {
+                self.shell_saves_waiting += 1;
                 self.begin_save();
                 self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
             }
