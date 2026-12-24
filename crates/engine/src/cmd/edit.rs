@@ -2,7 +2,8 @@
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Path, Pos, StoryRef};
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::{CharProps, Document, Paragraph, Path, Pos, Run, StoryRef};
 
 use super::{find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -529,6 +530,8 @@ pub(crate) struct Found {
     pub a: Pos,
     pub b: Pos,
     pub rep: Option<String>,
+    /// The groups in `rep`: where the text of each starts there, and which bytes of the match it is.
+    pub groups: Vec<(usize, std::ops::Range<usize>)>,
     /// With smart quotes on, the match already is its replacement with the quotes curled the
     /// same kind (a curly apostrophe a typed `'` found): Replace leaves it and doesn't count it.
     pub keep: bool,
@@ -751,12 +754,16 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 }
                 .filter(|c| *c != find_pattern::SECT_MARK);
                 let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
+                let mut groups = Vec::new();
                 let rep = pieces.as_ref().map(|pc| {
                     let captured = |range| {
                         if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
                     };
                     let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
-                    find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
+                    let (rep, starts) = find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes);
+                    let in_match = |(at, n)| caps.get_group(n).map(|g| (at, g.start - m.start()..g.end - m.start()));
+                    groups.extend(starts.into_iter().filter_map(in_match));
+                    rep
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
@@ -769,7 +776,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     }
                     last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                 }
-                out.push(Found { a, b, rep, keep });
+                out.push(Found { a, b, rep, groups, keep });
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
                     return Ok(out);
                 }
@@ -923,7 +930,9 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     let mut replaced = 0;
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
+        let formatting = group_formatting(&s.doc, &f);
         super::paste_text(s, &f.rep.unwrap_or_default())?;
+        format_groups(s, s.sel.focus.clone(), formatting)?;
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -939,6 +948,95 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     };
     s.find.restore_results(navigation);
     Ok(json!({"replaced": replaced, "remaining": search(s, story)?.len(), "selected": selected}))
+}
+
+/// What the replacement of `f` is made of, paragraph by paragraph: stretches of text, each with its
+/// length in the document and, if a group brings it, the formatting it has in the match. A content
+/// control's placeholder text comes without: outside its control it would still look like a
+/// placeholder. Empty when there is no group.
+fn group_formatting(doc: &Document, f: &Found) -> Vec<Vec<(usize, Option<CharProps>)>> {
+    let Found { a, b, rep, groups, .. } = f;
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let with = rep.as_deref().unwrap_or_default();
+    // The runs from the match's start on, each with its end counted from there. A paragraph mark
+    // is one byte, as in the search.
+    let mut runs = Vec::new();
+    let mut end = 0;
+    for i in a.path.last()..=b.path.last() {
+        let Some(p) = doc.para(a.story, &a.path.with_last(i)) else { return Vec::new() };
+        let from = if i == a.path.last() { a.off } else { 0 };
+        for (r, props) in p.run_ranges().filter(|(r, _)| r.end > from) {
+            end += r.end - r.start.max(from);
+            runs.push((end, Some(props).filter(|c| !super::controls::is_placeholder(doc, c))));
+        }
+        end += 1;
+        runs.push((end, None));
+    }
+    let (mut paras, mut para) = (Vec::new(), Vec::new());
+    // The way it goes in: a break starts a paragraph, and an object's character stays behind.
+    let mut add = |text: &str, own: Option<&CharProps>| {
+        for (k, part) in text.split(['\r', '\u{2029}']).enumerate() {
+            if k > 0 {
+                paras.push(std::mem::take(&mut para));
+            }
+            para.push((part.len() - part.matches(OBJ).count() * OBJ.len_utf8(), own.cloned()));
+        }
+    };
+    let mut done = 0;
+    for (start, group) in groups {
+        add(&with[done..*start], None);
+        done = *start;
+        let mut at = group.start;
+        for (end, own) in &runs[runs.partition_point(|(end, _)| *end <= at)..] {
+            if at == group.end {
+                break;
+            }
+            let len = group.end.min(*end) - at;
+            add(&with[done..done + len], *own);
+            done += len;
+            at += len;
+        }
+    }
+    add(&with[done..], None);
+    paras.push(para);
+    paras
+}
+
+/// Give a replacement that went in and ends at `at` the formatting that its groups bring along
+/// ([`group_formatting`]). With Track Changes on it stays new text: one insertion, and no change
+/// of formatting.
+fn format_groups(s: &mut Session, mut at: Pos, paras: Vec<Vec<(usize, Option<CharProps>)>>) -> Result<(), CmdError> {
+    let tracked = s.doc.settings.track_changes;
+    for (k, para) in paras.into_iter().rev().enumerate() {
+        if k > 0 {
+            // A break split the paragraph here: the text before it ends the previous one.
+            at.path = at.path.with_last(at.path.last().saturating_sub(1));
+            at.off = s.doc.para_at(&at).map_or(0, Paragraph::len);
+        }
+        let len: usize = para.iter().map(|(len, _)| len).sum();
+        let p = s.doc.para_mut(at.story, &at.path)?;
+        // It went in with one formatting, so one run holds it. That run is cut once, however many
+        // a group brings. If it ever isn't in one run, it stays as it went in: runs that don't add
+        // up to the one they replace would shift the formatting of all text behind them.
+        let ends_in = p.run_ranges().map(|(r, _)| r).enumerate().find(|(_, r)| at.off <= r.end);
+        let Some((i, held)) = ends_in.filter(|(_, r)| r.start + len <= at.off) else { continue };
+        let new = p.runs[i].props.clone();
+        let (before, after) = (at.off - len - held.start, held.end - at.off);
+        let runs = [(before, None)].into_iter().chain(para).chain([(after, None)]).map(|(len, own)| {
+            let props = match own {
+                Some(own) if tracked => CharProps { ins: new.ins, fmt_change: None, ..own },
+                Some(own) => own,
+                None => new.clone(),
+            };
+            Run { len, props }
+        });
+        p.runs.splice(i..=i, runs);
+        p.normalize();
+        p.touch();
+    }
+    Ok(())
 }
 
 /// The stories Replace All covers, as in Word: the main text, then the headers, footers,
@@ -1028,12 +1126,15 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
 
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
-    for Found { a, b, rep, .. } in results.into_iter().rev() {
+    for f in results.into_iter().rev() {
+        let formatting = group_formatting(&s.doc, &f);
+        let Found { a, b, rep, .. } = f;
         let with = rep.unwrap_or_default();
         if s.doc.settings.track_changes {
             // Same path as a single replace, so the change is a reviewable revision.
             s.sel = Selection { anchor: a, focus: b };
             super::paste_text(s, &with)?;
+            format_groups(s, s.sel.focus.clone(), formatting)?;
             continue;
         }
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
@@ -1047,6 +1148,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
+        format_groups(s, at, formatting)?;
     }
     Ok(())
 }
@@ -1194,6 +1296,22 @@ mod replace_all_tests {
         assert_eq!(result["replaced"], 2);
         assert_eq!(s.doc.plain_text(StoryRef::Body), "it’s don’t");
         assert_eq!(s.doc.plain_text(StoryRef::Part(header)), "can’t");
+    }
+
+    /// A replacement goes in as one run today. Should that change, its groups go without their
+    /// formatting, and nothing else in the paragraph gets another one.
+    #[test]
+    fn a_replacement_that_is_not_in_one_run_stays_as_it_went_in() {
+        let (bold, italic) = (CharProps { bold: Some(true), ..Default::default() }, CharProps { italic: Some(true), ..Default::default() });
+        let mut s = Session::new(Document::from_text("one two end"));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(4, 7, &|c| *c = bold.clone()).unwrap();
+        let before = s.doc.body.clone();
+        // All in the bold run, then in part before it, and longer than all text up to there.
+        for (len, changes) in [(3, true), (4, false), (8, false)] {
+            format_groups(&mut s, Pos::body(0, 7), vec![vec![(len, Some(italic.clone()))]]).unwrap();
+            assert_eq!(s.doc.body != before, changes, "{len}");
+            s.doc.body = before.clone();
+        }
     }
 
     #[test]
