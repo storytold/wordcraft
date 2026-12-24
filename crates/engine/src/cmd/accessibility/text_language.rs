@@ -1,43 +1,51 @@
 //! `textLanguage` tip: a paragraph whose words clearly don't match its proofing language, so a
-//! screen reader would read it with the wrong voice and pronunciation (WCAG 3.1.2, Language of
-//! Parts). Only whole paragraphs with one English, Spanish, French, German or Portuguese
-//! proofing language are checked, by [`super::function_words`]. The tip names the paragraph's
-//! proofing language, never a guess at the right one: related languages can look alike.
+//! screen reader that switches voices by language, and proofing, would treat it as the wrong
+//! language (WCAG 3.1.2, Language of Parts). Only whole paragraphs with one English, Spanish,
+//! French, German or Portuguese proofing language are checked, by [`super::function_words`]. The
+//! tip names the paragraph's proofing language, never a guess at the right one: related
+//! languages can look alike.
 //!
 //! Skipped, so the text checked is the text read and the language is the one set on it:
-//! - a paragraph whose text runs have no language, a malformed or unsupported one, or more than
-//!   one primary language (`en-US` and `en-GB` are both English);
+//! - a paragraph whose text runs have no language, one that isn't a well-formed tag
+//!   ([`primary`]), one the check doesn't know, or more than one primary language (`en-US` and
+//!   `en-GB` are both English);
 //! - fields (their result is generated text), hyperlinks (addresses and link titles), hidden and
 //!   no-proof text, tracked insertions and deletions (what is read depends on whether they're
-//!   accepted), symbol fonts (their letters stand for other characters), right-to-left and
-//!   complex-script runs (their language is the complex-script one), ruby and opaque objects
-//!   (part of their text isn't in the paragraph);
-//! - paragraphs in the Bibliography style or one based on it: entries keep titles in their own
-//!   language;
-//! - cells of a table whose table style sets a language (the conditional cell formatting isn't
-//!   resolved here);
-//! - paragraphs over [`MAX_TEXT_BYTES`] or [`MAX_RUNS`], and those with fewer letter runs than
-//!   the check needs, before any formatting is resolved.
+//!   accepted), right-to-left and complex-script runs (their language is the complex-script
+//!   one): on any run, spaces included, since a hidden or deleted space joins two words;
+//! - symbol fonts (their letters stand for other characters), on runs with letters;
+//! - ruby and opaque objects (part of their text isn't in the paragraph);
+//! - paragraphs in the Bibliography style or one based on it, by id or name: entries keep titles
+//!   in their own language;
+//! - paragraphs over [`MAX_TEXT_BYTES`] or [`MAX_RUNS`], and those with fewer words than the
+//!   check needs, before any formatting is resolved.
 //!
-//! Pictures, shapes, note references and bookmark, comment and content-control marks are read
-//! as spaces. Headings and captions are checked like any paragraph; they are rarely long enough.
-
-use std::borrow::Cow;
+//! In a table, the table style's text formatting counts like the paragraph's own (see
+//! [`Checker::table_layers`]). Its conditional parts (first row, bands…) aren't matched to the
+//! cell, so each is tried: the paragraph is checked only when every part leaves it readable and
+//! in the same language. A language or hidden text set on any part, even one the cell doesn't
+//! use, or on an enclosing table, skips it.
+//!
+//! A space or object tagged with another language doesn't make a paragraph mixed: it has no
+//! sound and no spelling, and editing often leaves stray tags on spaces. Pictures, shapes, note
+//! references and bookmark, comment and content-control marks separate words like spaces.
+//! Headings and captions are checked like any paragraph; they are rarely long enough.
+//!
+//! Tips are added after every other finding, so they only fill room the report has left.
 
 use serde_json::json;
 use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::styles::TablePart;
-use wordcraft_doc::{Paragraph, Path, Pos, StoryRef};
+use wordcraft_doc::{CharProps, Paragraph, Path, Pos, StoryRef};
 
-use super::Checker;
-use super::function_words::{MIN_WORDS, other_language};
+use super::function_words::{MIN_WORDS, in_word, other_language};
+use super::{Checker, MAX_ISSUES};
 
-/// Longer paragraphs aren't checked (about 1,300 words), so one huge paragraph costs little.
+/// Longer paragraphs (in stored UTF-8 bytes, about 1,300 words) aren't checked, so one huge
+/// paragraph costs little.
 const MAX_TEXT_BYTES: usize = 8 * 1024;
 /// Paragraphs split into more formatting runs than this aren't checked.
 const MAX_RUNS: usize = 256;
-/// Most `textLanguage` tips in one report, so they can't crowd out the other findings.
-pub(super) const MAX_TIPS: usize = 20;
 
 /// The languages the check knows, by primary subtag.
 fn language_name(primary: &str) -> Option<&'static str> {
@@ -51,33 +59,80 @@ fn language_name(primary: &str) -> Option<&'static str> {
     })
 }
 
-/// The primary language subtag of a well-formed tag, lower case.
+/// The primary language subtag, lower case, of a well-formed BCP 47 language tag (RFC 5646
+/// §2.1: language, then optional extended language, script, region, variants, extensions and
+/// private use, each in its place). Not checked against the subtag registry. `_` separates like
+/// `-`.
 fn primary(tag: &str) -> Option<String> {
     let tag = wordcraft_proof::lang::normalize_tag(tag)?;
-    let first = tag.split('-').next()?;
-    first.chars().all(|c| c.is_ascii_alphabetic()).then(|| first.to_ascii_lowercase())
+    let mut parts = tag.split('-').peekable();
+    let language = parts.next()?;
+    if !(2..=8).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let alpha = |p: &str| p.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    // Extended languages, then script, region and variants, in that order.
+    let mut extlangs = 0;
+    while language.len() <= 3 && extlangs < 3 && parts.peek().is_some_and(|p| p.len() == 3 && alpha(p)) {
+        parts.next();
+        extlangs += 1;
+    }
+    if parts.peek().is_some_and(|p| p.len() == 4 && alpha(p)) {
+        parts.next();
+    }
+    if parts.peek().is_some_and(|p| (p.len() == 2 && alpha(p)) || (p.len() == 3 && digits(p))) {
+        parts.next();
+    }
+    while parts.peek().is_some_and(|p| p.len() >= 5 || (p.len() == 4 && p.as_bytes()[0].is_ascii_digit())) {
+        parts.next();
+    }
+    // Extensions and private use: a singleton, then at least one subtag (2–8 characters after
+    // an extension's singleton, 1–8 after `x`).
+    while let Some(singleton) = parts.next() {
+        if singleton.len() != 1 {
+            return None;
+        }
+        let min = if singleton == "x" { 1 } else { 2 };
+        let mut any = false;
+        while parts.peek().is_some_and(|p| p.len() >= min && (singleton == "x" || p.len() > 1)) {
+            parts.next();
+            any = true;
+        }
+        if !any {
+            return None;
+        }
+    }
+    Some(language.to_ascii_lowercase())
 }
 
-/// Letter runs in `text`, an upper bound on the words the detector counts; stops at `enough`.
+/// Words in `text` (letters, with any combining accents), an upper bound on the words the
+/// detector counts; stops at `enough`.
 fn letter_runs(text: &str, enough: usize) -> usize {
     let mut runs = 0;
-    let mut in_word = false;
+    let mut in_run = false;
     for c in text.chars() {
-        let letter = c.is_alphabetic();
-        if letter && !in_word {
+        let starts = c.is_alphabetic() && !in_run;
+        in_run = if in_run { in_word(c) } else { c.is_alphabetic() };
+        if starts {
             runs += 1;
             if runs >= enough {
                 return runs;
             }
         }
-        in_word = letter;
     }
     runs
 }
 
+/// Character formatting that makes a run's text not the text read, or not proofed as tagged.
+fn unreadable(c: &wordcraft_doc::resolve::ResolvedChar) -> bool {
+    c.hidden || c.no_proof || c.rtl || c.cs
+}
+
 impl Checker<'_> {
     pub(super) fn text_language(&mut self, story: StoryRef, path: &Path, p: &Paragraph) {
-        if self.language_tips >= MAX_TIPS || p.text.len() > MAX_TEXT_BYTES || p.runs.len() > MAX_RUNS {
+        // More tips than the report can hold are never shown.
+        if self.language.len() >= MAX_ISSUES || p.text.len() > MAX_TEXT_BYTES || p.runs.len() > MAX_RUNS {
             return;
         }
         if letter_runs(&p.text, MIN_WORDS) < MIN_WORDS {
@@ -85,19 +140,24 @@ impl Checker<'_> {
         }
         let Some(primary) = self.paragraph_language(story, path, p) else { return };
         let Some(name) = language_name(&primary) else { return };
-        let text = if p.text.contains(OBJ) { Cow::Owned(p.text.replace(OBJ, " ")) } else { Cow::Borrowed(p.text.as_str()) };
-        if other_language(&text, &primary).is_none() {
+        if other_language(&p.text, &primary).is_none() {
             return;
         }
-        self.language_tips += 1;
         let anchor = Pos::new(story, path.clone(), 0);
         let focus = Pos::new(story, path.clone(), p.text.len());
-        self.push(json!({
+        self.language.push(json!({
             "kind": "tip", "rule": "textLanguage",
             "issue": format!("This paragraph may be in a different language from its proofing language ({name})"),
             "where": path.0, "pos": anchor, "select": {"anchor": anchor, "focus": focus},
-            "fix": "Check the text, then set its language in Review › Language",
+            "fix": "Check this text in Review › Language and change its proofing language if needed",
         }));
+    }
+
+    /// Add the `textLanguage` tips after every other finding.
+    pub(super) fn language_tips(&mut self) {
+        for tip in std::mem::take(&mut self.language) {
+            self.push(tip);
+        }
     }
 
     /// The one primary proofing language of every text run of `p`, or `None` when the paragraph
@@ -122,48 +182,69 @@ impl Checker<'_> {
         {
             return None;
         }
-        if self.table_style_sets_language(story, path) {
-            return None;
-        }
+        let layers = self.table_layers(story, path);
         let mut language: Option<String> = None;
         for (range, props) in p.run_ranges() {
             let text = p.text.get(range)?;
-            if text.chars().all(|c| c.is_whitespace() || c == OBJ) {
-                continue;
-            }
-            if props.link.is_some() || props.ins.is_some() || props.del.is_some() || props.sym_font.is_some() {
+            if props.link.is_some() || props.ins.is_some() || props.del.is_some() {
                 return None;
             }
-            let rc = doc.styles.resolve_char(style, props);
-            if rc.hidden || rc.no_proof || rc.rtl || rc.cs || wordcraft_doc::symbol_fonts::is_symbol_font(&rc.font) {
+            let words = !text.chars().all(|c| c.is_whitespace() || c == OBJ);
+            if words && props.sym_font.is_some() {
                 return None;
             }
-            let run = primary(rc.lang.as_deref()?)?;
-            match &language {
-                Some(l) if *l != run => return None,
-                Some(_) => {}
-                None => language = Some(run),
+            for layer in &layers {
+                let rc = doc.styles.resolve_char_in(style, layer.as_ref(), props);
+                if unreadable(&rc) {
+                    return None;
+                }
+                if !words {
+                    continue;
+                }
+                if wordcraft_doc::symbol_fonts::is_symbol_font(&rc.font) {
+                    return None;
+                }
+                let run = primary(rc.lang.as_deref()?)?;
+                match &language {
+                    Some(l) if *l != run => return None,
+                    Some(_) => {}
+                    None => language = Some(run),
+                }
             }
         }
         language
     }
 
-    /// Whether `path` is in a table (or a table in a table) whose style gives text a language.
-    fn table_style_sets_language(&self, story: StoryRef, path: &Path) -> bool {
+    /// The table style text formatting `path` may have: `[None]` outside a table; in one, the
+    /// whole table's formatting, and that with each conditional part over it, for its table and
+    /// every enclosing one.
+    fn table_layers(&self, story: StoryRef, path: &Path) -> Vec<Option<CharProps>> {
+        let mut layers = Vec::new();
         let mut at = path.clone();
         while let Some((tp, _, _)) = at.cell() {
-            let style = self.doc.table(story, &tp).and_then(|t| t.props.style.as_deref()).and_then(|id| self.doc.styles.table_style(id));
-            if style.is_some_and(|st| {
-                TablePart::ALL.iter().any(|&part| {
-                    let chr = st.part(part).chr;
-                    chr.lang.is_some() || chr.lang_bidi.is_some() || chr.lang_ea.is_some()
-                })
-            }) {
-                return true;
+            if let Some(st) = self.doc.table(story, &tp).and_then(|t| t.props.style.as_deref()).and_then(|id| self.doc.styles.table_style(id)) {
+                let whole = st.part(TablePart::WholeTable).chr;
+                for part in TablePart::ALL {
+                    let mut chr = whole.clone();
+                    if part != TablePart::WholeTable {
+                        let own = st.part(part).chr;
+                        if own == CharProps::default() {
+                            continue;
+                        }
+                        chr.overlay(&own);
+                    }
+                    let layer = Some(chr);
+                    if !layers.contains(&layer) {
+                        layers.push(layer);
+                    }
+                }
             }
             at = tp;
         }
-        false
+        if layers.is_empty() {
+            layers.push(None);
+        }
+        layers
     }
 }
 

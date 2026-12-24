@@ -97,10 +97,11 @@ const WORDS: [&str; N] = [
     "et est in non ad cum quod qui quae quam sed ut ex de a ab per se sunt esse erat enim autem nec neque aut si \
      etiam iam sic hic haec hoc ille illa illud is ea id eius eorum suis suum sua nam tamen ita atque ac vel \
      inter sub post ante pro sine quoque ubi dum nisi quia ergo igitur apud contra omnes omnia eo eum eam",
-    // gsw (guard): Swiss and Alemannic German spellings that standard German does not use
+    // gsw (guard): common Swiss and Alemannic German words, both their own spellings and words
+    // shared with standard German
     "isch gsi vo dr d s e es hät het hend händ nöd nid ned nit mer mir si sind z uf üs öis öppis au no wo \
      chönd cha chasch wänn wenn wie aber und oder mit im em de dä die das en ere ä i ischt sy gsy vom zum \
-     zwüsche ufem uf vor nach über bi bim",
+     zwüsche ufem vor nach über bi bim",
 ];
 
 /// Fewest words (letter runs outside code-like chunks) the check answers for.
@@ -160,11 +161,13 @@ pub(super) fn other_language(text: &str, tag: &str) -> Option<&'static str> {
         let mut rest = chunk;
         while let Some(start) = rest.find(char::is_alphabetic) {
             rest = &rest[start..];
-            let end = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+            let end = rest.find(|c: char| !in_word(c)).unwrap_or(rest.len());
             let (word, after) = rest.split_at(end);
             // Elision: a word followed by an apostrophe and a letter keeps the apostrophe (l', qu').
             let elided = after.strip_prefix(['\'', '\u{2019}']).is_some_and(|tail| tail.starts_with(char::is_alphabetic));
-            let mut key = word.to_lowercase();
+            // Combining accents stay in the word but not in its key, so a word written with them
+            // reads like its unaccented form (no Unicode normalization here).
+            let mut key: String = word.chars().filter(|&c| !is_combining_mark(c)).flat_map(char::to_lowercase).collect();
             if elided {
                 key.push('\'');
             }
@@ -241,6 +244,17 @@ pub(super) fn other_language(text: &str, tag: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// A letter, or a combining accent after one: part of a word.
+pub(super) fn in_word(c: char) -> bool {
+    c.is_alphabetic() || is_combining_mark(c)
+}
+
+/// The combining diacritical mark blocks (accents written after their letter, U+0301 and so on).
+/// Marks of other scripts are mostly letters to `char::is_alphabetic` already.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
 }
 
 /// Bibliography entries: titles there are in their own language but are not running text.

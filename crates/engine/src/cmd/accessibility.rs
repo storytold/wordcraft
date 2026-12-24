@@ -26,10 +26,11 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()], language_tips: 0 };
+    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()], language: Vec::new() };
     c.document_language();
     c.run();
     c.visual_headings();
+    c.language_tips();
     let mut issues: Vec<Value> = c.issues.into_iter().flatten().collect();
     issues.truncate(MAX_ISSUES);
     issues
@@ -39,8 +40,8 @@ struct Checker<'a> {
     doc: &'a Document,
     /// Findings by severity: errors, warnings, tips.
     issues: [Vec<Value>; 3],
-    /// `textLanguage` tips so far (at most `text_language::MAX_TIPS`).
-    language_tips: usize,
+    /// `textLanguage` tips, held back until every other finding is in.
+    language: Vec<Value>,
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {

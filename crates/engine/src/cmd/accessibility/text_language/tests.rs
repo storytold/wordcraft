@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::InlineObject;
+use wordcraft_doc::styles::{PartFormat, Style, StyleKind, StyleSheet, TablePart};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind, Path, StoryRef, para_block};
 
 use crate::Session;
 
-/// The example in #10039.
+/// The example in #10039, reused from the issue.
 const ISSUE: &str = "Esta es la guía del curso para los estudiantes de la primera semana. El trabajo que se entrega no es de la clase anterior, y las lecturas son para el lunes.";
 // Prose written for these tests.
 const SPANISH: &str = "Los vecinos del barrio se reunieron en la plaza para hablar de las obras de la calle, que llevan meses sin terminar y que no dejan pasar a los coches por la mañana.";
@@ -16,6 +17,8 @@ const FRENCH: &str = "Les habitants du quartier se sont réunis sur la place pou
 const GERMAN: &str = "Die Nachbarn haben sich auf dem Platz getroffen, um über die Arbeiten an der Straße zu sprechen, die schon seit Monaten dauern und die Autos am Morgen nicht durchlassen.";
 const PORTUGUESE: &str = "Os moradores do bairro não gostaram das obras na rua, porque elas já duram muitos meses e os carros não conseguem passar com a mesma facilidade de antes.";
 const CATALAN: &str = "Els veïns del barri es van reunir a la plaça per parlar de les obres del carrer, que fa mesos que duren i que no deixen passar els cotxes al matí.";
+/// Sixteen Spanish words, the fewest the check answers for; without "hoy", fifteen.
+const SIXTEEN: &str = "La casa de los abuelos está en el centro del pueblo y es muy bonita hoy.";
 
 fn tips(doc: &Document) -> Vec<Value> {
     super::super::check(doc).into_iter().filter(|i| i["rule"] == "textLanguage").collect()
@@ -46,28 +49,67 @@ fn runs(parts: &[(&str, CharProps)]) -> Paragraph {
     p
 }
 
+/// `doc` with no language in its defaults or styles.
+fn without_languages(mut doc: Document) -> Document {
+    let styles = Arc::make_mut(&mut doc.styles);
+    styles.default_chr.lang = None;
+    for s in &mut styles.styles {
+        s.chr.lang = None;
+    }
+    doc
+}
+
+/// `text` with its accented letters written as a letter and a combining accent (the canonical
+/// decomposition, for the letters in this file's prose).
+fn decomposed(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let (base, mark) = match c {
+            'á' => ('a', '\u{301}'),
+            'é' => ('e', '\u{301}'),
+            'í' => ('i', '\u{301}'),
+            'ó' => ('o', '\u{301}'),
+            'ú' => ('u', '\u{301}'),
+            'à' => ('a', '\u{300}'),
+            'ê' => ('e', '\u{302}'),
+            'ã' => ('a', '\u{303}'),
+            'ñ' => ('n', '\u{303}'),
+            'ü' => ('u', '\u{308}'),
+            'ï' => ('i', '\u{308}'),
+            'ç' => ('c', '\u{327}'),
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        out.push(base);
+        out.push(mark);
+    }
+    out
+}
+
 #[test]
 fn the_issue_example_gets_a_tip_per_paragraph_that_selects_it() {
     let mut doc = Document::from_text(&[ISSUE; 4].join("\n"));
     doc.core.title = "Guía del curso".into();
     let mut s = Session::new(doc);
+    let before = s.doc.clone();
     let report = s.run("file.accessibility", &json!({})).unwrap();
+    assert_eq!(s.doc, before, "checking changes nothing");
     assert_eq!(report["ok"], false);
-    let found: Vec<&Value> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "textLanguage").collect();
-    assert_eq!(found.len(), 4, "{report}");
+    let found = report["issues"].as_array().unwrap();
+    assert_eq!(found.len(), 4, "only the four tips: {report}");
     for (i, tip) in found.iter().enumerate() {
-        assert_eq!(tip["kind"], "tip");
+        assert_eq!((tip["kind"].as_str(), tip["rule"].as_str()), (Some("tip"), Some("textLanguage")));
         let issue = tip["issue"].as_str().unwrap();
         assert!(issue.contains("English") && !issue.contains("Spanish"), "names the proofing language, never a guess: {issue}");
         assert!(tip["fix"].as_str().unwrap().contains("Review › Language"));
         assert!(tip.get("action").is_none(), "no one-click fix");
         assert_eq!(tip["pos"], json!({"story": "body", "path": [i], "off": 0}));
         assert_eq!(tip["select"]["anchor"], tip["pos"]);
-        // A byte offset: the text has accented letters, so it's past the character count.
         assert_eq!(tip["select"]["focus"], json!({"story": "body", "path": [i], "off": ISSUE.len()}));
-        assert!(ISSUE.len() > ISSUE.chars().count());
         s.run("select.range", &tip["select"]).unwrap();
-        assert_eq!(s.selected_text(), ISSUE);
+        assert_eq!(s.selected_text(), ISSUE, "the byte offsets select the whole accented paragraph");
     }
 
     let spanish = one(ISSUE, lang("es-ES"));
@@ -95,12 +137,9 @@ fn regional_variants_count_as_one_language_even_inside_a_word() {
     let (a, b) = ENGLISH.split_at(30);
     assert!(tips(&doc_of(vec![runs(&[(a, lang("en-US")), (b, lang("en-GB"))])])).is_empty());
     // The same split under two Spanish variants is one Spanish paragraph, and English text in it is found.
-    let p = runs(&[(a, lang("es-ES")), (b, lang("es-MX"))]);
-    let doc = doc_of(vec![p]);
-    let found = tips(&doc);
+    let found = tips(&doc_of(vec![runs(&[(a, lang("es-ES")), (b, lang("es-MX"))])]));
     assert_eq!(found.len(), 1);
     assert!(found[0]["issue"].as_str().unwrap().contains("Spanish"));
-    assert_eq!(found[0]["select"]["focus"]["off"], ENGLISH.len());
 }
 
 #[test]
@@ -109,50 +148,76 @@ fn the_language_comes_from_styles_and_defaults_with_direct_formatting_last() {
     let mut doc = one(ENGLISH, CharProps::default());
     Arc::make_mut(&mut doc.styles).default_chr.lang = Some("es-ES".into());
     assert_eq!(tips(&doc).len(), 1, "English under a Spanish document default");
-    assert!(tips(&one(SPANISH, CharProps::default())).len() == 1, "Spanish under the US English default");
 
-    // The Normal style's language beats the document default.
+    // A paragraph style's language beats the document default.
     let mut doc = one(SPANISH, CharProps::default());
     let styles = Arc::make_mut(&mut doc.styles);
     styles.styles.iter_mut().find(|s| s.id == "Normal").unwrap().chr.lang = Some("es-ES".into());
     assert!(tips(&doc).is_empty(), "Spanish text under a Spanish Normal style");
 
-    // Direct formatting beats the style.
-    doc.body = vec![para_block(Paragraph::with_text(SPANISH, lang("en-US")))];
-    assert_eq!(tips(&doc).len(), 1, "Spanish text with English set on it directly");
+    // A character style beats the paragraph style, and direct formatting beats both.
+    Arc::make_mut(&mut doc.styles).styles.push(Style {
+        id: "Quoted".into(),
+        name: "Quoted".into(),
+        kind: StyleKind::Character,
+        chr: lang("en-US"),
+        ..Default::default()
+    });
+    let quoted = CharProps { style: Some("Quoted".into()), ..Default::default() };
+    doc.body = vec![para_block(Paragraph::with_text(SPANISH, quoted.clone()))];
+    assert_eq!(tips(&doc).len(), 1, "Spanish text in an English character style");
+    doc.body = vec![para_block(Paragraph::with_text(SPANISH, CharProps { lang: Some("es-ES".into()), ..quoted }))];
+    assert!(tips(&doc).is_empty(), "Spanish set directly over the English character style");
 }
 
 #[test]
 fn missing_mixed_malformed_and_unsupported_languages_are_skipped() {
-    // No language anywhere.
-    let mut doc = one(SPANISH, CharProps::default());
-    let styles = Arc::make_mut(&mut doc.styles);
-    styles.default_chr.lang = None;
-    for s in &mut styles.styles {
-        s.chr.lang = None;
-    }
-    assert!(tips(&doc).is_empty(), "no language set");
-    doc.body = vec![para_block(Paragraph::with_text(SPANISH, lang("en-US")))];
-    assert_eq!(tips(&doc).len(), 1, "the editing language is never a fallback, but a set one counts");
+    let bare = without_languages(one(SPANISH, CharProps::default()));
+    assert!(tips(&bare).is_empty(), "no language set");
+    let mut set = bare.clone();
+    set.body = vec![para_block(Paragraph::with_text(SPANISH, lang("en-US")))];
+    assert_eq!(tips(&set).len(), 1, "the editing language is never a fallback, but a set one counts");
 
-    // Two primary languages in one paragraph.
+    // Two languages, neither the text's, in either order (a reader of only the first or the last
+    // run would report), and a run with no language at all.
     let (a, b) = SPANISH.split_at(60);
-    assert!(tips(&doc_of(vec![runs(&[(a, lang("en-US")), (b, lang("es-ES"))])])).is_empty(), "mixed");
-    assert_eq!(tips(&doc_of(vec![runs(&[(a, lang("en-US")), (b, lang("en-GB"))])])).len(), 1, "one language, two regions");
-
-    for tag in ["it-IT", "ca-ES", "x-none", "en-", "e", "", "en US"] {
-        assert!(tips(&one(SPANISH, lang(tag))).is_empty(), "{tag:?}");
+    let mut mixed = Vec::new();
+    for (first, second) in
+        [(lang("en-US"), lang("de-DE")), (lang("de-DE"), lang("en-US")), (lang("en-US"), CharProps::default()), (CharProps::default(), lang("en-US"))]
+    {
+        let mut doc = bare.clone();
+        doc.body = vec![para_block(runs(&[(a, first.clone()), (b, second.clone())]))];
+        if !tips(&doc).is_empty() {
+            mixed.push(format!("{:?}+{:?}", first.lang, second.lang));
+        }
     }
-    assert_eq!(tips(&one(SPANISH, lang("EN_us"))).len(), 1, "a well-formed tag in another case and separator");
+    assert!(mixed.is_empty(), "mixed or partly missing languages reported: {mixed:?}");
+
+    let mut wrong = Vec::new();
+    for tag in ["it-IT", "ca-ES", "x-none", "en-", "e", "", "en US", "en-x", "en-1", "en-US-GB", "en-Latn-Cyrl"] {
+        if !tips(&one(SPANISH, lang(tag))).is_empty() {
+            wrong.push(format!("tip under {tag:?}"));
+        }
+    }
+    for tag in ["EN_us", "en-Latn-US", "en-001", "de-CH-1996", "en-US-x-local"] {
+        if tips(&one(SPANISH, lang(tag))).len() != 1 {
+            wrong.push(format!("no tip under {tag:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]
-fn text_the_check_cannot_judge_is_skipped() {
-    let (a, rest) = SPANISH.split_at(20);
-    let (b, c) = rest.split_at(10);
-    let with_middle =
-        |middle: CharProps| doc_of(vec![runs(&[(a, lang("en-US")), (b, CharProps { lang: Some("en-US".into()), ..middle }), (c, lang("en-US"))])]);
-    assert_eq!(tips(&with_middle(CharProps::default())).len(), 1, "the plain paragraph has a tip");
+fn text_the_check_cannot_judge_is_skipped_even_on_a_space() {
+    // Spanish text tagged English in four runs: words, `middle` words, the space after them, words.
+    let space_at = SPANISH.find(" en ").unwrap();
+    let (x, y) = SPANISH.split_at(space_at);
+    let with = |middle: CharProps, space: CharProps| {
+        let en = |p: CharProps| CharProps { lang: p.lang.clone().or(Some("en-US".into())), ..p };
+        doc_of(vec![runs(&[(&x[..20], lang("en-US")), (&x[20..], en(middle)), (" ", en(space)), (&y[1..], lang("en-US"))])])
+    };
+    assert_eq!(tips(&with(CharProps::default(), CharProps::default())).len(), 1, "the plain paragraph has a tip");
+    assert_eq!(tips(&with(CharProps::default(), lang("fr-FR"))).len(), 1, "a space tagged French is no second language");
 
     let cases: [(&str, CharProps); 9] = [
         ("hyperlink", CharProps { link: Some("https://example.org".into()), ..Default::default() }),
@@ -165,14 +230,45 @@ fn text_the_check_cannot_judge_is_skipped() {
         ("right to left", CharProps { rtl: Some(true), ..Default::default() }),
         ("complex script", CharProps { cs: Some(true), ..Default::default() }),
     ];
-    let mut tipped: Vec<&str> = cases.into_iter().filter(|(_, props)| !tips(&with_middle(props.clone())).is_empty()).map(|(what, _)| what).collect();
+    let mut tipped: Vec<String> = Vec::new();
+    for (what, props) in &cases {
+        if !tips(&with(props.clone(), CharProps::default())).is_empty() {
+            tipped.push(what.to_string());
+        }
+        // A space in a symbol font changes no word; the rest change what is read.
+        if !what.starts_with("symbol") && !tips(&with(CharProps::default(), props.clone())).is_empty() {
+            tipped.push(format!("{what} on a space"));
+        }
+    }
 
-    // A field: its result is generated text.
-    let mut doc = one(SPANISH, lang("en-US"));
+    // Objects whose text isn't the paragraph's: fields (simple, or begin and end marks around a
+    // result) and ruby.
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
-    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(20, field, &lang("en-US")).unwrap();
-    if !tips(&doc).is_empty() {
-        tipped.push("field");
+    let start = InlineObject::FieldStart { instr: "REF x".into(), locked: false, dirty: false };
+    let ruby = InlineObject::Ruby {
+        base: "casa".into(),
+        ruby: "ca-sa".into(),
+        align: Default::default(),
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: String::new(),
+        props: Box::default(),
+    };
+    let objects: [(&str, Vec<(usize, InlineObject)>); 4] = [
+        ("field", vec![(20, field)]),
+        ("field begin", vec![(20, start.clone())]),
+        ("field end", vec![(20, InlineObject::FieldEnd)]),
+        ("ruby", vec![(20, ruby)]),
+    ];
+    for (what, objects) in objects {
+        let mut doc = one(SPANISH, lang("en-US"));
+        for (off, obj) in objects {
+            doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(off, obj, &lang("en-US")).unwrap();
+        }
+        if !tips(&doc).is_empty() {
+            tipped.push(what.into());
+        }
     }
     assert!(tipped.is_empty(), "tips on text that should be skipped: {tipped:?}");
 }
@@ -182,24 +278,21 @@ fn bibliography_paragraphs_are_skipped_through_the_style_chain() {
     let mut doc = one(SPANISH, lang("en-US"));
     let styles = Arc::make_mut(&mut doc.styles);
     let normal = styles.styles.iter().find(|s| s.id == "Normal").unwrap().clone();
-    let bibliography = wordcraft_doc::styles::Style {
-        id: "Bibliography".into(),
-        name: "Bibliography".into(),
-        based_on: Some("Normal".into()),
+    let style = |id: &str, name: &str, based_on: &str| Style {
+        id: id.into(),
+        name: name.into(),
+        based_on: Some(based_on.into()),
         builtin: false,
         ..normal.clone()
     };
-    let own = wordcraft_doc::styles::Style {
-        id: "Sources".into(),
-        name: "Sources".into(),
-        based_on: Some("Bibliography".into()),
-        builtin: false,
-        ..normal.clone()
-    };
-    let other =
-        wordcraft_doc::styles::Style { id: "Notes2".into(), name: "Notes2".into(), based_on: Some("Normal".into()), builtin: false, ..normal };
-    styles.styles.extend([bibliography, own, other]);
-    for (style, expected) in [("Bibliography", 0), ("Sources", 0), ("Notes2", 1)] {
+    // The built-in id, a style named Bibliography under another id, one based on that, a control.
+    styles.styles.extend([
+        style("Bibliography", "Bibliography", "Normal"),
+        style("Refs1", "bibliography", "Normal"),
+        style("Sources", "Sources", "Refs1"),
+        style("Notes2", "Notes2", "Normal"),
+    ]);
+    for (style, expected) in [("Bibliography", 0), ("Refs1", 0), ("Sources", 0), ("Notes2", 1)] {
         let mut p = Paragraph::with_text(SPANISH, lang("en-US"));
         p.props.style = Some(style.into());
         doc.body = vec![para_block(p)];
@@ -207,22 +300,96 @@ fn bibliography_paragraphs_are_skipped_through_the_style_chain() {
     }
 }
 
-#[test]
-fn table_cells_are_checked_unless_their_table_style_sets_a_language() {
+type Setup = Box<dyn Fn(&mut StyleSheet)>;
+
+/// A document whose second block is a table in style `style` (or a table in such a table, when
+/// `nested`) with `text` in its cell, styles changed by `setup`, and that cell's path.
+fn in_table(style: Option<&str>, nested: bool, text: &str, setup: &dyn Fn(&mut StyleSheet)) -> (Document, Path) {
     let mut doc = one("Before the table.", CharProps::default());
     let mut table = Table::new(1, 1, 200.0);
-    table.props.style = Some("TableGrid".into());
+    table.props.style = style.map(str::to_string);
+    let content = vec![para_block(Paragraph::with_text(text, CharProps::default()))];
+    let cell = if nested {
+        let mut inner = Table::new(1, 1, 100.0);
+        inner.rows[0].cells[0].blocks = content;
+        table.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner))];
+        Path(vec![1, 0, 0, 0, 0, 0, 0])
+    } else {
+        table.rows[0].cells[0].blocks = content;
+        Path(vec![1, 0, 0, 0])
+    };
     doc.body.push(Arc::new(Block::Table(table)));
-    let cell = Path(vec![1, 0, 0, 0]);
-    let p = doc.para_mut(StoryRef::Body, &cell).unwrap();
-    p.insert_text(0, SPANISH, &CharProps::default()).unwrap();
-    let found = tips(&doc);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0]["pos"]["path"], json!([1, 0, 0, 0]));
+    setup(Arc::make_mut(&mut doc.styles));
+    (doc, cell)
+}
 
-    let styles = Arc::make_mut(&mut doc.styles);
-    styles.styles.iter_mut().find(|s| s.id == "TableGrid").unwrap().chr.lang = Some("es-ES".into());
-    assert!(tips(&doc).is_empty(), "the table style's language isn't resolved here");
+fn set_part(styles: &mut StyleSheet, id: &str, part: TablePart, chr: CharProps) {
+    let st = styles.styles.iter_mut().find(|s| s.id == id).unwrap();
+    st.set_table_part(part, PartFormat { chr, ..Default::default() });
+}
+
+#[test]
+fn table_style_formatting_counts_like_formatting_on_the_text() {
+    let (doc, cell) = in_table(Some("TableGrid"), false, SPANISH, &|_| {});
+    let found = tips(&doc);
+    assert_eq!(found.len(), 1, "a plain cell is checked");
+    assert_eq!(found[0]["pos"]["path"], json!(cell.0));
+    let (doc, cell) = in_table(Some("TableGrid"), true, SPANISH, &|_| {});
+    assert_eq!(tips(&doc).first().map(|t| t["pos"]["path"].clone()), Some(json!(cell.0)), "a plain nested cell is checked");
+
+    let hidden = || CharProps { hidden: Some(true), ..Default::default() };
+    let part = |p: TablePart, chr: CharProps| -> Setup { Box::new(move |s| set_part(s, "TableGrid", p, chr.clone())) };
+    let cases: Vec<(&str, &str, bool, Setup)> = vec![
+        ("whole table hidden", "TableGrid", false, part(TablePart::WholeTable, hidden())),
+        ("first row hidden", "TableGrid", false, part(TablePart::FirstRow, hidden())),
+        ("no proofing", "TableGrid", false, part(TablePart::WholeTable, CharProps { no_proof: Some(true), ..Default::default() })),
+        ("right to left in a band", "TableGrid", false, part(TablePart::Band1Horz, CharProps { rtl: Some(true), ..Default::default() })),
+        ("complex script", "TableGrid", false, part(TablePart::WholeTable, CharProps { cs: Some(true), ..Default::default() })),
+        ("symbol font", "TableGrid", false, part(TablePart::WholeTable, CharProps { font: Some("Symbol".into()), ..Default::default() })),
+        (
+            "first column hidden in the base style",
+            "MyGrid",
+            false,
+            Box::new(move |s: &mut StyleSheet| {
+                let base = s.styles.iter().find(|st| st.id == "TableGrid").unwrap().clone();
+                s.styles.push(Style {
+                    id: "MyGrid".into(),
+                    name: "My Grid".into(),
+                    based_on: Some("TableGrid".into()),
+                    builtin: false,
+                    table: None,
+                    chr: CharProps::default(),
+                    ..base
+                });
+                set_part(s, "TableGrid", TablePart::FirstCol, hidden());
+            }),
+        ),
+        ("enclosing table hidden", "TableGrid", true, part(TablePart::WholeTable, hidden())),
+        ("a part's own language", "TableGrid", false, part(TablePart::FirstRow, lang("fr-FR"))),
+    ];
+    let mut tipped = Vec::new();
+    for (what, style, nested, setup) in &cases {
+        let (doc, _) = in_table(Some(style), *nested, SPANISH, setup.as_ref());
+        if !tips(&doc).is_empty() {
+            tipped.push(*what);
+        }
+    }
+    assert!(tipped.is_empty(), "table style formatting ignored: {tipped:?}");
+
+    // With no other language set, the whole table's is the text's.
+    let spanish_table = |s: &mut StyleSheet| {
+        set_part(s, "TableGrid", TablePart::WholeTable, lang("es-ES"));
+        for st in &mut s.styles {
+            st.chr.lang = st.chr.lang.take().filter(|_| st.kind == StyleKind::Table);
+        }
+        s.default_chr.lang = None;
+    };
+    let (doc, _) = in_table(Some("TableGrid"), false, ENGLISH, &spanish_table);
+    let found = tips(&doc);
+    assert_eq!(found.len(), 1, "English in a Spanish table");
+    assert!(found[0]["issue"].as_str().unwrap().contains("Spanish"));
+    let (doc, _) = in_table(Some("TableGrid"), false, SPANISH, &spanish_table);
+    assert!(tips(&doc).is_empty(), "Spanish in a Spanish table");
 }
 
 #[test]
@@ -235,79 +402,139 @@ fn headers_and_notes_get_tips_at_their_own_positions() {
 
     let report = s.run("file.accessibility", &json!({})).unwrap();
     let found: Vec<&Value> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "textLanguage").collect();
-    let stories: Vec<&Value> = found.iter().map(|t| &t["pos"]["story"]).collect();
     assert_eq!(found.len(), 2, "{found:?}");
-    assert!(stories.contains(&&json!(StoryRef::Part(header))) && stories.contains(&&json!(StoryRef::Part(note))), "{stories:?}");
-    assert!(!stories.contains(&&json!("body")), "the body paragraph, with its note mark, is English");
+    let mut seen = Vec::new();
     for tip in found {
         s.run("select.range", &tip["select"]).unwrap();
         let text = s.selected_text();
-        assert!(text.trim() == FRENCH || text.trim().ends_with(GERMAN), "{text:?}");
+        let story = tip["pos"]["story"].clone();
+        if story == json!(StoryRef::Part(header)) {
+            assert_eq!(text, FRENCH);
+        } else {
+            assert_eq!(story, json!(StoryRef::Part(note)), "the English body paragraph, with its note mark, has no tip");
+            // The note's own mark and a space come before its text.
+            assert!(text.ends_with(GERMAN) && text.len() <= GERMAN.len() + 4, "{text:?}");
+        }
+        seen.push(story);
     }
+    assert_ne!(seen[0], seen[1]);
 }
 
 #[test]
-fn a_note_mark_or_drawing_in_the_paragraph_reads_as_a_space() {
-    let mut s = Session::new(one(SPANISH, CharProps::default()));
-    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 20}})).unwrap();
-    s.run("references.footnote", &json!({"text": "Nota."})).unwrap();
-    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 50}})).unwrap();
-    s.run("insert.shape", &json!({"kind": "ellipse"})).unwrap();
-    let body = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
-    assert_eq!(body.objects.len(), 2);
-    let found = tips(&s.doc);
-    assert!(found.iter().any(|t| t["pos"]["story"] == "body"), "{found:?}");
-}
-
-#[test]
-fn near_misses_short_and_other_scripts_stay_quiet() {
-    let quiet = [
-        // English about Spanish words, and English around a short Spanish saying.
-        "In Spanish, the word for the is el before a masculine noun and la before a feminine one, so a learner who writes la problema has picked the wrong article for that word.",
-        "\"Más vale tarde que nunca,\" my neighbour said when the bus finally arrived, and the rest of us laughed because we had been standing in the cold for almost an hour.",
-        // Names with Spanish particles, a Spanish bibliography entry, and code with a Spanish
-        // comment: each would get a tip without its own rule (capitals, citation marks, code).
-        "María de los Santos, José del Río, Ana de la Peña, Luis de las Heras, Carmen de la Vega, Pablo del Monte, Rosa de los Ángeles y Juan de la Cruz.",
-        "Pérez, Juan (2019). La historia de los pueblos del norte y de las ciudades que se fundaron en la costa durante el siglo pasado. Madrid: Editorial del Sur.",
-        "let total = datos.len(); if total > 0 { enviar(datos); } // Aquí se guardan los datos de los clientes que no tienen una cuenta en el sistema y que se dan de alta por la tarde",
-        // Catalan: close to Spanish, which the check doesn't name.
-        CATALAN,
-        // Fifteen Spanish words.
-        "La casa de los abuelos está en el centro del pueblo y es muy bonita.",
-        // Other scripts.
-        "Οι κάτοικοι της γειτονιάς συναντήθηκαν στην πλατεία για να μιλήσουν για τα έργα στον δρόμο που κρατούν μήνες και δεν αφήνουν τα αυτοκίνητα να περάσουν.",
-        "Жители района собрались на площади, чтобы поговорить о ремонте улицы, который длится уже несколько месяцев и мешает машинам проезжать по утрам.",
-        "",
-    ];
-    let mut tipped: Vec<String> =
-        quiet.iter().filter(|text| !tips(&one(text, lang("en-US"))).is_empty()).map(|t| t.chars().take(30).collect()).collect();
-    for tag in ["es-ES", "pt-PT"] {
-        if !tips(&one(CATALAN, lang(tag))).is_empty() {
-            tipped.push(format!("Catalan tagged {tag}"));
+fn note_marks_and_drawings_in_the_paragraph_separate_words() {
+    // At the fewest words, with a note mark and a drawing in place of two spaces: still 16 words.
+    let mut s = Session::new(one(SIXTEEN, CharProps::default()));
+    for word in ["pueblo", "casa"] {
+        let at = SIXTEEN.find(word).unwrap() - 1;
+        s.run("select.range", &json!({"anchor": {"story": "body", "path": [0], "off": at}, "focus": {"story": "body", "path": [0], "off": at + 1}}))
+            .unwrap();
+        s.run("text.delete", &json!({})).unwrap();
+        if word == "pueblo" {
+            s.run("references.footnote", &json!({"text": "Nota."})).unwrap();
+        } else {
+            s.run("insert.shape", &json!({"kind": "ellipse"})).unwrap();
         }
     }
-    assert!(tipped.is_empty(), "{tipped:?}");
-    assert!(tips(&Document::from_text("")).is_empty(), "an empty document");
+    let body = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(body.objects.len(), 2);
+    assert!(!body.text.contains(" pueblo") && !body.text.contains(" casa"), "{:?}", body.text);
+    let found: Vec<Value> = tips(&s.doc).into_iter().filter(|t| t["pos"]["story"] == "body").collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["select"]["focus"]["off"], body.text.len());
 }
 
 #[test]
-fn tips_are_capped_and_long_paragraphs_skipped_before_other_findings_are_lost() {
-    let doc = doc_of((0..super::MAX_TIPS + 5).map(|_| Paragraph::with_text(SPANISH, CharProps::default())).collect());
-    let mut untitled = doc.clone();
-    untitled.core.title.clear();
-    let all = super::super::check(&untitled);
-    let mut wrong = Vec::new();
-    if all.iter().filter(|i| i["rule"] == "textLanguage").count() != super::MAX_TIPS {
-        wrong.push("tip count");
+fn combining_accents_are_part_of_their_word() {
+    // Fifteen words are too few however the accents are written; sixteen are enough.
+    let fifteen = SIXTEEN.replace(" hoy", "");
+    for (text, expected) in [(fifteen.as_str(), 0), (SIXTEEN, 1)] {
+        let text = text.replace("bonita", "pequeña");
+        assert_eq!(tips(&one(&text, CharProps::default())).len(), expected, "{text}");
+        assert_eq!(tips(&one(&decomposed(&text), CharProps::default())).len(), expected, "{text}, combining accents");
     }
-    assert!(all.iter().any(|i| i["rule"] == "docTitle"), "other tips still reported");
+    for (text, tag) in [(SPANISH, "en-US"), (FRENCH, "de-DE"), (PORTUGUESE, "es-ES"), (GERMAN, "fr-FR"), (CATALAN, "en-US")] {
+        assert_eq!(tips(&one(&decomposed(text), lang(tag))).len(), tips(&one(text, lang(tag))).len(), "{text}");
+    }
+}
 
-    // A paragraph just inside the size limit is checked; one just over it isn't.
-    let sentence = format!("{SPANISH} ");
-    let fits = super::MAX_TEXT_BYTES / sentence.len();
-    assert_eq!(tips(&one(&sentence.repeat(fits), CharProps::default())).len(), 1);
-    if !tips(&one(&sentence.repeat(fits + 1), CharProps::default())).is_empty() {
-        wrong.push("text size");
+#[test]
+fn near_misses_stay_quiet_and_their_twins_do_not() {
+    // Each pair: text one of the check's rules keeps quiet, then the same text without what
+    // triggers that rule.
+    let pairs = [
+        // Capitals: names with Spanish particles.
+        (
+            "María de los Santos, José del Río, Ana de la Peña, Luis de las Heras, Carmen de la Vega, Pablo del Monte, Rosa de los Ángeles y Juan de la Cruz.",
+            "maría de los santos, josé del río, ana de la peña, luis de las heras, carmen de la vega, pablo del monte, rosa de los ángeles y juan de la cruz.",
+        ),
+        // A citation's year.
+        (
+            "Pérez, Juan (2019). La historia de los pueblos del norte y de las ciudades que se fundaron en la costa durante el siglo pasado. Madrid: Editorial del Sur.",
+            "Pérez, Juan. La historia de los pueblos del norte y de las ciudades que se fundaron en la costa durante el siglo pasado. Madrid: Editorial del Sur.",
+        ),
+        // Code around a Spanish comment.
+        (
+            "let total = datos.len(); if total > 0 { enviar(datos); } // Aquí se guardan los datos de los clientes que no tienen una cuenta en el sistema y que se dan de alta por la tarde",
+            "Aquí se guardan los datos de los clientes que no tienen una cuenta en el sistema y que se dan de alta por la tarde.",
+        ),
+        // English about Spanish words, against English that only names a few.
+        (
+            "In Spanish, the word for the is el before a masculine noun and la before a feminine one, so a learner who writes la problema has picked the wrong article for that word.",
+            "En español, la palabra para el artículo es el antes de un nombre masculino y la antes de uno femenino, así que quien escribe la problema se ha equivocado de artículo.",
+        ),
+        // Catalan, close to Spanish: no answer, while Spanish is found.
+        (CATALAN, SPANISH),
+    ];
+    let mut wrong = Vec::new();
+    for (quiet, twin) in pairs {
+        if !tips(&one(quiet, lang("en-US"))).is_empty() {
+            wrong.push(format!("tip: {}", quiet.chars().take(30).collect::<String>()));
+        }
+        if tips(&one(twin, lang("en-US"))).is_empty() {
+            wrong.push(format!("no tip: {}", twin.chars().take(30).collect::<String>()));
+        }
+    }
+    for tag in ["es-ES", "pt-PT"] {
+        if !tips(&one(CATALAN, lang(tag))).is_empty() {
+            wrong.push(format!("Catalan tagged {tag}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn language_tips_never_displace_other_findings_and_have_no_cap_of_their_own() {
+    let doc = doc_of((0..40).map(|_| Paragraph::with_text(SPANISH, CharProps::default())).collect());
+    assert_eq!(tips(&doc).len(), 40);
+
+    // 21 Spanish paragraphs, then 480 runs of three empty paragraphs, and no title: 502 tips in
+    // all, two more than the report holds. The other tips all stay; language tips fill the rest.
+    let mut paras: Vec<Paragraph> = (0..21).map(|_| Paragraph::with_text(SPANISH, CharProps::default())).collect();
+    for _ in 0..480 {
+        paras.extend((0..3).map(|_| Paragraph::new()));
+        paras.push(Paragraph::with_text("a", CharProps::default()));
+    }
+    let mut doc = doc_of(paras);
+    doc.core.title.clear();
+    let all = super::super::check(&doc);
+    let count = |rule: &str| all.iter().filter(|i| i["rule"] == rule).count();
+    assert_eq!(all.len(), super::super::MAX_ISSUES);
+    assert_eq!((count("docTitle"), count("blankParagraphs")), (1, 480), "other findings kept");
+    assert_eq!(count("textLanguage"), all.len() - 481, "language tips fill the rest");
+}
+
+#[test]
+fn long_paragraphs_are_skipped_at_the_exact_limits() {
+    // Exactly the byte limit is checked; one byte more isn't.
+    let mut text = format!("{SPANISH} ").repeat(super::MAX_TEXT_BYTES / (SPANISH.len() + 1));
+    text.push_str(&" ".repeat(super::MAX_TEXT_BYTES - text.len()));
+    let mut wrong = Vec::new();
+    if tips(&one(&text, CharProps::default())).len() != 1 {
+        wrong.push("at the byte limit");
+    }
+    text.push(' ');
+    if !tips(&one(&text, CharProps::default())).is_empty() {
+        wrong.push("over the byte limit");
     }
 
     // Likewise the number of formatting runs.
@@ -320,18 +547,11 @@ fn tips_are_capped_and_long_paragraphs_skipped_before_other_findings_are_lost() 
         }
         doc_of(vec![p])
     };
-    assert_eq!(tips(&split(super::MAX_RUNS)).len(), 1);
+    if tips(&split(super::MAX_RUNS)).len() != 1 {
+        wrong.push("at the run limit");
+    }
     if !tips(&split(super::MAX_RUNS + 1)).is_empty() {
-        wrong.push("run count");
+        wrong.push("over the run limit");
     }
     assert!(wrong.is_empty(), "limits not applied: {wrong:?}");
-}
-
-#[test]
-fn checking_leaves_the_document_unchanged() {
-    let mut s = Session::new(doc_of(vec![Paragraph::with_text(ISSUE, CharProps::default()), Paragraph::with_text(ENGLISH, lang("es-ES"))]));
-    let before = s.doc.clone();
-    let report = s.run("file.accessibility", &json!({})).unwrap();
-    assert_eq!(report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "textLanguage").count(), 2);
-    assert_eq!(s.doc, before);
 }
