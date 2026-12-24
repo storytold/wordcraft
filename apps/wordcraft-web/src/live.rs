@@ -847,8 +847,16 @@ impl Live {
     /// out again at once (the socket that refused it is closing).
     /// Control messages (`hello`, `bye`, …) belong to the connection that refused them: dropped.
     fn requeue(&mut self, frame: Vec<u8>) {
-        if matches!(Frame::decode(&frame), Some(Frame::Control(_)) | None) {
-            return;
+        match Frame::decode(&frame) {
+            Some(Frame::Control(msg)) => {
+                if msg.get("type").and_then(Json::as_str) == Some("saveNow") {
+                    self.saved(false);
+                    self.out.push(Action::Status(tl!("The Save did not reach Nextcloud: try again when the connection is back").to_string()));
+                }
+                return;
+            }
+            None => return,
+            _ => {}
         }
         self.queue_frame(frame);
     }
