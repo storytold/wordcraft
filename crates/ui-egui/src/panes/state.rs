@@ -192,6 +192,12 @@ pub(super) fn pane_state(app: &WordApp, pane: Pane, rtl: bool) -> PaneState {
     state
 }
 
+/// The width `pane` is docked at; `None` while it floats.
+pub(crate) fn docked_width(app: &WordApp, pane: Pane) -> Option<f32> {
+    let state = pane_state(app, pane, crate::i18n::current().rtl());
+    if state.place == PanePlace::Floating { None } else { state.size }
+}
+
 /// The Styles pane's place and size, from `view.stylesPaneDock` and the UI preferences (#1756).
 fn styles_state(app: &WordApp, rtl: bool) -> PaneState {
     let dock = match app.session.view.styles_pane_dock {

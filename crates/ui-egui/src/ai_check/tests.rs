@@ -251,3 +251,48 @@ fn a_server_that_is_gone_brings_up_find() {
     h.run_steps(4);
     assert!(!h.state().ai_check.setup);
 }
+
+/// The pane scrolls to its last card at any width, and no farther (the measure is the pane's, not the window's).
+#[test]
+fn the_pane_scrolls_to_its_last_card() {
+    let text: Vec<String> = (0..16).map(|n| format!("{n} {}", "The clerk went to the window and opened. ".repeat(4))).collect();
+    let mut app = app(&text.join("\n"));
+    let fixes: Vec<Value> = (0..16)
+        .map(|n| json!({"p": n, "quote": format!("{n} The clerk went"), "fix": format!("{n} A clerk had gone"), "kind": "Grammar", "why": format!("It reads better this way than {}", "it did ".repeat(n + 1))}))
+        .collect();
+    app.ai_check.open = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(6);
+    // The cards come while the pane is open. Their reasons differ in length, so some wrap at any width.
+    start(h.state_mut(), Scope::Document, Box::new(Canned(Ok(Some(json!({"fixes": fixes}).to_string()))))).unwrap();
+    settle(h.state_mut());
+    assert_eq!(h.state().ai_check.cards.len(), 16);
+    h.run_steps(6);
+    for width in [None, Some(260.0), Some(460.0)] {
+        if width.is_some() {
+            h.state_mut().ui.pane_places.entry("aiChecker".into()).or_default().width = width;
+            h.run_steps(6);
+        }
+        for _ in 0..60 {
+            h.event(egui::Event::PointerMoved(egui::pos2(1300.0, 600.0)));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::default(),
+                source: egui::MouseWheelSource::Unknown,
+            });
+            h.run_steps(1);
+        }
+        h.run_steps(10);
+        let last = h.query_all_by_label("Ignore").map(|button| button.rect().bottom()).fold(0.0, f32::max);
+        assert!(last > 700.0 && last < 880.0, "at {width:?} the last card's buttons end at {last} of 900");
+    }
+}

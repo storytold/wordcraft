@@ -35,10 +35,10 @@ use inspector::inspector;
 use nav::nav;
 pub(crate) use nav::results_match;
 use side::{clipboard, styles};
-pub(crate) use state::float_rect;
 #[cfg(test)]
 use state::pane_state;
 pub use state::{SavedDock, SavedPane, open};
+pub(crate) use state::{docked_width, float_rect};
 pub(crate) use state::{lenient_order, lenient_places};
 
 /// The task panes, in their default order: each edge's first pane is outermost.

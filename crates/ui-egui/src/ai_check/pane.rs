@@ -46,6 +46,7 @@ enum Pressed {
 }
 
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
+    measure_at_own_width(app, ui);
     let mut check = None;
     let mut stop = false;
     let mut options = false;
@@ -168,6 +169,20 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     };
     if let Err(e) = done {
         app.ai_check.say(e, true);
+    }
+}
+
+/// The pane area measures a docked pane at the width of the window, not of the pane. Text that wraps in the pane would
+/// count as one line there, and the scroll would end before the last cards.
+fn measure_at_own_width(app: &WordApp, ui: &mut Ui) {
+    if !ui.is_sizing_pass() {
+        return;
+    }
+    if let Some(docked) = crate::panes::docked_width(app, crate::panes::Pane::AiChecker) {
+        let tokens = std::sync::Arc::clone(&Env::of(ui).tokens);
+        // Beside the scroll bar, which is there whenever the measure matters.
+        let bar = tokens.size.handle.sm;
+        ui.set_max_width((docked - 2.0 * tokens.space.pad.regular - bar).min(ui.available_width()).max(0.0));
     }
 }
 
