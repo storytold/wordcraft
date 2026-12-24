@@ -7,17 +7,16 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
     let a = s.sel.ordered().0;
-    // A collapsed caret applies to the paragraph under it, including an empty paragraph where a
-    // user may be starting a list. Skip blanks only when the command has a paragraph selection.
-    let skip_blank = s.prefs.skip_blank_list_paragraphs && (!s.sel.is_collapsed() || s.cell_range().is_some());
-    // Toggle: if every selected nonblank paragraph already has this kind of list, remove it.
     let selected = crate::cmd::selected_paths(s);
-    let current: Vec<Option<NumRef>> = selected
+    // Blanks are skipped only beside text: a caret in an empty paragraph starts a list there, and
+    // empty table cells selected on their own (a column for row numbers) are numbered.
+    let is_blank = |path: &wordcraft_doc::Path| s.doc.para(a.story, path).is_some_and(|x| x.is_empty());
+    let skip_blank = s.prefs.skip_blank_list_paragraphs && !selected.iter().all(is_blank);
+    let (blank_paths, list_paths): (Vec<_>, Vec<_>) = selected.iter().partition(|path| skip_blank && is_blank(path));
+    // Toggle: if every paragraph the list applies to already has this kind of list, remove it.
+    let current: Vec<Option<NumRef>> = list_paths
         .iter()
-        .filter_map(|path| {
-            let para = s.doc.para(a.story, path)?;
-            (!skip_blank || !para.is_empty()).then(|| s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0))
-        })
+        .map(|p| s.doc.para(a.story, p).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0))
         .collect();
     let same_kind = |n: &NumRef| {
         let want = wordcraft_doc::numbering::levels_for(kind);
@@ -54,36 +53,11 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
         });
     }
     // Continue the list of the previous paragraph if it has the same kind; else a new list.
-    let blank_paths: Vec<_> = if skip_blank {
-        selected.iter().filter(|path| s.doc.para(a.story, path).is_some_and(|para| para.is_empty())).cloned().collect()
-    } else {
-        Vec::new()
-    };
-    let list_paths: Vec<_> =
-        selected.iter().filter(|path| !skip_blank || s.doc.para(a.story, path).is_some_and(|para| !para.is_empty())).cloned().collect();
-    if list_paths.is_empty() {
-        for path in &blank_paths {
-            let para = s.doc.para_mut(a.story, path)?;
-            para.props.numbering = Some(NumRef { num: 0, level: 0 });
-            para.touch();
-        }
-        return sel_result(s);
-    }
-    let previous_paths = s.doc.para_paths(a.story);
-    let previous = previous_paths.binary_search(&a.path).ok().and_then(|index| index.checked_sub(1));
-    let prev_num = previous.and_then(|index| {
-        previous_paths[..=index]
-            .iter()
-            .rev()
-            .find_map(|path| {
-                let para = s.doc.para(a.story, path)?;
-                if skip_blank && para.is_empty() {
-                    return None;
-                }
-                Some(s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n })))
-            })
-            .flatten()
-    });
+    let prev_num = s
+        .doc
+        .prev_para(a.story, &a.path)
+        .and_then(|q| s.doc.para(a.story, &q).and_then(|x| x.props.numbering))
+        .filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n }));
     let num = match prev_num {
         Some(n) => n.num,
         None => match kind {
@@ -94,12 +68,16 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
             _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
         },
     };
-    for path in &blank_paths {
-        let para = s.doc.para_mut(a.story, path)?;
-        para.props.numbering = Some(NumRef { num: 0, level: 0 });
-        para.touch();
+    // A skipped blank that had a marker loses it, so no old bullet is left among the new numbers.
+    for path in blank_paths {
+        let para = s.doc.para(a.story, path);
+        if para.is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)) {
+            let para = s.doc.para_mut(a.story, path)?;
+            para.props.numbering = Some(NumRef { num: 0, level: 0 });
+            para.touch();
+        }
     }
-    for path in &list_paths {
+    for path in list_paths {
         let para = s.doc.para_mut(a.story, path)?;
         let level = para.props.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
         para.props.numbering = Some(NumRef { num, level });
