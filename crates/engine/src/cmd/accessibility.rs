@@ -26,7 +26,7 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()], language: Vec::new(), layer_cache: None };
+    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()], language: Vec::new(), layer_cache: None, field_cover: None };
     c.document_language();
     c.run();
     c.visual_headings();
@@ -45,6 +45,8 @@ struct Checker<'a> {
     /// The `textLanguage` table style layers of the last table seen: story, innermost table path
     /// (`None` outside tables), layers.
     layer_cache: Option<(StoryRef, Option<Path>, std::rc::Rc<[Option<wordcraft_doc::CharProps>]>)>,
+    /// The range fields of the story being checked, for `textLanguage`.
+    field_cover: Option<text_language::FieldCover>,
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {

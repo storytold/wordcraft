@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::InlineObject;
+use wordcraft_doc::props::PropChange;
 use wordcraft_doc::styles::{PartFormat, Style, StyleKind, StyleSheet, TablePart};
 use wordcraft_doc::table::Table;
-use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind, Path, StoryRef, para_block};
+use wordcraft_doc::{Block, CharProps, Document, ParaProps, Paragraph, PartKind, Path, StoryRef, para_block};
 
 use crate::Session;
 
@@ -219,12 +220,13 @@ fn text_the_check_cannot_judge_is_skipped_even_on_a_space() {
     assert_eq!(tips(&with(CharProps::default(), CharProps::default())).len(), 1, "the plain paragraph has a tip");
     assert_eq!(tips(&with(CharProps::default(), lang("fr-FR"))).len(), 1, "a space tagged French is no second language");
 
-    let cases: [(&str, CharProps); 9] = [
+    let cases: [(&str, CharProps); 10] = [
         ("hyperlink", CharProps { link: Some("https://example.org".into()), ..Default::default() }),
         ("hidden", CharProps { hidden: Some(true), ..Default::default() }),
         ("no proofing", CharProps { no_proof: Some(true), ..Default::default() }),
         ("tracked insertion", CharProps { ins: Some(0), ..Default::default() }),
         ("tracked deletion", CharProps { del: Some(0), ..Default::default() }),
+        ("tracked formatting", CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() }),
         ("symbol font", CharProps { font: Some("Symbol".into()), ..Default::default() }),
         ("symbol character", CharProps { sym_font: Some("Wingdings".into()), ..Default::default() }),
         ("right to left", CharProps { rtl: Some(true), ..Default::default() }),
@@ -271,6 +273,78 @@ fn text_the_check_cannot_judge_is_skipped_even_on_a_space() {
         }
     }
     assert!(tipped.is_empty(), "tips on text that should be skipped: {tipped:?}");
+}
+
+#[test]
+fn tracked_changes_to_a_paragraph_skip_it() {
+    let plain = || Paragraph::with_text(SPANISH, lang("en-US"));
+    assert_eq!(tips(&doc_of(vec![plain()])).len(), 1, "the plain paragraph has a tip");
+    let mut tipped = Vec::new();
+    let cases: [(&str, fn(&mut Paragraph)); 3] = [
+        ("inserted paragraph mark", |p| p.mark.ins = Some(0)),
+        ("deleted paragraph mark", |p| p.mark.del = Some(0)),
+        ("paragraph formatting change", |p| {
+            p.props.fmt_change = PropChange::boxed(0, ParaProps { style: Some("Heading1".into()), ..Default::default() })
+        }),
+    ];
+    for (what, change) in cases {
+        let mut p = plain();
+        change(&mut p);
+        if !tips(&doc_of(vec![p])).is_empty() {
+            tipped.push(what);
+        }
+    }
+    // A tracked change to the table's properties, which may change its style.
+    let (mut doc, cell) = in_table(Some("TableGrid"), false, SPANISH, &|_| {});
+    assert_eq!(tips(&doc).len(), 1, "a plain cell has a tip");
+    let Some(Block::Table(t)) = doc.body.get_mut(1).map(Arc::make_mut) else { panic!("no table") };
+    t.props.fmt_change = PropChange::boxed(0, Default::default());
+    if tips(&doc).iter().any(|t| t["where"] == json!(cell.0)) {
+        tipped.push("table formatting change");
+    }
+    assert!(tipped.is_empty(), "tips on tracked paragraphs: {tipped:?}");
+}
+
+/// A paragraph of `text`, with a range field's start mark at its end or its end mark at its
+/// start.
+fn marked(text: &str, start: bool, end: bool) -> Paragraph {
+    let mut p = Paragraph::with_text(text, CharProps::default());
+    if start {
+        p.insert_object(
+            p.text.len(),
+            InlineObject::FieldStart { instr: "ADDIN BIBLIOGRAPHY".into(), locked: false, dirty: false },
+            &CharProps::default(),
+        )
+        .unwrap();
+    }
+    if end {
+        p.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+    }
+    p
+}
+
+#[test]
+fn text_in_a_field_result_across_paragraphs_is_skipped() {
+    let s = || marked(SPANISH, false, false);
+    let open = || marked("Sources", true, false);
+    let close = || marked("End", false, true);
+    let wheres = |doc: &Document| tips(doc).iter().map(|t| t["where"].clone()).collect::<Vec<_>>();
+
+    // Before, inside and after one field; then inside a field in a field.
+    let doc = doc_of(vec![s(), open(), s(), s(), close(), s(), open(), open(), s(), close(), s(), close(), s()]);
+    assert_eq!(wheres(&doc), vec![json!([0]), json!([5]), json!([12])], "only text outside the fields");
+
+    // A field inside a table cell, with text after the table.
+    let mut doc = doc_of(vec![s()]);
+    let mut table = Table::new(1, 1, 200.0);
+    table.rows[0].cells[0].blocks = vec![para_block(open()), para_block(s()), para_block(close())];
+    doc.body.push(Arc::new(Block::Table(table)));
+    doc.body.push(para_block(s()));
+    assert_eq!(wheres(&doc), vec![json!([0]), json!([2])], "the cell's field result is skipped, the text after the table isn't");
+
+    // A start or end mark without its partner silences nothing else.
+    assert_eq!(wheres(&doc_of(vec![s(), open(), s(), s()])), vec![json!([0]), json!([2]), json!([3])], "an unmatched start");
+    assert_eq!(wheres(&doc_of(vec![s(), close(), s()])), vec![json!([0]), json!([2])], "an unmatched end");
 }
 
 #[test]

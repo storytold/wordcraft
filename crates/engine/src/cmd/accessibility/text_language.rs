@@ -10,10 +10,14 @@
 //!   punctuation and digits too) have no language, a tag not shaped like a language tag
 //!   ([`primary`]), one the check doesn't know, or more than one primary language (`en-US` and
 //!   `en-GB` are both English);
-//! - fields (their result is generated text), hyperlinks (addresses and link titles), hidden and
-//!   no-proof text, tracked insertions and deletions (what is read depends on whether they're
-//!   accepted), right-to-left and complex-script runs (their language is the complex-script
-//!   one): on any run, spaces included, since a hidden or deleted space joins two words;
+//! - fields (their result is generated text), in the paragraph or around it (a range field's
+//!   result can span paragraphs), hyperlinks (addresses and link titles), hidden and no-proof
+//!   text, tracked insertions, deletions and formatting changes (what is read, and its language,
+//!   depend on whether they're accepted), right-to-left and complex-script runs (their language
+//!   is the complex-script one): on any run, spaces included, since a hidden or deleted space
+//!   joins two words;
+//! - tracked changes to the paragraph mark (accepting them joins or splits paragraphs), to the
+//!   paragraph's formatting or to its table's (either may change the style, so the language);
 //! - symbol fonts (their letters stand for other characters), on runs other than spaces and
 //!   objects;
 //! - ruby and opaque objects (part of their text isn't in the paragraph);
@@ -138,6 +142,16 @@ fn eligibility(c: &CharProps) -> CharProps {
     CharProps { lang: c.lang.clone(), hidden: c.hidden, no_proof: c.no_proof, rtl: c.rtl, cs: c.cs, font: c.font.clone(), ..CharProps::default() }
 }
 
+/// The range fields across paragraphs of one story ([`Checker::in_field_result`]): their start and
+/// end paragraphs in document order of starts, the next one not yet passed, and the furthest end
+/// of those passed.
+pub(super) struct FieldCover {
+    story: StoryRef,
+    ranges: Vec<(Path, Path)>,
+    next: usize,
+    end: Option<Path>,
+}
+
 /// Character formatting that makes a run's text not the text read, or not proofed as tagged.
 fn unreadable(c: &wordcraft_doc::resolve::ResolvedChar) -> bool {
     c.hidden || c.no_proof || c.rtl || c.cs
@@ -149,7 +163,7 @@ impl Checker<'_> {
         if self.language.len() >= MAX_ISSUES || p.text.len() > MAX_TEXT_BYTES || p.runs.len() > MAX_RUNS {
             return;
         }
-        if letter_runs(&p.text, MIN_WORDS) < MIN_WORDS {
+        if letter_runs(&p.text, MIN_WORDS) < MIN_WORDS || self.in_field_result(story, path) {
             return;
         }
         let layers = self.cell_layers(story, path);
@@ -191,6 +205,9 @@ impl Checker<'_> {
         }) {
             return None;
         }
+        if layers.is_empty() || p.mark.ins.is_some() || p.mark.del.is_some() || p.props.fmt_change.is_some() {
+            return None;
+        }
         let style = p.props.style.as_deref();
         if style
             .is_some_and(|id| doc.styles.chain(id).into_iter().any(|s| s.id == "Bibliography" || s.name.trim().eq_ignore_ascii_case("Bibliography")))
@@ -200,7 +217,7 @@ impl Checker<'_> {
         let mut language: Option<String> = None;
         for (range, props) in p.run_ranges() {
             let text = p.text.get(range)?;
-            if props.link.is_some() || props.ins.is_some() || props.del.is_some() {
+            if props.link.is_some() || props.ins.is_some() || props.del.is_some() || props.fmt_change.is_some() {
                 return None;
             }
             let words = !text.chars().all(|c| c.is_whitespace() || c == OBJ);
@@ -229,6 +246,27 @@ impl Checker<'_> {
         language
     }
 
+    /// Whether the paragraph at `path` is inside the result of a range field that starts and ends
+    /// in other paragraphs. Paragraphs of a story come in document order, which is the order of
+    /// their paths, so one pass over the story's fields serves all of them.
+    fn in_field_result(&mut self, story: StoryRef, path: &Path) -> bool {
+        if self.field_cover.as_ref().is_none_or(|c| c.story != story) {
+            let ranges =
+                self.doc.field_ranges(story).into_iter().filter(|f| f.start.path != f.end.path).map(|f| (f.start.path, f.end.path)).collect();
+            self.field_cover = Some(FieldCover { story, ranges, next: 0, end: None });
+        }
+        let Some(c) = self.field_cover.as_mut() else { return false };
+        while let Some((start, end)) = c.ranges.get(c.next)
+            && start < path
+        {
+            if c.end.as_ref().is_none_or(|e| e < end) {
+                c.end = Some(end.clone());
+            }
+            c.next += 1;
+        }
+        c.end.as_ref().is_some_and(|e| path < e)
+    }
+
     /// [`Self::table_layers`] for the paragraph at `path`, kept for the rest of its table.
     fn cell_layers(&mut self, story: StoryRef, path: &Path) -> Rc<[Option<CharProps>]> {
         let table = path.cell().map(|(tp, _, _)| tp);
@@ -246,10 +284,14 @@ impl Checker<'_> {
     /// The table style text formatting the paragraphs of `table` (its innermost table, if any)
     /// may have, as far as the check reads it ([`eligibility`]): `[None]` outside a styled table;
     /// in one, the whole table's formatting and that with each conditional part over it, without
-    /// repeats.
+    /// repeats. None at all when a tracked change to the table's properties leaves its style
+    /// unknown.
     fn table_layers(&self, story: StoryRef, table: Option<&Path>) -> Vec<Option<CharProps>> {
-        let style =
-            table.and_then(|tp| self.doc.table(story, tp)).and_then(|t| t.props.style.as_deref()).and_then(|id| self.doc.styles.table_style(id));
+        let table = table.and_then(|tp| self.doc.table(story, tp));
+        if table.is_some_and(|t| t.props.fmt_change.is_some()) {
+            return Vec::new();
+        }
+        let style = table.and_then(|t| t.props.style.as_deref()).and_then(|id| self.doc.styles.table_style(id));
         let Some(st) = style else { return vec![None] };
         let whole = eligibility(&st.part(TablePart::WholeTable).chr);
         let mut layers = vec![Some(whole.clone())];
