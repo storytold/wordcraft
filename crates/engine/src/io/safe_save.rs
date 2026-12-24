@@ -431,9 +431,20 @@ fn should_fallback_replace(e: &io::Error) -> bool {
 /// Whether the file at `path` is gone. For a moment the system can go on listing a file that a
 /// network share has already deleted, so a listed file is opened too (#4931).
 fn is_gone(path: &Path) -> bool {
+    is_gone_with(path, || {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Never wait for a pipe, or follow a link, that took the file's place in between.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.open(path).map(drop)
+    })
+}
+
+fn is_gone_with(path: &Path, open: impl FnOnce() -> io::Result<()>) -> bool {
     let missing = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
     match fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_file() && File::open(path).err().is_some_and(missing),
+        Ok(meta) => meta.is_file() && open().err().is_some_and(missing),
         Err(e) => missing(e),
     }
 }
@@ -2164,14 +2175,17 @@ impl Temporary {
             Err(RenameFailure::Rename(err)) => err,
         };
         if replacing && ops.is_gone(destination) {
-            if let Err(check_err) = check(None) {
-                self.committed = true;
-                return Err(attach_cleanup_error(
-                    check_err,
-                    &format!("the file is no longer in its folder, and a complete copy was kept at {}", self.path.display()),
-                ));
-            }
-            return self.finish_missing_destination(destination, err, meta, ops);
+            return match check(None) {
+                Ok(()) if !save.conditional => self.finish_missing_destination(destination, err, meta, ops),
+                // The check can still see the listed file; a file that is gone is not an unchanged one.
+                checked => {
+                    self.committed = true;
+                    Err(attach_cleanup_error(
+                        checked.err().unwrap_or(err),
+                        &format!("the file is no longer in its folder, and a complete copy was kept at {}", self.path.display()),
+                    ))
+                }
+            };
         }
         if save.fallback == FallbackPolicy::AtomicOnly || !replacing || !should_fallback_replace(&err) || !eligible_existing_regular_file(destination)
         {
@@ -3374,15 +3388,23 @@ mod tests {
         assert_eq!(save(true, true, FallbackPolicy::AtomicOnly), (busy, original));
 
         // The share deleted the file before it failed, and the system still lists it: the new copy is the only one.
-        let d = Scratch::new();
-        let path = d.target();
-        fs::write(&path, b"Still listed.").unwrap();
-        let mut ops = BusyOps { destination: path.clone(), movable: true, network: true, gone: true };
-        let policy = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: None };
-        let err = write_checked_with_ops(&path, b"Edited.", policy, |_| Ok(()), &mut ops).unwrap_err();
-        let kept = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| *p != path).expect("the new copy is kept");
-        assert_eq!(fs::read(&kept).unwrap(), b"Edited.");
-        assert!(err.to_string().contains(&*kept.to_string_lossy()), "{err}");
+        // An AutoSave that asks for an unchanged file never puts it back.
+        for (conditional, removed) in [(false, false), (true, false), (true, true)] {
+            let d = Scratch::new();
+            let path = d.target();
+            fs::write(&path, b"Still listed.").unwrap();
+            let mut ops = BusyOps { destination: path.clone(), movable: true, network: true, gone: true };
+            let policy = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional, recovery_root: None };
+            let mut checks = 0;
+            let check = |_: Option<&fs::Metadata>| {
+                checks += 1;
+                if removed && checks == 2 { fs::remove_file(&path) } else { Ok(()) }
+            };
+            let err = write_checked_with_ops(&path, b"Edited.", policy, check, &mut ops).unwrap_err();
+            let kept = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| *p != path).expect("the new copy is kept");
+            assert_eq!(fs::read(&kept).unwrap(), b"Edited.");
+            assert!(err.to_string().contains(&*kept.to_string_lossy()), "{err}");
+        }
     }
 
     #[test]
@@ -3398,6 +3420,9 @@ mod tests {
         }
         fs::write(d.target(), b"Here.").unwrap();
         assert!(!is_gone(&d.target()));
+        // Listed, but opening it finds nothing; any other error says nothing about that.
+        assert!(is_gone_with(&d.target(), || Err(io::Error::from(io::ErrorKind::NotFound))));
+        assert!(!is_gone_with(&d.target(), || Err(io::Error::from(io::ErrorKind::PermissionDenied))));
     }
 
     #[test]
