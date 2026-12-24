@@ -912,6 +912,11 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                 if matches!(e, CollabError::TooLarge(_)) {
                     let reverted = if undo { r.replica.redo() } else { r.replica.undo() };
                     if reverted.is_ok() {
+                        // Compensation restores content but Yjs retains the encoded restoration;
+                        // re-measure the real state and refuse the room if it exceeds the limit.
+                        if r.replica.rebase_state_bytes() > wordcraft_collab::MAX_UPDATE {
+                            too_large(&mut r);
+                        }
                         if did > 0 {
                             stopped_limit = true;
                             break;

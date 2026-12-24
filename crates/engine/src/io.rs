@@ -1085,7 +1085,16 @@ fn write_checked_source(
                 // (some exFAT/FAT32 mounts): reserve the destination exclusively. If writing
                 // fails, leave the incomplete file rather than risk unlinking a competing
                 // writer's replacement, and tell the user cleanup is required.
-                let mut direct = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                let mut direct = match {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt as _;
+                        opts.share_mode(0);
+                    }
+                    opts.open(path)
+                } {
                     Ok(f) => f,
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
                     Err(e) => return Err(format!("{}: {e}", path.display())),

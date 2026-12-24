@@ -969,6 +969,12 @@ impl Replica {
         self.state_bytes
     }
 
+    /// Re-measures the retained encoded state after a compensating undo/redo and returns its size.
+    pub fn rebase_state_bytes(&mut self) -> usize {
+        self.state_bytes = self.full_state().len();
+        self.state_bytes
+    }
+
     // ------------------------------------------------------------ positions
 
     /// `pos` (in the synced document) as a Yjs relative position, encoded: it stays with its
