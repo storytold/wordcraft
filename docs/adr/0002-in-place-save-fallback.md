@@ -32,6 +32,9 @@ four rules:
    orphaned `backup.bin` / `staged.bin` files are swept on the next recovery scan. If a crash or
    unrecoverable write failure interrupts the save, desktop recovery (`File › Recover`) discovers,
    offers to restore, and discards those backups.
+   A failed write puts the old bytes back only if the file holds nothing that this write could not
+   have left; otherwise it is left as it is and the old and new copies are kept. On Unix a change in
+   the moment between this check and the restore is not detected.
 
 ## Considered options
 

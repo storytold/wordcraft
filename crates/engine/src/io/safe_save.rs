@@ -422,7 +422,7 @@ fn is_transient_rename_error(windows: bool, e: &io::Error) -> bool {
 }
 
 /// Whether a refused replacement goes on to the fallbacks. `ResourceBusy` (EBUSY) is how a Samba
-/// share opened from a Linux file manager can refuse to replace a file (#4931).
+/// share opened from a Linux file manager can refuse to replace a file (#4931); it is never written in place.
 fn should_fallback_replace(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy)
         || is_windows_sharing_violation(cfg!(windows), e)
@@ -559,7 +559,7 @@ impl FileFingerprint {
     }
 }
 
-fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+fn read_full_or_eof(file: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match file.read(&mut buf[total..]) {
@@ -1504,7 +1504,8 @@ fn retain_move_aside_backup(
 }
 
 enum WriteNewError {
-    /// Partial or failed I/O while writing the new bytes: safe to restore the pre-save backup.
+    /// Partial or failed I/O while writing the new bytes: restore the pre-save backup, unless the
+    /// destination holds something this write cannot have left.
     Io(io::Error),
     /// Post-write content validation detected concurrent modification by another writer:
     /// do not restore over the external bytes; preserve destination, backup, and staged copy.
@@ -1652,14 +1653,45 @@ fn open_protected_destination(
     Ok((file, meta))
 }
 
+/// Refuses unless `dst` can be the result of our interrupted write of `new` over `old`: the Unix
+/// lock is only advisory, so another program may have written the file since the backup. Each byte
+/// is matched on its own because a network client can drop some of the written pages; past the end
+/// of `old` a dropped page reads as zeros. The length changes only by writing past the old end or by
+/// the final `set_len`, so a shrinking save never leaves a length between the two.
+fn check_interrupted_write(dst: &mut File, old: &mut File, new: &mut impl Read) -> io::Result<()> {
+    let modified = || io::Error::other("another program changed the file during the save, so it was left as it is");
+    dst.seek(io::SeekFrom::Start(0))?;
+    let (mut dst_buf, mut old_buf, mut new_buf) = ([0u8; 16 * 1024], [0u8; 16 * 1024], [0u8; 16 * 1024]);
+    let (mut dst_len, mut old_len, mut new_len) = (0, 0, 0);
+    loop {
+        let d = read_full_or_eof(dst, &mut dst_buf)?;
+        let o = read_full_or_eof(old, &mut old_buf)?;
+        let n = read_full_or_eof(new, &mut new_buf)?;
+        if d == 0 && o == 0 && n == 0 {
+            break;
+        }
+        if dst_buf[..d].iter().enumerate().any(|(i, b)| old_buf[..o].get(i).unwrap_or(&0) != b && new_buf[..n].get(i) != Some(b)) {
+            return Err(modified());
+        }
+        (dst_len, old_len, new_len) = (dst_len + d, old_len + o, new_len + n);
+    }
+    if !(dst_len == old_len || dst_len == new_len || (old_len..new_len).contains(&dst_len)) {
+        return Err(modified());
+    }
+    Ok(())
+}
+
 fn restore_destination_from_backup(
     dst: &mut File,
     backup: &PrivateBackup,
     destination: &Path,
     original_modified: Option<std::time::SystemTime>,
+    new: &mut impl Read,
 ) -> io::Result<()> {
-    dst.seek(io::SeekFrom::Start(0))?;
     let mut bak = File::open(&backup.backup_path)?;
+    check_interrupted_write(dst, &mut bak, new)?;
+    bak.seek(io::SeekFrom::Start(0))?;
+    dst.seek(io::SeekFrom::Start(0))?;
     copy_and_sync(&mut bak, dst)?;
     if let Some(modified) = original_modified
         && let Err(e) = dst.set_modified(modified)
@@ -1747,7 +1779,7 @@ fn overwrite_in_place_from_bytes(
     match dst.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io).and_then(|_| ops.write_new_bytes(bytes, &mut dst)) {
         Ok(()) => {}
         Err(WriteNewError::Io(write_err)) => {
-            let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified);
+            let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified, &mut &bytes[..]);
             drop(dst);
             return match restore {
                 Ok(()) => Err(InPlaceBytesError::Other(match backup.cleanup(ops) {
@@ -2199,7 +2231,9 @@ impl Temporary {
             BackupRename::Failed(e) => return Err(self.discard_reporting(e, ops)),
             BackupRename::DestinationUntouched { leftover_dir } => leftover_dir,
         };
-        if save.fallback != FallbackPolicy::AllowInPlace || !should_fallback_replace(&err) || !ops.is_network_volume(destination) {
+        // A busy file can be open in another program, whose edit a write in place could undo (#4931).
+        let busy = err.kind() == io::ErrorKind::ResourceBusy;
+        if save.fallback != FallbackPolicy::AllowInPlace || busy || !ops.is_network_volume(destination) {
             let err = attach_leftover_dir(err, leftover_dir.as_deref());
             return Err(self.discard_reporting(err, ops));
         }
@@ -2424,6 +2458,16 @@ impl Temporary {
             Err(open_err) => return Err(self.discard_reporting(open_err, ops)),
         };
         let original_modified = original_meta.modified().ok();
+        // Opened before anything is written: the share may lose or lock the staged copy later, and
+        // the rollback needs it.
+        let staged = match File::open(&self.path) {
+            Ok(staged) => staged,
+            Err(open_err) => {
+                drop(dst);
+                let err = attach_cleanup_error(original_err, &format!("opening the staged copy failed ({open_err})"));
+                return Err(self.discard_reporting(err, ops));
+            }
+        };
         let backup = match PrivateBackup::create_from(&mut dst, destination, save.recovery_root) {
             Ok(backup) => backup,
             Err(bak_err) => {
@@ -2435,7 +2479,7 @@ impl Temporary {
         match dst.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io).and_then(|_| ops.write_new(&self.path, &mut dst)) {
             Ok(()) => {}
             Err(WriteNewError::Io(write_err)) => {
-                return Err(self.restore_after_in_place_failure(dst, backup, destination, original_modified, write_err, ops));
+                return Err(self.restore_after_in_place_failure((dst, staged), backup, destination, original_modified, write_err, ops));
             }
             Err(WriteNewError::ConcurrentChange(conflict_err)) => {
                 drop(dst);
@@ -2472,6 +2516,7 @@ impl Temporary {
         if let Err(b) = backup.cleanup(ops) {
             log::warn!("saved to {}, but removing private backup failed ({b})", destination.display());
         }
+        drop(staged);
         if let Err(t) = self.cleanup_temp(ops) {
             if t.kind() == io::ErrorKind::PermissionDenied {
                 record_undeletable_in_place_dest_with_dir(destination, &self.path, leftover_dir);
@@ -2483,15 +2528,15 @@ impl Temporary {
 
     fn restore_after_in_place_failure(
         mut self,
-        mut dst: File,
+        (mut dst, mut staged): (File, File),
         backup: PrivateBackup,
         destination: &Path,
         original_modified: Option<std::time::SystemTime>,
         write_err: io::Error,
         ops: &impl SaveOps,
     ) -> io::Error {
-        let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified);
-        drop(dst);
+        let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified, &mut staged);
+        drop((dst, staged));
         match restore {
             Ok(()) => {
                 let err = match backup.cleanup(ops) {
@@ -3317,7 +3362,8 @@ mod tests {
         }
         fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
             if self.fail_writes {
-                dst.write_all(b"CORRUPT").map_err(WriteNewError::Io)?;
+                let new = fs::read(src_path).map_err(WriteNewError::Io)?;
+                dst.write_all(&new[..new.len() / 2]).map_err(WriteNewError::Io)?;
                 return Err(WriteNewError::Io(io::Error::other("injected network drop")));
             }
             default_write_new(src_path, dst)
@@ -3380,10 +3426,10 @@ mod tests {
             (saved.map(|_| ()).map_err(|e| e.kind()), fs::read(&path).unwrap())
         };
         let (edited, original) = (b"Edited.".to_vec(), b"Original.".to_vec());
-        assert_eq!(save(true, false, FallbackPolicy::ReplaceOnly), (Ok(()), edited.clone()), "the old file is moved aside");
-        assert_eq!(save(false, true, FallbackPolicy::AllowInPlace), (Ok(()), edited), "a network file is written in place");
-        // A local file (such as a mount point) and an encrypted save keep the error and the original.
+        assert_eq!(save(true, false, FallbackPolicy::ReplaceOnly), (Ok(()), edited), "the old file is moved aside");
+        // A file that can't be moved is never written in place, on a network either; an encrypted save only replaces.
         let busy = Err(io::ErrorKind::ResourceBusy);
+        assert_eq!(save(false, true, FallbackPolicy::AllowInPlace), (busy, original.clone()));
         assert_eq!(save(false, false, FallbackPolicy::AllowInPlace), (busy, original.clone()));
         assert_eq!(save(true, true, FallbackPolicy::AtomicOnly), (busy, original));
 
@@ -3535,6 +3581,152 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"Saved on NAS.");
         let ip_root = in_place_dir(&rec);
         assert!(fs::read_dir(&ip_root).unwrap().count() == 0);
+    }
+
+    /// The write fails with an I/O error and leaves `left` in the destination.
+    struct LeavingOps {
+        inner: NetworkShareInPlaceOps,
+        left: Vec<u8>,
+        remove_staged: bool,
+    }
+
+    impl LeavingOps {
+        fn leave(&self, dst: &mut File) -> Result<(), WriteNewError> {
+            dst.set_len(0).and_then(|()| dst.write_all(&self.left)).map_err(WriteNewError::Io)?;
+            Err(WriteNewError::Io(io::Error::other("injected network drop")))
+        }
+    }
+
+    impl SaveOps for LeavingOps {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn create_dir(&self, path: &Path) -> io::Result<()> {
+            self.inner.create_dir(path)
+        }
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove_file(path)
+        }
+        fn remove_dir(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove_dir(path)
+        }
+        fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.hard_link(from, to)
+        }
+        fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.restore_no_replace(from, to)
+        }
+        fn write_new(&mut self, src: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+            if self.remove_staged {
+                fs::remove_file(src).map_err(WriteNewError::Io)?;
+            }
+            self.leave(dst)
+        }
+        fn write_new_bytes(&mut self, _bytes: &[u8], dst: &mut File) -> Result<(), WriteNewError> {
+            self.leave(dst)
+        }
+        fn is_network_volume(&self, path: &Path) -> bool {
+            self.inner.is_network_volume(path)
+        }
+    }
+
+    /// Saves `new` over `old` through each in-place caller while the failing write leaves `left`.
+    fn check_failed_in_place_save(old: &[u8], new: &[u8], left: &[u8], rolled_back: bool) {
+        for from_bytes in [false, true] {
+            let d = Scratch::new();
+            let rec = d.0.join("recovery");
+            let path = d.target();
+            fs::write(&path, old).unwrap();
+            let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+            let inner = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false };
+            let mut ops = LeavingOps { inner, left: left.to_vec(), remove_staged: false };
+            let err = if from_bytes {
+                let temp = d.0.join(".wordcraft-save-old.tmp");
+                fs::write(&temp, b"Leftover.").unwrap();
+                let record = UndeletableInPlaceRecord {
+                    path: dest_key(&path),
+                    leftover_temp: temp.clone(),
+                    leftover_dir: None,
+                    #[cfg(unix)]
+                    dev_ino: unix_dev_ino(&fs::metadata(&path).unwrap()),
+                    #[cfg(unix)]
+                    leftover_temp_dev_ino: unix_dev_ino(&fs::metadata(&temp).unwrap()),
+                    #[cfg(windows)]
+                    file_id: windows_file_id(&path).unwrap(),
+                    #[cfg(windows)]
+                    leftover_temp_file_id: windows_file_id(&temp).unwrap(),
+                    leftover_temp_fingerprint: fingerprint_file(&temp).unwrap(),
+                };
+                match overwrite_in_place_from_bytes(&path, new, save, &record, &mut |_| Ok(()), &mut ops) {
+                    Err(InPlaceBytesError::Other(e)) => e,
+                    _ => panic!("expected the injected write failure"),
+                }
+            } else {
+                write_checked_with_ops(&path, new, save, |_| Ok(()), &mut ops).unwrap_err()
+            };
+            let message = err.to_string();
+            assert!(message.contains("injected network drop"), "{message}");
+            if rolled_back {
+                assert!(fs::read(&path).unwrap() == old, "not rolled back (from_bytes: {from_bytes}): {message}");
+                continue;
+            }
+            assert!(fs::read(&path).unwrap() == left, "other program's bytes lost (from_bytes: {from_bytes}): {message}");
+            assert!(message.contains("left as it is"), "{message}");
+            let (_, rest) = message.split_once("previous file from ").unwrap();
+            let (old_copy, rest) = rest.split_once(" also failed").unwrap();
+            let (_, new_copy) = rest.split_once("the new copy is at ").unwrap();
+            assert!(fs::read(old_copy).unwrap() == old);
+            assert!(fs::read(new_copy).unwrap() == new);
+        }
+    }
+
+    #[test]
+    fn network_in_place_failure_keeps_another_programs_edit() {
+        let old = vec![b'o'; 40_000];
+        let new = vec![b'n'; 50_000];
+        let mut same_length = old.clone();
+        same_length[30_000] = b'x';
+        check_failed_in_place_save(&old, &new, &same_length, false);
+        check_failed_in_place_save(&old, &new, b"Shorter edit by another program.", false);
+        // Truncated: every byte left matches, only the length gives it away.
+        check_failed_in_place_save(&old, &new, &old[..100], false);
+        // A cut between the two lengths: a shrinking save cannot have left it.
+        let (old, new) = (vec![b'o'; 50_000], vec![b'n'; 40_000]);
+        check_failed_in_place_save(&old, &new, &old[..45_000], false);
+    }
+
+    // Unix only: whether an open file can be removed on Windows depends on the file system.
+    #[cfg(unix)]
+    #[test]
+    fn network_in_place_failure_rolls_back_after_the_staged_copy_is_gone() {
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        let (old, new) = (b"Original intact bytes.", b"Replacement bytes.");
+        fs::write(&path, old).unwrap();
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let inner = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false };
+        let mut ops = LeavingOps { inner, left: [&new[..9], &old[9..]].concat(), remove_staged: true };
+        let err = write_checked_with_ops(&path, new, save, |_| Ok(()), &mut ops).unwrap_err();
+        assert!(err.to_string().contains("injected network drop"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), old, "{err}");
+    }
+
+    #[test]
+    fn network_in_place_failure_rolls_back_a_partly_written_longer_or_shorter_file() {
+        for (old_len, new_len) in [(40_000, 50_000), (50_000, 40_000)] {
+            let (old, new) = (vec![b'o'; old_len], vec![b'n'; new_len]);
+            // New pages around a dropped one, which still holds the old bytes.
+            let mut left = vec![b'n'; 40_000];
+            left[16_384..32_768].fill(b'o');
+            // Shrinking keeps the old tail until the final `set_len`; past the old end a dropped page is a hole.
+            if new_len < old_len {
+                left.resize(old_len, b'o');
+            } else {
+                left.resize(45_000, 0);
+            }
+            check_failed_in_place_save(&old, &new, &left, true);
+        }
     }
 
     #[test]
