@@ -1352,6 +1352,11 @@ impl Document {
         if a.story != b.story {
             return Vec::new();
         }
+        // Within one paragraph (as deep as the walk goes) there is no walk past all rows of its table:
+        // a block of cells asks for each of its paragraphs.
+        if a.path == b.path && a.path.0.len() <= 3 * crate::PARA_WALK_DEPTH + 1 && self.para(a.story, &a.path).is_some() {
+            return vec![a.path];
+        }
         // Only the blocks the range reaches are walked (not every paragraph of the story).
         let mut out = Vec::new();
         if let Some(bl) = self.story(a.story) {

@@ -1089,10 +1089,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             return if next { select_next_unresolved(s) } else { sel_result(s) };
         }
     }
+    // The pieces of a block (cells that aren't one run of the text, or a column selection).
+    let block = crate::cmd::format::column_rows(s);
     let (a, b) = s.sel.ordered();
     // Capture this before text revisions are resolved: accepting a deletion or rejecting an
-    // insertion can change the body's end position.
-    let whole_body = a != b && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
+    // insertion can change the body's end position. A block can have the same corners.
+    let whole_body = block.is_none() && a != b && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
     // A caret right before a tracked paragraph mark (and no tracked text around it): that mark.
     let mut caret_mark = None;
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
@@ -1124,16 +1126,33 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     } else {
         (a, b)
     };
-    // Moves with an end in the range: their other ends go with them.
-    let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, caret_mark.as_ref());
+    // The ranges to resolve, each with the paragraph whose mark it takes although it ends there: the
+    // one at the caret, and in a block of cells every one but the last, as in a row.
+    let ranges: Vec<(Pos, Pos, Option<wordcraft_doc::Path>)> = match block {
+        None => vec![(a, b, caret_mark)],
+        Some(pieces) => {
+            let marks = if s.cell_range().is_some() { pieces.len().saturating_sub(1) } else { 0 };
+            // The block ends here, as its text may get shorter.
+            s.column = None;
+            pieces.into_iter().enumerate().map(|(i, (a, b))| (a, b.clone(), (i < marks).then_some(b.path))).collect()
+        }
+    };
+    // Moves with an end in a range: their other ends go with them.
+    let (mut moves, mut move_revisions) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for (a, b, end) in &ranges {
+        let (names, revisions) = crate::cmd::moves::selected_moves(s, a, b, end.as_ref());
+        moves.extend(names);
+        move_revisions.extend(revisions);
+    }
     let resolution = if accept { Resolution::AcceptSelection(&move_revisions) } else { Resolution::Reject };
-    for path in s.doc.paths_between(&a, &b).into_iter().rev() {
+    let paras: Vec<_> = ranges.iter().flat_map(|(a, b, end)| s.doc.paths_between(a, b).into_iter().map(move |path| (path, a, b, end))).collect();
+    for (path, a, b, end) in paras.into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
         let to = if path == b.path { b.off } else { len };
         // A paragraph's mark is in the selection when the selection goes on past it.
-        let mark = path != b.path || caret_mark.as_ref() == Some(&path);
-        let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
+        let mark = path != b.path || end.as_ref() == Some(&path);
+        let props = (ranged && (mark || to > from)) || caret_props.as_ref() == Some(&path);
         let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
@@ -1141,7 +1160,9 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
-    s.sel = Selection::caret(a);
+    if let Some((start, ..)) = ranges.into_iter().next() {
+        s.sel = Selection::caret(start);
+    }
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
