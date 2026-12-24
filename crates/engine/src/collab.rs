@@ -849,7 +849,8 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         let step = if undo { r.replica.undo() } else { r.replica.redo() };
         match step {
             Ok(Some(update)) => {
-                if let Ok(Some(out)) = r.replica.refresh(&s.doc)
+                let refreshed = r.replica.refresh(&s.doc).ok().flatten();
+                if let Some(out) = &refreshed
                     && crate::cmd::protect::protection_lifted(&s.doc, &out.doc)
                 {
                     // Shared Undo/Redo must obey the same Stop Protection guard as local edits;
@@ -869,22 +870,20 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                     r.redo_order.pop_back();
                 }
                 send_update(&r, &update);
-                if undo {
-                    if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
-                        apply_refreshed(s, &mut r, out, false);
-                        if r.replica.is_ready() {
-                            r.pinned = r.replica.sticky(&s.sel.anchor).zip(r.replica.sticky(&s.sel.focus));
-                        }
-                    }
-                    s.retire_checkpoint_after_shared_undo(1);
-                } else if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
+                if let Some(out) = refreshed {
                     apply_refreshed(s, &mut r, out, false);
                     if r.replica.is_ready() {
                         r.pinned = r.replica.sticky(&s.sel.anchor).zip(r.replica.sticky(&s.sel.focus));
                     }
-                    // Restore a content checkpoint so the next Undo asks the shared replica
-                    // instead of picking an older local formatting-only step.
-                    s.push_undo("Redo", s.doc.clone(), s.sel.clone());
+                    if undo {
+                        s.retire_checkpoint_after_shared_undo(1);
+                    } else {
+                        // Restore a content checkpoint so the next Undo asks the shared replica
+                        // instead of picking an older local formatting-only step.
+                        s.push_undo("Redo", s.doc.clone(), s.sel.clone());
+                    }
+                } else if undo {
+                    s.retire_checkpoint_after_shared_undo(1);
                 }
             }
             Ok(None) => {

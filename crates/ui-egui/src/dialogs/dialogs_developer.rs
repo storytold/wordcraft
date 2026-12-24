@@ -506,7 +506,7 @@ fn buttons(app: &mut WordApp, ui: &mut Ui, f: &mut ButtonsForm) -> bool {
                 } else {
                     m.clone()
                 };
-                Entry::new(label, i.to_string())
+                Entry::new(i.to_string(), label)
             })
             .collect();
         let before_pick = f.macro_pick.clone();

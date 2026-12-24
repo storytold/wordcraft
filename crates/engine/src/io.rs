@@ -1075,9 +1075,9 @@ fn write_checked_source(
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
                     Err(e) => return Err(format!("{}: {e}", path.display())),
                 };
-                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct));
+                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct)).and_then(|()| direct.metadata());
                 drop(direct);
-                match written.and_then(|()| std::fs::metadata(path)) {
+                match written {
                     Ok(meta) => return Ok(FileStamp::of(&meta)),
                     Err(e) => {
                         return Err(format!(
