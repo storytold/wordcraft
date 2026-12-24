@@ -92,10 +92,14 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
 
 /// A tracked paste of what the last command cut: makes that cut the source of a move and
 /// returns the revision for the pasted text (the destination). `None` = an ordinary insertion.
+/// Only this document's own copy can be that paste, whatever formatting the command changed in it:
+/// another program's HTML or RTF and plain text (which have no source) are insertions, even when
+/// their stored text is the cut's.
 pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     let m = s.pending_move.take()?;
     if !s.doc.settings.track_moves
         || m.author != s.author
+        || frag.source != Some(s.document_id())
         || frag.is_foreign_radio_copy(s.document_id())
         || move_key(frag) != m.key
         || !in_use(s, m.rev)

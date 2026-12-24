@@ -58,6 +58,22 @@ fn a_line_break_never_matches_a_paragraph_mark_in_a_move() {
     assert_eq!(moved(&typed, (1, 3), |s| Fragment::from_text(&s.clipboard_text.replace('\n', "\u{B}"))), 0);
 }
 
+/// Another program's copy with the cut's own text is a new insertion, not the move's destination.
+#[test]
+fn a_paste_from_another_program_is_never_a_move() {
+    let typed = [("Hello world. Next", "Calibri"), ("abc", "Wingdings")];
+    let other = [
+        ("edit.paste", json!({"html": "<p>Hello world.</p>", "text": "Hello world.", "privateClipboard": false})),
+        ("edit.pasteMerge", json!({"html": "<p>Hello world.</p>", "text": "Hello world.", "privateClipboard": false})),
+        ("edit.pasteMerge", json!({"text": "Hello world.", "privateClipboard": false})),
+    ];
+    for (id, v) in other {
+        assert_eq!(moved_by(&typed, (0, 12), |s| drop(run(s, id, v.clone()))), 0, "{id} {v}");
+    }
+    // Its own copy, by the same commands, is.
+    assert_eq!(moved_by(&typed, (0, 12), |s| drop(run(s, "edit.paste", json!({})))), 2);
+}
+
 #[test]
 fn a_move_is_recognised_whatever_the_paste_does_to_symbol_fonts() {
     let typed = [("Hello world. Next", "Calibri"), ("abc", "Wingdings")];
