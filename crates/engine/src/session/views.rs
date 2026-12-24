@@ -21,6 +21,8 @@ pub struct WindowView {
     page_hint: usize,
     hf_return: Option<Selection>,
     hf_section: Option<usize>,
+    /// Whether the saved selection was in a header or footer, even if its part is later removed.
+    in_header_footer: bool,
     section_ends: Vec<usize>,
     typing_open: bool,
     join_next: bool,
@@ -29,6 +31,7 @@ pub struct WindowView {
     typing: Option<TypedWord>,
     math: Option<MathEdit>,
     also_selected: Vec<Pos>,
+    member: Option<crate::cmd::canvas::CanvasMember>,
     column: Option<ColumnBlock>,
     column_mode: bool,
     widened: Option<Widened>,
@@ -60,6 +63,7 @@ impl Session {
     /// until [`Session::put_view`] puts a view back.
     pub fn take_view(&mut self) -> WindowView {
         use std::mem::{replace, take};
+        let in_header_footer = self.in_header_footer();
         let start = self.doc.start_of(StoryRef::Body);
         WindowView {
             sel: replace(&mut self.sel, Selection::caret(start)),
@@ -70,6 +74,7 @@ impl Session {
             page_hint: take(&mut self.page_hint),
             hf_return: self.hf_return.take(),
             hf_section: self.hf_section.take(),
+            in_header_footer,
             section_ends: self.doc.sections().into_iter().map(|(end, _)| end).collect(),
             typing_open: take(&mut self.typing_open),
             join_next: take(&mut self.join_next),
@@ -78,6 +83,7 @@ impl Session {
             typing: self.typing.take(),
             math: self.math.take(),
             also_selected: take(&mut self.also_selected),
+            member: self.member.take(),
             column: self.column.take(),
             column_mode: take(&mut self.column_mode),
             widened: self.widened.take(),
@@ -97,6 +103,7 @@ impl Session {
             page_hint: self.page_hint,
             hf_return: self.hf_return.clone(),
             hf_section: self.hf_section,
+            in_header_footer: self.in_header_footer(),
             section_ends: self.doc.sections().into_iter().map(|(end, _)| end).collect(),
             // The new window hasn't typed: its first key starts an undo step of its own.
             typing_open: false,
@@ -107,6 +114,7 @@ impl Session {
             // An equation editing session is an input method's owner: the new window's is its own.
             math: self.math.clone().and_then(|m| Some(MathEdit { session: next_math_session()?, ..m })),
             also_selected: self.also_selected.clone(),
+            member: self.member.clone(),
             column: self.column.clone(),
             column_mode: self.column_mode,
             widened: self.widened.clone(),
@@ -118,8 +126,8 @@ impl Session {
     /// Make `v` the active document's view. When the document changed since `v` was taken
     /// (another window edited it, or `v` is of another document), its positions are clamped into
     /// the document, what only made sense for the text it was taken from (a column block, a
-    /// widened table selection, more selected objects, the word being typed) is dropped, and the
-    /// window's typing no longer joins its last undo step.
+    /// widened table selection, more selected objects, a shape picked in a drawing canvas, the
+    /// word being typed) is dropped, and the window's typing no longer joins its last undo step.
     pub fn put_view(&mut self, v: WindowView) {
         let WindowView {
             sel,
@@ -130,6 +138,7 @@ impl Session {
             page_hint,
             hf_return,
             hf_section,
+            in_header_footer,
             section_ends,
             typing_open,
             join_next,
@@ -138,6 +147,7 @@ impl Session {
             typing,
             math,
             also_selected,
+            member,
             column,
             column_mode,
             widened,
@@ -154,8 +164,6 @@ impl Session {
         self.page_hint = page_hint;
         self.column_mode = column_mode;
         self.math = math;
-        // A picked Drawing Canvas member (#2637) is not part of a view's saved selection.
-        self.member = None;
         if current {
             self.hf_return = hf_return;
             self.hf_section = hf_section;
@@ -165,6 +173,7 @@ impl Session {
             self.ime_text_join = ime_text_join;
             self.typing = typing;
             self.also_selected = also_selected;
+            self.member = member;
             self.column = column;
             self.widened = widened;
             return;
@@ -172,6 +181,14 @@ impl Session {
         self.hf_return = hf_return.map(|s| Selection { anchor: self.doc.clamp(&s.anchor), focus: self.doc.clamp(&s.focus) });
         self.hf_section =
             (document_id == self.document_id && self.doc.sections().into_iter().map(|(end, _)| end).eq(section_ends)).then_some(hf_section).flatten();
+        // Another window can close or undo the header while this view is parked. Restore its own
+        // body return before clamping the now-missing story into the body.
+        if document_id == self.document_id && in_header_footer && self.doc.story(self.sel.focus.story).is_none() {
+            self.hf_section = None;
+            if let Some(return_selection) = self.hf_return.take() {
+                self.sel = return_selection;
+            }
+        }
         self.typing_open = false;
         self.join_next = false;
         self.equation_join_next = false;
@@ -182,6 +199,7 @@ impl Session {
             self.pending = None;
         }
         self.also_selected = Vec::new();
+        self.member = None;
         self.column = None;
         self.widened = None;
         self.goal_x = None;

@@ -21,7 +21,7 @@ fn app_over(files: &Arc<ScriptedFiles>, document: wordcraft_doc::Document) -> Wo
 #[cfg(not(target_arch = "wasm32"))]
 fn drop_file(a: &mut WordApp, path: &std::path::Path) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    drop_files(a, vec![craft::platform::open::DroppedFile { path: Some(path.to_path_buf()), name, bytes: None }]);
+    drop_files(a, vec![craft::platform::open::DroppedFile { path: Some(path.to_path_buf()), name, bytes: None, handle: None }]);
 }
 
 /// The key of the dialog the host has open, if any.
@@ -471,6 +471,63 @@ fn find_replace_and_go_to_keys_like_word() {
     assert_eq!(h.state().session.find.results.len(), 2);
 }
 
+/// Repeating Find selects the displayed query even when the search field already owns the keyboard.
+#[test]
+fn find_selects_the_stored_query_once_when_invoked_again() {
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Kilns fire clay."})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(6);
+    let ctx = h.ctx.clone();
+    let find = |h: &mut Rig| press(h, egui::Key::F, egui::Modifiers::COMMAND);
+    let type_query = |h: &mut Rig, text: &str| {
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(2);
+    };
+    let caret = h.state().session.sel.clone();
+
+    find(&mut h);
+    assert!(h.state().session.view.nav_pane);
+    assert!(h.state().nav_query.is_empty());
+    type_query(&mut h, "quokka");
+    assert_eq!(h.state().nav_query, "quokka", "an empty Find field accepts typing");
+
+    h.state_mut().run("view.navigationPane", json!({"value": false})).unwrap();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.run_steps(2);
+    assert!(!h.state().session.view.nav_pane);
+    find(&mut h);
+    assert!(h.state().session.view.nav_pane, "the shortcut reopens the pane");
+    assert_eq!(h.state().nav_query, "quokka", "reopening keeps the displayed query until the user types");
+    type_query(&mut h, "x");
+    assert_eq!(h.state().nav_query, "x", "typing after reopening replaces the prior query");
+    type_query(&mut h, "y");
+    assert_eq!(h.state().nav_query, "xy", "ordinary typing continues at the caret");
+
+    press(&mut h, egui::Key::Home, egui::Modifiers::NONE);
+    h.state_mut().ui.nav_tab = "headings".into();
+    h.step();
+    find(&mut h);
+    assert_eq!(h.state().ui.nav_tab, "results", "the Find shortcut reached the command from the focused field");
+    type_query(&mut h, "z");
+    assert_eq!(h.state().nav_query, "z", "a repeated Find selects the query even though focus stayed in the field");
+
+    h.state_mut().canvas.focus_page(&ctx);
+    h.run_steps(2);
+    let field = h.get_by_label("Search document").rect();
+    let pos = egui::pos2(field.right() - 32.0, field.center().y);
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    type_query(&mut h, "q");
+    assert_eq!(h.state().nav_query, "zq", "a pointer focus places the caret without selecting the query");
+    assert_eq!(h.state().session.sel, caret, "testing the Find field keeps the document caret");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay.");
+}
+
 /// Inline-jobs Navigation pane harness: deterministic page picture renders without background-thread races.
 fn nav_pane_inline_harness() -> egui_kittest::Harness<'static, WordApp> {
     let jobs = Arc::new(craft::host::InlineJobs);
@@ -694,4 +751,33 @@ fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
         assert_eq!(found_count(&mut h), 3, "{command}: stepping through the pane's hits keeps the highlights");
         assert!(h.query_by_label("3 results").is_some(), "{command}: Results tab still lists the matches");
     }
+}
+
+/// #9929: Find Next runs the pane's search again. After an edit has moved the matches, they are
+/// still the pane's: the highlights and the Results list show them where they now are.
+#[test]
+fn find_next_after_an_edit_keeps_the_nav_pane_highlights_and_results() {
+    let mut app =
+        WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+        let lay = h.state_mut().session.layout();
+        crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+    };
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("Kilns".into()));
+    h.run_steps(2);
+    assert_eq!(found_count(&mut h), 3);
+    let before = h.state().session.find.results.clone();
+
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Two "})).unwrap();
+    h.state_mut().run("edit.findNext", json!({})).unwrap();
+    h.run_steps(2);
+    assert_ne!(h.state().session.find.results, before, "the edit moved the matches");
+    assert_eq!(found_count(&mut h), 3, "the refreshed matches are still the pane's");
+    assert!(h.query_by_label("3 results").is_some(), "the Results tab lists them");
 }
