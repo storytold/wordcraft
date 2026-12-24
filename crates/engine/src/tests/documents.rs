@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 use wordcraft_doc::{Document, Pos, StoryRef};
 
+use crate::cmd::canvas::selected_member;
 use crate::{Selection, Session};
 
 fn s() -> Session {
@@ -194,6 +195,35 @@ fn with_document_works_on_the_given_document_and_keeps_the_active_one() {
     s.with_document(a, |s| s.close_document(b)).unwrap().unwrap();
     assert_eq!(ids(&s), vec![a]);
     assert_eq!(s.document_id(), a);
+}
+
+/// Insert a drawing canvas with two shapes in it; the canvas is selected.
+fn insert_canvas(s: &mut Session) {
+    run(s, "insert.canvas", json!({}));
+    for kind in ["rectangle", "ellipse"] {
+        run(s, "insert.shape", json!({"kind": kind}));
+    }
+}
+
+/// The index of the shape picked in the selected drawing canvas.
+fn picked(s: &Session) -> Option<usize> {
+    selected_member(s).map(|(_, i, _)| i)
+}
+
+/// A shape picked in a drawing canvas belongs to its document, as the rest of the selection does
+/// (#11742): it is still picked after another document was shown, which doesn't get the pick
+/// though its own canvas is selected at the same place.
+#[test]
+fn a_shape_picked_in_a_canvas_stays_with_its_document() {
+    let mut s = s();
+    let a = s.document_id();
+    insert_canvas(&mut s);
+    run(&mut s, "select.member", json!({"index": 1}));
+    run(&mut s, "file.new", json!({}));
+    insert_canvas(&mut s);
+    assert_eq!(picked(&s), None, "nothing is picked in the other document");
+    s.activate(a).unwrap();
+    assert_eq!(picked(&s), Some(1));
 }
 
 /// A Read Aloud reading names its document: switching documents stops it, and turning citation
@@ -414,6 +444,32 @@ fn input_method_joins_stay_with_their_window() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(text(&s).trim(), "Hello", "B's typing is its own undo step");
     drop(a);
+}
+
+/// Each window on a document has its own shape picked in a drawing canvas; a new window starts with
+/// the same one. An edit made in another window ends the pick: its index can be another shape's
+/// now, and Delete would take that one.
+#[test]
+fn a_shape_picked_in_a_canvas_stays_with_its_window_until_another_window_edits() {
+    let mut s = s();
+    insert_canvas(&mut s);
+    run(&mut s, "select.member", json!({"index": 0}));
+    let second = s.copy_view();
+    let first = s.take_view();
+    s.put_view(second);
+    assert_eq!(picked(&s), Some(0), "the new window has the same selection");
+    run(&mut s, "select.member", json!({"index": 1}));
+    let second = s.take_view();
+    s.put_view(first);
+    assert_eq!(picked(&s), Some(0), "the first window keeps its own pick");
+    let first = s.take_view();
+    s.put_view(second);
+    assert_eq!(picked(&s), Some(1), "and the second its own");
+
+    run(&mut s, "canvas.member", json!({"index": 0, "delete": true}));
+    let _second = s.take_view();
+    s.put_view(first);
+    assert_eq!(picked(&s), None, "the second window took that shape out");
 }
 
 /// A password set in one window is no edit to the text: another window on the document comes

@@ -19,6 +19,15 @@ fn word_count() {
     assert_eq!(count_words(" -- "), 0);
 }
 
+/// Every break in a paragraph separates words, without spaces too. The column break (U+000E) is
+/// the one that Unicode doesn't class as whitespace.
+#[test]
+fn word_count_splits_at_line_page_and_column_breaks() {
+    for brk in [para::LINE_BREAK, para::PAGE_BREAK, para::COLUMN_BREAK] {
+        assert_eq!(count_words(&format!("left{brk}right")), 2, "{brk:?}");
+    }
+}
+
 /// #7223: em and en dashes separate words (without spaces too); hyphens and apostrophes don't.
 #[test]
 fn word_count_splits_at_em_and_en_dashes() {
@@ -126,6 +135,25 @@ fn word_count_keeps_a_cjk_list_label_one_word() {
     d.body = vec![Arc::new(Block::Para(p))];
     // The label 第十二章 stays one word (#4547 changed only document text); 总结 is two.
     assert_eq!(d.word_count(), 1 + 2);
+}
+
+/// #11481: numbered-list labels split at em and en dashes just like paragraph text.
+#[test]
+fn word_count_splits_numbered_list_labels_at_em_and_en_dashes() {
+    for dash in ['\u{2014}', '\u{2013}'] {
+        let mut d = Document::new();
+        let num_id = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        let aid = d.numbering.num(num_id).expect("list num exists").abstract_id;
+        let a = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).expect("abstract num exists");
+        a.levels[0].text = format!("Chapter %1{dash}Opening");
+        let mut p = Paragraph::with_text("Intro", CharProps::default());
+        p.props.numbering = Some(props::NumRef { num: num_id, level: 0 });
+        d.body = vec![Arc::new(Block::Para(p))];
+
+        let same_as_para = count_words(&format!("Chapter 1{dash}Opening Intro"));
+        assert_eq!(same_as_para, 4);
+        assert_eq!(d.word_count(), same_as_para, "dash U+{:04X}", dash as u32);
+    }
 }
 
 #[test]
