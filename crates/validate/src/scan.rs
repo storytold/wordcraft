@@ -6418,17 +6418,18 @@ impl CoreTimestampKind {
 }
 
 /// One `dcterms:created` or `dcterms:modified` element typed `dcterms:W3CDTF` extracted from a
-/// core-properties part. Raw text content is captured verbatim without trimming or normalization.
+/// core-properties part. Direct character data is captured without whitespace trimming after
+/// XML 1.0 §2.11 physical line-ending normalization (`\r\n` and lone `\r` -> `\n`; `&#13;` stays `\r`).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CoreTimestamp {
     pub kind: CoreTimestampKind,
-    /// Captured raw UTF-8 text content (prefix up to [`CORE_TIMESTAMP_VALUE_CAP`] bytes).
+    /// Captured UTF-8 direct character data (prefix up to [`CORE_TIMESTAMP_VALUE_CAP`] bytes).
     pub value: String,
-    /// True if the element's text content exceeded [`CORE_TIMESTAMP_VALUE_CAP`] bytes.
+    /// True if the normalized direct character data exceeded [`CORE_TIMESTAMP_VALUE_CAP`] bytes.
     pub truncated: bool,
-    /// Total UTF-8 byte length of direct text content (saturating).
+    /// Total UTF-8 byte length of normalized direct character data (saturating).
     pub byte_len: usize,
-    /// True iff every direct text byte omitted past [`CORE_TIMESTAMP_VALUE_CAP`] was an ASCII digit.
+    /// True iff every normalized direct text byte omitted past [`CORE_TIMESTAMP_VALUE_CAP`] was an ASCII digit.
     pub overflow_all_ascii_digits: bool,
     /// True if the element contained a nested child element (`Start` or `Empty`).
     pub has_child: bool,
@@ -6882,13 +6883,34 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
     Some((out, state.loss(capped)))
 }
 
-/// Append raw UTF-8 text or CDATA bytes to an active core-property timestamp element.
+/// Append UTF-8 text or CDATA bytes to an active core-property timestamp element, normalizing
+/// XML 1.0 §2.11 physical line endings (`\r\n` and lone `\r` -> `\n`) before bounded capture.
+/// Each `Event::Text` / `Event::CData` delivered by [`XmlReader`] (`quick-xml` `Reader<&[u8]>`
+/// with `allow_dangling_amp = false`) spans a maximal contiguous source run up to `<`, `&`, `]]>`,
+/// or EOF, so adjacent bytes of a physical `\r\n` pair cannot straddle two calls.
 fn append_core_timestamp_bytes(active: &mut Option<CoreTimestamp>, child_depth: usize, raw: &[u8]) -> Option<()> {
     if let Some(ts) = active.as_mut()
         && child_depth == 0
     {
         let chunk = std::str::from_utf8(raw).ok()?;
-        append_bounded_timestamp(ts, chunk);
+        let bytes = chunk.as_bytes();
+        let mut pos = 0;
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\r' {
+                if pos < i {
+                    append_bounded_timestamp(ts, chunk.get(pos..i)?);
+                }
+                append_bounded_timestamp(ts, "\n");
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                pos = i;
+            } else {
+                i += 1;
+            }
+        }
+        if pos < chunk.len() {
+            append_bounded_timestamp(ts, chunk.get(pos..)?);
+        }
     }
     Some(())
 }

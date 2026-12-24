@@ -13847,4 +13847,96 @@ mod round8_fallback_contributor_tests {
         assert_eq!(ts[0].byte_len, 5);
         assert!(!ts[0].truncated);
     }
+
+    #[test]
+    fn parse_coreprops_timestamps_normalizes_physical_line_endings_before_capture() {
+        let parse_one = |modified_inner: &str| -> scan::CoreTimestamp {
+            let xml = format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#,
+                    r#"</cp:coreProperties>"#,
+                ),
+                modified_inner
+            );
+            let mut guard = scan::ParseGuard::new(1000, 32);
+            let (mut ts, _) = scan::parse_coreprops_timestamps(&xml, 16, &mut guard).expect("well-formed");
+            assert_eq!(ts.len(), 1);
+            ts.remove(0)
+        };
+
+        // Prefix, suffix, wrapped, and interior physical CRLF and lone CR normalize to LF in both
+        // Text and CDATA events, while `&#13;` / `&#xD;` preserve CR verbatim.
+        for (label, inner, expected) in [
+            ("prefix CRLF text", "\r\n2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z"),
+            ("prefix CRLF cdata", "<![CDATA[\r\n2026-12-02T15:04:05Z]]>", "\n2026-12-02T15:04:05Z"),
+            ("suffix CRLF text", "2026-12-02T15:04:05Z\r\n", "2026-12-02T15:04:05Z\n"),
+            ("interior CRLF text", "2026-12-02T\r\n15:04:05Z", "2026-12-02T\n15:04:05Z"),
+            ("interior CRLF cdata", "<![CDATA[2026-12-02T\r\n15:04:05Z]]>", "2026-12-02T\n15:04:05Z"),
+            ("prefix CR text", "\r2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z"),
+            ("suffix CR text", "2026-12-02T15:04:05Z\r", "2026-12-02T15:04:05Z\n"),
+            ("interior CR text", "2026-12-02T\r15:04:05Z", "2026-12-02T\n15:04:05Z"),
+            ("interior CR cdata", "<![CDATA[2026-12-02T\r15:04:05Z]]>", "2026-12-02T\n15:04:05Z"),
+            ("prefix char ref CR", "&#13;2026-12-02T15:04:05Z", "\r2026-12-02T15:04:05Z"),
+            ("prefix char ref CR + LF", "&#13;\n2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+            ("prefix char ref hex CR + CRLF", "&#xD;\r\n2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+            ("suffix char ref CR", "2026-12-02T15:04:05Z&#13;", "2026-12-02T15:04:05Z\r"),
+            ("interior char ref CR", "2026-12-02T&#13;15:04:05Z", "2026-12-02T\r15:04:05Z"),
+            // Source adjacency: markup or references between CR and LF prevent CRLF collapsing.
+            ("CR + comment + LF", "\r<!--c-->\n2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("CR + CDATA LF", "\r<![CDATA[\n2026-12-02T15:04:05Z]]>", "\n\n2026-12-02T15:04:05Z"),
+            ("CDATA CR + LF", "<![CDATA[\r]]>\n2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("CR + char ref LF", "\r&#10;2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("CR + CRLF", "\r\r\n2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("no CR control", "2026-12-02T15:04:05Z", "2026-12-02T15:04:05Z"),
+        ] {
+            let ts = parse_one(inner);
+            assert_eq!(ts.value, expected, "{label}");
+            assert_eq!(ts.byte_len, expected.len(), "{label}");
+            assert!(!ts.truncated, "{label}");
+        }
+
+        // Capture cap straddle: byte 255 = '\r', byte 256 = '\n' -> normalized byte 255 = '\n'
+        // (256 bytes total, not truncated), whereas `&#13;\n` yields 257 bytes and truncates.
+        let exact_cap = parse_one(&format!("{}\r\n", "1".repeat(255)));
+        assert_eq!(exact_cap.value, format!("{}\n", "1".repeat(255)));
+        assert_eq!(exact_cap.byte_len, 256);
+        assert!(!exact_cap.truncated);
+        assert!(exact_cap.overflow_all_ascii_digits);
+
+        let ref_over_cap = parse_one(&format!("{}&#13;\n", "1".repeat(255)));
+        assert_eq!(ref_over_cap.value, format!("{}\r", "1".repeat(255)));
+        assert_eq!(ref_over_cap.byte_len, 257);
+        assert!(ref_over_cap.truncated);
+        assert!(!ref_over_cap.overflow_all_ascii_digits);
+
+        // Overflow accounting after a straddling CRLF: normalized '\n' fits at byte 255 so the
+        // overflow slice is strictly the trailing ASCII digit `'1'` (`overflow_all_ascii_digits == true`).
+        let straddle_digit_overflow = parse_one(&format!("{}\r\n1", "1".repeat(255)));
+        assert_eq!(straddle_digit_overflow.value, format!("{}\n", "1".repeat(255)));
+        assert_eq!(straddle_digit_overflow.byte_len, 257);
+        assert!(straddle_digit_overflow.truncated);
+        assert!(straddle_digit_overflow.overflow_all_ascii_digits);
+
+        // CRLF wholly inside the overflow slice produces normalized '\n' in overflow -> false.
+        let overflow_crlf = parse_one(&format!("{}\r\n1", "1".repeat(256)));
+        assert_eq!(overflow_crlf.value, "1".repeat(256));
+        assert_eq!(overflow_crlf.byte_len, 258);
+        assert!(overflow_crlf.truncated);
+        assert!(!overflow_crlf.overflow_all_ascii_digits);
+
+        // Multibyte UTF-8 adjacent to a cap-straddling CRLF preserves UTF-8 boundaries.
+        let mb_exact = parse_one(&format!("{}a\r\n", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_exact.value, format!("{}a\n", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_exact.byte_len, 256);
+        assert!(!mb_exact.truncated);
+
+        let mb_trunc = parse_one(&format!("{}\r\n\u{00E9}", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_trunc.value, format!("{}\n", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_trunc.byte_len, 257);
+        assert!(mb_trunc.truncated);
+        assert!(!mb_trunc.overflow_all_ascii_digits);
+    }
 }

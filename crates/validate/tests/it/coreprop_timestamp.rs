@@ -735,7 +735,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02-05:00",
         "15:04:05",
         "25:04:05Z",
-        "\r\n2026-12-02T15:04:05Z",
+        "&#13;\n2026-12-02T15:04:05Z", // character-data CR+LF (physical \r\n normalizes to measured LF)
         "2026-12-02T15:04:05Z\n",
         "2026-12-02T15:04:05Z\r",
         "2026-12-02\t15:04:05Z",
@@ -759,7 +759,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02T15:04:05+14:00",
         "2026-12-02T15:04:05GMT",
         "2026-12-02T15:04:05,123Z",
-        "\r\n2026-12-02T15:04:05Z",
+        "&#13;\n2026-12-02T15:04:05Z", // character-data CR+LF (physical \r\n normalizes to measured LF)
         "\u{00A0}2026-12-02T15:04:05Z",
         "2026-12-02Z",
         "2025-02-29",
@@ -2363,4 +2363,293 @@ fn coreprop_timestamp_abstain_note_matcher_binds_element_to_own_reason() {
         "swapped (dcterms:modified, capture budget) must not match real C+D folded note: {:?}",
         rep_cd.coverage_notes.last()
     );
+}
+
+fn assert_reports_grade_identically(label: &str, actual: &Report, expected: &Report) {
+    assert_eq!(actual.verdict, expected.verdict, "{label}: verdict mismatch");
+    assert_eq!(actual.findings.len(), expected.findings.len(), "{label}: findings count mismatch: {:?} vs {:?}", actual.findings, expected.findings);
+    for (a, e) in actual.findings.iter().zip(expected.findings.iter()) {
+        assert_eq!(
+            (&a.rule, a.severity, a.evidence, &a.part, &a.message),
+            (&e.rule, e.severity, e.evidence, &e.part, &e.message),
+            "{label}: finding mismatch"
+        );
+    }
+    assert_eq!(actual.coverage_notes, expected.coverage_notes, "{label}: coverage_notes mismatch");
+    assert_eq!(
+        actual.checks_run.contains(&"COREPROP-TIMESTAMP"),
+        expected.checks_run.contains(&"COREPROP-TIMESTAMP"),
+        "{label}: checks_run mismatch"
+    );
+}
+
+#[test]
+fn coreprop_timestamp_literal_crlf_grades_as_lf() {
+    // Prefix, suffix, wrapped, and interior literal CRLF placements across Text and CDATA on both
+    // carriers grade identically to the corresponding LF value.
+    let modified_cases: &[(&str, &str, &str, bool)] = &[
+        ("modified prefix CRLF text", "\r\n2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z", true),
+        ("modified prefix CRLF cdata", "<![CDATA[\r\n2026-12-02T15:04:05Z]]>", "\n2026-12-02T15:04:05Z", true),
+        ("modified wrapped suffix CRLF text", "\n  2026-12-02T15:04:05Z\r\n", "\n  2026-12-02T15:04:05Z\n", true),
+        ("modified wrapped both CRLF text", "\r\n  2026-12-02T15:04:05Z\r\n", "\n  2026-12-02T15:04:05Z\n", true),
+        ("modified wrapped 0sp both CRLF cdata", "<![CDATA[\r\n2026-12-02T15:04:05Z\r\n]]>", "\n2026-12-02T15:04:05Z\n", true),
+        // Unmeasured LF placements on modified remain Pass (no new refusal shape minted).
+        ("modified unmeasured suffix-only CRLF", "2026-12-02T15:04:05Z\r\n", "2026-12-02T15:04:05Z\n", false),
+        ("modified unmeasured interior CRLF after T", "2026-12-02T\r\n15:04:05Z", "2026-12-02T\n15:04:05Z", false),
+        ("modified unmeasured interior CRLF replacing T", "2026-12-02\r\n15:04:05Z", "2026-12-02\n15:04:05Z", false),
+    ];
+    for &(label, crlf_raw, lf_raw, expect_fail) in modified_cases {
+        let crlf_report = validate(&doc_with_core_xml(&core_xml_with_modified(crlf_raw)));
+        let lf_report = validate(&doc_with_core_xml(&core_xml_with_modified(lf_raw)));
+        assert_reports_grade_identically(label, &crlf_report, &lf_report);
+        if expect_fail {
+            assert_eq!(crlf_report.verdict, Verdict::Fail, "{label}: {crlf_report:?}");
+            let f = assert_finding(&crlf_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+            assert!(f.message.starts_with("coreprops/dcterms-modified/whitespace:"), "{label}: {:?}", f.message);
+        } else {
+            assert_eq!(crlf_report.verdict, Verdict::Pass, "{label}: {crlf_report:?}");
+            assert!(!has(&crlf_report, "COREPROP-TIMESTAMP"), "{label}: {:?}", crlf_report.findings);
+        }
+        assert!(crlf_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+    }
+
+    let created_cases: &[(&str, &str, &str, bool)] = &[
+        ("created prefix CRLF text", "\r\n2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z", true),
+        ("created prefix CRLF cdata", "<![CDATA[\r\n2026-12-02T15:04:05Z]]>", "\n2026-12-02T15:04:05Z", true),
+        ("created suffix CRLF text", "2026-12-02T15:04:05Z\r\n", "2026-12-02T15:04:05Z\n", true),
+        ("created suffix CRLF cdata", "<![CDATA[2026-12-02T15:04:05Z\r\n]]>", "2026-12-02T15:04:05Z\n", true),
+        // Unmeasured LF placements on created remain Pass.
+        ("created unmeasured wrapped CRLF", "\r\n  2026-12-02T15:04:05Z\r\n", "\n  2026-12-02T15:04:05Z\n", false),
+        ("created unmeasured interior CRLF after T", "2026-12-02T\r\n15:04:05Z", "2026-12-02T\n15:04:05Z", false),
+    ];
+    for &(label, crlf_raw, lf_raw, expect_fail) in created_cases {
+        let crlf_report = validate(&doc_with_core_xml(&core_xml_with_created(crlf_raw)));
+        let lf_report = validate(&doc_with_core_xml(&core_xml_with_created(lf_raw)));
+        assert_reports_grade_identically(label, &crlf_report, &lf_report);
+        if expect_fail {
+            assert_eq!(crlf_report.verdict, Verdict::Fail, "{label}: {crlf_report:?}");
+            let f = assert_finding(&crlf_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+            assert!(f.message.starts_with("coreprops/dcterms-created/whitespace:"), "{label}: {:?}", f.message);
+        } else {
+            assert_eq!(crlf_report.verdict, Verdict::Pass, "{label}: {crlf_report:?}");
+            assert!(!has(&crlf_report, "COREPROP-TIMESTAMP"), "{label}: {:?}", crlf_report.findings);
+        }
+        assert!(crlf_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+    }
+
+    // Source adjacency: markup or a character reference between CR and LF yields two LFs (unmeasured
+    // -> Pass), never collapsed into a single LF refusal.
+    for (label, inner) in [
+        ("CR + comment + LF", "\r<!--c-->\n2026-12-02T15:04:05Z"),
+        ("CR + CDATA LF", "\r<![CDATA[\n2026-12-02T15:04:05Z]]>"),
+        ("CDATA CR + LF", "<![CDATA[\r]]>\n2026-12-02T15:04:05Z"),
+        ("CR + char ref LF", "\r&#10;2026-12-02T15:04:05Z"),
+    ] {
+        for (carrier, xml) in [("modified", core_xml_with_modified(inner)), ("created", core_xml_with_created(inner))] {
+            let report = validate(&doc_with_core_xml(&xml));
+            assert_eq!(report.verdict, Verdict::Pass, "{carrier} {label}: {report:?}");
+            assert!(!has(&report, "COREPROP-TIMESTAMP"), "{carrier} {label}: {:?}", report.findings);
+            assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{carrier} {label}");
+        }
+    }
+}
+
+#[test]
+fn coreprop_timestamp_literal_lone_cr_grades_as_lf() {
+    let modified_cases: &[(&str, &str, &str, bool)] = &[
+        ("modified prefix CR text", "\r2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z", true),
+        ("modified prefix CR cdata", "<![CDATA[\r2026-12-02T15:04:05Z]]>", "\n2026-12-02T15:04:05Z", true),
+        ("modified wrapped suffix CR text", "\n  2026-12-02T15:04:05Z\r", "\n  2026-12-02T15:04:05Z\n", true),
+        ("modified wrapped both CR text", "\r  2026-12-02T15:04:05Z\r", "\n  2026-12-02T15:04:05Z\n", true),
+        ("modified wrapped 0sp both CR cdata", "<![CDATA[\r2026-12-02T15:04:05Z\r]]>", "\n2026-12-02T15:04:05Z\n", true),
+        ("modified unmeasured suffix-only CR", "2026-12-02T15:04:05Z\r", "2026-12-02T15:04:05Z\n", false),
+        ("modified unmeasured interior CR after T", "2026-12-02T\r15:04:05Z", "2026-12-02T\n15:04:05Z", false),
+        ("modified unmeasured CR+CRLF two LFs", "\r\r\n2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z", false),
+    ];
+    for &(label, cr_raw, lf_raw, expect_fail) in modified_cases {
+        let cr_report = validate(&doc_with_core_xml(&core_xml_with_modified(cr_raw)));
+        let lf_report = validate(&doc_with_core_xml(&core_xml_with_modified(lf_raw)));
+        assert_reports_grade_identically(label, &cr_report, &lf_report);
+        if expect_fail {
+            assert_eq!(cr_report.verdict, Verdict::Fail, "{label}: {cr_report:?}");
+            let f = assert_finding(&cr_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+            assert!(f.message.starts_with("coreprops/dcterms-modified/whitespace:"), "{label}: {:?}", f.message);
+        } else {
+            assert_eq!(cr_report.verdict, Verdict::Pass, "{label}: {cr_report:?}");
+            assert!(!has(&cr_report, "COREPROP-TIMESTAMP"), "{label}: {:?}", cr_report.findings);
+        }
+        assert!(cr_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+    }
+
+    let created_cases: &[(&str, &str, &str, bool)] = &[
+        ("created prefix CR text", "\r2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z", true),
+        ("created prefix CR cdata", "<![CDATA[\r2026-12-02T15:04:05Z]]>", "\n2026-12-02T15:04:05Z", true),
+        ("created suffix CR text", "2026-12-02T15:04:05Z\r", "2026-12-02T15:04:05Z\n", true),
+        ("created suffix CR cdata", "<![CDATA[2026-12-02T15:04:05Z\r]]>", "2026-12-02T15:04:05Z\n", true),
+        ("created unmeasured wrapped CR", "\r  2026-12-02T15:04:05Z\r", "\n  2026-12-02T15:04:05Z\n", false),
+        ("created unmeasured interior CR after T", "2026-12-02T\r15:04:05Z", "2026-12-02T\n15:04:05Z", false),
+    ];
+    for &(label, cr_raw, lf_raw, expect_fail) in created_cases {
+        let cr_report = validate(&doc_with_core_xml(&core_xml_with_created(cr_raw)));
+        let lf_report = validate(&doc_with_core_xml(&core_xml_with_created(lf_raw)));
+        assert_reports_grade_identically(label, &cr_report, &lf_report);
+        if expect_fail {
+            assert_eq!(cr_report.verdict, Verdict::Fail, "{label}: {cr_report:?}");
+            let f = assert_finding(&cr_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+            assert!(f.message.starts_with("coreprops/dcterms-created/whitespace:"), "{label}: {:?}", f.message);
+        } else {
+            assert_eq!(cr_report.verdict, Verdict::Pass, "{label}: {cr_report:?}");
+            assert!(!has(&cr_report, "COREPROP-TIMESTAMP"), "{label}: {:?}", cr_report.findings);
+        }
+        assert!(cr_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+    }
+}
+
+#[test]
+fn coreprop_timestamp_cr_char_ref_stays_distinct_from_literal_line_endings() {
+    // Character reference `&#13;` (and hex `&#xD;` / `&#x0D;`) resolves to genuine CR character data
+    // and must NOT grade as the measured LF refusal, whereas literal CR/CRLF in the same positions
+    // normalize to LF and refuse.
+    let modified_pairs: &[(&str, &str, &str)] = &[
+        ("modified prefix dec ref vs CRLF", "&#13;2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+        ("modified prefix hex ref vs CR", "&#xD;2026-12-02T15:04:05Z", "\r2026-12-02T15:04:05Z"),
+        ("modified prefix ref+LF vs CRLF", "&#13;\n2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+        ("modified prefix ref+CRLF vs CRLF", "&#13;\r\n2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+        ("modified wrapped prefix ref vs CRLF", "&#13;  2026-12-02T15:04:05Z\n", "\r\n  2026-12-02T15:04:05Z\n"),
+        ("modified wrapped suffix ref vs CRLF", "\n  2026-12-02T15:04:05Z&#13;", "\n  2026-12-02T15:04:05Z\r\n"),
+        ("modified wrapped both refs vs CRLF", "&#13;  2026-12-02T15:04:05Z&#13;", "\r\n  2026-12-02T15:04:05Z\r\n"),
+    ];
+    for &(label, ref_raw, lit_raw) in modified_pairs {
+        let ref_report = validate(&doc_with_core_xml(&core_xml_with_modified(ref_raw)));
+        assert_eq!(ref_report.verdict, Verdict::Pass, "{label} (char ref must abstain): {ref_report:?}");
+        assert!(!has(&ref_report, "COREPROP-TIMESTAMP"), "{label} (char ref): {:?}", ref_report.findings);
+        assert!(ref_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} (char ref)");
+
+        let lit_report = validate(&doc_with_core_xml(&core_xml_with_modified(lit_raw)));
+        assert_eq!(lit_report.verdict, Verdict::Fail, "{label} (literal must refuse): {lit_report:?}");
+        let f = assert_finding(&lit_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/whitespace:"), "{label}: {:?}", f.message);
+    }
+
+    let created_pairs: &[(&str, &str, &str)] = &[
+        ("created prefix dec ref vs CRLF", "&#13;2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+        ("created prefix hex ref vs CR", "&#x0D;2026-12-02T15:04:05Z", "\r2026-12-02T15:04:05Z"),
+        ("created prefix ref+LF vs CRLF", "&#13;\n2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+        ("created suffix dec ref vs CRLF", "2026-12-02T15:04:05Z&#13;", "2026-12-02T15:04:05Z\r\n"),
+        ("created suffix hex ref vs CR", "2026-12-02T15:04:05Z&#xD;", "2026-12-02T15:04:05Z\r"),
+        ("created suffix ref+LF vs CRLF", "2026-12-02T15:04:05Z&#13;\n", "2026-12-02T15:04:05Z\r\n"),
+    ];
+    for &(label, ref_raw, lit_raw) in created_pairs {
+        let ref_report = validate(&doc_with_core_xml(&core_xml_with_created(ref_raw)));
+        assert_eq!(ref_report.verdict, Verdict::Pass, "{label} (char ref must abstain): {ref_report:?}");
+        assert!(!has(&ref_report, "COREPROP-TIMESTAMP"), "{label} (char ref): {:?}", ref_report.findings);
+        assert!(ref_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} (char ref)");
+
+        let lit_report = validate(&doc_with_core_xml(&core_xml_with_created(lit_raw)));
+        assert_eq!(lit_report.verdict, Verdict::Fail, "{label} (literal must refuse): {lit_report:?}");
+        let f = assert_finding(&lit_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}");
+        assert!(f.message.starts_with("coreprops/dcterms-created/whitespace:"), "{label}: {:?}", f.message);
+    }
+
+    // Interior `&#13;` abstains on both carriers as on the base head.
+    for (carrier, xml) in [
+        ("modified interior ref", core_xml_with_modified("2026-12-02T&#13;15:04:05Z")),
+        ("created interior ref", core_xml_with_created("2026-12-02T&#13;15:04:05Z")),
+    ] {
+        let report = validate(&doc_with_core_xml(&xml));
+        assert_eq!(report.verdict, Verdict::Pass, "{carrier}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{carrier}: {:?}", report.findings);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{carrier}");
+    }
+}
+
+#[test]
+fn coreprop_timestamp_crlf_straddling_capture_cap_follows_normalized_stream() {
+    // 1. Measured wrapped-whitespace shape whose trailing CRLF straddles the 256-byte capture cap:
+    // raw = 1 + 234 + 20 + 2 = 257 bytes (CR at byte 255, LF at byte 256); normalized = 256 bytes.
+    let wrapped_straddle = format!("\n{}2026-12-02T15:04:05Z\r\n", " ".repeat(234));
+    let wrapped_lf = format!("\n{}2026-12-02T15:04:05Z\n", " ".repeat(234));
+    assert_eq!(wrapped_straddle.len(), 257);
+    assert_eq!(wrapped_lf.len(), 256);
+    let r_straddle = validate(&doc_with_core_xml(&core_xml_with_modified(&wrapped_straddle)));
+    let r_lf = validate(&doc_with_core_xml(&core_xml_with_modified(&wrapped_lf)));
+    assert_reports_grade_identically("wrapped trailing CRLF straddle (257 raw -> 256 norm)", &r_straddle, &r_lf);
+    assert_eq!(r_straddle.verdict, Verdict::Fail, "{r_straddle:?}");
+    let f = assert_finding(&r_straddle, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
+    assert!(f.message.starts_with("coreprops/dcterms-modified/whitespace:"), "{:?}", f.message);
+    assert!(r_straddle.checks_run.contains(&"COREPROP-TIMESTAMP"));
+
+    // Both ends CRLF (raw 258 -> normalized 256) also fits cleanly within the cap and refuses.
+    let wrapped_both = format!("\r\n{}2026-12-02T15:04:05Z\r\n", " ".repeat(234));
+    assert_eq!(wrapped_both.len(), 258);
+    let r_both = validate(&doc_with_core_xml(&core_xml_with_modified(&wrapped_both)));
+    assert_reports_grade_identically("wrapped double CRLF (258 raw -> 256 norm)", &r_both, &r_lf);
+
+    // One byte longer after normalization (258 raw -> 257 normalized) genuinely exceeds the cap.
+    let wrapped_over = format!("\n{}2026-12-02T15:04:05Z\r\n", " ".repeat(235));
+    let r_over = validate(&doc_with_core_xml(&core_xml_with_modified(&wrapped_over)));
+    assert_eq!(r_over.verdict, Verdict::Incomplete, "{r_over:?}");
+    assert!(!has(&r_over, "COREPROP-TIMESTAMP"));
+    assert!(!r_over.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_abstain_note("wrapped 257 normalized bytes", &r_over, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+
+    // 2. Unprobed value with CRLF straddling bytes 255..257 (257 raw -> 256 normalized) does NOT
+    // truncate (Pass + checks_run), whereas `&#13;\n` yields 257 bytes and truncates (Incomplete).
+    let digits_crlf = format!("{}\r\n", "1".repeat(255));
+    let digits_crlf_cdata = format!("<![CDATA[{}]]>", digits_crlf);
+    let digits_ref_lf = format!("{}&#13;\n", "1".repeat(255));
+    for (label, raw_text, raw_cdata, raw_ref, elem, build) in [
+        (
+            "modified",
+            digits_crlf.as_str(),
+            digits_crlf_cdata.as_str(),
+            digits_ref_lf.as_str(),
+            "dcterms:modified",
+            core_xml_with_modified as fn(&str) -> String,
+        ),
+        (
+            "created",
+            digits_crlf.as_str(),
+            digits_crlf_cdata.as_str(),
+            digits_ref_lf.as_str(),
+            "dcterms:created",
+            core_xml_with_created as fn(&str) -> String,
+        ),
+    ] {
+        for (kind, payload) in [("text", raw_text), ("cdata", raw_cdata)] {
+            let report = validate(&doc_with_core_xml(&build(payload)));
+            assert_eq!(report.verdict, Verdict::Pass, "{label} {kind} 255+'\\r\\n' must not truncate: {report:?}");
+            assert!(report.findings.is_empty(), "{label} {kind}: {:?}", report.findings);
+            assert!(report.coverage_notes.is_empty(), "{label} {kind}: {:?}", report.coverage_notes);
+            assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} {kind}");
+        }
+
+        let ref_report = validate(&doc_with_core_xml(&build(raw_ref)));
+        assert_eq!(ref_report.verdict, Verdict::Incomplete, "{label} 255+'&#13;\\n' must truncate: {ref_report:?}");
+        assert!(!has(&ref_report, "COREPROP-TIMESTAMP"), "{label} ref: {:?}", ref_report.findings);
+        assert!(!ref_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} ref");
+        assert_abstain_note(&format!("{label} 255+'&#13;\\n'"), &ref_report, "docProps/core.xml", elem, "exceeds the capture budget");
+    }
+
+    // 3. Overflow-length collisions with G82 (300 normalized bytes) or G86 (280 normalized bytes)
+    // containing a straddling or overflow CRLF must NEVER mint a measured overlong refusal.
+    for (label, value) in [
+        ("G82-len straddling CRLF", format!("{}\r\n{}", "1".repeat(255), "1".repeat(44))),
+        ("G82-len overflow CRLF", format!("{}\r\n{}", "1".repeat(256), "1".repeat(43))),
+        ("G86-len straddling CRLF", format!("2026-12-02T15:04:05Z{}\r\n{}", "1".repeat(235), "1".repeat(24))),
+        ("G86-len overflow CRLF", format!("2026-12-02T15:04:05Z{}\r\n{}", "1".repeat(236), "1".repeat(23))),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(&value)));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+    }
 }
