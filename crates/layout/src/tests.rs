@@ -28,6 +28,7 @@ mod nbsp;
 mod nested_cant_split;
 mod nested_table;
 mod numeral;
+mod overflow;
 mod pages;
 mod picture_glue;
 mod picture_glue_touching;
