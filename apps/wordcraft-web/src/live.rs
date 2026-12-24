@@ -462,6 +462,12 @@ struct PendingSave {
 }
 
 /// The client side of craft-live's embed contract (see the module's documentation).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveOrigin {
+    File,
+    Shell,
+}
+
 pub struct Live {
     pub cfg: Config,
     pub phase: Phase,
@@ -497,6 +503,12 @@ pub struct Live {
     outstanding_save_ids: std::collections::HashSet<u64>,
     /// Shell-initiated Save obligations that settle when craft-live reports `saved`.
     shell_saves_waiting: usize,
+    /// Origins of outstanding user Saves in request order.
+    save_origins: std::collections::VecDeque<SaveOrigin>,
+    /// Origin of each delegated upload save id.
+    pending_origins: std::collections::HashMap<u64, SaveOrigin>,
+    /// Successful user uploads whose provider `saved` echo should not settle another Save.
+    upload_echo_pending: usize,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
@@ -548,6 +560,9 @@ impl Live {
             local_save_failures: std::collections::HashSet::new(),
             outstanding_save_ids: std::collections::HashSet::new(),
             shell_saves_waiting: 0,
+            save_origins: std::collections::VecDeque::new(),
+            pending_origins: std::collections::HashMap::new(),
+            upload_echo_pending: 0,
             copied: false,
             pending: Vec::new(),
             inflight: 0,
@@ -790,6 +805,7 @@ impl Live {
                 "collab/leave" => {
                     // The engine left on its own (another document replaced this one).
                     if matches!(self.phase, Phase::Live | Phase::Waiting | Phase::Fetching) {
+                        self.settle_pending_shell_saves(false);
                         self.send_now(&Frame::Control(json!({"type": "bye"})));
                         self.disconnect(1000, "left");
                         self.phase = Phase::Closed;
@@ -983,8 +999,10 @@ impl Live {
                 }
                 self.out.push(Action::Status(tl!("Saved to Nextcloud").to_string()));
                 self.set_modified(s, modified);
-                if self.shell_saves_waiting > 0 {
-                    self.shell_saves_waiting -= 1;
+                if self.upload_echo_pending > 0 {
+                    self.upload_echo_pending -= 1;
+                } else if self.shell_saves_waiting > 0 {
+                    self.settle_shell_obligation();
                     self.saved(true);
                 }
                 self.saved_rev = (!server_modified && !newer && kept && (had_save_req || !s.dirty)).then(|| s.rev());
@@ -1002,7 +1020,7 @@ impl Live {
                     if id.is_some_and(|id| self.outstanding_save_ids.remove(&id)) {
                         self.settle_shell_obligation();
                         self.saved(false);
-                    } else if id.is_some() && self.shell_saves_waiting > 0 {
+                    } else if id.is_some() && self.shell_saves_waiting > 0 && self.outstanding_save_ids.is_empty() {
                         // A provider-identified failure for a shell-delegated Save.
                         self.settle_shell_obligation();
                         self.saved(false);
@@ -1146,7 +1164,21 @@ impl Live {
     }
 
     fn begin_save(&mut self) {
+        self.begin_save_origin(SaveOrigin::File);
+    }
+
+    fn begin_save_origin(&mut self, origin: SaveOrigin) {
         self.saves_outstanding = self.saves_outstanding.saturating_add(1);
+        self.save_origins.push_back(origin);
+        if origin == SaveOrigin::Shell {
+            self.shell_saves_waiting += 1;
+        }
+    }
+
+    fn settle_origin(&mut self, id: u64) {
+        if self.pending_origins.remove(&id) == Some(SaveOrigin::Shell) {
+            self.settle_shell_obligation();
+        }
     }
 
     fn saved(&mut self, success: bool) {
@@ -1167,6 +1199,8 @@ impl Live {
             self.shell_saves_waiting -= 1;
             self.saved(success);
         }
+        self.pending_origins.clear();
+        self.upload_echo_pending = 0;
     }
 
     fn expired(&mut self, s: &mut Session) {
@@ -1302,6 +1336,7 @@ impl Live {
     fn save_request(&mut self, s: &mut Session, v: &Json) {
         let Some(id) = v.get("id").and_then(Json::as_u64) else { return };
         let user_save = self.saves_outstanding > self.pending_user_saves.len() && v.get("autosave").and_then(Json::as_bool) != Some(true);
+        let save_origin = if user_save { self.save_origins.pop_front().unwrap_or(SaveOrigin::File) } else { SaveOrigin::File };
         let url = v.get("url").and_then(Json::as_str).unwrap_or("").to_string();
         let upload = v.get("mode").and_then(Json::as_str) == Some("upload");
         // Never hand the session bearer token to a different origin named by the server.
@@ -1311,7 +1346,9 @@ impl Live {
             self.save_result(id, why);
             if user_save {
                 self.local_save_failures.insert(id);
-                self.settle_shell_obligation();
+                if save_origin == SaveOrigin::Shell {
+                    self.settle_shell_obligation();
+                }
                 self.saved(false);
                 self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
             }
@@ -1325,7 +1362,9 @@ impl Live {
             self.save_result(id, why);
             if user_save {
                 self.local_save_failures.insert(id);
-                self.settle_shell_obligation();
+                if save_origin == SaveOrigin::Shell {
+                    self.settle_shell_obligation();
+                }
                 self.saved(false);
                 self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
             }
@@ -1334,6 +1373,7 @@ impl Live {
         if user_save {
             self.pending_user_saves.insert(id);
             self.outstanding_save_ids.insert(id);
+            self.pending_origins.insert(id, save_origin);
         }
         self.save_rev = Some(s.rev());
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
@@ -1371,7 +1411,7 @@ impl Live {
                 if self.pending_user_saves.remove(&p.save) {
                     self.outstanding_save_ids.remove(&p.save);
                     self.local_save_failures.insert(p.save);
-                    self.settle_shell_obligation();
+                    self.settle_origin(p.save);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
                 }
@@ -1412,7 +1452,8 @@ impl Live {
                     self.copied = false;
                 }
                 if user_save {
-                    self.settle_shell_obligation();
+                    self.settle_origin(save);
+                    self.upload_echo_pending += 1;
                     self.saved(true);
                 }
             }
@@ -1423,7 +1464,7 @@ impl Live {
                 self.save_result(save, &why);
                 if user_save {
                     self.local_save_failures.insert(save);
-                    self.settle_shell_obligation();
+                    self.settle_origin(save);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
                 }
@@ -1433,7 +1474,7 @@ impl Live {
                 self.save_result(save, &e);
                 if user_save {
                     self.local_save_failures.insert(save);
-                    self.settle_shell_obligation();
+                    self.settle_origin(save);
                     self.saved(false);
                     self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &e)])));
                 }
@@ -1473,8 +1514,7 @@ impl Live {
         match m.get("type").and_then(Json::as_str).unwrap_or("") {
             // The shell already told the server: nothing to do but show it.
             "craft-live:save" if !self.cfg.view && !matches!(self.phase, Phase::Closed | Phase::Expired | Phase::Failed) => {
-                self.shell_saves_waiting += 1;
-                self.begin_save();
+                self.begin_save_origin(SaveOrigin::Shell);
                 self.out.push(Action::Status(tl!("Saving to Nextcloud…").to_string()));
             }
             "craft-live:close" => self.close(s),
