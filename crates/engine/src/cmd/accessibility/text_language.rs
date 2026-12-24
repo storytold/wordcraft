@@ -2,38 +2,45 @@
 //! screen reader that switches voices by language, and proofing, would treat it as the wrong
 //! language (WCAG 3.1.2, Language of Parts). Only whole paragraphs with one English, Spanish,
 //! French, German or Portuguese proofing language are checked, by [`super::function_words`]. The
-//! tip names the paragraph's proofing language, never a guess at the right one: related
+//! tip names the paragraph's current proofing language and never suggests another: related
 //! languages can look alike.
 //!
 //! Skipped, so the text checked is the text read and the language is the one set on it:
-//! - a paragraph whose text runs have no language, one that isn't a well-formed tag
+//! - a paragraph whose text runs (any run with something other than spaces and objects, so
+//!   punctuation and digits too) have no language, a tag not shaped like a language tag
 //!   ([`primary`]), one the check doesn't know, or more than one primary language (`en-US` and
 //!   `en-GB` are both English);
 //! - fields (their result is generated text), hyperlinks (addresses and link titles), hidden and
 //!   no-proof text, tracked insertions and deletions (what is read depends on whether they're
 //!   accepted), right-to-left and complex-script runs (their language is the complex-script
 //!   one): on any run, spaces included, since a hidden or deleted space joins two words;
-//! - symbol fonts (their letters stand for other characters), on runs with letters;
+//! - symbol fonts (their letters stand for other characters), on runs other than spaces and
+//!   objects;
 //! - ruby and opaque objects (part of their text isn't in the paragraph);
 //! - paragraphs in the Bibliography style or one based on it, by id or name: entries keep titles
 //!   in their own language;
 //! - paragraphs over [`MAX_TEXT_BYTES`] or [`MAX_RUNS`], and those with fewer words than the
 //!   check needs, before any formatting is resolved.
 //!
-//! In a table, the table style's text formatting counts like the paragraph's own (see
-//! [`Checker::table_layers`]). Its conditional parts (first row, bands…) aren't matched to the
-//! cell, so each is tried: the paragraph is checked only when every part leaves it readable and
-//! in the same language. A language or hidden text set on any part, even one the cell doesn't
-//! use, or on an enclosing table, skips it.
+//! In a table, the style of the innermost table counts, below the paragraph's styles and direct
+//! formatting, as in layout and proofing; an enclosing table's style gives a nested table's text
+//! nothing. Its conditional parts (first row, bands…) aren't matched to the cell, so each is
+//! tried (see [`Checker::table_layers`]): the paragraph is checked only when, with every part,
+//! its runs are readable and resolve to the same language. A part skips the paragraph only when
+//! it changes that outcome: a part's French over Spanish text in direct formatting changes
+//! nothing; a part's French under the paragraph's default does.
 //!
-//! A space or object tagged with another language doesn't make a paragraph mixed: it has no
-//! sound and no spelling, and editing often leaves stray tags on spaces. Pictures, shapes, note
+//! The language of a run with only spaces and objects isn't read, so a missing, unsupported or
+//! other language there doesn't make a paragraph mixed: no word has that language, and editing
+//! often leaves stray tags on spaces. Hidden, no-proof, tracked or linked spaces still count. Pictures, shapes, note
 //! references and bookmark, comment and content-control marks separate words like spaces.
 //! Headings and captions are checked like any paragraph; they are rarely long enough.
 //!
 //! Tips are added after every other finding, so they only fill room the report has left.
 
 use serde_json::json;
+use std::rc::Rc;
+
 use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::styles::TablePart;
 use wordcraft_doc::{CharProps, Paragraph, Path, Pos, StoryRef};
@@ -124,6 +131,13 @@ fn letter_runs(text: &str, enough: usize) -> usize {
     runs
 }
 
+/// Of character formatting `c`, only what decides whether the check reads a run: its language,
+/// the [`unreadable`] flags and its font (a symbol font). Colours and the like are dropped, so
+/// table style parts that differ only in those count once.
+fn eligibility(c: &CharProps) -> CharProps {
+    CharProps { lang: c.lang.clone(), hidden: c.hidden, no_proof: c.no_proof, rtl: c.rtl, cs: c.cs, font: c.font.clone(), ..CharProps::default() }
+}
+
 /// Character formatting that makes a run's text not the text read, or not proofed as tagged.
 fn unreadable(c: &wordcraft_doc::resolve::ResolvedChar) -> bool {
     c.hidden || c.no_proof || c.rtl || c.cs
@@ -138,7 +152,8 @@ impl Checker<'_> {
         if letter_runs(&p.text, MIN_WORDS) < MIN_WORDS {
             return;
         }
-        let Some(primary) = self.paragraph_language(story, path, p) else { return };
+        let layers = self.cell_layers(story, path);
+        let Some(primary) = self.paragraph_language(&layers, p) else { return };
         let Some(name) = language_name(&primary) else { return };
         if other_language(&p.text, &primary).is_none() {
             return;
@@ -162,7 +177,7 @@ impl Checker<'_> {
 
     /// The one primary proofing language of every text run of `p`, or `None` when the paragraph
     /// isn't one the check reads (see the module docs).
-    fn paragraph_language(&self, story: StoryRef, path: &Path, p: &Paragraph) -> Option<String> {
+    fn paragraph_language(&self, layers: &[Option<CharProps>], p: &Paragraph) -> Option<String> {
         let doc = self.doc;
         if p.objects.iter().any(|o| {
             matches!(
@@ -182,7 +197,6 @@ impl Checker<'_> {
         {
             return None;
         }
-        let layers = self.table_layers(story, path);
         let mut language: Option<String> = None;
         for (range, props) in p.run_ranges() {
             let text = p.text.get(range)?;
@@ -193,7 +207,7 @@ impl Checker<'_> {
             if words && props.sym_font.is_some() {
                 return None;
             }
-            for layer in &layers {
+            for layer in layers {
                 let rc = doc.styles.resolve_char_in(style, layer.as_ref(), props);
                 if unreadable(&rc) {
                     return None;
@@ -215,34 +229,41 @@ impl Checker<'_> {
         language
     }
 
-    /// The table style text formatting `path` may have: `[None]` outside a table; in one, the
-    /// whole table's formatting, and that with each conditional part over it, for its table and
-    /// every enclosing one.
-    fn table_layers(&self, story: StoryRef, path: &Path) -> Vec<Option<CharProps>> {
-        let mut layers = Vec::new();
-        let mut at = path.clone();
-        while let Some((tp, _, _)) = at.cell() {
-            if let Some(st) = self.doc.table(story, &tp).and_then(|t| t.props.style.as_deref()).and_then(|id| self.doc.styles.table_style(id)) {
-                let whole = st.part(TablePart::WholeTable).chr;
-                for part in TablePart::ALL {
-                    let mut chr = whole.clone();
-                    if part != TablePart::WholeTable {
-                        let own = st.part(part).chr;
-                        if own == CharProps::default() {
-                            continue;
-                        }
-                        chr.overlay(&own);
-                    }
-                    let layer = Some(chr);
-                    if !layers.contains(&layer) {
-                        layers.push(layer);
-                    }
-                }
-            }
-            at = tp;
+    /// [`Self::table_layers`] for the paragraph at `path`, kept for the rest of its table.
+    fn cell_layers(&mut self, story: StoryRef, path: &Path) -> Rc<[Option<CharProps>]> {
+        let table = path.cell().map(|(tp, _, _)| tp);
+        if let Some((s, t, layers)) = &self.layer_cache
+            && *s == story
+            && *t == table
+        {
+            return Rc::clone(layers);
         }
-        if layers.is_empty() {
-            layers.push(None);
+        let layers: Rc<[Option<CharProps>]> = self.table_layers(story, table.as_ref()).into();
+        self.layer_cache = Some((story, table, Rc::clone(&layers)));
+        layers
+    }
+
+    /// The table style text formatting the paragraphs of `table` (its innermost table, if any)
+    /// may have, as far as the check reads it ([`eligibility`]): `[None]` outside a styled table;
+    /// in one, the whole table's formatting and that with each conditional part over it, without
+    /// repeats.
+    fn table_layers(&self, story: StoryRef, table: Option<&Path>) -> Vec<Option<CharProps>> {
+        let style =
+            table.and_then(|tp| self.doc.table(story, tp)).and_then(|t| t.props.style.as_deref()).and_then(|id| self.doc.styles.table_style(id));
+        let Some(st) = style else { return vec![None] };
+        let whole = eligibility(&st.part(TablePart::WholeTable).chr);
+        let mut layers = vec![Some(whole.clone())];
+        for part in TablePart::ALL.into_iter().filter(|&p| p != TablePart::WholeTable) {
+            let own = eligibility(&st.part(part).chr);
+            if own == CharProps::default() {
+                continue;
+            }
+            let mut chr = whole.clone();
+            chr.overlay(&own);
+            let layer = Some(chr);
+            if !layers.contains(&layer) {
+                layers.push(layer);
+            }
         }
         layers
     }

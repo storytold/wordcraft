@@ -302,8 +302,8 @@ fn bibliography_paragraphs_are_skipped_through_the_style_chain() {
 
 type Setup = Box<dyn Fn(&mut StyleSheet)>;
 
-/// A document whose second block is a table in style `style` (or a table in such a table, when
-/// `nested`) with `text` in its cell, styles changed by `setup`, and that cell's path.
+/// A document whose second block is a table in style `style` (or an unstyled table in such a
+/// table, when `nested`) with `text` in its cell, styles changed by `setup`, and that cell's path.
 fn in_table(style: Option<&str>, nested: bool, text: &str, setup: &dyn Fn(&mut StyleSheet)) -> (Document, Path) {
     let mut doc = one("Before the table.", CharProps::default());
     let mut table = Table::new(1, 1, 200.0);
@@ -311,6 +311,7 @@ fn in_table(style: Option<&str>, nested: bool, text: &str, setup: &dyn Fn(&mut S
     let content = vec![para_block(Paragraph::with_text(text, CharProps::default()))];
     let cell = if nested {
         let mut inner = Table::new(1, 1, 100.0);
+        inner.props.style = None;
         inner.rows[0].cells[0].blocks = content;
         table.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner))];
         Path(vec![1, 0, 0, 0, 0, 0, 0])
@@ -364,7 +365,6 @@ fn table_style_formatting_counts_like_formatting_on_the_text() {
                 set_part(s, "TableGrid", TablePart::FirstCol, hidden());
             }),
         ),
-        ("enclosing table hidden", "TableGrid", true, part(TablePart::WholeTable, hidden())),
         ("a part's own language", "TableGrid", false, part(TablePart::FirstRow, lang("fr-FR"))),
     ];
     let mut tipped = Vec::new();
@@ -390,6 +390,38 @@ fn table_style_formatting_counts_like_formatting_on_the_text() {
     assert!(found[0]["issue"].as_str().unwrap().contains("Spanish"));
     let (doc, _) = in_table(Some("TableGrid"), false, SPANISH, &spanish_table);
     assert!(tips(&doc).is_empty(), "Spanish in a Spanish table");
+
+    // A table in a table takes nothing from the outer table's style, as in layout and proofing:
+    // an unstyled inner table under a Spanish or hidden outer one has the document's English.
+    let outer = |chr: CharProps| {
+        move |s: &mut StyleSheet| {
+            set_part(s, "TableGrid", TablePart::WholeTable, chr.clone());
+            for st in s.styles.iter_mut().filter(|st| st.kind == StyleKind::Paragraph) {
+                st.chr.lang = None;
+            }
+            s.default_chr.lang = Some("en-US".into());
+        }
+    };
+    let (doc, _) = in_table(Some("TableGrid"), true, ENGLISH, &outer(lang("es-ES")));
+    assert!(tips(&doc).is_empty(), "English in an unstyled table inside a Spanish one: {:?}", tips(&doc));
+    let (doc, _) = in_table(Some("TableGrid"), true, SPANISH, &outer(lang("es-ES")));
+    let found = tips(&doc);
+    assert_eq!(found.len(), 1, "Spanish in an unstyled table inside a Spanish one");
+    assert!(found[0]["issue"].as_str().unwrap().contains("English"));
+    let (doc, _) = in_table(Some("TableGrid"), true, SPANISH, &outer(hidden()));
+    assert_eq!(tips(&doc).len(), 1, "an outer table's hidden text doesn't hide a nested table's");
+
+    // Each table's own style, one after the other: hidden, then plain.
+    let (mut doc, _) = in_table(Some("Hidden"), false, SPANISH, &|s: &mut StyleSheet| {
+        let base = s.styles.iter().find(|st| st.id == "TableGrid").unwrap().clone();
+        s.styles.push(Style { id: "Hidden".into(), name: "Hidden".into(), builtin: false, ..base });
+        set_part(s, "Hidden", TablePart::WholeTable, hidden());
+    });
+    let mut plain = Table::new(1, 1, 200.0);
+    plain.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text(SPANISH, CharProps::default()))];
+    doc.body.push(Arc::new(Block::Table(plain)));
+    let found = tips(&doc);
+    assert_eq!(found.iter().map(|t| t["where"].clone()).collect::<Vec<_>>(), vec![json!([2, 0, 0, 0])], "only the plain table's cell");
 }
 
 #[test]
