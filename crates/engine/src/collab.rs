@@ -862,7 +862,18 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
                     }
                     r.pinned = None;
                     s.collab.room = Some(r);
-                    return Some(Err(CmdError::Disabled(format!("{id}: use Stop Protection to lift the document's protection"))));
+                    if did == 0 {
+                        return Some(Err(CmdError::Disabled(format!("{id}: use Stop Protection to lift the document's protection"))));
+                    }
+                    // Match local undo_steps: earlier accepted steps stay and are reported so a
+                    // caller can retry only the remaining count.
+                    let mut out = crate::cmd::sel_result(s).unwrap_or(Json::Null);
+                    if let Some(o) = out.as_object_mut() {
+                        o.insert("perUser".into(), json!(true));
+                        o.insert(if undo { "undone" } else { "redone" }.into(), json!(did));
+                        o.insert("stopped".into(), json!("protection"));
+                    }
+                    return Some(Ok(out));
                 }
                 did += 1;
                 if undo {
