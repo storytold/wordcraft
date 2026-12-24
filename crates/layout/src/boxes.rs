@@ -542,6 +542,9 @@ pub(crate) fn mark_alone(pl: &ParaLayout, k: usize) -> bool {
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
 pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
+    // The label's line, and the room it needs up to its text past the left indent added below.
+    // Found once: `label_line` reads through the first line's clusters.
+    let label_room = pl.label.as_ref().map(|lab| (pl.label_line(), lab.text_x - pl.rp.indent_left.max(0.0)));
     let widest = pl
         .lines
         .iter()
@@ -564,8 +567,14 @@ pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
                 }
                 right - left
             };
-            // The first line reserves this room again when laid out at the smaller width.
-            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 }
+            let label = label_room.filter(|&(at, _)| at == li).map_or(0.0, |(_, room)| room);
+            if li == 0 {
+                // The first line reserves its indent again when laid out at the smaller width.
+                text + pl.rp.indent_first.max(label).max(0.0)
+            } else {
+                // After an opening page break the text starts at the left indent, not past the label.
+                text.max(label)
+            }
         })
         .fold(0.0f32, f32::max);
     widest + pl.rp.indent_left.max(0.0) + pl.rp.indent_right.max(0.0)

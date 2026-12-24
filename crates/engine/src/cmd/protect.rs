@@ -672,10 +672,11 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
     let editable: HashSet<u32> = s.doc.perm_ranges().iter().filter(|r| editable_by(r, &s.author)).map(|r| r.id).collect();
     // Count the preceding objects once. Each adjacent marker can then use the matching
     // object directly, forwards for starts and backwards for ends, even with short storage.
-    let index = before.chars().filter(|c| *c == OBJ).count();
+    let index = before.chars().inspect(|_| wordcraft_doc::work::steps(1)).filter(|c| *c == OBJ).count();
     let w = OBJ.len_utf8();
     let mut off = p.off;
     for (ch, object) in after.chars().zip(para.objects.iter().skip(index)) {
+        wordcraft_doc::work::steps(1);
         if ch != OBJ || !matches!(object, InlineObject::PermStart { id, .. } if editable.contains(id)) {
             break;
         }
@@ -686,6 +687,7 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
     }
     if let Some(objects) = para.objects.get(..index) {
         for (ch, object) in before.chars().rev().zip(objects.iter().rev()) {
+            wordcraft_doc::work::steps(1);
             if ch != OBJ || !matches!(object, InlineObject::PermEnd { id } if editable.contains(id)) {
                 break;
             }
