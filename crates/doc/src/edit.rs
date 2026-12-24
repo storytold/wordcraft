@@ -2529,6 +2529,8 @@ impl Document {
         let item = matches!(blocks.last(), Some(Block::Para(p)) if has_content(p) && self.styles.resolve_para(&p.props).numbering.is_some());
         let off = if item { pos.off } else { self.para_at(pos).map_or(pos.off, |p| paste_off(p, pos.off)) };
         let pos = &Pos { off, ..pos.clone() };
+        // Taken before the split, which gives the second half the formatting and revision at the caret.
+        let end_mark = self.para_at(pos).map(|p| p.mark.clone()).unwrap_or_default();
         let after = self.split_paragraph(pos)?;
         let left = pos.path.clone();
         let first = blocks.remove(0);
@@ -2576,7 +2578,7 @@ impl Document {
                 let off = r.len();
                 let sect = tail.section.clone();
                 // Words after the paste end with the paragraph's own mark and keep its formatting.
-                let own = (has_content(&tail) && !item).then(|| (tail.props.clone(), tail.mark.clone()));
+                let own = (has_content(&tail) && !item).then(|| (tail.props.clone(), end_mark));
                 r.append(tail);
                 r.section = sect;
                 if let Some((props, mark)) = own {

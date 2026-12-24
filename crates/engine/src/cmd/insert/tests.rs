@@ -933,6 +933,19 @@ fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
         }
     }
 
+    // Pasted right behind tracked typing: the paragraph's end is not part of that insertion.
+    for tracked in [true, false] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("AB\nNext"));
+        s.doc.settings.track_changes = true;
+        s.sel = Selection::caret(Pos::body(0, 1));
+        s.run("text.insert", &json!({"text": "x"})).unwrap();
+        s.doc.settings.track_changes = tracked;
+        s.run("edit.paste", &json!({"html": "<p>p</p><p>q</p>"})).unwrap();
+        s.run("review.rejectAll", &json!({})).unwrap();
+        let want: &[&str] = if tracked { &["AB", "Next"] } else { &["Ap", "qB", "Next"] };
+        assert_eq!(look(&s).iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), want);
+    }
+
     // A list from a web page: its last item joins the heading and keeps its bullet. The list item
     // after a copied one is not copied, so its bullet doesn't come along.
     let mut s = Session::new(wordcraft_doc::Document::from_text("Title"));
