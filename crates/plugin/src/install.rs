@@ -548,18 +548,29 @@ pub(crate) fn recover_settlements(root: &Path) {
             continue;
         };
         let target = root.join(id);
+        let mut remove_marker = true;
         if let Some((current, _)) = read_publication(&target) {
             if current == token {
                 let old = root.join(backup);
                 if kind {
-                    let _ = std::fs::remove_dir_all(&old);
+                    if old.exists() {
+                        let _ = std::fs::remove_dir_all(&old);
+                    }
+                    if old.exists() {
+                        remove_marker = false;
+                    }
                 } else if old.exists() {
                     let _ = std::fs::remove_dir_all(&target);
                     let _ = std::fs::rename(&old, &target);
+                    if old.exists() {
+                        remove_marker = false;
+                    }
                 }
             }
         }
-        let _ = std::fs::remove_file(e.path());
+        if remove_marker {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 

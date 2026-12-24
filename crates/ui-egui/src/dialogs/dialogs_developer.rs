@@ -820,7 +820,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                     .collect();
                                 fresh.current = fresh.modules.iter().position(|m| m.0 == current_name).unwrap_or(0);
                                 let mut parked = std::mem::take(&mut e.parked);
-                                parked.retain(|(n, _)| n != &current_name);
+                                parked.retain(|(n, _)| n != &current_name && fresh.modules.iter().any(|m| &m.0 == n));
                                 let selected = fresh.modules.get(fresh.current).map(|m| m.0.clone()).unwrap_or_default();
                                 if let Some(pos) = parked.iter().position(|(n, _)| *n == selected) {
                                     fresh.text = parked.remove(pos).1;

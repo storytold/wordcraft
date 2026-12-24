@@ -1450,6 +1450,7 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
         // Only the lock owner may recover a swap; a missing target beside a backup may simply be
         // the middle of another process's two renames.
         let swap_guard = crate::install::swap_lock_wait(&root, std::time::Duration::from_secs(2));
+        let mut best_backup: std::collections::BTreeMap<String, (u32, PathBuf)> = std::collections::BTreeMap::new();
         for e in entries.flatten() {
             if swap_guard.is_none() {
                 break;
@@ -1458,21 +1459,26 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             let Some(name) = name.to_str() else { continue };
             let Some(rest) = name.strip_prefix(".replaced-") else { continue };
             let Some((id, pid)) = rest.rsplit_once('-') else { continue };
-            if pid.parse::<u32>().is_err() {
-                continue;
-            }
+            let Ok(pid) = pid.parse::<u32>() else { continue };
             let target = root.join(id);
             let backup = e.path();
             let backup_is_plugin = backup.join(MANIFEST).is_file() || backup.join(office::MANIFEST_FILE).is_file();
             let pending_target = target.join(crate::install::PENDING_CONSENT).exists();
             if backup_is_plugin && (!target.exists() || pending_target) {
-                // An interrupted update whose candidate never got consent: restore the proven
-                // predecessor; a pending first install has no backup and stays excluded.
-                if pending_target {
-                    let _ = std::fs::remove_dir_all(&target);
+                let slot = best_backup.entry(id.to_string()).or_insert((pid, backup.clone()));
+                if pid > slot.0 {
+                    *slot = (pid, backup);
                 }
-                let _ = std::fs::rename(&backup, &target);
             }
+        }
+        for (id, (_, backup)) in best_backup {
+            // An interrupted update whose candidate never got consent: restore the newest
+            // proven predecessor; a pending first install has no backup and stays excluded.
+            let target = root.join(&id);
+            if target.join(crate::install::PENDING_CONSENT).exists() {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+            let _ = std::fs::rename(&backup, &target);
         }
         if swap_guard.is_some() {
             crate::install::recover_settlements(&root);

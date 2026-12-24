@@ -1043,9 +1043,14 @@ fn write_checked_source(
             let _ = std::fs::remove_file(&temp);
             return Err(format!("{}: {e}", path.display()));
         }
+        #[cfg(unix)]
+        let meta = file.metadata();
         #[cfg(not(unix))]
-        drop(file);
-        let meta = match std::fs::metadata(&temp) {
+        let meta = {
+            drop(file);
+            std::fs::metadata(&temp)
+        };
+        let meta = match meta {
             Ok(meta) => meta,
             Err(e) => {
                 #[cfg(unix)]
