@@ -115,6 +115,21 @@ fn opening_a_missing_recent_file_keeps_file_open_with_the_error() {
     h.get_by_label(err.as_str());
 }
 
+/// #3684: a file refused while File is open is told on the page, which has no status bar, and not again the next time.
+#[test]
+fn a_refused_file_is_told_on_the_start_screen() {
+    let mut a = new_app();
+    assert!(a.start_screen());
+    let mut h = file_page(a, "home");
+    let msg = h.state_mut().report_open_failure("film.mp4", "the file is larger than 200 MB");
+    h.run_steps(2);
+    assert!(h.state().ui.backstage && !h.state().has_document(), "the start screen stays");
+    h.get_by_label(msg.as_str());
+    h.state_mut().ui.backstage = false;
+    h.run_steps(2);
+    assert_eq!(h.state().backstage_state.open_error, None);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_fixture() -> (WordApp, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!(
