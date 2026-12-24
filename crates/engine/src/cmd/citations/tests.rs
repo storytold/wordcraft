@@ -1042,3 +1042,60 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
 }
+
+/// A contents table and cross-references put their hidden bookmarks at the same place on a
+/// heading: each is found again, in either order, and the person's own bookmark stays.
+#[test]
+fn a_toc_and_cross_references_reuse_their_bookmarks_on_one_heading() {
+    for toc_first in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns: hot\nGlaze\nSee "));
+        for heading in ["Kilns", "Glaze"] {
+            s.run("select.text", &json!({"text": heading})).unwrap();
+            s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        }
+        s.run("select.text", &json!({"text": "Kilns: hot"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mine"})).unwrap();
+        let toc = |s: &mut Session| {
+            s.run("caret.docStart", &json!({})).unwrap();
+            s.run("references.toc", &json!({})).unwrap();
+        };
+        let refer = |s: &mut Session| {
+            for (target, show) in [("Kilns", "text"), ("Kilns", "number"), ("Glaze", "text"), ("Glaze", "number")] {
+                s.run("caret.docEnd", &json!({})).unwrap();
+                s.run("insert.crossReference", &json!({"to": "heading", "target": target, "show": show})).unwrap();
+            }
+        };
+        if toc_first {
+            toc(&mut s);
+        }
+        refer(&mut s);
+        if !toc_first {
+            toc(&mut s);
+        }
+        refer(&mut s);
+        s.run("references.updateToc", &json!({})).unwrap();
+        let names: Vec<String> = s.doc.bookmarks().into_iter().map(|(n, _)| n).collect();
+        let count = |prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
+        // `Kilns: hot` has one for its text and one up to the colon; `Glaze` has no colon.
+        assert_eq!((count("_Ref"), count("_Toc"), count("Mine")), (3, 2, 1), "toc_first {toc_first}: {names:?}");
+    }
+}
+
+/// A heading's `_Toc` bookmark after its page break is found although another bookmark starts
+/// before the break.
+#[test]
+fn a_toc_bookmark_is_reused_past_a_mark_before_the_page_break() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Front\nKilns"));
+    s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    let props = CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_text(0, "\u{0C}", &props).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    let heading = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.text.starts_with('\u{0C}'))).unwrap();
+    let start = Pos { story: StoryRef::Body, path: Path::top(heading), off: 0 };
+    s.doc.insert_object(&start, InlineObject::BookmarkStart { name: "Mine".into() }, &props).unwrap();
+    s.run("references.updateToc", &json!({})).unwrap();
+    let names: Vec<String> = s.doc.bookmarks().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with("_Toc")).count(), 1, "{names:?}");
+}
