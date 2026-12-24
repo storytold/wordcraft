@@ -760,7 +760,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                         if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
                     };
                     let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
-                    let (rep, starts) = find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes);
+                    let (rep, starts) = find_pattern::expand_with_groups(pc, &captured(m.range()), &group, &s.clipboard_text, quotes);
                     let in_match = |(at, n)| caps.get_group(n).map(|g| (at, g.start - m.start()..g.end - m.start()));
                     groups.extend(starts.into_iter().filter_map(in_match));
                     rep
@@ -961,14 +961,15 @@ fn group_formatting(doc: &Document, f: &Found) -> Vec<Vec<(usize, Option<CharPro
         return Vec::new();
     }
     let with = rep.as_deref().unwrap_or_default();
-    // The runs from the match's start on, each with its end counted from there. A paragraph mark
-    // is one byte, as in the search.
+    // The runs of the match, each with its end counted from the match's start. A paragraph mark is
+    // one byte, as in the search.
     let mut runs = Vec::new();
     let mut end = 0;
     for i in a.path.last()..=b.path.last() {
         let Some(p) = doc.para(a.story, &a.path.with_last(i)) else { return Vec::new() };
         let from = if i == a.path.last() { a.off } else { 0 };
-        for (r, props) in p.run_ranges().filter(|(r, _)| r.end > from) {
+        let to = if i == b.path.last() { b.off } else { p.len() };
+        for (r, props) in p.run_ranges().take_while(|(r, _)| r.start < to).filter(|(r, _)| r.end > from) {
             end += r.end - r.start.max(from);
             runs.push((end, Some(props).filter(|c| !super::controls::is_placeholder(doc, c))));
         }

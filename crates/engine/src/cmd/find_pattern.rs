@@ -532,8 +532,18 @@ fn as_inserted(s: &str) -> String {
 
 /// Fill in Replace with text for one match: `found` is the matched text, `group(n)` a group's.
 /// A typed quote is curled by what goes in before it: the replacement so far, else `before`.
-/// Also says where each group's text starts, with the group's number.
-pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<String>, clip: &str, quotes: Quotes) -> (String, Vec<(usize, usize)>) {
+pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<String>, clip: &str, quotes: Quotes) -> String {
+    expand_with_groups(pieces, found, group, clip, quotes).0
+}
+
+/// [`expand`], and where each group's text starts in it, with the group's number.
+pub(super) fn expand_with_groups(
+    pieces: &[Piece],
+    found: &str,
+    group: &dyn Fn(usize) -> Option<String>,
+    clip: &str,
+    quotes: Quotes,
+) -> (String, Vec<(usize, usize)>) {
     let mut out = String::new();
     let mut groups = Vec::new();
     for p in pieces {
@@ -589,11 +599,11 @@ mod tests {
     }
 
     fn replaced(with: &str) -> String {
-        expand(&parse_replace(with, &Opts::default()), "", &|_| None, "", Quotes::Straight).0
+        expand(&parse_replace(with, &Opts::default()), "", &|_| None, "", Quotes::Straight)
     }
 
     fn curled(with: &str, o: &Opts, before: Option<char>) -> String {
-        expand(&parse_replace(with, o), "", &|_| None, "", Quotes::Smart { before }).0
+        expand(&parse_replace(with, o), "", &|_| None, "", Quotes::Smart { before })
     }
 
     #[test]

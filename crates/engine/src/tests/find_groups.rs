@@ -5,7 +5,8 @@ use crate::Session;
 use serde_json::json;
 use wordcraft_doc::{CharProps, Document, Paragraph, Pos};
 
-/// A document with its formatting written into the text: `*bold*`, `/italic/`, `[linked]`.
+/// A document with its formatting written into the text: `*bold*`, `/italic/`, `^in the style Strong^`,
+/// `[linked]`.
 fn doc(written: &str) -> Session {
     let mut s = Session::new(Document::new());
     let (mut at, mut c) = (Pos::body(0, 0), CharProps::default());
@@ -13,6 +14,7 @@ fn doc(written: &str) -> Session {
         match ch {
             '*' => c.bold = c.bold.is_none().then_some(true),
             '/' => c.italic = c.italic.is_none().then_some(true),
+            '^' => c.style = c.style.is_none().then(|| "Strong".into()),
             '[' => (c.link, c.style) = (Some("https://example.com/".into()), Some("Hyperlink".into())),
             ']' => (c.link, c.style) = (None, None),
             '\n' => at = s.doc.split_paragraph(&at).unwrap(),
@@ -29,6 +31,7 @@ fn written(s: &Session) -> String {
         let marks = [
             (c.bold.is_some(), "*", "*"),
             (c.italic.is_some(), "/", "/"),
+            (c.style.as_deref() == Some("Strong"), "^", "^"),
             (c.link.is_some(), "[", "]"),
             (c.ins.is_some(), "{", "}"),
             (c.del.is_some(), "~", "~"),
@@ -162,6 +165,25 @@ fn a_formatting_change_to_review_is_still_one_after_a_group_moves_it() {
         for mut s in moved(bolded, "(one)(two)", "$2$1") {
             run(&mut s, review, json!({}));
             assert_eq!(written(&s), result, "{review}");
+        }
+    }
+}
+
+/// While Restrict Editing limits formatting to styles, Bold and a locked style are refused. Text that
+/// moves keeps what it has, as with cut and paste, and the text beside it gets none of it.
+#[test]
+fn a_group_keeps_its_formatting_while_formatting_is_limited_to_styles() {
+    for (text, result) in [("one*t*^wo^", "*t*^wo^one"), ("*o*^ne^two", "two*o*^ne^")] {
+        let limited = || {
+            let mut s = doc(text);
+            run(&mut s, "review.restrict", json!({"mode": "none", "formatting": true, "lockedStyles": ["Strong"]}));
+            for (command, params, why) in [("format.bold", json!({}), "limited"), ("format.charStyle", json!({"style": "Strong"}), "locked")] {
+                assert!(s.run(command, &params).unwrap_err().to_string().contains(why), "{command}");
+            }
+            s
+        };
+        for s in moved(limited, "(one)(two)", "$2$1") {
+            assert_eq!(written(&s), result);
         }
     }
 }
