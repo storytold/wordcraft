@@ -1,0 +1,263 @@
+//! Page Up and Page Down when the view is not where the caret is (#11755). Each test lays out some fifteen pages, so that
+//! the view can leave the caret by several windows, and takes longer than a tenth of a second for it.
+
+use super::*;
+use egui::{Event, Key, Modifiers, Vec2};
+
+/// Room for one page across.
+const ONE_PAGE: Vec2 = vec2(1440.0, 900.0);
+/// Room for two pages side by side.
+const TWO_PAGES: Vec2 = vec2(1920.0, 1040.0);
+
+/// A window of `size` in the view `layout` over some fifteen pages of text.
+fn window(size: Vec2, layout: &str) -> H {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "plain words that fill the lines of many pages ".repeat(1000)})).unwrap();
+    a.run(layout, json!({})).unwrap();
+    a.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(size).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    h
+}
+
+fn view(h: &H) -> Rect {
+    h.state().canvas.view_rect().expect("the canvas laid out")
+}
+
+/// Puts the caret `y` points down page `page`, and the view with it.
+fn put_caret(h: &mut H, page: usize, y: f32) {
+    h.state_mut().run("caret.set", json!({"page": page, "x": 300, "y": y})).unwrap();
+    steps(h, 2);
+}
+
+/// The caret's place on its page.
+fn caret(h: &mut H) -> wordcraft_layout::hit::Caret {
+    let session = &mut h.state_mut().session;
+    session.layout().caret_on(&session.sel.focus, session.page_hint).expect("the caret is laid out")
+}
+
+/// How far below the window's top edge the caret's line starts.
+fn caret_y(h: &mut H) -> f32 {
+    caret_screen(h.state_mut()).expect("the caret's page is on screen").0.y - view(h).min.y
+}
+
+fn caret_in_window(h: &mut H) -> bool {
+    let window = view(h);
+    caret_screen(h.state_mut()).is_some_and(|(at, height)| at.y >= window.min.y && at.y + height <= window.max.y)
+}
+
+/// Turns the mouse wheel so that the view moves `by` screen points down the pages. The caret stays where it is.
+fn wheel(h: &mut H, by: f32) {
+    h.event(Event::PointerMoved(view(h).center()));
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -by / crate::scroll::NOTCH_PX),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.app_frame();
+}
+
+/// A press and a release of `key`, to come in one frame.
+fn tap(key: Key) -> [Event; 2] {
+    [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE })
+}
+
+/// Presses `key` and returns how far that moves the view down the pages.
+fn press(h: &mut H, modifiers: Modifiers, key: Key) -> f64 {
+    let from = h.state().canvas.view.offset.1;
+    h.key_press_modifiers(modifiers, key);
+    steps(h, 2);
+    h.state().canvas.view.offset.1 - from
+}
+
+/// How far a page key moves the view while the caret is in the window. With pages side by side a press can go to the page
+/// beside, which moves nothing: the farthest of four counts.
+fn usual_step(h: &mut H) -> f64 {
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    steps(h, 2);
+    (0..4).map(|_| press(h, Modifiers::NONE, Key::PageDown)).fold(0.0, f64::max)
+}
+
+/// The view has left the caret: `key` moves the view on from where it is, by no more than the usual step, and the caret
+/// comes along, as far from the page's side as it was.
+fn goes_on_from_the_window(h: &mut H, what: &str, key: Key, step: f64) {
+    assert!(!caret_in_window(h), "{what}: the view has left the caret");
+    let across = caret(h).x;
+    let moved = press(h, Modifiers::NONE, key) * if key == Key::PageDown { 1.0 } else { -1.0 };
+    assert!(moved > 0.0 && moved <= step + 1.0, "{what}, {key:?}: the first press moves the view by {moved}, the next ones by {step}");
+    assert!(caret_in_window(h) && (caret(h).x - across).abs() < 10.0, "{what}, {key:?}: the caret comes along");
+}
+
+/// #11755: the press used to go to the page after or before the one the caret was left on.
+#[test]
+fn the_first_page_key_goes_on_from_the_text_in_the_window() {
+    let mut h = window(ONE_PAGE, "view.printLayout");
+    let step = usual_step(&mut h);
+    let height = view(&h).height();
+    let page_y = |h: &H, page: usize| h.state().canvas.laid_page_rects()[page].min.y - view(h).min.y;
+    let places: [(&str, &dyn Fn(&mut H) -> f32); 4] = [
+        ("just past the caret", &|h| caret_y(h) + 40.0),
+        ("just before the caret", &|h| caret_y(h) - height - 10.0),
+        ("the end of a page at the window's top", &|h| page_y(h, 10) - 50.0),
+        ("the start of a page at the window's bottom", &|h| page_y(h, 10) + 40.0 - height),
+    ];
+    for (what, by) in places {
+        for key in [Key::PageDown, Key::PageUp] {
+            put_caret(&mut h, 6, 300.0);
+            let by = by(&mut h);
+            wheel(&mut h, by);
+            goes_on_from_the_window(&mut h, what, key, step);
+        }
+    }
+}
+
+/// The same in Web Layout's one long page, with pages side by side, where the press leaves their row, and when a narrower
+/// window has put the caret's page somewhere else.
+#[test]
+fn the_first_page_key_goes_on_from_the_window_in_other_layouts() {
+    for (size, layout, page, y) in [(ONE_PAGE, "view.webLayout", 0, 1500.0), (TWO_PAGES, "view.printLayout", 6, 300.0)] {
+        let mut h = window(size, layout);
+        let step = usual_step(&mut h);
+        for key in [Key::PageDown, Key::PageUp] {
+            put_caret(&mut h, page, y);
+            wheel(&mut h, 1200.0);
+            goes_on_from_the_window(&mut h, layout, key, step);
+        }
+        if size == TWO_PAGES {
+            h.set_size(ONE_PAGE);
+            steps(&mut h, 2);
+            goes_on_from_the_window(&mut h, "a narrower window", Key::PageUp, step);
+        }
+    }
+}
+
+/// Shift and a block selection extend from the selection's own end, and Ctrl+Page Down (Find Next) goes on from there,
+/// wherever the view is.
+#[test]
+fn page_keys_of_a_selection_step_from_its_end() {
+    let mut h = window(ONE_PAGE, "view.printLayout");
+    let cases = [("Shift", false, Modifiers::SHIFT), ("a block selection", true, Modifiers::NONE), ("Ctrl", false, Modifiers::COMMAND)];
+    for (what, block, modifiers) in cases {
+        put_caret(&mut h, 1, 300.0);
+        h.state_mut().run("select.column", json!({"on": block})).unwrap();
+        let from = h.state().session.sel.focus.clone();
+        wheel(&mut h, 8000.0);
+        assert!(!caret_in_window(&mut h), "{what}: the view has left the caret");
+        let middle = view(&h).center();
+        let shown = pos_from_screen(h.state_mut(), middle).expect("text in the window");
+        press(&mut h, modifiers, Key::PageDown);
+        let session = &h.state().session;
+        assert!(session.sel.focus < shown, "{what}: the step starts at the selection's end, not in the window");
+        if modifiers != Modifiers::COMMAND {
+            assert!(session.sel.anchor == from && session.sel.focus > from, "{what}: the selection has grown");
+            assert_eq!(session.column_mode, block, "{what}: the block goes on");
+        }
+    }
+}
+
+/// Keys that arrive together count one by one: two presses in one frame or in two frames running move the view twice, and
+/// text typed before a press goes where the caret was.
+#[test]
+fn page_keys_that_arrive_together_count_one_by_one() {
+    let mut h = window(ONE_PAGE, "view.printLayout");
+    let moved = [&[1][..], &[2], &[1, 1]].map(|frames| {
+        put_caret(&mut h, 1, 300.0);
+        wheel(&mut h, 5000.0);
+        let from = h.state().canvas.view.offset.1;
+        for presses in frames {
+            for _ in 0..*presses {
+                h.input_mut().events.extend(tap(Key::PageDown));
+            }
+            h.app_frame();
+        }
+        h.app_frame();
+        h.state().canvas.view.offset.1 - from
+    });
+    let [once, in_one_frame, in_two_frames] = moved;
+    assert!(once > 0.0 && in_one_frame > 1.5 * once && in_two_frames > 1.5 * once, "{once} {in_one_frame} {in_two_frames}");
+
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    steps(&mut h, 2);
+    wheel(&mut h, 5000.0);
+    h.input_mut().events.push(Event::Text("New ".into()));
+    h.input_mut().events.extend(tap(Key::PageDown));
+    h.app_frame();
+    assert!(h.state().session.doc.plain_text(StoryRef::Body).starts_with("New plain"), "typed at the caret, not in the window");
+}
+
+/// A caret that is in the window, or that a command has just moved so that the view follows it, is where the step starts.
+#[test]
+fn page_keys_start_at_the_caret_when_the_view_has_not_left_it() {
+    let mut h = window(ONE_PAGE, "view.printLayout");
+    put_caret(&mut h, 1, 100.0);
+    let at = caret(&mut h);
+    press(&mut h, Modifiers::NONE, Key::PageDown);
+    press(&mut h, Modifiers::NONE, Key::PageUp);
+    let back = caret(&mut h);
+    assert_eq!((back.page, back.top), (at.page, at.top), "a page down and a page up are back at the caret's line");
+
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    let end = caret(&mut h).page;
+    h.input_mut().events.extend(tap(Key::PageUp));
+    h.app_frame();
+    assert_eq!(caret(&mut h).page, end - 1, "the page before the end, not the one before the window's");
+}
+
+/// While KeyTips show or an equation is being edited the page keys are theirs, and a text box has no next page: the caret
+/// stays where it is, wherever the view is.
+#[test]
+fn page_keys_of_keytips_text_boxes_and_equations_leave_the_caret() {
+    let mut h = window(ONE_PAGE, "view.printLayout");
+    put_caret(&mut h, 1, 300.0);
+    wheel(&mut h, 5000.0);
+    let at = h.state().session.sel.clone();
+    h.key_press(Key::F10);
+    steps(&mut h, 2);
+    assert!(h.state().keytips_active, "F10 shows KeyTips");
+    press(&mut h, Modifiers::NONE, Key::PageDown);
+    assert_eq!(h.state().session.sel, at, "KeyTips take the key");
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    assert!(!h.state().keytips_active, "Escape puts them away");
+
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    h.state_mut().run("insert.textBox", json!({"text": "a few lines in a narrow box ".repeat(4), "width": 170})).unwrap();
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    steps(&mut h, 2);
+    let at = h.state().session.sel.clone();
+    assert_ne!(at.focus.story, StoryRef::Body, "the caret is at the start of the box's text");
+    wheel(&mut h, 500.0);
+    assert!(!caret_in_window(&mut h), "the box is above the window");
+    press(&mut h, Modifiers::NONE, Key::PageDown);
+    assert_eq!(h.state().session.sel, at, "the caret keeps its line in the box");
+
+    h.state_mut().run("caret.set", json!({"pos": {"block": 0, "off": 0}})).unwrap();
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.state_mut().run("insert.equation", json!({"linear": "abc"})).unwrap();
+    steps(&mut h, 2);
+    wheel(&mut h, -5000.0);
+    let at = h.state().session.sel.clone();
+    press(&mut h, Modifiers::NONE, Key::PageUp);
+    assert!(h.state().session.math.is_some() && h.state().session.sel == at, "the equation is still being edited");
+}
+
+/// A macro being recorded takes the key alone, so it steps from the caret wherever it is played.
+#[test]
+fn a_macro_records_the_page_key_alone_when_the_view_has_left_the_caret() {
+    let mut h = window(ONE_PAGE, "view.printLayout");
+    put_caret(&mut h, 1, 300.0);
+    h.state_mut().run("tools.recordMacro", json!({"name": "Page"})).unwrap();
+    wheel(&mut h, 5000.0);
+    press(&mut h, Modifiers::NONE, Key::PageDown);
+    let recorded = h.state().session.recording.as_ref().expect("still recording").1.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    assert_eq!(recorded, ["caret.pageDown"]);
+}

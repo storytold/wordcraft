@@ -1,6 +1,9 @@
+use craft::behavior::editor::EditorInput;
+use craft::behavior::intent::{MoveMods, NavMove};
+
 use super::pages::page_render_options;
 use super::story::dims_body;
-use super::{Color32, DocLayout, Hash, Hasher, Pos, Pos2, WordApp};
+use super::{Color32, DocLayout, Hash, Hasher, PageBody, PlacedPage, Point, Pos, Pos2, StoryRef, ToolPass, WordApp, json, pos2};
 
 /// Caret position on screen.
 pub fn caret_screen(app: &mut WordApp) -> Option<(Pos2, f32)> {
@@ -16,6 +19,46 @@ pub fn pos_from_screen(app: &mut WordApp, p: Pos2) -> Option<Pos> {
     let (page, x, y) = super::input::page_of(&app.canvas.shown.pages, p)?;
     let story = app.session.sel.focus.story;
     app.session.layout().hit(page, x, y, story)
+}
+
+/// Page Up and Page Down step from the caret, which the wheel, a zoom or a resized window can leave outside the window.
+/// Such a caret comes to the text in the middle of the window before the key runs, so the press goes on from what is on
+/// screen and not from the page the caret was left on (#11755).
+pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, pass: &ToolPass) {
+    // Only the key alone: with Shift it extends the selection from its end, with Ctrl it finds the next match from there.
+    // And only as the pass's first input: after another one the caret is where that put it.
+    let Some(EditorInput::Move(key @ (NavMove::PageUp | NavMove::PageDown), MoveMods::PLAIN)) = pass.editor_input.first() else { return };
+    // A header, a note or a text box does not go on in the window. A block selection extends from its end too, KeyTips and
+    // an equation keep their keys, and a caret that a command has just moved has the view following it.
+    if app.session.sel.focus.story != StoryRef::Body
+        || app.session.column_mode
+        || app.keytips_active
+        || app.session.math.is_some()
+        || app.canvas.scroll_to_caret
+    {
+        return;
+    }
+    let layout = app.session.layout();
+    let Some(caret) = layout.caret_on(&app.session.sel.focus, app.session.page_hint) else { return };
+    let window = body.view.rect;
+    let in_window = |placed: &PlacedPage| {
+        let y = |at: f32| placed.to_screen(Point::new(0.0, f64::from(at))).y;
+        placed.page == caret.page && y(caret.top + caret.height) > window.min.y && y(caret.top) < window.max.y
+    };
+    if body.pages.iter().any(in_window) {
+        return;
+    }
+    let middle = window.center().y;
+    let away = |placed: &PlacedPage| (placed.rect.min.y - middle).max(middle - placed.rect.max.y);
+    let nearer = |a: &&PlacedPage, b: &&PlacedPage| away(a).total_cmp(&away(b));
+    // Of pages side by side Page Down starts on the last and Page Up on the first, so the press leaves their row.
+    let placed = if *key == NavMove::PageDown { body.pages.iter().rev().min_by(nearer) } else { body.pages.iter().min_by(nearer) };
+    let Some(placed) = placed else { return };
+    let place = json!({"page": placed.page, "x": caret.x, "y": placed.to_page(pos2(0.0, middle)).y});
+    // Part of the key press: a macro being recorded takes the key alone.
+    let recording = app.session.recording.take();
+    let _ = app.session.run("caret.set", &place);
+    app.session.recording = recording;
 }
 
 /// The caret colour that shows against `bg`: black or white, whichever contrasts more (WCAG
