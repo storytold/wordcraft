@@ -458,9 +458,10 @@ fn refused(id: &str) -> bool {
 fn run(s: &mut Session, v: &Value) -> CmdResult {
     check_unconfined("plugins.run")?;
     let mut edited = false;
+    let start_doc = s.document_id();
     let mark = s.undo_mark();
     let r = s.one_step("Run Add-in Command", |s| run_step(s, v, &mut edited));
-    let undoable = s.undo_mark() > mark;
+    let undoable = s.document_id() == start_doc && s.undo_mark() > mark;
     let r = r.map(|mut out| {
         if let Some(o) = out.as_object_mut() {
             o.insert("undoable".into(), json!(undoable));
@@ -500,7 +501,6 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let baseline_doc = s.doc.clone();
     let baseline_sel = s.sel.clone();
     let start_undo = s.undo_state();
-    let command_undo_mark = s.undo_mark();
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
     let mut params = v.get("params").cloned().filter(|x| !x.is_null()).unwrap_or_else(|| json!({}));

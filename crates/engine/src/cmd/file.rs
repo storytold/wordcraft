@@ -537,7 +537,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         None => crate::io::save_path_checked_source(&path, doc, password, &opts, unchanged, source, no_replace),
     };
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
-    if written.is_err() || as_copy {
+    if written.is_err() {
+        (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
+        s.password = password_before;
+    } else if as_copy {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
     let stamp = written.map_err(CmdError::Failed)?;

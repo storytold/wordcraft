@@ -324,7 +324,12 @@ pub fn pieces<'a>(line: &'a str, names: &[String]) -> Vec<Piece<'a>> {
             // Matched on the original bytes: lowercasing can move character boundaries, and a
             // name's length in the lowercased text is not where the original text is sliced (#8297).
             let after = rest.get(1..).unwrap_or("");
-            let best = names.iter().filter(|n| !n.is_empty()).filter_map(|n| prefix_len_ignore_case(after, n)).max();
+            let best = names
+                .iter()
+                .filter(|n| !n.is_empty())
+                .filter_map(|n| prefix_len_ignore_case(after, n))
+                .filter(|&len| after.get(len..).and_then(|tail| tail.chars().next()).is_none_or(|c| !c.is_alphanumeric() && c != '_'))
+                .max();
             if let Some(n) = best {
                 take = Some((1 + n, false));
             }
@@ -742,6 +747,7 @@ mod tests {
         let k = vec!["K".to_string()];
         assert!(mentions("@K", "K"));
         assert_eq!(pieces("@K", &k), vec![Piece::Mention("@K")]);
+        assert_eq!(pieces("@Boris", &names), vec![Piece::Text("@Boris")], "a longer word is not a prefix mention");
     }
 
     #[test]

@@ -50,7 +50,10 @@ fn main() {
     if std::env::args().any(|a| a == "--list") {
         if !std::env::args().any(|a| a == "--ignored") {
             for (name, _) in tests {
-                println!("{name}: test");
+                let selected = want.as_deref().is_none_or(|w| if exact { w == name } else { name.contains(w) });
+                if selected && !skips.iter().any(|s| s == name) {
+                    println!("{name}: test");
+                }
             }
         }
         return;

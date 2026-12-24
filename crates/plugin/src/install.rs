@@ -439,14 +439,15 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
     let old = root.join(&backup);
     let settled = root.join(format!(".settled-{current}"));
     let rollback = root.join(format!(".rollback-{current}"));
+    let still_current = || read_publication(dir).is_some_and(|(t, _)| t == current);
     if loaded {
         // Record the successful startup independently of backup cleanup.
         let _ = std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy()));
         if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
-            if old.exists() {
+            if still_current() && old.exists() {
                 let _ = std::fs::remove_dir_all(&old);
             }
-            if !old.exists() {
+            if (still_current() && !old.exists()) || !still_current() {
                 let _ = std::fs::remove_file(&settled);
             }
         }
@@ -455,9 +456,11 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
     if settled.exists() {
         // Startup already succeeded; never roll a later failure back over it, only retry cleanup.
         if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
-            let _ = std::fs::remove_dir_all(&old);
-            if !old.exists() {
-                let _ = std::fs::remove_file(&settled);
+            if still_current() {
+                let _ = std::fs::remove_dir_all(&old);
+                if !old.exists() {
+                    let _ = std::fs::remove_file(&settled);
+                }
             }
         }
         return false;
@@ -466,6 +469,9 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
         return false;
     }
     if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
+        if !still_current() {
+            return false;
+        }
         if dir.exists() {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -475,8 +481,10 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
             let _ = std::fs::remove_file(&settled);
         }
         ok
-    } else {
+    } else if still_current() {
         let _ = std::fs::write(&rollback, format!("{}\t{backup}\t{current}", name.to_string_lossy()));
+        false
+    } else {
         false
     }
 }

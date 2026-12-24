@@ -200,8 +200,14 @@ fn macros(s: &mut Session, v: &Value) -> CmdResult {
     };
     for (plugin, language) in plugins {
         let r = call(s, "Macros", &plugin, "macros/list", json!({}))?;
-        for m in r.get("macros").and_then(Value::as_array).into_iter().flatten().take(10_000) {
-            let mut m = m.clone();
+        let Some(macros) = r.get("macros").and_then(Value::as_array) else {
+            return Err(CmdError::Failed(format!("add-in `{plugin}` answered macros/list without a macros array")));
+        };
+        for m in macros.iter().take(10_000) {
+            let Some(obj) = m.as_object() else {
+                return Err(CmdError::Failed(format!("add-in `{plugin}` answered macros/list with a non-object macro entry")));
+            };
+            let mut m = Value::Object(obj.clone());
             m["plugin"] = json!(plugin);
             m["language"] = json!(language);
             out.push(m);
@@ -452,7 +458,10 @@ fn press_ribbon_button(s: &mut Session, v: &Value) -> CmdResult {
 fn modules(s: &mut Session, v: &Value) -> CmdResult {
     let (plugin, _) = macro_plugin(v)?;
     let mut r = call(s, "Visual Basic", &plugin, "macros/modules", json!({}))?;
-    r["plugin"] = json!(plugin);
+    let Some(obj) = r.as_object_mut() else {
+        return Err(CmdError::Failed(format!("add-in `{plugin}` answered macros/modules with a non-object reply")));
+    };
+    obj.insert("plugin".into(), json!(plugin));
     Ok(r)
 }
 

@@ -1027,17 +1027,29 @@ fn write_checked_source(
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         use std::io::Write as _;
-        let written = file.write_all(bytes).and_then(|()| safe_save::sync_file(&file)).and_then(|()| file.metadata());
-        let meta = match written {
+        if let Err(e) = file.write_all(bytes).and_then(|()| safe_save::sync_file(&file)) {
+            drop(file);
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        #[cfg(not(unix))]
+        drop(file);
+        let meta = match std::fs::metadata(&temp) {
             Ok(meta) => meta,
             Err(e) => {
+                #[cfg(unix)]
                 drop(file);
                 let _ = std::fs::remove_file(&temp);
                 return Err(format!("{}: {e}", path.display()));
             }
         };
-        #[cfg(not(unix))]
-        drop(file);
+        if let Err(e) = check() {
+            let msg = if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) { e.to_string() } else { format!("{}: {e}", path.display()) };
+            #[cfg(unix)]
+            drop(file);
+            let _ = std::fs::remove_file(&temp);
+            return Err(msg);
+        }
         let published = publish_no_replace(&temp, path);
         let _ = std::fs::remove_file(&temp);
         match published {
@@ -1063,8 +1075,9 @@ fn write_checked_source(
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
                     Err(e) => return Err(format!("{}: {e}", path.display())),
                 };
-                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct)).and_then(|()| direct.metadata());
-                match written {
+                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct));
+                drop(direct);
+                match written.and_then(|()| std::fs::metadata(path)) {
                     Ok(meta) => return Ok(FileStamp::of(&meta)),
                     Err(e) => {
                         return Err(format!(
