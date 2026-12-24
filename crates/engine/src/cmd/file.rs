@@ -321,24 +321,66 @@ pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::Fil
 /// in the editing language.
 fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
-    let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
-        let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
+    // Decoded once, so the plain-text check below doesn't re-read the bytes the importer took.
+    let data = match p::str(v, "data") {
+        Some(d) => Some(super::insert::base64_decode(d).ok_or_else(|| CmdError::Params("bad base64".into()))?),
+        None => None,
+    };
+    let (mut doc, encrypted) = if let Some(bytes) = &data {
         if bytes.is_empty() {
             (s.normal_document(), false)
         } else {
-            crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
+            crate::io::open_bytes_in(path, bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
         (s.normal_document(), false)
     } else {
         crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
     };
-    let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-    // They also take the Normal template's formatting (#4237).
-    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+    // A text or Markdown import carries no language or proofing of its own, so it takes the Normal
+    // template's formatting and the saved proofing defaults (#4237): the proofing language for new
+    // documents and `default_no_proof`. The usual names give it by extension; an unknown or
+    // extensionless name (`.log`, a no-name paste) imports through the text importer, so its
+    // content says whether it is one, and it gets the same defaults.
+    if plain_text_import(path, data.as_deref()) {
         s.apply_normal_to_import(&mut doc);
     }
     Ok((doc, encrypted))
+}
+
+/// Does the file at `path` hold a plain-text or Markdown import the saved proofing defaults apply
+/// to? True for the usual text and Markdown names. A name with another or no extension (`.log`, a
+/// paste given only bytes) is one when the text importer would take its content; `data`, the
+/// caller's bytes, decides when present, else the head of the file is read. Formats with their own
+/// importer (docx, odt, rtf, html, json, …) never count, whatever their bytes look like.
+fn plain_text_import(path: &str, data: Option<&[u8]>) -> bool {
+    let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+        return true;
+    }
+    if matches!(
+        ext.as_str(),
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "odt" | "ott" | "fodt" | "rtf" | "html" | "mht" | "json" | "pdf" | "png"
+    ) {
+        return false;
+    }
+    let bytes = match data {
+        Some(b) => b,
+        None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let max = u64::try_from(super::md_source::MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+                let Ok(head) = crate::io::read_file_head(path, max) else { return false };
+                return wordcraft_formats::txt::is_text(&head);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = path;
+                return false;
+            }
+        }
+    };
+    wordcraft_formats::txt::is_text(bytes)
 }
 
 /// File › New from a template (#2852): a new, untitled document with the template's content,

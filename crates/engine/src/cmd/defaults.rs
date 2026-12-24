@@ -201,6 +201,9 @@ impl Session {
         if let Some(lang) = self.prefs.default_language.as_ref().or(self.editing_lang.as_ref()) {
             Arc::make_mut(&mut d.styles).default_chr.lang = Some(lang.clone());
         }
+        if let Some(np) = self.prefs.default_no_proof {
+            Arc::make_mut(&mut d.styles).default_chr.no_proof = Some(np);
+        }
         d
     }
 
@@ -212,6 +215,9 @@ impl Session {
         }
         if let Some(lang) = self.prefs.default_language.as_ref().or(self.editing_lang.as_ref()) {
             Arc::make_mut(&mut d.styles).default_chr.lang = Some(lang.clone());
+        }
+        if let Some(np) = self.prefs.default_no_proof {
+            Arc::make_mut(&mut d.styles).default_chr.no_proof = Some(np);
         }
     }
 }
