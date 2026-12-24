@@ -1246,6 +1246,14 @@ impl Live {
                 }
             }
         }
+        // A Save command still waiting in the outgoing batch must not reach craft-live after
+        // this terminal transition has already reported that Save failed.
+        self.out.retain(|a| match a {
+            Action::Send(bytes) => {
+                !matches!(Frame::decode(bytes), Some(Frame::Control(m)) if m.get("type").and_then(Json::as_str) == Some("saveNow"))
+            }
+            _ => true,
+        });
         // An already-delegated PUT still reports its own outcome later; do not pre-empt it.
         let active_shell = self.pending_origins.iter().filter(|(id, o)| **o == SaveOrigin::Shell && self.active_uploads.contains(id)).count();
         let mut shell_to_settle = self.shell_saves_waiting.saturating_sub(active_shell);

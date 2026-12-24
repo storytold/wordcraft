@@ -1136,3 +1136,21 @@ fn terminal_transition_cancels_queued_upload() {
     assert!(room.tabs[a].live.pending.is_empty());
     assert!(room.tabs[a].live.active_uploads.is_empty());
 }
+
+#[test]
+fn terminal_transition_drops_queued_save_now_command() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    room.tabs[a].live.begin_save_origin(SaveOrigin::File);
+    room.tabs[a].live.out.push(Action::Send(Frame::Control(json!({"type": "saveNow"})).encode()));
+    let t = &mut room.tabs[a];
+    t.live.expired(&mut t.s);
+    assert!(
+        !room.tabs[a].live.out.iter().any(|a| match a {
+            Action::Send(b) => matches!(Frame::decode(b), Some(Frame::Control(m)) if m.get("type").and_then(Json::as_str) == Some("saveNow")),
+            _ => false,
+        }),
+        "queued saveNow must not reach craft-live after terminal failure report"
+    );
+}
