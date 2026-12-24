@@ -422,7 +422,7 @@ fn is_transient_rename_error(windows: bool, e: &io::Error) -> bool {
 }
 
 /// Whether a refused replacement goes on to the fallbacks. `ResourceBusy` (EBUSY) is how a Samba
-/// share opened from a Linux file manager can refuse to replace a file (#4931).
+/// share opened from a Linux file manager can refuse to replace a file (#4931); it is never written in place.
 fn should_fallback_replace(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy)
         || is_windows_sharing_violation(cfg!(windows), e)
@@ -2199,7 +2199,9 @@ impl Temporary {
             BackupRename::Failed(e) => return Err(self.discard_reporting(e, ops)),
             BackupRename::DestinationUntouched { leftover_dir } => leftover_dir,
         };
-        if save.fallback != FallbackPolicy::AllowInPlace || !should_fallback_replace(&err) || !ops.is_network_volume(destination) {
+        // A busy file can be open in another program, whose edit a write in place could undo (#4931).
+        let busy = err.kind() == io::ErrorKind::ResourceBusy;
+        if save.fallback != FallbackPolicy::AllowInPlace || busy || !ops.is_network_volume(destination) {
             let err = attach_leftover_dir(err, leftover_dir.as_deref());
             return Err(self.discard_reporting(err, ops));
         }
@@ -3380,10 +3382,10 @@ mod tests {
             (saved.map(|_| ()).map_err(|e| e.kind()), fs::read(&path).unwrap())
         };
         let (edited, original) = (b"Edited.".to_vec(), b"Original.".to_vec());
-        assert_eq!(save(true, false, FallbackPolicy::ReplaceOnly), (Ok(()), edited.clone()), "the old file is moved aside");
-        assert_eq!(save(false, true, FallbackPolicy::AllowInPlace), (Ok(()), edited), "a network file is written in place");
-        // A local file (such as a mount point) and an encrypted save keep the error and the original.
+        assert_eq!(save(true, false, FallbackPolicy::ReplaceOnly), (Ok(()), edited), "the old file is moved aside");
+        // A file that can't be moved is never written in place, on a network either; an encrypted save only replaces.
         let busy = Err(io::ErrorKind::ResourceBusy);
+        assert_eq!(save(false, true, FallbackPolicy::AllowInPlace), (busy, original.clone()));
         assert_eq!(save(false, false, FallbackPolicy::AllowInPlace), (busy, original.clone()));
         assert_eq!(save(true, true, FallbackPolicy::AtomicOnly), (busy, original));
 
