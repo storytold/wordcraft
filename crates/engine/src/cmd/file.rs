@@ -201,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("document.layout", "Layout Summary", "Agents", layout_summary).pure(),
         CommandSpec::new("document.overflow", "Text Overflow", "Agents", overflow)
-            .params(r#"{} → {items: [{page, kind: textbox|cell|frame, needed, available, over, text, box: [x, y, w, h]}]}: text cut off where it is laid out (points): a text box that keeps its size, a cell of an exactly tall row, an exactly tall text frame. Headers and footers count on each page they show on"#)
+            .params(r#"{} → {items: [{page, kind: textbox|cell, needed, available, over, text, box: [x, y, w, h]}]}: text cut off where it is laid out (points): a text box that keeps its size (linked ones: the last), a cell of an exactly tall row. `text` is the start of the box's or cell's text. Headers and footers count on each page they show on"#)
             .pure(),
         CommandSpec::new("document.setText", "Replace Document Text", "Agents", |s, v| {
             let text = p::req_str(v, "text")?;

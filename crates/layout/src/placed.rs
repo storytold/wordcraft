@@ -110,10 +110,10 @@ pub enum Placed {
         /// Empty for anything else.
         group_boxes: Vec<(Rect, u32)>,
     },
-    /// Text cut off where it is laid out, drawn by nothing: a text box that keeps its size, a cell
-    /// of an exactly tall row, an exactly tall text frame. For checks (`document.overflow`):
-    /// `rect` is the box on the page, `needed` and `available` the content's height and the room
-    /// for it (points), `text` the start of the text cut off.
+    /// Text cut off where it is laid out, drawn by nothing: a text box that keeps its size (the
+    /// last of linked ones), a cell of an exactly tall row. For checks (`document.overflow`):
+    /// `rect` is the box or cell on the page, `needed` and `available` the text's depth and the
+    /// room for it (points), `text` the start of the story cut off.
     Overflow {
         rect: Rect,
         kind: &'static str,
