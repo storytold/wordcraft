@@ -46,7 +46,9 @@ impl Rig {
 
     fn windowless_on(os: Os) -> Rig {
         let shell = ShellInfo::default().os(os).caps(Caps::native(os));
-        let spec = craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new())).windowless_root();
+        let spec = craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new()))
+            // Use the desktop window model even when the test runs on another platform.
+            .windowless_root();
         Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
     }
 
