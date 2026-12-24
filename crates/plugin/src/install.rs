@@ -552,9 +552,13 @@ fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock:
             let _ = std::fs::remove_dir_all(&aside);
             let _ = std::fs::remove_file(&rollback);
             let _ = std::fs::remove_file(&settled);
-        } else if moved && aside.exists() && !dir.exists() {
-            let _ = std::fs::rename(&aside, dir);
-            let _ = std::fs::write(&rollback, format!("{}\t{backup}\t{current}", name.to_string_lossy()));
+        } else {
+            if moved && aside.exists() && !dir.exists() {
+                let _ = std::fs::rename(&aside, dir);
+            }
+            if still_current() {
+                let _ = std::fs::write(&rollback, format!("{}\t{backup}\t{current}", name.to_string_lossy()));
+            }
         }
         ok
     } else if still_current() {

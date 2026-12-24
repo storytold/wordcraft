@@ -454,18 +454,36 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             }
             let mut rest = std::mem::take(&mut e.parked);
             let mut index = 0;
+            let mut failure = None;
             while index < rest.len() {
                 let (name, source) = rest[index].clone();
-                if module_removed_while_parked(app, &e, &name)? {
-                    index += 1;
-                    continue;
+                match module_removed_while_parked(app, &e, &name) {
+                    Ok(true) => {
+                        index += 1;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
                 }
-                save_module(app, &mut e, name.clone(), source)?;
-                rest.remove(index);
-                e.parked_baselines.retain(|(n, _)| n != &name);
-                committed = true;
+                match save_module(app, &mut e, name.clone(), source) {
+                    Ok(()) => {
+                        rest.remove(index);
+                        e.parked_baselines.retain(|(n, _)| n != &name);
+                        committed = true;
+                    }
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
             }
             e.parked = rest;
+            if let Some(err) = failure {
+                return Err(err);
+            }
             if committed {
                 e.error = None;
             }

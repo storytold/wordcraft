@@ -87,6 +87,10 @@ impl WordApp {
                         self.cancel_closing();
                         return Err(error);
                     }
+                    if self.vba_drafts_remain(doc) {
+                        self.cancel_closing();
+                        return Err("some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save or close that editor first".into());
+                    }
                     if let Some(comment) = panes::resolved_comment_draft(self)
                         && let Err(error) = panes::commit_comment(self, comment)
                     {
@@ -612,7 +616,11 @@ impl WordApp {
         if self.closes_only_its_window("file.close", params) {
             // The closing window's document stays open: commit any dirty VBA drafts before the
             // window (and its editor) goes away.
+            let doc = self.session.document_id();
             self.commit_vba_drafts()?;
+            if self.vba_drafts_remain(doc) {
+                return Err("some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save or close that editor first".into());
+            }
             if self.close_window_only() {
                 return Ok(json!({"closed": true, "window": true}));
             }
@@ -664,6 +672,15 @@ impl WordApp {
     /// `file.close` with `save: true`: save the shown document if it has unsaved work. `Some` is
     /// the reply when the save finishes later (the browser's picker). A document with no file
     /// to write has nowhere to save without asking, so that is an error, not a prompt.
+    fn vba_drafts_remain(&self, doc: u64) -> bool {
+        let current = matches!(
+            &self.dialog,
+            Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                if (e.document == Some(doc) || e.document.is_none()) && (e.dirty || !e.parked.is_empty())
+        );
+        current || self.windows.dirty_vba_documents().contains(&doc)
+    }
+
     pub(crate) fn commit_vba_drafts(&mut self) -> Result<(), String> {
         let doc = self.session.document_id();
         // Two editors on one document must not overwrite each other's unsaved copy of a module.
@@ -681,14 +698,16 @@ impl WordApp {
             }
             Ok(())
         };
-        if let Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e))) = &self.dialog {
-            check(crate::dialogs::dialogs_developer::dirty_sources(e))?;
-        }
-        check(self.windows.dirty_vba_sources(doc))?;
         let foreign_editor = matches!(
             &self.dialog,
             Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e))) if e.document != Some(doc)
         );
+        if !foreign_editor
+            && let Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e))) = &self.dialog
+        {
+            check(crate::dialogs::dialogs_developer::dirty_sources(e))?;
+        }
+        check(self.windows.dirty_vba_sources(doc))?;
         if !foreign_editor {
             crate::dialogs::dialogs_developer::save_drafts(self)?;
         }

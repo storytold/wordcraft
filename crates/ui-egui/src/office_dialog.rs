@@ -138,6 +138,9 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
             if let Err(e) = app.commit_vba_drafts() {
                 app.status(e);
                 close = false;
+            } else if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
+                app.status("some Visual Basic drafts belong to modules removed outside the editor and were not saved; select each parked draft and choose Save first");
+                close = false;
             } else {
                 app.dialog = None;
             }
