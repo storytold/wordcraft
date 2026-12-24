@@ -380,12 +380,13 @@ fn park_draft(e: &mut Editor, name: String, source: String) {
 
 fn check_module_baseline(app: &mut WordApp, e: &Editor, name: &str, source: &str) -> Result<(), String> {
     let current = current_modules(app, e)?.into_iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s);
-    let baseline = e
-        .parked_baselines
-        .iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, b)| b.clone())
-        .unwrap_or_else(|| e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone()));
+    let parked_baseline = e.parked_baselines.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone());
+    let baseline = parked_baseline.clone().unwrap_or_else(|| e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone()));
+    if current.is_none() && parked_baseline.is_some() {
+        // The module disappeared remotely while its draft was parked; saving the explicit draft
+        // recreates it instead of blocking document save forever.
+        return Ok(());
+    }
     if baseline.is_none() && current.is_none() {
         return Err(format!("module {name} was removed outside this editor; its draft is preserved until the module returns"));
     }
@@ -853,6 +854,11 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                 } else {
                                     fresh.text = fresh.modules.get(fresh.current).map(|m| m.2.clone()).unwrap_or_default();
                                     fresh.dirty = false;
+                                }
+                                for (name, source) in &parked {
+                                    if !fresh.modules.iter().any(|m| &m.0 == name) {
+                                        fresh.modules.push((name.clone(), "standard".into(), source.clone()));
+                                    }
                                 }
                                 fresh.parked = parked;
                                 fresh.parked_baselines = baselines;
