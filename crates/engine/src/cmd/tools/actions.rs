@@ -215,7 +215,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
         s.doc.glossary.remove(i);
     }
     if let Some(name) = p::str(v, "insert") {
-        let mut frag = match s.building_blocks.get(name) {
+        let frag = match s.building_blocks.get(name) {
             Some(f) => {
                 let mut frag = f.clone();
                 s.remap_pasted_radio_forms(&mut frag)?;
@@ -229,7 +229,6 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
                 wordcraft_doc::edit::Fragment::new(blocks, Default::default(), media)
             }
         };
-        frag.keep_media_apart(super::super::paste::media_with_picture_history(s, &frag));
         let at = delete_selection(s)?;
         let end = s.doc.insert_fragment(&at, &frag)?;
         s.sel = Selection::caret(end);

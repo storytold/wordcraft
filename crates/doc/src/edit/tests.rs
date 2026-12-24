@@ -137,13 +137,14 @@ fn adopt_fragment_reuses_media_with_the_same_bytes() {
 
     let (same, other) = (Arc::new(vec![1; 3]), Arc::new(vec![2; 3]));
     // (keys storing the same bytes, is the pasted key taken, keys kept apart, the key to use)
-    let cases: [(&[&str], bool, &[&str], Option<&str>); 6] = [
-        (&["image1.png"], false, &[], Some("image1.png")),
-        (&["image1.png"], false, &["image1.png"], Some("image9.png")),
-        (&["image1.png", "image2.png"], false, &["image1.png"], Some("image2.png")),
-        (&["image1.png"], true, &[], Some("image1.png")),
-        (&["image1.png"], true, &["image1.png"], None), // a key of its own
-        (&[], false, &["image9.png"], None),            // the pasted key is free, but kept apart
+    let cases: [(&[&str], bool, Option<&[&str]>, Option<&str>); 7] = [
+        (&["image1.png"], false, Some(&[]), Some("image1.png")),
+        (&["image1.png"], false, Some(&["image1.png"]), Some("image9.png")),
+        (&["image1.png", "image2.png"], false, Some(&["image1.png"]), Some("image2.png")),
+        (&["image1.png"], true, Some(&[]), Some("image1.png")),
+        (&["image1.png"], true, Some(&["image1.png"]), None), // a key of its own
+        (&[], false, Some(&["image9.png"]), None),            // the pasted key is free, but kept apart
+        (&["image1.png"], false, None, Some("image9.png")),   // not asked to share
     ];
     for (stored, taken, apart, expected) in cases {
         let mut d = doc(&["destination"]);
@@ -151,7 +152,9 @@ fn adopt_fragment_reuses_media_with_the_same_bytes() {
         d.media.extend(taken.then(|| ("image9.png".to_string(), other.clone())));
         let media = BTreeMap::from([("image9.png".to_string(), same.clone())]);
         let mut frag = Fragment { blocks: vec![Block::Table(t.clone())], media, ..Default::default() };
-        frag.keep_media_apart(apart.iter().map(|k| k.to_string()).collect());
+        if let Some(apart) = apart {
+            frag.share_media(apart.iter().map(|k| k.to_string()).collect());
+        }
         let out = d.adopt_fragment(&frag);
         let cell = &out[0].as_table().unwrap().rows[0].cells[0];
         let mut deep = &cell.blocks[0].as_para().unwrap().objects[0];

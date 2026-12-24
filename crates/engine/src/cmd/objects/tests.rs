@@ -831,7 +831,7 @@ fn picture_pipeline() {
 /// A picture from elsewhere never takes on the Reset Picture or look history of one with the same bytes.
 #[test]
 fn a_pasted_picture_does_not_take_on_the_history_of_a_stored_copy() {
-    for route in ["paste", "cells", "quick part"] {
+    for route in ["paste", "cells"] {
         let mut s = Session::new(wordcraft_doc::Document::new());
         s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
         s.run("picture.border", &json!({"width": 3})).unwrap();
@@ -850,13 +850,9 @@ fn a_pasted_picture_does_not_take_on_the_history_of_a_stored_copy() {
             block = wordcraft_doc::Block::Table(t);
             s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
         }
-        let frag = wordcraft_doc::edit::Fragment::new(vec![block], Default::default(), bytes);
-        if route == "quick part" {
-            s.building_blocks.insert("logo".into(), frag);
-            s.run("insert.quickParts", &json!({"insert": "logo"})).unwrap();
-        } else {
-            super::super::paste::insert_spaced(&mut s, frag).unwrap();
-        }
+        let mut frag = wordcraft_doc::edit::Fragment::new(vec![block], Default::default(), bytes);
+        frag.source = Some(s.document_id() + 1);
+        super::super::paste::insert_spaced(&mut s, frag).unwrap();
         assert!(s.doc.media.contains_key("image99.png"), "{route}: the picture keeps a key of its own");
         assert!(!s.originals.contains_key("image99.png") && !s.picture_looks.contains_key("image99.png"), "{route}");
     }

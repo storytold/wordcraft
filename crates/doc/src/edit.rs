@@ -44,9 +44,9 @@ pub struct Fragment {
     /// copied: by the id of the box linked to, the linking box's id and its stamps then.
     #[serde(skip)]
     link_in: BTreeMap<u32, (u32, Vec<u64>)>,
-    /// Destination media keys a pasted picture is never pointed at ([`Fragment::keep_media_apart`]).
+    /// Whether pasted pictures share stored bytes, and with which keys not ([`Fragment::share_media`]).
     #[serde(skip)]
-    media_apart: BTreeSet<String>,
+    media_apart: Option<BTreeSet<String>>,
 }
 
 impl Fragment {
@@ -61,13 +61,14 @@ impl Fragment {
             source: None,
             link_marks: BTreeMap::new(),
             link_in: BTreeMap::new(),
-            media_apart: BTreeSet::new(),
+            media_apart: None,
         }
     }
 
-    /// Never point a pasted picture at `keys`: their Reset Picture and look history would become its own.
-    pub fn keep_media_apart(&mut self, keys: BTreeSet<String>) {
-        self.media_apart = keys;
+    /// Point pasted pictures at the destination's copy of the same bytes, for a fragment from another
+    /// document. Never at the keys `apart`: their Reset Picture and look history would become its own.
+    pub fn share_media(&mut self, apart: BTreeSet<String>) {
+        self.media_apart = Some(apart);
     }
 
     fn radio_forms(&self) -> BTreeSet<u32> {
@@ -2357,24 +2358,27 @@ impl Document {
         }
     }
 
-    /// Copies `media` into `self.media`, sharing stored bytes unless their key is in `apart`; returns the remap.
-    fn adopt_media(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>, apart: &BTreeSet<String>) -> BTreeMap<String, String> {
+    /// Copies `media` into `self.media`, renaming keys taken by other bytes; returns the remap. With
+    /// `apart`, shares bytes stored under a key not in it instead ([`Fragment::share_media`]).
+    fn adopt_media(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>, apart: Option<&BTreeSet<String>>) -> BTreeMap<String, String> {
+        let kept_apart = |key: &String| apart.is_some_and(|a| a.contains(key));
         let mut media_remap = BTreeMap::new();
         for (k, v) in media {
             if self.media.get(k) == Some(v) {
                 continue;
             }
             // The indexed copy, or when that one is kept apart, any other stored copy.
-            let stored = self.find_media(v).and_then(|key| match apart.contains(&key) {
+            let share = apart.is_some() || self.media.contains_key(k);
+            let stored = share.then(|| self.find_media(v)).flatten().and_then(|key| match kept_apart(&key) {
                 false => Some(key),
-                true => self.media.iter().find(|(key, bytes)| *bytes == v && !apart.contains(*key)).map(|(key, _)| key.clone()),
+                true => self.media.iter().find(|(key, bytes)| *bytes == v && !kept_apart(key)).map(|(key, _)| key.clone()),
             });
             let key = stored.or_else(|| {
                 // Its own key, or a free one: `add_media` would hand back a copy that is kept apart. A key can be
                 // kept apart and free, when the edit that made it was undone.
                 let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
                 let mut keys = std::iter::once(k.clone()).chain((self.media.len() + 1..).map(|i| format!("image{i}.{ext}")));
-                let key = keys.find(|key| !self.media.contains_key(key) && !apart.contains(key))?;
+                let key = keys.find(|key| !self.media.contains_key(key) && !kept_apart(key))?;
                 self.insert_media(key.clone(), v.clone());
                 Some(key)
             });
@@ -2397,7 +2401,7 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        let media_remap = self.adopt_media(&frag.media, &frag.media_apart);
+        let media_remap = self.adopt_media(&frag.media, frag.media_apart.as_ref());
         let mut blocks = frag.blocks.clone();
         let mut remapped_parts;
         let parts = if media_remap.is_empty() {
@@ -2448,7 +2452,7 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        let media_remap = self.adopt_media(&frag.media, &frag.media_apart);
+        let media_remap = self.adopt_media(&frag.media, frag.media_apart.as_ref());
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
         let mut blocks = Vec::with_capacity(frag.blocks.len());

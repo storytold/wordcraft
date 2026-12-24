@@ -295,7 +295,7 @@ fn apply_plan(
 ) -> Result<(), CmdError> {
     // The clipboard may outlive its source document. Resolve media keys before moving the cells.
     let mut frag = frag.clone();
-    frag.keep_media_apart(super::paste::media_with_picture_history(s, &frag));
+    super::paste::share_media(s, &mut frag);
     let blocks = s.doc.adopt_fragment(&frag);
     let src = lone_table(&blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
     let t = s.doc.table_mut(story, tp)?;
