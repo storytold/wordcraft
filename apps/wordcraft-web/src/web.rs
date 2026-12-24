@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::drop_budget::DropBudget;
 use craft::automation::control::ControlChannel;
 use craft::host::{Files, Host, Wake};
 use craft::platform::appearance::SystemReader;
@@ -153,7 +154,7 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, dropping: DropBudget::default() }))
                 }),
             )
             .await;
@@ -203,6 +204,8 @@ struct WebShell {
     settings: SharedSettings<Prefs>,
     /// Set when a host page named the user: its name is not kept in the stored preferences.
     author: Option<crate::prefs::HostAuthor>,
+    /// Room for the dropped files being read.
+    dropping: DropBudget,
 }
 
 impl eframe::App for WebShell {
@@ -223,12 +226,21 @@ impl eframe::App for WebShell {
 
     /// Takes the browser's dropped files once per frame, before any pass, and spawns asynchronous
     /// byte reads into the intake (browsers can't read them synchronously); then hands the runtime's
-    /// output to the app and gives the coming passes the app's input.
+    /// output to the app and gives the coming passes the app's input. A file there is no room for is
+    /// named on the status line and not read (#3684).
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         for f in std::mem::take(&mut raw.dropped_files) {
+            let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
+            let room = match self.dropping.room_for(f.web_file().map_or(f64::NAN, |file| file.size())) {
+                Ok(room) => room,
+                Err(why) => {
+                    self.app.report_open_failure(&name, why);
+                    continue;
+                }
+            };
             let sender = self.sender.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
+                let _room = room;
                 match f.bytes_async().await {
                     Ok(bytes) => {
                         let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)), handle: None };
