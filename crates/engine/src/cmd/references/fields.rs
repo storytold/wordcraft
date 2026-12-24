@@ -638,11 +638,16 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 /// prints or exports a document: a letter written from a template carries today's date, not the
 /// date the template was last saved (#1672).
 ///
-/// Only those two. `CREATEDATE`, `SAVEDATE` and `PRINTDATE` record when something happened and
-/// are not "now"; `REF`, `PAGEREF`, `TOC` and citations are refreshed on an explicit update
+/// `SAVEDATE` is refreshed with them, to the file's last save (its core `modified` time) when
+/// that can be read: the result stored in a file dates from the last time the field was updated,
+/// which is before the save that wrote the file (#11818).
+///
+/// Only those three. `CREATEDATE` and `PRINTDATE` record when something happened and are not
+/// "now"; `REF`, `PAGEREF`, `TOC` and citations are refreshed on an explicit update
 /// (`fields.updateAll`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
 /// its stored result, which is what the lock is for.
 pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
+    let saved = stamp_at(doc.core.modified.trim());
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)).collect();
     for story in stories {
         for path in doc.para_paths(story) {
@@ -651,13 +656,19 @@ pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
             for (k, o) in p.objects.iter().enumerate() {
                 let InlineObject::Field { instr, locked: false, .. } = o else { continue };
                 let name = wordcraft_layout::fields::field_name(instr);
-                if !matches!(name.as_str(), "DATE" | "TIME") {
-                    continue;
-                }
+                let at = match name.as_str() {
+                    "DATE" | "TIME" => None,
+                    "SAVEDATE" if saved.is_some() => saved,
+                    _ => continue,
+                };
                 // Word's default picture when the code carries no `\@` switch.
                 let lang = field_lang(doc, p, k);
                 let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
-                updates.push((k, text_result(instr, crate::cmd::insert::format_date_in(&pic, lang.as_deref()))));
+                let text = match at {
+                    Some((unix, offset)) => crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset),
+                    None => crate::cmd::insert::format_date_in(&pic, lang.as_deref()),
+                };
+                updates.push((k, text_result(instr, text)));
             }
             if updates.is_empty() {
                 continue;
