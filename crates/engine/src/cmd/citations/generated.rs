@@ -207,8 +207,11 @@ pub(in crate::cmd) fn is_list_entry(p: &Paragraph) -> bool {
 pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
-    let mut unwrapped = false;
+    // Set when a converted list is moved to the next block, so that block's turn leaves the
+    // selection as it was too.
+    let mut relocated_unwrapped = false;
     while i < s.doc.body.len() {
+        let mut unwrapped = std::mem::take(&mut relocated_unwrapped);
         // A list held as a field around its entries (as Word and ODT files hold them): made the
         // field's own paragraph, as WordCraft inserts one, its old entries rebuilt below.
         // What follows its closing field end, and its first paragraph's properties and section
@@ -265,6 +268,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                     relocated_index_leader = Some((list.rev, leader));
                 }
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(list))?;
+                relocated_unwrapped = true;
                 converted = None;
             }
             s.touch();
