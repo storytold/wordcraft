@@ -951,9 +951,10 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// What the replacement of `f` is made of, paragraph by paragraph: stretches of text, each with its
-/// length in the document and, if a group brings it, the formatting it has in the match. A content
-/// control's placeholder text comes without: outside its control it would still look like a
-/// placeholder. Empty when there is no group.
+/// length in the document and, if a group brings it, the formatting it has in the match. As with cut
+/// and paste, that is the formatting of its run: what the paragraph's style gives stays there, and a
+/// change still to be reviewed goes along. A content control's placeholder text comes without:
+/// outside its control it would still look like a placeholder. Empty when there is no group.
 fn group_formatting(doc: &Document, f: &Found) -> Vec<Vec<(usize, Option<CharProps>)>> {
     let Found { a, b, rep, groups, .. } = f;
     if groups.is_empty() {

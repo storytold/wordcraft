@@ -115,6 +115,57 @@ fn an_insertion_to_review_is_still_one_after_a_group_moves_it() {
     assert_eq!(written(&s), "{two} one");
 }
 
+/// `s` with "two" moved in front of "one": in a group by Replace All and by Replace, and by cut and paste.
+fn moved(s: impl Fn() -> Session, find: &str, with: &str) -> [Session; 3] {
+    let params = json!({"text": find, "with": with, "regex": true});
+    let (mut all, mut one, mut pasted) = (s(), s(), s());
+    run(&mut all, "edit.replaceAll", params.clone());
+    run(&mut one, "caret.docStart", json!({}));
+    for _ in 0..2 {
+        run(&mut one, "edit.replace", params.clone());
+    }
+    run(&mut pasted, "select.text", json!({"text": "two"}));
+    for command in ["edit.cut", "caret.docStart", "edit.paste"] {
+        run(&mut pasted, command, json!({}));
+    }
+    [all, one, pasted]
+}
+
+/// What the style of a paragraph gives stays with that paragraph.
+#[test]
+fn a_group_that_moves_to_another_paragraph_looks_like_text_pasted_there() {
+    let bold_style = || {
+        let mut s = doc("*one*\ntwo");
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "styles.create", json!({"name": "Only Bold"}));
+        run(&mut s, "styles.modify", json!({"style": "OnlyBold", "chr": {"bold": true}}));
+        let style = s.doc.body[1].as_para().unwrap().props.style.as_deref();
+        assert!(s.doc.styles.resolve_char(style, &CharProps::default()).bold, "{style:?}");
+        s
+    };
+    for s in moved(bold_style, r"(one)\n(two)", r"$2$1\n") {
+        assert_eq!(written(&s), "two*one*\n");
+    }
+}
+
+#[test]
+fn a_formatting_change_to_review_is_still_one_after_a_group_moves_it() {
+    let bolded = || {
+        let mut s = doc("onetwo");
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.text", json!({"text": "two"}));
+        run(&mut s, "format.bold", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        s
+    };
+    for (review, result) in [("review.acceptAll", "*two*one"), ("review.rejectAll", "twoone")] {
+        for mut s in moved(bolded, "(one)(two)", "$2$1") {
+            run(&mut s, review, json!({}));
+            assert_eq!(written(&s), result, "{review}");
+        }
+    }
+}
+
 #[test]
 fn a_link_in_a_group_goes_along_whole() {
     for s in each_way(|| doc(&between("see *[docs]*")), "(see) (d*s)", r"\2 \1", false) {
