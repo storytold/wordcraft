@@ -533,7 +533,8 @@ pub(crate) struct Found {
     /// The groups in `rep`: where the text of each starts there, and which bytes of the match it is.
     pub groups: Vec<(usize, std::ops::Range<usize>)>,
     /// With smart quotes on, the match already is its replacement with the quotes curled the
-    /// same kind (a curly apostrophe a typed `'` found): Replace leaves it and doesn't count it.
+    /// same kind (a curly apostrophe a typed `'` found), and its groups stay where they are:
+    /// Replace leaves it and doesn't count it.
     pub keep: bool,
 }
 
@@ -765,7 +766,9 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     groups.extend(starts.into_iter().filter_map(in_match));
                     rep
                 });
-                let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
+                // A group with text that goes to another place takes its formatting there.
+                let in_place = groups.iter().all(|(at, group)| group.is_empty() || *at == group.start);
+                let keep = smart && in_place && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {
                         continue;

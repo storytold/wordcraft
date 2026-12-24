@@ -118,6 +118,30 @@ fn an_insertion_to_review_is_still_one_after_a_group_moves_it() {
     assert_eq!(written(&s), "{two} one");
 }
 
+/// A group that is used more than once makes copies, and each is still to be reviewed, like a pasted one.
+#[test]
+fn every_copy_of_an_insertion_to_review_is_still_one() {
+    let inserted = || {
+        let mut s = doc("one ");
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "text.insert", json!({"text": "two"}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        s
+    };
+    let (mut group, mut pasted) = (inserted(), inserted());
+    run(&mut group, "edit.replaceAll", json!({"text": "(one )(two)", "with": r"\2\2\1\2", "wildcards": true}));
+    run(&mut pasted, "select.text", json!({"text": "two"}));
+    for command in ["edit.copy", "caret.docStart", "edit.paste", "caret.docStart", "edit.paste"] {
+        run(&mut pasted, command, json!({}));
+    }
+    for mut s in [group, pasted] {
+        assert_eq!(written(&s), "{twotwo}one {two}");
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(written(&s), "one ");
+    }
+}
+
 /// `s` with "two" moved in front of "one": in a group by Replace All and by Replace, and by cut and paste.
 fn moved(s: impl Fn() -> Session, find: &str, with: &str) -> [Session; 3] {
     let params = json!({"text": find, "with": with, "regex": true});
@@ -219,6 +243,22 @@ fn placeholder_text_does_not_look_like_a_placeholder_without_its_control() {
     for s in each_way(form, "(Name: )(*)(, end)", r"\2", false) {
         let p = s.doc.body[0].as_para().unwrap();
         assert_eq!((p.text.as_str(), p.props_of_char(0)), ("Type here.", &CharProps::default()));
+    }
+}
+
+/// With smart quotes on, a match that already reads as its replacement is left alone (#7307), unless its
+/// groups change places and take their formatting along.
+#[test]
+fn a_match_that_reads_the_same_is_replaced_if_its_groups_change_places() {
+    for s in each_way(|| doc(&between("*a*a’")), "(a)(a)’", r"\2\1'", false) {
+        assert_eq!(written(&s), between("a*a’*"));
+    }
+    // The groups stay in place, or the one that doesn't has no text: an apostrophe that a typed quote
+    // would turn round stays too.
+    for (find, with) in [("’(90s)", r"'\1"), ("’(*)(90s)", r"'\2\1")] {
+        let mut s = doc("’*90*s");
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": with, "wildcards": true}))["replaced"], 0, "{find}");
+        assert_eq!(written(&s), "’*90*s");
     }
 }
 
