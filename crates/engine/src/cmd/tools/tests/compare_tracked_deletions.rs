@@ -69,6 +69,93 @@ fn doc_with_inserted_text(prefix: &str, inserted: &str, suffix: &str) -> Documen
 }
 
 #[test]
+fn compare_refuses_protected_original_with_body_deletion() {
+    let doc = doc_with_deleted_text("Draft original body.", "Draft ");
+    assert_protected_compare_refusal(doc, "protected-body", Some(DeletionStory::Body));
+}
+
+#[test]
+fn compare_refuses_protected_original_without_revisions() {
+    assert_protected_compare_refusal(Document::from_text("Original body."), "protected-no-revisions", None);
+}
+
+#[test]
+fn compare_refuses_protected_original_with_header_deletion() {
+    let mut doc = Document::from_text("Original body.");
+    let header = doc_with_deleted_text("Draft header.", "Draft ");
+    doc.revisions = header.revisions;
+    doc.last_section.headers.default = Some(doc.add_part(wordcraft_doc::PartKind::Header, header.body));
+    assert_protected_compare_refusal(doc, "protected-header", Some(DeletionStory::Header));
+}
+
+enum DeletionStory {
+    Body,
+    Header,
+}
+
+// #11181: the fixtures are generated here from our own text and revision marks. Tracking is
+// deliberately off in settings: the protection mode alone must prevent Compare.
+fn assert_protected_compare_refusal(mut doc: Document, tag: &str, deletion_in: Option<DeletionStory>) {
+    doc.settings.protection = Some("trackedChanges".into());
+    doc.settings.track_changes = false;
+    let path = save_temp_docx(&doc, tag);
+    let original = crate::io::open_path(&path).unwrap();
+    assert_eq!(original.settings.protection.as_deref(), Some("trackedChanges"));
+    assert!(!original.settings.track_changes);
+    let body = original.body[0].as_para().unwrap();
+    assert_eq!(body.props_of_char(0).del.is_some(), matches!(deletion_in, Some(DeletionStory::Body)));
+    if matches!(deletion_in, Some(DeletionStory::Header)) {
+        let header_id = original.last_section.headers.default.unwrap();
+        assert!(original.parts[&header_id].blocks[0].as_para().unwrap().props_of_char(0).del.is_some());
+    }
+    assert_eq!(original.revisions.is_empty(), deletion_in.is_none());
+
+    let mut open = Session::new(original);
+    let before = open.doc.clone();
+    let revised = json!({"text": "Revised body."});
+    let open_result = open.run("review.compare", &revised);
+
+    // Call the handler without Session::run's rollback to catch a late protection check.
+    let mut direct = Session::new(before.clone());
+    let direct_result = super::compare::compare(&mut direct, &revised);
+
+    let mut other = Session::new(Document::from_text("Unrelated open document."));
+    let other_before = other.doc.clone();
+    let file_result = other.run("review.compare", &json!({"original": path.to_string_lossy(), "text": "Revised body."}));
+    assert_eq!(crate::io::open_path(&path).unwrap(), before);
+    std::fs::remove_file(&path).unwrap();
+
+    for result in [open_result, direct_result, file_result] {
+        assert!(
+            matches!(&result, Err(CmdError::Disabled(message)) if message.contains("document protection is in effect")),
+            "expected a document protection refusal, got {result:?}"
+        );
+    }
+    assert_eq!(open.doc, before);
+    assert_eq!(direct.doc, before);
+    assert_eq!(other.doc, other_before);
+}
+
+#[test]
+fn compare_accepts_original_with_tracked_changes_protection_enforcement_off() {
+    let mut doc = doc_with_deleted_text("Draft original body.", "Draft ");
+    doc.settings.protection = Some("trackedChanges".into());
+    // Unmeasured in Word. Keep our current behavior for an explicit enforcement="0" in settings.
+    let xml = String::from_utf8(wordcraft_docx::write_flat(&doc).unwrap()).unwrap();
+    let xml_off = xml.replace(r#"w:enforcement="1""#, r#"w:enforcement="0""#);
+    assert_ne!(xml_off, xml);
+    let original = crate::io::open_bytes("unenforced.xml", xml_off.as_bytes()).unwrap();
+    assert!(original.settings.protection.is_none());
+    assert!(original.body[0].as_para().unwrap().props_of_char(0).del.is_some());
+
+    let mut session = Session::new(original);
+    let result = session.run("review.compare", &json!({"text": "Revised body."})).unwrap();
+    assert!(result["changes"].as_u64().unwrap() > 0);
+    assert_eq!(accept_all_text(&session.doc, StoryRef::Body), "Revised body.");
+    assert_eq!(reject_all_text(&session.doc, StoryRef::Body), "original body.");
+}
+
+#[test]
 fn compare_does_not_resurrect_preexisting_tracked_deletion_in_base() {
     let base = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");
     let rev = Document::from_text("The audit timetable was agreed.");

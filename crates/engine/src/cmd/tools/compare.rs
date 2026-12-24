@@ -57,7 +57,8 @@ struct DiffCtx<'a> {
 /// character level, so the comparison table stays small.
 const MAX_CHAR_DIFF: usize = 2000;
 
-/// Compare the current document (original, or `original` from a file) with a revised one:
+/// Compare the current document (original, or `original` from a file) with a revised one.
+/// An original under enforced tracked-changes protection is refused. Otherwise,
 /// pre-existing tracked deletions in both inputs are accepted before diffing, and the result shows
 /// the differences as tracked insertions, deletions and formatting changes, labelled with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
 /// headers and footers, text boxes) are accepted and listed in the result; tables and fields are
@@ -95,8 +96,11 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     if !matches!(show_in, "original" | "revised" | "new") {
         return Err(CmdError::Params("`showIn` is \"original\", \"revised\" or \"new\"".into()));
     }
-    if let Some(path) = p::str(v, "original") {
-        let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
+    let original = p::str(v, "original").map(|path| crate::io::open_path(std::path::Path::new(path))).transpose().map_err(CmdError::Failed)?;
+    if accept_deletions {
+        crate::cmd::protect::check_compare_original(original.as_ref().unwrap_or(&s.doc))?;
+    }
+    if let Some(doc) = original {
         s.doc = doc;
         s.doc.ensure_nonempty();
         s.note_body_replaced();
