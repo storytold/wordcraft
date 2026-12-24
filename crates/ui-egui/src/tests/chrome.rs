@@ -307,6 +307,41 @@ fn focus_screen_bar_offers_exit_focus_button() {
     assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
 }
 
+/// #11834: clicking the `...` ("Show the ribbon") button in the Focus screen bar drops the ribbon down over the
+/// page instead of being overwritten by `out.dropped` at the end of the frame.
+#[test]
+fn focus_screen_bar_more_button_drops_the_ribbon() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode);
+    assert!(!shows_tabs(&h));
+
+    h.get_by_label("Show the ribbon").click();
+    h.run_steps(3);
+    assert!(h.state().ribbon_dropped, "clicking Show the ribbon keeps the dropped ribbon open");
+    assert!(shows_tabs(&h), "ribbon tabs show after clicking Show the ribbon");
+}
+
+/// #11834: hovering at the top edge in Focus Mode must not reveal the standard title bar / QAT.
+#[test]
+fn focus_mode_top_edge_hover_does_not_reveal_title_bar() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode);
+
+    h.event(egui::Event::PointerMoved(egui::pos2(400.0, 2.0)));
+    for _ in 0..5 {
+        h.input_mut().predicted_dt = 0.25;
+        h.step();
+    }
+    assert!(h.query_by_label(SEARCH_NAME).is_none(), "top-edge hover in Focus must not reveal the title bar search");
+    assert!(h.query_by_label("AutoSave").is_none(), "top-edge hover in Focus must not reveal the QAT");
+}
+
 /// The Options toggle hides the community pill in the title bar; the backstage menu's
 /// Discord link hides with it — one setting, everywhere the link shows.
 ///
@@ -748,6 +783,62 @@ fn accepted_two_sided_choice_applies_to_its_submission_over_the_draft_choice() {
     assert!(first.driver_settings.is_some());
     assert_eq!(second.duplex, Some(craft::print::Duplex::Off), "the draft's choice stays for later jobs");
     assert!(second.driver_settings.is_none());
+}
+
+#[test]
+fn printing_another_document_keeps_driver_properties_error_and_accepted_settings() {
+    // 1. A driver failure on document A stays active after printing document B in the same window.
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().windows.single();
+    let doc_a = h.state().session.document_id();
+    h.state_mut().services.print_properties = Some(Box::new(|_, _, _| Err("driver unavailable".into())));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], false);
+
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert_ne!(h.state().session.document_id(), doc_a);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    assert_eq!(rec.sent_count(), 1);
+
+    h.state_mut().session.switch_document(doc_a).unwrap();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], false);
+    assert!(h.state_mut().run("ui.printSubmit", json!({})).is_err(), "document A must stay blocked");
+
+    // 2. Printing document B does not receive document A's accepted driver settings.
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().windows.single();
+    let doc_a = h.state().session.document_id();
+    h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+        job.driver_settings = Some(two_sided_settings("Test queue", 2));
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+
+    // Open document B while staying on the Print page, print B, then switch back to A.
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert_ne!(h.state().session.document_id(), doc_a);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+
+    let jobs = rec.job_options.lock().unwrap();
+    let [job_b] = jobs.as_slice() else {
+        panic!("expected one job, got {}", jobs.len());
+    };
+    assert!(job_b.driver_settings.is_none(), "document B must not receive document A's settings");
 }
 
 /// A job message that arrives without the app's own `print_feedback` acting on it (a submitted job

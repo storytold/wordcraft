@@ -7,6 +7,7 @@ use craft::menu::{Ribbon, RibbonOutput, RibbonRow, RibbonTab};
 use craft::theme::Variant;
 use craft::ui::contract::{Bind, Entry};
 use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::tabs::StripEnd;
 use egui::Ui;
 use serde_json::json;
@@ -70,7 +71,7 @@ use view::{outlining, view};
 /// What a pass with no ribbon reports.
 pub(crate) fn no_ribbon() -> RibbonOutput<String> {
     // PLAN: assumed `RibbonOutput::tab_ids` (S-L361) has a `Default` value; the field replaces `menu`.
-    RibbonOutput { shown: None, picked: None, controls: None, tabs: None, tab_ids: Default::default() }
+    RibbonOutput { shown: None, picked: None, controls: None, tabs: None, tab_ids: Default::default(), row: None }
 }
 
 /// How the ribbon buttons look, in points: large icons 36 points square, so a large button (its
@@ -204,17 +205,29 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     if collapsed != app.ui.ribbon_collapsed {
         let _ = app.run("ui.collapseRibbon", json!({}));
     }
+    // Only the pointer tells a click from the other ways to choose a tab: the framework takes the keys it acts on out of
+    // the pass's events.
+    let clicked = ui.ctx().input(|i| i.pointer.any_pressed() || i.pointer.any_released());
     // A click on a tab is reported as `shown`, a pick from the overflow menu as `picked`.
     if let Some(tab) = out.picked.clone().or_else(|| out.shown.clone())
         && tab != app.ui.tab
     {
         let _ = app.run("ui.tab", json!({"tab": tab}));
         // A click on a tab name keeps typing in the document (#1093): the press moves focus off the page when the pass
-        // ends, so the page takes the keyboard back after it. A tab reached with the keys keeps it, and File's page has
-        // its own focus.
-        let by_key = ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
-        if !by_key && !app.ui.backstage {
+        // ends, so the page takes the keyboard back after it. A tab reached with the keys or pressed by a screen reader
+        // keeps it, and File's page has its own focus.
+        if clicked && !app.ui.backstage {
             app.canvas.focus_page_after_pass();
+        }
+    }
+    // The overflow menu gives the focus back to what had it before the menu opened: the page, when a screen reader opened
+    // the menu from there. After a pick that was no click the tab has it: the strip takes the focus, and its lead goes to
+    // the tab shown.
+    if out.picked.is_some() && !clicked && !app.ui.backstage {
+        let mut elements = out.controls.iter().flat_map(|controls| &controls.elements);
+        if let Some(tab) = elements.find(|e| out.tab_ids.iter().any(|(_, node)| e.node() == *node)) {
+            // A tab's element is a part of the strip and has the strip's id.
+            focus::request(ui.ctx(), FocusTarget::Id(tab.id));
         }
     }
     out

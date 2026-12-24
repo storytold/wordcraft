@@ -18,3 +18,8 @@ fn skipped_fonts_are_not_all_available_but_a_loaded_font_is_reported() {
     assert_eq!(local_font_status(5, 5, 0, 1), LocalFontStatus::NoneLoaded);
     assert_eq!(local_font_status(5, 3, 2, 1), LocalFontStatus::Loaded(2));
 }
+
+#[test]
+fn empty_browser_font_list_is_not_all_available() {
+    assert_eq!(local_font_status(0, 0, 0, 0), LocalFontStatus::NoneFound);
+}

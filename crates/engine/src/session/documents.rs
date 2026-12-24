@@ -88,6 +88,7 @@ pub struct DocState {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) recovery_slot: crate::recovery::Slot,
     pub(super) also_selected: Vec<Pos>,
+    pub(super) member: Option<crate::cmd::canvas::CanvasMember>,
     pub(super) column: Option<ColumnBlock>,
     pub(super) column_mode: bool,
     pub(super) widened: Option<Widened>,
@@ -149,6 +150,7 @@ impl DocState {
             #[cfg(not(target_arch = "wasm32"))]
             recovery_slot: Default::default(),
             also_selected: Vec::new(),
+            member: None,
             column: None,
             column_mode: false,
             widened: None,
@@ -257,6 +259,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
                 recovery_slot: _,
             also_selected: _,
+            member: _,
             column: _,
             column_mode: _,
             widened: _,
@@ -315,8 +318,6 @@ impl Session {
                 ime_state_exhausted: _,
             pending_ime_application_change: _,
             ime_origin: _,
-            // A picked Drawing Canvas member is cleared by a switch, not kept per document.
-            member: _,
             edit_after: _,
             others: _,
             order: _,
@@ -373,6 +374,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             recovery_slot,
             also_selected,
+            member,
             column,
             column_mode,
             widened,
@@ -427,13 +429,12 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         swap(&mut self.recovery_slot, recovery_slot);
         swap(&mut self.also_selected, also_selected);
+        swap(&mut self.member, member);
         swap(&mut self.column, column);
         swap(&mut self.column_mode, column_mode);
         swap(&mut self.widened, widened);
         swap(&mut self.edit_marks, edit_marks);
         swap(&mut self.go_back_step, go_back_step);
-        // A picked Drawing Canvas member (#2637) belongs to the document left behind.
-        self.member = None;
     }
 
     /// Make document `id` active without anything else a switch by the user does.
