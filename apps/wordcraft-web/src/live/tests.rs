@@ -1044,12 +1044,16 @@ fn terminal_transition_keeps_inflight_file_upload_for_actual_result() {
     room.settle();
     let saved_true = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == true).count();
     let saved_false = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == false).count();
-    // A delegated File upload is in flight: origin was popped from save_origins at save_request.
+    // Drive the save through production snapshot_answer so active_uploads registration is exercised.
     room.tabs[a].live.saves_outstanding = 1;
     room.tabs[a].live.pending_user_saves.insert(7);
     room.tabs[a].live.outstanding_save_ids.insert(7);
     room.tabs[a].live.pending_origins.insert(7, SaveOrigin::File);
-    room.tabs[a].live.active_uploads.insert(7);
+    room.tabs[a].live.pending.push(PendingSave { request: "craft-live-save-7".into(), save: 7, url: "http://live.test/upload".into() });
+    room.tabs[a].live.inflight = 1;
+    let file = wordcraft_collab::b64_encode(b"payload");
+    room.tabs[a].live.snapshot_answer("craft-live-save-7", &json!({"result": {"file": file, "name": "Plan.docx"}}));
+    assert!(room.tabs[a].live.active_uploads.contains(&7), "snapshot_answer registered the in-flight upload");
     let t = &mut room.tabs[a];
     t.live.expired(&mut t.s);
     room.step();

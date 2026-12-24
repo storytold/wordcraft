@@ -1231,9 +1231,13 @@ impl Live {
         }
         self.save_origins.clear();
         self.save_when_ready = None;
-        // Only real in-flight PUTs stay tracked for their actual outcome.
+        // Only real in-flight PUTs stay tracked for their actual outcome; snapshot-pending
+        // requests are cancelled now so a late snapshot answer cannot start a new upload.
         self.pending_origins.retain(|id, _| self.active_uploads.contains(id));
         let keep: std::collections::HashSet<u64> = self.pending_origins.keys().copied().collect();
+        let before = self.pending.len();
+        self.pending.retain(|p| keep.contains(&p.save));
+        self.inflight = self.inflight.saturating_sub(before - self.pending.len());
         self.pending_user_saves.retain(|id| keep.contains(id));
         self.outstanding_save_ids.retain(|id| keep.contains(id));
         self.active_uploads.retain(|id| keep.contains(id));
@@ -1373,6 +1377,12 @@ impl Live {
     fn save_request(&mut self, s: &mut Session, v: &Json) {
         let Some(id) = v.get("id").and_then(Json::as_u64) else { return };
         let user_save = self.saves_outstanding > self.pending_user_saves.len() && v.get("autosave").and_then(Json::as_bool) != Some(true);
+        let request = format!("craft-live-save-{id}");
+        if self.pending.iter().any(|p| p.save == id) || self.active_uploads.contains(&id) || self.pending_user_saves.contains(&id) {
+            // Duplicate provider id: reject without disturbing the original Save's bookkeeping.
+            self.save_result(id, "a save with this id is already waiting");
+            return;
+        }
         let save_origin = if user_save { self.save_origins.pop_front().unwrap_or(SaveOrigin::File) } else { SaveOrigin::File };
         let url = v.get("url").and_then(Json::as_str).unwrap_or("").to_string();
         let upload = v.get("mode").and_then(Json::as_str) == Some("upload");
@@ -1414,12 +1424,6 @@ impl Live {
         }
         self.save_rev = Some(s.rev());
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
-        let request = format!("craft-live-save-{id}");
-        if self.pending.iter().any(|p| p.save == id) {
-            // Duplicate request id: reject it without disturbing the original pending Save.
-            self.save_result(id, "a save with this id is already waiting");
-            return;
-        }
         self.pending.push(PendingSave { request: request.clone(), save: id, url });
         self.inflight = self.inflight.saturating_add(1);
         let req =
@@ -1538,7 +1542,9 @@ impl Live {
             msg["force"] = json!(true);
         }
         if !self.welcomed {
-            self.begin_save_origin(SaveOrigin::File);
+            if self.save_when_ready.is_none() {
+                self.begin_save_origin(SaveOrigin::File);
+            }
             self.save_when_ready = Some(msg);
             return;
         }
