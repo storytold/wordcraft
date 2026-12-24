@@ -104,7 +104,6 @@ pub(crate) fn turn_page(page: &mut Page, turn: TextDirection, phys: &SectionProp
 /// in the section holds).
 fn bounds(it: &Placed) -> Option<Rect> {
     match it {
-        Placed::Overflow { .. } => None,
         Placed::Lines { para, l0, l1, x, y, turn, .. } if !turn.is_turned() => {
             let first = para.lines.get(*l0)?;
             let last = para.lines.get(l1.checked_sub(1)?)?;
@@ -118,6 +117,7 @@ fn bounds(it: &Placed) -> Option<Rect> {
         | Placed::Graphic { rect, .. }
         | Placed::Clip { rect, .. }
         | Placed::Cell { rect, .. }
+        | Placed::Overflow { rect, .. }
         | Placed::Object { rect, .. } => Some(*rect),
         Placed::Rule { x0, y0, x1, y1, .. } => Some(Rect::new(x0.min(*x1), y0.min(*y1), (x1 - x0).abs(), (y1 - y0).abs())),
     }

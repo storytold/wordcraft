@@ -767,6 +767,8 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
             | Placed::Graphic { rect, .. }
             | Placed::Clip { rect, .. }
             | Placed::Cell { rect, .. }
+            // a cell's marker of text cut off stays with its cell
+            | Placed::Overflow { rect, .. }
             | Placed::Object { rect, .. }
                 if rect.y < limit =>
             {

@@ -612,6 +612,7 @@ fn from_y(items: Vec<Placed>, top: f32) -> Vec<Placed> {
             | Placed::Graphic { rect, .. }
             | Placed::Clip { rect, .. }
             | Placed::Cell { rect, .. }
+            | Placed::Overflow { rect, .. }
             | Placed::Object { rect, .. }
                 if rect.y >= lim =>
             {
