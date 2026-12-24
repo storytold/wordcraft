@@ -37,6 +37,35 @@ fn split_and_join() {
     assert_eq!(d.plain_text(StoryRef::Body), "Hello world");
 }
 
+/// Pictures inside groups nested past the box depth limit are copied and remapped like any other:
+/// pasted into a document that uses their key for other bytes, or for none, each shows its own.
+#[test]
+fn copy_paste_keeps_pictures_in_deeply_nested_groups() {
+    let image = serde_json::json!({"type": "image", "media": "image1.png", "w": 10.0, "h": 10.0});
+    let mut obj: InlineObject = serde_json::from_value(image).unwrap();
+    for _ in 0..MAX_BOX_DEPTH + 4 {
+        let children = vec![crate::para::GroupChild { x: 0.0, y: 0.0, obj }];
+        obj = InlineObject::Group { w: 10.0, h: 10.0, ch_w: 10.0, ch_h: 10.0, float: Default::default(), children, canvas: None };
+    }
+    let mut src = doc(&[""]);
+    src.media.insert("image1.png".into(), Arc::new(vec![2; 3]));
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, obj, &CharProps::default()).unwrap();
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, src.para(StoryRef::Body, &Path::top(0)).unwrap().len()));
+    for taken in [true, false] {
+        let mut d = doc(&[""]);
+        if taken {
+            d.media.insert("image1.png".into(), Arc::new(vec![1; 3]));
+        }
+        d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+        let mut o = &d.para(StoryRef::Body, &Path::top(0)).unwrap().objects[0];
+        while let InlineObject::Group { children, .. } = o {
+            o = &children[0].obj;
+        }
+        let InlineObject::Image { media, .. } = o else { panic!("the picture came through") };
+        assert_eq!(d.media.get(media), src.media.get("image1.png"), "destination key taken: {taken}");
+    }
+}
+
 #[test]
 fn delete_range_with_bad_end_leaves_document_unchanged() {
     let mut d = doc(&["one", "two", "three"]);
@@ -2209,4 +2238,38 @@ fn copy_range_from_cell_into_para_after_table() {
         })
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
+}
+
+/// Cell backgrounds (in a nested table, a text box and a tracked change) come with a copy, under
+/// new keys where the other document already uses theirs for something else.
+#[test]
+fn copied_cell_backgrounds_bring_their_pictures() {
+    use crate::props::{CellPicture, CellProps, PropChange};
+    let picture = |key: &str| CellProps { picture: Some(Box::new(CellPicture { media: key.into(), ..Default::default() })), ..Default::default() };
+    let table = |props: CellProps| {
+        let mut t = Table::new(1, 1, 100.0);
+        t.rows[0].cells[0].props = props;
+        t
+    };
+    let (mut src, mut dst) = (doc(&["x"]), doc(&["y"]));
+    for key in ["nested", "boxed", "tracked"] {
+        src.media.insert(key.into(), Arc::new(key.into()));
+        dst.media.insert(key.into(), Arc::new(b"other".to_vec()));
+    }
+    let change = |old| CellProps { fmt_change: PropChange::boxed(0, old), ..Default::default() };
+    src.insert_block(StoryRef::Body, &Path::top(0), Block::Table(table(change(change(picture("tracked")))))).unwrap();
+    let id = text_box(&mut src, &Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }, "box");
+    src.parts.get_mut(&id).unwrap().blocks.insert(0, Arc::new(Block::Table(table(picture("boxed")))));
+    src.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells[0].blocks.insert(0, Arc::new(Block::Table(table(picture("nested")))));
+
+    let copy = src.copy_block(StoryRef::Body, &Path::top(0)).unwrap();
+    dst.insert_fragment(&Pos { story: StoryRef::Body, path: Path::top(0), off: 0 }, &copy).unwrap();
+
+    let cell = &dst.body.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0];
+    let tracked = &cell.props.fmt_change.as_ref().unwrap().old.fmt_change.as_ref().unwrap().old;
+    let nested = &cell.blocks[0].as_table().unwrap().rows[0].cells[0].props;
+    let boxed = &dst.parts.values().find_map(|p| p.blocks[0].as_table()).unwrap().rows[0].cells[0].props;
+    for (props, bytes) in [(nested, "nested"), (boxed, "boxed"), (tracked, "tracked")] {
+        assert_eq!(dst.media[&props.picture.as_ref().unwrap().media].as_slice(), bytes.as_bytes(), "{bytes}");
+    }
 }
