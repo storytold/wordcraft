@@ -10,7 +10,10 @@
 //! - Everything outside the measured predicates returns `TimestampOutcome::Unprobed` (abstains;
 //!   no finding). There is no catch-all lexical fallback and no library RFC 3339 / chrono
 //!   delegation deciding verdicts.
-//! - Raw element text is graded verbatim without trimming or whitespace normalisation.
+//! - Classification sees XML-normalized character data — the capture path has already applied
+//!   XML 1.0 line-end normalization (physical CRLF/CR become LF; character references such as
+//!   `&#13;` stay distinct) — and the classifier applies no application-level trimming or further
+//!   normalization.
 //! - `dcterms:modified` and `dcterms:created` use separate tables scoped strictly to each
 //!   carrier's own measured branches and refusal shapes.
 
