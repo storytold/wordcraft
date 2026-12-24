@@ -119,6 +119,7 @@ Bullets and Numbering decide whether to toggle off from the selected paragraphs'
 | `1. ` typed in a Heading 1 (also `a) ` in a Heading 2, `1. ` in a Subtitle) | numbered, the style kept; only body text becomes List Paragraph (checked in Word for Mac, 2026-10-15) | `typing_1_dot_in_a_heading_keeps_the_heading_style` |
 | `---` or `+--+--+` Enter in a heading numbered by a heading-linked list, at the top of the document or below another paragraph | stays text, with no border or table, and the heading keeps its number, as in a paragraph numbered directly (WordCraft's rule; not compared with Word) | `border_and_table_lines_stay_text_in_a_style_numbered_heading` |
 | ⌘Z right after an AutoFormat | undoes only the AutoFormat (`* ` comes back as text) | `undo_right_after_autoformat_undoes_only_the_autoformat` |
+| An automatic list, dash, border line, table or heading (#11245) | the engine notes it (`Session::autoformat_note`, `document.inspect`'s `autoFormat`) until the next edit, caret move, Undo or Redo; the page shows an AutoCorrect Options button below the caret, whose menu undoes it, stops that option (the conversion stays) or opens AutoFormat As You Type; Esc or typing puts it away; Alt+Shift+F10 or `ui.autoFormatOptions` opens the menu. The behaviour is WordCraft's own description of a familiar Word affordance, not compared with Word here | `an_autoformat_is_noted_until_the_next_edit_or_caret_move`, `autocorrect_options_button_undoes_or_stops_the_automatic_list` |
 
 ## Undo
 

@@ -146,6 +146,8 @@ impl Session {
             text_box_anchor_reads: Arc::default(),
             text_box_anchor_epoch: Some(0),
             ime_body_epoch,
+            autoformat_seq: 0,
+            autoformat_live: None,
             ime_state_revision: None,
             ime_state_seen: None,
             ime_edit_outcome: ImeEditOutcome::default(),

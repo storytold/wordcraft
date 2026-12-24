@@ -6280,3 +6280,76 @@ fn undo_right_after_enter_undoes_only_the_autocorrect() {
     assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
+
+/// The AutoCorrect Options button's source: an automatic list or line records what it did while
+/// Undo still reverts only that; anything the user does next ends it, and Undo leaves the typed
+/// characters as text.
+#[test]
+fn an_autoformat_is_noted_until_the_next_edit_or_caret_move() {
+    use crate::AutoFormatKind::{Bullets, Numbering};
+    for (keys, kind) in [("- ", Bullets), ("1. ", Numbering)] {
+        let s = typed(keys);
+        let note = s.autoformat_note().unwrap_or_else(|| panic!("no note after {keys:?}"));
+        assert_eq!(note.kind, kind, "{keys:?}");
+        assert_eq!(note.anchor, s.sel.focus, "{keys:?}");
+        assert_eq!(kind.option(), Some(kind.name()));
+        let mut s = typed(keys);
+        typ(&mut s, "x");
+        assert_eq!(s.autoformat_note(), None, "typing ends it");
+        let mut s = typed(&format!("Hi\n{keys}"));
+        assert!(s.autoformat_note().is_some());
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 0}}));
+        assert_eq!(s.autoformat_note(), None, "moving the caret ends it");
+    }
+    // Leaving and coming back to the exact place does not bring the note back.
+    let mut s = typed("Hi\n- ");
+    let anchor = s.sel.focus.clone();
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 0}}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": anchor.off}}));
+    assert_eq!(s.sel.focus, anchor);
+    assert_eq!(s.autoformat_note(), None, "returning to the anchor does not revive it");
+    // Clicks set the selection without a command.
+    let mut s = typed("Hi\n- ");
+    let anchor = s.sel.clone();
+    s.set_selection(anchor.clone());
+    assert!(s.autoformat_note().is_some(), "a click where the caret is leaves it");
+    s.set_selection(crate::Selection::caret(Pos::body(0, 0)));
+    s.set_selection(anchor);
+    assert_eq!(s.autoformat_note(), None, "clicking away and back does not revive it");
+    // Typing after the conversion and undoing that typing leaves the older step without a note.
+    let mut s = typed("- ");
+    typ(&mut s, "x");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.autoformat_note(), None, "undoing later typing does not revive it");
+    // A new conversion gets its own id, even back at the same place and undo depth as an earlier one.
+    let mut s = typed("- ");
+    let one = s.autoformat_note().map(|n| n.id);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    typ(&mut s, "- ");
+    let two = s.autoformat_note().map(|n| n.id);
+    assert!(one.is_some() && two.is_some() && one != two, "{one:?} then {two:?}");
+    assert_eq!(typed("word ").autoformat_note(), None, "plain typing is not an AutoFormat");
+    let mut s = typed("- ");
+    assert!(paras(&s)[0].1.is_some());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.autoformat_note(), None, "undone");
+    assert_eq!(paras(&s)[0], ("- ".to_string(), None, false), "the characters stay text");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.autoformat_note(), None, "redo does not bring it back");
+}
+
+/// Border lines and tables made by Enter note themselves too, with the option that stops them.
+#[test]
+fn an_enter_autoformat_is_noted_with_its_option() {
+    let s = typed("---\n");
+    let note = s.autoformat_note().expect("border line noted");
+    assert_eq!(note.kind, crate::AutoFormatKind::BorderLines);
+    assert_eq!(note.kind.option(), Some("borderLines"));
+    let s = typed("+--+--+\n");
+    assert_eq!(s.autoformat_note().map(|n| n.kind), Some(crate::AutoFormatKind::Table));
+    assert_eq!(crate::AutoFormatKind::Table.option(), None);
+    let mut s = typed("---\n");
+    run(&mut s, "text.insert", json!({"text": "a"}));
+    assert_eq!(s.autoformat_note(), None);
+}

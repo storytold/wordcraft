@@ -406,6 +406,7 @@ impl Session {
         // does: coming back to it is not navigating to it.
         if sel != self.sel {
             self.review_target = None;
+            self.autoformat_live = None;
         }
         self.sel = sel;
         self.drop_stale_carried();

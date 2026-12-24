@@ -315,6 +315,8 @@ impl Session {
             pending_ime_application_change: _,
             ime_origin: _,
             edit_after: _,
+            autoformat_seq: _,
+            autoformat_live: _,
             others: _,
             order: _,
             untitled_count: _,
