@@ -1228,6 +1228,24 @@ impl Live {
     }
 
     fn settle_pending_shell_saves(&mut self, success: bool) {
+        // A snapshot answer queued in this batch has not started its PUT yet; cancel it rather
+        // than treating it as an already-delegated upload.
+        let queued: std::collections::HashSet<u64> = self
+            .out
+            .iter()
+            .filter_map(|a| match a {
+                Action::Upload { save, .. } => Some(*save),
+                _ => None,
+            })
+            .collect();
+        if !queued.is_empty() {
+            self.out.retain(|a| !matches!(a, Action::Upload { save, .. } if queued.contains(save)));
+            for id in queued {
+                if self.active_uploads.remove(&id) {
+                    self.inflight = self.inflight.saturating_sub(1);
+                }
+            }
+        }
         // An already-delegated PUT still reports its own outcome later; do not pre-empt it.
         let active_shell = self.pending_origins.iter().filter(|(id, o)| **o == SaveOrigin::Shell && self.active_uploads.contains(id)).count();
         let mut shell_to_settle = self.shell_saves_waiting.saturating_sub(active_shell);

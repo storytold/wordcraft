@@ -1054,6 +1054,8 @@ fn terminal_transition_keeps_inflight_file_upload_for_actual_result() {
     let file = wordcraft_collab::b64_encode(b"payload");
     room.tabs[a].live.snapshot_answer("craft-live-save-7", &json!({"result": {"file": file, "name": "Plan.docx"}}));
     assert!(room.tabs[a].live.active_uploads.contains(&7), "snapshot_answer registered the in-flight upload");
+    // Model the executor having already started the PUT: the queued action is no longer in out.
+    room.tabs[a].live.out.retain(|a| !matches!(a, Action::Upload { save, .. } if *save == 7));
     let t = &mut room.tabs[a];
     t.live.expired(&mut t.s);
     room.step();
@@ -1109,4 +1111,28 @@ fn provider_failure_cancels_queued_upload_pumped_before_failure() {
     assert!(!room.tabs[a].live.active_uploads.contains(&11));
     room.step();
     assert!(room.uploads.is_empty(), "cancelled PUT never starts");
+}
+
+#[test]
+fn terminal_transition_cancels_queued_upload() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    let saved_false = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == false).count();
+    room.tabs[a].live.saves_outstanding = 1;
+    room.tabs[a].live.pending_user_saves.insert(12);
+    room.tabs[a].live.outstanding_save_ids.insert(12);
+    room.tabs[a].live.pending_origins.insert(12, SaveOrigin::File);
+    room.tabs[a].live.pending.push(PendingSave { request: "req-12".into(), save: 12, url: "http://live.test/upload".into() });
+    room.tabs[a].live.inflight = 1;
+    let file = wordcraft_collab::b64_encode(b"payload");
+    room.tabs[a].live.snapshot_answer("req-12", &json!({"result": {"file": file, "name": "Plan.docx"}}));
+    assert!(room.tabs[a].live.active_uploads.contains(&12));
+    let t = &mut room.tabs[a];
+    t.live.expired(&mut t.s);
+    room.step();
+    assert!(room.uploads.is_empty(), "queued PUT must not start after terminal transition");
+    assert_eq!(saved_false(&room.tabs[a]), 1, "queued save reported failed once");
+    assert!(room.tabs[a].live.pending.is_empty());
+    assert!(room.tabs[a].live.active_uploads.is_empty());
 }
