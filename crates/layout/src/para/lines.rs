@@ -62,7 +62,7 @@ struct Breaker<'e> {
     bidi: bool,
     est_h: f32,
     /// [`common_text_height`], found when a line slot first needs it.
-    text_h: OnceCell<Option<f32>>,
+    text_h: OnceCell<(f32, f32)>,
     table_h: f32,
     first_x0: Option<f32>,
     hcache: Vec<(u32, u32, f32)>,
@@ -145,19 +145,26 @@ struct Scan {
     behind_float: Option<f32>,
 }
 
-/// The single-spaced line height that most of the paragraph's text has. Spaces, tabs, pictures
-/// and a drop cap's letter don't count.
-fn common_text_height(pl: &ParaLayout) -> Option<f32> {
-    // Keyed by the height's bits, which order as positive heights do: a tie takes the taller.
-    let mut counts = BTreeMap::new();
+/// The height most of the paragraph's text has: of a line of it, single spaced, and of the tallest
+/// run on that line. Spaces, tabs, pictures and a drop cap's letter don't count.
+fn common_text_height(pl: &ParaLayout) -> Option<(f32, f32)> {
+    // Count, ascent, descent and font size by the height's bits, which order as positive heights
+    // do: a tie takes the taller.
+    let mut heights: BTreeMap<u32, (usize, f32, f32, f32)> = BTreeMap::new();
     let dropped = pl.drop_cap.map_or(0, |d| d.0);
     for c in pl.clusters.iter().skip(dropped).filter(|c| c.kind == ClKind::Text) {
         if let Some(st) = pl.styles.get(c.style as usize) {
             let (a, d) = st.line_extent();
-            *counts.entry((a + d).to_bits()).or_insert(0usize) += 1;
+            heights.entry((a + d).to_bits()).or_insert((0, a, d, st.rc.size)).0 += 1;
         }
     }
-    counts.into_iter().max_by_key(|&(_, n)| n).map(|(h, _)| f32::from_bits(h))
+    let total: usize = heights.values().map(|h| h.0).sum();
+    let size = heights.values().max_by_key(|h| h.0)?.3;
+    // Fonts of that size used throughout (Latin and East Asian, say) share the lines, which reach
+    // as high and as low as any of them.
+    let shared = heights.values().filter(|h| h.3 == size && h.0 * 10 >= total);
+    let (a, d, run) = shared.fold((0f32, 0f32, 0f32), |(a, d, run), h| (a.max(h.1), d.max(h.2), run.max(h.1 + h.2)));
+    Some((a + d, run))
 }
 
 /// The stop of the positional tab at cluster `j`, if it is one.
@@ -501,17 +508,20 @@ impl<'e> Breaker<'e> {
     /// height of most of its text (at-least spacing keeps its minimum, the document grid rounds
     /// up to its pitch). Not the last line's height: one tall line would move every slot (#11483).
     fn line_pitch(&self, pl: &ParaLayout) -> f32 {
-        // With no text to go by, the paragraph mark's height (`est_h`).
-        let text_h = || {
-            let m = if let LineSpacing::Multiple(m) = self.rp.line_spacing { m } else { 1.0 };
-            self.text_h.get_or_init(|| common_text_height(pl)).map_or(self.est_h, |h| (h * m).max(1.0))
+        let text = || {
+            *self.text_h.get_or_init(|| {
+                // With no text to go by, the paragraph mark's height (`est_h`, which has the spacing in it).
+                let m = if let LineSpacing::Multiple(m) = self.rp.line_spacing { m.max(f32::EPSILON) } else { 1.0 };
+                common_text_height(pl).unwrap_or((self.est_h / m, self.est_h / m))
+            })
         };
+        // As `measure` sizes a line.
         match (self.rp.line_spacing, self.grid.as_ref()) {
             (LineSpacing::Exactly(v), _) => v,
-            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(text_h()).max(v),
-            (LineSpacing::AtLeast(v), None) => text_h().max(v),
-            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(text_h() / m.max(f32::EPSILON)) * m,
-            (LineSpacing::Multiple(..), None) => text_h(),
+            (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(text().0).max(v),
+            (LineSpacing::AtLeast(v), None) => text().0.max(v),
+            (LineSpacing::Multiple(m), Some(g)) => (g.snap_height(text().0) * m).max(g.snap_height(0.0)),
+            (LineSpacing::Multiple(m), None) => text().0 + (m - 1.0) * text().1,
         }
     }
 

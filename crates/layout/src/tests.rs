@@ -15733,13 +15733,25 @@ fn tight_slot_pitch_follows_most_of_the_text() {
     let spaced = "Word ".repeat(80) + &" ".repeat(800);
     let big_spaces = |d: &mut Document| format(d, 400, 1200, &|c| c.size = Some(24.0));
     let drop_cap = |d: &mut Document| para(d, &|p| p.props.drop_cap = Some(3));
+    // Two words of each sentence, so every line has both fonts and is taller than either.
+    let fonts = |d: &mut Document| {
+        for at in (0..words.len()).step_by(34) {
+            format(d, at + 6, at + 17, &|c| c.font = Some("JetBrains Mono".into()));
+        }
+    };
+    let line_grid = |d: &mut Document| {
+        let kind = wordcraft_doc::section::DocGridType::Lines;
+        d.last_section.doc_grid = Some(wordcraft_doc::section::DocGrid { kind, line_pitch: 18.0, char_space: 0 });
+    };
     type Case<'a> = (&'a str, &'a str, LineSpacing, usize, &'a dyn Fn(&mut Document));
     // The name, text, spacing, the number of lines above the object, and the formatting.
-    let cases: [Case; 7] = [
+    let cases: [Case; 9] = [
         ("tall line, at least", &words, LineSpacing::AtLeast(5.0), 1, &tall_run),
         ("tall line, multiple", &words, LineSpacing::Multiple(1.5), 1, &tall_run),
         ("smaller mark", &words, LineSpacing::Multiple(1.2), 2, &small_mark),
         ("one size, many styles", &words, LineSpacing::Multiple(1.2), 2, &colours),
+        ("two fonts on every line", &words, LineSpacing::Multiple(1.2), 2, &fonts),
+        ("line grid, less than single", &words, LineSpacing::Multiple(0.5), 2, &line_grid),
         ("spaces", &spaced, LineSpacing::Multiple(1.2), 2, &big_spaces),
         ("drop cap alone", "A ", LineSpacing::Multiple(1.2), 0, &drop_cap),
         ("empty, superscript mark", "", LineSpacing::Multiple(1.0), 0, &superscript_mark),
@@ -15747,12 +15759,14 @@ fn tight_slot_pitch_follows_most_of_the_text() {
     for (name, text, spacing, above, edit) in cases {
         let mut d = base(text, spacing);
         edit(&mut d);
-        // The pitch of plain text; an empty paragraph keeps its own mark's height.
-        let plain = if text.is_empty() { d.clone() } else { base(&words, spacing) };
+        // The pitch of plain text, or of the paragraph's own lines where they are all alike.
+        let alike = text.is_empty() || name.starts_with("two fonts") || name.starts_with("line grid");
+        let plain = if alike { d.clone() } else { base(&words, spacing) };
         let plain = line_spans(&lay(&plain))[0];
         let pitch = plain.1 - plain.0;
         let y = if above == 0 { 0.0 } else { line_spans(&lay(&d))[above - 1].1 + 2.0 };
-        let h = pitch * 6.5;
+        // A height where slots of half the pitch would end one half earlier.
+        let h = pitch * 6.3;
         let float = Float { wrap: Wrap::Tight, y, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
         let shape = InlineObject::Shape {
             kind: ShapeKind::Rectangle,
