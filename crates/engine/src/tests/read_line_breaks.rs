@@ -26,6 +26,14 @@ fn a_text_paste_reads_a_vertical_tab_as_a_line_break() {
 /// Cut the first `end` of `typed` paragraphs under Track Changes, paste what `paste` makes of the
 /// cut at the end, and count the revisions that are ends of a move.
 fn moved(typed: &[(&str, &str)], end: (u32, u32), paste: impl Fn(&Session) -> Fragment) -> usize {
+    moved_by(typed, end, |s| {
+        let frag = paste(s);
+        crate::cmd::paste::insert_as_is(s, frag).unwrap();
+    })
+}
+
+/// [`moved`] with the paste done by `paste`, which may run a command.
+fn moved_by(typed: &[(&str, &str)], end: (u32, u32), paste: impl Fn(&mut Session)) -> usize {
     let mut s = Session::new(Document::new());
     for (i, (text, font)) in typed.iter().enumerate() {
         if i > 0 {
@@ -38,8 +46,7 @@ fn moved(typed: &[(&str, &str)], end: (u32, u32), paste: impl Fn(&Session) -> Fr
     run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": end.0, "off": end.1}}));
     run(&mut s, "edit.cut", json!({}));
     run(&mut s, "caret.docEnd", json!({}));
-    let frag = paste(&s);
-    crate::cmd::paste::insert_as_is(&mut s, frag).unwrap();
+    paste(&mut s);
     s.doc.revisions.iter().filter(|r| r.move_name.is_some()).count()
 }
 
@@ -63,6 +70,8 @@ fn a_move_is_recognised_whatever_the_paste_does_to_symbol_fonts() {
         f
     };
     assert_eq!(moved(&typed, (0, 12), merged), 2);
+    // The same through the command, which must keep the cut's move for the paste that follows.
+    assert_eq!(moved_by(&typed, (0, 12), |s| drop(run(s, "edit.pasteMerge", json!({})))), 2);
     // Cut from a symbol font, where the clipboard text is not the stored characters.
     assert_eq!(moved(&[("abc", "Wingdings"), ("x", "Calibri")], (1, 0), |s| s.clipboard.clone().unwrap()), 2);
 }
