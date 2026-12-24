@@ -137,10 +137,11 @@ pub(crate) fn vectors() -> &'static VectorCache {
 /// Largest side (pixels) a document picture may decode to: what a `Pixmap` can hold (`u16`
 /// sides, which [`premul_pixmap`] enforces after decoding). Applying it as a decode limit rejects
 /// a small file that declares a bigger image at header time, before anything is allocated.
-const MAX_DECODE_SIDE: u32 = u16::MAX as u32;
+pub(crate) const MAX_DECODE_SIDE: u32 = u16::MAX as u32;
 
-/// Decode an encoded image to a premultiplied pixmap. The dimension limit above and the default
-/// allocation cap (512 MB, what `load_from_memory` applied) bound the decode during paint.
+/// Decode an encoded image to a premultiplied pixmap. The dimension limit above and the decode
+/// budget ([`wordcraft_geom::decode_budget`], 512 MiB unless the user raised it) bound the decode
+/// during paint.
 pub fn decode_pixmap(bytes: &[u8]) -> Option<Pixmap> {
     decode_pixmap_fx(bytes, wordcraft_doc::picfx::PicFx::default())
 }
@@ -148,17 +149,17 @@ pub fn decode_pixmap(bytes: &[u8]) -> Option<Pixmap> {
 /// [`decode_pixmap`] with a picture's brightness and contrast applied (#1711, #1766), under the
 /// same decode limits.
 pub fn decode_pixmap_fx(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Option<Pixmap> {
-    decode_pixmap_checked(bytes, fx).ok()
+    decode_pixmap_checked(bytes, fx, wordcraft_geom::decode_budget()).ok()
 }
 
-/// [`decode_pixmap_fx`], with why a picture isn't decoded (#5637).
-fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
+/// [`decode_pixmap_fx`] within `budget` bytes, with why a picture isn't decoded (#5637).
+fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx, budget: u64) -> Result<Pixmap, Refusal> {
     // The shared probe also charges what the decoder holds beside its output (#3644).
     let probe = wordcraft_geom::picture::probe(bytes)?;
-    if !probe.fits(wordcraft_geom::MAX_DECODED_BYTES) {
+    if !probe.fits(budget) {
         return Err(Refusal::TooLarge { width: probe.width, height: probe.height });
     }
-    decode_pixmap_within(bytes, fx, wordcraft_geom::MAX_DECODED_BYTES)
+    decode_pixmap_within(bytes, fx, budget)
 }
 
 /// [`decode_pixmap_fx`] with an explicit RGBA byte budget (a small one in tests), and why a
@@ -909,20 +910,47 @@ impl RasterLevel {
 
 /// Decodes in progress, by base key and source: a render that needs a picture another render is
 /// decoding waits for it and takes its pixels (at its own step), instead of decoding it again. The
-/// slot keeps the whole decode only while someone waits on it.
+/// slot keeps the whole decode only while someone waits on it. The picture memory limit it decodes
+/// at is in the key, so a render at another limit doesn't take its refusal.
 type Slot = Arc<Mutex<Option<Decoded>>>;
+type SlotId = (String, usize, u64);
 type CachedRaster = Result<RasterLevel, Refusal>;
 
 #[derive(Default)]
 struct RasterCache {
     levels: MediaCache<CachedRaster>,
-    decoding: HashMap<(String, usize), Slot>,
+    decoding: HashMap<SlotId, Slot>,
+    /// The picture memory limit everything in `levels` holds at ([`RasterCache::at_budget`]).
+    budget: u64,
 }
 
 impl RasterCache {
     /// The refusal or nearest finer level. The caller reduces it after releasing the cache lock.
     fn get(&mut self, src: &Arc<Vec<u8>>, base: &str, level: u32) -> Option<(u32, CachedRaster)> {
+        self.at_budget(wordcraft_geom::decode_budget());
         (0..=level).rev().find_map(|i| self.levels.get(&level_key(base, i), src).map(|v| (i, v)))
+    }
+
+    /// Keeps what was decided at `budget`, unless the picture memory limit has changed since.
+    fn insert(&mut self, src: &Arc<Vec<u8>>, key: &str, val: CachedRaster, size: usize, budget: u64) {
+        if wordcraft_geom::decode_budget() == budget {
+            self.at_budget(budget);
+            self.levels.insert(key, src, val, size);
+        }
+    }
+
+    /// Drops what the picture memory limit decided once it has changed (File › Options ›
+    /// Advanced): its "too large" refusals, so the pictures they refused are tried again at the
+    /// new limit, and below the old limit every picture, so the ones the new limit doesn't hold
+    /// are refused. Called before every lookup and insertion.
+    fn at_budget(&mut self, budget: u64) {
+        let before = std::mem::replace(&mut self.budget, budget);
+        if budget < before {
+            self.levels = MediaCache::default();
+        } else if budget > before {
+            // Refusals take no bytes, so the cache's count stands.
+            self.levels.map.retain(|_, e| !matches!(e.val, Err(Refusal::TooLarge { .. })));
+        }
     }
 }
 
@@ -931,8 +959,9 @@ fn images() -> &'static Mutex<RasterCache> {
     C.get_or_init(|| Mutex::new(RasterCache::default()))
 }
 
-/// Resolves a hit to the requested level; zooming out can use a finer cached pixmap.
-fn resolve_hit(src: &Arc<Vec<u8>>, base: &str, level: u32, hit: (u32, CachedRaster)) -> Decoded {
+/// Resolves a hit to the requested level; zooming out can use a finer cached pixmap. `budget` is
+/// the picture memory limit read before the lookup.
+fn resolve_hit(src: &Arc<Vec<u8>>, base: &str, level: u32, hit: (u32, CachedRaster), budget: u64) -> Decoded {
     let (cached_level, result) = hit;
     let raster = result?;
     if cached_level == level {
@@ -940,24 +969,25 @@ fn resolve_hit(src: &Arc<Vec<u8>>, base: &str, level: u32, hit: (u32, CachedRast
     }
     let finer_step = raster.step;
     let raster = raster.at_level(level);
-    Ok(if raster.step == finer_step { raster } else { store(src, base, level, raster) })
+    Ok(if raster.step == finer_step { raster } else { store(src, base, level, raster, budget) })
 }
 
-fn store(src: &Arc<Vec<u8>>, base: &str, level: u32, raster: RasterLevel) -> RasterLevel {
+fn store(src: &Arc<Vec<u8>>, base: &str, level: u32, raster: RasterLevel, budget: u64) -> RasterLevel {
     let raster = raster.cacheable();
-    lock(images()).levels.insert(&level_key(base, level), src, Ok(raster.clone()), bitmap_bytes(&raster.pixmap));
+    lock(images()).insert(src, &level_key(base, level), Ok(raster.clone()), bitmap_bytes(&raster.pixmap), budget);
     raster
 }
 
 /// The picture `src` with `fx` at `level`: from the cache, from a decode another render has in
 /// progress, or decoded here, once.
 fn pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, level: u32) -> Decoded {
+    let budget = wordcraft_geom::decode_budget();
     let (id, slot) = {
         // Check for a cached level and register a miss under the same lock used to retire slots.
         let mut cache = lock(images());
         if let Some(hit) = cache.get(src, base, level) {
             drop(cache);
-            return resolve_hit(src, base, level, hit);
+            return resolve_hit(src, base, level, hit, budget);
         }
         #[cfg(test)]
         ON_RASTER_MISS.with_borrow_mut(|hook| {
@@ -965,7 +995,7 @@ fn pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, le
                 hook();
             }
         });
-        let id = (base.to_string(), src_id(src));
+        let id = (base.to_string(), src_id(src), budget);
         let slot = cache.decoding.entry(id.clone()).or_default().clone();
         (id, slot)
     };
@@ -973,13 +1003,13 @@ fn pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, le
         let mut full = lock(&slot);
         let hit = lock(images()).get(src, base, level);
         match hit {
-            Some(hit) => resolve_hit(src, base, level, hit),
+            Some(hit) => resolve_hit(src, base, level, hit, budget),
             None => {
-                let decoded = full.get_or_insert_with(|| decode_full(src, fx)).clone();
+                let decoded = full.get_or_insert_with(|| decode_full(src, fx, budget)).clone();
                 match decoded {
-                    Ok(full) => Ok(store(src, base, level, full.at_level(level))),
+                    Ok(full) => Ok(store(src, base, level, full.at_level(level), budget)),
                     Err(refusal) => {
-                        lock(images()).levels.insert(base, src, Err(refusal.clone()), 0);
+                        lock(images()).insert(src, base, Err(refusal.clone()), 0, budget);
                         Err(refusal)
                     }
                 }
@@ -996,11 +1026,11 @@ fn pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, le
     out
 }
 
-/// Decodes a picture at its full size.
-fn decode_full(src: &Arc<Vec<u8>>, fx: wordcraft_doc::picfx::PicFx) -> Decoded {
+/// Decodes a picture at its full size, within `budget` bytes.
+fn decode_full(src: &Arc<Vec<u8>>, fx: wordcraft_doc::picfx::PicFx, budget: u64) -> Decoded {
     #[cfg(test)]
     lock(&DECODED).push((src_id(src), std::thread::current().id()));
-    decode_pixmap_checked(src, fx).map(|pm| RasterLevel::full(Arc::new(pm)))
+    decode_pixmap_checked(src, fx, budget).map(|pm| RasterLevel::full(Arc::new(pm)))
 }
 
 /// Every full decode in tests, by source allocation and the thread it ran on ([`decodes`]).
@@ -1084,6 +1114,7 @@ fn prefetch_with_threads(
             wanted(doc, it, view, visible, &mut pictures, &mut seen);
         }
     }
+    let budget = wordcraft_geom::decode_budget();
     let mut hits = Vec::new();
     let mut jobs = Vec::new();
     for j in pictures {
@@ -1095,7 +1126,7 @@ fn prefetch_with_threads(
     }
     // Keep references to all discovery hits before any derived level or decoded picture can
     // evict them. In particular, dropping a finer level here must not cause another full decode.
-    PREFETCHED.with_borrow_mut(|m| m.extend(hits.into_iter().map(|(j, hit)| (j.key(), resolve_hit(&j.src, &j.base, j.level, hit)))));
+    PREFETCHED.with_borrow_mut(|m| m.extend(hits.into_iter().map(|(j, hit)| (j.key(), resolve_hit(&j.src, &j.base, j.level, hit, budget)))));
     if jobs.len() < 2 {
         return guard;
     }
@@ -1450,6 +1481,27 @@ mod tests {
         assert_eq!(decodes(src) - before, 1, "the page keeps the derived level for drawing");
     }
 
+    /// A raised picture memory limit tries the pictures it refused again and keeps the rest; a
+    /// lowered one tries every picture again.
+    #[test]
+    fn a_changed_memory_limit_drops_what_the_old_one_decided() {
+        let src = Arc::new(Vec::new());
+        let raster = RasterLevel::full(Arc::new(Pixmap::new(4, 4)));
+        let mut cache = RasterCache::default();
+        cache.at_budget(1000);
+        cache.levels.insert("shown", &src, Ok(raster), 64);
+        cache.levels.insert("refused", &src, Err(Refusal::TooLarge { width: 9, height: 9 }), 0);
+        cache.levels.insert("broken", &src, Err(Refusal::NotAPicture), 0);
+        let kept = |cache: &mut RasterCache| ["shown", "refused", "broken"].map(|key| cache.levels.get(key, &src).is_some());
+        cache.at_budget(1000);
+        assert_eq!(kept(&mut cache), [true; 3], "the same limit keeps everything");
+        cache.at_budget(2000);
+        assert_eq!(kept(&mut cache), [true, false, true]);
+        cache.at_budget(1000);
+        assert_eq!(kept(&mut cache), [false; 3]);
+        assert_eq!(cache.levels.bytes, 0);
+    }
+
     #[test]
     fn a_finer_request_can_register_before_an_overlapping_decode_retires() {
         let key = "overlapping-different-levels.png";
@@ -1457,7 +1509,7 @@ mod tests {
         add_raster(&mut doc, key, image::RgbImage::new(32, 32));
         let src = &doc.media[key];
         let before = decodes(src);
-        let id = (key.to_string(), src_id(src));
+        let id = (key.to_string(), src_id(src), wordcraft_geom::decode_budget());
         // Keep the coarse caller's slot alive after it stores the coarse level, just before retirement.
         let coarse = lock(images()).decoding.entry(id.clone()).or_default().clone();
         pixmap_for(&doc, key, Default::default(), (8.0, 8.0)).unwrap();
