@@ -48,25 +48,25 @@ pub fn names_picture_files(text: &str) -> bool {
         })
 }
 
-/// Whether the clipboard holds copied picture files and `text` is only their names, as Finder puts
-/// them beside the files. Any other text beside files is text to paste (#6609).
-pub(crate) fn names_copied_pictures(clip: &ClipboardHandle, text: &str) -> bool {
+/// The clipboard's copied picture files, when `text` is only their names, as Finder puts them
+/// beside the files. `None` for any other text beside files: that is text to paste (#6609).
+pub(crate) fn names_copied_pictures(clip: &ClipboardHandle, text: &str) -> Option<Vec<PathBuf>> {
     // Spaces at the ends of a line can belong to a file name, so each line stays as it is; a line of
     // nothing but white space is no name.
     let names: Vec<&str> = text.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).take(MAX_FILES + 1).collect();
     if names.is_empty() || names.len() > MAX_FILES {
-        return false;
+        return None;
     }
-    let files = clip.read_files().ok().flatten().unwrap_or_default();
+    let files = clip.read_files().ok().flatten()?;
     if files.len() != names.len() || !files.iter().all(|f| is_picture_file(f)) {
-        return false;
+        return None;
     }
     // Each name is of one file and each file has one name: two files that share a stem don't let
     // one bare name stand for both and leave another line of the text unaccounted for.
     let of: Vec<Vec<usize>> =
         files.iter().map(|f| (0..names.len()).filter(|&i| is_name_of(names[i], f) || is_name_of(names[i].trim(), f)).collect()).collect();
     let mut file_of_name = vec![None; names.len()];
-    (0..files.len()).all(|f| assign(f, &of, &mut file_of_name, &mut vec![false; names.len()]))
+    (0..files.len()).all(|f| assign(f, &of, &mut file_of_name, &mut vec![false; names.len()])).then_some(files)
 }
 
 /// Give file `f` a name of its own, moving the names already given where that frees one
@@ -143,22 +143,28 @@ fn leave_equation(app: &mut WordApp) {
 /// Paste copied picture files, or the bitmap if allowed and there are no copied files.
 pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
     let clip = system_clipboard::handle(app)?;
-    let r = match clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
-        Some(files) => paste_files(app, files)?,
-        None if !allow_bitmap => return None,
+    match clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
+        Some(files) => paste_copied_files(app, files),
+        None if !allow_bitmap => None,
         None => match bitmap_png(&clip) {
             Ok(Some(png)) => {
                 leave_equation(app);
-                return Some(insert_bitmap(app, &png));
+                Some(insert_bitmap(app, &png))
             }
-            Ok(None) => return None,
+            Ok(None) => None,
             Err(e) => {
                 log::warn!("clipboard picture: {e}");
                 app.status(e.clone());
-                Err(e)
+                Some(Err(e))
             }
         },
-    };
+    }
+}
+
+/// Paste the picture files among `files`, a list already read from the clipboard: a caller that has
+/// checked it pastes that list, whatever the clipboard holds by now.
+pub(crate) fn paste_copied_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, String>> {
+    let r = paste_files(app, files)?;
     // Selected once, after the last picture: a selected picture is replaced by the next insert.
     app.select_inserted_picture(&r);
     Some(r)

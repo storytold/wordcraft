@@ -175,16 +175,20 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     {
         if ordinary && app.session.math.is_none() {
             let paths = paste_picture::names_picture_files(&text);
-            if paths || paste_picture::names_copied_pictures(&clip, &text) {
-                let before = app.session.undo_mark();
-                if let Some(r) = paste_picture::paste(app, true) {
-                    // Names beside copied files fall back to the text when not one picture went
-                    // in (the files can't be read); a failure after some did is reported, as
-                    // there is no taking those back.
-                    if paths || r.is_ok() || app.session.undo_mark() != before {
-                        return PasteFill::Handled(r);
-                    }
-                }
+            let before = app.session.undo_mark();
+            let pictures = if paths {
+                paste_picture::paste(app, true)
+            } else {
+                // The files that were checked against the names, not a second read of the clipboard.
+                paste_picture::names_copied_pictures(&clip, &text).and_then(|files| paste_picture::paste_copied_files(app, files))
+            };
+            // Names beside copied files fall back to the text when not one picture went in (the
+            // files can't be read); a failure after some did is reported, as there is no taking
+            // those back.
+            if let Some(r) = pictures
+                && (paths || r.is_ok() || app.session.undo_mark() != before)
+            {
+                return PasteFill::Handled(r);
             }
         }
         o.insert("text".into(), Value::String(text));
