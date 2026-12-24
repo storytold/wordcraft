@@ -313,6 +313,9 @@ pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
     // second approved update cannot inherit a failed intermediate version as its backup.
     recover_settlements_for(root, Some(&manifest.id));
     let target = root.join(&manifest.id);
+    if has_rollback_marker(root, &manifest.id, &target) {
+        return Err(format!("{}: a deferred rollback for this add-in is still unresolved", target.display()));
+    }
     let mut backup_num = u64::from(std::process::id());
     let old = loop {
         let candidate = root.join(format!(".replaced-{}-{backup_num}", manifest.id));
@@ -475,8 +478,10 @@ pub fn update_backup_exists(dir: &Path) -> bool {
 /// busy root lock defers cleanup/rollback to discovery instead of losing the obligation.
 pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
     let (Some(root), Some(_)) = (dir.parent(), dir.file_name()) else { return false };
-    let have_lock = swap_lock_wait(root, std::time::Duration::from_secs(2)).is_some();
-    settle_update_inner(dir, loaded, token, have_lock)
+    if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
+        return settle_update_inner(dir, loaded, token, true);
+    }
+    settle_update_inner(dir, loaded, token, false)
 }
 
 fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock: bool) -> bool {

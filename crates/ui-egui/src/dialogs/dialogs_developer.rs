@@ -378,20 +378,55 @@ fn park_draft(e: &mut Editor, name: String, source: String) {
     }
 }
 
-fn check_module_baseline(app: &mut WordApp, e: &Editor, name: &str, source: &str) -> Result<(), String> {
-    let current = current_modules(app, e)?.into_iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s);
-    let parked_baseline = e.parked_baselines.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone());
-    let baseline = parked_baseline.clone().unwrap_or_else(|| e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone()));
-    if current.is_none() && parked_baseline.is_some() {
-        // The module disappeared remotely while its draft was parked; saving the explicit draft
-        // recreates it instead of blocking document save forever.
-        return Ok(());
+fn check_baseline_decision(
+    current: Option<&str>,
+    baseline: Option<String>,
+    has_parked_draft: bool,
+    source: &str,
+    allow_recreate: bool,
+) -> Result<(), String> {
+    if current.is_none() && has_parked_draft {
+        return if allow_recreate {
+            Ok(())
+        } else {
+            Err("removed outside this editor; select its parked draft and choose Save to recreate it".into())
+        };
     }
     if baseline.is_none() && current.is_none() {
-        return Err(format!("module {name} was removed outside this editor; its draft is preserved until the module returns"));
+        return Err("removed outside this editor; its draft is preserved until the module returns".into());
     }
-    if current != baseline && current.as_deref() != Some(source) {
-        return Err(format!("module {name} changed outside this editor; reopen or reload it before saving"));
+    if current != baseline.as_deref() && current != Some(source) {
+        return Err("changed outside this editor; reopen or reload it before saving".into());
+    }
+    Ok(())
+}
+
+fn check_module_baseline(app: &mut WordApp, e: &Editor, name: &str, source: &str, allow_recreate: bool) -> Result<(), String> {
+    let current = current_modules(app, e)?.into_iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s);
+    let has_parked = e.parked_baselines.iter().any(|(n, _)| n == name);
+    let baseline = e
+        .parked_baselines
+        .iter()
+        .find(|(n, _)| n == name)
+        .and_then(|(_, b)| b.clone())
+        .or_else(|| e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone()));
+    check_baseline_decision(current.as_deref(), baseline, has_parked, source, allow_recreate).map_err(|err| format!("module {name} {err}"))
+}
+
+fn module_removed_while_parked(app: &mut WordApp, e: &Editor, name: &str) -> Result<bool, String> {
+    let current = current_modules(app, e)?.into_iter().any(|(n, _, _)| n == name);
+    Ok(!current && e.parked_baselines.iter().any(|(n, _)| n == name))
+}
+
+fn save_module(app: &mut WordApp, e: &mut Editor, name: String, source: String) -> Result<(), String> {
+    check_module_baseline(app, e, &name, &source, false)?;
+    let mut params = json!({"name": name, "source": source});
+    if let Some(plugin) = &e.plugin {
+        params["plugin"] = json!(plugin);
+    }
+    app.run("developer.saveModule", params).map(|_| ()).map_err(|err| err.to_string())?;
+    if let Some(m) = e.modules.iter_mut().find(|m| m.0 == name) {
+        m.2 = source;
     }
     Ok(())
 }
@@ -406,23 +441,12 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             return Err("this Visual Basic editor belongs to another document: open that document to save its drafts".into());
         }
         let mut committed = false;
-        let mut save = |e: &mut Editor, name: String, source: String| -> Result<(), String> {
-            check_module_baseline(app, e, &name, &source)?;
-            let mut params = json!({"name": name, "source": source});
-            if let Some(plugin) = &e.plugin {
-                params["plugin"] = json!(plugin);
-            }
-            app.run("developer.saveModule", params).map(|_| ()).map_err(|err| err.to_string())?;
-            if let Some(m) = e.modules.iter_mut().find(|m| m.0 == name) {
-                m.2 = source;
-            }
-            Ok(())
-        };
         if e.dirty
             && let Some(m) = e.modules.get(e.current).cloned()
+            && !module_removed_while_parked(app, &e, &m.0)?
         {
             let text = e.text.clone();
-            if let Err(err) = save(&mut e, m.0.clone(), text) {
+            if let Err(err) = save_module(app, &mut e, m.0.clone(), text) {
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
                 return Err(err);
             }
@@ -432,7 +456,11 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             committed = true;
         }
         while let Some((name, source)) = e.parked.pop() {
-            if let Err(err) = save(&mut e, name.clone(), source.clone()) {
+            if module_removed_while_parked(app, &e, &name)? {
+                e.parked.push((name, source));
+                continue;
+            }
+            if let Err(err) = save_module(app, &mut e, name.clone(), source.clone()) {
                 e.parked.push((name, source));
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
                 return Err(err);
@@ -792,7 +820,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                 crossed(e);
             } else {
                 let text = e.text.clone();
-                match check_module_baseline(app, e, &name, &text) {
+                match check_module_baseline(app, e, &name, &text, true) {
                     Err(err) => e.error = Some(err),
                     Ok(()) => {
                         let mut params = json!({"name": name, "source": text.clone()});
@@ -1085,4 +1113,17 @@ pub fn macro_bar_offer(app: &WordApp) -> bool {
 /// The macros-disabled bar where the shell draws a top slot.
 pub fn macro_bar_slot(ui: &mut egui::Ui, _cx: &mut craft::ui::contract::BodyCx<'_>, app: &mut WordApp) {
     macro_bar(app, ui);
+}
+
+#[cfg(test)]
+mod baseline_tests {
+    use super::check_baseline_decision;
+
+    #[test]
+    fn implicit_document_save_never_recreates_a_removed_parked_module() {
+        assert!(check_baseline_decision(None, Some("old".into()), true, "draft", false).is_err());
+        assert!(check_baseline_decision(None, Some("old".into()), true, "draft", true).is_ok());
+        assert!(check_baseline_decision(Some("old"), Some("old".into()), false, "draft", false).is_ok());
+        assert!(check_baseline_decision(Some("new"), Some("old".into()), true, "draft", true).is_err());
+    }
 }
