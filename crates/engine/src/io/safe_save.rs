@@ -421,8 +421,21 @@ fn is_transient_rename_error(windows: bool, e: &io::Error) -> bool {
     windows && (e.kind() == io::ErrorKind::PermissionDenied || is_windows_sharing_violation(windows, e))
 }
 
+/// Whether a refused replacement goes on to the fallbacks. `ResourceBusy` (EBUSY) is how a Samba
+/// share opened from a Linux file manager can refuse to replace a file (#4931).
 fn should_fallback_replace(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::PermissionDenied || e.kind() == io::ErrorKind::AlreadyExists || is_windows_sharing_violation(cfg!(windows), e)
+    matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy)
+        || is_windows_sharing_violation(cfg!(windows), e)
+}
+
+/// Whether the file at `path` is gone. For a moment the system can go on listing a file that a
+/// network share has already deleted, so a listed file is opened too (#4931).
+fn is_gone(path: &Path) -> bool {
+    let missing = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() && File::open(path).err().is_some_and(missing),
+        Err(e) => missing(e),
+    }
 }
 
 fn eligible_existing_regular_file(destination: &Path) -> bool {
@@ -614,6 +627,9 @@ trait SaveOps {
     }
     fn is_network_volume(&self, path: &Path) -> bool {
         is_network_volume_real(path)
+    }
+    fn is_gone(&self, path: &Path) -> bool {
+        is_gone(path)
     }
     fn rename_retry_delays_ms(&self) -> &'static [u64] {
         if cfg!(windows) { &[15, 30, 60] } else { &[] }
@@ -2147,7 +2163,7 @@ impl Temporary {
             }
             Err(RenameFailure::Rename(err)) => err,
         };
-        if replacing && matches!(fs::symlink_metadata(destination), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        if replacing && ops.is_gone(destination) {
             if let Err(check_err) = check(None) {
                 self.committed = true;
                 return Err(attach_cleanup_error(
@@ -2188,7 +2204,7 @@ impl Temporary {
         self.committed = true;
         match ops.restore_no_replace(&self.path, destination) {
             Ok(()) => Ok(meta),
-            Err(install_err) if install_err.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
+            Err(install_err) if install_err.kind() == io::ErrorKind::AlreadyExists && !ops.is_gone(destination) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
                     "{err}; another file appeared at {} before the save could finish, so it was left unchanged and a complete copy was kept at {}",
@@ -3298,6 +3314,90 @@ mod tests {
         fn is_network_volume(&self, path: &Path) -> bool {
             path == self.destination
         }
+    }
+
+    /// #4931: replacing the file fails with EBUSY. `movable`: the share still lets the file be moved away.
+    #[test]
+    fn a_share_that_is_busy_when_the_file_is_replaced_takes_the_save() {
+        struct BusyOps {
+            destination: PathBuf,
+            movable: bool,
+            network: bool,
+            gone: bool,
+        }
+        impl SaveOps for BusyOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination || !self.movable {
+                    return Err(io::Error::from(io::ErrorKind::ResourceBusy));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn is_network_volume(&self, _path: &Path) -> bool {
+                self.network
+            }
+            fn is_gone(&self, path: &Path) -> bool {
+                self.gone || is_gone(path)
+            }
+        }
+        let save = |movable, network, fallback| {
+            let (d, rec) = (Scratch::new(), Scratch::new());
+            let path = d.target();
+            fs::write(&path, b"Original.").unwrap();
+            let policy = SavePolicy { fallback, conditional: false, recovery_root: Some(&rec.0) };
+            let mut ops = BusyOps { destination: path.clone(), movable, network, gone: false };
+            let saved = write_checked_with_ops(&path, b"Edited.", policy, |_| Ok(()), &mut ops);
+            let staged = fs::read_dir(&d.0).unwrap().filter(|e| e.as_ref().unwrap().path() != path && e.as_ref().unwrap().path().is_file()).count();
+            assert_eq!(staged, 0, "the temporary file is removed");
+            (saved.map(|_| ()).map_err(|e| e.kind()), fs::read(&path).unwrap())
+        };
+        let (edited, original) = (b"Edited.".to_vec(), b"Original.".to_vec());
+        assert_eq!(save(true, false, FallbackPolicy::ReplaceOnly), (Ok(()), edited.clone()), "the old file is moved aside");
+        assert_eq!(save(false, true, FallbackPolicy::AllowInPlace), (Ok(()), edited), "a network file is written in place");
+        // A local file (such as a mount point) and an encrypted save keep the error and the original.
+        let busy = Err(io::ErrorKind::ResourceBusy);
+        assert_eq!(save(false, false, FallbackPolicy::AllowInPlace), (busy, original.clone()));
+        assert_eq!(save(true, true, FallbackPolicy::AtomicOnly), (busy, original));
+
+        // The share deleted the file before it failed, and the system still lists it: the new copy is the only one.
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Still listed.").unwrap();
+        let mut ops = BusyOps { destination: path.clone(), movable: true, network: true, gone: true };
+        let policy = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: None };
+        let err = write_checked_with_ops(&path, b"Edited.", policy, |_| Ok(()), &mut ops).unwrap_err();
+        let kept = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| *p != path).expect("the new copy is kept");
+        assert_eq!(fs::read(&kept).unwrap(), b"Edited.");
+        assert!(err.to_string().contains(&*kept.to_string_lossy()), "{err}");
+    }
+
+    #[test]
+    fn only_a_missing_file_is_gone() {
+        let d = Scratch::new();
+        assert!(is_gone(&d.target()));
+        assert!(!is_gone(&d.0));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nowhere", d.target()).unwrap();
+            assert!(!is_gone(&d.target()), "a link to nothing is still there");
+            fs::remove_file(d.target()).unwrap();
+        }
+        fs::write(d.target(), b"Here.").unwrap();
+        assert!(!is_gone(&d.target()));
     }
 
     #[test]
