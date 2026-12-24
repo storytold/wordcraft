@@ -398,14 +398,39 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
 /// refuse when it touches the content of a control that can't be edited. Unlike a deletion,
 /// the control itself stays, so a control locked only against deletion takes the edit.
 pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
+    if locked_over(s, a, b) { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+}
+
+/// Whether a control locked against edits overlaps `a..b` (see [`check_edit`]).
+fn locked_over(s: &Session, a: &Pos, b: &Pos) -> bool {
     if a.story != b.story {
-        return Ok(());
+        return false;
     }
-    let refused = s.doc.control_ranges(a.story).into_iter().any(|r| {
+    s.doc.control_ranges(a.story).into_iter().any(|r| {
         let cs = r.content_start();
         !r.control.lock.can_edit() && (&a.path, a.off) < (&r.end.path, r.end.off) && (&b.path, b.off) > (&cs.path, cs.off)
-    });
-    if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+    })
+}
+
+/// Whether `developer.toggleCheckBox` may change the check box spanning `a..b`, by what refuses
+/// it: Restrict Editing (outside the ranges it leaves this author), a control locked against
+/// edits around it and, for a legacy check box (`legacy`), changes being tracked. The page
+/// reports it in the access tree; the command itself still decides.
+pub fn check_box_editable(s: &Session, a: &Pos, b: &Pos, legacy: bool) -> bool {
+    if legacy && s.doc.settings.track_changes {
+        return false;
+    }
+    if s.why_disabled("developer.toggleCheckBox").is_some() {
+        return false;
+    }
+    if let Some(ranges) = super::protect::editable_ranges(s) {
+        let within =
+            |p: &Pos, lo: &Pos, hi: &Pos| p.story == lo.story && (&lo.path, lo.off) <= (&p.path, p.off) && (&p.path, p.off) <= (&hi.path, hi.off);
+        if !ranges.iter().any(|(lo, hi)| within(a, lo, hi) && within(b, lo, hi)) {
+            return false;
+        }
+    }
+    !locked_over(s, a, b)
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.

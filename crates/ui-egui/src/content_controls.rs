@@ -341,33 +341,23 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
                 label: if r.control.title.is_empty() { tl!("Radio choice").to_string() } else { r.control.title.clone() },
                 locked: !r.control.lock.can_edit(),
             });
-            checks.push(CheckTarget { rect, checked, enabled: r.control.lock.can_edit(), radio });
+            let enabled = wordcraft_engine::cmd::controls::check_box_editable(&app.session, &r.content_start(), &r.end, false);
+            checks.push(CheckTarget { rect, checked, enabled, radio });
             check_at.push(r.content_start());
         }
     }
     // Legacy form check boxes (`FORMCHECKBOX` fields) tick on a click too.
     // The limit counts the boxes on the pages shown, so a box after the first few hundred in a
     // long form still takes a click.
-    // Not while changes are tracked, nor inside a control locked against edits: the toggle refuses
-    // those (see `developer.toggleCheckBox`).
-    let legacy = legacy_check_boxes(&app.session.doc, story, app.session.view.field_codes);
-    let locks: Vec<ControlRange> = if legacy.is_empty() {
-        Vec::new()
-    } else {
-        app.session.doc.control_ranges(story).into_iter().filter(|r| !r.control.lock.can_edit()).collect()
-    };
-    let tracked = app.session.doc.settings.track_changes;
-    for (at, checked) in legacy {
+    for (at, checked) in legacy_check_boxes(&app.session.doc, story, app.session.view.field_codes) {
         if checks.len() >= MAX_FRAMED {
             break;
         }
         let end = Pos { off: at.off + OBJ.len_utf8(), ..at.clone() };
-        let locked = locks.iter().any(|r| {
-            let cs = r.content_start();
-            (&at.path, at.off) < (&r.end.path, r.end.off) && (&end.path, end.off) > (&cs.path, cs.off)
-        });
         if let Some(rect) = spans(app, layout, body, &at, &end).into_iter().find(|r| r.width() > 0.0) {
-            checks.push(CheckTarget { rect, checked, enabled: !tracked && !locked, radio: None });
+            // What the toggle would refuse is reported as not changeable.
+            let enabled = wordcraft_engine::cmd::controls::check_box_editable(&app.session, &at, &end, true);
+            checks.push(CheckTarget { rect, checked, enabled, radio: None });
             check_at.push(at);
         }
     }
@@ -669,8 +659,8 @@ mod tests {
     }
 
     /// A legacy check box in hidden text is not drawn, so it offers no box to click (it took the
-    /// text after it before); one the toggle would refuse, while changes are tracked, says in the
-    /// access tree that it can't be changed.
+    /// text after it before); one the toggle would refuse, while changes are tracked or in a read
+    /// only document outside an exception, says in the access tree that it can't be changed.
     #[test]
     fn a_hidden_legacy_check_box_offers_no_box_and_a_refused_one_says_so() {
         use egui::accesskit::Role;
@@ -689,6 +679,19 @@ mod tests {
         h.state_mut().session.doc.settings.track_changes = true;
         crate::test_harness::frames(&mut h, 3);
         assert!(h.get_by_role_and_label(Role::CheckBox, "Check box").accesskit_node().is_disabled(), "tracked, it can't be changed");
+        // Read only: the box can't be changed, unless an exception the author may edit covers it.
+        for covered in [false, true] {
+            let mut h = with_box(false);
+            let s = &mut h.state_mut().session;
+            s.run("select.all", &json!({})).unwrap();
+            if covered {
+                s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+            }
+            s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+            crate::test_harness::frames(&mut h, 3);
+            let disabled = h.get_by_role_and_label(Role::CheckBox, "Check box").accesskit_node().is_disabled();
+            assert_eq!(disabled, !covered, "read only, {} an exception", if covered { "inside" } else { "without" });
+        }
     }
 
     /// #11882: a screen reader learns from a check box's node whether the box is ticked.
