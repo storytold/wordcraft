@@ -176,6 +176,9 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         if ordinary && app.session.math.is_none() {
             let paths = paste_picture::names_picture_files(&text);
             let before = app.session.undo_mark();
+            // What Repeat and a macro being recorded hold before the pictures note themselves.
+            let repeat = app.session.last_command.clone();
+            let recorded = app.session.recording.as_ref().map(|(_, steps)| steps.len());
             // The status bar as it was: a picture that can't go in reports its error there, and
             // that must not stay beside the text pasted in its place.
             let prior_status = app.status.take();
@@ -185,16 +188,26 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
                 // The files that were checked against the names, not a second read of the clipboard.
                 paste_picture::names_copied_pictures(&clip, &text).and_then(|files| paste_picture::paste_copied_files(app, files))
             };
-            // Names beside copied files fall back to the text when not one picture went in (the
-            // files can't be read); a failure after some did is reported, as there is no taking
-            // those back.
-            if let Some(r) = pictures
-                && (paths || r.is_ok() || app.session.undo_mark() != before)
-            {
-                if app.status.is_none() {
-                    app.status = prior_status;
+            match pictures {
+                Some(r) if paths || r.is_ok() => {
+                    if app.status.is_none() {
+                        app.status = prior_status;
+                    }
+                    return PasteFill::Handled(r);
                 }
-                return PasteFill::Handled(r);
+                // Names beside copied files are all or nothing: when a picture can't go in, those
+                // that did are taken back, also from Repeat and a macro, and the text is pasted.
+                Some(_) => {
+                    // Only when a step was recorded: reverting empties Redo.
+                    if app.session.undo_mark() != before {
+                        app.session.revert_since(before);
+                    }
+                    app.session.last_command = repeat;
+                    if let (Some(len), Some((_, steps))) = (recorded, app.session.recording.as_mut()) {
+                        steps.truncate(len);
+                    }
+                }
+                None => {}
             }
             app.status = prior_status;
         }

@@ -549,7 +549,7 @@ mod tests {
     }
 
     /// Names match the copied files one to one, keep the spaces of a file name, and fall back to
-    /// text when no picture can be inserted.
+    /// text, with no picture left behind, when one can't be inserted.
     #[test]
     fn copied_names_match_files_one_to_one() {
         use craft::platform::clipboard::TEXT;
@@ -562,23 +562,33 @@ mod tests {
         }
         std::fs::write(&broken, b"not a picture").unwrap();
         let ab = [a_png.clone(), a_jpg.clone()];
-        let (one, bad) = ([spaced.clone()], [broken.clone()]);
-        let cases: [(&[PathBuf], &str, usize); 5] =
-            [(&ab, "a.png\na.jpg", 2), (&ab, "a\na", 2), (&ab, "a\ncaption", 0), (&one, " shot.png", 1), (&bad, "broken.png", 0)];
+        let (one, bad, half) = ([spaced.clone()], [broken.clone()], [a_png.clone(), broken.clone()]);
+        let cases: [(&[PathBuf], &str, usize); 6] = [
+            (&ab, "a.png\na.jpg", 2),
+            (&ab, "a\na", 2),
+            (&ab, "a\ncaption", 0),
+            (&one, " shot.png", 1),
+            (&bad, "broken.png", 0),
+            (&half, "a.png\nbroken.png", 0),
+        ];
         let results: Vec<_> = cases
             .iter()
             .map(|(files, text, want)| {
                 let mut a = app_holding(&[Flavor::new(TEXT, text.as_bytes().to_vec()), uri_list(files)]);
                 a.status("earlier message");
+                a.session.recording = Some(("macro".into(), Vec::new()));
                 let r = a.run("edit.paste", json!({}));
                 let body = a.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
                 let status = a.status.as_ref().map(|s| s.text.clone());
-                (r.is_ok(), pictures(&mut a), body.contains(text.lines().last().unwrap().trim()), status, *want, *text)
+                let recorded = a.session.recording.iter().flat_map(|(_, steps)| steps).any(|(id, _)| id == "insert.picture");
+                (r.is_ok(), pictures(&mut a), body.contains(text.lines().last().unwrap().trim()), recorded, status, *want, *text)
             })
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
-        for (ok, inserted, as_text, status, want, text) in results {
+        for (ok, inserted, as_text, recorded, status, want, text) in results {
             assert_eq!((ok, inserted, as_text), (true, want, want == 0), "{text:?}");
+            // A macro doesn't replay a picture that was taken back.
+            assert_eq!(recorded, want > 0, "{text:?}");
             // The error of a picture that wouldn't go in doesn't stay beside the pasted names.
             assert_eq!(status.as_deref(), Some("earlier message"), "{text:?}");
         }
