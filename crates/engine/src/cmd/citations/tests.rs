@@ -1099,3 +1099,30 @@ fn a_toc_bookmark_is_reused_past_a_mark_before_the_page_break() {
     let names: Vec<String> = s.doc.bookmarks().into_iter().map(|(n, _)| n).collect();
     assert_eq!(names.iter().filter(|n| n.starts_with("_Toc")).count(), 1, "{names:?}");
 }
+
+/// A `_Ref` bookmark before a heading's page break with another mark before it is not reused: `PAGEREF` would read the page
+/// it starts on. The new one after the break is, so there is one more, however many cross-references there are.
+#[test]
+fn a_ref_bookmark_after_another_mark_before_a_page_break_is_not_reused() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Front\nPreface\nSee "));
+    s.run("select.text", &json!({"text": "Preface"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    let props = CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_text(0, "\u{0C}", &props).unwrap();
+    for name in ["_Ref000000003", "_Toc000000001"] {
+        let at = |off: usize| Pos { story: StoryRef::Body, path: Path::top(1), off };
+        let len = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().len();
+        s.doc.insert_object(&at(len), InlineObject::BookmarkEnd { name: name.into() }, &props).unwrap();
+        s.doc.insert_object(&at(0), InlineObject::BookmarkStart { name: name.into() }, &props).unwrap();
+    }
+    for _ in 0..2 {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.crossReference", &json!({"to": "heading", "target": "Preface", "show": "page"})).unwrap();
+    }
+    crate::cmd::references::update_fields_in(&mut s, true).unwrap();
+    let see = s.doc.para(StoryRef::Body, &Path::top(2)).unwrap();
+    let pages: Vec<_> =
+        see.objects.iter().filter_map(|o| if let InlineObject::Field { result, .. } = o { Some(result.as_str()) } else { None }).collect();
+    assert_eq!(pages, ["2", "2"]);
+    assert_eq!(s.doc.bookmarks().iter().filter(|(n, _)| n.starts_with("_Ref")).count(), 2);
+}

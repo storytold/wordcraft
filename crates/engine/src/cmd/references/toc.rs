@@ -528,7 +528,7 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
     const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
     let para = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Failed("heading is gone".into()))?;
     // Other marks (a cross-reference's `_Ref`, a comment) may come before the `_Toc` one.
-    let old = crate::cmd::citations::start_marks(para).find_map(|o| match o {
+    let old = crate::cmd::citations::start_marks(para).find_map(|(_, o)| match o {
         InlineObject::BookmarkStart { name } if name.starts_with("_Toc") => Some(name.clone()),
         _ => None,
     });
