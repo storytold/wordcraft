@@ -16,6 +16,9 @@ use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 
+mod function_words;
+mod text_language;
+
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
@@ -23,7 +26,7 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()] };
+    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()], language_tips: 0 };
     c.document_language();
     c.run();
     c.visual_headings();
@@ -36,6 +39,8 @@ struct Checker<'a> {
     doc: &'a Document,
     /// Findings by severity: errors, warnings, tips.
     issues: [Vec<Value>; 3],
+    /// `textLanguage` tips so far (at most `text_language::MAX_TIPS`).
+    language_tips: usize,
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
@@ -157,6 +162,7 @@ impl Checker<'_> {
             }
             self.links(story, &path, p);
             self.contrast(story, &path, p, rp.shading, background);
+            self.text_language(story, &path, p);
         }
         self.blank_run(&blank);
         for tp in tables {
