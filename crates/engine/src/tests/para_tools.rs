@@ -511,10 +511,11 @@ fn a_list_skips_the_blank_paragraphs_among_the_selected_text() {
     run(&mut s, "file.options", json!({"skipBlankListParagraphs": false}));
     run(&mut s, "para.bullets", json!({}));
     assert_eq!(listed(&s), [true; 3], "with the option off, blanks are listed too");
-    // Changing the kind of list leaves no old bullet on the blank.
+    // Changing the kind of list leaves no old bullet on the blank, nor the list's indent.
     run(&mut s, "file.options", json!({"skipBlankListParagraphs": true}));
     run(&mut s, "para.numbering", json!({}));
     assert_eq!(listed(&s), [true, false, true]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).and_then(|p| p.props.style.clone()), None);
 }
 
 #[test]

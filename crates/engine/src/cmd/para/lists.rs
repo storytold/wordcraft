@@ -39,18 +39,19 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
         level_is(n.level, named) && (!named || !one_kind_throughout || level_is(0, true))
     };
     let remove = off || (!current.is_empty() && current.iter().all(|n| n.as_ref().is_some_and(same_kind)));
+    let keep_list_style = s.doc.styles.resolve_para(&ParaProps { style: Some("ListParagraph".into()), ..Default::default() }).numbering.is_some();
+    let clear_list = |p: &mut ParaProps| {
+        p.numbering = Some(NumRef { num: 0, level: 0 });
+        p.indent_left = None;
+        p.indent_first = None;
+        p.indent_left_chars = None;
+        p.indent_first_chars = None;
+        if p.style.as_deref() == Some("ListParagraph") && !keep_list_style {
+            p.style = None;
+        }
+    };
     if remove {
-        let keep_list_style = s.doc.styles.resolve_para(&ParaProps { style: Some("ListParagraph".into()), ..Default::default() }).numbering.is_some();
-        return fmt(s, &|p| {
-            p.numbering = Some(NumRef { num: 0, level: 0 });
-            p.indent_left = None;
-            p.indent_first = None;
-            p.indent_left_chars = None;
-            p.indent_first_chars = None;
-            if p.style.as_deref() == Some("ListParagraph") && !keep_list_style {
-                p.style = None;
-            }
-        });
+        return fmt(s, &clear_list);
     }
     // Continue the list of the previous paragraph if it has the same kind; else a new list.
     let prev_num = s
@@ -68,12 +69,12 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
             _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
         },
     };
-    // A skipped blank that had a marker loses it, so no old bullet is left among the new numbers.
+    // A skipped blank that was in a list leaves it, so no old bullet is left among the new numbers.
     for path in blank_paths {
         let para = s.doc.para(a.story, path);
         if para.is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)) {
             let para = s.doc.para_mut(a.story, path)?;
-            para.props.numbering = Some(NumRef { num: 0, level: 0 });
+            clear_list(&mut para.props);
             para.touch();
         }
     }
