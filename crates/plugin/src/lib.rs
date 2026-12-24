@@ -1439,10 +1439,14 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             restore_direct_root(&root, &is_plugin);
         }
         if is_plugin(&root) {
-            if let Some(parent) = root.parent()
-                && let Some(_swap) = crate::install::swap_lock_wait(parent, std::time::Duration::from_secs(2))
-            {
-                crate::install::recover_settlements(parent);
+            if let Some(parent) = root.parent() {
+                if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+                    if let Some(_swap) = crate::install::swap_lock_wait(parent, std::time::Duration::from_secs(2)) {
+                        crate::install::recover_settlements_for(parent, Some(name));
+                    } else if crate::install::has_rollback_marker(parent, name) {
+                        continue;
+                    }
+                }
             }
             if root.join(crate::install::PENDING_CONSENT).exists()
                 && let Some(parent) = root.parent()
@@ -1504,8 +1508,18 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             .filter(|p| is_plugin(p))
             // An install interrupted between staging and its swap leaves `.installing-…` or
             // `.replaced-…` beside the plugins; they are not for normal autoload to register.
-            .filter(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".installing-") || n.starts_with(".replaced-")))
+            .filter(|p| {
+                !p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".installing-") || n.starts_with(".replaced-") || n.starts_with(".discard-"))
+            })
             .filter(|p| !p.join(crate::install::PENDING_CONSENT).exists())
+            .filter(|p| {
+                !(swap_guard.is_none()
+                    && p.parent()
+                        .zip(p.file_name().and_then(|n| n.to_str()))
+                        .is_some_and(|(parent, name)| crate::install::has_rollback_marker(parent, name)))
+            })
             .collect();
         dirs.sort();
         out.extend(dirs);

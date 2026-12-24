@@ -78,6 +78,9 @@ pub struct Editor {
     /// Unsaved text parked by module name while another module is edited: each module keeps its
     /// own draft, so saving one never clears another's (#8297).
     pub parked: Vec<(String, String)>,
+    /// Original provider baseline captured when each module draft was parked.
+    #[serde(skip)]
+    pub parked_baselines: Vec<(String, Option<String>)>,
     /// The document the modules were read from; writing them into another would cross the two.
     pub document: Option<u64>,
     /// The add-in whose modules are open; writes must go back to that provider.
@@ -366,9 +369,22 @@ fn current_modules(app: &mut WordApp, e: &Editor) -> Result<Vec<(String, String,
     Ok(out)
 }
 
+fn park_draft(e: &mut Editor, name: String, source: String) {
+    let baseline = e.modules.iter().find(|(n, _, _)| *n == name).map(|(_, _, s)| s.clone());
+    e.parked.retain(|(n, _)| *n != name);
+    e.parked.push((name.clone(), source));
+    e.parked_baselines.retain(|(n, _)| *n != name);
+    e.parked_baselines.push((name, baseline));
+}
+
 fn check_module_baseline(app: &mut WordApp, e: &Editor, name: &str, source: &str) -> Result<(), String> {
     let current = current_modules(app, e)?.into_iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s);
-    let baseline = e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone());
+    let baseline = e
+        .parked_baselines
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, b)| b.clone())
+        .unwrap_or_else(|| e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone()));
     if baseline.is_none() && current.is_none() {
         return Err(format!("module {name} was removed outside this editor; its draft is preserved until the module returns"));
     }
@@ -409,6 +425,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
                 return Err(err);
             }
             e.parked.retain(|(name, _)| name != &m.0);
+            e.parked_baselines.retain(|(name, _)| name != &m.0);
             e.dirty = false;
             committed = true;
         }
@@ -418,6 +435,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(e)));
                 return Err(err);
             }
+            e.parked_baselines.retain(|(n, _)| n != &name);
             committed = true;
         }
         if committed {
@@ -785,6 +803,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                     m.2 = text;
                                 }
                                 e.parked.retain(|(n, _)| *n != name);
+                                e.parked_baselines.retain(|(n, _)| n != &name);
                                 e.dirty = false;
                                 e.error = None;
                             }
@@ -824,6 +843,8 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                 fresh.current = fresh.modules.iter().position(|m| m.0 == current_name).unwrap_or(0);
                                 let mut parked = std::mem::take(&mut e.parked);
                                 parked.retain(|(n, _)| n != &current_name);
+                                let mut baselines = std::mem::take(&mut e.parked_baselines);
+                                baselines.retain(|(n, _)| n != &current_name);
                                 let selected = fresh.modules.get(fresh.current).map(|m| m.0.clone()).unwrap_or_default();
                                 if let Some(pos) = parked.iter().position(|(n, _)| *n == selected) {
                                     fresh.text = parked.remove(pos).1;
@@ -833,6 +854,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                     fresh.dirty = false;
                                 }
                                 fresh.parked = parked;
+                                fresh.parked_baselines = baselines;
                                 fresh.confirm_reload = None;
                                 *e = fresh;
                             } else {
@@ -874,11 +896,9 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                         Ok(_) => {
                             // The open module's unsaved text stays with it, as switching does (#8297).
                             if e.dirty
-                                && let Some(m) = e.modules.get(e.current)
+                                && let Some(m) = e.modules.get(e.current).cloned()
                             {
-                                let open = m.0.clone();
-                                e.parked.retain(|(n, _)| *n != open);
-                                e.parked.push((open, e.text.clone()));
+                                park_draft(e, m.0, e.text.clone());
                             }
                             e.modules.push((name, "standard".into(), source.clone()));
                             e.current = e.modules.len() - 1;
@@ -950,13 +970,11 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                 && i != e.current
             {
                 if e.dirty
-                    && let Some(m) = e.modules.get(e.current)
+                    && let Some(m) = e.modules.get(e.current).cloned()
                 {
                     // Unsaved text stays with its module until saved or closed: parked, not
                     // written into the source the document holds for it (#8297).
-                    let open = m.0.clone();
-                    e.parked.retain(|(n, _)| *n != open);
-                    e.parked.push((open, e.text.clone()));
+                    park_draft(e, m.0, e.text.clone());
                 }
                 e.current = i;
                 let picked = e.modules.get(i).map(|(n, _, _)| n.clone()).unwrap_or_default();

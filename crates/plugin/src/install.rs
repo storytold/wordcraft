@@ -527,6 +527,11 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
 
 /// Processes deferred settlement markers under the held root swap lock.
 pub(crate) fn recover_settlements(root: &Path) {
+    recover_settlements_for(root, None);
+}
+
+/// Processes settlement markers under the held lock, optionally for one plugin id only.
+pub(crate) fn recover_settlements_for(root: &Path, only_id: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for e in entries.flatten() {
         let fname = e.file_name();
@@ -547,11 +552,26 @@ pub(crate) fn recover_settlements(root: &Path) {
             let _ = std::fs::remove_file(e.path());
             continue;
         };
+        if only_id.is_some_and(|only| only != *id) {
+            continue;
+        }
+        // Records are untrusted input: confine the target and backup to this root, and require
+        // the backup to name this exact plugin id with a numeric suffix.
+        let safe_id = !id.is_empty() && !id.contains('/') && !id.contains('\\') && *id != "." && *id != "..";
+        let backup_prefix = format!(".replaced-{id}-");
+        let safe_backup = backup.strip_prefix(&backup_prefix).is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+            && !backup.contains('/')
+            && !backup.contains('\\');
+        if !safe_id || !safe_backup {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
         let target = root.join(id);
+        let old = root.join(backup);
+        let aside = root.join(format!(".discard-{token}"));
         let mut remove_marker = true;
         if let Some((current, _)) = read_publication(&target) {
             if current == token {
-                let old = root.join(backup);
                 if kind {
                     if old.exists() {
                         let _ = std::fs::remove_dir_all(&old);
@@ -560,14 +580,21 @@ pub(crate) fn recover_settlements(root: &Path) {
                         remove_marker = false;
                     }
                 } else if old.exists() {
-                    let aside = root.join(format!(".discard-{token}"));
                     let moved = !target.exists() || std::fs::rename(&target, &aside).is_ok();
                     if moved && std::fs::rename(&old, &target).is_ok() {
                         let _ = std::fs::remove_dir_all(&aside);
+                        if aside.exists() {
+                            remove_marker = false;
+                        }
                     } else {
                         if moved && aside.exists() && !target.exists() {
                             let _ = std::fs::rename(&aside, &target);
                         }
+                        remove_marker = false;
+                    }
+                } else if aside.exists() {
+                    let _ = std::fs::remove_dir_all(&aside);
+                    if aside.exists() {
                         remove_marker = false;
                     }
                 }
@@ -579,6 +606,19 @@ pub(crate) fn recover_settlements(root: &Path) {
     }
 }
 
+/// Whether a pending rollback record names `id` in `root`.
+pub(crate) fn has_rollback_marker(root: &Path, id: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else { return false };
+    for e in entries.flatten() {
+        let fname = e.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let Some(t) = fname.strip_prefix(".rollback-") else { continue };
+        if !t.is_empty() && std::fs::read_to_string(e.path()).ok().and_then(|text| text.trim().split('\t').next().map(|s| s == id)) == Some(true) {
+            return true;
+        }
+    }
+    false
+}
 /// Where an installed plugin came from (its `.craft-source.json`), if it was installed.
 pub fn read_source(dir: &Path) -> Option<Json> {
     let f = std::fs::File::open(dir.join(SOURCE_FILE)).ok()?;
