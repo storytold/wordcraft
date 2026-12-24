@@ -810,6 +810,7 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
     flush(s, &mut r, false);
     pin(&mut r, s);
     let mut did = local_did;
+    let mut stopped_limit = false;
     let mut result = Ok(());
     for _ in 0..steps {
         if undo {
@@ -909,6 +910,15 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             }
             Err(e) => {
                 if matches!(e, CollabError::TooLarge(_)) {
+                    let reverted = if undo { r.replica.redo() } else { r.replica.undo() };
+                    if reverted.is_ok() {
+                        if did > 0 {
+                            stopped_limit = true;
+                            break;
+                        }
+                        result = Err(e);
+                        break;
+                    }
                     too_large(&mut r);
                 }
                 result = Err(e);
@@ -933,6 +943,9 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
             if let Some(o) = out.as_object_mut() {
                 o.insert("perUser".into(), json!(true));
                 o.insert(if undo { "undone" } else { "redone" }.into(), json!(did));
+                if stopped_limit {
+                    o.insert("stopped".into(), json!("size"));
+                }
             }
             Ok(out)
         }

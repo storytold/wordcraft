@@ -952,15 +952,26 @@ fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileSta
 /// Publishes a fully written staging file at `path` only if no destination exists. Linux/Apple
 /// use the OS no-replace rename; other platforms fall back to an atomic hard link.
 #[cfg(not(target_arch = "wasm32"))]
-fn publish_no_replace(temp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+fn publish_no_replace(temp: &std::path::Path, path: &std::path::Path, open: Option<&std::fs::File>) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let (Some(temp_name), Some(path_name)) = (temp.file_name(), path.file_name()) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "file path has no name"));
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(file) = open {
+        use std::os::unix::io::AsRawFd;
+        let dir = std::fs::File::open(parent)?;
+        let source = format!("/proc/self/fd/{}", file.as_raw_fd());
+        match rustix::fs::linkat(rustix::fs::CWD, source.as_str(), &dir, path_name, rustix::fs::AtFlags::SYMLINK_FOLLOW) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == rustix::io::Errno::EXIST => return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            Err(_) => {}
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
     {
         use rustix::fs::RenameFlags;
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
         let dir = std::fs::File::open(parent)?;
-        let (Some(temp_name), Some(path_name)) = (temp.file_name(), path.file_name()) else {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "file path has no name"));
-        };
         match rustix::fs::renameat_with(&dir, temp_name, &dir, path_name, RenameFlags::NOREPLACE) {
             Ok(()) => return Ok(()),
             Err(e) if e == rustix::io::Errno::EXIST => return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
@@ -1050,7 +1061,11 @@ fn write_checked_source(
             let _ = std::fs::remove_file(&temp);
             return Err(msg);
         }
-        let published = publish_no_replace(&temp, path);
+        #[cfg(unix)]
+        let handle = Some(&file);
+        #[cfg(not(unix))]
+        let handle: Option<&std::fs::File> = None;
+        let published = publish_no_replace(&temp, path, handle);
         let _ = std::fs::remove_file(&temp);
         match published {
             Ok(()) => {
@@ -1076,10 +1091,21 @@ fn write_checked_source(
                     Err(e) => return Err(format!("{}: {e}", path.display())),
                 };
                 let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct)).and_then(|()| direct.metadata());
-                drop(direct);
                 match written {
-                    Ok(meta) => return Ok(FileStamp::of(&meta)),
+                    Ok(meta) => {
+                        #[cfg(unix)]
+                        let same = same_open_file(path, &direct);
+                        #[cfg(not(unix))]
+                        let same = std::fs::metadata(path)
+                            .is_ok_and(|on_path| on_path.len() == meta.len() && on_path.modified().ok() == meta.modified().ok());
+                        drop(direct);
+                        if !same {
+                            return Err(format!("{}: the destination was replaced before completion", path.display()));
+                        }
+                        return Ok(FileStamp::of(&meta));
+                    }
                     Err(e) => {
+                        drop(direct);
                         return Err(format!(
                             "{}: {e}; the incomplete file was left at this path and must be removed before retrying",
                             path.display()

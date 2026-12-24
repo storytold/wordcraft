@@ -603,10 +603,11 @@ impl Replica {
     /// Counts an update that adds to the room and refuses one that would take it past the 16 MiB
     /// a joiner's `sync2` can apply.
     fn account(&mut self, bytes: usize) -> Result<(), CollabError> {
-        self.state_bytes = self.state_bytes.saturating_add(bytes);
-        if self.state_bytes > crate::MAX_UPDATE {
-            return Err(CollabError::TooLarge(self.state_bytes));
+        let next = self.state_bytes.saturating_add(bytes);
+        if next > crate::MAX_UPDATE {
+            return Err(CollabError::TooLarge(next));
         }
+        self.state_bytes = next;
         Ok(())
     }
 
