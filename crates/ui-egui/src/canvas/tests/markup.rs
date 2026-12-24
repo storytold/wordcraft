@@ -2219,3 +2219,47 @@ fn comment_balloon_card_stays_inside_narrow_markup_column() {
     let column_right = page.rect.max.x + super::super::geometry::markup_width(h.state()) * page.scale as f32;
     assert!(card.max.x <= column_right + 0.5, "the card ends inside the markup column: {} vs {column_right}", card.max.x);
 }
+
+/// #11865: where the page and its markup column are wider than the window, the column and the balloons end before the
+/// scroll bars: the bars show along their whole length, and one can be dragged from beside a balloon.
+#[test]
+fn balloons_and_their_column_keep_clear_of_the_scroll_bars() {
+    /// The last filled rectangle painted at `at`, as far as its clip shows it.
+    fn top_fill(h: &H, at: Pos2) -> Option<Rect> {
+        fn walk(shape: &egui::Shape, clip: Rect, at: Pos2, top: &mut Option<Rect>) {
+            match shape {
+                egui::Shape::Vec(children) => children.iter().for_each(|child| walk(child, clip, at, top)),
+                egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|child| walk(&child.shape, clip.intersect(child.clip_rect), at, top)),
+                egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT && clip.intersect(r.rect).contains(at) => *top = Some(clip.intersect(r.rect)),
+                _ => {}
+            }
+        }
+        let mut top = None;
+        h.output().shapes.iter().for_each(|clipped| walk(&clipped.shape, clipped.clip_rect, at, &mut top));
+        top
+    }
+
+    let (mut h, id) = comment_harness();
+    // The zoom shows both bars, Page Width the vertical one alone.
+    for (command, params, count) in [("view.zoom", json!({"value": 140}), 2), ("view.pageWidth", json!({}), 1)] {
+        h.state_mut().run(command, params).unwrap();
+        h.run_steps(6);
+        let bars: Vec<Rect> = h.query_all_by_role(egui::accesskit::Role::ScrollBar).map(|bar| bar.rect()).collect();
+        assert_eq!(bars.len(), count, "{command}: the page view's scroll bars");
+        for bar in bars {
+            for step in 1..20 {
+                let along = bar.lerp_inside(egui::Vec2::splat(step as f32 / 20.0));
+                let at = if bar.width() > bar.height() { pos2(along.x, bar.center().y) } else { pos2(bar.center().x, along.y) };
+                let painted = top_fill(&h, at).expect("the bar is painted");
+                assert!(bar.expand(1.0).contains_rect(painted), "{command}: {painted:?} is painted over the scroll bar {bar:?} at {at:?}");
+            }
+        }
+    }
+
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let bar = h.get_by_label("Vertical scroll bar").rect();
+    let top = |h: &H| h.state().canvas.shown.pages.first().expect("a placed page").rect.min.y;
+    let (from, before) = (pos2(bar.center().x, card.center().y), top(&h));
+    drag_between(&mut h, from, from + vec2(0.0, 60.0));
+    assert!(top(&h) < before, "a drag of the scroll bar that starts beside a balloon scrolls the page");
+}
