@@ -619,8 +619,8 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
                 app.plugin_install.confirm_update = Some((*fetched, text, current));
                 return;
             }
-            let dir = match wordcraft_plugin::install::publish_staged(&dir) {
-                Ok(dir) => dir,
+            let published = match wordcraft_plugin::install::publish_staged_locked(&dir) {
+                Ok(published) => published,
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&dir);
                     app.plugin_install.outcome = Some(Err(e));
@@ -628,14 +628,15 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
                 }
             };
             let force = !confirmed.is_empty();
-            let token = wordcraft_plugin::install::publication_token(&dir);
+            let dir = &published.dir;
             let outcome =
-                load_unpacked(app, &dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
+                load_unpacked(app, dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
             if outcome.is_err() {
-                if settle_update(&dir, false, token.as_deref()) {
-                    let _ = wordcraft_plugin::load(&dir);
+                if settle_update(dir, false, Some(&published.token)) {
+                    let _ = wordcraft_plugin::load(dir);
                 }
             }
+            drop(published);
             if let Ok((id, _)) = &outcome {
                 app.plugin_install.url.clear();
                 let id = id.clone();
@@ -647,14 +648,14 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let (mut done, mut failed, mut ids) = (Vec::new(), Vec::new(), Vec::new());
             for (id, r) in list {
                 match r.and_then(|(staged, release)| {
-                    let dir = wordcraft_plugin::install::publish_staged(&staged).inspect_err(|_| {
+                    let published = wordcraft_plugin::install::publish_staged_locked(&staged).inspect_err(|_| {
                         let _ = std::fs::remove_dir_all(&staged);
                     })?;
-                    let token = wordcraft_plugin::install::publication_token(&dir);
-                    let out = load_unpacked(app, &dir, false).map(|info| (info, release));
-                    if out.is_err() && settle_update(&dir, false, token.as_deref()) {
-                        let _ = wordcraft_plugin::load(&dir);
+                    let out = load_unpacked(app, &published.dir, false).map(|info| (info, release));
+                    if out.is_err() && settle_update(&published.dir, false, Some(&published.token)) {
+                        let _ = wordcraft_plugin::load(&published.dir);
                     }
+                    drop(published);
                     out
                 }) {
                     Ok((info, release)) => {

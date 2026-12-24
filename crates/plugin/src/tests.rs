@@ -296,6 +296,24 @@ mod install {
     }
 
     #[test]
+    fn locked_publication_holds_swap_lock_and_snapshot_identity() {
+        let scratch = Scratch::new("publish-locked");
+        let root = scratch.path().to_path_buf();
+        let live = root.join("acme.snap");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("plugin.json"), manifest("acme.snap")).unwrap();
+        let new = br#"{"id":"acme.snap","name":"New","run":{"command":"run.sh"}}"#.to_vec();
+        let staging = crate::install::stage(&zip(&[("plugin.json", &new, 0o644)]), &root).unwrap();
+        let published = crate::install::publish_staged_locked(&staging).unwrap();
+        assert_eq!(published.dir, live);
+        assert_eq!(published.manifest.name, "New");
+        assert_eq!(Some(published.token.clone()), crate::install::publication_token(&live));
+        assert!(crate::install::swap_lock(&root).is_none(), "published guard must hold the swap lock");
+        drop(published);
+        assert!(crate::install::swap_lock(&root).is_some(), "dropping the guard releases the swap lock");
+    }
+
+    #[test]
     fn publish_commits_consent_under_lock_so_discovery_keeps_the_candidate() {
         let scratch = Scratch::new("publish-consent");
         let root = scratch.path().to_path_buf();

@@ -287,8 +287,18 @@ pub fn stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
     Ok(staging)
 }
 
-/// Publishes a staged candidate into `root/<id>/`, moving any earlier install to its backup.
-pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
+/// A published candidate whose root swap lock is still held, with the exact identity committed
+/// under that lock. Keeping this guard alive prevents a concurrent publisher from replacing the
+/// folder before the caller loads it or decides to roll it back.
+pub struct Published {
+    pub dir: PathBuf,
+    pub token: String,
+    pub manifest: Manifest,
+    _swap: std::fs::File,
+}
+
+/// Publishes a staged candidate and keeps the root swap lock until the returned guard drops.
+pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
     let (manifest, _) = crate::read_manifest(staging)?;
     let root = staging.parent().ok_or_else(|| format!("{}: no parent folder", staging.display()))?;
     let _swap = swap_lock(root).ok_or_else(|| format!("{}: another install is being published", root.display()))?;
@@ -361,7 +371,12 @@ pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
         return Err(e);
     }
     let _ = std::fs::remove_dir_all(&discard);
-    Ok(target)
+    Ok(Published { dir: target, token, manifest, _swap })
+}
+
+/// Publishes a staged candidate into `root/<id>/`, moving any earlier install to its backup.
+pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
+    publish_staged_locked(staging).map(|published| published.dir)
 }
 
 /// Unpacks the plugin in a zip into `root/<id>/` and publishes it immediately (approved engine
