@@ -528,6 +528,10 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         hide_shown(app);
         return;
     };
+    if pane.document != app.session.document_id() {
+        hide_shown(app);
+        return;
+    }
     let ppp = ui.ctx().pixels_per_point();
     match (page_rect, covered) {
         (Some(rect), false) => {

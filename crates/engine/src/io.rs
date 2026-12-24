@@ -1081,6 +1081,8 @@ fn write_checked_source(
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
             Err(_) => {
+                #[cfg(unix)]
+                drop(file);
                 // Last resort on filesystems without atomic no-replace rename or hard links
                 // (some exFAT/FAT32 mounts): reserve the destination exclusively. If writing
                 // fails, leave the incomplete file rather than risk unlinking a competing

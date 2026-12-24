@@ -454,6 +454,8 @@ impl Session {
             formatting_only: true,
         };
         self.clamp_selection();
+        self.reset_ime_state_revision();
+        self.pending_ime_application_change = true;
         self.redo.push(Arc::new(cur));
         true
     }
@@ -478,6 +480,8 @@ impl Session {
             formatting_only: true,
         };
         self.clamp_selection();
+        self.reset_ime_state_revision();
+        self.pending_ime_application_change = true;
         self.history.push(Arc::new(cur));
         true
     }

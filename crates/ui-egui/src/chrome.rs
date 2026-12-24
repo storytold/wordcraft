@@ -344,6 +344,9 @@ impl WordApp {
         // field; presence itself must invalidate the memo so the people control appears.
         self.session.active_room().is_some().hash(&mut h);
         if let Some(room) = self.session.active_room() {
+            room.user.id.hash(&mut h);
+            room.user.name.hash(&mut h);
+            room.user.color.hash(&mut h);
             for peer in room.peers() {
                 peer.client_id.hash(&mut h);
                 peer.user.id.hash(&mut h);

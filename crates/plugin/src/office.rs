@@ -452,32 +452,45 @@ pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
             .child("AppDomains")
             .map(|d| d.children("AppDomain").filter_map(|n| app_domain(&n.value())).take(100).collect())
             .unwrap_or_default(),
-        requirements: app
-            .child("Requirements")
-            .and_then(|r| r.child("Sets"))
-            .map(|s| {
+        requirements: {
+            let sets = app.child("Requirements").and_then(|r| r.child("Sets"));
+            let mut out = Vec::new();
+            if let Some(s) = sets {
                 let default: String = s.attr("DefaultMinVersion").unwrap_or("1.1").trim().chars().take(64).collect();
-                s.children("Set")
-                    .filter_map(|n| {
-                        Some((n.attr("Name")?.trim().to_string(), n.attr("MinVersion").unwrap_or(&default).trim().chars().take(64).collect()))
-                    })
-                    .filter(|(name, _)| !name.is_empty() && name.len() <= 128)
-                    .take(MAX_REQUIREMENTS)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        methods: app
-            .child("Requirements")
-            .and_then(|r| r.child("Methods"))
-            .map(|m| {
-                m.children("Method")
-                    .filter_map(|n| n.attr("Name"))
-                    .map(|n| n.trim().to_string())
-                    .filter(|n| !n.is_empty() && n.len() <= 128)
-                    .take(MAX_REQUIREMENTS)
-                    .collect()
-            })
-            .unwrap_or_default(),
+                for n in s.children("Set") {
+                    let name = n.attr("Name").map(str::trim).unwrap_or("");
+                    if name.is_empty() || name.len() > 128 {
+                        return Err(format!("{MANIFEST_FILE}: requirement Set has a missing or invalid Name"));
+                    }
+                    let min = n.attr("MinVersion").unwrap_or(&default).trim().to_string();
+                    if min.is_empty() || min.len() > 64 {
+                        return Err(format!("{MANIFEST_FILE}: requirement Set `{name}` has an invalid MinVersion"));
+                    }
+                    if out.len() >= MAX_REQUIREMENTS {
+                        return Err(format!("{MANIFEST_FILE}: too many requirement sets (limit {MAX_REQUIREMENTS})"));
+                    }
+                    out.push((name.to_string(), min));
+                }
+            }
+            out
+        },
+        methods: {
+            let methods = app.child("Requirements").and_then(|r| r.child("Methods"));
+            let mut out = Vec::new();
+            if let Some(m) = methods {
+                for n in m.children("Method") {
+                    let name = n.attr("Name").map(str::trim).unwrap_or("");
+                    if name.is_empty() || name.len() > 128 {
+                        return Err(format!("{MANIFEST_FILE}: requirement Method has a missing or invalid Name"));
+                    }
+                    if out.len() >= MAX_REQUIREMENTS {
+                        return Err(format!("{MANIFEST_FILE}: too many requirement methods (limit {MAX_REQUIREMENTS})"));
+                    }
+                    out.push(name.to_string());
+                }
+            }
+            out
+        },
         icon_url: https_url(&app.child_value("IconUrl")).unwrap_or_default(),
         commands: BTreeMap::new(),
     };

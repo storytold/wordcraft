@@ -516,7 +516,9 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
                 return false;
             }
             if ribbon_rel {
-                !crate::custom_ui::is_ribbon_rel(f[1])
+                // Only the package-root ribbon relationship is replaced by the modelled
+                // ribbon; a main-document relationship targeting it is shared.
+                !(f[0] == "P" && crate::custom_ui::is_ribbon_rel(f[1]))
             } else {
                 // The chat's own root relationship is a P/chat line; a D main-document
                 // relationship or a same-type relationship from another part is shared.

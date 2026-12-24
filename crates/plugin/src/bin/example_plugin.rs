@@ -76,7 +76,7 @@ fn run(command: &str, params: &Json, context: &Json, host: &Json) -> Result<Json
                 return Err("Select some text first.".into());
             }
             Ok(json!({
-                "commands": [{"command": "text.insert", "params": {"text": sel.to_uppercase(), "raw": true}}],
+                "commands": [{"command": "text.insert", "params": {"text": sel.to_uppercase(), "raw": true, "literal": true}}],
                 "message": "Changed to capitals",
             }))
         }

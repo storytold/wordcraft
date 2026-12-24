@@ -1274,10 +1274,12 @@ impl Live {
         // Never hand the session bearer token to a different origin named by the server.
         let same_origin = !self.cfg.api.is_empty() && origin(&url) == origin(&self.cfg.api);
         if !upload || !http_url(&url) || !same_origin || self.cfg.view || s.active_room().is_none() {
-            self.save_result(id, "this client can only upload the file to its own server");
+            let why = "this client can only upload the file to its own server";
+            self.save_result(id, why);
             if user_save {
                 self.local_save_failures = self.local_save_failures.saturating_add(1);
                 self.saved(false);
+                self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", why)])));
             }
             return;
         }
@@ -1285,10 +1287,12 @@ impl Live {
         // uploads so its small messages cannot exhaust the editor's memory.
         const MAX_PENDING_SAVES: usize = 4;
         if self.inflight >= MAX_PENDING_SAVES {
-            self.save_result(id, "too many saves are waiting");
+            let why = "too many saves are waiting";
+            self.save_result(id, why);
             if user_save {
                 self.local_save_failures = self.local_save_failures.saturating_add(1);
                 self.saved(false);
+                self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", why)])));
             }
             return;
         }
@@ -1299,11 +1303,8 @@ impl Live {
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
         let request = format!("craft-live-save-{id}");
         if self.pending.iter().any(|p| p.save == id) {
+            // Duplicate request id: reject it without disturbing the original pending Save.
             self.save_result(id, "a save with this id is already waiting");
-            if self.pending_user_saves.remove(&id) {
-                self.local_save_failures = self.local_save_failures.saturating_add(1);
-                self.saved(false);
-            }
             return;
         }
         self.pending.push(PendingSave { request: request.clone(), save: id, url });

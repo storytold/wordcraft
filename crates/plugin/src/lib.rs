@@ -805,6 +805,7 @@ impl Plugin {
         let r = self.ensure_running_inner(deadline);
         self.stop_if_blocked();
         if let Err(e) = self.check_blocked() {
+            self.reload_after_rollback();
             return Err(e);
         }
         if self.failed() != was_failed {

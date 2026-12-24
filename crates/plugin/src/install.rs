@@ -176,6 +176,9 @@ fn open_zip(zip_bytes: &[u8]) -> Result<(zip::ZipArchive<std::io::Cursor<&[u8]>>
     let mut manifest_at: Option<(usize, PathBuf)> = None;
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
+        if f.is_symlink() {
+            continue;
+        }
         let Some(p) = f.enclosed_name() else { continue };
         if p.file_name().is_some_and(|n| n == MANIFEST) && manifest_at.as_ref().is_none_or(|(_, q)| p.components().count() < q.components().count()) {
             manifest_at = Some((i, p));
@@ -261,6 +264,14 @@ pub fn stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
+    // The staged manifest must be the exact manifest validated before consent.
+    match crate::read_manifest(&staging) {
+        Ok((staged, _)) if staged == manifest => {}
+        _ => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err("the unpacked plugin.json doesn't match the downloaded manifest".into());
+        }
+    }
     // Create the marker in staging before any live-install swap; a marker-write failure leaves
     // the previous version untouched.
     let marker = staging.join(PENDING_CONSENT);
@@ -282,7 +293,14 @@ pub fn publish_staged(staging: &Path) -> Result<PathBuf, String> {
     let root = staging.parent().ok_or_else(|| format!("{}: no parent folder", staging.display()))?;
     let _swap = swap_lock(root).ok_or_else(|| format!("{}: another install is being published", root.display()))?;
     let target = root.join(&manifest.id);
-    let old = backup_path(root, &manifest.id).unwrap_or_else(|| root.join(format!(".replaced-{}-{}", manifest.id, std::process::id())));
+    let mut backup_num = u64::from(std::process::id());
+    let old = loop {
+        let candidate = root.join(format!(".replaced-{}-{backup_num}", manifest.id));
+        if !candidate.exists() {
+            break candidate;
+        }
+        backup_num += 1;
+    };
     let discard = root.join(format!(".discard-{}-{}", manifest.id, std::process::id()));
     let had_target = target.exists();
     if had_target {

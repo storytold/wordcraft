@@ -1242,6 +1242,16 @@ fn take_plugins(args: Vec<OsString>) -> Result<(Vec<OsString>, Vec<PathBuf>), St
                 dirs.push(PathBuf::from(std::ffi::OsStr::from_bytes(d)));
                 continue;
             }
+            #[cfg(windows)]
+            if let Some(d) = {
+                use std::os::windows::ffi::{OsStrExt, OsStringExt};
+                let wide: Vec<u16> = a.as_os_str().encode_wide().collect();
+                let prefix: Vec<u16> = "--plugin=".encode_utf16().collect();
+                wide.strip_prefix(prefix.as_slice()).map(|rest| std::ffi::OsString::from_wide(rest))
+            } {
+                dirs.push(PathBuf::from(d));
+                continue;
+            }
             if let Some(d) = a.to_str().and_then(|a| a.strip_prefix("--plugin=")) {
                 dirs.push(d.into());
                 continue;

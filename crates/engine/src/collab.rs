@@ -1098,6 +1098,7 @@ fn pin(r: &mut Room, s: &Session) {
 /// went.
 fn apply_refreshed(s: &mut Session, r: &mut Room, out: wordcraft_collab::Refreshed, remote: bool) {
     s.doc = out.doc;
+    s.note_body_replaced();
     s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
     // Others' changes (and an undo) aren't in the saved file yet.
     s.touch();

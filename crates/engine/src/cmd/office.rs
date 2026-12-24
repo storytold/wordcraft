@@ -441,6 +441,7 @@ pub(crate) fn run_actions(
                     s.sel = user_sel.clone();
                     s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                     s.sel.focus = s.doc.clamp(&s.sel.focus);
+                    user_sel = s.sel.clone();
                     // Temporary Office selections must not clear the user's pending caret format
                     // or the caret scope that limits it.
                     s.pending = pending_before.clone();
@@ -458,6 +459,7 @@ pub(crate) fn run_actions(
                 s.sel = user_sel;
                 s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                 s.sel.focus = s.doc.clamp(&s.sel.focus);
+                user_sel = s.sel.clone();
                 restore_settings(&settings_key, settings_had, settings_before.clone());
                 return Err(json!({"code": code, "message": message, "action": i}));
             }
