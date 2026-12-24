@@ -444,8 +444,9 @@ impl WordApp {
     /// A save that didn't write the file leaves the document it was for unsaved again (only that
     /// document: one that has replaced it since is left alone). A close operation waiting on the
     /// save goes on once it is written and the document is unchanged since; a cancelled or failed
-    /// save brings the prompt back with the reason. A save written after a later save of the document
-    /// leaves it unsaved (#11743); saves answered in the same call count as written newest first.
+    /// save brings the prompt back with the reason. A save that writes over the document's file after
+    /// a later save of it leaves it unsaved (#11743); saves answered in the same call count as written
+    /// newest first.
     pub(crate) fn settle_saves(&mut self) {
         // Newest first: when several saves are answered in one pass, the order they were written in
         // is not known (a picker's writes run on their own). Taking the newer ones first marks the
@@ -501,28 +502,34 @@ impl WordApp {
                             other.written_rev = Some(save.rev);
                         }
                     }
+                    // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
+                    // the next Save goes back to it. A download names nothing the app could reopen, and an
+                    // older Save As doesn't replace the file of a newer one (#11743).
+                    if !save.path_superseded
+                        && picked.records_file()
+                        && let Some(path) = picked.first_path()
+                    {
+                        self.on_document(save.document, |s| s.path = Some(path));
+                    }
+                    // A save that wrote another file than the document's says nothing about what that
+                    // one holds: it neither clears nor sets the edited mark (#11743).
+                    let mut elsewhere = false;
+                    if picked.records_file() {
+                        let written = picked.first_path();
+                        self.on_document(save.document, |s| elsewhere = s.path != written);
+                    }
                     // An earlier save of the same text that failed put `dirty` back: this one wrote it.
                     // Only then: a change made since that leaves the revision alone (Markdown Source text) isn't in it.
-                    if save.after_failed {
+                    if save.after_failed && !elsewhere {
                         self.on_document(save.document, |s| {
                             if save_state(s) == save.rev && !source_pending(s) {
                                 s.dirty = false;
                             }
                         });
                     }
-                    if save.overtaken && !matches!(picked, Picked::Downloaded(_)) {
+                    if save.overtaken && !elsewhere && !matches!(picked, Picked::Downloaded(_)) {
                         self.reopen_overtaken(&save, i);
                     }
-                }
-                // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
-                // the next Save goes back to it. A download names nothing the app could reopen, and an
-                // older Save As doesn't replace the file of a newer one (#11743).
-                if save.marked_saved
-                    && !save.path_superseded
-                    && picked.records_file()
-                    && let Some(path) = picked.first_path()
-                {
-                    self.on_document(save.document, |s| s.path = Some(path));
                 }
             } else if save.marked_saved {
                 // Text edited since this save is a later save's to settle, when one of it wrote the

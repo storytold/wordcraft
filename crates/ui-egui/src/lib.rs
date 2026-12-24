@@ -165,7 +165,7 @@ struct SaveInFlight {
     /// one fails while the document is still at that revision, its text is in a file.
     written_rev: Option<SaveState>,
     /// A save of this document that started later was written while this one was unanswered:
-    /// if this one is then written to the file, the file holds its older text.
+    /// if this one is then written to the document's file, that file holds its older text.
     overtaken: bool,
     /// A save of this document that started later made its own file the document's: this one's
     /// answer doesn't change where the next Save goes.

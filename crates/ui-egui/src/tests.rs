@@ -3278,6 +3278,38 @@ fn web_older_save_written_last_leaves_the_document_unsaved() {
     }
 }
 
+/// #11743: an older save leaves the document unsaved only when it wrote over the document's file,
+/// and a later answer for another file doesn't mark it saved again.
+#[test]
+fn web_older_save_counts_only_against_the_documents_file() {
+    for same_pass in [false, true] {
+        for back_to_first in [false, true] {
+            let (mut a, saves) = web_picker_app();
+            let save_as = |a: &mut WordApp, name: &str| {
+                a.execute("file.saveAs", json!({"path": name})).unwrap();
+                (saves.last(), name.to_string())
+            };
+            let older = save_as(&mut a, "first.docx");
+            a.run("text.insert", json!({"text": "Later edit "})).unwrap();
+            let second = save_as(&mut a, "second.docx");
+            // With a third save back to the first name, it is answered first and the second last.
+            let answers = if back_to_first { vec![save_as(&mut a, "first.docx"), older, second] } else { vec![second, older] };
+            for (ticket, name) in answers {
+                assert!(saves.0.answer_to(ticket, Picked::Saved { path: name.into(), file_type: None }));
+                if !same_pass {
+                    a.settle_saves();
+                }
+            }
+            a.settle_saves();
+            let case = format!("back to the first file: {back_to_first}, both answered in one pass: {same_pass}");
+            // Without the third save the older one wrote a file the document has left.
+            assert_eq!(a.session.dirty, back_to_first, "{case}");
+            let file = if back_to_first { "first.docx" } else { "second.docx" };
+            assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new(file)), "{case}");
+        }
+    }
+}
+
 /// Two Saves of the same text, the second before the first is answered: when both fail the
 /// document is still unsaved, whichever answer comes first. When one of them writes the file,
 /// it is saved, whichever answer comes first (#8349 review).
