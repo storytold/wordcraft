@@ -491,6 +491,8 @@ pub struct Live {
     saves_outstanding: usize,
     /// Save-request ids created for user-requested saves; completion is reported once per id.
     pending_user_saves: std::collections::HashSet<u64>,
+    /// Locally reported user-save failures awaiting a possible provider `saveFailed` echo.
+    local_save_failures: usize,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
     copied: bool,
     pending: Vec<PendingSave>,
@@ -539,6 +541,7 @@ impl Live {
             message: None,
             saves_outstanding: 0,
             pending_user_saves: std::collections::HashSet::new(),
+            local_save_failures: 0,
             copied: false,
             pending: Vec::new(),
             inflight: 0,
@@ -981,7 +984,12 @@ impl Live {
                 self.out.push(Action::Status(msg.clone()));
                 self.message = Some(msg);
                 self.engine_status(s, "online");
-                self.saved(false);
+                if self.local_save_failures > 0 {
+                    // Echo of a failure already reported locally; do not consume another Save.
+                    self.local_save_failures -= 1;
+                } else {
+                    self.saved(false);
+                }
             }
             "modified" => match v.get("modified").and_then(Json::as_bool) {
                 Some(modified) => self.set_modified(s, modified),
@@ -1267,6 +1275,10 @@ impl Live {
         let same_origin = !self.cfg.api.is_empty() && origin(&url) == origin(&self.cfg.api);
         if !upload || !http_url(&url) || !same_origin || self.cfg.view || s.active_room().is_none() {
             self.save_result(id, "this client can only upload the file to its own server");
+            if user_save {
+                self.local_save_failures = self.local_save_failures.saturating_add(1);
+                self.saved(false);
+            }
             return;
         }
         // A hostile server can burst distinct save controls; bound snapshots and retained
@@ -1274,6 +1286,10 @@ impl Live {
         const MAX_PENDING_SAVES: usize = 4;
         if self.inflight >= MAX_PENDING_SAVES {
             self.save_result(id, "too many saves are waiting");
+            if user_save {
+                self.local_save_failures = self.local_save_failures.saturating_add(1);
+                self.saved(false);
+            }
             return;
         }
         if user_save {
@@ -1284,6 +1300,10 @@ impl Live {
         let request = format!("craft-live-save-{id}");
         if self.pending.iter().any(|p| p.save == id) {
             self.save_result(id, "a save with this id is already waiting");
+            if self.pending_user_saves.remove(&id) {
+                self.local_save_failures = self.local_save_failures.saturating_add(1);
+                self.saved(false);
+            }
             return;
         }
         self.pending.push(PendingSave { request: request.clone(), save: id, url });
@@ -1311,6 +1331,11 @@ impl Live {
                     .unwrap_or("no file")
                     .to_string();
                 self.save_result(p.save, &why);
+                if self.pending_user_saves.remove(&p.save) {
+                    self.local_save_failures = self.local_save_failures.saturating_add(1);
+                    self.saved(false);
+                    self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
+                }
             }
         }
     }
@@ -1349,17 +1374,24 @@ impl Live {
                 }
             }
             Ok((status, body)) => {
-                if user_save {
-                    self.saved(false);
-                }
                 let v: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
                 let why = v.get("error").and_then(Json::as_str).map(str::to_string).unwrap_or_else(|| format!("HTTP {status}"));
                 log::warn!("craft-live: upload {save}: {why}");
                 self.save_result(save, &why);
+                if user_save {
+                    self.local_save_failures = self.local_save_failures.saturating_add(1);
+                    self.saved(false);
+                    self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
+                }
             }
             Err(e) => {
                 log::warn!("craft-live: upload {save}: {e}");
                 self.save_result(save, &e);
+                if user_save {
+                    self.local_save_failures = self.local_save_failures.saturating_add(1);
+                    self.saved(false);
+                    self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &e)])));
+                }
             }
         }
     }
