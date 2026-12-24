@@ -187,7 +187,6 @@ impl eframe::App for App {
         if !files.is_empty() {
             self.drops.dropped(files);
         }
-        wordcraft_ui_egui::system_clipboard::text_field_paste(raw);
         self.before_input(ctx);
     }
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -303,8 +302,6 @@ impl eframe::ViewportHooks for ChildWindows {
     }
 
     fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // Every document window's text fields, not only the root's (#3383).
-        wordcraft_ui_egui::system_clipboard::text_field_paste(raw);
         if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
             self.drops.dropped(dropped_files(raw));
             raw.dropped_files.clear();

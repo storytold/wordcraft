@@ -187,8 +187,8 @@ pub mod p {
     pub fn str<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
         v.get(k).and_then(Value::as_str)
     }
-    /// Text-field input with the vertical tab a copy writes for a manual line break turned into `\n`:
-    /// text fields and the .docx writer cannot hold the vertical tab (#3383).
+    /// Field text with the vertical tab many programs write for a manual line break turned into `\n`:
+    /// the .docx writer cannot hold the vertical tab (#3383).
     pub fn line_feeds(text: &str) -> String {
         text.replace('\u{B}', "\n")
     }

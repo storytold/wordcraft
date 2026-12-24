@@ -739,7 +739,7 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
     let c = &mut s.doc.core;
     let set = |dst: &mut String, k: &str| {
         if let Some(x) = p::str(v, k) {
-            // As typed text: a copied manual line break is `\n`, as on a paste into the field (#3383).
+            // A copied manual line break is `\n` (#3383).
             *dst = p::line_feeds(x);
         }
     };
