@@ -860,6 +860,16 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                         fresh.modules.push((name.clone(), "standard".into(), source.clone()));
                                     }
                                 }
+                                let selected_after = fresh.modules.get(fresh.current).map(|m| m.0.clone()).unwrap_or_default();
+                                if selected_after != selected {
+                                    if let Some(pos) = parked.iter().position(|(n, _)| *n == selected_after) {
+                                        fresh.text = parked.remove(pos).1;
+                                        fresh.dirty = true;
+                                    } else {
+                                        fresh.text = fresh.modules.get(fresh.current).map(|m| m.2.clone()).unwrap_or_default();
+                                        fresh.dirty = false;
+                                    }
+                                }
                                 fresh.parked = parked;
                                 fresh.parked_baselines = baselines;
                                 fresh.confirm_reload = None;

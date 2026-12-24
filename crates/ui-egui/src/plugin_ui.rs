@@ -632,7 +632,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let outcome =
                 load_unpacked(app, dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
             if outcome.is_err() {
-                if settle_update(dir, false, Some(&published.token)) {
+                if published.settle(false) {
                     let _ = wordcraft_plugin::load(dir);
                 }
             }
@@ -652,7 +652,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
                         let _ = std::fs::remove_dir_all(&staged);
                     })?;
                     let out = load_unpacked(app, &published.dir, false).map(|info| (info, release));
-                    if out.is_err() && settle_update(&published.dir, false, Some(&published.token)) {
+                    if out.is_err() && published.settle(false) {
                         let _ = wordcraft_plugin::load(&published.dir);
                     }
                     drop(published);

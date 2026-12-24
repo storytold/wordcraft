@@ -144,16 +144,16 @@ pub fn install_fetched(
     fetch: &mut Fetcher<'_>,
 ) -> CmdResult {
     check_conflicts(&fetched.manifest, force)?;
-    let dir = fetched.unpack(root).map_err(CmdError::Failed)?;
-    let token = wordcraft_plugin::install::publication_token(&dir);
+    let published = fetched.unpack_locked(root).map_err(CmdError::Failed)?;
+    let dir = published.dir.clone();
     wordcraft_plugin::install::clear_pending_consent(&dir).map_err(CmdError::Failed)?;
     let loaded = load_from(s, &dir);
     if loaded.is_err() {
-        wordcraft_plugin::install::settle_update(&dir, false, token.as_deref());
-        if dir.join("plugin.json").is_file() {
+        if published.settle(false) && dir.join("plugin.json").is_file() {
             let _ = wordcraft_plugin::load(&dir);
         }
     }
+    drop(published);
     let mut info = loaded?;
     let plugin = fetched.manifest.id.clone();
     info["release"] = json!(fetched.release);
@@ -206,15 +206,14 @@ pub fn install_requirements(s: &mut Session, plugin: &str, root: &std::path::Pat
                     return Err(format!("{} {} from github.com/{github} isn't in {}", m.name, got.version, range));
                 }
                 check_conflicts(got, force).map_err(|e| e.to_string())?;
-                let dir = fetched.unpack(root)?;
-                let token = wordcraft_plugin::install::publication_token(&dir);
+                let published = fetched.unpack_locked(root)?;
+                let dir = published.dir.clone();
                 wordcraft_plugin::install::clear_pending_consent(&dir)?;
                 let loaded = load_from(s, &dir).map_err(|e| e.to_string());
-                if loaded.is_err() {
-                    if wordcraft_plugin::install::settle_update(&dir, false, token.as_deref()) {
-                        let _ = load_from(s, &dir);
-                    }
+                if loaded.is_err() && published.settle(false) {
+                    let _ = load_from(s, &dir);
                 }
+                drop(published);
                 loaded?;
                 Ok(json!({"id": m.id, "name": got.name, "version": got.version, "release": fetched.release}))
             })();

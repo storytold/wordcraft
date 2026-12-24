@@ -297,11 +297,21 @@ pub struct Published {
     _swap: std::fs::File,
 }
 
+impl Published {
+    /// Settles this publication while its root swap lock remains held.
+    pub fn settle(&self, loaded: bool) -> bool {
+        settle_update_inner(&self.dir, loaded, Some(&self.token), true)
+    }
+}
+
 /// Publishes a staged candidate and keeps the root swap lock until the returned guard drops.
 pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
     let (manifest, _) = crate::read_manifest(staging)?;
     let root = staging.parent().ok_or_else(|| format!("{}: no parent folder", staging.display()))?;
     let _swap = swap_lock(root).ok_or_else(|| format!("{}: another install is being published", root.display()))?;
+    // Resolve any deferred rollback for this add-in before choosing its predecessor, so a
+    // second approved update cannot inherit a failed intermediate version as its backup.
+    recover_settlements_for(root, Some(&manifest.id));
     let target = root.join(&manifest.id);
     let mut backup_num = u64::from(std::process::id());
     let old = loop {
@@ -464,6 +474,12 @@ pub fn update_backup_exists(dir: &Path) -> bool {
 /// successor publication is never discarded or overwritten. Records success/failure markers so a
 /// busy root lock defers cleanup/rollback to discovery instead of losing the obligation.
 pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
+    let (Some(root), Some(_)) = (dir.parent(), dir.file_name()) else { return false };
+    let have_lock = swap_lock_wait(root, std::time::Duration::from_secs(2)).is_some();
+    settle_update_inner(dir, loaded, token, have_lock)
+}
+
+fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock: bool) -> bool {
     let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
     let Some((current, backup)) = read_publication(dir) else { return false };
     if token != Some(current.as_str()) {
@@ -476,7 +492,7 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
     if loaded {
         // Record the successful startup independently of backup cleanup.
         let _ = std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy()));
-        if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
+        if have_lock {
             if still_current() {
                 if old.exists() {
                     let _ = std::fs::remove_dir_all(&old);
@@ -506,12 +522,10 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
     }
     if settled.exists() {
         // Startup already succeeded; never roll a later failure back over it, only retry cleanup.
-        if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
-            if still_current() {
-                let _ = std::fs::remove_dir_all(&old);
-                if !old.exists() {
-                    let _ = std::fs::remove_file(&settled);
-                }
+        if have_lock && still_current() {
+            let _ = std::fs::remove_dir_all(&old);
+            if !old.exists() {
+                let _ = std::fs::remove_file(&settled);
             }
         }
         return false;
@@ -519,7 +533,7 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
     if !old.exists() {
         return false;
     }
-    if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
+    if have_lock {
         if !still_current() {
             return false;
         }
@@ -686,9 +700,17 @@ impl Fetched {
 
     /// Unpacks it into `root/<id>/` (replacing an earlier install) and records where it came from.
     pub fn unpack(&self, root: &Path) -> Result<PathBuf, String> {
+        match self.unpack_locked(root) {
+            Ok(published) => Ok(published.dir),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Unpacks and publishes it while keeping the root swap lock held until the guard drops.
+    pub fn unpack_locked(&self, root: &Path) -> Result<Published, String> {
         let staging = self.stage(root)?;
-        match publish_staged(&staging) {
-            Ok(dir) => Ok(dir),
+        match publish_staged_locked(&staging) {
+            Ok(published) => Ok(published),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&staging);
                 Err(e)
