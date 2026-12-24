@@ -130,8 +130,8 @@ pub const MAX_CELLS: usize = 4_000_000;
 /// Most bytes of cell text a recipient list keeps. The table path keeps the same budget.
 pub const MAX_TEXT_BYTES: usize = 64 << 20;
 
-/// The limits a recipient list keeps.
-pub const RECIPIENT_LIMITS: CsvLimits = CsvLimits { fields: MAX_FIELDS, cells: MAX_CELLS, text: MAX_TEXT_BYTES };
+/// The limits a recipient list's CSV is read within: the list's own, and a header row besides its cells.
+pub const RECIPIENT_LIMITS: CsvLimits = CsvLimits { fields: MAX_FIELDS, cells: MAX_CELLS + MAX_FIELDS, text: MAX_TEXT_BYTES };
 
 /// Refuses a list over the limits before its records are padded to its fields: 100,000 records of one value under 1,000
 /// field names would become 100 million cells. Refused, not cut: a merge must not leave recipients out without a word.

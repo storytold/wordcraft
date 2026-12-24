@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use craft_sheet::{CellRef, Value};
 
 pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xls", "ods"];
+/// Most rows of a sheet under its header row.
 pub const MAX_ROWS: usize = 100_000;
 pub const MAX_COLS: usize = 1_000;
 pub const MAX_CELL_CHARS: usize = 32_767;
@@ -66,7 +67,7 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         let names: Vec<String> = read.workbook.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let sheet = &read.workbook.sheets[i];
-        return Ok((names, cells_to_rows(&sheet.cells, |c| format_value(&c.value))));
+        return Ok((names, cells_to_rows(&sheet.cells, |c| format_value(&c.value))?));
     }
     if let Ok(mut pkg) = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default())
         && let Ok(wb) = pkg.workbook()
@@ -74,28 +75,21 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         let names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let strings = pkg.shared_strings().map_err(|e| e.to_string())?;
-        let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
+        let mut grid = Grid::default();
         pkg.sheet(&wb.sheets[i], |row| {
-            if (row.index as usize) < MAX_ROWS {
-                for cell in &row.cells {
-                    if (cell.at.col as usize) < MAX_COLS {
-                        let s = format_value(&cell.value.resolve(&strings, wb.date_1904));
-                        if !s.is_empty() {
-                            grid.insert((cell.at.row, cell.at.col), s);
-                        }
-                    }
-                }
+            for cell in &row.cells {
+                grid.put(cell.at.row, cell.at.col, || format_value(&cell.value.resolve(&strings, wb.date_1904)));
             }
             Ok(())
         })
         .map_err(|e| e.to_string())?;
-        return Ok((names, grid_to_rows(&grid)));
+        return Ok((names, grid.into_rows()?));
     }
     if let Ok(book) = craft_ods::read(bytes, &craft_ods::Options::default()) {
         let names: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let sheet = &book.sheets[i];
-        let rows = cells_to_rows(&sheet.cells, ods_value);
+        let rows = cells_to_rows(&sheet.cells, ods_value)?;
         return Ok((names, rows));
     }
     Err("not an Excel or OpenDocument spreadsheet".into())
@@ -351,17 +345,43 @@ fn iso_time(v: &str) -> Option<String> {
     })
 }
 
-fn cells_to_rows<C>(cells: &BTreeMap<CellRef, C>, fmt: impl Fn(&C) -> String) -> Vec<Vec<String>> {
-    let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
-    for (r, c) in cells {
-        if (r.row as usize) < MAX_ROWS && (r.col as usize) < MAX_COLS {
-            let s = fmt(c);
-            if !s.is_empty() {
-                grid.insert((r.row, r.col), s);
-            }
+/// The filled cells of a sheet, and the first limit one of them is past. Such a sheet is refused, not cut: a list must not
+/// lose records or fields without a word.
+#[derive(Default)]
+struct Grid {
+    cells: BTreeMap<(u32, u32), String>,
+    over: Option<String>,
+}
+
+impl Grid {
+    fn put(&mut self, row: u32, col: u32, text: impl FnOnce() -> String) {
+        if self.over.is_some() {
+            return;
+        }
+        let text = text();
+        if text.is_empty() {
+            return;
+        }
+        if row as usize > MAX_ROWS {
+            self.over = Some(format!("the sheet can't have more than {MAX_ROWS} rows under its header row"));
+        } else if col as usize >= MAX_COLS {
+            self.over = Some(format!("the sheet can't have more than {MAX_COLS} columns"));
+        } else {
+            self.cells.insert((row, col), text);
         }
     }
-    grid_to_rows(&grid)
+
+    fn into_rows(self) -> Result<Vec<Vec<String>>, String> {
+        self.over.map_or_else(|| Ok(grid_to_rows(&self.cells)), Err)
+    }
+}
+
+fn cells_to_rows<C>(cells: &BTreeMap<CellRef, C>, fmt: impl Fn(&C) -> String) -> Result<Vec<Vec<String>>, String> {
+    let mut grid = Grid::default();
+    for (r, c) in cells {
+        grid.put(r.row, r.col, || fmt(c));
+    }
+    grid.into_rows()
 }
 
 fn grid_to_rows(grid: &BTreeMap<(u32, u32), String>) -> Vec<Vec<String>> {
@@ -385,6 +405,22 @@ fn grid_to_rows(grid: &BTreeMap<(u32, u32), String>) -> Vec<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sheet past the limits is refused; its empty cells don't count, and the last row and column allowed do.
+    #[test]
+    fn a_sheet_over_the_limits_is_refused_not_cut() {
+        let rows = |cells: &[(u32, u32, &str)]| {
+            let mut grid = Grid::default();
+            for (row, col, text) in cells {
+                grid.put(*row, *col, || (*text).to_string());
+            }
+            grid.into_rows()
+        };
+        assert_eq!(rows(&[(0, 0, "Name"), (100_000, 0, "Last"), (100_001, 0, "")]).unwrap(), [["Name"], ["Last"]]);
+        assert_eq!(rows(&[(0, 999, "Last")]).unwrap()[0].len(), 1000);
+        assert!(rows(&[(0, 0, "Name"), (100_001, 0, "Lost")]).unwrap_err().contains("100000 rows"));
+        assert!(rows(&[(0, 0, "Name"), (0, 1000, "Lost")]).unwrap_err().contains("1000 columns"));
+    }
 
     /// An `.ods` package whose body is `tables` (`table:table` elements).
     fn spreadsheet(tables: &str) -> Result<Vec<u8>, craft_odf::Error> {
