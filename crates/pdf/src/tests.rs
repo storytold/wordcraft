@@ -4987,7 +4987,7 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
     // a tall last row on page 2.
     use wordcraft_doc::props::{HeightRule, RowProps};
     use wordcraft_doc::{Row, Table};
-    let with_header = |head: Cell, body: [Vec<Cell>; 2]| {
+    let with_header = |head: Cell, body: [Vec<Cell>; 2], last: f32| {
         let mut d = two_page_table([vec![Cell::with_text("Head")], vec![Cell::with_text("Page two")]], true);
         if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
             let row = |cells, props| Row { cells, props, ..Default::default() };
@@ -4999,7 +4999,7 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
                 row(two, RowProps::default()),
                 row(
                     vec![Cell::with_text("Page two"), Cell::with_text("Three")],
-                    RowProps { height: Some(600.0), height_rule: HeightRule::Exact, ..Default::default() },
+                    RowProps { height: Some(last), height_rule: HeightRule::Exact, ..Default::default() },
                 ),
             ];
         }
@@ -5007,14 +5007,15 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
         assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 2, "the last row goes to page 2");
         String::from_utf8_lossy(&bytes).matches("/RowSpan").count()
     };
-    let spans = with_header(Cell::with_text("Head"), one_merge());
+    let spans = with_header(Cell::with_text("Head"), one_merge(), 600.0);
     assert!(spans > 0, "a repeated header row doesn't cut a merge wholly on page 1");
     // A table in the header row is drawn whole on each page: each copy keeps its own span.
     let mut head = Cell::with_text("");
     let inner = Table { grid: vec![80.0, 80.0], rows: one_merge().map(|cells| Row { cells, ..Default::default() }).to_vec(), ..Default::default() };
     head.blocks.insert(0, Arc::new(Block::Table(inner)));
     let plain = [vec![Cell::with_text("One"), Cell::with_text("1")], vec![Cell::with_text("Two"), Cell::with_text("2")]];
-    assert!(with_header(head, plain) > 1, "each copy of a table in a repeated header row keeps its span");
+    // The last row leaves this taller header row its place on page 2.
+    assert!(with_header(head, plain, 560.0) > 1, "each copy of a table in a repeated header row keeps its span");
     // A middle row long enough to run over three pages: the first part holds it and the row above,
     // and no part holds all three merged rows.
     let mut long = Cell::with_text("");
@@ -5034,6 +5035,226 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
     let raw = String::from_utf8_lossy(&bytes);
     assert_eq!(raw.matches("/RowSpan").count(), 1, "the first part keeps its span over the row that breaks");
     assert!(raw.contains("/RowSpan 2"), "a span doesn't reach past its part's rows");
+}
+
+/// A header row taller than a page breaks across it: what goes on is the rest of the row, not a
+/// repeat of it, so a merge starting in it doesn't span out of its part.
+#[test]
+fn a_header_row_breaking_across_pages_is_not_tagged_as_a_repeated_one() {
+    use wordcraft_doc::props::{RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row, Table};
+
+    let long = |what: &str| {
+        let mut c = Cell::with_text("");
+        c.blocks = (0..70).map(|i| para_block(Paragraph::with_text(&format!("{what}{i}"), CharProps::default()))).collect();
+        c
+    };
+    let head = |cells| Row { props: RowProps { header: true, ..Default::default() }, cells, ..Default::default() };
+    let mut merged = Cell::with_text("Merged");
+    merged.props.vmerge = VMerge::Restart;
+    let mut below = Cell::with_text("");
+    below.props.vmerge = VMerge::Continue;
+    let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    let rows = vec![
+        head(vec![merged, long("Head")]),
+        head(vec![below, Cell::with_text("Second")]),
+        Row { cells: vec![Cell::with_text("One"), Cell::with_text("Two")], ..Default::default() },
+    ];
+    d.body = vec![Arc::new(Block::Table(Table { grid: vec![200.0, 200.0], rows, ..Default::default() }))];
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pages = hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len();
+    assert!(pages >= 2, "the header row breaks");
+    let raw = String::from_utf8_lossy(&bytes);
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    // The first row's two cells on each page, and the second row's.
+    assert_eq!(count("TD"), 2, "only the body row");
+    assert!(count("TH") > 2 * pages, "each part of the header row keeps its cells: {}", count("TH"));
+    assert_eq!(raw.matches("/RowSpan").count(), 1, "the merge spans the second row on the last page only");
+}
+
+/// The table elements of a tagged export: `Table[TR[TH(rowspan) …] …]` for each part of a table,
+/// in reading order, nested tables in their cells.
+fn table_tags(d: &Document) -> Vec<String> {
+    use hayro_syntax::object::{Dict, Name, Object};
+    fn walk(d: &Dict<'_>, out: &mut Vec<String>) {
+        let role = d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default();
+        let mut inner = Vec::new();
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().for_each(|k| walk(&k, &mut inner)),
+            Some(Object::Dict(k)) => walk(&k, &mut inner),
+            _ => {}
+        }
+        if !matches!(role.as_str(), "Table" | "TR" | "TH" | "TD") {
+            out.extend(inner);
+            return;
+        }
+        let span = |a: Object<'_>| if let Object::Dict(a) = a { a.get::<i32>(b"RowSpan") } else { None };
+        let span = match d.get::<Object>(b"A") {
+            Some(Object::Array(a)) => a.iter::<Object>().find_map(span),
+            Some(a) => span(a),
+            None => None,
+        };
+        let span = span.map(|n| format!("({n})")).unwrap_or_default();
+        let inner = if inner.is_empty() { String::new() } else { format!("[{}]", inner.join(" ")) };
+        out.push(format!("{role}{span}{inner}"));
+    }
+    let bytes = export(d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let mut out = Vec::new();
+    walk(&root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot"), &mut out);
+    out
+}
+
+/// Header rows that stay alone on a page before Word 2013 layout, or some of them, and repeat on
+/// the next: the copies there are told from header rows that go on, though the part before
+/// ends with a header row in both.
+#[test]
+fn header_rows_alone_on_a_page_repeat_or_go_on_in_the_next_parts() {
+    use wordcraft_doc::props::{HeightRule, RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row};
+
+    let merged = |vmerge, text| {
+        let mut c = Cell::with_text(text);
+        c.props.vmerge = vmerge;
+        c
+    };
+    let high = |height: f32, header, cells| Row {
+        props: RowProps { height: Some(height), height_rule: HeightRule::Exact, header, ..Default::default() },
+        cells,
+        ..Default::default()
+    };
+    let one = |h, header| high(h, header, vec![Cell::with_text("a"), Cell::with_text("b")]);
+    let tags = |rows: Vec<Row>| {
+        let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+        d.settings.compat_mode = Some(14);
+        d.body = vec![Arc::new(Block::Table(Table { grid: vec![200.0, 200.0], rows, ..Default::default() }))];
+        table_tags(&d)
+    };
+    // A header row alone, then repeated above each of two rows.
+    assert_eq!(
+        tags(vec![one(600.0, true), one(60.0, false), one(60.0, false)]),
+        ["Table[TR[TH TH]]", "Table[TR[TH TH] TR[TD TD]]", "Table[TR[TH TH] TR[TD TD]]"]
+    );
+    // It holds a table with a merge: every copy keeps its span.
+    let mut holder = Cell::with_text("");
+    let rows = [vec![merged(VMerge::Restart, "m"), Cell::with_text("1")], vec![merged(VMerge::Continue, ""), Cell::with_text("2")]];
+    let rows = rows.map(|cells| Row { cells, ..Default::default() }).to_vec();
+    holder.blocks.insert(0, Arc::new(Block::Table(Table { grid: vec![80.0, 80.0], rows, ..Default::default() })));
+    let inner = "Table[TR[TD(2) TD] TR[TD]]";
+    let head = high(600.0, true, vec![holder, Cell::with_text("b")]);
+    let (first, later) = (format!("Table[TR[TH[{inner}] TH]]"), format!("Table[TR[TH[{inner}] TH] TR[TD TD]]"));
+    assert_eq!(tags(vec![head, one(60.0, false), one(60.0, false)]), [first.as_str(), &later, &later]);
+    // Two header rows with a merge down them, both alone.
+    let head = |h| {
+        let restart = high(h, true, vec![merged(VMerge::Restart, "m"), Cell::with_text("1")]);
+        [restart, high(h, true, vec![merged(VMerge::Continue, ""), Cell::with_text("2")])]
+    };
+    let both = "TR[TH(2) TH] TR[TH]";
+    let rows: Vec<Row> = head(300.0).into_iter().chain([one(60.0, false), one(60.0, false)]).collect();
+    assert_eq!(tags(rows), [format!("Table[{both}]"), format!("Table[{both} TR[TD TD]]"), format!("Table[{both} TR[TD TD]]")]);
+    // The second goes on to the next page by itself, with the rows below: no span out of either part.
+    let rows: Vec<Row> = head(340.0).into_iter().chain([one(60.0, false)]).collect();
+    assert_eq!(tags(rows), ["Table[TR[TH TH]]", "Table[TR[TH TH] TR[TD TD]]"]);
+    // Three header rows: one alone, the others with a merge down them on the next page.
+    let rows: Vec<Row> = std::iter::once(one(640.0, true)).chain(head(200.0)).chain([one(60.0, false)]).collect();
+    assert_eq!(tags(rows), ["Table[TR[TH TH]]".to_string(), format!("Table[{both} TR[TD TD]]")]);
+    // Repeated copies above a body merge that is wholly on their page.
+    let rows = vec![
+        one(600.0, true),
+        high(20.0, false, vec![merged(VMerge::Restart, "m"), Cell::with_text("1")]),
+        high(20.0, false, vec![merged(VMerge::Continue, ""), Cell::with_text("2")]),
+        one(60.0, false),
+    ];
+    let got = tags(rows);
+    assert_eq!(got, ["Table[TR[TH TH] TR[TD(2) TD] TR[TD]]", "Table[TR[TH TH] TR[TD TD]]"]);
+}
+
+/// Only the first page's footer holds a link, so the parts of the next pages are read as one: it
+/// holds the second header row, which goes on there alone from the page before, and on the page
+/// after the copies of both. The second is not taken for a copy: the first part ends above it,
+/// so the merge down the two header rows doesn't span out of that part.
+#[test]
+fn a_header_row_going_on_is_told_from_the_copies_read_in_the_same_part() {
+    use wordcraft_doc::props::{HeightRule, LineSpacing, RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row};
+
+    let merged = |vmerge, text| {
+        let mut c = Cell::with_text(text);
+        c.props.vmerge = vmerge;
+        c
+    };
+    let high = |height: f32, header, cells| Row {
+        props: RowProps { height: Some(height), height_rule: HeightRule::Exact, header, ..Default::default() },
+        cells,
+        ..Default::default()
+    };
+    let one = |h| high(h, false, vec![Cell::with_text("a"), Cell::with_text("b")]);
+    let mut d = Document::new();
+    d.settings.compat_mode = Some(14);
+    let link = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let footer = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", link))]);
+    d.last_section.title_page = true;
+    d.last_section.footers.first = Some(footer);
+    let mut before = Paragraph::with_text("Before", CharProps::default());
+    before.props.line_spacing = Some(LineSpacing::Exactly(300.0));
+    before.props.space_before = Some(0.0);
+    before.props.space_after = Some(0.0);
+    let rows = vec![
+        high(200.0, true, vec![merged(VMerge::Restart, "m"), Cell::with_text("1")]),
+        high(200.0, true, vec![merged(VMerge::Continue, ""), Cell::with_text("2")]),
+        one(400.0),
+        one(200.0),
+    ];
+    let table = Table { grid: vec![200.0, 200.0], rows, ..Default::default() };
+    d.body = vec![para_block(before), Arc::new(Block::Table(table))];
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(hayro_syntax::Pdf::new(bytes).unwrap().pages().len(), 3, "the first header row alone on page 1, both repeat on page 3");
+    assert_eq!(table_tags(&d), ["Table[TR[TH TH]]", "Table[TR[TH(2) TH] TR[TH] TR[TD TD] TR[TD TD]]"]);
+}
+
+/// A header row holding a table with a merge down its two rows: a tall first-page footer leaves
+/// page 1 room for the first of them only, so the header row breaks there and goes on on page 2;
+/// it repeats on page 3. Only page 1's footer holds a link, so pages 2 and 3 are read as one part,
+/// which holds the header row going on and its copy. The nested table's part on page 1 doesn't
+/// span into its part on page 2.
+#[test]
+fn a_table_in_a_header_row_going_on_keeps_its_parts_where_copies_are_read_in_the_same_part() {
+    use wordcraft_doc::props::{HeightRule, RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row};
+
+    let merged = |vmerge, text| {
+        let mut c = Cell::with_text(text);
+        c.props.vmerge = vmerge;
+        c
+    };
+    let high = |height: f32, header, cells| Row {
+        props: RowProps { height: Some(height), height_rule: HeightRule::Exact, header, ..Default::default() },
+        cells,
+        ..Default::default()
+    };
+    let mut d = Document::new();
+    let link = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let mut footer = vec![para_block(Paragraph::with_text("Footer site", link))];
+    footer.extend((0..14).map(|i| para_block(Paragraph::with_text(&format!("Footer {i}"), CharProps::default()))));
+    let footer = d.add_part(wordcraft_doc::PartKind::Footer, footer);
+    d.last_section.title_page = true;
+    d.last_section.footers.first = Some(footer);
+    let nested = vec![
+        high(300.0, false, vec![merged(VMerge::Restart, "m"), Cell::with_text("1")]),
+        high(300.0, false, vec![merged(VMerge::Continue, ""), Cell::with_text("2")]),
+    ];
+    let mut holder = Cell::with_text("");
+    holder.blocks.insert(0, Arc::new(Block::Table(Table { grid: vec![80.0, 80.0], rows: nested, ..Default::default() })));
+    let head = Row { props: RowProps { header: true, ..Default::default() }, cells: vec![holder, Cell::with_text("b")], ..Default::default() };
+    let one = |h| high(h, false, vec![Cell::with_text("a"), Cell::with_text("b")]);
+    let table = Table { grid: vec![200.0, 200.0], rows: vec![head, one(320.0), one(15.0)], ..Default::default() };
+    d.body = vec![Arc::new(Block::Table(table))];
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(hayro_syntax::Pdf::new(bytes).unwrap().pages().len(), 3, "the header row breaks on page 1 and repeats on page 3");
+    // Page 1's part of the nested table ends at its first row: no span into page 2. The part read
+    // for pages 2 and 3 holds its second row and the copy of both.
+    assert_eq!(table_tags(&d), ["Table[TR[TH[Table[TR[TD TD]]] TH]]", "Table[TR[TH[Table[TR[TD(2) TD] TR[TD]]] TH] TR[TD TD] TR[TD TD]]"]);
 }
 
 /// When a row breaks across pages and header or footer links split the table into parts, the

@@ -519,13 +519,12 @@ impl PageBuilder<'_> {
     /// last: there, below its body top (`body_top`) and above its footer and the notes carried
     /// onto it (#3907 CodeRabbit: a different first page's header or footer doesn't shrink it).
     pub(crate) fn next_room(&self, body_top: f32) -> f32 {
-        if self.col + 1 < self.cols.len() {
-            self.uncapped_bottom() - self.top
-        } else if self.web {
-            f32::MAX / 8.0 - body_top
-        } else {
-            self.body_bottom(body_top) - self.stack_h(&self.carry) - body_top
-        }
+        if self.col + 1 < self.cols.len() { self.uncapped_bottom() - self.top } else { self.page_room(body_top) }
+    }
+    /// The room for text on the next page, also from a column that isn't the last: see
+    /// [`Self::next_room`].
+    pub(crate) fn page_room(&self, body_top: f32) -> f32 {
+        if self.web { f32::MAX / 8.0 - body_top } else { self.body_bottom(body_top) - self.stack_h(&self.carry) - body_top }
     }
     /// The bottom of the columns without balancing: above the footnotes.
     pub(crate) fn uncapped_bottom(&self) -> f32 {
