@@ -569,14 +569,18 @@ mod tests {
             .iter()
             .map(|(files, text, want)| {
                 let mut a = app_holding(&[Flavor::new(TEXT, text.as_bytes().to_vec()), uri_list(files)]);
+                a.status("earlier message");
                 let r = a.run("edit.paste", json!({}));
                 let body = a.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
-                (r.is_ok(), pictures(&mut a), body.contains(text.lines().last().unwrap().trim()), *want, *text)
+                let status = a.status.as_ref().map(|s| s.text.clone());
+                (r.is_ok(), pictures(&mut a), body.contains(text.lines().last().unwrap().trim()), status, *want, *text)
             })
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
-        for (ok, inserted, as_text, want, text) in results {
+        for (ok, inserted, as_text, status, want, text) in results {
             assert_eq!((ok, inserted, as_text), (true, want, want == 0), "{text:?}");
+            // The error of a picture that wouldn't go in doesn't stay beside the pasted names.
+            assert_eq!(status.as_deref(), Some("earlier message"), "{text:?}");
         }
     }
 

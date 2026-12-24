@@ -176,6 +176,9 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         if ordinary && app.session.math.is_none() {
             let paths = paste_picture::names_picture_files(&text);
             let before = app.session.undo_mark();
+            // The status bar as it was: a picture that can't go in reports its error there, and
+            // that must not stay beside the text pasted in its place.
+            let prior_status = app.status.take();
             let pictures = if paths {
                 paste_picture::paste(app, true)
             } else {
@@ -188,8 +191,12 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
             if let Some(r) = pictures
                 && (paths || r.is_ok() || app.session.undo_mark() != before)
             {
+                if app.status.is_none() {
+                    app.status = prior_status;
+                }
                 return PasteFill::Handled(r);
             }
+            app.status = prior_status;
         }
         o.insert("text".into(), Value::String(text));
     }
