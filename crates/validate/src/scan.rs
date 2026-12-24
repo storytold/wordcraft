@@ -6861,8 +6861,14 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
             break;
         }
         let offset = reader.buffer_position() as usize;
-        let Ok(event) = reader.read_event_into(&mut buf) else {
-            return None;
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(event) => event,
+            // The per-element declaration cap is our reader's limit, not a property of the document.
+            Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(_))) => {
+                state.ns_budget_exhausted = true;
+                break;
+            }
+            Err(_) => return None,
         };
         if matches!(event, Event::Eof) {
             return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, state.loss(capped)));

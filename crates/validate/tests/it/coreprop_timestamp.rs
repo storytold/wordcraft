@@ -2653,3 +2653,67 @@ fn coreprop_timestamp_crlf_straddling_capture_cap_follows_normalized_stream() {
         assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
     }
 }
+
+#[test]
+fn coreprop_timestamp_ns_decl_cap_retains_completed_prefix() {
+    let mut flood_decls = String::with_capacity(257 * 30);
+    for i in 0..257 {
+        let _ = write!(flood_decls, r#" xmlns:f{i}="urn:wordcraft:f{i}""#);
+    }
+
+    // Completed prefix (canonical created + modified with nested child) followed by an element
+    // exceeding the reader's 256-declaration per-element cap: grade the completed prefix and
+    // report namespace-budget loss rather than misreporting the part as malformed.
+    let completed_prefix_body = format!(
+        concat!(
+            r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:modified>"#,
+            r#"<probe:flood{flood_decls}/>"#,
+        ),
+        flood_decls = flood_decls,
+    );
+    let report = validate(&doc_with_core_xml(&core_xml_with_elements(None, &completed_prefix_body)));
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{f:?}");
+    assert!(f.message.starts_with("coreprops/dcterms-modified/nested-child:"), "{:?}", f.message);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("docProps/core.xml") && n.contains("exceeded the XML namespace budget")),
+        "expected namespace-budget coverage note for docProps/core.xml, got {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("docProps/core.xml") && n.contains("does not parse; COREPROP-TIMESTAMP was not checked")),
+        "must not report docProps/core.xml as malformed when stopped on reader namespace cap: {:?}",
+        report.coverage_notes
+    );
+    assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
+
+    // When the declaration cap is hit while a timestamp element is still open, only timestamps
+    // completed before that element are graded; the unclosed element is omitted from the prefix.
+    let open_ts_body = format!(
+        concat!(
+            r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/><probe:flood{flood_decls}/></dcterms:modified>"#,
+        ),
+        flood_decls = flood_decls,
+    );
+    let open_report = validate(&doc_with_core_xml(&core_xml_with_elements(None, &open_ts_body)));
+    assert_eq!(open_report.verdict, Verdict::Incomplete, "open timestamp at cap: {open_report:?}");
+    assert!(open_report.findings.is_empty(), "open timestamp and flood must not emit findings: {:?}", open_report.findings);
+    assert!(
+        open_report.coverage_notes.iter().any(|n| n.contains("docProps/core.xml") && n.contains("exceeded the XML namespace budget")),
+        "open timestamp at cap: expected namespace-budget note, got {:?}",
+        open_report.coverage_notes
+    );
+    assert!(
+        !open_report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("docProps/core.xml") && n.contains("does not parse; COREPROP-TIMESTAMP was not checked")),
+        "open timestamp at cap: must not report malformed: {:?}",
+        open_report.coverage_notes
+    );
+    assert!(!open_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "open timestamp at cap: {open_report:?}");
+}
