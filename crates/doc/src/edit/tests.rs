@@ -37,6 +37,35 @@ fn split_and_join() {
     assert_eq!(d.plain_text(StoryRef::Body), "Hello world");
 }
 
+/// Pictures inside groups nested past the box depth limit are copied and remapped like any other:
+/// pasted into a document that uses their key for other bytes, or for none, each shows its own.
+#[test]
+fn copy_paste_keeps_pictures_in_deeply_nested_groups() {
+    let image = serde_json::json!({"type": "image", "media": "image1.png", "w": 10.0, "h": 10.0});
+    let mut obj: InlineObject = serde_json::from_value(image).unwrap();
+    for _ in 0..MAX_BOX_DEPTH + 4 {
+        let children = vec![crate::para::GroupChild { x: 0.0, y: 0.0, obj }];
+        obj = InlineObject::Group { w: 10.0, h: 10.0, ch_w: 10.0, ch_h: 10.0, float: Default::default(), children, canvas: None };
+    }
+    let mut src = doc(&[""]);
+    src.media.insert("image1.png".into(), Arc::new(vec![2; 3]));
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, obj, &CharProps::default()).unwrap();
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, src.para(StoryRef::Body, &Path::top(0)).unwrap().len()));
+    for taken in [true, false] {
+        let mut d = doc(&[""]);
+        if taken {
+            d.media.insert("image1.png".into(), Arc::new(vec![1; 3]));
+        }
+        d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+        let mut o = &d.para(StoryRef::Body, &Path::top(0)).unwrap().objects[0];
+        while let InlineObject::Group { children, .. } = o {
+            o = &children[0].obj;
+        }
+        let InlineObject::Image { media, .. } = o else { panic!("the picture came through") };
+        assert_eq!(d.media.get(media), src.media.get("image1.png"), "destination key taken: {taken}");
+    }
+}
+
 #[test]
 fn delete_range_with_bad_end_leaves_document_unchanged() {
     let mut d = doc(&["one", "two", "three"]);
