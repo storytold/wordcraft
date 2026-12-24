@@ -66,7 +66,7 @@ pub fn export(doc: &Document) -> Result<String, String> {
         let prefix = format!("WCMERMAIDEXPORT{attempt}TOKEN");
         let mut stamped = doc.clone();
         let mut replacements = Vec::new();
-        stamp_diagram_images(&mut stamped.body, &sources, &prefix, &mut replacements);
+        stamp_diagram_images(&mut stamped.body, &sources, &prefix, &mut replacements)?;
         if replacements.is_empty() {
             return Ok(craft_markdown::export(&to_shared(&stamped)?));
         }
@@ -90,7 +90,12 @@ fn diagram_media_sources(doc: &Document) -> HashMap<String, String> {
     sources
 }
 
-fn stamp_diagram_images(blocks: &mut [Arc<Block>], sources: &HashMap<String, String>, prefix: &str, out: &mut Vec<(String, String)>) {
+fn stamp_diagram_images(
+    blocks: &mut [Arc<Block>],
+    sources: &HashMap<String, String>,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
     for slot in blocks {
         let needs_stamp = match slot.as_ref() {
             Block::Para(p) => para_has_diagram(p, sources),
@@ -109,15 +114,15 @@ fn stamp_diagram_images(blocks: &mut [Arc<Block>], sources: &HashMap<String, Str
                     out.push((token, source.clone()));
                 }
             }
-            Block::Table(t) => {
-                for row in &mut t.rows {
-                    for cell in &mut row.cells {
-                        stamp_diagram_images(&mut cell.blocks, sources, prefix, out);
-                    }
-                }
+            Block::Table(_) => {
+                return Err(
+                    "the Markdown cannot be written: a Mermaid diagram inside a table has no Markdown representation; move it out of the table"
+                        .into(),
+                );
             }
         }
     }
+    Ok(())
 }
 
 fn blocks_have_diagram(blocks: &[Arc<Block>], sources: &HashMap<String, String>) -> bool {

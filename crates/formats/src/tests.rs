@@ -435,6 +435,20 @@ fn mermaid_markdown_export_errors_when_every_token_collides() {
     assert!(error.contains("collides with document text"), "{error}");
 }
 
+/// A Mermaid picture inside a table cell has no block-level Markdown table representation:
+/// export reports an error instead of emitting a malformed table row.
+#[test]
+fn mermaid_markdown_export_rejects_diagram_inside_table() {
+    let doc = crate::markdown::import("```mermaid\nflowchart TD\n  A --> B\n```\n").unwrap();
+    let picture = doc.body[0].clone();
+    let mut table = Table::new(1, 1, 400.0);
+    table.rows[0].cells[0].blocks = vec![picture];
+    let mut doc = doc;
+    doc.body = vec![Arc::new(Block::Table(table))];
+    let error = crate::markdown::export(&doc).unwrap_err();
+    assert!(error.contains("inside a table"), "{error}");
+}
+
 /// An unrelated PNG that merely carries a `wordcraft:mermaid` text key is not rewritten into a
 /// Mermaid fence, because its pixels do not match the generated diagram fingerprint.
 #[test]
