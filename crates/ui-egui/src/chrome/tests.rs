@@ -266,6 +266,22 @@ fn status_bar_controls_hold_still_across_zoom_levels() {
     }
 }
 
+/// The status bar shows the zoom the page is at, also when the zoom was set outside the bar (the Zoom dialog, View ›
+/// Zoom, a script) and nothing touches the window after it.
+#[test]
+fn the_status_bar_shows_a_zoom_set_outside_it() {
+    use egui::accesskit::Role;
+    let mut h = harness(new_app());
+    h.state_mut().run("view.zoom", json!({"value": 75})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+
+    let page = h.state().canvas.zoom();
+    assert!((page - 0.75).abs() < 1e-3, "the page is at {page}");
+    assert!(h.query_by_role_and_label(Role::Button, "75%").is_some(), "the percentage is not the page's");
+    let slider = h.get_by_role_and_label(Role::Slider, "Zoom").accesskit_node().numeric_value().expect("the slider's value");
+    assert!((slider - page).abs() < 1e-3, "the slider is at {slider}, the page at {page}");
+}
+
 /// The status bar's view buttons are icons, as the old app's (Read Mode, Print Layout, Web Layout in that order),
 /// each named by its view and the current view pressed.
 #[test]
@@ -679,6 +695,9 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
     let host = Host::builder(crate::APP).i18n(crate::i18n::catalogs()).lang(craft::i18n::Lang::EN).jobs(jobs).build();
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default())
         .with_host(Arc::new(host));
+    // A font catalog that is scanned already, for the same reason: at 1200 pt the ribbon has room for its font box,
+    // which would scan the system's fonts on a thread, and the end of that scan asks for a frame at once.
+    a.font_catalog = Some(crate::test_harness::fixed_catalog());
 
     let win1 = a.windows.shown();
     a.new_window();
@@ -1191,6 +1210,27 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
         _ => false,
     });
     assert!(has_14pt_knob, "Zoom slider should paint a {glyph_md} pt thumb (ControlSize::Md) matching 14 pt IconButton icons inside {slider:?}");
+}
+
+/// #11667: clicking the text in the closed field must open the palette. Previously the
+/// text accepted input while the list stayed closed and Enter did nothing.
+#[test]
+fn clicking_command_search_lists_matches_and_runs_the_typed_command() {
+    use crate::test_harness::frames;
+    use egui::accesskit::Role;
+
+    let mut h = integrated_harness(new_app());
+    let field = h.get_by_role_and_label(Role::TextInput, "Search commands and help").rect();
+    click_at(&mut h, field.center(), egui::PointerButton::Primary);
+    assert!(h.query_by_label_contains("Word Count").is_some(), "a click shows suggestions");
+
+    h.event(egui::Event::Text("word count".into()));
+    frames(&mut h, 3);
+    let field = h.get_by_role_and_label(Role::TextInput, "Search commands and help");
+    assert_eq!(field.value().as_deref(), Some("word count"));
+    h.key_press(egui::Key::Enter);
+    frames(&mut h, 5);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("wordCount")), "Enter opens the matching dialog");
 }
 
 /// The title bar's command search keeps its entries and their index between passes: building the index folds every

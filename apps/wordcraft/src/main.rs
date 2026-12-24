@@ -19,11 +19,14 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod gpu_memory;
 mod launch_profile;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod native_menu;
 mod nightly_session;
 mod prefs;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
@@ -60,7 +63,7 @@ struct App {
     native_menu: Option<craft::menu::NativeMenu>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     dialog_windows: Arc<DialogWindows>,
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
     /// queue the OS's requests are read from.
@@ -107,8 +110,11 @@ impl App {
     fn ui_pass(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
         if let Some(frame) = frame {
             embed::before_ui(ui.ctx(), frame);
+            #[cfg(target_os = "linux")]
+            self.app.set_chooser_parents(chooser_parents(frame, &self.dialog_windows));
         }
         self.app.ui(ui);
+        self.app.show_print_properties(ui.ctx());
         self.pump_file_panels(frame);
     }
 
@@ -123,6 +129,27 @@ impl App {
             // during the pump. AppKit keeps the sheet and its parent for the presentation.
             if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
                 self.panels.pump_with(dialogs, window.as_deref());
+            } else {
+                self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(owner) = self.app.file_panel_owner() {
+            let viewport = self.app.window_viewport(owner);
+            let window = viewport.and_then(|viewport| self.dialog_windows.get(viewport));
+            let parent = x11_file_panel_parent(
+                viewport,
+                window.as_deref().filter(|&window| has_x11_file_panel_handle(window)),
+                frame.filter(|&frame| has_x11_file_panel_handle(frame)),
+            );
+            self.app.submit_file_panel(owner);
+            if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
+                match parent {
+                    X11FilePanelParent::Attached(window) => self.panels.pump_with(dialogs, Some(window)),
+                    X11FilePanelParent::Root(frame) => self.panels.pump_with(dialogs, Some(frame)),
+                    X11FilePanelParent::Unparented => self.panels.pump_with(dialogs, None::<&winit::window::Window>),
+                }
             } else {
                 self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
             }
@@ -173,22 +200,84 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum X11FilePanelParent<W, F> {
+    Attached(W),
+    Root(F),
+    Unparented,
+}
+
+#[cfg(target_os = "linux")]
+fn has_x11_file_panel_handle(window: &(impl winit::raw_window_handle::HasWindowHandle + winit::raw_window_handle::HasDisplayHandle)) -> bool {
+    use winit::raw_window_handle::RawWindowHandle;
+
+    window.display_handle().is_ok()
+        && window.window_handle().is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
+}
+
+/// Each window's X11 id as the desktop portal names a parent window (`x11:<hex id>`), so an app
+/// chooser WordCraft asks for opens over the window that asked rather than behind it (#8823).
+/// Wayland windows are left out: the portal needs an exported handle there.
+#[cfg(target_os = "linux")]
+fn chooser_parents(root: &eframe::Frame, windows: &DialogWindows) -> Vec<(egui::ViewportId, String)> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let parent = |window: &dyn HasWindowHandle| match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => Some(format!("x11:{:x}", handle.window)),
+        RawWindowHandle::Xcb(handle) => Some(format!("x11:{:x}", handle.window.get())),
+        _ => None,
+    };
+    let mut parents: Vec<_> = parent(root).map(|p| (egui::ViewportId::ROOT, p)).into_iter().collect();
+    if let Ok(attached) = windows.0.lock() {
+        for (key, window) in attached.iter() {
+            if let Some(p) = window.upgrade().and_then(|w| parent(&*w)) {
+                parents.push((key.viewport_id(), p));
+            }
+        }
+    }
+    parents
+}
+
+#[cfg(target_os = "linux")]
+fn x11_file_panel_parent<W, F>(viewport: Option<egui::ViewportId>, attached: Option<W>, root: Option<F>) -> X11FilePanelParent<W, F> {
+    match (viewport, attached, root) {
+        (Some(_), Some(window), _) => X11FilePanelParent::Attached(window),
+        (Some(egui::ViewportId::ROOT), None, Some(frame)) => X11FilePanelParent::Root(frame),
+        // A missing or detached child must not borrow another document's root window.
+        _ => X11FilePanelParent::Unparented,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_file_panels_use_only_the_requesting_window() {
+    use X11FilePanelParent::{Attached, Root, Unparented};
+    use egui::ViewportId;
+
+    let child = ViewportId::from_hash_of("second document");
+    let root_frame = Some("first document frame");
+    assert_eq!(x11_file_panel_parent(Some(child), Some("second document window"), root_frame), Attached("second document window"));
+    assert_eq!(x11_file_panel_parent(Some(child), None::<&str>, root_frame), Unparented);
+    assert_eq!(x11_file_panel_parent(None, None::<&str>, root_frame), Unparented);
+    assert_eq!(x11_file_panel_parent(Some(ViewportId::ROOT), None::<&str>, root_frame), Root("first document frame"));
+}
+
 /// Files dropped on a document window. eframe hands `raw_input_hook` only the root's and deferred
 /// viewports' input, and document windows are immediate viewports (every one under the windowless
 /// root), so their drops come through this hook. It runs first and takes the batch, so nothing reads
 /// it twice.
 struct ChildWindows {
     drops: IntakeSender,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     dialogs: Arc<DialogWindows>,
 }
 
 /// Native attachment identities prevent a detached window from removing its viewport's replacement.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Default)]
 struct DialogWindows(Mutex<Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>>);
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl DialogWindows {
     fn get(&self, viewport: egui::ViewportId) -> Option<Arc<winit::window::Window>> {
         let windows = self.0.lock().ok()?;
@@ -197,7 +286,7 @@ impl DialogWindows {
 }
 
 impl eframe::ViewportHooks for ChildWindows {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn window_attached(&self, key: eframe::ViewportWindowKey, window: std::sync::Weak<winit::window::Window>) {
         if let Ok(mut windows) = self.dialogs.0.lock() {
             windows.retain(|(attached, _)| attached.viewport_id() != key.viewport_id());
@@ -205,7 +294,7 @@ impl eframe::ViewportHooks for ChildWindows {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn window_detached(&self, key: eframe::ViewportWindowKey) {
         if let Ok(mut windows) = self.dialogs.0.lock() {
             windows.retain(|(attached, _)| *attached != key);
@@ -311,9 +400,18 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     let make_default_app: Option<MakeDefault> = None;
     Services {
         print: Some(spool),
+        #[cfg(any(windows, unix))]
+        print_papers: Some(wordcraft_ui_egui::native_print_papers),
+        #[cfg(windows)]
+        print_properties: Some(Box::new(|job, ctx, viewport| {
+            let owner = WindowHost::of(ctx).native_window_handle(viewport).ok_or("the print window has no native owner")?;
+            craft::print::driver_settings_dialog(job, Some(owner.get())).map_err(|error| error.to_string())
+        })),
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()
     }
 }
@@ -743,8 +841,10 @@ fn main() -> eframe::Result {
     // the GPU that drives the screen (#603, #2652, #5199).
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        gpu_memory::configure_memory_hints(setup);
     }
-    prefs::load_user_fonts();
+    let has_user_font_dir = prefs::load_user_fonts();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
     // The settings open with it: a first run imports the old `ui.json`'s window place into it.
     let mut placement = match settings_dir.as_ref().filter(|_| prefs::enabled()) {
@@ -784,11 +884,11 @@ fn main() -> eframe::Result {
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
     let drops = intake.sender();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let dialog_windows = Arc::new(DialogWindows::default());
     options.viewport_hooks = Some(Arc::new(ChildWindows {
         drops: drops.clone(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         dialogs: dialog_windows.clone(),
     }));
     #[cfg(target_os = "macos")]
@@ -870,7 +970,13 @@ fn main() -> eframe::Result {
             prefs::load_user_dictionary(&mut session, &settings, path);
         }
         let spool = Spool::new(host.jobs_shared().clone());
-        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        let mut app_services = services(spool.clone(), intake, nightly);
+        if has_user_font_dir {
+            let catalog = craft::font_manager::Catalog::global().clone();
+            let ctx = ctx.clone();
+            app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
+        }
+        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
@@ -920,10 +1026,11 @@ fn main() -> eframe::Result {
                 log::warn!("local recovery unavailable: {e}");
             }
         }
-        // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
-        // names WordCraft, the agent link serves them and publishes where, so `wordcraft-cli mcp`
-        // finds the window. `--control` runs its own server for the whole run instead. Allow
-        // Agent Control off (File › Options › Agents) refuses both. A Nightly window serves none.
+        // Agents in the open window: while the person lets them in (File › Options › Agents › Let
+        // AI agents use this window; with the suite's AI-MCP flag, the ArtCraft Launcher's switch),
+        // the agent link serves them and publishes where, so `wordcraft-cli mcp` finds the window.
+        // `--control` runs its own server for the whole run instead. Allow Agent Control off
+        // refuses both. A Nightly window serves none.
         let mut control_server = None;
         if !nightly {
             let settings_dir = wordcraft_control_key::settings_dir();
@@ -932,7 +1039,7 @@ fn main() -> eframe::Result {
             if let Some(dir) = &settings_dir {
                 craft::automation::agents::remove_stale_connection(dir);
             }
-            let allow = settings.lock().get().integrations.allow_agent_control;
+            let allow = settings.lock().get().integrations.agents.allow_agent_control;
             let launched = match control.port {
                 Some(port) if !allow => {
                     complain(format_args!("File › Options › Agents › Allow Agent Control is off: not listening on port {port}"));
@@ -984,12 +1091,14 @@ fn main() -> eframe::Result {
         }
         #[cfg(target_os = "macos")]
         let app = app.with_window_file_panels();
+        #[cfg(target_os = "linux")]
+        let app = if x11 { app.with_window_file_panels() } else { app };
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
             app,
             panels,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             dialog_windows,
             drops,
             settings,
@@ -1211,7 +1320,7 @@ mod smoke {
                     native_menu: None,
                     app,
                     panels,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     dialog_windows: Arc::new(DialogWindows::default()),
                     drops,
                     settings,
