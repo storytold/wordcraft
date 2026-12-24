@@ -2370,10 +2370,11 @@ impl Document {
                 true => self.media.iter().find(|(key, bytes)| *bytes == v && !apart.contains(*key)).map(|(key, _)| key.clone()),
             });
             let key = stored.or_else(|| {
-                // Its own key, or a free one: `add_media` would hand back a copy that is kept apart.
+                // Its own key, or a free one: `add_media` would hand back a copy that is kept apart. A key can be
+                // kept apart and free, when the edit that made it was undone.
                 let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
                 let mut keys = std::iter::once(k.clone()).chain((self.media.len() + 1..).map(|i| format!("image{i}.{ext}")));
-                let key = keys.find(|key| !self.media.contains_key(key))?;
+                let key = keys.find(|key| !self.media.contains_key(key) && !apart.contains(key))?;
                 self.insert_media(key.clone(), v.clone());
                 Some(key)
             });

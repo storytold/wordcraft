@@ -137,12 +137,13 @@ fn adopt_fragment_reuses_media_with_the_same_bytes() {
 
     let (same, other) = (Arc::new(vec![1; 3]), Arc::new(vec![2; 3]));
     // (keys storing the same bytes, is the pasted key taken, keys kept apart, the key to use)
-    let cases: [(&[&str], bool, &[&str], Option<&str>); 5] = [
+    let cases: [(&[&str], bool, &[&str], Option<&str>); 6] = [
         (&["image1.png"], false, &[], Some("image1.png")),
         (&["image1.png"], false, &["image1.png"], Some("image9.png")),
         (&["image1.png", "image2.png"], false, &["image1.png"], Some("image2.png")),
         (&["image1.png"], true, &[], Some("image1.png")),
         (&["image1.png"], true, &["image1.png"], None), // a key of its own
+        (&[], false, &["image9.png"], None),            // the pasted key is free, but kept apart
     ];
     for (stored, taken, apart, expected) in cases {
         let mut d = doc(&["destination"]);
