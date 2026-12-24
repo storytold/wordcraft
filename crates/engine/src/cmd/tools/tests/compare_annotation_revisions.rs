@@ -4759,3 +4759,100 @@ fn compare_same_unmatched_whitespace_does_not_fabricate_format_revision() {
     assert_eq!(rej_lead.props_of_char(0).bold, None, "Reject All must not make unmatched leading tab bold");
     assert_eq!(rej_lead.props_of_char(1).bold, Some(true), "Reject All preserves bold on 's'");
 }
+
+struct UnmatchedWsOffsets {
+    ws_char: &'static str,
+    tracked_letters: std::ops::Range<usize>,
+    tracked_ws: usize,
+    resolved_letters: std::ops::Range<usize>,
+    resolved_ws: usize,
+}
+
+fn assert_single_run_unmatched_ws_case(tag: &str, orig: Paragraph, rev: Paragraph, off: UnmatchedWsOffsets) {
+    let opts = json!({"whiteSpace": false, "formatting": true, "level": "word"});
+    let (_, doc) = compare_ruby_docs(tag, orig, rev, opts);
+    let p = doc.body[0].as_para().unwrap();
+    let acc = resolve_body_para(&doc, "review.acceptAll");
+    let rej = resolve_body_para(&doc, "review.rejectAll");
+    let ws_len = off.ws_char.len();
+    assert_eq!(&p.text[off.tracked_letters.clone()], "same", "{tag}: matched letters in tracked para");
+    assert_eq!(&p.text[off.tracked_ws..off.tracked_ws + ws_len], off.ws_char, "{tag}: unmatched whitespace in tracked para");
+    assert!(p.props_of_char(off.tracked_ws).fmt_change.is_none(), "{tag}: added whitespace must not record fmt_change");
+    for i in off.tracked_letters {
+        assert!(p.props_of_char(i).fmt_change.is_some(), "{tag}: letter at {i} must record real bold -> plain fmt_change");
+    }
+    assert_eq!(&acc.text[off.resolved_ws..off.resolved_ws + ws_len], off.ws_char, "{tag}: Accept All keeps whitespace");
+    assert_eq!(acc.props_of_char(off.resolved_ws).bold, None, "{tag}: Accept All keeps whitespace plain");
+    assert_eq!(&rej.text[off.resolved_ws..off.resolved_ws + ws_len], off.ws_char, "{tag}: Reject All keeps whitespace");
+    assert_eq!(rej.props_of_char(off.resolved_ws).bold, None, "{tag}: Reject All must not bold unmatched whitespace");
+    for i in off.resolved_letters {
+        assert_eq!(acc.props_of_char(i).bold, None, "{tag}: Accept All keeps letter at {i} plain");
+        assert_eq!(rej.props_of_char(i).bold, Some(true), "{tag}: Reject All restores bold on letter at {i}");
+    }
+}
+
+/// #8137 round 2: when BOTH matched tokens in `word_diff`'s `DiffOp::Same` are single-run (empty
+/// span vectors — either with Ruby span tracking enabled on homogeneous runs or without Ruby at
+/// all), an unmatched leading or trailing whitespace edge must still route through alignment so
+/// no format revision is fabricated and no original formatting is borrowed for the added space.
+#[test]
+fn compare_same_single_run_unmatched_whitespace_does_not_fabricate_format_revision() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let ruby_lead_sp = ruby_with_text(" A", "read", false);
+
+    let build_before_ruby = |text: &str, props: &CharProps, suffix: &str| -> Paragraph {
+        let mut p = Paragraph::with_text(text, props.clone());
+        let at = p.len();
+        p.insert_object(at, ruby_lead_sp.clone(), &plain).unwrap();
+        let at = p.len();
+        p.insert_text(at, suffix, &plain).unwrap();
+        p
+    };
+
+    // (a) Ruby with single-run bold `"same"` revised to single-run plain `"same "` (trailing space).
+    assert_single_run_unmatched_ws_case(
+        "same-single-run-ruby-trail-space",
+        build_before_ruby("same", &bold, " old"),
+        build_before_ruby("same ", &plain, " new"),
+        UnmatchedWsOffsets { ws_char: " ", tracked_letters: 0..4, tracked_ws: 4, resolved_letters: 0..4, resolved_ws: 4 },
+    );
+
+    // (b) Ruby with single-run bold `"same"` revised to single-run plain `"\tsame"` (leading tab).
+    assert_single_run_unmatched_ws_case(
+        "same-single-run-ruby-lead-tab",
+        build_before_ruby("same", &bold, " old"),
+        build_before_ruby("\tsame", &plain, " new"),
+        UnmatchedWsOffsets { ws_char: "\t", tracked_letters: 1..5, tracked_ws: 0, resolved_letters: 1..5, resolved_ws: 0 },
+    );
+
+    // (c) No Ruby: plain `"old "` + bold `"same"` revised to plain `"new same "`.
+    let mut orig_c = Paragraph::with_text("old ", plain.clone());
+    let at = orig_c.len();
+    orig_c.insert_text(at, "same", &bold).unwrap();
+    let rev_c = Paragraph::with_text("new same ", plain.clone());
+    assert_single_run_unmatched_ws_case(
+        "same-single-run-no-ruby-trail-space",
+        orig_c.clone(),
+        rev_c,
+        UnmatchedWsOffsets { ws_char: " ", tracked_letters: 8..12, tracked_ws: 12, resolved_letters: 4..8, resolved_ws: 8 },
+    );
+
+    // Plain-text revised side without Ruby: matched letters keep original bold, but the added
+    // trailing space must not borrow bold from the original word.
+    for (tag, fmt_flag) in [("plain-revised-fmt-on", true), ("plain-revised-fmt-off", false)] {
+        let mut orig_doc = Document::new();
+        orig_doc.body = vec![para_block(orig_c.clone())];
+        let mut s = Session::new(orig_doc);
+        s.run("review.compare", &json!({"text": "new same ", "whiteSpace": false, "formatting": fmt_flag, "level": "word"})).unwrap();
+        assert_all_revision_indices_valid(&s.doc);
+        let p = s.doc.body[0].as_para().unwrap();
+        assert_eq!(p.text, "old new same ", "{tag}: tracked text");
+        for off in 8..12 {
+            assert_eq!(p.props_of_char(off).bold, Some(true), "{tag}: matched letter at {off} keeps original bold");
+            assert!(p.props_of_char(off).fmt_change.is_none(), "{tag}: plain revised does not record fmt_change");
+        }
+        assert_eq!(p.props_of_char(12).bold, None, "{tag}: unmatched trailing space must not borrow original bold");
+        assert!(p.props_of_char(12).fmt_change.is_none(), "{tag}: unmatched trailing space must not record fmt_change");
+    }
+}

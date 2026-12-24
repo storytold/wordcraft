@@ -3778,6 +3778,12 @@ fn next_ws_chunk(s: &str, pos: usize, end: usize, ws: bool) -> std::ops::Range<u
     pos..pos + len
 }
 
+/// Whether `text_b` has a leading or trailing whitespace edge where `text_a` has none.
+fn has_unmatched_ws_edge(text_a: &str, text_b: &str) -> bool {
+    (!text_a.starts_with(char::is_whitespace) && text_b.starts_with(char::is_whitespace))
+        || (!text_a.ends_with(char::is_whitespace) && text_b.ends_with(char::is_whitespace))
+}
+
 /// Buffers contiguous revised-token characters that share the same `(ia, ib)` source span pair
 /// (or the same `ib` alone when formatting tracking is disabled on a document revised side, or
 /// when a revised slice has no original plain-text counterpart) so each maximal constant-style
@@ -4035,8 +4041,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
-                if let (Some(tok_a @ Tok::Text(_, _, spans_a)), Some(tok_b @ Tok::Text(_, _, spans_b))) = (ta.get(i), tb.get(j))
-                    && (!spans_a.is_empty() || !spans_b.is_empty())
+                if let (Some(tok_a @ Tok::Text(text_a, _, spans_a)), Some(tok_b @ Tok::Text(text_b, _, spans_b))) = (ta.get(i), tb.get(j))
+                    && (!spans_a.is_empty() || !spans_b.is_empty() || (!ctx.opts.white_space && has_unmatched_ws_edge(text_a, text_b)))
                 {
                     SameTextEmit { doc, ctx, p: &mut p, a_props: &mut a_props, b_props: &mut b_props }.emit_same_text(tok_a, tok_b)?;
                 } else {
