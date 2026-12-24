@@ -362,8 +362,11 @@ pub(crate) struct Package {
     pub directory_truncated: bool,
 }
 
-/// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
-/// package)? A storage of that name does not count. Any open error means "not known to be encrypted". `craft_cfb` bounds its allocations.
+/// Is the input a compound file holding a complete `EncryptedPackage` stream (an encrypted package:
+/// password-protected or rights-managed)? A file cut short can still open as a compound file, but it
+/// is damage. So the stream must be there in full, and so must `EncryptionInfo` when present (a
+/// rights-managed package has none). Any error means "not known to be encrypted". Streams are walked
+/// into a sink, never allocated; `craft_cfb` bounds every chain by the input's length.
 fn is_encrypted_package(bytes: &[u8]) -> bool {
     observation_contract! {
         rules: "-";
@@ -376,10 +379,19 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
         return false;
     };
-    cf.has_stream("EncryptedPackage")
+    // `craft_cfb` opens a file cut inside its directory, without the entries after the cut, which
+    // could include `EncryptionInfo`. Without the partial last sector, such a file no longer opens.
+    let whole_sectors = bytes.len() - bytes.len() % cf.sector_size();
+    let complete = |name: &str| {
+        let stream = cf.find(name).ok().and_then(|id| Some((id, cf.entry(id)?.size)));
+        stream.is_some_and(|(id, size)| cf.copy_stream_range(id, 0, size, std::io::sink()).is_ok())
+    };
+    bytes.get(..whole_sectors).is_some_and(|b| craft_cfb::CompoundFile::open(b).is_ok())
+        && complete("EncryptedPackage")
+        && (!cf.has_stream("EncryptionInfo") || complete("EncryptionInfo"))
 }
 
-/// Report an input that is not a readable zip: a password-protected package is only unexamined
+/// Report an input that is not a readable zip: an encrypted package is only unexamined
 /// (Incomplete), anything else is `PKG-NOT-ZIP`.
 fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     observation_contract! {
@@ -391,7 +403,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
         package_loss: "independent";
     }
     if is_encrypted_package(bytes) {
-        acc.note("the file is password-protected (an encrypted package); its contents were not examined".to_string());
+        acc.note("the file is encrypted (an encrypted package); its contents were not examined".to_string());
         acc.set_incomplete();
         return;
     }
@@ -399,7 +411,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for an encrypted package): every
 /// other problem becomes a finding or a coverage note.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {

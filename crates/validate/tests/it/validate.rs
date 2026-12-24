@@ -176,13 +176,114 @@ fn compound_file(streams: &[&str]) -> Vec<u8> {
     cf.into_inner().into_inner()
 }
 
-/// A password-protected package is a compound file, not damage: the verdict is Incomplete with a note.
+/// An encrypted package is a compound file, not damage: the verdict is Incomplete with a note.
 #[test]
 fn encrypted_package_is_incomplete_not_corrupt() {
     let report = validate_bytes(&compound_file(&["EncryptionInfo", "EncryptedPackage"]));
     assert_eq!(report.verdict, Verdict::Incomplete);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
-    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
+/// A version 3 or 4 compound file holding `streams`, `EncryptedPackage` in regular sectors.
+fn encrypted_file(version: craft_cfb::Version, streams: &[&str]) -> Vec<u8> {
+    let mut w = craft_cfb::Writer::new(version);
+    for &name in streams {
+        let len = if name == "EncryptedPackage" { 8192 } else { 12 };
+        w.stream(craft_cfb::Writer::ROOT, name, vec![7; len]).unwrap();
+    }
+    w.finish()
+}
+
+/// Overwrite the little-endian `u32` at `at`.
+fn put(f: &mut [u8], at: usize, value: u32) {
+    f[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Where the (only) FAT sector of a small compound file holds the entry of `sector`.
+fn fat_at(f: &[u8], ss: usize, sector: u32) -> usize {
+    (u32::from_le_bytes(f[76..80].try_into().unwrap()) as usize + 1) * ss + sector as usize * 4
+}
+
+/// Move the `nth` (0 or 1) directory sector to the end of the file, as some writers lay it out.
+/// Returns where it now starts.
+fn move_directory_sector_last(f: &mut Vec<u8>, ss: usize, nth: usize) -> usize {
+    let read = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+    let pointer = if nth == 0 { 48 } else { fat_at(f, ss, read(f, 48)) };
+    let (old, new) = (read(f, pointer), (f.len() / ss - 1) as u32);
+    let start = f.len();
+    f.extend_from_within((old as usize + 1) * ss..(old as usize + 2) * ss);
+    let next = read(f, fat_at(f, ss, old));
+    for (at, value) in [(fat_at(f, ss, new), next), (fat_at(f, ss, old), craft_cfb::FREESECT), (pointer, new)] {
+        put(f, at, value);
+    }
+    start
+}
+
+/// An intact encrypted package, with or without `EncryptionInfo` (rights-managed), is Incomplete.
+/// Cut short, it still opens as a compound file but is damage: `PKG-NOT-ZIP` (#10723).
+#[test]
+fn truncated_encrypted_package_is_not_zip() {
+    use craft_cfb::Version::{V3, V4};
+    let both = ["EncryptedPackage", "EncryptionInfo"];
+    let mut intact = vec![encrypted_file(V3, &["EncryptedPackage"])];
+    let mut cut = Vec::new();
+    // The `cfb` crate puts the directory ahead of the data, so it survives a cut of the data.
+    let early_directory = {
+        use std::io::{Cursor, Write};
+        let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        cf.create_stream("/EncryptedPackage").unwrap().write_all(&vec![7; 64 * 1024]).unwrap();
+        cf.flush().unwrap();
+        cf.into_inner().into_inner()
+    };
+    cut.push(early_directory[..early_directory.len() * 3 / 4].to_vec());
+    intact.push(early_directory);
+    // Cut 64 bytes into the entry of `EncryptionInfo`, in the first then the second directory sector.
+    // The padding names sort after the others, so the sibling tree still reaches `EncryptedPackage`.
+    let padded = ["EncryptedPackage", "PaddingStream_001", "PaddingStream_002", "EncryptionInfo"];
+    for (version, ss, streams, nth, keep) in [(V4, 4096, &both[..], 0, 2 * 128 + 64), (V3, 512, &padded[..], 1, 64)] {
+        let mut f = encrypted_file(version, streams);
+        let start = move_directory_sector_last(&mut f, ss, nth);
+        cut.push(f[..start + keep].to_vec());
+        intact.push(f);
+    }
+    for bytes in &cut {
+        let cf = craft_cfb::CompoundFile::open(bytes).unwrap();
+        assert!(cf.has_stream("EncryptedPackage") && !cf.has_stream("EncryptionInfo"), "only the cut may give it away");
+        let report = validate_bytes(bytes);
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_finding(&report, "PKG-NOT-ZIP", None);
+    }
+    for bytes in &intact {
+        let report = validate_bytes(bytes);
+        assert_eq!(report.verdict, Verdict::Incomplete);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+/// Looping chains and out-of-range header or directory values are damage, never a hang or a panic.
+#[test]
+fn hostile_encrypted_package_is_not_zip() {
+    for (version, ss) in [(craft_cfb::Version::V3, 512), (craft_cfb::Version::V4, 4096)] {
+        let good = encrypted_file(version, &["EncryptedPackage", "EncryptionInfo"]);
+        let dir = u32::from_le_bytes(good[48..52].try_into().unwrap());
+        let entry = (dir as usize + 1) * ss + 128; // the `EncryptedPackage` directory entry
+        let patches = [
+            (fat_at(&good, ss, dir), dir),    // directory chain loops
+            (fat_at(&good, ss, 0), 0),        // stream chain loops
+            (44, u32::MAX),                   // FAT sector count
+            (48, 0x00FF_FFFF),                // directory start
+            (entry + 116, 0x00FF_FFFF),       // stream start
+            (entry + 120, u32::MAX),          // stream size
+            (entry + 128 + 116, 0x00FF_FFFF), // `EncryptionInfo` start
+        ];
+        for (at, value) in patches {
+            let mut bytes = good.clone();
+            put(&mut bytes, at, value);
+            let report = validate_bytes(&bytes);
+            assert_eq!(report.verdict, Verdict::Fail, "{value:#x} at {at}, {ss}-byte sectors");
+        }
+    }
 }
 
 /// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
@@ -197,7 +298,7 @@ fn compound_file_without_encrypted_package_is_not_zip() {
     }
 }
 
-/// Only an `EncryptedPackage` stream marks a password-protected package: a root storage of that name stays `PKG-NOT-ZIP`.
+/// Only an `EncryptedPackage` stream marks an encrypted package: a root storage of that name stays `PKG-NOT-ZIP`.
 #[test]
 fn encrypted_package_storage_is_not_zip() {
     use std::io::Cursor;
