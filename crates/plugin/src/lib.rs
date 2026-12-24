@@ -1439,11 +1439,12 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             restore_direct_root(&root, &is_plugin);
         }
         if is_plugin(&root) {
-            if let Some(parent) = root.parent() {
-                if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+            let scoped = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            if let Some(parent) = scoped.parent() {
+                if let Some(name) = scoped.file_name().and_then(|n| n.to_str()) {
                     if let Some(_swap) = crate::install::swap_lock_wait(parent, std::time::Duration::from_secs(2)) {
                         crate::install::recover_settlements_for(parent, Some(name));
-                    } else if crate::install::has_rollback_marker(parent, name) {
+                    } else if crate::install::has_rollback_marker(parent, name, &scoped) {
                         continue;
                     }
                 }
@@ -1518,7 +1519,7 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
                 !(swap_guard.is_none()
                     && p.parent()
                         .zip(p.file_name().and_then(|n| n.to_str()))
-                        .is_some_and(|(parent, name)| crate::install::has_rollback_marker(parent, name)))
+                        .is_some_and(|(parent, name)| crate::install::has_rollback_marker(parent, name, p)))
             })
             .collect();
         dirs.sort();

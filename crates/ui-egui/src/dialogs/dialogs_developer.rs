@@ -373,8 +373,9 @@ fn park_draft(e: &mut Editor, name: String, source: String) {
     let baseline = e.modules.iter().find(|(n, _, _)| *n == name).map(|(_, _, s)| s.clone());
     e.parked.retain(|(n, _)| *n != name);
     e.parked.push((name.clone(), source));
-    e.parked_baselines.retain(|(n, _)| *n != name);
-    e.parked_baselines.push((name, baseline));
+    if !e.parked_baselines.iter().any(|(n, _)| *n == name) {
+        e.parked_baselines.push((name, baseline));
+    }
 }
 
 fn check_module_baseline(app: &mut WordApp, e: &Editor, name: &str, source: &str) -> Result<(), String> {
@@ -926,6 +927,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                 match app.run("developer.deleteModule", params) {
                     Ok(_) => {
                         e.parked.retain(|(n, _)| *n != name);
+                        e.parked_baselines.retain(|(n, _)| n != &name);
                         e.modules.remove(e.current);
                         e.current = 0;
                         let first = e.modules.first().map(|(n, _, _)| n.clone()).unwrap_or_default();

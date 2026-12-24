@@ -606,19 +606,37 @@ pub(crate) fn recover_settlements_for(root: &Path, only_id: Option<&str>) {
     }
 }
 
-/// Whether a pending rollback record names `id` in `root`.
-pub(crate) fn has_rollback_marker(root: &Path, id: &str) -> bool {
+/// Whether a credible pending rollback record names `id` for the target's current publication.
+pub(crate) fn has_rollback_marker(root: &Path, id: &str, target: &Path) -> bool {
+    let Some((current, _)) = read_publication(target) else { return false };
     let Ok(entries) = std::fs::read_dir(root) else { return false };
+    let prefix = format!(".replaced-{id}-");
     for e in entries.flatten() {
         let fname = e.file_name();
         let Some(fname) = fname.to_str() else { continue };
-        let Some(t) = fname.strip_prefix(".rollback-") else { continue };
-        if !t.is_empty() && std::fs::read_to_string(e.path()).ok().and_then(|text| text.trim().split('\t').next().map(|s| s == id)) == Some(true) {
+        let Some(token) = fname.strip_prefix(".rollback-") else { continue };
+        if token != current {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        let mut parts = text.trim().split('\t');
+        let (Some(record_id), Some(backup), Some(record_token)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let suffix = backup.strip_prefix(&prefix);
+        if record_id == id
+            && record_token == current
+            && suffix.is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+            && !backup.contains('/')
+            && !backup.contains('\\')
+            && root.join(backup).is_dir()
+        {
             return true;
         }
     }
     false
 }
+
 /// Where an installed plugin came from (its `.craft-source.json`), if it was installed.
 pub fn read_source(dir: &Path) -> Option<Json> {
     let f = std::fs::File::open(dir.join(SOURCE_FILE)).ok()?;
