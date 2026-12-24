@@ -1848,6 +1848,65 @@ fn compare_imports_the_revisions_of_kept_pending_changes_once_each() {
     for id in p.runs.iter().flat_map(|r| r.props.ins.into_iter().chain(r.props.del)) {
         assert!(s.doc.revisions.get(id as usize).is_some(), "no pending change names a revision the result lacks");
     }
+    let insertion = p.props_of_char("Hello brave wor".len()).ins.expect("the dangling insertion survives with a fallback revision");
+    assert_eq!(author_of(&s, insertion), Some((RevisionKind::Insert, "Comparer".into())));
+}
+
+#[test]
+fn compare_keeps_same_named_moves_independent() {
+    let original_from = "Before: Original sentence.";
+    let original_to = "After: Original sentence.";
+    let revised_from = "Before: Revised sentence.";
+    let revised_to = "After: Revised sentence.";
+    let mut original = Document::from_text(&[original_from, original_to, revised_from, revised_to].join("\n"));
+    let mut revised = Document::from_text(&[revised_from, revised_to].join("\n"));
+    // Compare keeps the original-only paragraphs and adopts the matching revised paragraphs.
+    for (doc, author) in [(&mut original, "Original"), (&mut revised, "Revised")] {
+        for kind in [RevisionKind::Delete, RevisionKind::Insert] {
+            let mut rev = wordcraft_doc::Revision::new(kind, author, "");
+            rev.move_name = Some("move1".into());
+            doc.revisions.push(rev);
+        }
+        for (block, prefix) in ["Before: ", "After: "].into_iter().enumerate() {
+            let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(block)).unwrap();
+            p.format(prefix.len(), p.len(), &|c| {
+                if block == 0 {
+                    c.del = Some(0);
+                } else {
+                    c.ins = Some(1);
+                }
+            })
+            .unwrap();
+        }
+    }
+    let (compared, _) = compare_saved_json("same_named_moves", original, &revised, json!({"author": "Comparer"}));
+    let balloons = crate::cmd::review::move_changes(&compared);
+
+    for (target, other, author, from, to) in [(2, 0, "Revised", revised_from, revised_to), (0, 2, "Original", original_from, original_to)] {
+        for (cmd, accepted) in [("review.accept", true), ("review.reject", false)] {
+            let mut s = Session::new(compared.doc.clone());
+            s.run("caret.set", &json!({"pos": Pos::body(target + 1, "After: ".len() + 1)})).unwrap();
+            s.run(cmd, &json!({})).unwrap();
+
+            assert!(
+                s.doc.body[other..other + 2] == compared.doc.body[other..other + 2],
+                "{cmd} on {author}'s destination must leave both ends of the other move untouched ({} move balloons before resolution)",
+                balloons.len()
+            );
+            let source = s.doc.body[target].as_para().unwrap();
+            let destination = s.doc.body[target + 1].as_para().unwrap();
+            assert_eq!(source.plain_text(), if accepted { "Before: " } else { from });
+            assert_eq!(destination.plain_text(), if accepted { to } else { "After: " });
+            assert!(
+                source
+                    .runs
+                    .iter()
+                    .chain(&destination.runs)
+                    .all(|r| { s.doc.move_name(r.props.ins).is_none() && s.doc.move_name(r.props.del).is_none() })
+            );
+        }
+    }
+    assert_eq!(balloons.len(), 4, "each move has its own source and destination balloons");
 }
 
 #[test]

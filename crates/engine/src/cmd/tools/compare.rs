@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
@@ -59,6 +59,10 @@ struct DiffCtx<'a> {
 struct RevisedRevisions {
     list: Vec<wordcraft_doc::Revision>,
     imported: BTreeMap<u32, u32>,
+    /// Both ends of a revised move share one result name, even when imported separately.
+    move_names: BTreeMap<String, String>,
+    used_move_names: BTreeSet<String>,
+    next_move_number: usize,
     /// Compare's own insertion and deletion revisions in the result.
     fallback: (u32, u32),
 }
@@ -69,7 +73,20 @@ impl RevisedRevisions {
             return n;
         }
         let Some(rev) = self.list.get(id as usize) else { return fallback };
-        doc.revisions.push(rev.clone());
+        let mut rev = rev.clone();
+        if let Some(source_name) = rev.move_name.take() {
+            let result_name = self.move_names.entry(source_name).or_insert_with(|| {
+                loop {
+                    self.next_move_number += 1;
+                    let name = format!("compareMove{}", self.next_move_number);
+                    if self.used_move_names.insert(name.clone()) {
+                        break name;
+                    }
+                }
+            });
+            rev.move_name = Some(result_name.clone());
+        }
+        doc.revisions.push(rev);
         let n = u32::try_from(doc.revisions.len() - 1).unwrap_or(u32::MAX);
         self.imported.insert(id, n);
         n
@@ -193,7 +210,14 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
     let del = (s.doc.revisions.len() - 1) as u32;
-    let mut revised_revisions = RevisedRevisions { list: std::mem::take(&mut revised.revisions), imported: BTreeMap::new(), fallback: (ins, del) };
+    let mut revised_revisions = RevisedRevisions {
+        list: std::mem::take(&mut revised.revisions),
+        imported: BTreeMap::new(),
+        move_names: BTreeMap::new(),
+        used_move_names: s.doc.revisions.iter().filter_map(|rev| rev.move_name.clone()).collect(),
+        next_move_number: 0,
+        fallback: (ins, del),
+    };
     let mut new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
