@@ -559,18 +559,19 @@ fn need_write(perm: Permission) -> R<()> {
 fn run_action(s: &mut Session, addin: &str, perm: Permission, a: &Action) -> R<(Value, bool)> {
     match a {
         Action::Load { path, props } => {
-            let obj = resolve(s, path)?;
-            // Resolving a write's target identity needs no content read: an id-only load is
-            // allowed with write permission, while content loads still require read.
+            // Check permission before resolving a prohibited document path, so missing IDs don't
+            // reveal paragraph existence to a restricted add-in.
             let identity = !props.is_empty() && props.iter().all(|p| p == "id");
-            if !matches!(obj, Obj::Settings) && !(identity && perm.writes()) {
+            let settings = path.first().is_some_and(|step| matches!(step, Step::Prop { p } if p == "settings"));
+            if !settings && !(identity && perm.writes()) {
                 need_read(perm)?;
             }
+            let obj = resolve(s, path)?;
             load(s, addin, &obj, props).map(|v| (v, false))
         }
         Action::Set { path, prop, value } => {
-            let obj = resolve(s, path)?;
             need_write(perm)?;
+            let obj = resolve(s, path)?;
             set(s, &obj, prop, value).map(|_| (Value::Null, false))
         }
         Action::Call { path, method, args } => {

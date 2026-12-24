@@ -1304,16 +1304,20 @@ impl Document {
         // Take the room's id space for imported numbering, so two peers adopting the same file
         // do not both make the same num ids.
         let mut taken: Vec<u32> = self.numbering.abstracts.iter().map(|a| a.id).collect();
-        let abs_ids: Vec<u32> = self.id_space.next_many(&mut taken, next_abs, src.numbering.abstracts.len()).unwrap_or_else(|| {
-            let mut id = taken.iter().copied().max().unwrap_or(0).saturating_add(1);
-            (0..src.numbering.abstracts.len())
-                .map(|_| {
-                    let out = id;
-                    id = id.saturating_add(1);
-                    out
-                })
-                .collect()
-        });
+        let abs_ids: Vec<u32> = match self.id_space.next_many(&mut taken, next_abs, src.numbering.abstracts.len()) {
+            Some(ids) => ids,
+            None if self.id_space.start > 0 => return Err(DocError::Invalid("no free numbering id in this room's id block".into())),
+            None => {
+                let mut id = taken.iter().copied().max().unwrap_or(0).saturating_add(1);
+                (0..src.numbering.abstracts.len())
+                    .map(|_| {
+                        let out = id;
+                        id = id.saturating_add(1);
+                        out
+                    })
+                    .collect()
+            }
+        };
         let mut abs_map = BTreeMap::new();
         for (i, a) in src.numbering.abstracts.iter().enumerate() {
             let id = abs_ids[i];
@@ -1324,16 +1328,20 @@ impl Document {
         }
         let next_num = self.numbering.nums.iter().map(|n| n.id.saturating_add(1)).max().unwrap_or(1).max(1);
         let mut taken: Vec<u32> = self.numbering.nums.iter().map(|n| n.id).collect();
-        let num_ids: Vec<u32> = self.id_space.next_many(&mut taken, next_num, src.numbering.nums.len()).unwrap_or_else(|| {
-            let mut id = taken.iter().copied().max().unwrap_or(1).saturating_add(1);
-            (0..src.numbering.nums.len())
-                .map(|_| {
-                    let out = id;
-                    id = id.saturating_add(1);
-                    out
-                })
-                .collect()
-        });
+        let num_ids: Vec<u32> = match self.id_space.next_many(&mut taken, next_num, src.numbering.nums.len()) {
+            Some(ids) => ids,
+            None if self.id_space.start > 0 => return Err(DocError::Invalid("no free numbering id in this room's id block".into())),
+            None => {
+                let mut id = taken.iter().copied().max().unwrap_or(1).saturating_add(1);
+                (0..src.numbering.nums.len())
+                    .map(|_| {
+                        let out = id;
+                        id = id.saturating_add(1);
+                        out
+                    })
+                    .collect()
+            }
+        };
         let mut nums = BTreeMap::new();
         for (i, n) in src.numbering.nums.iter().enumerate() {
             let id = num_ids[i];

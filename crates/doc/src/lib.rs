@@ -266,10 +266,20 @@ impl IdSpace {
             }
             return Some(out);
         }
+        if self.start > 0 {
+            // A room's block cannot hold this batch; stop before touching `taken` or `floor`.
+            return None;
+        }
         let mut out = Vec::with_capacity(n);
         let mut cursor = floor;
+        let original_len = taken.len();
+        let floor_before = self.floor;
         for _ in 0..n {
-            let id = self.next(taken.iter().copied(), cursor)?;
+            let Some(id) = self.next(taken.iter().copied(), cursor) else {
+                taken.truncate(original_len);
+                self.floor = floor_before;
+                return None;
+            };
             self.take(id);
             taken.push(id);
             out.push(id);

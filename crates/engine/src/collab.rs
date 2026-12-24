@@ -183,14 +183,21 @@ impl Room {
     }
     /// Others present, from their awareness states.
     pub fn peers(&self) -> Vec<Peer> {
+        // Bound synchronous resolution work for a room publishing many peers/selections.
+        const MAX_SELECTION_RESOLUTIONS: usize = 128;
+        let mut resolutions = 0usize;
         self.awareness
             .present()
             .filter_map(|(id, st)| {
                 let user = User::parse(st.get("user")?)?;
                 let sel = st.get("selection");
-                let pos = |k: &str| -> Option<Pos> {
+                let mut pos = |k: &str| -> Option<Pos> {
+                    if resolutions >= MAX_SELECTION_RESOLUTIONS {
+                        return None;
+                    }
                     let text = sel?.get(k)?.as_str()?;
                     let bytes = wordcraft_collab::b64_decode(text).ok()?;
+                    resolutions += 1;
                     self.replica.resolve(&bytes)
                 };
                 Some(Peer { client_id: id, user, anchor: pos("anchor"), focus: pos("focus") })
@@ -842,6 +849,19 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         let step = if undo { r.replica.undo() } else { r.replica.redo() };
         match step {
             Ok(Some(update)) => {
+                if let Ok(Some(out)) = r.replica.refresh(&s.doc)
+                    && crate::cmd::protect::protection_lifted(&s.doc, &out.doc)
+                {
+                    // Shared Undo/Redo must obey the same Stop Protection guard as local edits;
+                    // revert the replica step before it can be sent.
+                    let reverted = if undo { r.replica.redo() } else { r.replica.undo() };
+                    if let Err(e) = reverted {
+                        log::warn!("collab {}: reverting a protection-lifting step failed: {e}", r.room);
+                    }
+                    r.pinned = None;
+                    s.collab.room = Some(r);
+                    return Some(Err(CmdError::Disabled(format!("{id}: use Stop Protection to lift the document's protection"))));
+                }
                 did += 1;
                 if undo {
                     r.redo_order.push_back(RedoKind::Shared);
@@ -972,6 +992,7 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
         r.synced_rev = s.rev();
         return;
     }
+    let accepted = r.replica.base().cloned();
     let committed = r.replica.commit(&s.doc, join);
     if committed.is_ok() {
         s.doc.set_id_space(r.replica.id_space());
@@ -992,6 +1013,12 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
         }
         Err(CollabError::TooLarge(_)) => {
             log::warn!("collab {}: the room state reached 16 MiB", r.room);
+            if let Some(b) = accepted {
+                s.doc = b;
+                s.touch();
+                s.clamp_selection();
+            }
+            s.collab.flush_error = Some("this change can't be shared: the room state reached 16 MiB".into());
             too_large(r);
         }
         Err(e) => {

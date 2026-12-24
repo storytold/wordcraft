@@ -51,11 +51,16 @@ impl Library {
     /// (macOS) the app bundle's `Resources/office-js`.
     fn find() -> Option<Library> {
         let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("WORDCRAFT_OFFICE_JS").map(Into::into).into_iter().collect();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            dirs.push(dir.join("office-js"));
-            dirs.push(dir.join("../Resources/office-js"));
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                dirs.push(dir.join("office-js"));
+                dirs.push(dir.join("../Resources/office-js"));
+            }
+            // Cross-target builds can run before a triple directory exists when `xtask office-js`
+            // publishes to the canonical `<target>/office-js`; find it from the executable path.
+            for ancestor in exe.ancestors().skip(1).take(4) {
+                dirs.push(ancestor.join("office-js"));
+            }
         }
         // All three or none: without the bootstrap the library would never start.
         let dir = dirs
