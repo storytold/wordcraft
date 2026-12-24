@@ -175,6 +175,89 @@ fn the_first_page_key_goes_on_from_beside_an_empty_page_or_a_repeated_heading() 
     }
 }
 
+/// After an empty page the press starts from the first text that follows, whatever heights the pages have: here the empty
+/// page is a portrait page, and landscape pages come after it.
+#[test]
+fn the_first_page_key_starts_from_the_first_text_after_an_empty_page() {
+    let commands = [
+        ("text.insert", words(50)),
+        ("layout.break", json!({"kind": "oddPage"})),
+        ("layout.orientation", json!({"value": "landscape"})),
+        ("text.insert", words(200)),
+    ];
+    let mut h = window_over(ONE_PAGE, &commands);
+    let layout = h.state_mut().session.layout();
+    assert!(layout.pages[1].items.is_empty() && layout.pages[2].h < layout.pages[1].h, "an empty page before a shorter one");
+    let foot = h.state().canvas.laid_page_rects()[1].height() - 16.0;
+    leave_the_caret(&mut h, 1, foot);
+    press(&mut h, Modifiers::NONE, Key::PageDown);
+    let at = caret(&mut h);
+    let first_line = layout.pages[3].body.y..layout.pages[3].body.y + at.height;
+    assert!(at.page == 3 && first_line.contains(&at.top), "from the first line of page 2 to page 3, not to page {} at {}", at.page, at.top);
+}
+
+/// A table of 60 rows, 60 points high, after some text. The cells of the first column from row `from` on have turned text.
+fn turned_table(cols: u32, from: u32, properties: serde_json::Value) -> Vec<(&'static str, serde_json::Value)> {
+    let cell = |row: u32| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![1, row, 0, 0]), off: 0 };
+    vec![
+        ("text.insert", words(50)),
+        ("text.newParagraph", json!({})),
+        ("insert.table", json!({"rows": 60, "cols": cols})),
+        ("table.properties", properties),
+        ("table.selectTable", json!({})),
+        ("table.rowHeight", json!({"height": 60})),
+        ("select.range", json!({"anchor": cell(from), "focus": cell(59)})),
+        ("layout.textDirection", json!({"value": "down"})),
+    ]
+}
+
+/// A click takes upright text before turned text, however far away that is. The press goes on from the turned row in the middle
+/// of the window all the same, and not from the text or the repeated heading above it, which are the only upright text here.
+#[test]
+fn the_first_page_key_goes_on_from_turned_text() {
+    // The caret is left of the table.
+    let mut h = window_over(ONE_PAGE, &turned_table(1, 1, json!({"headerRow": true, "indent": 72})));
+    let layout = h.state_mut().session.layout();
+    let upright = |page: usize| wordcraft_layout::hit::page_lines(&layout.pages[page], StoryRef::Body).len();
+    assert!(upright(1) == 1 && upright(2) == 1 && upright(3) == 1, "the heading is the only upright line of a page");
+    // Pixels down the page, and the page that the press comes to. First with the heading there, then twice with a turned row.
+    let middles = [
+        (2, 60.0, Key::PageDown, 3),
+        (2, 60.0, Key::PageUp, 1),
+        (2, 800.0, Key::PageDown, 3),
+        (2, 800.0, Key::PageUp, 1),
+        (0, 867.0, Key::PageDown, 1),
+    ];
+    for (page, y, key, to) in middles {
+        leave_the_caret(&mut h, page, y);
+        press(&mut h, Modifiers::NONE, key);
+        let (at, middle) = (caret(&mut h), y * 0.75);
+        assert!(
+            at.page == to && (at.top - middle).abs() < 120.0,
+            "{key:?} from {middle} on page {page}: page {} at {}, over two rows off",
+            at.page,
+            at.top
+        );
+    }
+}
+
+/// A turned label reaches down the whole row. With the middle of the window low in the row the press still goes on from the
+/// upright text beside the label, where the caret was across the page.
+#[test]
+fn the_first_page_key_keeps_to_the_text_beside_turned_labels() {
+    let mut h = window_over(ONE_PAGE, &turned_table(2, 0, json!({"indent": 0})));
+    let step = usual_step(&mut h);
+    let layout = h.state_mut().session.layout();
+    let label = layout.pages[2].items.iter().filter_map(wordcraft_layout::Placed::turned_bounds).nth(4).expect("turned labels on page 2");
+    for key in [Key::PageDown, Key::PageUp] {
+        h.state_mut().run("caret.set", json!({"page": 0, "x": 312, "y": 80})).unwrap();
+        steps(&mut h, 2);
+        let by = h.state().canvas.laid_page_rects()[2].min.y + (label.y + label.h - 8.0) / 0.75 - view(&h).center().y;
+        wheel(&mut h, by);
+        goes_on_from_the_window(&mut h, "a row with a turned label", key, step);
+    }
+}
+
 /// The same in Web Layout's one long page, with pages side by side, where the press leaves their row, and when a narrower
 /// window has put the caret's page somewhere else.
 #[test]

@@ -1,6 +1,6 @@
 use craft::behavior::editor::EditorInput;
 use craft::behavior::intent::{MoveMods, NavMove};
-use wordcraft_layout::hit::page_lines;
+use wordcraft_layout::Placed;
 
 use super::pages::page_render_options;
 use super::story::dims_body;
@@ -60,23 +60,35 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
     let placed = if down { body.pages.iter().rev().find(in_row) } else { body.pages.iter().find(in_row) };
     let Some(placed) = placed else { return };
     let middle = placed.to_page(pos2(0.0, middle)).y as f32;
-    // The text on `page` nearest the middle, or the first line under a repeated table heading: in that heading the caret would
-    // be on the table's first page.
-    let text_on = |page: usize| {
-        let laid = layout.pages.get(page)?;
-        // The place at height `y`, if the caret stands on this page there.
-        let stands = |y: f32| {
-            let at = layout.hit(page, caret.x, y, StoryRef::Body)?;
-            (layout.caret_on(&at, page)?.page == page).then(|| json!({"page": page, "x": caret.x, "y": y}))
+    // The text on `page` nearest height `y`. A click takes upright text before turned text, however far away that is, so every
+    // piece of text is looked up by a point of its own, as near to the caret's x as the piece goes.
+    let text_at = |page: usize, y: f32| {
+        let x_on = |text: &Placed| text.turned_bounds().map_or(caret.x, |on| caret.x.min(on.x + on.w).max(on.x));
+        let away = |text: &Placed| {
+            let (top, bottom) = text.vertical_span();
+            (top - y).max(y - bottom).max(0.0)
         };
-        // The middle counted from this page's top, with the pages one under the other.
-        let y = middle + laid.h * (placed.page as f32 - page as f32);
-        stands(y).or_else(|| page_lines(laid, StoryRef::Body).iter().find_map(|line| stands(line.top + 1.0)))
+        // Only where the caret stands on this page: in a repeated table heading it would be on the table's first page.
+        let place = |text: &&Placed| {
+            let (top, bottom) = text.vertical_span();
+            let (x, y) = (x_on(text), y.min(bottom - 1.0).max(top + 1.0));
+            let at = layout.hit(page, x, y, StoryRef::Body)?;
+            (layout.caret_on(&at, page)?.page == page).then(|| json!({"page": page, "x": x, "y": y}))
+        };
+        let items = &layout.pages.get(page)?.items;
+        let mut texts: Vec<&Placed> = items.iter().filter(|item| matches!(item, Placed::Lines { story: StoryRef::Body, .. })).collect();
+        texts.sort_by(|a, b| away(a).total_cmp(&away(b)));
+        let (top, bottom) = texts.iter().find(|text| place(text).is_some())?.vertical_span();
+        // Of the text beside that, as in the cells of a row, the nearest to the caret's x.
+        texts.retain(|text| text.vertical_span().0 < bottom && top < text.vertical_span().1);
+        texts.sort_by(|a, b| (x_on(a) - caret.x).abs().total_cmp(&(x_on(b) - caret.x).abs()));
+        texts.iter().find_map(place)
     };
-    // A page can be without text, as the one that a section starting on an odd page leaves before it. Then comes the next page
-    // the key's way that has some, and if none has, the nearest one the other way.
-    let (before, after) = ((0..placed.page).rev(), placed.page + 1..layout.pages.len());
-    let place = text_on(placed.page).or_else(|| if down { after.chain(before).find_map(text_on) } else { before.chain(after).find_map(text_on) });
+    // A page can be without text, as the one that a section starting on an odd page leaves before it: then the nearest text the
+    // key's way, and if there is none, the nearest the other way.
+    let after = || (placed.page + 1..layout.pages.len()).find_map(|page| text_at(page, 0.0));
+    let before = || (0..placed.page).rev().find_map(|page| text_at(page, layout.pages.get(page)?.h));
+    let place = text_at(placed.page, middle).or_else(|| if down { after().or_else(before) } else { before().or_else(after) });
     let Some(place) = place else { return };
     // Part of the key press: a macro being recorded takes the key alone.
     let recording = app.session.recording.take();
