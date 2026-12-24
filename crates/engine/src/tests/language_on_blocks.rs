@@ -2,7 +2,7 @@
 //! every piece of the block and leaves the block selected, as Bold does.
 
 use super::run;
-use crate::Session;
+use crate::{CmdError, Session};
 use serde_json::json;
 use wordcraft_doc::{CharProps, Document, Path, Pos, StoryRef};
 
@@ -86,4 +86,21 @@ fn language_on_a_block_is_tracked_like_bold() {
             assert_eq!(marked(&s, |c| c.lang.is_some() || c.bold.is_some()), "", "{command}");
         }
     }
+}
+
+/// Of a protected document only the first line may be edited. A block that reaches further is
+/// refused, and the auto-detect preference sent with the command stays as it was.
+#[test]
+fn language_refused_on_a_block_leaves_the_detect_preference() {
+    let mut s = Session::new(Document::from_text("abcd\nabcd"));
+    run(&mut s, "select.text", json!({"text": "abcd"}));
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    let (anchor, _) = s.sel.ordered();
+    run(&mut s, "select.column", json!({"anchor": anchor, "focus": Pos::body(1, 3)}));
+    let (doc, detect) = (s.doc.clone(), s.prefs.detect_language);
+    let e = s.run("review.language", &json!({"lang": "de-DE", "detect": !detect})).unwrap_err();
+    assert!(matches!(e, CmdError::Disabled(_)), "{e:?}");
+    assert!(s.doc == doc);
+    assert_eq!(s.prefs.detect_language, detect);
 }
