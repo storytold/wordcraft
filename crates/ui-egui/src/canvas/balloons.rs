@@ -86,6 +86,8 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     // bar shows only while the pages and their columns are wider than the viewport.
     let bars = if out.layout.size.width > f64::from(view.width()) { ShownBars::Both } else { ShownBars::Vertical };
     let view = CanvasScrollbars::clear_of(ui, view, false, bars);
+    // A card is never wider than the cleared view, or its right edge would lie under the clip.
+    let width = width.min(view.width());
     let shown = ui
         .scope_builder(egui::UiBuilder::new().max_rect(view), |ui| {
             ui.set_clip_rect(view.intersect(ui.clip_rect()));
