@@ -4642,3 +4642,120 @@ fn compare_equal_text_split_run_exact_budget_boundary() {
         assert_eq!(after_doc, before_doc, "{tag}: failed boundary compare must leave session document unchanged");
     }
 }
+
+/// #8137: when `SameTextEmit` aligns a revised leading or trailing whitespace slice that has no
+/// original plain-text counterpart (an empty original whitespace range), it must not fall back to
+/// an adjacent styled letter and fabricate a format revision that applies that letter's formatting
+/// to the added space on Reject All.
+#[test]
+fn compare_same_unmatched_whitespace_does_not_fabricate_format_revision() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    let ruby_lead_sp = ruby_with_text(" A", "read", false);
+    let ruby_plain = ruby_with_text("A", "read", false);
+    let opts = json!({"whiteSpace": false, "formatting": true, "level": "word"});
+
+    let build_before_ruby = |segs: &[(&str, &CharProps)], ruby: &InlineObject, suffix: &str| -> Paragraph {
+        let mut p = Paragraph::new();
+        for &(text, props) in segs {
+            let at = p.len();
+            p.insert_text(at, text, props).unwrap();
+        }
+        let at = p.len();
+        p.insert_object(at, ruby.clone(), &plain).unwrap();
+        let at = p.len();
+        p.insert_text(at, suffix, &plain).unwrap();
+        p
+    };
+
+    // 1. Trailing space added before a space-leading Ruby base after a styled final original
+    //    letter, with no formatting change anywhere in the document (both whole-word bold and
+    //    final-letter-only bold, and with a styled revised space).
+    let no_fmt_cases: [(&str, Vec<(&str, &CharProps)>, Vec<(&str, &CharProps)>, Option<bool>); 3] = [
+        ("same-unmatched-trail-bold-word", vec![("same", &bold)], vec![("same", &bold), (" ", &plain)], None),
+        ("same-unmatched-trail-styled-final-letter", vec![("sam", &plain), ("e", &bold)], vec![("sam", &plain), ("e", &bold), (" ", &plain)], None),
+        ("same-unmatched-trail-styled-new-space", vec![("same", &bold)], vec![("same", &bold), (" ", &italic)], Some(true)),
+    ];
+    for (tag, orig_segs, rev_segs, exp_italic) in no_fmt_cases {
+        let (_, doc) = compare_ruby_docs(
+            tag,
+            build_before_ruby(&orig_segs, &ruby_lead_sp, " old"),
+            build_before_ruby(&rev_segs, &ruby_lead_sp, " new"),
+            opts.clone(),
+        );
+        let p = doc.body[0].as_para().unwrap();
+        let acc = resolve_body_para(&doc, "review.acceptAll");
+        let rej = resolve_body_para(&doc, "review.rejectAll");
+        assert_eq!(rej.props_of_char(4).bold, None, "{tag}: Reject All space must not acquire final letter bold");
+        assert_eq!(rej.props_of_char(4).italic, exp_italic, "{tag}: Reject All space keeps revised italic");
+        assert_eq!(rej.props_of_char(3).bold, Some(true), "{tag}: Reject All preserves final letter bold");
+        assert_eq!(acc.props_of_char(4).bold, None, "{tag}: Accept All space must not be bold");
+        assert_eq!(acc.props_of_char(4).italic, exp_italic, "{tag}: Accept All space italic");
+        assert!(p.props_of_char(4).fmt_change.is_none(), "{tag}: unmatched trailing space must not record fmt_change");
+        assert!(
+            !doc.revisions.iter().any(|r| r.kind == wordcraft_doc::RevisionKind::Format),
+            "{tag}: must not materialize a Format revision when no formatting changed"
+        );
+    }
+
+    // 2. Real formatting change on the final original letter (`bold` -> `plain`) alongside an
+    //    added plain trailing space: Reject All restores bold on `'e'` only, never on `' '`.
+    let (_, doc_real_fc) = compare_ruby_docs(
+        "same-unmatched-trail-letter-fmt-change",
+        build_before_ruby(&[("sam", &plain), ("e", &bold)], &ruby_lead_sp, " old"),
+        build_before_ruby(&[("same ", &plain)], &ruby_lead_sp, " new"),
+        opts.clone(),
+    );
+    let p_fc = doc_real_fc.body[0].as_para().unwrap();
+    assert!(p_fc.props_of_char(3).fmt_change.is_some(), "real bold -> plain change on 'e' must record fmt_change");
+    assert!(p_fc.props_of_char(4).fmt_change.is_none(), "unmatched trailing space must not inherit 'e' fmt_change");
+    let acc_fc = resolve_body_para(&doc_real_fc, "review.acceptAll");
+    let rej_fc = resolve_body_para(&doc_real_fc, "review.rejectAll");
+    assert_eq!(acc_fc.props_of_char(3).bold, None, "Accept All keeps 'e' plain");
+    assert_eq!(acc_fc.props_of_char(4).bold, None, "Accept All keeps trailing space plain");
+    assert_eq!(rej_fc.props_of_char(3).bold, Some(true), "Reject All restores bold on 'e'");
+    assert_eq!(rej_fc.props_of_char(4).bold, None, "Reject All must not make added trailing space bold");
+
+    // 3. End-of-paragraph trailing space after a bold word with a Ruby earlier in the paragraph.
+    let build_end = |prefix: &str, segs: &[(&str, &CharProps)]| -> Paragraph {
+        let mut p = Paragraph::with_text(prefix, plain.clone());
+        let at = p.len();
+        p.insert_object(at, ruby_plain.clone(), &plain).unwrap();
+        let at = p.len();
+        p.insert_text(at, " ", &plain).unwrap();
+        for &(text, props) in segs {
+            let at = p.len();
+            p.insert_text(at, text, props).unwrap();
+        }
+        p
+    };
+    let (_, doc_end) = compare_ruby_docs(
+        "same-unmatched-trail-para-end",
+        build_end("old ", &[("same", &bold)]),
+        build_end("new ", &[("same", &bold), (" ", &plain)]),
+        opts.clone(),
+    );
+    let p_end = doc_end.body[0].as_para().unwrap();
+    assert!(p_end.props_of_char(p_end.text.len() - 1).fmt_change.is_none(), "para-end added space must not record fmt_change");
+    assert!(!doc_end.revisions.iter().any(|r| r.kind == wordcraft_doc::RevisionKind::Format), "para-end case must not create Format revision");
+    let rej_end = resolve_body_para(&doc_end, "review.rejectAll");
+    assert_eq!(rej_end.props_of_char(rej_end.text.len() - 1).bold, None, "Reject All must not make para-end added space bold");
+    assert_eq!(rej_end.props_of_char(rej_end.text.len() - 2).bold, Some(true), "Reject All keeps bold on 'e'");
+
+    // 4. Added leading whitespace before a styled first original letter (empty `lead_a`).
+    let (_, doc_lead) = compare_ruby_docs(
+        "same-unmatched-lead-before-bold",
+        build_before_ruby(&[("s", &bold), ("ame ", &plain)], &ruby_plain, " old"),
+        build_before_ruby(&[("\t", &plain), ("s", &bold), ("ame ", &plain)], &ruby_plain, " new"),
+        opts,
+    );
+    let p_lead = doc_lead.body[0].as_para().unwrap();
+    assert!(p_lead.props_of_char(0).fmt_change.is_none(), "unmatched leading tab must not record fmt_change");
+    assert!(!doc_lead.revisions.iter().any(|r| r.kind == wordcraft_doc::RevisionKind::Format), "leading tab case must not create Format revision");
+    let acc_lead = resolve_body_para(&doc_lead, "review.acceptAll");
+    let rej_lead = resolve_body_para(&doc_lead, "review.rejectAll");
+    assert_eq!(acc_lead.props_of_char(0).bold, None, "Accept All keeps leading tab plain");
+    assert_eq!(rej_lead.props_of_char(0).bold, None, "Reject All must not make unmatched leading tab bold");
+    assert_eq!(rej_lead.props_of_char(1).bold, Some(true), "Reject All preserves bold on 's'");
+}

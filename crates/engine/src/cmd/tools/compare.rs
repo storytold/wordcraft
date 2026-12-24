@@ -3779,8 +3779,9 @@ fn next_ws_chunk(s: &str, pos: usize, end: usize, ws: bool) -> std::ops::Range<u
 }
 
 /// Buffers contiguous revised-token characters that share the same `(ia, ib)` source span pair
-/// (or the same `ib` alone when formatting tracking is disabled on a document revised side) so
-/// each maximal constant-style slice emits in one O(1) run append.
+/// (or the same `ib` alone when formatting tracking is disabled on a document revised side, or
+/// when a revised slice has no original plain-text counterpart) so each maximal constant-style
+/// slice emits in one O(1) run append.
 struct SpanEmitter<'t> {
     text_a: &'t str,
     text_b: &'t str,
@@ -3788,7 +3789,7 @@ struct SpanEmitter<'t> {
     b_spans: &'t [TokSpan],
     ia: usize,
     ib: usize,
-    pending: Option<(usize, usize, std::ops::Range<usize>)>,
+    pending: Option<(Option<usize>, usize, std::ops::Range<usize>)>,
     appended: bool,
 }
 
@@ -3801,28 +3802,33 @@ impl<'t> SpanEmitter<'t> {
         if let Some((ia, ib, range)) = self.pending.take()
             && let Some(seg) = self.text_b.get(range)
         {
-            let a_raw = if out.ctx.plain_revised || out.ctx.opts.formatting { Some(out.a_props.run_props(self.a_spans[ia].src)) } else { None };
+            let a_raw = ia.map(|idx| out.a_props.run_props(self.a_spans[idx].src));
             let b_raw = out.b_props.run_props(self.b_spans[ib].src);
             self.appended |= append_text_run_same(out.doc, out.ctx, out.p, seg, a_raw, b_raw)?;
         }
         Ok(())
     }
 
-    fn push(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>, a_pos: usize, b_range: std::ops::Range<usize>) -> Result<(), CmdError> {
+    fn push(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>, a_pos: Option<usize>, b_range: std::ops::Range<usize>) -> Result<(), CmdError> {
         if b_range.is_empty() {
             return Ok(());
         }
         let track_a = out.ctx.plain_revised || out.ctx.opts.formatting;
-        if track_a {
-            while self.ia + 1 < self.a_spans.len() && self.a_spans[self.ia].text.end <= a_pos {
-                self.ia += 1;
-            }
-        }
+        let cur_ia = if track_a {
+            a_pos.map(|pos| {
+                while self.ia + 1 < self.a_spans.len() && self.a_spans[self.ia].text.end <= pos {
+                    self.ia += 1;
+                }
+                self.ia
+            })
+        } else {
+            None
+        };
         while self.ib + 1 < self.b_spans.len() && self.b_spans[self.ib].text.end <= b_range.start {
             self.ib += 1;
         }
         if let Some((ia, ib, ref mut range)) = self.pending
-            && (!track_a || ia == self.ia)
+            && ia == cur_ia
             && ib == self.ib
             && range.end == b_range.start
         {
@@ -3830,7 +3836,7 @@ impl<'t> SpanEmitter<'t> {
             return Ok(());
         }
         self.flush(out)?;
-        self.pending = Some((self.ia, self.ib, b_range));
+        self.pending = Some((cur_ia, self.ib, b_range));
         Ok(())
     }
 }
@@ -3849,52 +3855,45 @@ impl SameTextEmit<'_, '_, '_, '_> {
         em: &mut SpanEmitter<'_>,
         a_range: std::ops::Range<usize>,
         b_range: std::ops::Range<usize>,
-        fallback_a: usize,
     ) -> Result<(), CmdError> {
         let case_sensitive = self.ctx.opts.case;
         let slice_a = em.text_a.get(a_range.clone()).unwrap_or("");
         let slice_b = em.text_b.get(b_range.clone()).unwrap_or("");
         let mut a_norm = NormCharPosIter::new(slice_a, a_range.start, case_sensitive);
-        let mut last_a = fallback_a;
+        let mut last_a = None;
         for (rel_b, ch_b) in slice_b.char_indices() {
             let b_start = b_range.start + rel_b;
             let b_end = b_start + ch_b.len_utf8();
             let a_pos = if case_sensitive {
                 if let Some(pos) = a_norm.next() {
-                    last_a = pos;
+                    last_a = Some(pos);
                 }
                 last_a
             } else {
                 let mut first_a = None;
                 for _ in ch_b.to_lowercase() {
                     if let Some(pos) = a_norm.next() {
-                        last_a = pos;
+                        last_a = Some(pos);
                         first_a.get_or_insert(pos);
                     }
                 }
-                first_a.unwrap_or(last_a)
+                first_a.or(last_a)
             };
             em.push(self, a_pos, b_start..b_end)?;
         }
         Ok(())
     }
 
-    fn align_ws(
-        &mut self,
-        em: &mut SpanEmitter<'_>,
-        a_range: std::ops::Range<usize>,
-        b_range: std::ops::Range<usize>,
-        fallback_a: usize,
-    ) -> Result<(), CmdError> {
+    fn align_ws(&mut self, em: &mut SpanEmitter<'_>, a_range: std::ops::Range<usize>, b_range: std::ops::Range<usize>) -> Result<(), CmdError> {
         let slice_a = em.text_a.get(a_range.clone()).unwrap_or("");
         let slice_b = em.text_b.get(b_range.clone()).unwrap_or("");
         let mut a_chars = slice_a.char_indices();
-        let mut last_a = fallback_a;
+        let mut last_a = None;
         for (rel_b, ch_b) in slice_b.char_indices() {
             let b_start = b_range.start + rel_b;
             let b_end = b_start + ch_b.len_utf8();
             if let Some((rel_a, _)) = a_chars.next() {
-                last_a = a_range.start + rel_a;
+                last_a = Some(a_range.start + rel_a);
             }
             em.push(self, last_a, b_start..b_end)?;
         }
@@ -3911,11 +3910,11 @@ impl SameTextEmit<'_, '_, '_, '_> {
         let b_spans = if spans_b.is_empty() { &single_b[..] } else { spans_b.as_slice() };
         let mut em = SpanEmitter::new(text_a, text_b, a_spans, b_spans);
         if self.ctx.opts.white_space {
-            self.align_norm_text(&mut em, 0..text_a.len(), 0..text_b.len(), 0)?;
+            self.align_norm_text(&mut em, 0..text_a.len(), 0..text_b.len())?;
         } else {
             let lead_a = next_ws_chunk(text_a, 0, text_a.len(), true);
             let lead_b = next_ws_chunk(text_b, 0, text_b.len(), true);
-            self.align_ws(&mut em, lead_a.clone(), lead_b.clone(), 0)?;
+            self.align_ws(&mut em, lead_a.clone(), lead_b.clone())?;
 
             let core_a_end = text_a.trim_end_matches(char::is_whitespace).len().max(lead_a.end);
             let core_b_end = text_b.trim_end_matches(char::is_whitespace).len().max(lead_b.end);
@@ -3925,11 +3924,10 @@ impl SameTextEmit<'_, '_, '_, '_> {
             while pos_b < core_b_end {
                 let chunk_a = next_ws_chunk(text_a, pos_a, core_a_end, in_ws);
                 let chunk_b = next_ws_chunk(text_b, pos_b, core_b_end, in_ws);
-                let fallback_a = if chunk_a.is_empty() { core_a_end.saturating_sub(1).min(text_a.len().saturating_sub(1)) } else { chunk_a.start };
                 if in_ws {
-                    self.align_ws(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a)?;
+                    self.align_ws(&mut em, chunk_a.clone(), chunk_b.clone())?;
                 } else {
-                    self.align_norm_text(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a)?;
+                    self.align_norm_text(&mut em, chunk_a.clone(), chunk_b.clone())?;
                 }
                 pos_a = chunk_a.end;
                 pos_b = chunk_b.end;
@@ -3937,8 +3935,7 @@ impl SameTextEmit<'_, '_, '_, '_> {
             }
 
             if core_b_end < text_b.len() {
-                let fallback_a = core_a_end.saturating_sub(1).min(text_a.len().saturating_sub(1));
-                self.align_ws(&mut em, core_a_end..text_a.len(), core_b_end..text_b.len(), fallback_a)?;
+                self.align_ws(&mut em, core_a_end..text_a.len(), core_b_end..text_b.len())?;
             }
         }
         em.flush(self)?;
