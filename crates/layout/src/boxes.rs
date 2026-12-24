@@ -560,8 +560,15 @@ pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
                 }
                 right - left
             };
-            // The first line reserves this room again when laid out at the smaller width.
-            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 }
+            // The room the label's line needs up to its text, past the left indent added below.
+            let label = pl.label.as_ref().filter(|_| li == pl.label_line()).map_or(0.0, |lab| lab.text_x - pl.rp.indent_left.max(0.0));
+            if li == 0 {
+                // The first line reserves its indent again when laid out at the smaller width.
+                text + pl.rp.indent_first.max(label).max(0.0)
+            } else {
+                // After an opening page break the text starts at the left indent, not past the label.
+                text.max(label)
+            }
         })
         .fold(0.0f32, f32::max);
     widest + pl.rp.indent_left.max(0.0) + pl.rp.indent_right.max(0.0)
