@@ -19,7 +19,7 @@ use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::{ComponentStyle, Flags, StyleColor, StyleCx, TypeRole};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 use wordcraft_doc::Pos;
 use wordcraft_doc::control::{ControlKind, ControlRange};
 use wordcraft_layout::DocLayout;
@@ -340,7 +340,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         // box and the view stays here instead of following a caret elsewhere. The toggle names the box too: a click never
         // ticks another one, wherever the caret is.
         let _ = app.run_keep_view("caret.set", json!({"pos": at}));
-        let _ = app.run_keep_view("developer.toggleCheckBox", json!({"at": at}));
+        let _ = toggle(app, at, WordApp::run_keep_view);
     }
     let Some((_, range)) = button else {
         app.canvas.control_popup = None;
@@ -404,6 +404,25 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     }
 }
 
+/// Ticks or clears the check box whose content starts at `at`, and leaves the caret in front of its mark. Choosing a radio
+/// choice clears the one that was on. That can move the chosen one, if both stand in one paragraph and the two symbols
+/// differ in length: it is the one of its group that is on now.
+fn toggle(app: &mut WordApp, at: &Pos, run: fn(&mut WordApp, &str, Value) -> Result<Value, String>) -> Result<Value, String> {
+    let controls = |app: &WordApp| app.session.doc.control_ranges(at.story).into_iter();
+    let radio = controls(app).find(|r| r.content_start() == *at).and_then(|r| r.control.radio);
+    let answer = run(app, "developer.toggleCheckBox", json!({"at": at}))?;
+    if let Some(radio) = radio {
+        let chosen = |r: &ControlRange| {
+            matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })
+                && r.control.radio_state().is_some_and(|state| state.form == radio.form && state.group == radio.group)
+        };
+        if let Some(now) = controls(app).find(chosen).map(|r| r.content_start()).filter(|now| now != at) {
+            let _ = run(app, "caret.set", json!({"pos": now}));
+        }
+    }
+    Ok(answer)
+}
+
 /// Space with the caret in front of a check box's mark, where a click on the box puts it: ticks or clears the box and
 /// says so. `false` when the caret is elsewhere, and Space is typed; also behind the mark, where a click beside the box
 /// puts it. A box that refuses takes the key as well, so that nothing is typed beside it.
@@ -411,7 +430,7 @@ pub(crate) fn space(app: &mut WordApp) -> bool {
     let sel = &app.session.sel;
     let at_box = |r: &ControlRange| matches!(r.control.kind, ControlKind::CheckBox { .. }) && sel.is_collapsed() && sel.focus == r.content_start();
     let Some(r) = app.session.doc.control_at(&sel.focus).filter(at_box) else { return false };
-    let answer = app.run("developer.toggleCheckBox", json!({}));
+    let answer = toggle(app, &r.content_start(), WordApp::run);
     if let Some(on) = answer.ok().and_then(|state| state["checked"].as_bool()) {
         // The page has the keyboard, so a screen reader hears nothing from the box itself.
         let name = if r.control.title.is_empty() { tl!("Check box") } else { r.control.title.as_str() };
@@ -819,6 +838,36 @@ mod tests {
         assert_eq!(body(&h), "One [x]");
     }
 
+    /// The choice that is cleared stands in front of the other one in the same line, and its two symbols differ in length.
+    #[test]
+    fn the_caret_stays_at_a_radio_choice_that_moves_when_the_other_is_cleared() {
+        for click in [true, false] {
+            let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("a b")), Default::default());
+            for (at, title, on) in [(3, "South", false), (1, "North", true)] {
+                app.run("caret.set", json!({"pos": Pos::body(0, at)})).unwrap();
+                app.run("developer.checkBox", json!({"title": title, "checked": on})).unwrap();
+                app.run("developer.properties", json!({"checkedSymbol": "x"})).unwrap();
+                let start = app.session.doc.control_at(&app.session.sel.focus).unwrap().start;
+                app.session.doc.control_mut(&start).unwrap().radio = Some(Default::default());
+            }
+            let south = app.session.doc.control_ranges(wordcraft_doc::StoryRef::Body)[1].content_start();
+            let mut h = harness(app);
+            focus_page(&mut h);
+            assert_eq!(body(&h), "ax b[ ]");
+            if click {
+                let at = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "South").rect().center();
+                click_at(&mut h, at);
+            } else {
+                h.state_mut().run("caret.set", json!({"pos": south})).unwrap();
+                press_space(&mut h);
+            }
+            assert_eq!(body(&h), "a[ ] bx");
+            press_space(&mut h);
+            assert_eq!(body(&h), "a[ ] bx", "Space at the choice that is on is not typed; chosen with a click: {click}");
+            assert_eq!(said(&h).as_deref(), Some("South On"));
+        }
+    }
+
     #[test]
     fn space_is_typed_when_the_caret_is_not_at_a_check_box() {
         let mut h = check_box_harness("Keep this\nOne\n", &[1]);
@@ -863,11 +912,12 @@ mod tests {
     fn text_other_than_the_space_key_is_typed_in_front_of_the_check_box() {
         let mut h = check_box_harness("One", &[0]);
         let commit = egui::Event::Ime(egui::ImeEvent::Commit(" ".into()));
-        let erase = egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 2, after_chars: 0 });
+        let replace =
+            |before_chars| vec![egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars, after_chars: 0 }), egui::Event::Text(" ".into())];
         let steps = [
             (vec![egui::Event::Text("x".into())], "Onex[x]", "a letter"),
             (vec![commit], "Onex [ ]", "an input method's space"),
-            (vec![erase, egui::Event::Text(" ".into())], "One [x]", "a space in place of what an input method erased"),
+            (replace(2), "One [x]", "a space in place of what an input method erased"),
         ];
         for (events, text, what) in steps {
             click_check_box(&mut h, 0);
@@ -875,6 +925,15 @@ mod tests {
             crate::test_harness::frames(&mut h, 2);
             assert_eq!(body(&h), text, "{what}");
         }
+        // The text in front of the box is locked now, so the deletion is refused.
+        h.state_mut().run("select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)})).unwrap();
+        h.state_mut().run("developer.plainText", json!({})).unwrap();
+        h.state_mut().run("developer.properties", json!({"lockEdit": true})).unwrap();
+        let at = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body)[1].content_start();
+        h.state_mut().run("caret.set", json!({"pos": at})).unwrap();
+        h.input_mut().events.extend(replace(1));
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(body(&h), "One  [x]", "a space for text that an input method could not erase");
     }
 
     #[test]

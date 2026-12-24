@@ -30,6 +30,8 @@ struct Batch {
     interrupted_replacement: ReplacementDrop,
     /// An `ImeCommit` was seen: the `Text` after it is the committed string.
     committing: bool,
+    /// A `DeleteSurrounding` was seen: the `Text` after it is its replacement, also when the deletion was refused.
+    replacing: bool,
 }
 
 /// The page's editor input of one pass: text, editing keys, clipboard and IME, in the order they
@@ -64,6 +66,7 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         interrupted_preedit: std::mem::take(&mut app.canvas.ime_interrupted_preedit),
         interrupted_replacement: ReplacementDrop::None,
         committing: false,
+        replacing: false,
     };
     for e in inputs {
         // A key closed the window (Mod+W) or brought another forward: the pass's other inputs
@@ -86,6 +89,7 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
             // A key between a deletion and its text means that text is fresh input, not the
             // replacement the deletion promised (even when the key runs no command).
             app.session.clear_ime_text_join();
+            batch.replacing = false;
         }
         // Escape stops a running Ink Replay before anything else takes it.
         if matches!(e, EditorInput::Cancel) && crate::ink::stop_replay(app) {
@@ -529,6 +533,7 @@ fn move_key(mv: NavMove) -> Option<Key> {
 fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &EditorInput, b: &mut Batch) {
     match e {
         EditorInput::Text(t) => {
+            let replacing = std::mem::take(&mut b.replacing) || app.canvas.ime_join_text.is_some();
             if std::mem::take(&mut b.committing) {
                 ime_commit(app, ctx, pass, t);
             } else if t.chars().all(|c| !c.is_control()) && !t.is_empty() {
@@ -542,7 +547,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 }
                 // Typing with a text box selected types into it.
                 crate::objects::enter_text_box(app);
-                type_text(app, pass, ctx, t, false);
+                // The Space key ticks or clears the check box at the caret.
+                if &**t != " " || replacing || !crate::content_controls::space(app) {
+                    type_text(app, pass, ctx, t, false);
+                }
             }
         }
         EditorInput::ImeCommit => {
@@ -551,6 +559,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             b.committing = true;
         }
         EditorInput::DeleteSurrounding { before, after, unit, .. } => {
+            b.replacing = *before > 0 || *after > 0;
             if matches!(unit, SurroundingUnit::Bytes) {
                 delete_surrounding_bytes(app, pass, ctx, *before, *after);
             } else {
@@ -809,9 +818,6 @@ fn type_text(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context, text: &str
         typed
     } else if ime {
         app.run_ime("text.insert", json!({"text": text})).is_ok()
-    } else if text == " " && crate::content_controls::space(app) {
-        // The key ticked the check box at the caret.
-        return;
     } else {
         app.run("text.insert", json!({"text": text})).is_ok()
     };
