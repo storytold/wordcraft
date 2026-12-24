@@ -560,9 +560,14 @@ pub(crate) fn recover_settlements(root: &Path) {
                         remove_marker = false;
                     }
                 } else if old.exists() {
-                    let _ = std::fs::remove_dir_all(&target);
-                    let _ = std::fs::rename(&old, &target);
-                    if old.exists() {
+                    let aside = root.join(format!(".discard-{token}"));
+                    let moved = !target.exists() || std::fs::rename(&target, &aside).is_ok();
+                    if moved && std::fs::rename(&old, &target).is_ok() {
+                        let _ = std::fs::remove_dir_all(&aside);
+                    } else {
+                        if moved && aside.exists() && !target.exists() {
+                            let _ = std::fs::rename(&aside, &target);
+                        }
                         remove_marker = false;
                     }
                 }

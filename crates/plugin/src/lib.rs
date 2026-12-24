@@ -1401,20 +1401,25 @@ pub fn discover(extra: &[PathBuf]) -> Vec<PathBuf> {
 fn restore_direct_root(root: &Path, is_plugin: &impl Fn(&Path) -> bool) {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else { return };
     let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let mut best: Option<(std::time::SystemTime, u32, PathBuf)> = None;
     for e in entries.flatten() {
         let fname = e.file_name();
         let Some(fname) = fname.to_str() else { continue };
         let Some(rest) = fname.strip_prefix(".replaced-") else { continue };
         let Some((id, pid)) = rest.rsplit_once('-') else { continue };
-        if id != name || pid.parse::<u32>().is_err() {
+        let Ok(pid) = pid.parse::<u32>() else { continue };
+        let backup = e.path();
+        if id != name || !is_plugin(&backup) || backup.join(crate::install::PENDING_CONSENT).exists() {
             continue;
         }
-        let backup = e.path();
-        if is_plugin(&backup) {
-            let _ = std::fs::remove_dir_all(root);
-            let _ = std::fs::rename(&backup, root);
-            break;
+        let mtime = std::fs::metadata(&backup).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, p, _)| (mtime, pid) > (*t, *p)) {
+            best = Some((mtime, pid, backup));
         }
+    }
+    if let Some((_, _, backup)) = best {
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::rename(&backup, root);
     }
 }
 
@@ -1434,6 +1439,11 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             restore_direct_root(&root, &is_plugin);
         }
         if is_plugin(&root) {
+            if let Some(parent) = root.parent()
+                && let Some(_swap) = crate::install::swap_lock_wait(parent, std::time::Duration::from_secs(2))
+            {
+                crate::install::recover_settlements(parent);
+            }
             if root.join(crate::install::PENDING_CONSENT).exists()
                 && let Some(parent) = root.parent()
                 && let Some(_swap) = crate::install::swap_lock(parent)
@@ -1450,7 +1460,7 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
         // Only the lock owner may recover a swap; a missing target beside a backup may simply be
         // the middle of another process's two renames.
         let swap_guard = crate::install::swap_lock_wait(&root, std::time::Duration::from_secs(2));
-        let mut best_backup: std::collections::BTreeMap<String, (u32, PathBuf)> = std::collections::BTreeMap::new();
+        let mut best_backup: std::collections::BTreeMap<String, (std::time::SystemTime, u32, PathBuf)> = std::collections::BTreeMap::new();
         for e in entries.flatten() {
             if swap_guard.is_none() {
                 break;
@@ -1463,15 +1473,19 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
             let target = root.join(id);
             let backup = e.path();
             let backup_is_plugin = backup.join(MANIFEST).is_file() || backup.join(office::MANIFEST_FILE).is_file();
+            if !backup_is_plugin || backup.join(crate::install::PENDING_CONSENT).exists() {
+                continue;
+            }
             let pending_target = target.join(crate::install::PENDING_CONSENT).exists();
-            if backup_is_plugin && (!target.exists() || pending_target) {
-                let slot = best_backup.entry(id.to_string()).or_insert((pid, backup.clone()));
-                if pid > slot.0 {
-                    *slot = (pid, backup);
+            if !target.exists() || pending_target {
+                let mtime = std::fs::metadata(&backup).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                let slot = best_backup.entry(id.to_string()).or_insert((mtime, pid, backup.clone()));
+                if (mtime, pid) > (slot.0, slot.1) {
+                    *slot = (mtime, pid, backup);
                 }
             }
         }
-        for (id, (_, backup)) in best_backup {
+        for (id, (_, _, backup)) in best_backup {
             // An interrupted update whose candidate never got consent: restore the newest
             // proven predecessor; a pending first install has no backup and stays excluded.
             let target = root.join(&id);

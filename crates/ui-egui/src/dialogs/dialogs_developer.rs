@@ -369,6 +369,9 @@ fn current_modules(app: &mut WordApp, e: &Editor) -> Result<Vec<(String, String,
 fn check_module_baseline(app: &mut WordApp, e: &Editor, name: &str, source: &str) -> Result<(), String> {
     let current = current_modules(app, e)?.into_iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s);
     let baseline = e.modules.iter().find(|(n, _, _)| n == name).map(|(_, _, s)| s.clone());
+    if baseline.is_none() && current.is_none() {
+        return Err(format!("module {name} was removed outside this editor; its draft is preserved until the module returns"));
+    }
     if current != baseline && current.as_deref() != Some(source) {
         return Err(format!("module {name} changed outside this editor; reopen or reload it before saving"));
     }
@@ -820,7 +823,7 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
                                     .collect();
                                 fresh.current = fresh.modules.iter().position(|m| m.0 == current_name).unwrap_or(0);
                                 let mut parked = std::mem::take(&mut e.parked);
-                                parked.retain(|(n, _)| n != &current_name && fresh.modules.iter().any(|m| &m.0 == n));
+                                parked.retain(|(n, _)| n != &current_name);
                                 let selected = fresh.modules.get(fresh.current).map(|m| m.0.clone()).unwrap_or_default();
                                 if let Some(pos) = parked.iter().position(|(n, _)| *n == selected) {
                                     fresh.text = parked.remove(pos).1;
