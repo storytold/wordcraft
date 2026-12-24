@@ -462,10 +462,19 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
         // Record the successful startup independently of backup cleanup.
         let _ = std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy()));
         if let Some(_swap) = swap_lock_wait(root, std::time::Duration::from_secs(2)) {
-            if still_current() && old.exists() {
+            if still_current() {
                 let _ = std::fs::remove_dir_all(&old);
-            }
-            if (still_current() && !old.exists()) || !still_current() {
+                // Superseded backups from earlier interrupted publications are no longer needed.
+                let prefix = format!(".replaced-{}-", name.to_string_lossy());
+                if let Ok(entries) = std::fs::read_dir(root) {
+                    for entry in entries.flatten() {
+                        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                            let _ = std::fs::remove_dir_all(entry.path());
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&settled);
+            } else {
                 let _ = std::fs::remove_file(&settled);
             }
         }

@@ -87,7 +87,11 @@ impl Session {
         if self.depth == 0 && self.collab.room.is_some() {
             crate::collab::after_command(self, joins);
         }
-        self.collab.flush_error.is_none()
+        let ok = self.collab.flush_error.is_none();
+        if !ok {
+            self.collab.flush_error = None;
+        }
+        ok
     }
 
     pub fn run_ime(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {

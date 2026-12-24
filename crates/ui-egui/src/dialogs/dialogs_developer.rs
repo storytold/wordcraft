@@ -86,9 +86,9 @@ pub struct Editor {
     /// Whether `developer.modules` succeeded; insertion would otherwise show a partial list.
     pub loaded: bool,
     pub new_module: String,
-    /// Second click on Reload confirms discarding the current module's conflicting draft.
+    /// Module name and text for which a Reload confirmation was requested.
     #[serde(skip)]
-    pub confirm_reload: bool,
+    pub confirm_reload: Option<(String, String)>,
 }
 
 impl DevDialog {
@@ -800,19 +800,35 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
         {
             if elsewhere {
                 crossed(e);
-            } else if !e.confirm_reload {
-                e.confirm_reload = true;
-                e.error = Some(tl!("Press Reload again to discard this module's draft and load the provider's version.").to_string());
             } else {
-                let params = e.plugin.as_deref().map_or_else(|| json!({}), |p| json!({"plugin": p}));
-                match app.session.run("developer.modules", &params) {
-                    Ok(r) => {
-                        let mut fresh = editor_of(app, None, e.plugin.as_deref());
-                        fresh.parked = std::mem::take(&mut e.parked);
-                        fresh.confirm_reload = false;
-                        *e = fresh;
+                let current_name = e.modules.get(e.current).map(|m| m.0.clone()).unwrap_or_default();
+                let confirm_key = (current_name.clone(), e.text.clone());
+                if e.confirm_reload.as_ref() != Some(&confirm_key) {
+                    e.confirm_reload = Some(confirm_key);
+                    e.error = Some(tl!("Press Reload again to discard this module's draft and load the provider's version.").to_string());
+                } else {
+                    let params = e.plugin.as_deref().map_or_else(|| json!({}), |p| json!({"plugin": p}));
+                    match app.session.run("developer.modules", &params) {
+                        Ok(_) => {
+                            let old_modules = e.modules.clone();
+                            let mut fresh = editor_of(app, None, e.plugin.as_deref());
+                            if fresh.loaded {
+                                fresh.modules = fresh
+                                    .modules
+                                    .drain(..)
+                                    .map(|m| if m.0 == current_name { m } else { old_modules.iter().find(|o| o.0 == m.0).cloned().unwrap_or(m) })
+                                    .collect();
+                                fresh.current = fresh.modules.iter().position(|m| m.0 == current_name).unwrap_or(0);
+                                fresh.text = fresh.modules.get(fresh.current).map(|m| m.2.clone()).unwrap_or_default();
+                                let mut parked = std::mem::take(&mut e.parked);
+                                parked.retain(|(n, _)| n != &current_name);
+                                fresh.parked = parked;
+                            }
+                            fresh.confirm_reload = None;
+                            *e = fresh;
+                        }
+                        Err(err) => e.error = Some(err.to_string()),
                     }
-                    Err(err) => e.error = Some(err.to_string()),
                 }
             }
         }

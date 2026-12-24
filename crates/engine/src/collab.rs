@@ -528,6 +528,13 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         recovery_owner,
     };
     if let Err(e) = announce(&mut r) {
+        if r.recovery_owned
+            && let Some(dir) = &s.collab.recovery_dir
+        {
+            // Release the provisional read lease so the owner's normal Leave can remove the
+            // checkpoint even when nobody else ever joined.
+            room_file::drop_lease(dir, &recovery_name(&r.plugin, &r.room), r.client_id());
+        }
         // A failed join must not leave the previously open document replaced by a blank one.
         if mode == "join" {
             // Put the original document back by identity; a join with `path` may have opened
@@ -648,6 +655,7 @@ fn leave(s: &mut Session, prm: &Json) -> CmdResult {
 /// Leaves the room: tells the transport (unless it asked), keeps the document as it is.
 fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
     let Some(mut r) = s.collab.room.take() else { return };
+    s.collab.flush_error = None;
     // Accepted remote changes still waiting for refresh must reach the document before the
     // room is discarded (for example an update followed by collab/leave in one poll).
     if s.document_id() == r.document && r.refused.is_none() && r.replica.has_changes() {
