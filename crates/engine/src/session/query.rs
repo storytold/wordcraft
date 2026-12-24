@@ -469,8 +469,8 @@ impl Session {
     }
 
     /// The selected text as a copy puts it on the clipboard: [`Session::selected_text`]'s pieces
-    /// with symbol-font characters (Wingdings…) as their Unicode equivalents
-    /// ([`wordcraft_doc::Fragment::clipboard_text`]).
+    /// with symbol-font characters (Wingdings…) as their Unicode equivalents and manual line breaks
+    /// as vertical tabs ([`wordcraft_doc::Fragment::clipboard_text`]).
     pub fn selected_clipboard_text(&self) -> String {
         if let Some(segs) = self.column_segments() {
             return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).clipboard_text()).collect::<Vec<_>>().join("\n");

@@ -137,8 +137,9 @@ pub(crate) fn walk_between(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Pat
 pub(crate) enum TextMode {
     /// Every run, tracked deletions included ([`Paragraph::plain_text`]).
     Plain,
-    /// As shown on screen ([`Paragraph::shown_text`]).
-    Shown,
+    /// As shown on screen ([`Paragraph::shown_text`]), with a manual line break as a vertical
+    /// tab, so a copy's text tells it from a paragraph mark.
+    Clipboard,
     /// Without tracked deletions ([`Paragraph::final_text`]).
     Final,
     /// Displayed characters without tracked deletions ([`Paragraph::shown_final_text`]).
@@ -154,7 +155,7 @@ pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMod
             Block::Para(p) => {
                 out.push_str(&match mode {
                     TextMode::Plain => p.plain_text(),
-                    TextMode::Shown => p.shown_text(),
+                    TextMode::Clipboard => p.shown_text().replace(para::LINE_BREAK, "\u{B}"),
                     TextMode::Final => p.final_text(),
                     TextMode::ShownFinal => p.shown_final_text(),
                 });
@@ -166,7 +167,7 @@ pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMod
                     for c in &row.cells {
                         let mut s = String::new();
                         text_of(&c.blocks, &mut s, depth + 1, mode);
-                        cells.push(s.trim_end_matches('\n').replace('\n', " "));
+                        cells.push(s.trim_end_matches(['\n', '\u{B}']).replace(['\n', '\u{B}'], " "));
                     }
                     out.push_str(&cells.join("\t"));
                     out.push('\n');

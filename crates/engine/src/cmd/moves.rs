@@ -40,10 +40,11 @@ fn move_key(f: &Fragment) -> String {
 }
 
 /// Whether cut text is big enough to be moved rather than deleted and inserted, as Word does: a
-/// whole paragraph (it ends in, or holds, a paragraph mark) or at least a sentence.
+/// whole paragraph (it ends in, or holds, a paragraph mark), lines ended by a manual break, or at
+/// least a sentence.
 pub fn move_sized(text: &str) -> bool {
     let t = text.trim_end_matches([' ', '\u{a0}']);
-    if t.contains('\n') {
+    if t.contains(['\n', '\u{B}']) {
         return true;
     }
     let t = t.trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', ')']);
