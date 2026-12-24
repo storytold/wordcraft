@@ -306,7 +306,8 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
             let mut out = Vec::new();
             // What the results hold so far: past MAX_BATCH_OUTPUT the batch stops, rather than
             // keeping copies of a document command after command until the reply is written.
-            let mut size = 0usize;
+            // The array's own brackets and quotes come first, and each entry brings a comma.
+            let mut size = json_string_len("[]");
             for c in a.get("commands").and_then(Value::as_array).cloned().unwrap_or_default() {
                 let id = c.get("command").and_then(Value::as_str).unwrap_or("");
                 let r = exec(b, id, c.get("params").cloned().unwrap_or(json!({})), doc);
@@ -317,15 +318,19 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
                 };
                 // Counted as the reply stores it: the array is text content, so its quotes and
                 // backslashes are escaped again.
-                size = size.saturating_add(json_string_len(&entry.to_string()));
-                if size > MAX_BATCH_OUTPUT {
+                let cost = |entry: &Value| json_string_len(&entry.to_string()) - 1;
+                // Room stays for the entry that says what was left out, with an id as long as this one's.
+                let omitted = json!({"command": id, "ok": !failed, "omitted": true, "error": format!("the batch's results passed {MAX_BATCH_OUTPUT} bytes; this command's result is left out and the commands after it did not run")});
+                size = size.saturating_add(cost(&entry));
+                let full = size.saturating_add(cost(&omitted)) > MAX_BATCH_OUTPUT;
+                if full {
                     // `ok` stays the command's own outcome: a command that ran keeps its effect.
-                    out.push(json!({"command": id, "ok": !failed, "omitted": true, "error": format!("the batch's results passed {MAX_BATCH_OUTPUT} bytes; this command's result is left out and the commands after it did not run")}));
+                    out.push(omitted);
                     failed = true;
                 } else {
                     out.push(entry);
                 }
-                if failed && (!keep || size > MAX_BATCH_OUTPUT) {
+                if failed && (!keep || full) {
                     return ToolResult { content: vec![json!({"type": "text", "text": Value::Array(out).to_string()})], is_error: true };
                 }
             }
@@ -490,6 +495,17 @@ mod tests {
         assert_eq!(json_string_len(""), serde_json::to_string("").unwrap().len());
     }
 
+    /// Many small results are counted at their real length: what fits is not cut.
+    #[test]
+    fn a_batch_that_fits_exactly_is_sent_whole() {
+        let commands: Vec<Value> = (0..1000).map(|_| json!({"command": "edit.copy"})).collect();
+        let mut b = FixedReply { payload: "x".repeat(67_052), calls: 0 };
+        let r = call_tool(&mut b, "batch", &json!({"commands": commands}));
+        let sent = json_string_len(r.content[0]["text"].as_str().unwrap_or_default());
+        assert!(!r.is_error && b.calls == 1000, "{} commands ran, {sent} bytes", b.calls);
+        assert!(MAX_BATCH_OUTPUT - sent < 1_000, "{sent}");
+    }
+
     #[test]
     fn a_batch_budgets_the_escaped_text_it_returns() {
         // Each result is 2 MiB as JSON and 4 MiB once the array is stored as text.
@@ -498,6 +514,9 @@ mod tests {
         let r = call_tool(&mut b, "batch", &json!({"commands": commands, "keepGoing": true}));
         assert!(r.is_error);
         assert!(b.calls <= (MAX_BATCH_OUTPUT >> 22) + 1, "{} commands ran", b.calls);
+        // The whole reply is within the budget, what says which result is missing included, and close to it.
+        let sent = json_string_len(r.content[0]["text"].as_str().unwrap_or_default());
+        assert!(sent <= MAX_BATCH_OUTPUT && sent > MAX_BATCH_OUTPUT - (5 << 20), "{sent}");
     }
 
     #[test]
@@ -511,7 +530,7 @@ mod tests {
         assert!(r.is_error);
         assert!(b.calls <= (MAX_BATCH_OUTPUT >> 20) + 1, "{} commands ran", b.calls);
         let text = r.content[0]["text"].as_str().unwrap_or_default();
-        assert!(text.len() <= MAX_BATCH_OUTPUT + 1024, "{}", text.len());
+        assert!(json_string_len(text) <= MAX_BATCH_OUTPUT, "{}", json_string_len(text));
         assert!(text.contains("left out"));
         // The command whose result was dropped still ran, so it is not reported as failed.
         let last = serde_json::from_str::<Value>(text).unwrap().as_array().unwrap().last().cloned().unwrap();
