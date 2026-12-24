@@ -126,9 +126,7 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
         return Ok(());
     }
     let named = |s: &Session, r: Option<u32>| s.doc.move_name(r).is_some_and(|n| names.contains(n));
-    let w = wordcraft_doc::para::OBJ.len_utf8();
     for st in stories(s) {
-        let kept = super::review::kept_move_control_markers(&s.doc, st, names, accept);
         for path in s.doc.para_paths(st).into_iter().rev() {
             let Some(p) = s.doc.para(st, &path) else { continue };
             let ranges: Vec<(usize, usize, bool, bool)> =
@@ -137,25 +135,10 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
             if ranges.is_empty() && !mark_ins && !mark_del {
                 continue;
             }
-            let keep = kept.get(&path).map(Vec::as_slice).unwrap_or(&[]);
             let para = s.doc.para_mut(st, &path)?;
             for (a, b, ins, del) in ranges.into_iter().rev() {
                 if (del && accept) || (ins && !accept) {
-                    if keep.is_empty() {
-                        para.delete(a, b)?;
-                    } else {
-                        for &k in keep.iter().filter(|&&k| k >= a && k + w <= b) {
-                            para.format(k, k + w, &|c| {
-                                if ins {
-                                    c.ins = None;
-                                }
-                                if del {
-                                    c.del = None;
-                                }
-                            })?;
-                        }
-                        para.delete_except(a, b, keep)?;
-                    }
+                    para.delete(a, b)?;
                 } else {
                     para.format(a, b, &|c| {
                         if ins {

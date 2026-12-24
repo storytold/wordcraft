@@ -2750,3 +2750,52 @@ fn resolving_one_marker_in_a_move_removes_the_whole_control() {
     assert!(!s.doc.has_unbalanced_controls());
     assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().all(|r| r.props.del.is_none()));
 }
+
+/// #11930: resolving a single marker of an inner control inside a nested pair where only the inner
+/// control carries the move revision removes both inner markers without re-pairing `InnerStart`
+/// with `OuterEnd`.
+#[test]
+fn resolving_nested_control_in_a_move_keeps_outer_control() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef, para::OBJ};
+
+    let w = OBJ.len_utf8();
+    let make_nested = |kind: RevisionKind, inner_del: Option<u32>, inner_ins: Option<u32>| {
+        let mut doc = Document::from_text("");
+        let mut rev = Revision::new(kind, "Ada", "2026-12-24T00:00:00Z");
+        rev.move_name = Some("move1".into());
+        doc.revisions.push(rev);
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let outer = ContentControl::new(ControlKind::RichText);
+        let inner = ContentControl::new(ControlKind::Text { multi_line: false });
+        let inner_props = CharProps { ins: inner_ins, del: inner_del, ..Default::default() };
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(outer) }, &CharProps::default()).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(inner) }, &inner_props).unwrap();
+        p.insert_text(p.len(), "Ada", &inner_props).unwrap();
+        let inner_end_off = p.len();
+        p.insert_object(inner_end_off, InlineObject::ControlEnd, &inner_props).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlEnd, &CharProps::default()).unwrap();
+        (Session::new(doc), inner_end_off)
+    };
+
+    // Move source: select only InnerEnd and Accept.
+    let (mut s, inner_end_off) = make_nested(RevisionKind::Delete, Some(0), None);
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": inner_end_off}, "focus": {"block": 0, "off": inner_end_off + w}})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].control.kind, ControlKind::RichText);
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.len(), 2);
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.control_text(&ranges[0]), "");
+
+    // Move destination: select only InnerEnd and Reject.
+    let (mut s, inner_end_off) = make_nested(RevisionKind::Insert, None, Some(0));
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": inner_end_off}, "focus": {"block": 0, "off": inner_end_off + w}})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].control.kind, ControlKind::RichText);
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.len(), 2);
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.control_text(&ranges[0]), "");
+}
