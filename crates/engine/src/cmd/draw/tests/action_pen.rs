@@ -408,6 +408,41 @@ fn a_cross_out_over_a_hebrew_run_keeps_the_latin_text_before_it() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "ab", "only the Hebrew run goes: {out}");
 }
 
+/// A join curve touching a mixed-direction word at its visual extreme reaches the word: the
+/// first and last logical cells sit inside the run, so the word's hit box must union every glyph.
+/// The endpoint lands in the gap beside the visual extreme, where the nearest caret is an
+/// interior space boundary and the word is found by its visual box (`word_near`).
+#[test]
+fn a_join_hit_tests_a_mixed_direction_run_at_its_visual_extreme() {
+    let mut s = one_paragraph("abגד   second");
+    let map = text_map(&mut s);
+    let row = map.rows.first().expect("the line");
+    let word: Vec<_> = row.cells.iter().filter(|c| matches!(c.ch, 'a' | 'b' | 'ג' | 'ד')).collect();
+    assert_eq!(word.len(), 4, "the mixed-direction word's characters are mapped");
+    let first = word.iter().find(|c| c.ch == 'a').expect("the first logical character");
+    let last = word.iter().find(|c| c.ch == 'ד').expect("the last logical character");
+    let first_last = first.rect.union(&last.rect);
+    let visual_right = word.iter().map(|c| c.rect.right()).fold(f32::NEG_INFINITY, f32::max);
+    assert!(visual_right > first_last.right(), "a middle logical glyph is the visual extreme: {word:?}");
+    let spaces: Vec<_> = row.cells.iter().filter(|c| c.ch == ' ').collect();
+    assert_eq!(spaces.len(), 3, "three spaces separate the words");
+    let gap_x = spaces.get(2).map(|c| c.start_x).unwrap_or_default();
+    assert!(gap_x > first_last.right() + 8.0, "the gap point is beyond the first+last logical box's tolerance");
+    assert!(gap_x <= visual_right + 8.0, "the gap point is within the complete visual box's tolerance");
+    let second = row.cells.iter().find(|c| c.ch == 'd').expect("the second word ends on the line");
+    let second_x = second.rect.right();
+    let y = row.bottom + 7.0;
+    let pts: Vec<[f32; 2]> = (0..=20)
+        .map(|i| {
+            let t = i as f32 / 20.0;
+            [gap_x + (second_x - gap_x) * t, y + (t * std::f32::consts::PI).sin() * 16.0]
+        })
+        .collect();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("join"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "abגדsecond", "the three spaces between the words go");
+}
+
 /// A long unrecognised stroke is stored as ink with its endpoint kept: the command accepts
 /// more points than an ink stroke stores, so the fallback resamples rather than dropping the tail.
 #[test]

@@ -4,7 +4,10 @@
 //! two words joins them; a vertical line inside a word splits it; a caret between words puts the
 //! insertion point there; a backwards L moves the text after the point to a new line.
 //!
-//! The recogniser is geometry only: pure functions over the stroke's page points and a
+//! The stroke geometry (bounded sampling, iterative Ramer–Douglas–Peucker, retrace/loop/caret/
+//! shape classification and intersection primitives) is the shared `craft_geom::pen`; this
+//! module keeps WordCraft's [`Pos`]/[`StoryRef`]/layout text map and the editing adapters. The
+//! recogniser is geometry and text only: pure functions over the stroke's page points and a
 //! [`PageText`] (each line's characters on the page, built from the layout by [`page_text`]).
 //! It never touches the document. Unrecognised or too-small strokes stay ink, which the caller
 //! draws with `draw.stroke`. Every point list and coordinate is bounded before any work, so a
@@ -14,6 +17,7 @@
 //! down, the words are typed through the ordinary `text.insert` path (or the recogniser seam's
 //! `text` parameter), which is what the app's keyboard and IME already use.
 
+use craft_geom::pen;
 use serde_json::{Value, json};
 use wordcraft_doc::freeform::MAX_POINTS;
 use wordcraft_doc::{Path, Pos, StoryRef};
@@ -24,29 +28,13 @@ use crate::cmd::{delete_selection, pos_json, sel_result, split_para, type_text};
 use crate::{CmdError, CmdResult, Selection, Session, p};
 
 /// Most points a gesture is classified from (a longer stroke is sampled evenly).
-pub const MAX_GESTURE_POINTS: usize = 2_048;
+pub use craft_geom::pen::MAX_GESTURE_POINTS;
 /// Most characters one page's text map keeps, and one line's, so recognition stays bounded.
 const MAX_CELLS: usize = 4_000;
 const MAX_ROW_CELLS: usize = 600;
-/// Largest stroke coordinate kept, points.
-const MAX_COORD: f32 = 1.0e5;
-/// Smallest stroke (its longer side, points) that can be a gesture at all: a tap or tick stays ink.
-const MIN_GESTURE: f32 = 8.0;
-/// Smallest loop's longer side, points.
-const MIN_LOOP: f32 = 16.0;
-/// Longest a stroke may be compared with the chord between its ends before it is not a line.
-const LINE_RATIO: f32 = 1.12;
 /// Points either side of a stroke's vertical extent whose lines still join its map: a stroke on
 /// a line's edge, or just above its text, meets that line.
 const BAND_MARGIN: f32 = 8.0;
-/// How far apart (points, as a share of the stroke's size, within fixed bounds) the way out and
-/// the way back may be and still be the same ground: a cross-out drawn back over itself overlaps
-/// itself within a few points, where a loop's two legs are a line of text apart at least.
-const RETRACE_RATIO: f32 = 0.05;
-const RETRACE_MIN: f32 = 2.0;
-const RETRACE_MAX: f32 = 8.0;
-/// Most points sampled from each leg of a stroke when checking whether it retraces itself.
-const RETRACE_SAMPLES: usize = 48;
 
 /// A gesture recognised in a stroke.
 #[derive(Clone, Debug, PartialEq)]
@@ -163,8 +151,10 @@ impl RowBox {
             while self.cells.get(end).is_some_and(CharBox::is_word) {
                 end += 1;
             }
-            if let (Some(first), Some(last)) = (self.cells.get(start), self.cells.get(end.saturating_sub(1))) {
-                out.push((start, end, first.rect.union(&last.rect)));
+            // The visual box of a mixed-direction word is the union of every glyph's box; the
+            // first and last logical cells can both sit inside the run's middle.
+            if let Some(r) = self.cells.get(start..end).and_then(|cells| cells.iter().map(|c| c.rect).reduce(|a, b| a.union(&b))) {
+                out.push((start, end, r));
             }
             i = end;
         }
@@ -310,227 +300,6 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '\'' | '’' | '-')
 }
 
-/// Page points a gesture is recognised from: non-finite entries dropped, coordinates clamped to
-/// the page, runs of identical points and tiny steps dropped, and the count capped at
-/// [`MAX_GESTURE_POINTS`] by even sampling.
-fn clean(points: &[[f32; 2]], w: f32, h: f32) -> Vec<[f32; 2]> {
-    let (pw, ph) = (w.clamp(1.0, MAX_COORD), h.clamp(1.0, MAX_COORD));
-    let mut v: Vec<[f32; 2]> = Vec::new();
-    for p in points.iter().take(MAX_GESTURE_POINTS.saturating_mul(8)) {
-        let [x, y] = *p;
-        if !x.is_finite() || !y.is_finite() {
-            continue;
-        }
-        let q = [x.clamp(0.0, pw), y.clamp(0.0, ph)];
-        let close = v.last().is_some_and(|l| (l[0] - q[0]).abs() < 0.05 && (l[1] - q[1]).abs() < 0.05);
-        if !close {
-            v.push(q);
-        }
-    }
-    if v.len() > MAX_GESTURE_POINTS {
-        // Even sampling leaves room for the final sample, so a release endpoint appended after
-        // the drag samples still classifies the whole stroke.
-        let last = v.len() - 1;
-        let step = last as f32 / (MAX_GESTURE_POINTS - 1) as f32;
-        let mut out = Vec::with_capacity(MAX_GESTURE_POINTS);
-        for k in 0..MAX_GESTURE_POINTS - 1 {
-            let Some(p) = v.get(((k as f32 * step).round() as usize).min(last)) else { break };
-            out.push(*p);
-        }
-        if let Some(p) = v.last() {
-            out.push(*p);
-        }
-        v = out;
-    }
-    v
-}
-
-fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    (b[0] - a[0]).hypot(b[1] - a[1])
-}
-
-/// Length of the path through `p`.
-fn path_len(p: &[[f32; 2]]) -> f32 {
-    p.windows(2).filter_map(|w| Some((w.first()?, w.get(1)?))).map(|(a, b)| dist(*a, *b)).sum()
-}
-
-/// Bounds of `p`: left, top, width, height.
-fn bbox(p: &[[f32; 2]]) -> [f32; 4] {
-    let Some(first) = p.first() else { return [0.0; 4] };
-    let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0], first[1]);
-    for [x, y] in p {
-        (x0, y0, x1, y1) = (x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y));
-    }
-    [x0, y0, x1 - x0, y1 - y0]
-}
-
-/// Twice the signed area the closed polygon through `p` would have; 0 for a straight line.
-fn shoelace(p: &[[f32; 2]]) -> f32 {
-    let n = p.len();
-    let mut twice = 0.0;
-    for i in 0..n {
-        let (Some(a), Some(b)) = (p.get(i), p.get((i + n - 1) % n)) else { continue };
-        twice += a[0] * b[1] - b[0] * a[1];
-    }
-    twice
-}
-
-/// `n` points spread evenly along the path `p`, its ends included.
-fn sample(p: &[[f32; 2]], n: usize) -> Vec<[f32; 2]> {
-    let (Some(first), Some(last)) = (p.first().copied(), p.last().copied()) else { return Vec::new() };
-    let total = path_len(p);
-    if n < 2 || total <= 0.0 {
-        return vec![first, last];
-    }
-    let step = total / (n - 1) as f32;
-    let mut out = Vec::with_capacity(n);
-    let (mut want, mut walked) = (0.0f32, 0.0f32);
-    for w in p.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let len = dist(a, b);
-        while out.len() < n - 1 && want <= walked + len {
-            let t = if len > 0.0 { ((want - walked) / len).clamp(0.0, 1.0) } else { 0.0 };
-            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-            want += step;
-        }
-        walked += len;
-    }
-    out.push(last);
-    out
-}
-
-/// Whether the stroke runs out and comes back over the same ground: a cross-out drawn back over
-/// itself, which a loop never does. The way out is the leg from the start to the stroke's
-/// farthest point from it, the way back the rest; the stroke is doubled back when most of the
-/// way back lies within a few points of the way out.
-fn doubled_back(p: &[[f32; 2]], size: f32) -> bool {
-    let Some(first) = p.first().copied() else { return false };
-    let (mut turn, mut far) = (0usize, 0.0f32);
-    for (i, q) in p.iter().enumerate() {
-        let d = dist(first, *q);
-        if d > far {
-            (turn, far) = (i, d);
-        }
-    }
-    let (Some(way_out), Some(way_back)) = (p.get(..=turn), p.get(turn..)) else { return false };
-    let back = sample(way_back, RETRACE_SAMPLES);
-    let Some(rest) = back.get(1..).filter(|r| !r.is_empty()) else { return false };
-    let tol = (RETRACE_RATIO * size).clamp(RETRACE_MIN, RETRACE_MAX);
-    let out = sample(way_out, RETRACE_SAMPLES);
-    let near = rest.iter().filter(|q| out.windows(2).any(|w| seg_distance(w[0], w[1], **q) <= tol)).count();
-    near * 5 >= rest.len() * 4
-}
-
-/// Whether a stroke goes around and comes back: its ends meet, it is longer than its bounds, it
-/// does not retrace its own path, and it encloses much of those bounds (a doubled-back line
-/// doesn't).
-fn loop_shape(p: &[[f32; 2]]) -> bool {
-    let (Some(first), Some(last)) = (p.first(), p.last()) else { return false };
-    let [_, _, w, h] = bbox(p);
-    let size = w.max(h);
-    if size < MIN_LOOP {
-        return false;
-    }
-    let perim = path_len(p);
-    let gap = dist(*first, *last);
-    if gap > 0.25 * perim || perim < 2.0 * size {
-        return false;
-    }
-    if doubled_back(p, size) {
-        return false;
-    }
-    shoelace(p).abs() >= 0.18 * w * h
-}
-
-/// Ramer–Douglas–Peucker with an iterative stack (no recursion to bound).
-fn simplify(p: &[[f32; 2]], eps: f32) -> Vec<[f32; 2]> {
-    let n = p.len();
-    if n < 3 {
-        return p.to_vec();
-    }
-    let mut keep = vec![false; n];
-    if let Some(f) = keep.first_mut() {
-        *f = true;
-    }
-    if let Some(l) = keep.last_mut() {
-        *l = true;
-    }
-    let mut stack = vec![(0usize, n - 1)];
-    while let Some((a, b)) = stack.pop() {
-        let (Some(pa), Some(pb)) = (p.get(a), p.get(b)) else { continue };
-        let mut best = 0.0f32;
-        let mut at = None;
-        for i in (a + 1)..b {
-            let Some(q) = p.get(i) else { break };
-            let d = seg_distance(*pa, *pb, *q);
-            if d > best {
-                best = d;
-                at = Some(i);
-            }
-        }
-        if let Some(i) = at.filter(|_| best > eps)
-            && let Some(k) = keep.get_mut(i)
-            && !*k
-        {
-            *k = true;
-            stack.push((a, i));
-            stack.push((i, b));
-        }
-    }
-    p.iter().zip(&keep).filter(|(_, k)| **k).map(|(q, _)| *q).collect()
-}
-
-/// Distance from `p` to the segment `a`–`b`.
-fn seg_distance(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let len2 = dx * dx + dy * dy;
-    if len2 <= f32::EPSILON {
-        return dist(a, p);
-    }
-    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
-    dist([a[0] + dx * t, a[1] + dy * t], p)
-}
-
-/// Whether the segment `a`–`b` passes through `r` (Liang–Barsky).
-fn seg_hits_rect(a: [f32; 2], b: [f32; 2], r: &Rect) -> bool {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let (mut t0, mut t1) = (0.0f32, 1.0f32);
-    for (p, q) in [(-dx, a[0] - r.x), (dx, r.right() - a[0]), (-dy, a[1] - r.y), (dy, r.bottom() - a[1])] {
-        if p.abs() <= f32::EPSILON {
-            if q < 0.0 {
-                return false;
-            }
-        } else {
-            let t = q / p;
-            if p < 0.0 {
-                if t > t1 {
-                    return false;
-                }
-                t0 = t0.max(t);
-            } else {
-                if t < t0 {
-                    return false;
-                }
-                t1 = t1.min(t);
-            }
-        }
-    }
-    t0 < t1
-}
-
-/// Whether page point (x, y) is inside the closed loop `poly` (even–odd rule).
-fn inside(poly: &[[f32; 2]], x: f32, y: f32) -> bool {
-    let n = poly.len();
-    let mut odd = false;
-    for i in 0..n {
-        let (Some(a), Some(b)) = (poly.get(i), poly.get((i + n - 1) % n)) else { continue };
-        if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
-            odd = !odd;
-        }
-    }
-    odd
-}
-
 /// The words a closed loop selects: a word whose whole box is inside the loop is selected; a
 /// word only partly inside (a loop through it, or text without spaces between words) has the
 /// characters its box covers selected instead. Returns the first and last position, in document
@@ -538,13 +307,10 @@ fn inside(poly: &[[f32; 2]], x: f32, y: f32) -> bool {
 fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     let mut ranges: Vec<(Pos, Pos)> = Vec::new();
     for row in &text.rows {
-        for (start, end, _) in row.runs() {
+        for (start, end, r) in row.runs() {
             let cells = row.cells.get(start..end).unwrap_or_default();
-            // The visual box of a mixed-direction word is the union of every glyph's box; the
-            // first and last logical cells can both sit inside the run's middle.
-            let Some(r) = cells.iter().map(|c| c.rect).reduce(|a, b| a.union(&b)) else { continue };
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            let wrapped = inside(p, cx, cy) && inside(p, r.x, cy) && inside(p, r.right(), cy);
+            let wrapped = pen::inside(p, cx, cy) && pen::inside(p, r.x, cy) && pen::inside(p, r.right(), cy);
             if wrapped {
                 let (Some(first), Some(last)) = (cells.first(), cells.last()) else { continue };
                 ranges.push((first.pos.clone(), Pos { off: last.end, ..first.pos.clone() }));
@@ -552,7 +318,7 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
             }
             for c in cells {
                 let (cx, cy) = (c.rect.x + c.rect.w / 2.0, c.rect.y + c.rect.h / 2.0);
-                if inside(p, cx, cy) && inside(p, c.rect.x, cy) && inside(p, c.rect.right(), cy) {
+                if pen::inside(p, cx, cy) && pen::inside(p, c.rect.x, cy) && pen::inside(p, c.rect.right(), cy) {
                     ranges.push((c.pos.clone(), Pos { off: c.end, ..c.pos.clone() }));
                 }
             }
@@ -607,7 +373,7 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
             // Punctuation and other characters between enclosed words may be enclosed without
             // belonging to a word run; one outside the loop still rejects the selection.
             let (cx, cy) = (c.rect.x + c.rect.w / 2.0, c.rect.y + c.rect.h / 2.0);
-            if !(inside(p, cx, cy) && inside(p, c.rect.x, cy) && inside(p, c.rect.right(), cy)) {
+            if !(pen::inside(p, cx, cy) && pen::inside(p, c.rect.x, cy) && pen::inside(p, c.rect.right(), cy)) {
                 return None;
             }
         }
@@ -615,131 +381,20 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     Some((a, b))
 }
 
-/// The vertex of a caret (`^`) drawn between words, if the stroke is one.
-fn caret_vertex(p: &[[f32; 2]]) -> Option<[f32; 2]> {
-    let [_, _, w, h] = bbox(p);
-    let size = w.max(h);
-    if w < MIN_GESTURE || h < 0.25 * size {
-        return None;
-    }
-    let s = simplify(p, (0.08 * size).max(0.5));
-    let [a, v, b] = s.as_slice() else { return None };
-    let (la, lb) = (dist(*a, *v), dist(*b, *v));
-    if la < MIN_GESTURE || lb < MIN_GESTURE {
-        return None;
-    }
-    let ratio = la / lb;
-    if !(0.5..=2.0).contains(&ratio) {
-        return None;
-    }
-    // The vertex sits below both arms (the caret opens upward).
-    if v[1] < a[1] + 0.35 * la.min(lb) || v[1] < b[1] + 0.35 * la.min(lb) {
-        return None;
-    }
-    let (u, t) = ([a[0] - v[0], a[1] - v[1]], [b[0] - v[0], b[1] - v[1]]);
-    let cos = (u[0] * t[0] + u[1] * t[1]) / (la * lb);
-    if !(-0.5..=0.94).contains(&cos) {
-        return None;
-    }
-    (path_len(p) <= 1.35 * (la + lb)).then_some(*v)
-}
-
-/// An upright caret (vertex above both tips): the insertion caret opens upward, so this shape
-/// is not a gesture; keeping it ink stops its arms from falling through to a cross-out.
-fn upright_caret(p: &[[f32; 2]]) -> bool {
-    let [_, _, w, h] = bbox(p);
-    let size = w.max(h);
-    if w < MIN_GESTURE || h < 0.25 * size {
-        return false;
-    }
-    let s = simplify(p, (0.08 * size).max(0.5));
-    let [a, v, b] = s.as_slice() else { return false };
-    let (la, lb) = (dist(*a, *v), dist(*b, *v));
-    if la < MIN_GESTURE || lb < MIN_GESTURE {
-        return false;
-    }
-    let ratio = la / lb;
-    if !(0.5..=2.0).contains(&ratio) {
-        return false;
-    }
-    if v[1] > a[1] - 0.35 * la.min(lb) || v[1] > b[1] - 0.35 * la.min(lb) {
-        return false;
-    }
-    let (u, t) = ([a[0] - v[0], a[1] - v[1]], [b[0] - v[0], b[1] - v[1]]);
-    let cos = (u[0] * t[0] + u[1] * t[1]) / (la * lb);
-    (-0.5..=0.94).contains(&cos) && path_len(p) <= 1.35 * (la + lb)
-}
-
-/// A backwards L (down, then left): the point at the top of its vertical arm, where the text
-/// after it should start a new line. `None` when the stroke isn't one.
-fn backwards_l(p: &[[f32; 2]]) -> Option<[f32; 2]> {
-    let [_, _, w, h] = bbox(p);
-    let size = w.max(h);
-    if size < 12.0 {
-        return None;
-    }
-    let s = simplify(p, (0.08 * size).max(0.5));
-    let [a, corner, b] = s.as_slice() else { return None };
-    let (a, corner, b) = (*a, *corner, *b);
-    // The corner is the middle point whichever way round the L was drawn: one arm rises from it
-    // (the vertical one) and the other runs left from it. Which end is which follows from the
-    // arms' directions, not from which point is lowest, so an arm that slopes a little, or a
-    // stroke drawn from its other end, reads the same.
-    let (la, lb) = (dist(a, corner), dist(b, corner));
-    if la < 10.0 || lb < 10.0 {
-        return None;
-    }
-    let rises = |end: [f32; 2], len: f32| (end[0] - corner[0]).abs() <= 0.3 * len && corner[1] >= end[1] + 0.6 * len;
-    let left = |end: [f32; 2], len: f32| (end[1] - corner[1]).abs() <= 0.3 * len && end[0] <= corner[0] - 0.6 * len;
-    let (top, lv, lh) = if rises(a, la) && left(b, lb) {
-        (a, la, lb)
-    } else if rises(b, lb) && left(a, la) {
-        (b, lb, la)
-    } else {
-        return None;
-    };
-    let ratio = lv / lh;
-    ((0.35..=2.8).contains(&ratio) && path_len(p) <= 1.35 * (lv + lh)).then_some(top)
-}
-
-/// Whether the stroke is a single vertical line (so short it couldn't be a backwards L).
-fn vertical(p: &[[f32; 2]]) -> bool {
-    let [_, _, w, h] = bbox(p);
-    if h < 10.0 || w > 0.28 * h {
-        return false;
-    }
-    let (Some(first), Some(last)) = (p.first(), p.last()) else { return false };
-    let mid = [(first[0] + last[0]) / 2.0, (first[1] + last[1]) / 2.0];
-    let drift = p.iter().map(|q| (q[0] - mid[0]).abs()).fold(0.0, f32::max);
-    let (dx, dy) = ((last[0] - first[0]).abs(), (last[1] - first[1]).abs());
-    drift <= 0.18 * h + 1.0 && dy >= 0.85 * h && dx <= 0.3 * h && path_len(p) <= 1.35 * h
-}
-
 /// A split: the position in the middle of a vertical stroke drawn inside one word.
 fn split_point(p: &[[f32; 2]], text: &PageText) -> Option<Pos> {
     let (Some(first), Some(last)) = (p.first(), p.last()) else { return None };
-    let [_, y0, _, h] = bbox(p);
-    let pos = text.hit((first[0] + last[0]) / 2.0, y0 + h / 2.0)?;
+    let b = pen::bbox(p);
+    let pos = text.hit((first[0] + last[0]) / 2.0, b.y + b.h / 2.0)?;
     if !text.inside_word(&pos) {
         return None;
     }
     let row = text.row_at(&pos)?;
     // The line is about as tall as the stroke, not a stray mark somewhere else.
-    if h < 0.4 * (row.bottom - row.top) || h > 3.0 * (row.bottom - row.top).max(1.0) {
+    if b.h < 0.4 * (row.bottom - row.top) || b.h > 3.0 * (row.bottom - row.top).max(1.0) {
         return None;
     }
     Some(pos)
-}
-
-/// Whether a stroke is a curve (longer than the chord between its ends) rather than a line.
-fn curved(p: &[[f32; 2]]) -> bool {
-    let (Some(first), Some(last)) = (p.first(), p.last()) else { return false };
-    let chord = dist(*first, *last);
-    if chord < 12.0 {
-        return false;
-    }
-    let len = path_len(p);
-    len >= LINE_RATIO * chord && len <= 6.0 * chord
 }
 
 /// A join: the gap between the two words the curve's ends touch.
@@ -805,7 +460,8 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Crossed {
             }
             // Inset so a stroke running along a line's edge doesn't count every character.
             let r = c.rect.inset(c.rect.w * 0.1, c.rect.h * 0.25, c.rect.w * 0.1, c.rect.h * 0.25);
-            let hit = p.windows(2).filter_map(|w| Some((w.first()?, w.get(1)?))).any(|(a, b)| seg_hits_rect(*a, *b, &r));
+            let rect = pen::Rect::new(r.x, r.y, r.w, r.h);
+            let hit = p.windows(2).filter_map(|w| Some((w.first()?, w.get(1)?))).any(|(a, b)| pen::seg_hits_rect(*a, *b, rect));
             if hit {
                 hits.push((c.pos.clone(), c.end));
             }
@@ -867,36 +523,36 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Crossed {
 
 /// The gesture `points` makes on the page's text, if it makes one.
 pub fn classify(points: &[[f32; 2]], text: &PageText) -> Option<Gesture> {
-    let p = clean(points, text.w, text.h);
+    let p = pen::clean(points, text.w, text.h);
     if p.len() < 2 {
         return None;
     }
-    let [_, _, w, h] = bbox(&p);
-    if w.max(h) < MIN_GESTURE || path_len(&p) < MIN_GESTURE {
+    let b = pen::bbox(&p);
+    if b.w.max(b.h) < pen::MIN_GESTURE || pen::path_len(&p) < pen::MIN_GESTURE {
         return None;
     }
     // A loop selects. One drawn around no text is not an edit (it stays ink).
-    if loop_shape(&p) {
+    if pen::loop_shape(&p) {
         return enclosed(&p, text).map(|(a, b)| Gesture::Select { a, b });
     }
     // A caret between words puts the insertion point there.
-    if let Some(v) = caret_vertex(&p)
+    if let Some(v) = pen::caret_vertex(&p)
         && let Some(at) = text.hit(v[0], v[1]).filter(|at| text.at_gap(at)).map(|at| text.snap_gap(&at))
     {
         return Some(Gesture::Insert { at });
     }
     // An upright caret is not the insertion caret: keep it ink, never a cross-out.
-    if upright_caret(&p) {
+    if pen::upright_caret(&p) {
         return None;
     }
     // A backwards L moves the text after its top to a new line.
-    if let Some(top) = backwards_l(&p)
+    if let Some(top) = pen::backwards_l(&p)
         && let Some(at) = text.hit(top[0], top[1]).map(|at| text.snap_gap(&at))
     {
         return Some(Gesture::NewLine { at });
     }
     // A vertical line inside one word splits it.
-    if vertical(&p)
+    if pen::vertical(&p)
         && let Some(at) = split_point(&p, text)
     {
         return Some(Gesture::Split { at });
@@ -908,7 +564,7 @@ pub fn classify(points: &[[f32; 2]], text: &PageText) -> Option<Gesture> {
         Crossed::Rejected => None,
         Crossed::Range(a, b) => Some(Gesture::Delete { a, b }),
         Crossed::None => {
-            if curved(&p)
+            if pen::curved(&p)
                 && let Some((a, b)) = join_gap(&p, text)
             {
                 Some(Gesture::Join { a, b })
@@ -1054,28 +710,12 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
     text
 }
 
-/// The vertical extent of `points` (finite entries, clamped to height `h`), for a band-limited
-/// map. `None` when no entry is finite.
-fn band_of(points: &[[f32; 2]], h: f32) -> Option<(f32, f32)> {
-    let h = h.clamp(1.0, MAX_COORD);
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for [_, y] in points.iter().take(MAX_GESTURE_POINTS.saturating_mul(8)) {
-        if !y.is_finite() {
-            continue;
-        }
-        let y = y.clamp(0.0, h);
-        lo = lo.min(y);
-        hi = hi.max(y);
-    }
-    (lo <= hi).then_some((lo, hi))
-}
-
 /// The text map a stroke is recognised against: only the lines its vertical extent can reach
 /// (see [`page_text_near`]), or the whole page when no point is finite (nothing can be read from
 /// it). The live preview and the command both use this, so what the stroke shows is what it does.
 fn text_for_stroke(s: &Session, layout: &DocLayout, page: usize, points: &[[f32; 2]]) -> PageText {
     let h = layout.pages.get(page).map_or(1.0, |p| p.h);
-    match band_of(points, h) {
+    match pen::vertical_extent(points, h) {
         Some((y0, y1)) => page_text_near(s, layout, page, y0, y1),
         None => page_text(s, layout, page),
     }
@@ -1086,7 +726,7 @@ fn text_for_stroke(s: &Session, layout: &DocLayout, page: usize, points: &[[f32;
 /// can reach are mapped, so a dense page costs what the stroke meets, not the whole page.
 pub fn preview(s: &Session, layout: &DocLayout, page: usize, points: &[[f32; 2]]) -> Option<Gesture> {
     let h = layout.pages.get(page).map_or(1.0, |p| p.h);
-    band_of(points, h)?;
+    pen::vertical_extent(points, h)?;
     let text = text_for_stroke(s, layout, page, points);
     classify(points, &text)
 }
@@ -1106,7 +746,7 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         // endpoint kept, while a short one passes as validated (malformed raw entries dropped).
         let mut ink = v.clone();
         if let Some(o) = ink.as_object_mut() {
-            let stored_pts = if pts.len() > MAX_POINTS { sample(&pts, MAX_POINTS) } else { pts.clone() };
+            let stored_pts = if pts.len() > MAX_POINTS { pen::sample(&pts, MAX_POINTS) } else { pts.clone() };
             let stored: Vec<Value> = stored_pts.into_iter().map(|[x, y]| json!([x, y])).collect();
             o.insert("points".into(), Value::Array(stored));
         }
@@ -1471,14 +1111,5 @@ mod tests {
         // must not take the whole-word shortcut that would select the omitted glyph too.
         let g = classify(&loop_around(Rect::new(95.0, 95.0, 45.0, 22.0)), &text);
         assert_ne!(g.map(|g| g.name()), Some("select"), "the omitted visual extreme keeps the stroke out of a whole-word selection");
-    }
-
-    #[test]
-    fn clean_resampling_keeps_the_final_point() {
-        let n = MAX_GESTURE_POINTS + 5;
-        let pts: Vec<[f32; 2]> = (0..n).map(|i| [i as f32 * 0.1, 100.0]).collect();
-        let cleaned = clean(&pts, 1000.0, 1000.0);
-        assert_eq!(cleaned.len(), MAX_GESTURE_POINTS);
-        assert_eq!(cleaned.last(), Some(&[(n - 1) as f32 * 0.1, 100.0]), "the release endpoint survives resampling");
     }
 }
