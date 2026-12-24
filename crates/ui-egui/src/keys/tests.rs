@@ -1638,6 +1638,71 @@ fn ctrl_space_clears_formatting_on_windows() {
     assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }
 
+/// #11908: Find Next, Change Case and Word Count (on macOS Find Previous) run from their keys, not the steps of the
+/// framework's find bar, which has the same default keys and no place in WordCraft.
+#[test]
+fn find_next_change_case_and_word_count_run_from_their_keys() {
+    use craft::host::target::Os;
+    for os in [Os::Windows, Os::Mac] {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frame(&mut h);
+        run(&mut h, "text.insert", json!({"text": "one word, a word"}));
+        run(&mut h, "edit.find", json!({"text": "word"}));
+        caret(&mut h, 0);
+        let press = |h: &mut H, chord: &str| {
+            let (key, held) = craft::keymap::Chord::parse(chord).unwrap().to_egui_input(os);
+            mods_frame(h, held, vec![key_event(key, true, held)]);
+            mods_frame(h, Modifiers::NONE, vec![key_event(key, false, Modifiers::NONE)]);
+        };
+        let selected = |h: &H| {
+            let (start, end) = h.state().session.sel.ordered();
+            (start.off, end.off)
+        };
+        press(&mut h, "F3");
+        assert_eq!(selected(&h), (4, 8), "{os:?}: F3 goes to the first match");
+        press(&mut h, "Mod+G");
+        assert_eq!(selected(&h), (12, 16), "{os:?}: Mod+G goes to the next one");
+        press(&mut h, "Shift+F3");
+        assert_eq!(body(h.state()), "one word, a WORD", "{os:?}: Shift+F3 changes the case");
+        press(&mut h, "Mod+Shift+G");
+        if cfg!(target_os = "macos") {
+            assert_eq!(selected(&h), (4, 8), "{os:?}: Mod+Shift+G goes back to the first match");
+        } else {
+            let open = h.state().dialog_host.open_dialogs();
+            assert!(open.iter().any(|dialog| dialog.key.as_deref() == Some("wordCount")), "{os:?}: Mod+Shift+G counts the words");
+        }
+    }
+}
+
+/// #11908: no key pressed on the page ends at a framework command that WordCraft doesn't have. The keymap holds every
+/// command set of the libraries that are linked in, ahead of the app's own commands, so a new set can take a shortcut
+/// from WordCraft, or a character that Option types on macOS.
+#[test]
+fn no_key_on_the_page_ends_at_a_command_wordcraft_lacks() {
+    use craft::host::target::Os;
+    use craft::keymap::{Active, Lookup};
+    for os in [Os::Windows, Os::Mac] {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frame(&mut h);
+        let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("the board has a keymap");
+        // The engine's commands, the app's interface commands and those that the framework runs itself.
+        let runs = |id: &str| h.state().session.registry.get(id).is_some() || id.starts_with("ui.") || id.starts_with("window.");
+        let page = Active { typing: true, ..Active::NONE };
+        let mut lost = Vec::new();
+        for def in keymap.catalog().iter().filter(|def| def.scope.is_app() && !runs(&def.command.id)) {
+            for chord in keymap.bindings(&def.command).iter().map(|binding| binding.trigger.chord) {
+                if keymap.lookup(&chord, false, &page) == Lookup::Run(def.command.clone()) {
+                    let holders: Vec<_> = keymap.holders(&chord).into_iter().map(|command| command.id).collect();
+                    lost.push(format!("{}: {}", chord.display(os), holders.join(" before ")));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{os:?}: drop the defaults of these framework commands in `with_word_chords`: {lost:#?}");
+    }
+}
+
 /// #6940: the native paste event's text reaches `fill`, so a clipboard that no longer matches it
 /// (restored by an external tool) contributes no stale rich formats.
 #[test]

@@ -54,8 +54,14 @@ fn moved_by(typed: &[(&str, &str)], end: (u32, u32), paste: impl Fn(&mut Session
 fn a_line_break_never_matches_a_paragraph_mark_in_a_move() {
     let typed = [("one", "Calibri"), ("two", "Calibri"), ("three", "Calibri")];
     assert_eq!(moved(&typed, (1, 3), |s| s.clipboard.clone().unwrap()), 2);
-    // The same characters, but one paragraph with a manual line break.
-    assert_eq!(moved(&typed, (1, 3), |s| Fragment::from_text(&s.clipboard_text.replace('\n', "\u{B}"))), 0);
+    // The same characters from the same document, but one paragraph with a manual line break.
+    let own = |s: &Session, text: &str| {
+        let mut copy = Fragment::from_text(text);
+        copy.source = s.clipboard.as_ref().unwrap().source;
+        copy
+    };
+    assert_eq!(moved(&typed, (1, 3), |s| own(s, &s.clipboard_text)), 2);
+    assert_eq!(moved(&typed, (1, 3), |s| own(s, &s.clipboard_text.replace('\n', "\u{B}"))), 0);
 }
 
 /// Another program's copy with the cut's own text is a new insertion, not the move's destination.
@@ -72,6 +78,17 @@ fn a_paste_from_another_program_is_never_a_move() {
     }
     // Its own copy, by the same commands, is.
     assert_eq!(moved_by(&typed, (0, 12), |s| drop(run(s, "edit.paste", json!({})))), 2);
+    // So is its own copy by Paste Special, also when the clipboard gives it back as HTML or RTF.
+    for format in ["html", "rtf"] {
+        let special = |own: bool| {
+            moved_by(&typed, (0, 12), |s| {
+                let copy = if format == "html" { &s.clipboard_html } else { &s.clipboard_rtf };
+                let v = json!({"as": format, format: copy.clone(), "privateClipboard": own});
+                run(s, "edit.pasteSpecial", v);
+            })
+        };
+        assert_eq!((special(true), special(false)), (2, 0), "{format}");
+    }
 }
 
 #[test]
