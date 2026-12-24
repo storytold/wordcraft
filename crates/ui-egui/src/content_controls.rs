@@ -53,12 +53,22 @@ pub(crate) fn popup_open(app: &WordApp) -> bool {
     app.canvas.control_popup.is_some()
 }
 
-/// The control's content on screen, one rect per page it is on.
+/// The control's content on screen, one rect per page it is on; an empty control's caret.
 fn frames(app: &WordApp, layout: &DocLayout, body: &PageBody<'_>, r: &ControlRange) -> Vec<Rect> {
-    spans(app, layout, body, &r.content_start(), &r.end)
+    let a = r.content_start();
+    let mut out = spans(app, layout, body, &a, &r.end);
+    if out.is_empty()
+        && let Some(c) = layout.caret_on(&a, app.session.page_hint)
+        && let Some(page) = body.pages.iter().find(|p| p.page == c.page)
+    {
+        let top = page.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
+        out.push(Rect::from_min_size(top, vec2(0.0, c.height * page.scale as f32)));
+    }
+    out
 }
 
-/// The text from `a` to `end` on screen, one rect per page it is on.
+/// The text from `a` to `end` on screen, one rect per page it is on; none for text not drawn
+/// (hidden, or on a page not shown).
 fn spans(app: &WordApp, layout: &DocLayout, body: &PageBody<'_>, a: &Pos, end: &Pos) -> Vec<Rect> {
     let mut out: Vec<(usize, Rect)> = Vec::new();
     for (pi, sr) in layout.selection_rects(&app.session.doc, a, end, app.session.page_hint) {
@@ -69,13 +79,6 @@ fn spans(app: &WordApp, layout: &DocLayout, body: &PageBody<'_>, a: &Pos, end: &
             Some((_, u)) => *u = u.union(s),
             None => out.push((pi, s)),
         }
-    }
-    if out.is_empty()
-        && let Some(c) = layout.caret_on(a, app.session.page_hint)
-        && let Some(page) = body.pages.iter().find(|p| p.page == c.page)
-    {
-        let top = page.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
-        out.push((c.page, Rect::from_min_size(top, vec2(0.0, c.height * page.scale as f32))));
     }
     out.into_iter().map(|(_, r)| r).collect()
 }
@@ -90,6 +93,9 @@ struct ControlFrame {
 struct CheckTarget {
     rect: Rect,
     checked: bool,
+    /// Whether a click can change it (the access tree says so); a refused one is still a target,
+    /// so a click shows why in the status bar.
+    enabled: bool,
     radio: Option<RadioAccess>,
 }
 
@@ -279,6 +285,7 @@ impl Component for ContentControls<'_> {
                 let node = access.node(part, Role::CHECK_BOX);
                 node.name = Name::Text(tl!("Check box").to_string());
                 node.flags.set(Flags::CHECKED, target.checked);
+                node.enabled = target.enabled;
             }
         }
         if self.button.is_some() {
@@ -334,20 +341,33 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
                 label: if r.control.title.is_empty() { tl!("Radio choice").to_string() } else { r.control.title.clone() },
                 locked: !r.control.lock.can_edit(),
             });
-            checks.push(CheckTarget { rect, checked, radio });
+            checks.push(CheckTarget { rect, checked, enabled: r.control.lock.can_edit(), radio });
             check_at.push(r.content_start());
         }
     }
     // Legacy form check boxes (`FORMCHECKBOX` fields) tick on a click too.
     // The limit counts the boxes on the pages shown, so a box after the first few hundred in a
     // long form still takes a click.
-    for (at, checked) in legacy_check_boxes(&app.session.doc, story, app.session.view.field_codes) {
+    // Not while changes are tracked, nor inside a control locked against edits: the toggle refuses
+    // those (see `developer.toggleCheckBox`).
+    let legacy = legacy_check_boxes(&app.session.doc, story, app.session.view.field_codes);
+    let locks: Vec<ControlRange> = if legacy.is_empty() {
+        Vec::new()
+    } else {
+        app.session.doc.control_ranges(story).into_iter().filter(|r| !r.control.lock.can_edit()).collect()
+    };
+    let tracked = app.session.doc.settings.track_changes;
+    for (at, checked) in legacy {
         if checks.len() >= MAX_FRAMED {
             break;
         }
         let end = Pos { off: at.off + OBJ.len_utf8(), ..at.clone() };
-        if let Some(rect) = spans(app, layout, body, &at, &end).first().copied() {
-            checks.push(CheckTarget { rect, checked, radio: None });
+        let locked = locks.iter().any(|r| {
+            let cs = r.content_start();
+            (&at.path, at.off) < (&r.end.path, r.end.off) && (&end.path, end.off) > (&cs.path, cs.off)
+        });
+        if let Some(rect) = spans(app, layout, body, &at, &end).into_iter().find(|r| r.width() > 0.0) {
+            checks.push(CheckTarget { rect, checked, enabled: !tracked && !locked, radio: None });
             check_at.push(at);
         }
     }
@@ -646,6 +666,29 @@ mod tests {
         h.state_mut().run("view.fieldCodes", json!({})).unwrap();
         crate::test_harness::frames(&mut h, 3);
         assert!(h.query_by_role_and_label(Role::CheckBox, "Check box").is_none(), "no box is offered over the field code");
+    }
+
+    /// A legacy check box in hidden text is not drawn, so it offers no box to click (it took the
+    /// text after it before); one the toggle would refuse, while changes are tracked, says in the
+    /// access tree that it can't be changed.
+    #[test]
+    fn a_hidden_legacy_check_box_offers_no_box_and_a_refused_one_says_so() {
+        use egui::accesskit::Role;
+        let with_box = |hidden: bool| {
+            let mut doc = wordcraft_doc::Document::from_text("Agree");
+            let form = r#"<w:ffData><w:name w:val="Check1"/><w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox></w:ffData>"#.to_string();
+            let field = InlineObject::Field { instr: " FORMCHECKBOX ".into(), result: String::new(), locked: false, dirty: false, code: false, form };
+            let props = wordcraft_doc::props::CharProps { hidden: hidden.then_some(true), ..Default::default() };
+            doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(0, field, &props).unwrap();
+            harness(WordApp::new(wordcraft_engine::Session::new(doc), Default::default()))
+        };
+        let h = with_box(true);
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Check box").is_none(), "no box over the text after a hidden one");
+        let mut h = with_box(false);
+        assert!(!h.get_by_role_and_label(Role::CheckBox, "Check box").accesskit_node().is_disabled());
+        h.state_mut().session.doc.settings.track_changes = true;
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.get_by_role_and_label(Role::CheckBox, "Check box").accesskit_node().is_disabled(), "tracked, it can't be changed");
     }
 
     /// #11882: a screen reader learns from a check box's node whether the box is ticked.
