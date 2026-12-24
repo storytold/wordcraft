@@ -3380,18 +3380,20 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
 /// owner ambiguity so competing `officeDocument` or `glossaryDocument` roots never suppress it
 /// silently.
 ///
-/// Runs inside `check_document`, after three early returns that skip every document check
-/// including this one, each leaving the report `Incomplete`: (a) mixed Transitional/Strict
-/// `officeDocument` entry points (profile ambiguous); (b) a Strict entry-point profile
-/// (unsupported); and (c) an established main/glossary owner root that is not a supported
-/// Transitional root (`owner_roots_supported` fails). Selection independence from document owner
-/// ambiguity does not make the rule run on unsupported profiles: on those three shapes the rule
-/// does not run at all.
+/// Runs inside `check_document`, after three early returns that fire when document owner
+/// selection is unambiguous (`!pkg.roots_ambiguous`) and skip every document check including this
+/// one (each records incomplete coverage): (a) mixed Transitional/Strict `officeDocument` entry
+/// points (profile ambiguous); (b) a Strict entry-point profile (unsupported); and (c) an
+/// established main/glossary owner root that is not a supported Transitional root
+/// (`owner_roots_supported` fails). Selection independence cannot override a return that fires
+/// (including on unsupported profiles): on an unambiguous package with one of those three shapes,
+/// the rule does not run. Ambiguous document owners bypass those guards entirely and the check
+/// still runs — that bypass is the independence the contract claims.
 fn check_core_properties(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COREPROP-TIMESTAMP";
         collections: "-";
-        scope: "package-level core-properties part selected from _rels/.rels; independent of document owner ambiguity, but runs inside check_document after three early returns that skip every document check including this one (each leaving the report Incomplete): (a) mixed Transitional/Strict officeDocument entry points (profile ambiguous), (b) a Strict entry-point profile (unsupported), and (c) an established main/glossary owner root that is not a supported Transitional root (owner_roots_supported fails); selection independence does not make the rule run on unsupported profiles: on those three shapes the rule does not run at all";
+        scope: "package-level core-properties part selected from _rels/.rels; independent of document owner ambiguity, but runs inside check_document after three early returns that fire when document owner selection is unambiguous (!pkg.roots_ambiguous) and skip every document check including this one (each records incomplete coverage): (a) mixed Transitional/Strict officeDocument entry points (profile ambiguous), (b) a Strict entry-point profile (unsupported), and (c) an established main/glossary owner root that is not a supported Transitional root (owner_roots_supported fails); selection independence cannot override a return that fires (including on unsupported profiles): on an unambiguous package with one of those three shapes, the rule does not run; ambiguous document owners bypass those guards entirely and the check still runs — that bypass is the independence the contract claims";
         loss: "source unavailable, malformed, or case-colliding; XML event/depth budget; element/value capture caps";
         fallback: "retain prefix findings; abstain and mark Incomplete on selection or scan loss; record COREPROP-TIMESTAMP in checks_run only after a complete scan";
         package_loss: "independent";
