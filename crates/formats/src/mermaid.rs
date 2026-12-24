@@ -34,6 +34,9 @@ const DRAW_BUDGET: u64 = 256 << 20;
 const PX_TO_PT: f64 = 0.75;
 /// PNG text metadata key holding the Mermaid source a diagram picture was rendered from.
 pub const MERMAID_PNG_KEY: &str = "wordcraft:mermaid";
+/// PNG text metadata key holding a fingerprint of the picture's pixels, so an unrelated or
+/// edited PNG carrying a `wordcraft:mermaid` text key is not mistaken for a generated diagram.
+pub const MERMAID_PIXELS_KEY: &str = "wordcraft:mermaid-pixels";
 /// Longest side of a rendered diagram on the page, in points.
 const MAX_PICTURE_SIDE_PT: f64 = 2_000.0;
 /// Smallest longest side of a rendered diagram on the page, in points.
@@ -90,13 +93,62 @@ fn render_inner(source: &str) -> Result<Rendered, String> {
         draw::render(&parsed, ts, width_px, height_px, 0, DRAW_BUDGET).map_err(|e| format!("the diagram could not be drawn: {}", e.message))?;
     let mut image = craft_image_codecs::Image::from_u8(width_px, height_px, craft_image_codecs::ChannelLayout::Rgba, pixmap.data().to_vec())
         .map_err(|e| format!("the diagram picture could not be built: {e}"))?;
-    // Keep the source in the PNG's text metadata so exporting Markdown can restore the diagram
-    // fence, even after the document was edited (the picture bytes travel with the document).
+    // Keep the source and pixel fingerprint in the PNG's text metadata so exporting Markdown
+    // can restore the diagram fence, even after the document was edited (the picture bytes
+    // travel with the document). The fingerprint rejects unrelated PNGs that happen to carry
+    // the source key.
+    let fingerprint = pixel_fingerprint(width_px, height_px, pixmap.data());
     image.meta.text.push((MERMAID_PNG_KEY.to_string(), source.to_string()));
+    image.meta.text.push((MERMAID_PIXELS_KEY.to_string(), fingerprint));
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
         .map_err(|e| format!("the diagram picture could not be encoded: {e}"))?;
     let (width_pt, height_pt) = picture_size(w, h)?;
     Ok(Rendered { png, width_pt, height_pt })
+}
+
+/// Source of a generated diagram picture, if `bytes` is a PNG carrying valid Mermaid source
+/// metadata and a matching pixel fingerprint. Other pictures, even those with a forged or stray
+/// `wordcraft:mermaid` text key, return `None` and stay ordinary pictures on export.
+pub fn source_from_png(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let keyword = MERMAID_PNG_KEY.as_bytes();
+    if !bytes.windows(keyword.len()).any(|window| window == keyword) {
+        return None;
+    }
+    let image = craft_image_codecs::decode(bytes).ok()?;
+    if image.layout() != craft_image_codecs::ChannelLayout::Rgba {
+        return None;
+    }
+    let pixels = image.as_u8()?;
+    let expected = pixel_fingerprint(image.width(), image.height(), pixels);
+    let text = image.meta.text;
+    let source = text.iter().find(|(key, _)| key == MERMAID_PNG_KEY)?.1.clone();
+    let stored = &text.iter().find(|(key, _)| key == MERMAID_PIXELS_KEY)?.1;
+    if *stored != expected || !valid_diagram_source(&source) {
+        return None;
+    }
+    Some(source)
+}
+
+/// Whether `source` is a Mermaid diagram our renderer accepts, within the same bounds import
+/// uses. Used to validate metadata read back from a picture.
+fn valid_diagram_source(source: &str) -> bool {
+    if source.len() > MAX_SOURCE_BYTES || source.trim().is_empty() {
+        return false;
+    }
+    mermaid_svg::parse(source).is_ok_and(|diagram| preflight_diagram(&diagram).is_ok())
+}
+
+/// Stable 64-bit FNV-1a fingerprint of an RGBA picture's dimensions and pixels.
+fn pixel_fingerprint(width: u32, height: u32, pixels: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in width.to_le_bytes().into_iter().chain(height.to_le_bytes()).chain(pixels.iter().copied()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Reject diagrams whose syntax parses to an unreasonable amount of drawing work before the SVG

@@ -57,14 +57,13 @@ pub fn export(doc: &Document) -> Result<String, String> {
     if sources.is_empty() {
         return Ok(craft_markdown::export(&to_shared(doc)?));
     }
-    // Give every diagram picture a unique temporary alt token that cannot collide with document
-    // text or diagram sources. Restoring the fence then matches each picture's own placeholder,
-    // not an example in a code block or another diagram's inserted source.
+    // Give every diagram picture a unique temporary alt token; retry only if serialized
+    // document text already contains that token. Diagram sources are never searched: spans are
+    // collected before any source is inserted, so a source that looks like a token cannot
+    // interfere. If all attempts collide, fall back to ordinary serialization instead of
+    // blocking Markdown export.
     for attempt in 0..64usize {
         let prefix = format!("WCMERMAIDEXPORT{attempt}TOKEN");
-        if sources.values().any(|source| source.contains(&prefix)) {
-            continue;
-        }
         let mut stamped = doc.clone();
         let mut replacements = Vec::new();
         stamp_diagram_images(&mut stamped.body, &sources, &prefix, &mut replacements);
@@ -76,31 +75,19 @@ pub fn export(doc: &Document) -> Result<String, String> {
             return Ok(restored);
         }
     }
-    Err("the Markdown could not be written: no free placeholder for a Mermaid diagram was found".into())
+    Ok(craft_markdown::export(&to_shared(doc)?))
 }
 
-/// Sources of media that carry Mermaid source metadata, keyed by media key. Alt text is not
+/// Sources of media that are generated Mermaid pictures, keyed by media key. Alt text is not
 /// consulted, so a user-edited label does not hide the diagram source.
 fn diagram_media_sources(doc: &Document) -> HashMap<String, String> {
     let mut sources = HashMap::new();
     for (key, bytes) in &doc.media {
-        if let Some(source) = png_mermaid_source(bytes) {
+        if let Some(source) = mermaid::source_from_png(bytes) {
             sources.insert(key.clone(), source);
         }
     }
     sources
-}
-
-fn png_mermaid_source(bytes: &[u8]) -> Option<String> {
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let keyword = mermaid::MERMAID_PNG_KEY.as_bytes();
-    if !bytes.windows(keyword.len()).any(|window| window == keyword) {
-        return None;
-    }
-    let image = craft_image_codecs::decode(bytes).ok()?;
-    image.meta.text.into_iter().find(|(key, _)| key == mermaid::MERMAID_PNG_KEY).map(|(_, source)| source)
 }
 
 fn stamp_diagram_images(blocks: &mut [Arc<Block>], sources: &HashMap<String, String>, prefix: &str, out: &mut Vec<(String, String)>) {
@@ -255,7 +242,10 @@ fn prepare(text: &str) -> Option<Prepared> {
     if scanned.is_empty() {
         return None;
     }
-    let tokens = placeholder_tokens(text, scanned.len());
+    let Some(tokens) = placeholder_tokens(text, scanned.len()) else {
+        log::warn!("markdown: the document text conflicts with Mermaid placeholder names; Mermaid diagrams are kept as code");
+        return None;
+    };
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     let mut blocks = Vec::with_capacity(scanned.len());
     for (block, token) in scanned.into_iter().zip(tokens) {
@@ -269,19 +259,23 @@ fn prepare(text: &str) -> Option<Prepared> {
     Some(Prepared { text: lines.join("\n"), blocks })
 }
 
+/// How many placeholder prefixes to try before keeping every Mermaid block as code.
+const PLACEHOLDER_ATTEMPTS: usize = 8;
+
 /// Placeholder heading tokens absent from the source both raw and after HTML entity decoding, so
 /// only the headings we inserted can match them. One nonce is chosen for all blocks, after one
-/// scan of the source.
-fn placeholder_tokens(text: &str, count: usize) -> Vec<String> {
+/// scan of the source. Tokens contain no ASCII punctuation, so Markdown backslash escapes cannot
+/// spell one without its literal characters appearing in the raw or decoded text. The attempt
+/// count is capped so conflicting source text cannot make import do unbounded rescans.
+fn placeholder_tokens(text: &str, count: usize) -> Option<Vec<String>> {
     let decoded = crate::html::unescape(text);
-    let mut nonce = 0usize;
-    loop {
-        let prefix = format!("\u{E000}wordcraft-mermaid-{nonce}-");
+    for nonce in 0..PLACEHOLDER_ATTEMPTS {
+        let prefix = format!("\u{E000}wordcraftmermaid{nonce}x");
         if !text.contains(&prefix) && !decoded.contains(&prefix) {
-            return (0..count).map(|index| format!("{prefix}{index}\u{E001}")).collect();
+            return Some((0..count).map(|index| format!("{prefix}{index}\u{E001}")).collect());
         }
-        nonce += 1;
     }
+    None
 }
 
 /// The indentation of the content of a CommonMark list item starting on `line`, if one does.
@@ -433,6 +427,9 @@ fn replace_blocks(doc: &mut Document, blocks: &[BlockPlan]) -> Result<(), String
     let mut positions = vec![None; blocks.len()];
     for (pos, block) in doc.body.iter().enumerate() {
         let Some(paragraph) = block.as_para() else { continue };
+        if paragraph.props.style.as_deref() != Some("Heading1") {
+            continue;
+        }
         if let Some(&index) = wanted.get(paragraph.text.as_str()) {
             positions[index] = Some(pos);
         }

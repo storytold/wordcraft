@@ -412,6 +412,49 @@ fn mermaid_markdown_export_does_not_rewrite_matching_code_example() {
     assert_eq!(out.matches("```mermaid").count(), 1, "{out}");
 }
 
+/// A diagram source that mentions every export token prefix still exports: source text is
+/// never searched for collision, only serialized document content is.
+#[test]
+fn mermaid_markdown_export_ignores_export_prefixes_in_source() {
+    let prefixes: String = (0..64).map(|i| format!("WCMERMAIDEXPORT{i}TOKEN")).collect::<Vec<_>>().join(" ");
+    let source = format!("flowchart TD\n%% {prefixes}\n  A --> B\n");
+    let doc = crate::markdown::import(&format!("```mermaid\n{source}```\n")).unwrap();
+    let out = crate::markdown::export(&doc).unwrap();
+    assert!(out.contains("```mermaid\n") && out.contains("A --> B"), "{out}");
+    assert!(!out.contains("image.png"), "{out}");
+}
+
+/// An unrelated PNG that merely carries a `wordcraft:mermaid` text key is not rewritten into a
+/// Mermaid fence, because its pixels do not match the generated diagram fingerprint.
+#[test]
+fn mermaid_markdown_export_ignores_ordinary_png_with_mermaid_text_key() {
+    let mut image = craft_image_codecs::Image::from_u8(2, 2, craft_image_codecs::ChannelLayout::Rgba, vec![255; 16]).unwrap();
+    image.meta.text.push(("wordcraft:mermaid".into(), "flowchart TD\n  A --> B\n".into()));
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut doc = Document::new();
+    let media = doc.add_media(png, "png");
+    let mut p = Paragraph::with_text("", CharProps::default());
+    p.insert_object(
+        0,
+        InlineObject::Image {
+            media,
+            w: 20.0,
+            h: 20.0,
+            alt: "Mermaid diagram: flowchart TD".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
+        &CharProps::default(),
+    )
+    .unwrap();
+    doc.body = vec![para_block(p)];
+    let out = String::from_utf8(export("md", &doc).unwrap().unwrap()).unwrap();
+    assert!(!out.contains("```mermaid"), "{out}");
+    assert!(out.contains("![Mermaid diagram: flowchart TD](image.png)"), "{out}");
+}
+
 /// Diagram restoration uses its PNG metadata, not the editable alt text: changing the label
 /// still writes the Mermaid fence back.
 #[test]
@@ -453,16 +496,30 @@ fn mermaid_fence_inside_list_stays_code() {
     assert_eq!(doc.media.len(), 1, "indented top-level fence renders");
 }
 
-/// A user paragraph whose HTML entities decode to a placeholder-looking token is not mistaken
-/// for the generated heading when a real diagram follows it.
+/// User paragraphs whose text equals a placeholder through HTML entities or Markdown escapes are
+/// not mistaken for the generated heading when a real diagram follows them.
 #[test]
 fn mermaid_placeholder_cannot_collide_with_decoded_entity_text() {
-    let md = "&#xE000;wordcraft-mermaid-0-0&#xE001;\n\n```mermaid\nflowchart TD\n  A --> B\n```\n";
+    let md = "\u{E000}wordcraft\\-mermaid-0-0\u{E001}\n\n&#xE000;wordcraftmermaid0x0&#xE001;\n\n```mermaid\nflowchart TD\n  A --> B\n```\n";
     let doc = crate::markdown::import(md).unwrap();
     assert_eq!(doc.media.len(), 1, "the real diagram is rendered");
     let text = doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert!(text.contains("\u{E000}wordcraft-mermaid-0-0\u{E001}"), "{text:?}");
+    assert!(text.contains("\u{E000}wordcraftmermaid0x0\u{E001}"), "{text:?}");
     assert!(!text.contains("flowchart TD"), "{text:?}");
+}
+
+/// If source text conflicts with every placeholder prefix attempt, import stops trying and keeps
+/// the Mermaid block as ordinary code instead of scanning unboundedly.
+#[test]
+fn mermaid_placeholder_prefix_conflicts_keep_diagram_as_code() {
+    let conflicts: String = (0..8).map(|nonce| format!("\u{E000}wordcraftmermaid{nonce}x")).collect();
+    let md = format!("{conflicts}\n\n```mermaid\nflowchart TD\n  A --> B\n```\n");
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(&md).unwrap());
+    assert!(warned.iter().any(|w| w.contains("conflicts with Mermaid placeholder names")), "{warned:?}");
+    assert!(doc.media.is_empty(), "no diagram is rendered when the placeholder namespace conflicts");
+    let text = doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("flowchart TD") && text.contains("A --> B"), "{text:?}");
 }
 
 /// Packet ranges are bounded before the SVG renderer expands every bit into a cell.
