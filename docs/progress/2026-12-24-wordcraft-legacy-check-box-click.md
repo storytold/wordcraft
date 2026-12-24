@@ -1,0 +1,1 @@
+- 2026-12-24 · A legacy form check box (a `FORMCHECKBOX` field) ticks and clears on a click, and through `developer.toggleCheckBox` by its position; saved, its `w:checkBox` holds the state last, in schema order, and the rest of the field is kept.

@@ -9,6 +9,7 @@
 use serde_json::{Value, json};
 use std::sync::Arc;
 use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock, ControlRange, ListItem, MAX_CONTROL_TEXT, MAX_LIST_ITEMS};
+use wordcraft_doc::legacy_form::LegacyForm;
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::props::{CharProps, Rgb, TextColor};
 use wordcraft_doc::styles::{Style, StyleKind};
@@ -667,7 +668,42 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
     }
 }
 
+/// The legacy form check box (a `FORMCHECKBOX` field) at `at` or just before it, as the caret
+/// stands after a box that was clicked; its position and whether it is ticked.
+fn legacy_check_box_near(s: &Session, at: &Pos) -> Option<(Pos, bool)> {
+    let para = s.doc.para_at(at)?;
+    let w = OBJ.len_utf8();
+    [Some(at.off), at.off.checked_sub(w)].into_iter().flatten().find_map(|off| match para.object_at(off)? {
+        InlineObject::Field { form, .. } => match LegacyForm::parse(form)? {
+            LegacyForm::CheckBox { checked, .. } => Some((Pos { off, ..at.clone() }, checked)),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Tick or clear the legacy check box at `at`: only its `w:ffData` changes (see
+/// [`LegacyForm::with_check_box_state`]); the field's code, result and bookmark stay.
+fn set_legacy_check_box(s: &mut Session, at: &Pos, now: bool) -> CmdResult {
+    let para = s.doc.para_mut(at.story, &at.path)?;
+    let Some(InlineObject::Field { form, .. }) = para.object_at_mut(at.off) else {
+        return Err(CmdError::Disabled("the selection isn't in a check box".into()));
+    };
+    *form = LegacyForm::with_check_box_state(form, now).ok_or_else(|| CmdError::Disabled("the selection isn't in a check box".into()))?;
+    // A new revision, so the paragraph is laid out (and the box drawn) again.
+    para.touch();
+    Ok(json!({"checked": now}))
+}
+
 fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
+    if p::str(v, "control").is_none() {
+        let at = v.get("at").and_then(super::parse_pos).unwrap_or_else(|| s.sel.focus.clone());
+        if s.doc.control_at(&at).is_none()
+            && let Some((pos, checked)) = legacy_check_box_near(s, &at)
+        {
+            return set_legacy_check_box(s, &pos, p::bool(v, "value").unwrap_or(!checked));
+        }
+    }
     let r = target(s, v)?;
     let ControlKind::CheckBox { checked, .. } = r.control.kind else {
         return Err(CmdError::Disabled("the selection isn't in a check box".into()));
@@ -867,6 +903,72 @@ mod editing_tests {
     }
     fn info(s: &mut Session) -> serde_json::Value {
         run(s, "developer.control", json!({}))
+    }
+
+    /// A legacy form check box (`FORMCHECKBOX`) in a table cell, as a form generator writes
+    /// it (`w:default` before `w:sizeAuto`), ticks and clears through `developer.toggleCheckBox`
+    /// by its position or with the caret just after it. Saved, only `w:checkBox` changes, its
+    /// state last in schema order; the field's runs and bookmark are as they were. It did nothing.
+    #[test]
+    fn a_legacy_form_check_box_toggles_and_saves_its_state() {
+        use wordcraft_doc::InlineObject;
+        use wordcraft_doc::legacy_form::LegacyForm;
+        const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        const RELS: &str = r#"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#;
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let ff = r#"<w:ffData><w:name w:val="Check1"/><w:enabled w:val="true"/><w:calcOnExit w:val="false"/><w:checkBox><w:default w:val="false"/><w:sizeAuto w:val="true"/></w:checkBox></w:ffData>"#;
+        let field = format!(
+            r#"<w:r><w:fldChar w:fldCharType="begin">{ff}</w:fldChar></w:r><w:bookmarkStart w:id="0" w:name="Check1"/><w:r><w:instrText xml:space="preserve"> FORMCHECKBOX </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:bookmarkEnd w:id="0"/>"#
+        );
+        let body = format!(r#"<w:tbl><w:tr><w:tc><w:p>{field}<w:r><w:t xml:space="preserve"> Agree</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#);
+        let mut zip = craft_zip::Writer::new();
+        for (name, value) in [
+            ("word/document.xml", format!(r#"<w:document {W}><w:body>{body}</w:body></w:document>"#)),
+            ("_rels/.rels", format!(r#"<Relationships {RELS}><Relationship Id="main" Type="{OFFICE}" Target="word/document.xml"/></Relationships>"#)),
+        ] {
+            zip.add(name, value.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+        }
+        let mut s = Session::new(wordcraft_docx::read(&zip.finish().unwrap()).unwrap());
+        let mut at = None;
+        for path in s.doc.para_paths(StoryRef::Body) {
+            let para = s.doc.para(StoryRef::Body, &path).unwrap();
+            if let Some((off, _)) = para.objects_with_offsets().find(|(_, o)| matches!(o, InlineObject::Field { .. })) {
+                at = Some(wordcraft_doc::Pos::new(StoryRef::Body, path.clone(), off));
+            }
+        }
+        let at = at.expect("the check box is read");
+        let ticked = |s: &Session| match s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) {
+            Some(InlineObject::Field { form, .. }) => matches!(LegacyForm::parse(form), Some(LegacyForm::CheckBox { checked: true, .. })),
+            _ => panic!("the field is gone"),
+        };
+        let saved = |s: &Session| {
+            let bytes = wordcraft_docx::write(&s.doc).unwrap();
+            let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 100, max_total_bytes: 16 << 20 }).unwrap();
+            String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap()
+        };
+        let before = saved(&s);
+        let rev = |s: &Session| s.doc.para_at(&at).map(|p| p.rev);
+        let rev_before = rev(&s);
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({"at": at}))["checked"], true);
+        assert!(ticked(&s));
+        assert_ne!(rev(&s), rev_before, "the paragraph is laid out again, so the box is drawn ticked");
+        let xml = saved(&s);
+        let checkbox = |xml: &str| xml.split("<w:checkBox>").nth(1).and_then(|r| r.split("</w:checkBox>").next()).map(str::to_string);
+        assert_eq!(checkbox(&xml).as_deref(), Some(r#"<w:sizeAuto w:val="true"/><w:default w:val="false"/><w:checked w:val="1"/>"#), "{xml}");
+        // Everything outside `w:checkBox` is saved as it was.
+        let outside = |xml: &str| xml.split("<w:checkBox>").next().unwrap().to_string() + xml.split("</w:checkBox>").nth(1).unwrap();
+        assert_eq!(outside(&xml), outside(&before));
+        for kept in ["FORMCHECKBOX", r#"w:fldCharType="separate""#, r#"w:fldCharType="end""#, r#"w:name="Check1""#, "<w:bookmarkEnd"] {
+            assert!(xml.contains(kept), "{kept}: {xml}");
+        }
+        // With the caret just after the box (where a click leaves it), it clears again; undo ticks it.
+        let after = wordcraft_doc::Pos { off: at.off + wordcraft_doc::para::OBJ.len_utf8(), ..at.clone() };
+        s.sel = crate::Selection { anchor: after.clone(), focus: after };
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({}))["checked"], false);
+        assert!(!ticked(&s));
+        assert!(checkbox(&saved(&s)).is_some_and(|c| c.ends_with(r#"<w:checked w:val="0"/>"#)));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(ticked(&s));
     }
 
     /// A form from German Word names its placeholder style `Platzhaltertext` ("Placeholder Text"),

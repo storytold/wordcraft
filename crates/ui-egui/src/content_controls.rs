@@ -20,8 +20,10 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::{ComponentStyle, Flags, StyleColor, StyleCx, TypeRole};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
 use serde_json::json;
-use wordcraft_doc::Pos;
 use wordcraft_doc::control::{ControlKind, ControlRange};
+use wordcraft_doc::legacy_form::LegacyForm;
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::{InlineObject, Pos, StoryRef};
 use wordcraft_layout::DocLayout;
 
 use crate::WordApp;
@@ -53,9 +55,13 @@ pub(crate) fn popup_open(app: &WordApp) -> bool {
 
 /// The control's content on screen, one rect per page it is on.
 fn frames(app: &WordApp, layout: &DocLayout, body: &PageBody<'_>, r: &ControlRange) -> Vec<Rect> {
-    let a = r.content_start();
+    spans(app, layout, body, &r.content_start(), &r.end)
+}
+
+/// The text from `a` to `end` on screen, one rect per page it is on.
+fn spans(app: &WordApp, layout: &DocLayout, body: &PageBody<'_>, a: &Pos, end: &Pos) -> Vec<Rect> {
     let mut out: Vec<(usize, Rect)> = Vec::new();
-    for (pi, sr) in layout.selection_rects(&app.session.doc, &a, &r.end, app.session.page_hint) {
+    for (pi, sr) in layout.selection_rects(&app.session.doc, a, end, app.session.page_hint) {
         let Some(page) = body.pages.iter().find(|p| p.page == pi) else { continue };
         let at = |x: f32, y: f32| page.to_screen(Point::new(f64::from(x), f64::from(y)));
         let s = Rect::from_two_pos(at(sr.x, sr.y), at(sr.x + sr.w, sr.y + sr.h));
@@ -65,7 +71,7 @@ fn frames(app: &WordApp, layout: &DocLayout, body: &PageBody<'_>, r: &ControlRan
         }
     }
     if out.is_empty()
-        && let Some(c) = layout.caret_on(&a, app.session.page_hint)
+        && let Some(c) = layout.caret_on(a, app.session.page_hint)
         && let Some(page) = body.pages.iter().find(|p| p.page == c.page)
     {
         let top = page.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
@@ -283,6 +289,22 @@ impl Component for ContentControls<'_> {
     }
 }
 
+/// Every legacy form check box in `story`, in order: where it is and whether it is ticked.
+fn legacy_check_boxes(doc: &wordcraft_doc::Document, story: StoryRef) -> Vec<(Pos, bool)> {
+    let mut out = Vec::new();
+    for path in doc.para_paths(story) {
+        let Some(para) = doc.para(story, &path) else { continue };
+        for (off, object) in para.objects_with_offsets() {
+            if let InlineObject::Field { form, .. } = object
+                && let Some(LegacyForm::CheckBox { checked, .. }) = LegacyForm::parse(form)
+            {
+                out.push((Pos::new(story, path.clone(), off), checked));
+            }
+        }
+    }
+    out
+}
+
 /// Draws the frames and title tabs, ticks check boxes on a click and runs the list or calendar
 /// of the current control (inside the canvas body, after the selection).
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) {
@@ -309,6 +331,14 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
             });
             checks.push(CheckTarget { rect, checked, radio });
             check_at.push(r.content_start());
+        }
+    }
+    // Legacy form check boxes (`FORMCHECKBOX` fields) tick on a click too.
+    for (at, checked) in legacy_check_boxes(&app.session.doc, story).into_iter().take(MAX_FRAMED.saturating_sub(checks.len())) {
+        let end = Pos { off: at.off + OBJ.len_utf8(), ..at.clone() };
+        if let Some(rect) = spans(app, layout, body, &at, &end).first().copied() {
+            checks.push(CheckTarget { rect, checked, radio: None });
+            check_at.push(at);
         }
     }
     shown.sort_by_key(|r| r.depth);
@@ -576,6 +606,26 @@ mod tests {
         click_at(&mut h, tick);
         assert!(check_box_is_ticked(&h), "the click ticks the box");
         assert!(page_focused(&h), "the page keeps the keyboard");
+    }
+
+    /// A legacy form check box (a `FORMCHECKBOX` field) ticks and clears on a click, as a check
+    /// box control does, and says in the access tree whether it is ticked. A click did nothing.
+    #[test]
+    fn a_click_ticks_and_clears_a_legacy_form_check_box() {
+        use egui::accesskit::{Role, Toggled};
+        let mut doc = wordcraft_doc::Document::from_text("Agree");
+        let form = r#"<w:ffData><w:name w:val="Check1"/><w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox></w:ffData>"#.to_string();
+        let field = InlineObject::Field { instr: " FORMCHECKBOX ".into(), result: String::new(), locked: false, dirty: false, code: false, form };
+        doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(0, field, &Default::default()).unwrap();
+        let mut h = harness(WordApp::new(wordcraft_engine::Session::new(doc), Default::default()));
+        let ticked = |h: &egui_kittest::Harness<'static, WordApp>| legacy_check_boxes(&h.state().session.doc, StoryRef::Body).first().map(|b| b.1);
+        for now in [true, false] {
+            let at = h.get_by_role_and_label(Role::CheckBox, "Check box").rect().center();
+            click_at(&mut h, at);
+            assert_eq!(ticked(&h), Some(now), "the click turns the box {}", if now { "on" } else { "off" });
+            let toggled = h.get_by_role_and_label(Role::CheckBox, "Check box").accesskit_node().toggled();
+            assert_eq!(toggled, Some(if now { Toggled::True } else { Toggled::False }));
+        }
     }
 
     /// #11882: a screen reader learns from a check box's node whether the box is ticked.
