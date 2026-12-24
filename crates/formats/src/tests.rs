@@ -424,6 +424,17 @@ fn mermaid_markdown_export_ignores_export_prefixes_in_source() {
     assert!(!out.contains("image.png"), "{out}");
 }
 
+/// If every export token collides with document text, Markdown export reports an error rather
+/// than silently writing image placeholders without the diagram source.
+#[test]
+fn mermaid_markdown_export_errors_when_every_token_collides() {
+    let examples: String = (0..64).map(|i| format!("![WCMERMAIDEXPORT{i}TOKEN0END](image.png)\n")).collect();
+    let md = format!("```text\n{examples}```\n\n```mermaid\nflowchart TD\n  A --> B\n```\n");
+    let doc = crate::markdown::import(&md).unwrap();
+    let error = crate::markdown::export(&doc).unwrap_err();
+    assert!(error.contains("collides with document text"), "{error}");
+}
+
 /// An unrelated PNG that merely carries a `wordcraft:mermaid` text key is not rewritten into a
 /// Mermaid fence, because its pixels do not match the generated diagram fingerprint.
 #[test]

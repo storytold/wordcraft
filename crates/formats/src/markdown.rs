@@ -60,8 +60,8 @@ pub fn export(doc: &Document) -> Result<String, String> {
     // Give every diagram picture a unique temporary alt token; retry only if serialized
     // document text already contains that token. Diagram sources are never searched: spans are
     // collected before any source is inserted, so a source that looks like a token cannot
-    // interfere. If all attempts collide, fall back to ordinary serialization instead of
-    // blocking Markdown export.
+    // interfere. If every attempt collides, report an error instead of writing Markdown without
+    // the diagram source.
     for attempt in 0..64usize {
         let prefix = format!("WCMERMAIDEXPORT{attempt}TOKEN");
         let mut stamped = doc.clone();
@@ -75,7 +75,7 @@ pub fn export(doc: &Document) -> Result<String, String> {
             return Ok(restored);
         }
     }
-    Ok(craft_markdown::export(&to_shared(doc)?))
+    Err("the Markdown could not be written: every Mermaid diagram export token collides with document text".into())
 }
 
 /// Sources of media that are generated Mermaid pictures, keyed by media key. Alt text is not

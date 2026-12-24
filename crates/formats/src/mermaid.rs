@@ -133,12 +133,14 @@ pub fn source_from_png(bytes: &[u8]) -> Option<String> {
 }
 
 /// Whether `source` is a Mermaid diagram our renderer accepts, within the same bounds import
-/// uses. Used to validate metadata read back from a picture.
+/// uses. Used to validate metadata read back from a picture. The parser is wrapped in the same
+/// panic guard as rendering, so malformed metadata leaves the picture as an ordinary image.
 fn valid_diagram_source(source: &str) -> bool {
     if source.len() > MAX_SOURCE_BYTES || source.trim().is_empty() {
         return false;
     }
-    mermaid_svg::parse(source).is_ok_and(|diagram| preflight_diagram(&diagram).is_ok())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mermaid_svg::parse(source).is_ok_and(|diagram| preflight_diagram(&diagram).is_ok())))
+        .unwrap_or_default()
 }
 
 /// Stable 64-bit FNV-1a fingerprint of an RGBA picture's dimensions and pixels.
@@ -290,5 +292,15 @@ mod tests {
         assert!(error.contains("rows"), "{error}");
         let normal = mermaid_svg::parse("packet-beta\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n").unwrap();
         assert!(preflight_diagram(&normal).is_ok());
+    }
+
+    #[test]
+    fn source_from_png_ignores_metadata_that_panics_the_parser() {
+        let mut image = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgba, vec![255; 4]).unwrap();
+        let fingerprint = pixel_fingerprint(1, 1, image.as_u8().unwrap());
+        image.meta.text.push((MERMAID_PNG_KEY.into(), "architecture-beta\n  group x] [\n".into()));
+        image.meta.text.push((MERMAID_PIXELS_KEY.into(), fingerprint));
+        let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        assert!(source_from_png(&png).is_none());
     }
 }
