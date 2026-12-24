@@ -174,7 +174,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     {
         return r;
     }
-    let Some(segs) = s.column_segments().map(<[(Pos, Pos)]>::to_vec) else { return run(s, v) };
+    let Some(mut segs) = s.column_segments().map(<[(Pos, Pos)]>::to_vec) else { return run(s, v) };
     let cells = s.cell_range().is_some();
     match id {
         // Whole cells: table commands take the rectangle between the corners, and Tab moves on
@@ -187,6 +187,12 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         "edit.paste" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
+            // What the deletion takes goes to the clipboard too.
+            for (a, b) in &mut segs {
+                s.sel = Selection { anchor: a.clone(), focus: b.clone() };
+                super::controls::take_whole_check_box(s);
+                (*a, *b) = s.sel.ordered();
+            }
             let r = copy(s, &segs)?;
             delete(s, &segs)?;
             Ok(r)

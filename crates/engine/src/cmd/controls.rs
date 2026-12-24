@@ -362,41 +362,59 @@ pub fn refuses_paragraph(s: &Session) -> bool {
 }
 
 /// Before a deletion or a cut: a selection from in front of a check box to behind its mark takes
-/// the control's end too, one more step that nobody sees, so that the box goes whole. One whose
-/// contents are locked is left to [`check_delete`], which refuses.
+/// the control's end too, one more step that nobody sees, so that the box goes whole. Where a box
+/// that was put in behind a mark ends together with the box around it, both go. One whose contents
+/// are locked is left to [`check_delete`], which refuses.
 pub fn take_whole_check_box(s: &mut Session) {
-    let (a, b) = s.sel.ordered();
+    let (a, mut b) = s.sel.ordered();
     // Cheap test first: finding the control reads the whole story.
-    if s.doc.para_at(&b).is_some_and(|p| matches!(p.object_at(b.off), Some(InlineObject::ControlEnd)))
+    while s.doc.para_at(&b).is_some_and(|p| matches!(p.object_at(b.off), Some(InlineObject::ControlEnd)))
         && let Some(r) = s.doc.control_at(&b)
         && matches!(r.control.kind, ControlKind::CheckBox { .. })
         && r.control.lock.can_edit()
         && !r.is_empty()
         && a <= r.start
     {
-        s.sel = Selection { anchor: a, focus: after(&b) };
+        b = after(&b);
+        s.sel = Selection { anchor: a.clone(), focus: b.clone() };
     }
 }
 
-/// Whether deleting `a..b` takes the mark of check box `r`: the first text in the control. A
-/// picture or another control can stand beside it (the caret is still in there after Developer ›
-/// Check Box), and those may go. Under Track Changes a mark that is already deleted is stepped
-/// over, as other text is.
-fn takes_mark(s: &Session, controls: &[ControlRange], r: &ControlRange, a: &Pos, b: &Pos) -> bool {
+/// The mark of check box `r`, and whether it is marked as deleted: the first of the box's two
+/// symbols in the control. Other text, a picture or another control can stand beside it (the caret
+/// is still in there after Developer › Check Box). A file can show a symbol that the control
+/// doesn't name: then it is the first text. What is marked as deleted counts only where nothing
+/// else does.
+fn mark_of(s: &Session, controls: &[ControlRange], r: &ControlRange) -> Option<(Pos, bool)> {
+    let ControlKind::CheckBox { checked_char, unchecked_char, .. } = r.control.kind else { return None };
+    // A symbol font's character is stored as the font's code, or as U+F000 plus that code (see
+    // `wordcraft_doc::symbol_fonts`): the control can name the one and hold the other.
+    let code = |c: char| match u32::from(c) {
+        u @ 0xF020..=0xF0FF => u - 0xF000,
+        u => u,
+    };
+    let symbols = [code(checked_char), code(unchecked_char)];
     let story = r.start.story;
+    let mut mark: Option<((bool, bool), Pos)> = None;
     for path in s.doc.paths_between(&r.start, &r.end) {
         let Some(p) = s.doc.para(story, &path) else { continue };
-        let from = if path == r.start.path { r.start.off } else { 0 };
-        let to = if path == r.end.path { r.end.off } else { p.len() };
-        for (i, c) in p.text.get(from..to).unwrap_or_default().char_indices() {
-            let at = Pos { story, path: path.clone(), off: from + i };
-            if c != OBJ && !controls.iter().any(|inner| inner.start > r.start && inner.contains(&at)) {
-                let deleted = s.doc.settings.track_changes && p.props_of_char(at.off).del.is_some();
-                return *a <= at && at < *b && !deleted;
+        let start = if path == r.start.path { r.start.off } else { 0 };
+        let end = if path == r.end.path { r.end.off } else { p.len() };
+        for (run, props) in p.run_ranges() {
+            let from = run.start.max(start);
+            for (i, c) in p.text.get(from..run.end.min(end)).unwrap_or_default().char_indices() {
+                let rank = (props.del.is_some(), !symbols.contains(&code(c)));
+                if c == OBJ || mark.as_ref().is_some_and(|(best, _)| *best <= rank) {
+                    continue;
+                }
+                let at = Pos { story, path: path.clone(), off: from + i };
+                if !controls.iter().any(|inner| inner.start > r.start && inner.contains(&at)) {
+                    mark = Some((rank, at));
+                }
             }
         }
     }
-    false
+    mark.map(|((deleted, _), at)| (at, deleted))
 }
 
 /// Before a deletion of `a..b`: refuse deleting a control that can't be deleted, or editing
@@ -428,7 +446,13 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
             if !whole && touches && !r.control.lock.can_edit() {
                 return Err(locked(s, CANT_EDIT));
             }
-            if !whole && touches && matches!(r.control.kind, ControlKind::CheckBox { .. }) && takes_mark(s, &controls, r, a, b) {
+            // Under Track Changes a mark that is already deleted is stepped over, as other text is.
+            if !whole
+                && touches
+                && let Some((at, deleted)) = mark_of(s, &controls, r)
+                && (*a <= at && at < *b)
+                && !(deleted && s.doc.settings.track_changes)
+            {
                 return Err(locked(s, CLICK_CHECK_BOX));
             }
         }
@@ -1172,6 +1196,24 @@ mod editing_tests {
             // The Spike gives back what it collected as paragraphs.
             assert_eq!(text(&s).replace('\n', ""), "Agree \u{2610}now", "{cut}");
         }
+        // A box that was put in right behind the mark of another one ends together with it.
+        let mut s = agree();
+        select(&mut s, 12, 12);
+        run(&mut s, "developer.checkBox", json!({}));
+        select(&mut s, 0, 18);
+        run(&mut s, "edit.cut", json!({}));
+        assert_eq!((text(&s).as_str(), boxes(&s)), ("now", 0));
+        run(&mut s, "edit.paste", json!({}));
+        assert_eq!((text(&s).as_str(), boxes(&s)), ("Agree \u{2612}\u{2610}now", 2));
+        // The rows of a block selection.
+        let (mut s, marks) = two_rows();
+        run(&mut s, "select.column", marks);
+        run(&mut s, "edit.cut", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+        for tag in ["first", "second"] {
+            run(&mut s, "developer.toggleCheckBox", json!({"control": tag}));
+        }
+        assert_eq!(text(&s), "Agree \u{2612}\n\u{2612}now\nAgree now");
     }
 
     #[test]
@@ -1193,17 +1235,23 @@ mod editing_tests {
         }
     }
 
-    /// A block selection is deleted row by row, the last one first, and each row asks as any
-    /// selection does. With the lock in the first row the other box is gone when the refusal
-    /// comes, and has to be back.
-    #[test]
-    fn a_block_selection_takes_check_boxes_whole_and_heeds_their_locks() {
+    /// Two lines of `Agree `, a check box and `now`, and the params of a block selection of the
+    /// two marks.
+    fn two_rows() -> (Session, serde_json::Value) {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Agree now\nAgree now"));
         for (row, tag) in [(0, "first"), (1, "second")] {
             run(&mut s, "caret.set", json!({"pos": Pos::body(row, 6)}));
             run(&mut s, "developer.checkBox", json!({"tag": tag}));
         }
-        let marks = json!({"anchor": Pos::body(0, 9), "focus": Pos::body(1, 12)});
+        (s, json!({"anchor": Pos::body(0, 9), "focus": Pos::body(1, 12)}))
+    }
+
+    /// A block selection is deleted row by row, the last one first, and each row asks as any
+    /// selection does. With the lock in the first row the other box is gone when the refusal
+    /// comes, and has to be back.
+    #[test]
+    fn a_block_selection_takes_check_boxes_whole_and_heeds_their_locks() {
+        let (mut s, marks) = two_rows();
         for locked in ["second", "first"] {
             run(&mut s, "developer.properties", json!({"control": locked, "lockEdit": true}));
             run(&mut s, "select.column", marks.clone());
@@ -1229,6 +1277,68 @@ mod editing_tests {
             }
             assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, to)), "{id}");
         }
+        // With Track Changes off they would take the mark for good.
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        select(&mut s, 9, 9);
+        refused(&mut s, "text.delete", json!({}), CLICK);
+    }
+
+    /// Text can stand in the control in front of the mark: a link that is put in right after
+    /// Developer › Check Box, what a control left there when it was removed, or, from another
+    /// program, the old mark, marked as deleted. None of it is the mark.
+    #[test]
+    fn the_text_in_front_of_a_check_box_mark_can_be_deleted_and_the_mark_stays() {
+        fn link(s: &mut Session) {
+            run(s, "insert.link", json!({"url": "https://example.com", "text": "terms"}));
+        }
+        let in_front: [fn(&mut Session); 4] = [
+            link,
+            |s| {
+                run(s, "developer.plainText", json!({"tag": "name"}));
+                run(s, "text.insert", json!({"text": "Ada"}));
+                run(s, "developer.removeControl", json!({"control": "name"}));
+            },
+            |s| {
+                s.doc.revisions.push(crate::cmd::made_revision(wordcraft_doc::RevisionKind::Delete, "Ada".into(), crate::cmd::now_iso()));
+                let deleted = wordcraft_doc::props::CharProps { del: Some(0), ..Default::default() };
+                s.doc.insert_text(&Pos::body(0, 9), "\u{2612}", &deleted).unwrap();
+            },
+            // The mark in a symbol font, which the control names by the font's code (00FE) and the
+            // text holds as F0FE, as `w:sym` writes it.
+            |s| {
+                run(s, "developer.properties", json!({"control": "ok", "checkedSymbol": "\u{FE}"}));
+                s.doc.delete_range(&Pos::body(0, 9), &Pos::body(0, 11)).unwrap();
+                s.doc.insert_text(&Pos::body(0, 9), "\u{F0FE}", &Default::default()).unwrap();
+                select(s, 9, 9);
+                link(s);
+            },
+        ];
+        for track_changes in [false, true] {
+            for put_in in in_front {
+                let mut s = agree();
+                put_in(&mut s);
+                s.doc.settings.track_changes = track_changes;
+                let content = |s: &Session| {
+                    let r = &s.doc.control_ranges(StoryRef::Body)[0];
+                    (r.content_start().off, r.end.off)
+                };
+                let (start, end) = content(&s);
+                for (id, caret) in [("text.delete", end - 3), ("text.backspace", end)] {
+                    select(&mut s, caret, caret);
+                    refused(&mut s, id, json!({}), CLICK);
+                }
+                select(&mut s, start, end - 3);
+                run(&mut s, "text.delete", json!({}));
+                run(&mut s, "review.acceptAll", json!({}));
+                assert_eq!(content(&s), (start, start + 3), "only the mark is left");
+            }
+        }
+        // A file can show a symbol that its control doesn't name.
+        let mut s = agree();
+        s.doc.delete_range(&Pos::body(0, 9), &Pos::body(0, 12)).unwrap();
+        s.doc.insert_text(&Pos::body(0, 9), "\u{2713}", &Default::default()).unwrap();
+        select(&mut s, 9, 9);
+        refused(&mut s, "text.delete", json!({}), CLICK);
     }
 
     /// After Developer › Check Box the caret is still in the control, so what is put in next
