@@ -878,3 +878,76 @@ fn pasting_in_front_of_a_bookmarked_paragraph_leaves_its_bookmark() {
     let order: Vec<String> = s.doc.plain_text(StoryRef::Body).lines().map(str::to_owned).collect();
     assert_eq!(order, [lines[0], lines[0], lines[1], lines[3], lines[2], lines[4]], "the paste lands in front of the paragraph");
 }
+
+/// Whole paragraphs pasted in front of a heading, or inside it: the words after the paste keep the heading's style.
+/// They took the formatting of the paragraph that came after the copied ones, or of the last one pasted.
+#[test]
+fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
+    let look = |s: &Session| -> Vec<(String, Option<String>, Option<Align>)> {
+        let of = |path: &Path| s.doc.para(StoryRef::Body, path).unwrap();
+        s.doc
+            .para_paths(StoryRef::Body)
+            .iter()
+            .map(|p| (of(p).text.replace(wordcraft_doc::para::OBJ, ""), of(p).props.style.clone(), of(p).props.align))
+            .collect()
+    };
+    let heading = || Some("Heading1".to_owned());
+    for bookmarked in [false, true] {
+        for (from, lead, want) in [
+            // A whole paragraph; the one after it is right-aligned and isn't copied.
+            (0, 0, vec![("Alpha", None, None), ("Title", heading(), None)]),
+            (0, 2, vec![("TiAlpha", None, None), ("tle", heading(), None)]),
+            // Two paragraphs, the last without its mark: its words join the heading.
+            (1, 0, vec![("Alpha", None, None), ("BeTitle", heading(), None)]),
+        ] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta\nTitle\nEnd"));
+            s.run("select.text", &json!({"text": "Beta"})).unwrap();
+            s.run("para.alignRight", &json!({})).unwrap();
+            s.run("select.text", &json!({"text": "Title"})).unwrap();
+            s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+            if bookmarked {
+                s.run("insert.bookmark", &json!({"name": "_Toc1"})).unwrap();
+            }
+            s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 2 * from) };
+            s.run("edit.copy", &json!({})).unwrap();
+            s.sel = Selection::caret(Pos::body(2, if bookmarked { wordcraft_doc::para::OBJ.len_utf8() } else { 0 } + lead));
+            s.run("edit.paste", &json!({})).unwrap();
+            let want: Vec<_> = want.into_iter().map(|(t, style, align)| (t.to_owned(), style, align)).collect();
+            assert_eq!(look(&s)[2..4], want, "bookmarked: {bookmarked}, {lead} letters in");
+            let on = usize::from(lead == 0);
+            if bookmarked {
+                assert_eq!(bookmark_starts(&s), [("_Toc1".to_owned(), want[on].0.clone())]);
+            }
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(look(&s)[2], ("Title".to_owned(), heading(), None));
+            // Tracked and rejected, also a list in front of the bookmarked heading: all as it was.
+            let before = s.doc.body.clone();
+            s.doc.settings.track_changes = true;
+            let list = json!({"html": "<ul><li>a</li><li>b</li></ul>"});
+            for args in [Some(json!({})), bookmarked.then_some(list)].into_iter().flatten() {
+                s.sel = Selection::caret(Pos::body(2, if bookmarked { wordcraft_doc::para::OBJ.len_utf8() } else { 0 } + lead));
+                s.run("edit.paste", &args).unwrap();
+                s.run("review.rejectAll", &json!({})).unwrap();
+                assert!(s.doc.body == before, "bookmarked: {bookmarked}, {lead} letters in: {:?}", look(&s));
+            }
+        }
+    }
+
+    // A list from a web page: its last item joins the heading and keeps its bullet. The list item
+    // after a copied one is not copied, so its bullet doesn't come along.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Title"));
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("edit.paste", &json!({"html": "<ul><li>a</li><li>b</li></ul>"})).unwrap();
+    let bullets = |s: &Session| -> Vec<bool> {
+        s.doc.para_paths(StoryRef::Body).iter().map(|p| s.doc.para(StoryRef::Body, p).unwrap().props.numbering.is_some()).collect()
+    };
+    assert_eq!((look(&s)[1].0.as_str(), bullets(&s)), ("bTitle", vec![true, true]));
+    let mut s = Session::new(wordcraft_doc::Document::from_text("a\nb\nTitle"));
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 1) };
+    s.run("para.bullets", &json!({})).unwrap();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 0) };
+    s.run("edit.copy", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos::body(2, 0));
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(bullets(&s), [true, true, true, false]);
+}

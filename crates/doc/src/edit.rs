@@ -1170,6 +1170,12 @@ fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> P
     p
 }
 
+/// Whether `p` holds more than bookmark starts and ends.
+fn has_content(p: &Paragraph) -> bool {
+    let marks = p.objects.iter().filter(|o| matches!(o, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. })).count();
+    p.len() > marks * crate::para::OBJ.len_utf8()
+}
+
 /// Where whole pasted paragraphs go in `p` for a caret at `off`: at the start when nothing but
 /// bookmark starts come before the caret, so those bookmarks stay with the paragraph's text.
 fn paste_off(p: &Paragraph, off: usize) -> usize {
@@ -2518,8 +2524,11 @@ impl Document {
             return Ok(Pos { off: pos.off + added, ..pos.clone() });
         }
         // Multi-block: split, merge first into left part, last into right part. Bookmarks that
-        // start the paragraph stay with its text, as in Word: the paste goes in front of them.
-        let pos = &Pos { off: self.para_at(pos).map_or(pos.off, |p| paste_off(p, pos.off)), ..pos.clone() };
+        // start the paragraph stay with its text: the paste goes in front of them. A list item at the
+        // end of the paste takes the words after it into the list, so there the caret's place counts.
+        let item = matches!(blocks.last(), Some(Block::Para(p)) if has_content(p) && self.styles.resolve_para(&p.props).numbering.is_some());
+        let off = if item { pos.off } else { self.para_at(pos).map_or(pos.off, |p| paste_off(p, pos.off)) };
+        let pos = &Pos { off, ..pos.clone() };
         let after = self.split_paragraph(pos)?;
         let left = pos.path.clone();
         let first = blocks.remove(0);
@@ -2566,8 +2575,13 @@ impl Document {
                 let tail = std::mem::replace(r, p.clone());
                 let off = r.len();
                 let sect = tail.section.clone();
+                // Words after the paste end with the paragraph's own mark and keep its formatting.
+                let own = (has_content(&tail) && !item).then(|| (tail.props.clone(), tail.mark.clone()));
                 r.append(tail);
                 r.section = sect;
+                if let Some((props, mark)) = own {
+                    (r.props, r.mark) = (props, mark);
+                }
                 Ok(Pos { story: pos.story, path: right, off })
             }
             Some(t @ Block::Table(_)) => {
