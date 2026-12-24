@@ -973,7 +973,7 @@ pub(crate) fn language_data_tab() -> AboutAppTab {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::Ordering;
 
     use serde_json::{Value, json};
@@ -1079,8 +1079,9 @@ mod tests {
         assert_eq!(super::language_of("ja", "日本語"), "Japanese");
     }
 
-    /// Tests that set the process-wide pack backend take turns.
-    static BACKEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Tests that set the process-wide pack backend take turns, with each other and with the interface
+    /// audit (`i18n::audit`) while it checks the page that lists the packs.
+    pub(crate) static BACKEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Every locale of the published index (`language-packs-2/index.json`), with its own name.
     const INDEX_LOCALES: [(&str, &str); 75] = [
