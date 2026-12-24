@@ -323,7 +323,7 @@ fn mermaid_diagram_keeps_markdown_block_line_mapping() {
 /// Diagram types from the Mermaid syntax examples (https://mermaid.js.org/syntax/) all import as
 /// pictures, with the Markdown around them intact. Several types exercise different layout
 /// engines (graph, sequence, class, state, ER, pie, Gantt, journey, mind map, timeline, git
-/// graph, quadrant, XY chart).
+/// graph, quadrant, XY chart, packet).
 #[test]
 fn mermaid_documentation_examples_import_as_pictures() {
     let examples = [
@@ -360,6 +360,7 @@ fn mermaid_documentation_examples_import_as_pictures() {
             "XY",
             "xychart-beta\n    title \"Sales Revenue\"\n    x-axis [jan, feb, mar, apr]\n    y-axis \"Revenue\" 4000 --> 11000\n    bar [5000, 6000, 7500, 8200]\n    line [5000, 6000, 7500, 8200]\n",
         ),
+        ("Packet", "packet-beta\n    title TCP header\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n"),
     ];
     let mut md = String::from("# Examples\n\n");
     for (title, source) in examples {
@@ -396,6 +397,83 @@ fn mermaid_markdown_export_restores_diagram_source() {
     assert!(!out.contains("image.png") && !out.contains("![Mermaid diagram"), "{out}");
     let back = crate::markdown::import(&out).unwrap();
     assert!(doc.same_content(&back), "the diagram and text survive a Markdown round trip");
+}
+
+/// Export matches each diagram picture by a unique temporary token, not by text that could be a
+/// literal code example earlier in the document.
+#[test]
+fn mermaid_markdown_export_does_not_rewrite_matching_code_example() {
+    let md = "```text\n![Mermaid diagram: flowchart TD](image.png)\n```\n\n```mermaid\nflowchart TD\n  A --> B\n```\n";
+    let doc = crate::markdown::import(md).unwrap();
+    let out = crate::markdown::export(&doc).unwrap();
+    let literal = out.find("![Mermaid diagram: flowchart TD](image.png)").expect("code example kept");
+    let fence = out.find("```mermaid\nflowchart TD\n  A --> B\n```").expect("diagram fence restored");
+    assert!(literal < fence, "the code example stays before the diagram: {out}");
+    assert_eq!(out.matches("```mermaid").count(), 1, "{out}");
+}
+
+/// Diagram restoration uses its PNG metadata, not the editable alt text: changing the label
+/// still writes the Mermaid fence back.
+#[test]
+fn mermaid_markdown_export_ignores_edited_alt_text() {
+    let doc = crate::markdown::import("```mermaid\nflowchart TD\n  A --> B\n```\n").unwrap();
+    let mut doc = doc;
+    let Block::Para(p) = &mut *Arc::make_mut(&mut doc.body[0]) else { panic!("diagram paragraph") };
+    let Some(InlineObject::Image { alt, .. }) = p.objects.first_mut() else { panic!("diagram picture") };
+    *alt = "Order processing workflow".into();
+    let out = crate::markdown::export(&doc).unwrap();
+    assert!(out.contains("```mermaid\nflowchart TD\n  A --> B\n```"), "{out}");
+    assert!(!out.contains("image.png") && !out.contains("Order processing workflow"), "{out}");
+}
+
+/// A failed Mermaid block keeps its Code paragraph identity, so Markdown export writes a fenced
+/// code block rather than un-fenced text.
+#[test]
+fn mermaid_failed_diagram_exports_fenced_code() {
+    let doc = crate::markdown::import("Before.\n\n```mermaid\nflowchart TD\n  A --> \n```\n").unwrap();
+    let out = crate::markdown::export(&doc).unwrap();
+    assert!(out.contains("Before."), "{out}");
+    assert!(out.contains("```\nflowchart TD\n  A --> \n```\n"), "{out}");
+}
+
+/// A list-contained fence is not treated as a top-level diagram: replacing it with a placeholder
+/// would merge into the list item and lose its source. It stays as code in the list instead.
+#[test]
+fn mermaid_fence_inside_list_stays_code() {
+    for md in ["- Item\n\n  ```mermaid\n  flowchart TD\n    A --> B\n  ```\n", "1. Item\n\n   ```mermaid\n   flowchart TD\n     A --> B\n   ```\n"] {
+        let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(md).unwrap());
+        assert!(warned.is_empty(), "{warned:?}");
+        assert!(doc.media.is_empty(), "a list-contained fence is not rendered: {md:?}");
+        let text = doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(text.contains("Item") && text.contains("flowchart TD") && text.contains("A --> B"), "{text:?}");
+        assert!(!text.contains('\u{E000}'), "no placeholder leaks into the document: {text:?}");
+    }
+    // A top-level fence indented up to three spaces is still top-level.
+    let doc = crate::markdown::import("  ```mermaid\n  flowchart TD\n    A --> B\n  ```\n").unwrap();
+    assert_eq!(doc.media.len(), 1, "indented top-level fence renders");
+}
+
+/// A user paragraph whose HTML entities decode to a placeholder-looking token is not mistaken
+/// for the generated heading when a real diagram follows it.
+#[test]
+fn mermaid_placeholder_cannot_collide_with_decoded_entity_text() {
+    let md = "&#xE000;wordcraft-mermaid-0-0&#xE001;\n\n```mermaid\nflowchart TD\n  A --> B\n```\n";
+    let doc = crate::markdown::import(md).unwrap();
+    assert_eq!(doc.media.len(), 1, "the real diagram is rendered");
+    let text = doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("\u{E000}wordcraft-mermaid-0-0\u{E001}"), "{text:?}");
+    assert!(!text.contains("flowchart TD"), "{text:?}");
+}
+
+/// Packet ranges are bounded before the SVG renderer expands every bit into a cell.
+#[test]
+fn mermaid_packet_range_over_limit_falls_back_without_rendering() {
+    let md = "```mermaid\npacket-beta\n0-100000000: \"x\"\n```\n";
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(md).unwrap());
+    assert!(warned.iter().any(|w| w.contains("packet diagram") && w.contains("could not be rendered")), "{warned:?}");
+    assert!(doc.media.is_empty(), "the huge packet diagram is not drawn");
+    let Block::Para(code) = &*doc.body[0] else { panic!("not a paragraph") };
+    assert!(code.plain_text().contains("packet-beta") && code.props.keep_lines == Some(true));
 }
 
 /// A mermaid example inside another language's fence is that language's code, not a diagram; a

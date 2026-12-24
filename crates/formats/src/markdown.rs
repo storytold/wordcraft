@@ -6,10 +6,11 @@
 //! paragraph when the diagram cannot be rendered. Any other fenced code block is left to
 //! `craft-markdown` unchanged.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use wordcraft_doc::para::{Float, InlineObject, cap_alt};
-use wordcraft_doc::{Align, Block, CharProps, Document, Paragraph, SectionProps, para_block};
+use wordcraft_doc::{Align, Block, CharProps, Document, Paragraph, SectionProps, Style, StyleKind, Table, para_block};
 
 pub use craft_markdown::{Refs, escape, parse, parse_inlines};
 
@@ -39,11 +40,10 @@ fn import_shared(text: &str, page: Option<&craft_wordmodel::SectionProps>) -> cr
 
 fn import_doc(text: &str, page: Option<&craft_wordmodel::SectionProps>, want_lines: bool) -> Result<(Document, Vec<usize>), String> {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    if let Some(mut prepared) = prepare(text) {
-        let doc = from_shared(import_shared(&prepared.text, page))?;
+    if let Some(prepared) = prepare(text) {
+        let mut doc = from_shared(import_shared(&prepared.text, page))?;
         let lines = if want_lines { block_lines(&doc, &prepared.text) } else { Vec::new() };
-        let mut doc = doc;
-        replace_blocks(&mut doc, &mut prepared.blocks)?;
+        replace_blocks(&mut doc, &prepared.blocks)?;
         Ok((doc, lines))
     } else {
         let doc = from_shared(import_shared(text, page))?;
@@ -53,36 +53,79 @@ fn import_doc(text: &str, page: Option<&craft_wordmodel::SectionProps>, want_lin
 }
 
 pub fn export(doc: &Document) -> Result<String, String> {
-    let shared = to_shared(doc)?;
-    let mut out = craft_markdown::export(&shared);
-    restore_mermaid_fences(doc, &mut out);
-    Ok(out)
-}
-
-/// Put each imported Mermaid diagram back as a fenced `mermaid` block instead of the picture
-/// placeholder `craft-markdown` writes. The source comes from the picture's PNG text metadata
-/// ([`mermaid::MERMAID_PNG_KEY`]), so it survives edits and a DOCX save/reopen.
-fn restore_mermaid_fences(doc: &Document, out: &mut String) {
-    let mut diagrams = Vec::new();
-    collect_diagrams(&doc.body, doc, &mut diagrams);
-    for (alt, source) in diagrams {
-        let needle = format!("![{}](image.png)", escape(&alt));
-        let Some(pos) = out.find(&needle) else { continue };
-        let longest = source.lines().map(|l| l.chars().filter(|c| *c == '`').count()).max().unwrap_or(0);
-        let fence = "`".repeat(3.max(longest + 1));
-        let block = format!("{fence}mermaid\n{}\n{fence}", source.trim_end_matches('\n'));
-        out.replace_range(pos..pos + needle.len(), &block);
+    let sources = diagram_media_sources(doc);
+    if sources.is_empty() {
+        return Ok(craft_markdown::export(&to_shared(doc)?));
     }
+    // Give every diagram picture a unique temporary alt token that cannot collide with document
+    // text or diagram sources. Restoring the fence then matches each picture's own placeholder,
+    // not an example in a code block or another diagram's inserted source.
+    for attempt in 0..64usize {
+        let prefix = format!("WCMERMAIDEXPORT{attempt}TOKEN");
+        if sources.values().any(|source| source.contains(&prefix)) {
+            continue;
+        }
+        let mut stamped = doc.clone();
+        let mut replacements = Vec::new();
+        stamp_diagram_images(&mut stamped.body, &sources, &prefix, &mut replacements);
+        if replacements.is_empty() {
+            return Ok(craft_markdown::export(&to_shared(&stamped)?));
+        }
+        let out = craft_markdown::export(&to_shared(&stamped)?);
+        if let Some(restored) = replace_diagram_tokens(&out, &replacements) {
+            return Ok(restored);
+        }
+    }
+    Err("the Markdown could not be written: no free placeholder for a Mermaid diagram was found".into())
 }
 
-fn collect_diagrams(blocks: &[Arc<Block>], doc: &Document, out: &mut Vec<(String, String)>) {
-    for block in blocks {
-        match block.as_ref() {
-            Block::Para(p) => collect_para_diagrams(p, doc, out),
+/// Sources of media that carry Mermaid source metadata, keyed by media key. Alt text is not
+/// consulted, so a user-edited label does not hide the diagram source.
+fn diagram_media_sources(doc: &Document) -> HashMap<String, String> {
+    let mut sources = HashMap::new();
+    for (key, bytes) in &doc.media {
+        if let Some(source) = png_mermaid_source(bytes) {
+            sources.insert(key.clone(), source);
+        }
+    }
+    sources
+}
+
+fn png_mermaid_source(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let keyword = mermaid::MERMAID_PNG_KEY.as_bytes();
+    if !bytes.windows(keyword.len()).any(|window| window == keyword) {
+        return None;
+    }
+    let image = craft_image_codecs::decode(bytes).ok()?;
+    image.meta.text.into_iter().find(|(key, _)| key == mermaid::MERMAID_PNG_KEY).map(|(_, source)| source)
+}
+
+fn stamp_diagram_images(blocks: &mut [Arc<Block>], sources: &HashMap<String, String>, prefix: &str, out: &mut Vec<(String, String)>) {
+    for slot in blocks {
+        let needs_stamp = match slot.as_ref() {
+            Block::Para(p) => para_has_diagram(p, sources),
+            Block::Table(t) => table_has_diagram(t, sources),
+        };
+        if !needs_stamp {
+            continue;
+        }
+        match Arc::make_mut(slot) {
+            Block::Para(p) => {
+                for obj in &mut p.objects {
+                    let InlineObject::Image { media, alt, .. } = obj else { continue };
+                    let Some(source) = sources.get(media) else { continue };
+                    let token = format!("{prefix}{}END", out.len());
+                    *alt = token.clone();
+                    out.push((token, source.clone()));
+                }
+            }
             Block::Table(t) => {
-                for row in &t.rows {
-                    for cell in &row.cells {
-                        collect_diagrams(&cell.blocks, doc, out);
+                for row in &mut t.rows {
+                    for cell in &mut row.cells {
+                        stamp_diagram_images(&mut cell.blocks, sources, prefix, out);
                     }
                 }
             }
@@ -90,18 +133,56 @@ fn collect_diagrams(blocks: &[Arc<Block>], doc: &Document, out: &mut Vec<(String
     }
 }
 
-fn collect_para_diagrams(p: &Paragraph, doc: &Document, out: &mut Vec<(String, String)>) {
-    for obj in &p.objects {
-        let InlineObject::Image { media, alt, .. } = obj else { continue };
-        if !alt.starts_with("Mermaid diagram") {
-            continue;
-        }
-        let Some(bytes) = doc.media.get(media) else { continue };
-        let Ok(image) = craft_image_codecs::decode(bytes) else { continue };
-        if let Some((_, source)) = image.meta.text.into_iter().find(|(k, _)| k == mermaid::MERMAID_PNG_KEY) {
-            out.push((alt.clone(), source));
+fn blocks_have_diagram(blocks: &[Arc<Block>], sources: &HashMap<String, String>) -> bool {
+    blocks.iter().any(|block| match block.as_ref() {
+        Block::Para(p) => para_has_diagram(p, sources),
+        Block::Table(t) => table_has_diagram(t, sources),
+    })
+}
+
+fn table_has_diagram(table: &Table, sources: &HashMap<String, String>) -> bool {
+    table.rows.iter().any(|row| row.cells.iter().any(|cell| blocks_have_diagram(&cell.blocks, sources)))
+}
+
+fn para_has_diagram(paragraph: &Paragraph, sources: &HashMap<String, String>) -> bool {
+    paragraph.objects.iter().any(|object| matches!(object, InlineObject::Image { media, .. } if sources.contains_key(media)))
+}
+
+fn replace_diagram_tokens(out: &str, replacements: &[(String, String)]) -> Option<String> {
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, (token, _)) in replacements.iter().enumerate() {
+        let needle = format!("![{}](image.png)", escape(token));
+        let mut count = 0usize;
+        let mut from = 0usize;
+        while let Some(relative) = out[from..].find(&needle) {
+            let start = from + relative;
+            hits.push((start, start + needle.len(), index));
+            count += 1;
+            from = start + needle.len();
+            if count > 1 {
+                return None;
+            }
         }
     }
+    hits.sort_by_key(|hit| hit.0);
+    let mut result = String::with_capacity(out.len());
+    let mut at = 0usize;
+    for (start, end, index) in hits {
+        if start < at {
+            return None;
+        }
+        result.push_str(&out[at..start]);
+        result.push_str(&mermaid_fence(&replacements[index].1));
+        at = end;
+    }
+    result.push_str(&out[at..]);
+    Some(result)
+}
+
+fn mermaid_fence(source: &str) -> String {
+    let longest = source.lines().map(|line| line.chars().filter(|c| *c == '`').count()).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}mermaid\n{}\n{fence}", source.trim_end_matches('\n'))
 }
 
 /// The 0-based starting line of each top-level block of `doc`, read against `text`.
@@ -174,10 +255,10 @@ fn prepare(text: &str) -> Option<Prepared> {
     if scanned.is_empty() {
         return None;
     }
+    let tokens = placeholder_tokens(text, scanned.len());
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     let mut blocks = Vec::with_capacity(scanned.len());
-    for (i, block) in scanned.into_iter().enumerate() {
-        let token = placeholder_token(text, i);
+    for (block, token) in scanned.into_iter().zip(tokens) {
         let placeholder = format!("{}# {token}", " ".repeat(block.indent));
         lines[block.start] = placeholder;
         for line in &mut lines[block.start + 1..=block.end] {
@@ -188,16 +269,52 @@ fn prepare(text: &str) -> Option<Prepared> {
     Some(Prepared { text: lines.join("\n"), blocks })
 }
 
-/// A heading token absent from the source, so it can only be the placeholder we inserted.
-fn placeholder_token(text: &str, index: usize) -> String {
+/// Placeholder heading tokens absent from the source both raw and after HTML entity decoding, so
+/// only the headings we inserted can match them. One nonce is chosen for all blocks, after one
+/// scan of the source.
+fn placeholder_tokens(text: &str, count: usize) -> Vec<String> {
+    let decoded = crate::html::unescape(text);
     let mut nonce = 0usize;
     loop {
-        let token = format!("\u{E000}wordcraft-mermaid-{index}-{nonce}\u{E001}");
-        if !text.contains(&token) {
-            return token;
+        let prefix = format!("\u{E000}wordcraft-mermaid-{nonce}-");
+        if !text.contains(&prefix) && !decoded.contains(&prefix) {
+            return (0..count).map(|index| format!("{prefix}{index}\u{E001}")).collect();
         }
         nonce += 1;
     }
+}
+
+/// The indentation of the content of a CommonMark list item starting on `line`, if one does.
+fn list_marker_content_indent(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let first = trimmed.chars().next()?;
+    let marker_len = if matches!(first, '-' | '+' | '*') {
+        let symbols: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if symbols.len() >= 3 && symbols.chars().all(|c| c == first) {
+            return None;
+        }
+        1
+    } else if first.is_ascii_digit() {
+        let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        let rest = trimmed.get(digits..)?;
+        let delimiter = rest.chars().next().filter(|c| *c == '.' || *c == ')')?;
+        digits + delimiter.len_utf8()
+    } else {
+        return None;
+    };
+    let rest = trimmed.get(marker_len..)?;
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let padding = rest.chars().take_while(|c| *c == ' ' || *c == '\t').count().max(1);
+    Some(indent + marker_len + padding)
 }
 
 fn fence_open(line: &str) -> Option<(char, usize, usize, &str)> {
@@ -248,10 +365,17 @@ fn strip_up_to(line: &str, n: usize) -> &str {
 fn scan_fences(text: &str) -> Vec<Scanned> {
     let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
     let mut out = Vec::new();
+    // Content indentation of the open list item whose continuation block we are in, if any.
+    let mut list_content_indent: Option<usize> = None;
     let mut i = 0usize;
     while i < lines.len() {
         let trimmed = lines[i].trim_start_matches(' ');
-        if lines[i].len() - trimmed.len() <= 3 && trimmed.starts_with("<!--") {
+        let indent = lines[i].len() - trimmed.len();
+        if trimmed.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if indent <= 3 && trimmed.starts_with("<!--") {
             // An HTML comment block: a `mermaid` fence inside it is commented-out example text.
             if !trimmed.contains("-->") {
                 i += 1;
@@ -267,10 +391,22 @@ fn scan_fences(text: &str) -> Vec<Scanned> {
             }
             continue;
         }
+        if let Some(content_indent) = list_marker_content_indent(lines[i]) {
+            list_content_indent = Some(content_indent);
+            i += 1;
+            continue;
+        }
+        let in_list = list_content_indent.is_some_and(|content_indent| indent >= content_indent);
         let Some((ch, len, indent, info)) = fence_open(lines[i]) else {
+            if list_content_indent.is_some_and(|content_indent| indent < content_indent) {
+                list_content_indent = None;
+            }
             i += 1;
             continue;
         };
+        if !in_list && list_content_indent.is_some_and(|content_indent| indent < content_indent) {
+            list_content_indent = None;
+        }
         let start = i;
         i += 1;
         while i < lines.len() && !fence_close(lines[i], ch, len) {
@@ -279,7 +415,7 @@ fn scan_fences(text: &str) -> Vec<Scanned> {
         let closed = i < lines.len();
         let content_end = i;
         let end = if closed { i } else { lines.len().saturating_sub(1) };
-        if is_mermaid(info) {
+        if !in_list && is_mermaid(info) {
             let source = lines[start + 1..content_end].iter().map(|l| strip_up_to(l, indent)).collect::<Vec<_>>().join("\n");
             out.push(Scanned { start, end, indent, source });
         }
@@ -290,10 +426,23 @@ fn scan_fences(text: &str) -> Vec<Scanned> {
 
 /// Replace each placeholder heading with its rendered diagram picture, or with one grouped code
 /// paragraph holding the original Mermaid source when rendering fails.
-fn replace_blocks(doc: &mut Document, blocks: &mut [BlockPlan]) -> Result<(), String> {
+fn replace_blocks(doc: &mut Document, blocks: &[BlockPlan]) -> Result<(), String> {
+    // One pass over the body finds every placeholder heading, so work stays linear in the
+    // document and fence count even with many blocks.
+    let wanted: HashMap<&str, usize> = blocks.iter().enumerate().map(|(index, block)| (block.placeholder.as_str(), index)).collect();
+    let mut positions = vec![None; blocks.len()];
+    for (pos, block) in doc.body.iter().enumerate() {
+        let Some(paragraph) = block.as_para() else { continue };
+        if let Some(&index) = wanted.get(paragraph.text.as_str()) {
+            positions[index] = Some(pos);
+        }
+    }
     for (index, block) in blocks.iter().enumerate() {
-        let Some(pos) = doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == block.placeholder)) else {
-            log::warn!("markdown: line {}: the Mermaid placeholder was not found; the block was left out", block.line);
+        let Some(pos) = positions[index] else {
+            // Keep the source rather than dropping it if a placeholder could not be placed.
+            log::warn!("markdown: line {}: the Mermaid placeholder was not found; its source is kept as code", block.line);
+            let paragraph = fallback_paragraph(doc, &block.source)?;
+            doc.body.push(para_block(paragraph));
             continue;
         };
         let paragraph = if index >= mermaid::MAX_BLOCKS {
@@ -302,13 +451,13 @@ fn replace_blocks(doc: &mut Document, blocks: &mut [BlockPlan]) -> Result<(), St
                 block.line,
                 mermaid::MAX_BLOCKS
             );
-            fallback_paragraph(&block.source)?
+            fallback_paragraph(doc, &block.source)?
         } else {
             match mermaid::render(&block.source) {
                 Ok(rendered) => diagram_paragraph(doc, rendered, &block.source)?,
                 Err(err) => {
                     log::warn!("markdown: line {}: the Mermaid diagram could not be rendered ({err}); its source is shown as code", block.line);
-                    fallback_paragraph(&block.source)?
+                    fallback_paragraph(doc, &block.source)?
                 }
             }
         };
@@ -335,14 +484,36 @@ fn diagram_paragraph(doc: &mut Document, rendered: mermaid::Rendered, source: &s
     Ok(p)
 }
 
-/// The source of a diagram that could not be rendered, as one code paragraph that does not
-/// split across pages and is skipped by spelling and grammar checking.
-fn fallback_paragraph(source: &str) -> Result<Paragraph, String> {
+/// The source of a diagram that could not be rendered, as one Code paragraph that does not
+/// split across pages and is skipped by spelling and grammar checking. Its Code style keeps the
+/// source in a fenced block when Markdown is written again.
+fn fallback_paragraph(doc: &mut Document, source: &str) -> Result<Paragraph, String> {
+    ensure_code_style(doc);
     let mut p = Paragraph::new();
+    p.props.style = Some("Code".into());
     p.props.keep_lines = Some(true);
-    p.props.space_before = Some(0.0);
-    p.props.space_after = Some(0.0);
-    let props = CharProps { font: Some(craft_flow::MONO_FONT.to_string()), size: Some(10.0), no_proof: Some(true), ..Default::default() };
+    let props = CharProps { no_proof: Some(true), ..Default::default() };
     p.insert_text(0, source, &props).map_err(|e| format!("the diagram source could not be placed: {e}"))?;
     Ok(p)
+}
+
+fn ensure_code_style(doc: &mut Document) {
+    if doc.styles.get("Code").is_some() {
+        return;
+    }
+    let style = Style {
+        id: "Code".into(),
+        name: "Code".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: wordcraft_doc::props::ParaProps {
+            space_after: Some(0.0),
+            space_before: Some(0.0),
+            line_spacing: Some(Default::default()),
+            ..Default::default()
+        },
+        chr: CharProps { font: Some(craft_flow::MONO_FONT.to_string()), size: Some(10.0), ..Default::default() },
+        ..Default::default()
+    };
+    Arc::make_mut(&mut doc.styles).upsert(style);
 }

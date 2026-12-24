@@ -13,11 +13,25 @@ fn convert(input: &Path, output: &Path) -> String {
     std::fs::read_to_string(output).unwrap_or_default()
 }
 
-fn temp_dir() -> PathBuf {
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir() -> TempDir {
     let dir = std::env::temp_dir().join(format!("wordcraft-cli-mermaid-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
 /// The page picture is rendered from Markdown, saved to DOCX, and rendered again: it has the
@@ -28,11 +42,11 @@ fn temp_dir() -> PathBuf {
 #[test]
 fn markdown_mermaid_diagram_renders_and_round_trips_through_docx() {
     let dir = temp_dir();
-    let md = dir.join("diagram.md");
-    let docx = dir.join("diagram.docx");
-    let page = dir.join("page.png");
-    let from_md = dir.join("from-md.md");
-    let from_docx = dir.join("from-docx.md");
+    let md = dir.path("diagram.md");
+    let docx = dir.path("diagram.docx");
+    let page = dir.path("page.png");
+    let from_md = dir.path("from-md.md");
+    let from_docx = dir.path("from-docx.md");
     std::fs::write(&md, MARKDOWN).unwrap();
 
     convert(&md, &docx);
@@ -40,7 +54,6 @@ fn markdown_mermaid_diagram_renders_and_round_trips_through_docx() {
     let page_text = convert(&md, &from_md);
     let docx_text = convert(&docx, &from_docx);
     let png = std::fs::read(&page).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(page_text.contains("```mermaid\nflowchart TD\n"), "{page_text}");
     assert!(page_text.contains("    Fallback --> Process\n```"), "{page_text}");
