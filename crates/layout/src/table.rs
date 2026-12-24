@@ -1529,10 +1529,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 // clips them, as Word does, rather than letting them run past its edges.
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
-            if exact && c.h > span_h + 0.5 && c.vmerge != VMerge::Continue {
-                let text = t.rows.get(ri).and_then(|r| r.cells.get(ci)).map(|x| crate::placed::excerpt(&x.blocks)).unwrap_or_default();
-                items.push(Placed::Overflow { rect: Rect::new(c.x, 0.0, c.w, span_h), kind: "cell", needed: c.h, available: span_h, text });
-            }
+            let cut = (exact && c.vmerge != VMerge::Continue).then(|| {
+                let cell = t.rows.get(ri).and_then(|r| r.cells.get(ci));
+                cut_marker(items.get(content_range).unwrap_or(&[]), Rect::new(c.x, 0.0, c.w, span_h), cell)
+            });
+            items.extend(cut.flatten());
             let top = c.margins[0] + top.map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             parts.push(CellPart { top, items: first..items.len(), content, end, align });
         }
@@ -1795,7 +1796,6 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 | Placed::Shape { rect, .. }
                 | Placed::Graphic { rect, .. }
                 | Placed::Clip { rect, .. }
-                | Placed::Overflow { rect, .. }
                 | Placed::Object { rect, .. } => {
                     if fits(rect.bottom()) {
                         a.push(it.clone());
@@ -1812,12 +1812,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                     a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
                     b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
                 }
-                Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                    let cell_at =
-                        |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
-                    a.extend(above.map(cell_at));
-                    b.extend(below.map(cell_at));
+                Placed::Cell { rect, .. } | Placed::Overflow { rect, .. } => {
+                    split_area(it, split_rect(*rect, cut, geo_shift(rect.bottom(), shift)), (&mut a, &mut b));
                 }
                 Placed::Rule { x0, y0, x1, y1, border } => {
                     if (y0 - y1).abs() < 0.01 {
@@ -2140,6 +2136,33 @@ fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: Stor
 /// ends there, above it, and takes no room.
 fn hidden_mark(para: &ParaLayout, (l0, k): (usize, usize), y: f32, end: f32) -> bool {
     crate::boxes::mark_alone(para, k) && para.lines.get(k).zip(para.lines.get(l0)).is_some_and(|(l, f)| y + l.top - f.top >= end - 0.01)
+}
+
+/// The marker of text cut off by `cell` of an exactly tall row, whose area is `rect` and content
+/// `items` (from the row's top): text is cut off where a line reaches below the cell. The space
+/// after its last paragraph is in the cell's height and shows nothing.
+fn cut_marker(items: &[Placed], rect: Rect, cell: Option<&wordcraft_doc::Cell>) -> Option<Placed> {
+    let needed = items.iter().filter(|it| matches!(it, Placed::Lines { .. })).map(|it| it.vertical_span().1).fold(0.0, f32::max);
+    (needed > rect.h + 0.5).then(|| {
+        let text = cell.map(|c| crate::placed::excerpt(&c.blocks)).unwrap_or_default();
+        Placed::Overflow { rect, kind: "cell", needed, available: rect.h, text }
+    })
+}
+
+/// A cell's area, or its marker of text cut off, split into the parts `above` and `below` a
+/// row's cut. A cell is in both parts; its marker goes with its last one, where its text ends,
+/// as that part's area.
+fn split_area(it: &Placed, (above, below): (Option<Rect>, Option<Rect>), (a, b): (&mut Vec<Placed>, &mut Vec<Placed>)) {
+    let at = |r: Rect| {
+        let mut it = it.clone();
+        if let Placed::Cell { rect, .. } | Placed::Overflow { rect, .. } = &mut it {
+            *rect = r;
+        }
+        it
+    };
+    let above = above.filter(|_| below.is_none() || matches!(it, Placed::Cell { .. }));
+    a.extend(above.map(at));
+    b.extend(below.map(at));
 }
 
 /// The parts of `r` above `cut` and below it, the latter moved up by `shift` (onto the
