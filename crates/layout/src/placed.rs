@@ -15,6 +15,8 @@ pub enum Placed {
         x: f32,
         y: f32,
         turn: TextDirection,
+        /// Enclosing placed text-box frames, outer to inner; empty outside text boxes.
+        frames: Vec<u32>,
     },
     Fill {
         rect: Rect,
@@ -38,6 +40,8 @@ pub enum Placed {
         spin: Spin,
         /// Brightness, contrast and transparency (see [`wordcraft_doc::picfx`]).
         fx: wordcraft_doc::picfx::PicFx,
+        /// Enclosing placed text-box frames, outer to inner; empty outside text boxes.
+        frames: Vec<u32>,
     },
     Shape {
         rect: Rect,
@@ -67,6 +71,8 @@ pub enum Placed {
         path: Path,
         off: usize,
         spin: Spin,
+        /// Enclosing placed text-box frames, outer to inner; empty outside text boxes.
+        frames: Vec<u32>,
     },
     /// `items` clipped to `rect`: a floating Drawing Canvas's members, kept inside its frame.
     /// `rect` is the unturned frame and `items` sit in it; `spin` turns the clipped whole about
@@ -113,6 +119,19 @@ pub enum Placed {
 }
 
 impl Placed {
+    /// Record an enclosing text-box frame around this placed item (outermost pushed last).
+    pub(crate) fn push_frame(&mut self, frame: u32) {
+        match self {
+            Placed::Lines { frames, .. } | Placed::Image { frames, .. } | Placed::Graphic { frames, .. } => frames.insert(0, frame),
+            Placed::Clip { items, .. } => {
+                for it in items {
+                    it.push_frame(frame);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
         match self {
             Placed::Lines { x, y, .. } => {

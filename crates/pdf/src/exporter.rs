@@ -3,7 +3,7 @@ use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_ri
 use super::options::{PdfError, PdfOptions};
 use super::paint::{append_path, fill, grown, norm, ok, paint_fill, pdf_line_cap, rect_path, shape_effects, shape_path};
 use super::picture::{Vector, build_vector, load_image, paint_of, vector_picture};
-use super::tags::{Role, TagEntry, build_tag_tree, figure_alt, graphic_alt, holds_picture, holds_text};
+use super::tags::{Role, TagEntry, TagSource, build_tag_tree, figure_alt, graphic_alt, holds_picture, holds_text};
 use super::{
     Annotation, Arc, Artifact, ArtifactType, ClKind, ContentTag, DocLayout, DocPath, Document, Draw, FaceRef, Fill, FillRule, Font, HashMap, HashSet,
     Identifier, Image, InlineObject, ItemDisplay, KrillaGlyph, LineCap, LineEnd, LineJoin, LineStyle, LinkAnnotation, Node, NonZeroU16, Outline,
@@ -65,7 +65,7 @@ pub(crate) struct Exporter<'a> {
     /// Parsed metafiles by media key (`None`: not readable).
     pub(crate) vectors: HashMap<String, Option<Arc<Vector>>>,
     pub(crate) tags: Vec<TagEntry>,
-    pub(crate) tag_index: HashMap<(StoryRef, DocPath), usize>,
+    pub(crate) tag_index: HashMap<(StoryRef, DocPath, Vec<u32>), usize>,
     /// Object offsets of paragraphs whose floating figures are tagged, shared across pages for
     /// this export only. Repeated `object_at` calls would recount each paragraph prefix.
     pub(crate) objects: ObjectLookup<'a>,
@@ -199,9 +199,11 @@ impl Exporter<'_> {
                     g = TagGroup::with_children(Tag::Link, vec![Node::Group(g)]);
                 }
                 self.figure_links.clear();
+                let frames = source.map(|src| src.frames.to_vec()).unwrap_or_default();
                 // A figure in a text box belongs to its section even outside a table.
-                let source = source.filter(|(st, p)| matches!(st, StoryRef::Part(_)) || p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
-                self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
+                let source =
+                    source.filter(|src| matches!(src.story, StoryRef::Part(_)) || src.path.0.len() >= 4).map(|src| (src.story, src.path.clone()));
+                self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, frames, at: self.at });
             }
         }
     }
@@ -209,7 +211,7 @@ impl Exporter<'_> {
     /// A rotated inline picture or group: turned as a whole, with each picture in it tagged on its
     /// own, so a decorative picture is an artifact while the others stay figures with their alt
     /// text. A described shape's figure keeps its description; anything else is an artifact.
-    fn rotated_pictures(&mut self, s: &mut Surface, d: &Draw, source: Option<(StoryRef, &DocPath)>) {
+    fn rotated_pictures(&mut self, s: &mut Surface, d: &Draw, source: Option<TagSource<'_>>) {
         match d {
             Draw::Rotated { cx, cy, spin, items } => {
                 if !ok(*cx) || !ok(*cy) {
@@ -280,20 +282,20 @@ impl Exporter<'_> {
             LinkTag::Group { at, .. } | LinkTag::Standalone(at) => at,
         };
         let g = TagGroup::with_children(Tag::Link, vec![Node::Leaf(annot_id)]);
-        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, at });
+        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, frames: Vec::new(), at });
     }
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
     /// (structure entry `idx`), pictures and figures on their own, anything else an artifact.
-    fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath, clip: Option<&TextClip<'_>>) {
+    fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, source: TagSource<'_>, clip: Option<&TextClip<'_>>) {
         match d {
             Draw::Glyphs { .. } => self.draw_line_glyphs(s, d, idx, None),
             // A picture marked decorative: an artifact screen readers skip.
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
-            Draw::Image { alt, .. } => self.tagged(s, Role::Figure(Some((story, path))), Some(alt), |me, s| me.draw(s, d)),
+            Draw::Image { alt, .. } => self.tagged(s, Role::Figure(Some(source)), Some(alt), |me, s| me.draw(s, d)),
             // A rotated inline picture, or a rotated group holding pictures: turned as a
             // whole, each picture tagged on its own (see `rotated_pictures`).
-            Draw::Rotated { items, .. } if items.iter().any(holds_picture) => self.rotated_pictures(s, d, Some((story, path))),
+            Draw::Rotated { items, .. } if items.iter().any(holds_picture) => self.rotated_pictures(s, d, Some(source)),
             Draw::Turned { .. } | Draw::Rotated { .. } if self.opts.links && draw::has_turned_link(d) => self.draw_linked_turn(s, d, idx, clip),
             Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // A clip (a turned picture cut at its line, an exact-height cell's lines, a canvas's
@@ -303,7 +305,7 @@ impl Exporter<'_> {
                 s.push_clip_path(&path_clip, &FillRule::NonZero);
                 let clip = TextClip::new(rect, kurbo::Affine::IDENTITY, clip);
                 for it in items {
-                    self.line_item(s, it, idx, story, path, Some(&clip));
+                    self.line_item(s, it, idx, source, Some(&clip));
                 }
                 s.pop();
             }
@@ -311,7 +313,7 @@ impl Exporter<'_> {
             // without text falls to the artifacts below.
             Draw::Rotated { items, .. } if items.iter().any(holds_text) => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // An inline chart, diagram or described shape: its text is part of the figure, not the paragraph.
-            Draw::Figure { alt, kind, draws: inner } => self.tagged(s, Role::Figure(Some((story, path))), Some(figure_alt(alt, *kind)), |me, s| {
+            Draw::Figure { alt, kind, draws: inner } => self.tagged(s, Role::Figure(Some(source)), Some(figure_alt(alt, *kind)), |me, s| {
                 for d in inner {
                     me.draw(s, d);
                 }
@@ -375,21 +377,22 @@ impl Exporter<'_> {
             self.picture_links(&draws, page_bounds);
             match it {
                 // Note continuation notices share the decoration story but carry a block path.
-                Placed::Lines { story, path, para, l0, l1, .. } if *story != wordcraft_layout::DECOR_STORY || !path.0.is_empty() => {
-                    let idx = self.entry(*story, path, para, *l0..*l1);
+                Placed::Lines { story, path, para, l0, l1, frames, .. } if *story != wordcraft_layout::DECOR_STORY || !path.0.is_empty() => {
+                    let source = TagSource { story: *story, path, frames };
+                    let idx = self.entry(source, para, *l0..*l1);
                     for i in visual_text_order(&draws) {
                         if let Some(d) = draws.get(i) {
-                            self.line_item(s, d, idx, *story, path, None);
+                            self.line_item(s, d, idx, source, None);
                         }
                     }
                 }
-                Placed::Image { story, path, off, .. } => {
+                Placed::Image { story, path, off, frames, .. } => {
                     let obj = self.objects.get(*story, path, *off);
                     // A cell's background picture (no object of its own) is decoration too.
                     let role = if obj.is_some_and(InlineObject::is_decorative) || *off == usize::MAX {
                         Role::Artifact(ArtifactType::Other)
                     } else {
-                        Role::Figure(Some((*story, path)))
+                        Role::Figure(Some(TagSource { story: *story, path, frames }))
                     };
                     let alt = match obj {
                         Some(InlineObject::Image { alt, .. }) => alt.clone(),
@@ -407,12 +410,12 @@ impl Exporter<'_> {
                         me.draw(s, d);
                     }
                 }),
-                Placed::Graphic { story, path, off, graphic, .. } => {
+                Placed::Graphic { story, path, off, graphic, frames, .. } => {
                     let alt = match self.objects.get(*story, path, *off) {
                         Some(InlineObject::Graphic { alt, .. }) => graphic_alt(alt, graphic.kind).to_string(),
                         _ => graphic.kind.noun().to_string(),
                     };
-                    self.tagged(s, Role::Figure(Some((*story, path))), Some(&alt), |me, s| {
+                    self.tagged(s, Role::Figure(Some(TagSource { story: *story, path, frames })), Some(&alt), |me, s| {
                         for d in &draws {
                             me.draw(s, d);
                         }
@@ -439,12 +442,12 @@ impl Exporter<'_> {
     }
 
     /// The structure entry for a paragraph on this page. A heading starts at its first visible line.
-    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
-        let key = (story, path.clone());
+    fn entry(&mut self, source: TagSource<'_>, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
+        let key = (source.story, source.path.clone(), source.frames.to_vec());
         let existing = self.tag_index.get(&key).copied();
-        let heading: Option<TagKind> = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
+        let heading: Option<TagKind> = match self.doc.para(source.story, source.path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
             Some(Some(l)) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
-                let title = self.doc.para(story, path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
+                let title = self.doc.para(source.story, source.path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
                 Some(Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into())
             }
             _ => None,
@@ -462,7 +465,13 @@ impl Exporter<'_> {
             }
             return i;
         }
-        self.tags.push(TagEntry { kind: heading.unwrap_or_else(|| Tag::P.into()), children: Vec::new(), source: Some(key.clone()), at: self.at });
+        self.tags.push(TagEntry {
+            kind: heading.unwrap_or_else(|| Tag::P.into()),
+            children: Vec::new(),
+            source: Some((source.story, source.path.clone())),
+            frames: source.frames.to_vec(),
+            at: self.at,
+        });
         let i = self.tags.len() - 1;
         self.tag_index.insert(key, i);
         i
