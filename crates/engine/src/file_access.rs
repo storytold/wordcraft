@@ -14,6 +14,8 @@
 //!   folder's links followed, its own name as it stands) must lie inside the root as well: a link
 //!   outside the root that leads into it is not a way to write outside (#3735).
 //! - Read and write access are separate: a root given alone grants only its own kind of access.
+//! - The app's settings folder and the suite's own (`ArtCraft`, with the launcher's list of apps agents may use) say what
+//!   agents may do, so a root that contains them does not open them (#10028).
 //!
 //! Roots are in force on a thread inside [`confine`], and in the whole process after
 //! [`confine_process`] (`wordcraft-cli mcp`), except inside [`unconfined`]. Without roots
@@ -40,6 +42,8 @@ pub enum Access {
 pub struct AutomationRoots {
     read: Option<Root>,
     write: Option<Root>,
+    /// Folders no root opens ([`settings_folders`]).
+    closed: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -64,22 +68,40 @@ impl Root {
     }
 }
 
+/// The folders that decide what agents may do: the app's settings folder, and the suite's folder (its feature flags, and in
+/// `mcp` the apps the launcher lets agents use) or the one `CRAFT_MCP_DIR` puts in the place of `mcp`.
+fn settings_folders(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let folder = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let suite = if cfg!(target_os = "macos") {
+        folder("HOME").map(|h| h.join("Library/Application Support"))
+    } else if cfg!(windows) {
+        folder("LOCALAPPDATA")
+    } else {
+        folder("XDG_CONFIG_HOME").or_else(|| folder("HOME").map(|h| h.join(".config")))
+    };
+    [wordcraft_control_key::settings_dir(), suite.map(|s| s.join("ArtCraft")), folder("CRAFT_MCP_DIR")].into_iter().flatten().collect()
+}
+
 impl AutomationRoots {
     /// The roots `read` and `write`, which must be existing folders; `None` when neither is given
     /// (nothing is confined then).
     pub fn new(read: Option<&Path>, write: Option<&Path>) -> Result<Option<Arc<Self>>, String> {
+        Self::with_closed(read, write, settings_folders(|name| std::env::var_os(name)))
+    }
+
+    fn with_closed(read: Option<&Path>, write: Option<&Path>, closed: Vec<PathBuf>) -> Result<Option<Arc<Self>>, String> {
         if read.is_none() && write.is_none() {
             return Ok(None);
         }
         let read = read.map(|p| Root::open(p, Access::Read)).transpose()?;
         let write = write.map(|p| Root::open(p, Access::Write)).transpose()?;
-        Ok(Some(Arc::new(Self { read, write })))
+        Ok(Some(Arc::new(Self { read, write, closed })))
     }
 
     /// Roots that grant no access at all: what an agent gets when its folders can't be used, so it
     /// is refused rather than left unconfined.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: None, write: None })
+        Arc::new(Self { read: None, write: None, closed: vec![] })
     }
 
     /// The read root, absolute with its links followed.
@@ -111,7 +133,13 @@ impl AutomationRoots {
             Access::Read => Ok(true),
             Access::Write => resolve_entry(path).map(|entry| inside(&entry, folder)),
         };
-        if inside(&resolve(path)?, folder) && entry_inside()? {
+        let target = resolve(path)?;
+        if inside(&target, folder) && entry_inside()? {
+            // The entry too: a link in the settings folder is part of the settings, wherever it leads.
+            let places = [Some(target), resolve_entry(path).ok()];
+            if places.iter().flatten().any(|place| self.is_closed(place, folder)) {
+                return Err(format!("automation path rejected: WordCraft's settings are not open to agents: {path}"));
+            }
             return Ok(());
         }
         let root = shown.display();
@@ -119,6 +147,16 @@ impl AutomationRoots {
             Access::Read => Err(format!("automation path rejected: outside the read root {root}: {path}")),
             Access::Write => Err(format!("automation path rejected: outside the write root {root}: {path}")),
         }
+    }
+
+    /// Is `place` (resolved) in a folder that `root` does not open? One given as a root of its own below such a folder
+    /// is open: the person named it.
+    fn is_closed(&self, place: &Path, root: &Path) -> bool {
+        self.closed.iter().any(|closed| {
+            // Resolved now: it may not have existed, or may have become a link, since the roots were made.
+            let closed = resolve(&closed.to_string_lossy()).unwrap_or_else(|_| closed.clone());
+            inside_any_case(place, &closed) && (root == closed || !inside_any_case(root, &closed))
+        })
     }
 }
 
@@ -364,6 +402,13 @@ fn inside(path: &Path, root: &Path) -> bool {
     root.components().all(|r| path.next() == Some(r))
 }
 
+/// [`inside`] with names compared in any case, to refuse: a folder that doesn't exist yet has no real case to go by, and on
+/// Windows and macOS `wordcraft` made now is what the app opens as `WordCraft` later.
+fn inside_any_case(path: &Path, root: &Path) -> bool {
+    let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    inside(&folded(path), &folded(root))
+}
+
 /// A Windows device name (`CON`, `NUL`, `COM1`, `COM¹`… also with an extension or a colon), which names no file.
 fn is_device_name(component: &str) -> bool {
     let stem = component.split(['.', ':']).next().unwrap_or(component).trim_end_matches(' ').to_ascii_uppercase();
@@ -407,6 +452,60 @@ mod tests {
         assert!(e.contains("outside the write root"), "{e}");
         assert!(roots.check(&s(base.join("out/x.png")), Access::Read).unwrap_err().contains("outside the read root"));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A root that contains the settings (a home folder) opens neither them nor the launcher's list (#10028).
+    #[test]
+    fn a_root_around_the_settings_does_not_open_them() {
+        let (base, _) = folders("settings");
+        let (settings, suite) = (base.join("WordCraft"), base.join("ArtCraft"));
+        std::fs::create_dir_all(settings.join("agents")).unwrap();
+        std::fs::write(settings.join("config.toml"), "x").unwrap();
+        // The launcher's folder doesn't exist yet: an agent can't make it either.
+        let closed = vec![settings.clone(), suite.clone()];
+        let roots = |root: &Path| AutomationRoots::with_closed(Some(root), Some(root), closed.clone()).unwrap().unwrap();
+        let home = roots(&base);
+        let up = base.join("in").join("..").join("WordCraft").join("config.toml");
+        for path in [
+            settings.join("config.toml"),
+            settings.join("new.docx"),
+            settings.clone(),
+            up,
+            suite.join("mcp/apps.json"),
+            base.join("artcraft/mcp/apps.json"),
+        ] {
+            for access in [Access::Read, Access::Write] {
+                let e = home.check(&s(path.clone()), access).unwrap_err();
+                assert!(e.contains("settings are not open to agents") && e.ends_with(&s(path.clone())), "{access:?}: {e}");
+            }
+        }
+        for path in [base.join("in/a.docx"), base.join("WordCraft notes.docx"), base.join("ArtCraft2/x.docx")] {
+            assert_eq!(home.check(&s(path), Access::Write), Ok(()), "the rest of the root is open");
+        }
+        assert!(roots(&settings).check(&s(settings.join("config.toml")), Access::Write).is_err(), "nor does the settings folder as the root");
+        assert_eq!(roots(&settings.join("agents")).check(&s(settings.join("agents/a.docx")), Access::Write), Ok(()), "a root below it is open");
+        #[cfg(unix)]
+        {
+            // Into the settings through a link, and a settings file that is itself a link out of them.
+            std::os::unix::fs::symlink(&settings, base.join("in/way")).unwrap();
+            std::os::unix::fs::symlink(base.join("in/a.docx"), settings.join("linked.toml")).unwrap();
+            assert!(home.check(&s(base.join("in/way/config.toml")), Access::Write).is_err());
+            assert!(home.check(&s(settings.join("linked.toml")), Access::Write).is_err());
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_settings_folders_are_the_apps_and_the_suites() {
+        let env = |name: &str| match name {
+            "HOME" | "LOCALAPPDATA" => Some(OsString::from("/home/a")),
+            "CRAFT_MCP_DIR" => Some("/launcher".into()),
+            _ => None,
+        };
+        let found = settings_folders(env);
+        assert!(found.contains(&PathBuf::from("/launcher")), "{found:?}");
+        assert!(found.iter().any(|f| f.starts_with("/home/a") && f.ends_with("ArtCraft")), "{found:?}");
+        assert!(wordcraft_control_key::settings_dir().is_none_or(|d| found.contains(&d)));
     }
 
     #[test]

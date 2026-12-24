@@ -232,6 +232,39 @@ fn execute(id: u64, command: &str, params: Value) -> Value {
     tool(id, "execute", json!({"command": command, "params": params}))
 }
 
+/// A home folder as both roots doesn't open the settings in it: a save there could let agents into the window, with any
+/// folder, at the next start (#10028).
+#[test]
+fn mcp_with_a_home_folder_as_root_leaves_the_settings_alone() {
+    let folders = Folders::new("home");
+    let base = folders.0.clone();
+    let (settings, launcher) = (base.join("settings"), base.join("launcher"));
+    for (dir, file) in [(&settings, "config.toml"), (&launcher, "apps.json")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(file), "mine").unwrap();
+    }
+    let env = [
+        ("CRAFT_FLAGS", std::ffi::OsString::from("-AI-MCP")),
+        ("WORDCRAFT_PROFILE_DIR", settings.clone().into_os_string()),
+        ("CRAFT_MCP_DIR", launcher.clone().into_os_string()),
+    ];
+    let save = |id, path: PathBuf| execute(id, "file.saveAs", json!({"path": s(&path)}));
+    let args = ["--headless".into(), "--automation-read-root".into(), s(&base), "--automation-write-root".into(), s(&base)];
+    let requests = [
+        execute(2, "text.insert", json!({"text": "connectAgents = true"})),
+        save(3, settings.join("config.toml")),
+        save(4, launcher.join("apps.json")),
+        tool(5, "open_document", json!({"path": s(&settings.join("config.toml"))})),
+        save(6, base.join("out/notes.txt")),
+    ];
+    let out = mcp_with(&args, &requests, &env);
+    let replies = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(std::fs::read_to_string(settings.join("config.toml")).unwrap(), "mine", "{replies}");
+    assert_eq!(std::fs::read_to_string(launcher.join("apps.json")).unwrap(), "mine", "{replies}");
+    assert_eq!(replies.matches("settings are not open to agents").count(), 3, "{replies}");
+    assert!(base.join("out/notes.txt").is_file(), "the rest of the root is open: {replies}");
+}
+
 #[test]
 fn mcp_with_both_roots_refuses_files_outside_them() {
     let folders = Folders::new("files");
