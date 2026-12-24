@@ -2155,3 +2155,37 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// Cell backgrounds (in a nested table, a text box and a tracked change) come with a copy, under
+/// new keys where the other document already uses theirs for something else.
+#[test]
+fn copied_cell_backgrounds_bring_their_pictures() {
+    use crate::props::{CellPicture, CellProps, PropChange};
+    let picture = |key: &str| CellProps { picture: Some(Box::new(CellPicture { media: key.into(), ..Default::default() })), ..Default::default() };
+    let table = |props: CellProps| {
+        let mut t = Table::new(1, 1, 100.0);
+        t.rows[0].cells[0].props = props;
+        t
+    };
+    let (mut src, mut dst) = (doc(&["x"]), doc(&["y"]));
+    for key in ["nested", "boxed", "tracked"] {
+        src.media.insert(key.into(), Arc::new(key.into()));
+        dst.media.insert(key.into(), Arc::new(b"other".to_vec()));
+    }
+    let change = |old| CellProps { fmt_change: PropChange::boxed(0, old), ..Default::default() };
+    src.insert_block(StoryRef::Body, &Path::top(0), Block::Table(table(change(change(picture("tracked")))))).unwrap();
+    let id = text_box(&mut src, &Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }, "box");
+    src.parts.get_mut(&id).unwrap().blocks.insert(0, Arc::new(Block::Table(table(picture("boxed")))));
+    src.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells[0].blocks.insert(0, Arc::new(Block::Table(table(picture("nested")))));
+
+    let copy = src.copy_block(StoryRef::Body, &Path::top(0)).unwrap();
+    dst.insert_fragment(&Pos { story: StoryRef::Body, path: Path::top(0), off: 0 }, &copy).unwrap();
+
+    let cell = &dst.body.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0];
+    let tracked = &cell.props.fmt_change.as_ref().unwrap().old.fmt_change.as_ref().unwrap().old;
+    let nested = &cell.blocks[0].as_table().unwrap().rows[0].cells[0].props;
+    let boxed = &dst.parts.values().find_map(|p| p.blocks[0].as_table()).unwrap().rows[0].cells[0].props;
+    for (props, bytes) in [(nested, "nested"), (boxed, "boxed"), (tracked, "tracked")] {
+        assert_eq!(dst.media[&props.picture.as_ref().unwrap().media].as_slice(), bytes.as_bytes(), "{bytes}");
+    }
+}
