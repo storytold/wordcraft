@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
+use wordcraft_doc::para::OBJ;
 use wordcraft_doc::{Path, Pos, StoryRef};
 
 use super::{find_pattern, pos_json, sel_result};
@@ -529,6 +530,9 @@ pub(crate) struct Found {
     pub a: Pos,
     pub b: Pos,
     pub rep: Option<String>,
+    /// Replacement byte offsets and the source of each captured inline object.
+    objects: Vec<(usize, Pos)>,
+    identity: bool,
     /// With smart quotes on, the match already is its replacement with the quotes curled the
     /// same kind (a curly apostrophe a typed `'` found): Replace leaves it and doesn't count it.
     pub keep: bool,
@@ -751,14 +755,28 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 }
                 .filter(|c| *c != find_pattern::SECT_MARK);
                 let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
+                let mut objects = Vec::new();
+                let mut in_place = true;
+                let captured = |range| {
+                    if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
+                };
                 let rep = pieces.as_ref().map(|pc| {
-                    let captured = |range| {
-                        if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
+                    let group = |n: usize, offset: usize| {
+                        let range = caps.get_group(n)?.range();
+                        let text = captured(range.clone());
+                        for (i, _) in text.match_indices(OBJ) {
+                            let source = range.start + i;
+                            in_place &= source - m.start() == offset + i;
+                            objects.push((offset + i, pos_of(source, false)?));
+                        }
+                        Some(text.into_owned())
                     };
-                    let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
-                    find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
+                    find_pattern::expand(pc, group, &s.clipboard_text, quotes)
                 });
-                let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
+                // Equal strings alone cannot tell a swap of two object markers from an identity.
+                let same_objects = in_place && rep.is_some() && objects.len() == found.matches(OBJ).count();
+                let identity = !objects.is_empty() && same_objects && rep.as_ref() == Some(&find_pattern::as_inserted(&captured(m.range())));
+                let keep = smart && same_objects && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {
                         continue;
@@ -769,7 +787,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     }
                     last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                 }
-                out.push(Found { a, b, rep, keep });
+                out.push(Found { a, b, rep, keep, objects, identity });
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
                     return Ok(out);
                 }
@@ -925,7 +943,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     let mut replaced = 0;
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
-        super::paste_text(s, &f.rep.unwrap_or_default())?;
+        paste_replacement(s, &f)?;
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -1045,20 +1063,89 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     Ok(json!({"replaced": n}))
 }
 
+/// Only markers contributed by captures have a source. Literal markers and clipboard
+/// text still pass through Paragraph::insert_text, which discards bare markers.
+fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps) -> Result<Fragment, CmdError> {
+    use wordcraft_doc::{Block, InlineObject, Paragraph};
+
+    // Keep the copied media and linked stories while assembling the replacement blocks.
+    let mut fragment = s.doc.copy_range(&f.a, &f.b);
+    fragment.source = Some(s.document_id());
+    fragment.blocks.clear();
+    let mut seen = std::collections::HashSet::new();
+    let mut objects = f.objects.iter().peekable();
+    let text = f.rep.as_deref().unwrap_or_default();
+    let mut start = 0;
+    for (end, separator) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))) {
+        let part = &text[start..end];
+        let mut p = Paragraph::new();
+        let mut from = 0;
+        while let Some((offset, pos)) = objects.next_if(|(off, _)| *off < end) {
+            let off = offset - start;
+            p.insert_text(p.len(), &part[from..off], props)?;
+            from = off + OBJ.len_utf8();
+            let Some(src) = s.doc.para_at(pos) else { continue };
+            let Some(obj) = src.object_at(pos.off) else { continue };
+            if matches!(
+                obj,
+                InlineObject::NoteRef { .. }
+                    | InlineObject::BookmarkStart { .. }
+                    | InlineObject::BookmarkEnd { .. }
+                    | InlineObject::CommentStart { .. }
+                    | InlineObject::CommentEnd { .. }
+                    | InlineObject::ControlStart { .. }
+                    | InlineObject::ControlEnd
+            ) && !seen.insert(pos)
+            {
+                continue;
+            }
+            p.insert_object(p.len(), obj.clone(), src.props_of_char(pos.off))?;
+        }
+        p.insert_text(p.len(), &part[from..], props)?;
+        start = end + separator.len();
+        fragment.blocks.push(Block::Para(p));
+    }
+    wordcraft_doc::control::balance_blocks(&mut fragment.blocks);
+    Ok(fragment)
+}
+
+fn paste_replacement(s: &mut Session, f: &Found) -> Result<(), CmdError> {
+    if f.identity {
+        s.sel = Selection::caret(f.b.clone());
+        return Ok(());
+    }
+    if f.objects.is_empty() {
+        return super::paste_text(s, f.rep.as_deref().unwrap_or_default());
+    }
+    let fragment = replacement_fragment(s, f, &s.typing_props())?;
+    super::paste::insert_as_is(s, fragment)
+}
+
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
-    for Found { a, b, rep, .. } in results.into_iter().rev() {
-        let with = rep.unwrap_or_default();
-        if s.doc.settings.track_changes {
-            // Same path as a single replace, so the change is a reviewable revision.
-            s.sel = Selection { anchor: a, focus: b };
-            super::paste_text(s, &with)?;
+    for f in results.into_iter().rev() {
+        if f.identity {
             continue;
         }
+        if s.doc.settings.track_changes {
+            // Same path as a single replace, so the change is a reviewable revision.
+            s.sel = Selection { anchor: f.a.clone(), focus: f.b.clone() };
+            paste_replacement(s, &f)?;
+            continue;
+        }
+        let (a, b) = (&f.a, &f.b);
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
-        let props = s.doc.para_at(&a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
-        let len = s.doc.para_at(&b).map_or(0, |p| p.len());
-        let mut at = s.doc.delete_range(&a, &b)?;
+        let props = s.doc.para_at(a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
+        let len = s.doc.para_at(b).map_or(0, |p| p.len());
+        if !f.objects.is_empty() {
+            let fragment = replacement_fragment(s, &f, &props)?;
+            let at = s.doc.delete_range(a, b)?;
+            let end = s.doc.insert_fragment_linked(&at, &fragment)?;
+            keep_place(s, a, b, len, &end);
+            continue;
+        }
+        let with = f.rep.unwrap_or_default();
+        let mut at = s.doc.delete_range(a, b)?;
         for (k, part) in with.split(['\r', '\u{2029}']).enumerate() {
             if k > 0 {
                 at = s.doc.split_paragraph(&at)?;
@@ -1067,7 +1154,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
-        keep_place(s, &a, &b, len, &at);
+        keep_place(s, a, b, len, &at);
     }
     Ok(())
 }

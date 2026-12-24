@@ -33,6 +33,7 @@ mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
 mod replace_all_caret;
+mod replace_objects;
 mod revision_checks;
 mod similar;
 mod table_sort;
