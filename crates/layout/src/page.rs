@@ -47,6 +47,9 @@ pub(crate) struct PageBuilder<'a> {
     /// The previous paragraph ended with a page break (its mark stayed with the break): the next
     /// paragraph, first on the new page, gets no space before (Word).
     pub(crate) after_break_mark: bool,
+    /// A continuous section started on this page right under the paragraph above (`prev`): not
+    /// under a taller column of the section before.
+    pub(crate) prev_at_top: bool,
     /// Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     pub(crate) joint: Option<Joint>,
     /// The next section starts on a new page: this section's closing mark, when empty, needs no
@@ -429,6 +432,8 @@ impl PageBuilder<'_> {
         self.cols = s.column_boxes();
         self.top = body_top;
         self.page_top = body_top;
+        // The paragraph above stayed on the page before.
+        self.prev_at_top = false;
         self.bottom = if self.web { f32::MAX / 8.0 } else { bottom };
         self.orig_bottom = self.bottom;
         self.y = self.top;
@@ -680,7 +685,7 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
             }
             _ => None,
         })
-        .fold(top, f32::min)
+        .fold(top - laid.reach_above, f32::min)
 }
 
 /// Where a box of laid-out items sits on its page, for floating objects positioned relative to

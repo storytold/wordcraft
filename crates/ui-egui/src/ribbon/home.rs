@@ -14,7 +14,7 @@ use craft::ui::primitives::{HAlign, TextRun};
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
-use super::common::{centred_two_rows, icon_only, menu_button, painted_ibeam_over, two_rows};
+use super::common::{centred_two_rows, icon_only, menu_button, two_rows};
 use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
@@ -58,7 +58,6 @@ fn wheel_run_box<R>(
     let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
     let mut value = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
     let (edit, extra) = show(ui, &mut value);
-    painted_ibeam_over(ui, &edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
     let (wheeled, enter) = ui.input(|i| {
         let mut wheeled = false;
@@ -108,7 +107,11 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         key,
         current,
         |ui, family| {
-            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::bound(&mut *family));
+            // A pick names the face it picked (#8340); the box goes on showing it.
+            if let Some(picked) = &out.picked {
+                family.clone_from(picked);
+            }
             (out.edit, out.picked)
         },
         |picked: &Option<String>| picked.clone(),
@@ -414,7 +417,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .icon(crate::icons::spec("effects"))
                         .tooltip(tl!("Text Effects and Typography").to_string());
                     menu_button(ui, face, tl!("Text Effects and Typography").to_string(), None, |ui, cx| text_effects_menu(ui, cx, app));
-                    crate::colors::highlight_split(ui, app, tl!("Text Highlight Color"));
+                    crate::colors::highlighter_split(ui, app, tl!("Text Highlight Color"));
                     crate::colors::font_color_split(ui, app, tl!("Font Color"), Target::cmd("format.color").remember(Remember::FontColor));
                 }
             });

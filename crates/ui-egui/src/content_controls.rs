@@ -15,8 +15,9 @@ use craft::ui::menu::Menu;
 use craft::ui::pickers::{Calendar, CalendarView, DatePrecision, PickedDate};
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
-use craft::ui::style::{ComponentStyle, StyleColor, StyleCx, TypeRole};
+use craft::ui::style::{ComponentStyle, Flags, StyleColor, StyleCx, TypeRole};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
 use serde_json::json;
 use wordcraft_doc::Pos;
@@ -80,6 +81,17 @@ struct ControlFrame {
     current: bool,
 }
 
+struct CheckTarget {
+    rect: Rect,
+    checked: bool,
+    radio: Option<RadioAccess>,
+}
+
+struct RadioAccess {
+    label: String,
+    locked: bool,
+}
+
 /// The sizes and colours of the content controls' frames, tabs and list button.
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 pub(crate) struct ContentControlsStyle {
@@ -126,7 +138,7 @@ struct ContentControls<'a> {
     #[common]
     common: Common,
     frames: &'a [ControlFrame],
-    checks: &'a [Rect],
+    checks: &'a [CheckTarget],
     /// The last content rect of the control that has a list or calendar button.
     button: Option<Rect>,
     toggled: Option<usize>,
@@ -135,7 +147,7 @@ struct ContentControls<'a> {
 }
 
 impl<'a> ContentControls<'a> {
-    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [Rect], button: Option<Rect>) -> Self {
+    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [CheckTarget], button: Option<Rect>) -> Self {
         ContentControls { common: Common::new(), frames, checks, button, toggled: None, opened: false, button_at: None }.label(label)
     }
 }
@@ -187,8 +199,8 @@ impl Component for ContentControls<'_> {
 
     fn parts(&mut self, _rect: Rect, cx: &mut PartsCx<'_, Self>) {
         let handle = HitPriority::new(HitLevel::Handle, 0);
-        for (i, r) in self.checks.iter().enumerate() {
-            cx.part(CHECK.at(i as u64), HitShape::Rect(grown(*r, cx.style)))
+        for (i, target) in self.checks.iter().enumerate() {
+            cx.part(CHECK.at(i as u64), HitShape::Rect(grown(target.rect, cx.style)))
                 .sense(Sense::CLICK | Sense::KEEP_FOCUS)
                 .priority(handle)
                 .cursor(CursorIcon::PointingHand)
@@ -205,8 +217,12 @@ impl Component for ContentControls<'_> {
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         self.button_at = self.button.map(|last| button_rect(last, cx.style));
-        for i in 0..self.checks.len() {
-            if cx.part_if_declared(CHECK.at(i as u64)).is_some_and(|r| clicked(&r.press.phase)) {
+        for (i, target) in self.checks.iter().enumerate() {
+            let part = CHECK.at(i as u64);
+            let primary_click = cx.part_if_declared(part).is_some_and(|r| clicked(&r.press.phase));
+            let access_click =
+                target.radio.as_ref().is_some_and(|radio| !radio.locked) && matches!(cx.part_activated(part), Some(FireSource::Access));
+            if primary_click || access_click {
                 self.toggled = Some(i);
             }
         }
@@ -244,8 +260,18 @@ impl Component for ContentControls<'_> {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        for i in 0..self.checks.len() {
-            access.node(CHECK.at(i as u64), Role::CHECK_BOX).name = Name::Text(tl!("Check box").to_string());
+        for (i, target) in self.checks.iter().enumerate() {
+            let part = CHECK.at(i as u64);
+            if let Some(radio) = &target.radio {
+                let node = access.node(part, Role::RADIO_BUTTON);
+                node.name = Name::Text(radio.label.clone());
+                node.flags.set(Flags::CHECKED, target.checked);
+                node.enabled = !radio.locked;
+            } else {
+                let node = access.node(part, Role::CHECK_BOX);
+                node.name = Name::Text(tl!("Check box").to_string());
+                node.flags.set(Flags::CHECKED, target.checked);
+            }
         }
         if self.button.is_some() {
             access.node(PartRef::from(BUTTON), Role::BUTTON).name = Name::Text(tl!("Choose item").to_string());
@@ -272,11 +298,16 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         if design { app.session.doc.control_ranges(story).into_iter().take(MAX_FRAMED).collect() } else { current.clone().into_iter().collect() };
     // Check boxes are clickable wherever they are, framed or not.
     let all = if design { shown.clone() } else { app.session.doc.control_ranges(story) };
-    let mut check_rects = Vec::new();
+    let mut checks = Vec::new();
     let mut check_at = Vec::new();
     for r in all.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { .. })).take(MAX_FRAMED) {
-        if let Some(f) = frames(app, layout, body, r).first() {
-            check_rects.push(*f);
+        if let Some(rect) = frames(app, layout, body, r).first().copied() {
+            let checked = matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. });
+            let radio = r.control.radio_state().map(|_| RadioAccess {
+                label: if r.control.title.is_empty() { tl!("Radio choice").to_string() } else { r.control.title.clone() },
+                locked: !r.control.lock.can_edit(),
+            });
+            checks.push(CheckTarget { rect, checked, radio });
             check_at.push(r.content_start());
         }
     }
@@ -299,8 +330,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         }
         framed.push(ControlFrame { rects, title, current: is_current });
     }
-    let out = ContentControls::new(tl!("Content controls").to_string(), &framed, &check_rects, button.as_ref().map(|(last, _)| *last))
-        .show_at(ui, body.rect);
+    let out =
+        ContentControls::new(tl!("Content controls").to_string(), &framed, &checks, button.as_ref().map(|(last, _)| *last)).show_at(ui, body.rect);
     // The pointer parts preserve the caret. Give the page focus before a popup opens so closing it
     // returns to the page even when another field had the keyboard before the click.
     if (out.toggled.is_some() || out.opened) && !app.canvas.focused(ui.ctx()) {
@@ -389,7 +420,7 @@ fn today() -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     /// A harness showing a drop-down control followed by text, with the caret in the control and
     /// its list button on screen.
@@ -545,6 +576,101 @@ mod tests {
         click_at(&mut h, tick);
         assert!(check_box_is_ticked(&h), "the click ticks the box");
         assert!(page_focused(&h), "the page keeps the keyboard");
+    }
+
+    /// #11882: a screen reader learns from a check box's node whether the box is ticked.
+    #[test]
+    fn a_check_box_reports_in_the_access_tree_whether_it_is_ticked() {
+        use egui::accesskit::{Role, Toggled};
+        type Window = egui_kittest::Harness<'static, WordApp>;
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One\nTwo")), Default::default());
+        for (i, tag) in ["one", "two"].into_iter().enumerate() {
+            app.run("caret.set", json!({"pos": Pos::body(i, 0)})).unwrap();
+            app.run("developer.checkBox", json!({"tag": tag, "checked": tag == "one"})).unwrap();
+        }
+        let mut h = harness(app);
+        let click = |h: &mut Window, i: usize| {
+            let at = h.get_all_by_role_and_label(Role::CheckBox, "Check box").nth(i).unwrap().rect().center();
+            click_at(h, at);
+        };
+        let reported = |h: &Window| -> Vec<Option<Toggled>> {
+            h.get_all_by_role_and_label(Role::CheckBox, "Check box").map(|n| n.accesskit_node().toggled()).collect()
+        };
+        let (on, off) = (Some(Toggled::True), Some(Toggled::False));
+        assert_eq!(reported(&h), [on, off], "as the document has them");
+        click(&mut h, 1);
+        assert_eq!(reported(&h), [on, on], "after a click on the second");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(reported(&h), [on, off], "after Undo");
+
+        // A box that refuses the click stays as it is, and says so.
+        h.state_mut().run("developer.properties", json!({"control": "one", "lockEdit": true})).unwrap();
+        click(&mut h, 0);
+        assert_eq!(reported(&h), [on, off], "the first is locked");
+        h.state_mut().run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        click(&mut h, 1);
+        assert_eq!(reported(&h), [on, off], "the document is protected");
+    }
+
+    #[test]
+    fn pointer_and_accesskit_clicks_select_an_imported_radio_through_one_undo_step() {
+        let input = br#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+            office:mimetype="application/vnd.oasis.opendocument.text" office:version="1.3">
+            <office:body><office:text><office:forms><form:form form:name="Form">
+                <form:radio form:id="north" form:name="Direction" form:label="North" form:selected="true" form:current-selected="false"/>
+                <form:radio form:id="south" form:name="Direction" form:label="South" form:selected="false" form:current-selected="true"/>
+            </form:form></office:forms><text:p><draw:control text:anchor-type="as-char" draw:control="north"/></text:p>
+            <text:p><draw:control text:anchor-type="as-char" draw:control="south"/></text:p></office:text></office:body></office:document>"#;
+        let document = wordcraft_engine::io::open_bytes("choices.fodt", input).unwrap();
+        let app = WordApp::new(wordcraft_engine::Session::new(document), Default::default());
+        let mut h = harness(app);
+        focus_page(&mut h);
+        let north = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North").rect().center();
+        let check = |h: &egui_kittest::Harness<'static, WordApp>, selected: &str| {
+            let node = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, selected);
+            assert_eq!(node.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+            let other = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, if selected == "North" { "South" } else { "North" });
+            assert_eq!(other.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+            let ranges = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body);
+            let checked: Vec<_> = ranges.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).collect();
+            assert_eq!(checked.len(), 1);
+            assert_eq!(checked[0].control.title, selected);
+        };
+        check(&h, "South");
+        let depth = h.state().session.undo_depth();
+
+        h.event(egui::Event::PointerMoved(north));
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: north, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        check(&h, "South");
+        assert_eq!(h.state().session.undo_depth(), depth);
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(&mut h, 2);
+
+        click_at(&mut h, north);
+        check(&h, "North");
+        assert!(page_focused(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        check(&h, "South");
+
+        focus_font_size(&mut h);
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North").click_accesskit();
+        crate::test_harness::frames(&mut h, 3);
+        check(&h, "North");
+        assert!(page_focused(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        check(&h, "South");
     }
 
     /// Verifies that a real key reaches the document after the control's popup closes.

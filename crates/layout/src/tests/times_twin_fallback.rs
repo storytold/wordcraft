@@ -3,15 +3,20 @@
 //! characters Times New Roman lacks too (such as "☐") and real Times New Roman keep the fallback
 //! face's height.
 
-use crate::{Document, LayoutCache, LayoutOptions, Placed, layout};
+use crate::fields::FieldCtx;
+use crate::para::{Grid, ParaEnv, layout_para_in};
+use crate::{Document, LayoutCache, LayoutOptions, NumeralMode, Placed, layout};
 
 /// Inter under the family name "Tinos" (a metric twin of Times New Roman), from the bundled font
 /// so the test needs no installed font, with "₽" (U+20BD) and "‒" (U+2012) unmapped to match a
 /// real twin's gaps alongside "Ϸ" (U+03F7) and "☐" (U+2610). Source Sans 3 (the fallback) covers
 /// all of them and has a taller line (1.326 em against Inter's 1.21 em).
-fn fake_tinos() -> &'static str {
+///
+/// Installed into a private [`wordcraft_fonts::FontDb`] rather than `FontDb::global()` so other
+/// tests resolving Times New Roman keep the bundled Source Serif 4.
+fn fake_tinos(db: &wordcraft_fonts::FontDb) -> &'static str {
     const FAMILY: &str = "Tinos";
-    let inter = wordcraft_fonts::word::resolve("Inter", false, false).face;
+    let inter = wordcraft_fonts::word::resolve_in(db, "Inter", false, false).face;
     assert!(!inter.covers('☐'));
     assert!(!inter.covers('Ϸ'));
     let mut data = inter.data().to_vec();
@@ -78,27 +83,53 @@ fn fake_tinos() -> &'static str {
             _ => {}
         }
     }
-    wordcraft_fonts::FontDb::global().add_font(data);
+    db.add_font(data);
     FAMILY
 }
 
-fn line_heights(text: &str, font: &str) -> Vec<f32> {
+fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
+    ParaEnv {
+        doc,
+        width: 468.0,
+        label: None,
+        fields,
+        show_hidden: false,
+        field_codes: false,
+        hide_deleted: Default::default(),
+        table: None,
+        proofing: None,
+        typing_word: None,
+        numeral: NumeralMode::default(),
+        exclusions: &[],
+        space_before: 0.0,
+        eq_number: 0,
+        read_line_spacing: None,
+        grid: Grid::default(),
+        fit_objects: false,
+        fitted: &[],
+        joined: false,
+    }
+}
+
+fn para_layout(db: &wordcraft_fonts::FontDb, text: &str, font: &str) -> std::sync::Arc<crate::para::ParaLayout> {
     let chr = wordcraft_doc::CharProps { font: Some(font.into()), size: Some(14.0), ..Default::default() };
-    let mut d = Document::new();
-    d.body = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, chr))];
-    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
-    l.pages
-        .iter()
-        .flat_map(|p| &p.items)
-        .find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.lines.iter().map(|l| l.height).collect()) } else { None })
-        .unwrap()
+    let p = wordcraft_doc::Paragraph::with_text(text, chr);
+    let mut doc = Document::new();
+    doc.body = vec![wordcraft_doc::para_block(p.clone())];
+    let fields = FieldCtx::default();
+    let env = test_env(&doc, &fields);
+    std::sync::Arc::new(layout_para_in(&p, &env, db))
 }
 
-fn line_height(text: &str, font: &str) -> f32 {
-    line_heights(text, font)[0]
+fn line_heights(db: &wordcraft_fonts::FontDb, text: &str, font: &str) -> Vec<f32> {
+    para_layout(db, text, font).lines.iter().map(|l| l.height).collect()
 }
 
-fn field_line_height(result: &str, font: &str) -> f32 {
+fn line_height(db: &wordcraft_fonts::FontDb, text: &str, font: &str) -> f32 {
+    line_heights(db, text, font)[0]
+}
+
+fn field_line_height(db: &wordcraft_fonts::FontDb, result: &str, font: &str) -> f32 {
     let chr = wordcraft_doc::CharProps { font: Some(font.into()), size: Some(14.0), ..Default::default() };
     let mut para = wordcraft_doc::Paragraph::default();
     let obj = wordcraft_doc::para::InlineObject::Field {
@@ -110,72 +141,96 @@ fn field_line_height(result: &str, font: &str) -> f32 {
         form: String::new(),
     };
     para.insert_object(0, obj, &chr).unwrap();
-    let mut d = Document::new();
-    d.body = vec![wordcraft_doc::para_block(para)];
-    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
-    l.pages.iter().flat_map(|p| &p.items).find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.lines[0].height) } else { None }).unwrap()
-}
-
-fn para_layout(text: &str, font: &str) -> std::sync::Arc<crate::para::ParaLayout> {
-    let chr = wordcraft_doc::CharProps { font: Some(font.into()), size: Some(14.0), ..Default::default() };
-    let mut d = Document::new();
-    d.body = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, chr))];
-    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
-    l.pages.iter().flat_map(|p| &p.items).find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.clone()) } else { None }).unwrap()
+    let mut doc = Document::new();
+    doc.body = vec![wordcraft_doc::para_block(para.clone())];
+    let fields = FieldCtx::default();
+    let env = test_env(&doc, &fields);
+    layout_para_in(&para, &env, db).lines[0].height
 }
 
 #[test]
 fn a_twin_fallback_keeps_the_twins_line_height() {
     crate::test_fonts();
-    let tinos = fake_tinos();
-    let face = wordcraft_fonts::word::resolve(tinos, false, false).face;
+    let db = wordcraft_fonts::FontDb::test_fonts();
+    let tinos = fake_tinos(&db);
+    let face = wordcraft_fonts::word::resolve_in(&db, tinos, false, false).face;
     assert_eq!(face.family, tinos, "the test font is installed under its own name");
+    assert_eq!(
+        wordcraft_fonts::word::resolve_in(&db, "Times New Roman", false, false).face.family,
+        tinos,
+        "Times New Roman resolves to its twin in the private database"
+    );
+    assert!(!wordcraft_fonts::FontDb::global().has_family(tinos), "the shared font database must not gain the test's Tinos clone");
     assert!(!face.covers('₽') && !face.covers('‒') && !face.covers('Ϸ') && !face.covers('☐') && !face.covers('\u{1DCD}') && !face.covers('\u{0305}'));
 
-    let plain = line_height("Aa", tinos);
+    let plain = line_height(&db, "Aa", tinos);
     // Characters Times New Roman covers keep the twin's line height.
     for ch in ['₽', '‒', 'Ϸ'] {
-        let h = line_height(&format!("A{ch}a"), tinos);
+        let h = line_height(&db, &format!("A{ch}a"), tinos);
         assert!((h - plain).abs() < 0.01, "a line with Times-covered '{ch}' is {h} pt, without it {plain} pt");
     }
 
     // Characters Times New Roman also lacks (such as Misc Symbols ☐) take the fallback face's height.
-    let boxed = line_height("A☐a", tinos);
+    let boxed = line_height(&db, "A☐a", tinos);
     assert!(boxed > plain + 1.0, "a line with uncovered '☐' is {boxed} pt, expected taller than {plain} pt");
+    assert!((line_height(&db, "A☐a", "Times New Roman") - boxed).abs() < 0.01);
 
     // A covered fallback and an uncovered fallback sharing the same fallback face do not merge or
     // share a cached StyleRun across lines in either order.
-    let forward = line_heights("A₽\nA☐\nA₽", tinos);
+    let forward = line_heights(&db, "A₽\nA☐\nA₽", tinos);
     assert!((forward[0] - plain).abs() < 0.01);
     assert!(forward[1] > plain + 1.0);
     assert!((forward[2] - plain).abs() < 0.01);
 
-    let reverse = line_heights("A☐\nA₽", tinos);
+    let reverse = line_heights(&db, "A☐\nA₽", tinos);
     assert!(reverse[0] > plain + 1.0);
     assert!((reverse[1] - plain).abs() < 0.01);
 
     // Adjacent in one line: the uncovered character still raises the line.
-    assert!(line_height("A₽☐a", tinos) > plain + 1.0);
+    assert!(line_height(&db, "A₽☐a", tinos) > plain + 1.0);
 
     // A covered fallback base carrying a covered combining mark stays at twin height; with an
     // uncovered combining mark in the same fallback face, the whole cluster stays together for
     // shaping and takes the fallback face's height.
-    let covered_cluster = para_layout("AϷ\u{0305}a", tinos);
+    let covered_cluster = para_layout(&db, "AϷ\u{0305}a", tinos);
     assert!((covered_cluster.lines[0].height - plain).abs() < 0.01, "covered base+mark keeps twin height");
-    let mixed_cluster = para_layout("AϷ\u{1DCD}a", tinos);
+    let mixed_cluster = para_layout(&db, "AϷ\u{1DCD}a", tinos);
     assert!(mixed_cluster.lines[0].height > plain + 1.0, "covered base + uncovered mark takes fallback height");
     assert_eq!(mixed_cluster.clusters.iter().filter(|c| c.start == 1 && c.end == "AϷ\u{1DCD}".len()).count(), 1, "base and mark stay in one cluster");
 
     // Atomic field results keep twin height when covered-only and retain taller fallback metrics
     // when any component is uncovered.
-    assert!((field_line_height("₽", tinos) - plain).abs() < 0.01);
-    assert!(field_line_height("₽☐", tinos) > plain + 1.0);
+    assert!((field_line_height(&db, "₽", tinos) - plain).abs() < 0.01);
+    assert!(field_line_height(&db, "₽☐", tinos) > plain + 1.0);
 
     // Real Times New Roman is not a twin, and non-twin fonts always take the fallback's height.
     assert!(!crate::para::is_times_twin("Times New Roman"));
     assert!(crate::para::is_times_twin("Liberation Serif") && crate::para::is_times_twin("Tinos"));
-    assert!(line_height("AϷa", "Inter") > line_height("Aa", "Inter") + 1.0);
-    assert!(line_height("A☐a", "Inter") > line_height("Aa", "Inter") + 1.0);
+    assert!(line_height(&db, "AϷa", "Inter") > line_height(&db, "Aa", "Inter") + 1.0);
+    assert!(line_height(&db, "A☐a", "Inter") > line_height(&db, "Aa", "Inter") + 1.0);
+}
+
+#[test]
+fn private_db_east_asian_auto_spacing_uses_supplied_db() {
+    crate::test_fonts();
+    let db = wordcraft_fonts::FontDb::test_fonts();
+    let tinos = fake_tinos(&db);
+    assert!(!wordcraft_fonts::FontDb::global().has_family(tinos));
+
+    let chr = wordcraft_doc::CharProps { font_ea: Some(tinos.into()), size: Some(16.0), ..Default::default() };
+    let mut p_on = wordcraft_doc::Paragraph::with_text("日9", chr.clone());
+    p_on.props.auto_space_dn = Some(true);
+    let mut p_off = wordcraft_doc::Paragraph::with_text("日9", chr);
+    p_off.props.auto_space_dn = Some(false);
+
+    let mut doc = Document::new();
+    doc.body = vec![wordcraft_doc::para_block(p_on.clone())];
+    let fields = FieldCtx::default();
+    let env = test_env(&doc, &fields);
+
+    let on = layout_para_in(&p_on, &env, &db);
+    let off = layout_para_in(&p_off, &env, &db);
+    assert_eq!(on.clusters[0].adv, off.clusters[0].adv, "Tinos in private db lacks '日', so auto-spacing must be suppressed");
 }
 
 #[test]
@@ -271,19 +326,20 @@ fn atomic_field_spaces_do_not_raise_the_line() {
 #[test]
 fn arabic_extended_and_presentation_forms_keep_twin_height_and_lam_alef_cluster() {
     crate::test_fonts();
-    let tinos = fake_tinos();
-    let plain = line_height("Aa", tinos);
+    let db = wordcraft_fonts::FontDb::test_fonts();
+    let tinos = fake_tinos(&db);
+    let plain = line_height(&db, "Aa", tinos);
 
     // Arabic Presentation Forms-A (ﷺ U+FDFA, ﷼ U+FDFC) are covered by Times New Roman, so a
     // metric twin keeps its own line height rather than taking the fallback face's height.
     for ch in ['\u{FDFA}', '\u{FDFC}'] {
-        let h = line_height(&format!("A{ch}a"), tinos);
+        let h = line_height(&db, &format!("A{ch}a"), tinos);
         assert!((h - plain).abs() < 0.01, "expected twin height {plain} for {ch:?}, got {h}");
     }
 
     // lam + U+08F0 (Arabic Extended-A open fathatan) + alef stays in a single twin-height segment
     // so lam and alef shape together without splitting at U+08F0.
-    let lam_alef = para_layout("\u{0644}\u{08F0}\u{0627}", tinos);
+    let lam_alef = para_layout(&db, "\u{0644}\u{08F0}\u{0627}", tinos);
     assert!((lam_alef.lines[0].height - plain).abs() < 0.01, "expected twin height {plain}, got {}", lam_alef.lines[0].height);
     assert_eq!(
         lam_alef.clusters[0].style, lam_alef.clusters[1].style,

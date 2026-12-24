@@ -3855,6 +3855,138 @@ fn described_shapes_are_figures_with_their_description() {
     }
 }
 
+/// A floating text box showing story `part`, just below its anchor paragraph's first line.
+fn floating_box(part: u32, wrap: wordcraft_doc::para::Wrap) -> InlineObject {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind};
+    InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 90.0,
+        h: 60.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 10.0, y: 18.0, ..Default::default() },
+        story: Some(part),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    }
+}
+
+/// A paragraph of `text` anchoring `boxes` at its end.
+fn anchoring(text: &str, boxes: Vec<InlineObject>) -> Arc<Block> {
+    let mut p = Paragraph::with_text(text, CharProps::default());
+    for b in boxes {
+        p.insert_object(p.len(), b, &CharProps::default()).unwrap();
+    }
+    para_block(p)
+}
+
+/// A table of one row with these cells.
+fn one_row<const N: usize>(cells: [Arc<Block>; N]) -> Arc<Block> {
+    let mut t = Table::new(1, N, 400.0);
+    for (cell, block) in t.rows[0].cells.iter_mut().zip(cells) {
+        cell.blocks = vec![block];
+    }
+    Arc::new(Block::Table(t))
+}
+
+/// The tagged PDF's structure tree as `Table[TR[TD[P] TD[P]]] P`, checking each parent link.
+fn structure(d: &Document) -> String {
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::{Dict, Name, Object};
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Dict<'a>> {
+        let all = match dict.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(one)) => vec![one],
+            _ => Vec::new(),
+        };
+        all.into_iter().filter(|k| k.contains_key(b"S")).collect()
+    }
+    fn role(dict: &Dict) -> String {
+        dict.get::<Name>(b"S").unwrap().as_str().to_owned()
+    }
+    fn list(parent: &Dict) -> String {
+        let one = |k: &Dict| {
+            assert_eq!(k.get_ref(b"P").map(Into::into), parent.obj_id(), "parent of {}", role(k));
+            let inside = list(k);
+            if inside.is_empty() { role(k) } else { format!("{}[{inside}]", role(k)) }
+        };
+        kids(parent).iter().map(one).collect::<Vec<_>>().join(" ")
+    }
+    let pdf = Pdf::new(export(d, &PdfOptions { tagged: true, ..Default::default() }).unwrap()).unwrap();
+    let mut top = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+    if let [only] = &kids(&top)[..]
+        && role(only) == "Document"
+    {
+        top = only.clone();
+    }
+    list(&top)
+}
+
+fn box_part(d: &mut Document, blocks: Vec<Arc<Block>>) -> u32 {
+    d.add_part(wordcraft_doc::PartKind::TextBox, blocks)
+}
+
+/// #11448: the section of a text box anchored in a table cell is in that cell, read before the
+/// later cells.
+#[test]
+fn a_text_box_anchored_in_a_table_cell_is_a_section_of_that_cell() {
+    use wordcraft_doc::para::Wrap;
+    for (wrap, cell) in [(Wrap::InFrontOfText, "P Sect[P]"), (Wrap::BehindText, "Sect[P] P")] {
+        let mut d = Document::new();
+        let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+        d.body = vec![one_row([anchoring("A", vec![floating_box(part, wrap)]), anchoring("B", vec![])])];
+        assert_eq!(structure(&d), format!("Table[TR[TD[{cell}] TD[P]]]"));
+    }
+    // Also in a cell that holds nothing else.
+    let mut d = Document::new();
+    let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+    d.body = vec![one_row([anchoring("", vec![floating_box(part, Wrap::InFrontOfText)]), anchoring("B", vec![])])];
+    assert_eq!(structure(&d), "Table[TR[TD[Sect[P]] TD[P]]]");
+    // A box anchored straight in that box's text goes with it.
+    let mut d = Document::new();
+    let inner = box_part(&mut d, vec![anchoring("Inner", vec![])]);
+    let outer = box_part(&mut d, vec![anchoring("Outer", vec![floating_box(inner, Wrap::InFrontOfText)])]);
+    d.body = vec![one_row([anchoring("A", vec![floating_box(outer, Wrap::InFrontOfText)]), anchoring("B", vec![])])];
+    assert_eq!(structure(&d), "Table[TR[TD[P Sect[P] Sect[P]] TD[P]]]");
+    // A note's table stands at the root as the body's does.
+    let mut d = Document::from_text("Body");
+    let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+    let table = one_row([anchoring("A", vec![floating_box(part, Wrap::InFrontOfText)]), anchoring("B", vec![])]);
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![table]);
+    let mark = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), mark, &CharProps::default()).unwrap();
+    let tree = structure(&d);
+    assert!(tree.ends_with("Table[TR[TD[P Sect[P]] TD[P]]]"), "{tree}");
+}
+
+/// Where no one cell can be told from the story alone, the section stays at the root: a box in a
+/// table inside a text box (no second table there), linked boxes, one story shown twice.
+#[test]
+fn some_text_boxes_in_table_cells_keep_their_section_at_the_root() {
+    use wordcraft_doc::para::Wrap;
+    let boxed = |part| floating_box(part, Wrap::InFrontOfText);
+    let mut d = Document::new();
+    let inner = box_part(&mut d, vec![anchoring("Inner", vec![])]);
+    let outer = box_part(&mut d, vec![one_row([anchoring("A", vec![]), anchoring("B", vec![boxed(inner)])])]);
+    d.body = vec![anchoring("Body", vec![boxed(outer)])];
+    assert_eq!(structure(&d), "P Sect[Table[TR[TD[P] TD[P]]]] Sect[P]");
+
+    let mut d = Document::new();
+    let head = box_part(&mut d, vec![anchoring(&"word ".repeat(40), vec![])]);
+    let next = box_part(&mut d, Vec::new());
+    d.parts.get_mut(&head).unwrap().body.next = Some(next);
+    d.body = vec![one_row([anchoring("A", vec![boxed(head)]), anchoring("B", vec![boxed(next)])])];
+    assert_eq!(structure(&d), "Table[TR[TD[P] TD[P]]] Sect[P]");
+
+    let mut d = Document::new();
+    let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+    d.body = vec![one_row([anchoring("A", vec![boxed(part)]), anchoring("B", vec![boxed(part)])])];
+    let tree = structure(&d);
+    assert!(tree.starts_with("Table[TR[TD[P] TD[P]]] Sect["), "{tree}");
+}
+
 #[test]
 fn a_watermark_fills_its_box() {
     // Word stretches the watermark's text over its shape (`fitshape`): one em down the box's
@@ -5483,4 +5615,91 @@ fn devanagari_prebase_vowels_extract_in_logical_order() {
     assert!(text.contains("हिंदी"), "{text:?}");
     assert!(text.contains("नमस्ते"), "{text:?}");
     assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
+}
+
+/// What a reader sees of the catalog's `/ViewerPreferences`, the Info title and the page count.
+struct ViewerView {
+    display_doc_title: Option<bool>,
+    title: Option<String>,
+    pages: usize,
+}
+
+fn viewer_view(bytes: &[u8]) -> ViewerView {
+    use hayro_syntax::object::{Dict, String as PdfString};
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("the export parses");
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).expect("catalog");
+    let display_doc_title = catalog.get::<Dict<'_>>(b"ViewerPreferences").and_then(|vp| vp.get::<bool>(b"DisplayDocTitle"));
+    let info = pdf.xref().info_id().and_then(|id| pdf.xref().get::<Dict<'_>>(id));
+    let title = info.and_then(|i| i.get::<PdfString<'_>>(b"Title")).map(|t| String::from_utf8_lossy(t.as_bytes()).into_owned());
+    ViewerView { display_doc_title, title, pages: pdf.pages().len() }
+}
+
+/// The offsets after each `startxref` keyword, in file order.
+fn startxrefs(bytes: &[u8]) -> Vec<usize> {
+    let raw = String::from_utf8_lossy(bytes);
+    raw.match_indices("startxref").map(|(at, key)| raw[at + key.len()..].split_whitespace().next().unwrap().parse().unwrap()).collect()
+}
+
+#[test]
+fn titled_pdf_asks_viewers_to_show_the_title() {
+    for compress in [false, true] {
+        for (doc_title, opt_title) in [("Annual report", None), ("", Some("Title from options")), ("Doc title", Some("Override"))] {
+            let mut d = Document::from_text("Body text");
+            d.core.title = doc_title.into();
+            let opts = PdfOptions { title: opt_title.map(str::to_owned), compress, tagged: true, ..Default::default() };
+            let bytes = export(&d, &opts).unwrap();
+            let label = format!("compress={compress} title={doc_title:?} override={opt_title:?}");
+
+            let view = viewer_view(&bytes);
+            assert_eq!(view.display_doc_title, Some(true), "{label}");
+            assert!(view.title.is_some_and(|t| !t.is_empty()), "{label}: the Info title is kept");
+            assert_eq!(view.pages, 1, "{label}");
+
+            // An update, not a rewrite: the earlier revision is still the same bytes, and the new
+            // cross-reference section follows the old one through `/Prev`.
+            let marks = startxrefs(&bytes);
+            assert_eq!(marks.len(), 2, "{label}");
+            assert!(bytes[marks[1]..].starts_with(b"xref"), "{label}");
+            assert!(bytes[marks[0]..].starts_with(b"xref"), "{label}");
+            let raw = String::from_utf8_lossy(&bytes[marks[1]..]).into_owned();
+            assert!(raw.contains(&format!("/Prev {}", marks[0])), "{label}");
+            assert!(String::from_utf8_lossy(&bytes).contains("/DisplayDocTitle true"), "{label}");
+        }
+    }
+}
+
+#[test]
+fn untitled_pdf_leaves_the_viewer_preferences_out() {
+    for compress in [false, true] {
+        for (doc_title, opt_title) in [("", None), ("  \t", None), ("Doc title", Some("  ")), ("Doc title", Some(""))] {
+            let mut d = Document::from_text("Body text");
+            d.core.title = doc_title.into();
+            let opts = PdfOptions { title: opt_title.map(str::to_owned), compress, ..Default::default() };
+            let bytes = export(&d, &opts).unwrap();
+            let view = viewer_view(&bytes);
+            assert_eq!(view.display_doc_title, None, "compress={compress} {doc_title:?} {opt_title:?}");
+            assert_eq!(view.title, None);
+            assert_eq!(startxrefs(&bytes).len(), 1, "no update is appended");
+            assert!(!String::from_utf8_lossy(&bytes).contains("DisplayDocTitle"));
+        }
+    }
+}
+
+#[test]
+fn viewer_preferences_update_leaves_unexpected_files_alone() {
+    let mut d = Document::from_text("Body text");
+    d.core.title = "Titled".into();
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+
+    // A second pass over an updated file changes nothing.
+    assert_eq!(crate::viewer_prefs::display_doc_title(bytes.clone()), bytes);
+
+    // Input that is not what krilla writes comes back as it came, and never panics.
+    let mut cases: Vec<Vec<u8>> = vec![Vec::new(), b"startxref".to_vec(), b"%PDF-1.7\nstartxref\n99999\n%%EOF".to_vec()];
+    for cut in [10, bytes.len() / 2, bytes.len() - 3] {
+        cases.push(bytes[..cut].to_vec());
+    }
+    for case in cases {
+        assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
+    }
 }

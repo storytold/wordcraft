@@ -8,6 +8,7 @@ use super::{
 use craft::platform::clock::monotonic_ms;
 use craft::theme::ComponentSet;
 use craft::ui::runtime::commands::CommandInput;
+use craft::ui::runtime::cursor::WindowsTextCursor;
 use craft::ui::runtime::env::{AltCodePages, ResolvedRoot, RootEnv, WheelSpeed};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::windows::WindowHost;
@@ -76,6 +77,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -159,6 +161,7 @@ impl WordApp {
             windows: windows::Windows::new(shown_document),
             closing: None,
             print_document: None,
+            chooser_parents: Vec::new(),
             canvas,
             restrict,
             spelling_review,
@@ -181,6 +184,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -237,6 +241,8 @@ impl WordApp {
             .set(ComponentSet::Productivity);
         env.motion = self.ui.animations.motion_drawn(self.software_drawing);
         env.sizes = std::sync::Arc::clone(&APP_SIZES);
+        // Windows can show its own I-beam white over a light field (#7757, #8983); other platforms ignore this.
+        env.values.set(WindowsTextCursor::Painted);
         env
     }
 
@@ -282,7 +288,6 @@ impl WordApp {
             // run inside its folders, as that pass did.
             let roots = self.pass_roots.take();
             wordcraft_engine::file_access::confine(roots.as_ref(), || self.run_fired(&ctx, &out));
-            self.canvas.take_focus_after_pass(&ctx);
             self.native_scale = theme::usable_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
             if let Some(native) = ctx.native_pixels_per_point()
                 && let Some(old) = self.legacy_interface_size.take()
@@ -446,6 +451,7 @@ impl WordApp {
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
+        self.poll_open_with();
         self.autosave_tick(monotonic_ms());
         if self.autosaves() && self.session.dirty {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));
@@ -486,6 +492,7 @@ impl WordApp {
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
+        self.canvas.take_focus_after_pass(&ctx);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active

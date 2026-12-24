@@ -1638,6 +1638,71 @@ fn ctrl_space_clears_formatting_on_windows() {
     assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }
 
+/// #11908: Find Next, Change Case and Word Count (on macOS Find Previous) run from their keys, not the steps of the
+/// framework's find bar, which has the same default keys and no place in WordCraft.
+#[test]
+fn find_next_change_case_and_word_count_run_from_their_keys() {
+    use craft::host::target::Os;
+    for os in [Os::Windows, Os::Mac] {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frame(&mut h);
+        run(&mut h, "text.insert", json!({"text": "one word, a word"}));
+        run(&mut h, "edit.find", json!({"text": "word"}));
+        caret(&mut h, 0);
+        let press = |h: &mut H, chord: &str| {
+            let (key, held) = craft::keymap::Chord::parse(chord).unwrap().to_egui_input(os);
+            mods_frame(h, held, vec![key_event(key, true, held)]);
+            mods_frame(h, Modifiers::NONE, vec![key_event(key, false, Modifiers::NONE)]);
+        };
+        let selected = |h: &H| {
+            let (start, end) = h.state().session.sel.ordered();
+            (start.off, end.off)
+        };
+        press(&mut h, "F3");
+        assert_eq!(selected(&h), (4, 8), "{os:?}: F3 goes to the first match");
+        press(&mut h, "Mod+G");
+        assert_eq!(selected(&h), (12, 16), "{os:?}: Mod+G goes to the next one");
+        press(&mut h, "Shift+F3");
+        assert_eq!(body(h.state()), "one word, a WORD", "{os:?}: Shift+F3 changes the case");
+        press(&mut h, "Mod+Shift+G");
+        if cfg!(target_os = "macos") {
+            assert_eq!(selected(&h), (4, 8), "{os:?}: Mod+Shift+G goes back to the first match");
+        } else {
+            let open = h.state().dialog_host.open_dialogs();
+            assert!(open.iter().any(|dialog| dialog.key.as_deref() == Some("wordCount")), "{os:?}: Mod+Shift+G counts the words");
+        }
+    }
+}
+
+/// #11908: no key pressed on the page ends at a framework command that WordCraft doesn't have. The keymap holds every
+/// command set of the libraries that are linked in, ahead of the app's own commands, so a new set can take a shortcut
+/// from WordCraft, or a character that Option types on macOS.
+#[test]
+fn no_key_on_the_page_ends_at_a_command_wordcraft_lacks() {
+    use craft::host::target::Os;
+    use craft::keymap::{Active, Lookup};
+    for os in [Os::Windows, Os::Mac] {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frame(&mut h);
+        let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("the board has a keymap");
+        // The engine's commands, the app's interface commands and those that the framework runs itself.
+        let runs = |id: &str| h.state().session.registry.get(id).is_some() || id.starts_with("ui.") || id.starts_with("window.");
+        let page = Active { typing: true, ..Active::NONE };
+        let mut lost = Vec::new();
+        for def in keymap.catalog().iter().filter(|def| def.scope.is_app() && !runs(&def.command.id)) {
+            for chord in keymap.bindings(&def.command).iter().map(|binding| binding.trigger.chord) {
+                if keymap.lookup(&chord, false, &page) == Lookup::Run(def.command.clone()) {
+                    let holders: Vec<_> = keymap.holders(&chord).into_iter().map(|command| command.id).collect();
+                    lost.push(format!("{}: {}", chord.display(os), holders.join(" before ")));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{os:?}: drop the defaults of these framework commands in `with_word_chords`: {lost:#?}");
+    }
+}
+
 /// #6940: the native paste event's text reaches `fill`, so a clipboard that no longer matches it
 /// (restored by an external tool) contributes no stale rich formats.
 #[test]
@@ -1698,4 +1763,30 @@ fn equation_paste_uses_event_text_over_stale_clipboard() {
     batch_frame(&mut h, vec![egui::Event::Paste("x".into())]);
     crate::test_harness::frame(&mut h);
     assert_eq!(linear(&mut h), "a+x");
+}
+
+/// #11180: right after Ctrl+Enter the caret is at the start of the new page, so the first
+/// typed text goes there with no extra Enter. In the middle of a paragraph the text after the
+/// break stays after what is typed, not overwritten.
+#[test]
+fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    for (at, expect) in [(None, format!("Short paragraph.\n{brk}\nPage two")), (Some(5), format!("Short\n{brk}\nPage two paragraph."))] {
+        let mut h = alt_frame_app();
+        run(&mut h, "text.insert", json!({"text": "Short paragraph."}));
+        if let Some(off) = at {
+            caret(&mut h, off);
+        }
+        let m = mod_held();
+        mods_frame(&mut h, m, vec![key_event(Key::Enter, true, m)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::Enter, false, Modifiers::NONE)]);
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(focus, wordcraft_doc::Pos::body(2, 0), "{at:?}: the caret starts the paragraph after the break");
+        let caret = h.state_mut().session.layout().caret(&focus).map(|c| c.page);
+        assert_eq!(caret, Some(1), "{at:?}: the caret is drawn on the new page");
+        mods_frame(&mut h, Modifiers::NONE, vec![egui::Event::Text("Page two".into())]);
+        assert_eq!(body(h.state()), expect, "{at:?}");
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
+    }
 }
