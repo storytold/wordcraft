@@ -709,6 +709,51 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"checked": now}))
 }
 
+/// Find the control's own mark, skipping objects and the contents of nested controls. A
+/// tracked deletion can precede the live mark. Use it only when no live mark exists.
+fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<(Pos, usize)> {
+    let start = r.content_start();
+    let mut depth = 0usize;
+    let mut deleted = None;
+    let mut single = None;
+    let mut multiple = false;
+    for path in s.doc.paths_between(&start, &r.end) {
+        let para = s.doc.para(start.story, &path)?;
+        let from = if path == start.path { start.off } else { 0 };
+        let to = if path == r.end.path { r.end.off } else { para.len() };
+        let mut objects = para.objects_with_offsets().skip_while(|(off, _)| *off < from);
+        for (run, props) in para.run_ranges() {
+            let base = run.start.max(from);
+            let Some(text) = para.text.get(base..run.end.min(to)) else { continue };
+            for (offset, ch) in text.char_indices() {
+                if ch == OBJ {
+                    match objects.next()?.1 {
+                        InlineObject::ControlStart { .. } => depth = depth.saturating_add(1),
+                        InlineObject::ControlEnd => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                } else if depth == 0 {
+                    // Some files store a single glyph that differs from the control's symbols.
+                    if !symbols.contains(&ch) {
+                        if single.is_some() {
+                            multiple = true;
+                        } else {
+                            single = Some((Pos { story: start.story, path: path.clone(), off: base + offset }, ch.len_utf8()));
+                        }
+                        continue;
+                    }
+                    let mark = (Pos { story: start.story, path: path.clone(), off: base + offset }, ch.len_utf8());
+                    if props.del.is_none() {
+                        return Some(mark);
+                    }
+                    deleted.get_or_insert(mark);
+                }
+            }
+        }
+    }
+    deleted.or(if multiple { None } else { single })
+}
+
 fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<(), CmdError> {
     let ControlKind::CheckBox { checked_char, checked_font, unchecked_char, unchecked_font, .. } = &r.control.kind else {
         return Err(CmdError::Disabled("the selection isn't in a check box".into()));
@@ -717,11 +762,25 @@ fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<()
         return Err(locked(s, CANT_EDIT));
     }
     let (ch, font) = if now { (*checked_char, checked_font) } else { (*unchecked_char, unchecked_font) };
-    let mut props = replacement_props(s, r);
+    let mark = if r.control.showing_placeholder { None } else { checkbox_mark(s, r, [*checked_char, *unchecked_char]) };
+    let mut props = if let Some((at, _)) = &mark {
+        let para = s.doc.para_at(at).ok_or_else(|| CmdError::Failed("no paragraph at the check box".into()))?;
+        content_props(&s.doc, para.props_of_char(at.off))
+    } else {
+        replacement_props(s, r)
+    };
     if !font.is_empty() {
         props.font = Some(font.clone());
     }
-    set_content(s, r, &ch.to_string(), &props)?;
+    if let Some((at, len)) = mark {
+        let para = s.doc.para_mut(at.story, &at.path)?;
+        para.delete(at.off, at.off + len)?;
+        para.insert_text(at.off, &ch.to_string(), &props)?;
+    } else if r.is_empty() || r.control.showing_placeholder {
+        set_content(s, r, &ch.to_string(), &props)?;
+    } else {
+        return Err(CmdError::Disabled("the check box has no recognizable mark".into()));
+    }
     if let Some(c) = s.doc.control_mut(&r.start) {
         if let ControlKind::CheckBox { checked, .. } = &mut c.kind {
             *checked = now;
@@ -994,6 +1053,45 @@ mod editing_tests {
         // And the file keeps it.
         let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
         assert_eq!(back.control_ranges(StoryRef::Body).first().map(|r| r.control.tag.clone()), Some("name".into()));
+    }
+
+    #[test]
+    fn toggling_a_check_box_keeps_the_picture_link_and_nested_control() {
+        use wordcraft_doc::InlineObject;
+
+        for insert in ["picture", "link", "control"] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            run(&mut s, "developer.checkBox", json!({"tag": "ok"}));
+            match insert {
+                "picture" => {
+                    let data = crate::cmd::insert::base64_encode(&crate::tests::tiny_png());
+                    run(&mut s, "insert.picture", json!({"data": data}));
+                }
+                "link" => {
+                    run(&mut s, "insert.link", json!({"text": "terms", "url": "https://example.test/"}));
+                }
+                _ => {
+                    run(&mut s, "developer.plainText", json!({"tag": "nested"}));
+                    run(&mut s, "text.insert", json!({"text": "nested"}));
+                }
+            }
+            let before = s.doc.para_at(&s.sel.focus).unwrap().clone();
+            run(&mut s, "developer.toggleCheckBox", json!({"control": "ok"}));
+            let after = s.doc.para_at(&s.sel.focus).unwrap();
+            assert_eq!(after.text, before.text.replace('☐', "☒"), "{insert}");
+            let mark = after.text.find('☒').unwrap();
+            assert!(after.props_of_char(mark).link.is_none());
+            if insert == "link" {
+                assert_eq!(after.props_of_char(after.text.find("terms").unwrap()).link.as_deref(), Some("https://example.test/"));
+            }
+            if insert == "picture" {
+                assert!(after.objects.iter().any(|obj| matches!(obj, InlineObject::Image { .. })));
+            }
+            assert_eq!(after.objects.len(), before.objects.len());
+            assert!(!s.doc.has_unbalanced_controls());
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, before.text);
+        }
     }
 
     #[test]
