@@ -112,7 +112,9 @@ pub(crate) fn paint(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::R
     let ppp = cx.pixels_per_point();
     // The tile's glyph is as large as the others: the bullet's own size is for the page.
     let chr = wordcraft_doc::props::CharProps { size: None, ..def.chr() };
-    let key = format!("bullet-library:{}:{dark}:{}:{ppp}", def.params(), r.height());
+    // Fonts that arrive later change what the character looks like.
+    let fonts = wordcraft_fonts::FontDb::global().generation();
+    let key = format!("bullet-library:{}:{dark}:{}:{ppp}:{fonts}", def.params(), r.height());
     let texture = craft::ui::primitives::TextureCache::texture(cx.painter.ctx(), key, || {
         crate::previews::glyph_image(&def.ch, &chr, (r.width(), r.height(), ppp), dark)
             .unwrap_or_else(|| egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]))

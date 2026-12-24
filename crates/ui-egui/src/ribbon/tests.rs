@@ -2414,6 +2414,7 @@ fn the_bullets_menu_fits_a_library_of_two_rows() {
         crate::test_harness::frames(&mut h, 30);
         let last = h.get_by_role_and_label(Role::ListItem, "–").rect();
         let menu = h.get_by_role_and_label(Role::Menu, "Bullets").rect();
+        assert!(menu.contains_rect(last) && last.bottom() <= h.get_by_label("None").rect().top(), "{last} is not between {menu} and None");
         (last.top() > h.get_by_role_and_label(Role::ListItem, "•").rect().top(), menu.bottom() - h.get_by_label("Define New Bullet…").rect().bottom())
     };
     let (one_row, two_rows) = (below_last_row(false), below_last_row(true));
