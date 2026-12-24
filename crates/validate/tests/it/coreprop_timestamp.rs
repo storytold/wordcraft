@@ -1,9 +1,11 @@
 //! Integration tests for `COREPROP-TIMESTAMP` (#8425): literal measured-cell table,
 //! abstention surface, structural boundaries, `xsi:type` handling, and anchored calibration fixtures.
 
-use crate::common::{CT_CORE_PROPS, Doc, REL_CORE_PROPS, rels_xml, sha256_hex};
+use crate::common::{CT_COMMENTS, CT_CORE_PROPS, Doc, REL_CORE_PROPS, rels_xml, sha256_hex};
+use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes};
+use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
 fn validate(doc: &Doc) -> Report {
@@ -2065,4 +2067,209 @@ fn coreprop_timestamp_repeated_abstains_account_for_all_without_exhausting_notes
     assert!(!mixed.checks_run.contains(&"COREPROP-TIMESTAMP"), "{mixed:?}");
     assert_abstain_note("refusal + A + B", &mixed, "docProps/core.xml", "dcterms:created", "contains a nested child element");
     assert_abstain_note("refusal + A + B", &mixed, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+}
+
+fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, bytes) in entries {
+        w.start_file(name, opts).expect("start zip entry");
+        w.write_all(bytes).expect("write zip entry");
+    }
+    w.finish().expect("finish zip").into_inner()
+}
+
+fn build_early_encoding_zip(early_count: usize, core_xml: &str, doc_body: &str) -> Vec<u8> {
+    let mut doc = doc_with_core_xml(core_xml);
+    doc.set_document(doc_body);
+    let mut entries = doc.entries;
+    entries.reserve(early_count);
+    let body = br#"<?xml version="1.0" encoding="X-UNKNOWN"?><x/>"#.to_vec();
+    for i in 0..early_count {
+        entries.push((format!("extra/{i:05}.xml"), body.clone()));
+    }
+    build_stored_zip(&entries)
+}
+
+#[test]
+fn coreprop_timestamp_bucket_notes_do_not_hide_finding_limit_disclosure() {
+    let elem_a = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:created>"#;
+    let elem_b = format!(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#, "x".repeat(257));
+    let core_xml = core_xml_with_elements(None, &format!("{elem_a}{elem_b}"));
+
+    let mut comments = String::with_capacity(9_998 * 42 + 128);
+    comments.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+    );
+    for id in 1..=9_998 {
+        let _ = write!(comments, r#"<w:comment w:id="{id}"><w:p/></w:comment>"#);
+    }
+    comments.push_str("</w:comments>");
+
+    let build = |docpr_pairs: usize| -> Vec<u8> {
+        let mut doc = doc_with_core_xml(&core_xml);
+        doc.add_linked("word/comments.xml", CT_COMMENTS, comments.as_bytes().to_vec());
+        let mut body = String::with_capacity(docpr_pairs * 72 + 64);
+        body.push_str("<w:p><w:r>");
+        for id in 1..=docpr_pairs {
+            let _ = write!(body, r#"<wp:docPr id="{id}" name="Art"/><wp:docPr id="{id}" name="Art"/>"#);
+        }
+        body.push_str("</w:r></w:p>");
+        doc.set_document(&body);
+        build_stored_zip(&doc.entries)
+    };
+
+    // At the exact finding limit (N = 5,000), 2 bucket notes + 9,998 comment notes fit in the
+    // 10,000-note budget unchanged (preserving per-bucket notes byte-for-byte below overflow).
+    let r_5000 = validate_bytes(&build(5_000));
+    assert_eq!(r_5000.verdict, Verdict::Incomplete, "N=5000: {r_5000:?}");
+    assert_eq!(r_5000.findings.iter().filter(|f| f.rule == "ID-DOCPR-DUP").count(), 5_000);
+    assert!(!r_5000.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(r_5000.coverage_notes.len(), 10_000);
+    assert_eq!(
+        r_5000.coverage_notes[0],
+        "docProps/core.xml contains a dcterms:created value that contains a nested child element; that value was not checked for COREPROP-TIMESTAMP"
+    );
+    assert_eq!(
+        r_5000.coverage_notes[1],
+        "docProps/core.xml contains a dcterms:modified value that exceeds the capture budget; that value was not checked for COREPROP-TIMESTAMP"
+    );
+    assert!(!r_5000.coverage_notes.iter().any(|n| n.contains("more than 5000 ID-DOCPR-DUP findings")));
+    assert!(!r_5000.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
+
+    // One over the finding limit (N = 5,001) and beyond (N = 5,002): the extra bucket note must
+    // not silently displace ID-DOCPR-DUP's finding-limit disclosure; both abstaining buckets and
+    // the omitted-findings disclosure must survive.
+    for n in [5_001, 5_002] {
+        let report = validate_bytes(&build(n));
+        assert_eq!(report.verdict, Verdict::Incomplete, "N={n}: {report:?}");
+        assert_eq!(report.findings.iter().filter(|f| f.rule == "ID-DOCPR-DUP").count(), 5_000, "N={n}");
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "N={n}");
+        assert!(report.coverage_notes.len() <= 10_000, "N={n}: {}", report.coverage_notes.len());
+        assert!(
+            report.coverage_notes != r_5000.coverage_notes,
+            "N={n} must not be silently identical to N=5000; tail={:?}",
+            report.coverage_notes.last()
+        );
+        assert!(
+            report.coverage_notes.iter().any(|note| note == "more than 5000 ID-DOCPR-DUP findings were found; further ones were not recorded"),
+            "N={n}: omitted-findings disclosure must survive alongside bucket notes; tail={:?}",
+            report.coverage_notes.last()
+        );
+        assert_abstain_note(&format!("N={n} A"), &report, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+        assert_abstain_note(&format!("N={n} B"), &report, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+    }
+}
+
+#[test]
+fn coreprop_timestamp_bucket_notes_do_not_displace_later_notes_at_budget() {
+    const DOCTYPE_ENTITY: &str = r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "2026-12-02T15:04:05Z">]>"#;
+    let elem_a = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:created>"#;
+    let elem_b = format!(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#, "x".repeat(257));
+    let elem_d = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">&t;</dcterms:modified>"#;
+    let core_xml = core_xml_with_elements(Some(DOCTYPE_ENTITY), &format!("{elem_a}{elem_b}{elem_d}"));
+
+    // 9,996 early unsupported-encoding notes + A+B+D + DOCTYPE subset note + missing-styles note:
+    // compacting the 3 abstain buckets preserves all 3 abstain names, DOCTYPE, and missing-styles.
+    let style_body = r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Hi</w:t></w:r></w:p>"#;
+    let r_9996 = validate_bytes(&build_early_encoding_zip(9_996, &core_xml, style_body));
+    assert_eq!(r_9996.verdict, Verdict::Fail);
+    assert!(has(&r_9996, "XML-DOCTYPE"));
+    assert!(!r_9996.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert!(r_9996.coverage_notes.len() <= 10_000);
+    assert_abstain_note("9996 A", &r_9996, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+    assert_abstain_note("9996 B", &r_9996, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+    assert_abstain_note("9996 D", &r_9996, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
+    assert!(
+        r_9996.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")),
+        "9996: expected DOCTYPE subset note to survive, tail={:?}",
+        &r_9996.coverage_notes[r_9996.coverage_notes.len().saturating_sub(5)..]
+    );
+    assert!(
+        r_9996.coverage_notes.iter().any(|n| n.contains("no styles part is reachable")),
+        "9996: expected missing-styles note to survive, tail={:?}",
+        &r_9996.coverage_notes[r_9996.coverage_notes.len().saturating_sub(5)..]
+    );
+    assert!(!r_9996.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
+
+    // 9,997 early notes + A+B+D + DOCTYPE (no style ref): D and DOCTYPE must both survive.
+    let plain_body = r#"<w:p><w:r><w:t>Hi</w:t></w:r></w:p>"#;
+    let r_9997 = validate_bytes(&build_early_encoding_zip(9_997, &core_xml, plain_body));
+    assert_eq!(r_9997.verdict, Verdict::Fail);
+    assert!(has(&r_9997, "XML-DOCTYPE"));
+    assert!(!r_9997.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert!(r_9997.coverage_notes.len() <= 10_000);
+    assert_abstain_note("9997 A", &r_9997, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+    assert_abstain_note("9997 B", &r_9997, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
+    assert_abstain_note("9997 D", &r_9997, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
+    assert!(
+        r_9997.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")),
+        "9997: expected DOCTYPE subset note to survive, tail={:?}",
+        &r_9997.coverage_notes[r_9997.coverage_notes.len().saturating_sub(5)..]
+    );
+    assert!(!r_9997.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
+}
+
+#[test]
+fn coreprop_timestamp_abstain_survives_finding_cap_and_note_budget_pressure() {
+    let elem_a = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:created>"#;
+    let elem_b = format!(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#, "x".repeat(257));
+    let garbage_flood = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#.repeat(5_001);
+    let plain_body = r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+    let style_body = r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+
+    let a_first_core = core_xml_with_elements(None, &format!("{elem_a}{garbage_flood}"));
+    let a_last_core = core_xml_with_elements(None, &format!("{garbage_flood}{elem_a}"));
+
+    // Below the note budget, both orders around the finding cap keep exact note wording and order
+    // matching base head 539672c2c (overflow notice then abstain note).
+    for (label, core_xml) in [("below-budget A before flood", &a_first_core), ("below-budget A after flood", &a_last_core)] {
+        let report = validate(&doc_with_core_xml(core_xml));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert_eq!(report.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 5_000, "{label}");
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+        assert_eq!(
+            report.coverage_notes,
+            vec![
+                "more than 5000 COREPROP-TIMESTAMP findings were found; further ones were not recorded".to_string(),
+                "docProps/core.xml contains a dcterms:created value that contains a nested child element; that value was not checked for COREPROP-TIMESTAMP"
+                    .to_string(),
+            ],
+            "{label}"
+        );
+    }
+
+    // Last-slot construction: 9,999 early unsupported-encoding notes leave 1 slot before
+    // core-properties grading; in both A-first and A-last orders, truncation is disclosed AND
+    // the sole abstaining value stays named instead of disappearing behind a generic marker.
+    for (label, core_xml) in [("last-slot A before flood", &a_first_core), ("last-slot A after flood", &a_last_core)] {
+        let report = validate_bytes(&build_early_encoding_zip(9_999, core_xml, plain_body));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}");
+        assert_eq!(report.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 5_000, "{label}");
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+        assert_eq!(report.coverage_notes.len(), 10_000, "{label}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")),
+            "{label}: expected truncation disclosure, last={:?}",
+            report.coverage_notes.last()
+        );
+        assert_abstain_note(label, &report, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+    }
+
+    // Pre-exhausted note budget (10,001 early notes) + A+B + trailing missing-styles note after
+    // core properties: exhaustion marker discloses omission AND preserves both A and B names even
+    // after later notes attempt to write past the full budget.
+    let ab_core = core_xml_with_elements(None, &format!("{elem_a}{elem_b}"));
+    let exhausted = validate_bytes(&build_early_encoding_zip(10_001, &ab_core, style_body));
+    assert_eq!(exhausted.verdict, Verdict::Incomplete);
+    assert!(exhausted.findings.is_empty());
+    assert!(!exhausted.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(exhausted.coverage_notes.len(), 10_000);
+    assert!(
+        exhausted.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")),
+        "pre-exhausted: expected truncation disclosure, last={:?}",
+        exhausted.coverage_notes.last()
+    );
+    assert_abstain_note("pre-exhausted A", &exhausted, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+    assert_abstain_note("pre-exhausted B", &exhausted, "docProps/core.xml", "dcterms:modified", "exceeds the capture budget");
 }

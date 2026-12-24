@@ -3673,19 +3673,43 @@ impl CoreTimestampAbstains {
     }
 
     fn emit(&self, part: &str, acc: &mut Acc) {
+        if self.is_empty() {
+            return;
+        }
+        let mut notes: [String; 6] = std::array::from_fn(|_| String::new());
+        let mut summary = String::new();
+        summary.push_str(part);
+        summary.push_str(" contains ");
+        let mut emitted = 0usize;
         for &(kind, reason, count) in self.buckets.iter().take(self.len).flatten() {
             let elem = kind.elem_name();
             let detail = reason.detail();
-            let note = if count == 1 {
-                format!("{part} contains a {elem} value that {detail}; that value was not checked for COREPROP-TIMESTAMP")
-            } else {
-                format!("{part} contains {count} {elem} values where each {detail}; those values were not checked for COREPROP-TIMESTAMP")
-            };
-            acc.note(note);
+            let clause = if count == 1 { format!("a {elem} value that {detail}") } else { format!("{count} {elem} values where each {detail}") };
+            if emitted > 0 {
+                if self.len == 2 {
+                    summary.push_str(" and ");
+                } else if emitted + 1 == self.len {
+                    summary.push_str(", and ");
+                } else {
+                    summary.push_str(", ");
+                }
+            }
+            summary.push_str(&clause);
+            let suffix =
+                if count == 1 { "that value was not checked for COREPROP-TIMESTAMP" } else { "those values were not checked for COREPROP-TIMESTAMP" };
+            if let Some(slot) = notes.get_mut(emitted) {
+                *slot = format!("{part} contains {clause}; {suffix}");
+            }
+            emitted += 1;
         }
-        if !self.is_empty() {
-            acc.set_incomplete();
+        if emitted == 1 {
+            if let [first] = &notes[..emitted] {
+                summary = first.clone();
+            }
+        } else {
+            summary.push_str("; those values were not checked for COREPROP-TIMESTAMP");
         }
+        acc.note_coreprop_abstains(&mut notes[..emitted], summary);
     }
 }
 
