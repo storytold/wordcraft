@@ -744,31 +744,38 @@ pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
 pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    insert_fragment(s, frag, false)
+    insert_fragment(s, frag, false, false).map(|_| ())
+}
+
+/// [`insert_as_is`], returning where the inserted content starts; the caret is left after it. It
+/// fails, inserting nothing, where a text box of `frag` would be left empty (more than one paste
+/// copies), so a move that took the text away first rolls back instead of losing those boxes.
+pub fn insert_at(s: &mut Session, frag: Fragment) -> Result<Pos, CmdError> {
+    insert_fragment(s, frag, false, true)
 }
 
 /// [`insert_as_is`] for a paste that may need the space after sentence punctuation (see [`wants_space`]).
 pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    insert_fragment(s, frag, true)
+    insert_fragment(s, frag, true, false).map(|_| ())
 }
 
 /// [`insert_as_is`]; `spaced` = add the space a paste right after sentence punctuation is missing.
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
-/// undone with it.
-fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+/// undone with it. Returns where `frag` starts, after that space. `whole`: see [`insert_at`].
+fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool, whole: bool) -> Result<Pos, CmdError> {
     // Repaired once the new content is in, not by the deletion: a copy of a linked text box
     // pasted over that box takes its place in the chain (#11477).
     let before = super::anchored_text_boxes_before_delete(s);
-    replace_with_fragment(s, frag, spaced)?;
+    let start = replace_with_fragment(s, frag, spaced, whole)?;
     if let Some(before) = before {
         super::repair_deleted_text_boxes(s, &before);
     }
-    Ok(())
+    Ok(start)
 }
 
 /// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
-fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool, whole: bool) -> Result<Pos, CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
@@ -801,7 +808,12 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
-    let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
+    let linked = frag.source == Some(s.document_id());
+    let end = match (whole, linked) {
+        (true, _) => s.doc.insert_fragment_whole(&at, &frag, linked)?,
+        (false, true) => s.doc.insert_fragment_linked(&at, &frag)?,
+        (false, false) => s.doc.insert_fragment(&at, &frag)?,
+    };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
     if frag.blocks.len() > 1
         && let Some(Block::Para(first)) = frag.blocks.first()
@@ -833,7 +845,7 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         }
     }
     s.sel = Selection::caret(end);
-    Ok(())
+    Ok(at)
 }
 
 /// Every paragraph in a block, tables included (bounded depth).

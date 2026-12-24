@@ -445,6 +445,31 @@ fn pasting_a_table_into_its_own_cell_stops_at_max_table_depth() {
     assert_eq!((count(&d.body, 'x'), count(&d.body, 'a')), (256, 256));
 }
 
+#[test]
+fn a_whole_insert_fails_where_a_table_would_lose_its_grid() {
+    let mut d = doc(&["x", ""]);
+    for _ in 0..MAX_TABLE_DEPTH {
+        let at = deepest(&d);
+        d.insert_block(StoryRef::Body, &at, Block::Table(Table::new(1, 1, 100.0))).unwrap();
+    }
+    let para = |t: &str| Block::Para(Paragraph::with_text(t, CharProps::default()));
+    let frag = Fragment::new(vec![para("a"), Block::Table(Table::new(1, 1, 100.0)), para("b")], BTreeMap::new(), BTreeMap::new());
+    // In the deepest cell the table would become its paragraphs.
+    let deep = Pos { story: StoryRef::Body, path: deepest(&d), off: 0 };
+    let before = d.clone();
+    let e = d.insert_fragment_whole(&deep, &frag, false).unwrap_err();
+    assert!(e.to_string().contains("table"), "{e}");
+    assert_eq!(d, before, "nothing changed");
+    // A level up it fits, grid and all: in the paragraph after the deepest table.
+    let mut up = deep.path.0[..deep.path.0.len() - 3].to_vec();
+    if let Some(last) = up.last_mut() {
+        *last = 1;
+    }
+    let up = Pos { story: StoryRef::Body, path: Path(up), off: 0 };
+    d.insert_fragment_whole(&up, &frag, false).unwrap();
+    assert_eq!(body_height(&d), MAX_TABLE_DEPTH);
+}
+
 fn text_box(d: &mut Document, pos: &Pos, text: &str) -> u32 {
     let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
     d.insert_object(pos, box_shape(Some(id)), &CharProps::default()).unwrap();
@@ -1112,6 +1137,51 @@ fn box_has_story(blocks: &[Block]) -> Vec<bool> {
         });
     }
     out
+}
+
+#[test]
+fn a_whole_insert_fails_before_inserting_where_a_text_box_would_be_left_empty() {
+    let mut d = doc(&["x"]);
+    let frag = d.adopt_with(source_with_boxed_note(0, 1), false);
+    let mut no_id = |_: &mut Document, _: Blocks| -> Result<u32> { Err(DocError::Invalid("no free part id".into())) };
+    let before = d.body.clone();
+    let e = d.insert_fragment_whole_with(&Pos::body(0, 1), &frag, &mut no_id).unwrap_err();
+    assert!(e.to_string().contains("left empty"), "{e}");
+    assert_eq!(d.body, before, "nothing inserted");
+    // An ordinary paste goes on, the box left empty.
+    crate::test_log::warnings(|| d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut no_id).unwrap());
+    assert_ne!(d.body, before);
+}
+
+/// A document whose first paragraph holds a text box with `depth` boxes nested in one another.
+fn nested_boxes(depth: usize) -> Document {
+    let mut d = doc(&["x"]);
+    let mut inner = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("deepest", CharProps::default()))]);
+    for _ in 1..depth {
+        let mut p = Paragraph::with_text("box", CharProps::default());
+        p.insert_object(p.len(), box_shape(Some(inner)), &CharProps::default()).unwrap();
+        inner = d.add_part(PartKind::TextBox, vec![para_block(p)]);
+    }
+    let Some(Block::Para(p)) = d.body.first_mut().map(Arc::make_mut) else { panic!("a paragraph") };
+    p.insert_object(p.len(), box_shape(Some(inner)), &CharProps::default()).unwrap();
+    d
+}
+
+#[test]
+fn a_whole_insert_fails_where_a_text_box_is_nested_past_the_copy_depth() {
+    let fits = MAX_BOX_DEPTH;
+    for (depth, ok) in [(fits, true), (fits + 1, false)] {
+        let mut d = nested_boxes(depth);
+        let end = d.body[0].as_para().unwrap().len();
+        let frag = d.copy_range(&Pos::body(0, 0), &Pos::body(0, end));
+        let before = d.body.clone();
+        let r = d.insert_fragment_whole(&Pos::body(0, 0), &frag, false);
+        assert_eq!(r.is_ok(), ok, "{depth} boxes deep: {r:?}");
+        if !ok {
+            assert!(r.unwrap_err().to_string().contains("left empty"));
+            assert_eq!(d.body, before, "nothing inserted");
+        }
+    }
 }
 
 #[test]
