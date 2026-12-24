@@ -1051,42 +1051,67 @@ fn box_ids(p: &Paragraph) -> impl Iterator<Item = u32> + '_ {
     p.objects.iter().flat_map(InlineObject::text_boxes)
 }
 
-/// Remap media references in an inline object.
-fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>, depth: usize) {
-    match o {
-        InlineObject::Image { media, .. } => {
-            if let Some(k) = map.get(media.as_str()) {
-                *media = k.clone();
+/// Remap media references in an inline object and in every group nested in it, however deep: a
+/// reference left on a key that was not adopted would name no media.
+fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>) {
+    let mut todo = vec![o];
+    while let Some(o) = todo.pop() {
+        match o {
+            InlineObject::Image { media, .. } => {
+                if let Some(k) = map.get(media.as_str()) {
+                    *media = k.clone();
+                }
             }
-        }
-        InlineObject::Graphic { graphic, .. } => {
-            let mapped = |m: &str| map.get(m).filter(|k| k.as_str() != m);
-            if graphic.items.iter().any(|i| matches!(i, crate::graphic::GraphicItem::Image { media, .. } if mapped(media).is_some())) {
-                for i in &mut Arc::make_mut(graphic).items {
-                    if let crate::graphic::GraphicItem::Image { media, .. } = i
-                        && let Some(k) = map.get(media.as_str())
-                    {
-                        *media = k.clone();
+            InlineObject::Graphic { graphic, .. } => {
+                let mapped = |m: &str| map.get(m).filter(|k| k.as_str() != m);
+                if graphic.items.iter().any(|i| matches!(i, crate::graphic::GraphicItem::Image { media, .. } if mapped(media).is_some())) {
+                    for i in &mut Arc::make_mut(graphic).items {
+                        if let crate::graphic::GraphicItem::Image { media, .. } = i
+                            && let Some(k) = map.get(media.as_str())
+                        {
+                            *media = k.clone();
+                        }
                     }
                 }
             }
+            InlineObject::Group { children, .. } => todo.extend(children.iter_mut().map(|c| &mut c.obj)),
+            _ => {}
         }
-        InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => {
-            for child in children {
-                remap_media_object(&mut child.obj, map, depth + 1);
-            }
-        }
-        _ => {}
     }
 }
 
-/// Remap media references in a block.
-fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
-    each_para_mut(b, 0, &mut |p| {
-        for o in &mut p.objects {
-            remap_media_object(o, map, 0);
+/// Remap a cell's background picture and the ones in its tracked formatting changes (the
+/// properties a rejected change restores).
+fn remap_cell_picture(props: &mut crate::props::CellProps, map: &BTreeMap<String, String>) {
+    let mut props = Some(props);
+    while let Some(p) = props {
+        if let Some(pic) = &mut p.picture
+            && let Some(k) = map.get(&pic.media)
+        {
+            pic.media = k.clone();
         }
-    });
+        props = p.fmt_change.as_deref_mut().map(|ch| &mut ch.old);
+    }
+}
+
+/// Remap media references in a block, cell background pictures included.
+fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
+    let mut todo = vec![b];
+    while let Some(b) = todo.pop() {
+        match b {
+            Block::Para(p) => {
+                for o in &mut p.objects {
+                    remap_media_object(o, map);
+                }
+            }
+            Block::Table(t) => {
+                for cell in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
+                    remap_cell_picture(&mut cell.props, map);
+                    todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                }
+            }
+        }
+    }
 }
 
 /// Remaps media references across `blocks` and any text box stories in `parts`.
@@ -1928,41 +1953,49 @@ impl Document {
         out
     }
 
-    /// Media items referenced by objects in `blocks`, nested text box stories included.
+    /// Media items referenced by objects and cell backgrounds (tracked formatting changes too) in
+    /// `blocks`, nested text box stories included.
     pub fn media_of_blocks(&self, blocks: &[Block]) -> BTreeMap<String, Arc<Vec<u8>>> {
         let mut keys = std::collections::BTreeSet::new();
-        /// Collect media keys from an inline object recursively.
-        fn collect_object(o: &InlineObject, keys: &mut std::collections::BTreeSet<String>, depth: usize) {
-            match o {
-                InlineObject::Image { media, .. } => {
-                    keys.insert(media.clone());
-                }
-                InlineObject::Graphic { graphic, .. } => {
-                    for item in &graphic.items {
-                        if let crate::graphic::GraphicItem::Image { media, .. } = item {
-                            keys.insert(media.clone());
+        /// Collect media keys from an inline object, however many groups deep (no recursion).
+        fn collect_object(o: &InlineObject, keys: &mut std::collections::BTreeSet<String>) {
+            let mut todo = vec![o];
+            while let Some(o) = todo.pop() {
+                match o {
+                    InlineObject::Image { media, .. } => {
+                        keys.insert(media.clone());
+                    }
+                    InlineObject::Graphic { graphic, .. } => {
+                        for item in &graphic.items {
+                            if let crate::graphic::GraphicItem::Image { media, .. } = item {
+                                keys.insert(media.clone());
+                            }
                         }
                     }
+                    InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                    _ => {}
                 }
-                InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => {
-                    for child in children {
-                        collect_object(&child.obj, keys, depth + 1);
+            }
+        }
+        let parts = self.text_box_parts(blocks);
+        let mut todo: Vec<&Block> = blocks.iter().chain(parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b))).collect();
+        while let Some(b) = todo.pop() {
+            match b {
+                Block::Para(p) => {
+                    for o in &p.objects {
+                        collect_object(o, &mut keys);
                     }
                 }
-                _ => {}
-            }
-        }
-        let mut collect_para = |p: &Paragraph| {
-            for o in &p.objects {
-                collect_object(o, &mut keys, 0);
-            }
-        };
-        for b in blocks {
-            each_para(b, 0, &mut collect_para);
-        }
-        for part in self.text_box_parts(blocks).values() {
-            for b in &part.blocks {
-                each_para(b, 0, &mut collect_para);
+                Block::Table(t) => {
+                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                        let mut props = Some(&cell.props);
+                        while let Some(p) = props {
+                            keys.extend(p.picture.iter().map(|pic| pic.media.clone()));
+                            props = p.fmt_change.as_deref().map(|ch| &ch.old);
+                        }
+                        todo.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
             }
         }
         let mut out = BTreeMap::new();
