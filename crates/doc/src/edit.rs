@@ -1051,32 +1051,32 @@ fn box_ids(p: &Paragraph) -> impl Iterator<Item = u32> + '_ {
     p.objects.iter().flat_map(InlineObject::text_boxes)
 }
 
-/// Remap media references in an inline object.
-fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>, depth: usize) {
-    match o {
-        InlineObject::Image { media, .. } => {
-            if let Some(k) = map.get(media.as_str()) {
-                *media = k.clone();
+/// Remap media references in an inline object and in every group nested in it, however deep: a
+/// reference left on a key that was not adopted would name no media.
+fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>) {
+    let mut todo = vec![o];
+    while let Some(o) = todo.pop() {
+        match o {
+            InlineObject::Image { media, .. } => {
+                if let Some(k) = map.get(media.as_str()) {
+                    *media = k.clone();
+                }
             }
-        }
-        InlineObject::Graphic { graphic, .. } => {
-            let mapped = |m: &str| map.get(m).filter(|k| k.as_str() != m);
-            if graphic.items.iter().any(|i| matches!(i, crate::graphic::GraphicItem::Image { media, .. } if mapped(media).is_some())) {
-                for i in &mut Arc::make_mut(graphic).items {
-                    if let crate::graphic::GraphicItem::Image { media, .. } = i
-                        && let Some(k) = map.get(media.as_str())
-                    {
-                        *media = k.clone();
+            InlineObject::Graphic { graphic, .. } => {
+                let mapped = |m: &str| map.get(m).filter(|k| k.as_str() != m);
+                if graphic.items.iter().any(|i| matches!(i, crate::graphic::GraphicItem::Image { media, .. } if mapped(media).is_some())) {
+                    for i in &mut Arc::make_mut(graphic).items {
+                        if let crate::graphic::GraphicItem::Image { media, .. } = i
+                            && let Some(k) = map.get(media.as_str())
+                        {
+                            *media = k.clone();
+                        }
                     }
                 }
             }
+            InlineObject::Group { children, .. } => todo.extend(children.iter_mut().map(|c| &mut c.obj)),
+            _ => {}
         }
-        InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => {
-            for child in children {
-                remap_media_object(&mut child.obj, map, depth + 1);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1101,7 +1101,7 @@ fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
         match b {
             Block::Para(p) => {
                 for o in &mut p.objects {
-                    remap_media_object(o, map, 0);
+                    remap_media_object(o, map);
                 }
             }
             Block::Table(t) => {
@@ -1336,6 +1336,13 @@ impl Document {
         if bl.is_empty() || matches!(bl.last().map(|b| &**b), Some(Block::Table(_))) {
             bl.push(para_block(Paragraph::new()));
         }
+        if story == crate::StoryRef::Body
+            && path.0.len() == 1
+            && let Some(sec) = b.as_para().and_then(|p| p.section.as_ref())
+            && (sec.compare_title_page.0.is_some() || self.has_live_compare_title_page())
+        {
+            self.sync_compare_hf_title_page();
+        }
         Ok(Arc::try_unwrap(b).unwrap_or_else(|a| (*a).clone()))
     }
 
@@ -1457,6 +1464,10 @@ impl Document {
                 let following = self.section_mut(a.path.last());
                 for s in between.iter().rev().chain(before.iter()) {
                     following.absorb(s);
+                }
+                let mut dropped = between.iter().chain(before.iter()).peekable();
+                if dropped.peek().is_some() && (dropped.any(|s| s.compare_title_page.0.is_some()) || self.has_live_compare_title_page()) {
+                    self.sync_compare_hf_title_page();
                 }
             }
             return Ok(a);
@@ -1946,25 +1957,24 @@ impl Document {
     /// `blocks`, nested text box stories included.
     pub fn media_of_blocks(&self, blocks: &[Block]) -> BTreeMap<String, Arc<Vec<u8>>> {
         let mut keys = std::collections::BTreeSet::new();
-        /// Collect media keys from an inline object recursively.
-        fn collect_object(o: &InlineObject, keys: &mut std::collections::BTreeSet<String>, depth: usize) {
-            match o {
-                InlineObject::Image { media, .. } => {
-                    keys.insert(media.clone());
-                }
-                InlineObject::Graphic { graphic, .. } => {
-                    for item in &graphic.items {
-                        if let crate::graphic::GraphicItem::Image { media, .. } = item {
-                            keys.insert(media.clone());
+        /// Collect media keys from an inline object, however many groups deep (no recursion).
+        fn collect_object(o: &InlineObject, keys: &mut std::collections::BTreeSet<String>) {
+            let mut todo = vec![o];
+            while let Some(o) = todo.pop() {
+                match o {
+                    InlineObject::Image { media, .. } => {
+                        keys.insert(media.clone());
+                    }
+                    InlineObject::Graphic { graphic, .. } => {
+                        for item in &graphic.items {
+                            if let crate::graphic::GraphicItem::Image { media, .. } = item {
+                                keys.insert(media.clone());
+                            }
                         }
                     }
+                    InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                    _ => {}
                 }
-                InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => {
-                    for child in children {
-                        collect_object(&child.obj, keys, depth + 1);
-                    }
-                }
-                _ => {}
             }
         }
         let parts = self.text_box_parts(blocks);
@@ -1973,7 +1983,7 @@ impl Document {
             match b {
                 Block::Para(p) => {
                     for o in &p.objects {
-                        collect_object(o, &mut keys, 0);
+                        collect_object(o, &mut keys);
                     }
                 }
                 Block::Table(t) => {
