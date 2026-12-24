@@ -70,9 +70,16 @@ impl Model for Remote {
             self.client.token = key.map(|key| key.expose().to_string());
             self.ready = true;
         }
+        // Stopped while the keychain waited to be unlocked.
+        if halt.stopped() {
+            return Ok(None);
+        }
         if self.client.model.is_empty() {
             let models = self.client.test().map_err(|e| connection::explain(&e, &self.client.endpoint, &self.client.model))?.models;
             self.client.model = models.into_iter().next().ok_or(tl!("The server lists no models."))?;
+        }
+        if halt.stopped() {
+            return Ok(None);
         }
         // Room for a model that thinks before it answers.
         let opts = GenOpts { max_tokens: 16_384, temperature: 0.0 };

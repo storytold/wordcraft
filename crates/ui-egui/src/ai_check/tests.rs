@@ -174,6 +174,21 @@ fn a_check_that_failed_says_so() {
     assert!(command(&mut app, &json!({"scope": "chapter"})).is_err(), "no model is set");
 }
 
+/// Stopped while the keychain waited to be unlocked, a check sends nothing.
+#[test]
+fn a_stopped_check_sends_nothing() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let address = format!("http://{}/v1", server.local_addr().unwrap());
+    let halt = Arc::new(Halt::default());
+    halt.stop();
+    for model in ["", "a-model"] {
+        let mut remote = Remote { client: craft::ai::OpenAiCompat::new(address.clone(), None, model), ready: true };
+        assert_eq!(remote.ask("text", &halt), Ok(None));
+    }
+    assert!(server.accept().is_err(), "nothing reached the server");
+}
+
 #[test]
 fn addresses_are_completed_or_refused() {
     assert_eq!(base_url("localhost:11434").unwrap(), "http://localhost:11434/v1");

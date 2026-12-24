@@ -247,10 +247,19 @@ fn read(answer: &str) -> Option<Vec<Value>> {
     let answer = answer.get(..end)?;
     // What a model thought aloud isn't its answer.
     let answer = answer.rsplit("</think>").next().unwrap_or(answer);
-    answer.match_indices('{').take(MAX_TRIES).find_map(|(at, _)| {
-        let value = serde_json::Deserializer::from_str(answer.get(at..)?).into_iter::<Value>().next()?.ok()?;
-        value.get("fixes")?.as_array().cloned()
-    })
+    for (at, _) in answer.match_indices('{').take(MAX_TRIES) {
+        match serde_json::Deserializer::from_str(answer.get(at..)?).into_iter::<Value>().next()? {
+            Ok(value) => {
+                if let Some(list) = value.get("fixes").and_then(Value::as_array) {
+                    return Some(list.clone());
+                }
+            }
+            // The answer was cut off in this object. What it holds isn't the whole answer.
+            Err(e) if e.is_eof() => return None,
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 fn checked(value: &Value, part: &[Piece], wide: bool) -> Option<Fix> {
@@ -337,7 +346,8 @@ mod tests {
         let (found, dropped) = fixes(answer, &part, false).unwrap();
         assert_eq!(found.iter().map(|f| f.fix.as_str()).collect::<Vec<_>>(), ["the"]);
         assert_eq!(dropped, 4);
-        for hostile in ["", "no", "{", &"{".repeat(5000), "{\"fixes\": {}}", "[]"] {
+        // The last was cut off: the list inside it isn't the answer.
+        for hostile in ["", "no", "{", &"{".repeat(5000), "{\"fixes\": {}}", "[]", "{\"fixes\":[{\"fixes\":[]}"] {
             assert_eq!(fixes(hostile, &part, false), None);
         }
     }
