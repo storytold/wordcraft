@@ -1608,6 +1608,97 @@ fn a_press_on_a_row_counts_when_no_row_goes() {
     assert!(h.state().modal_open(), "Font… ran");
 }
 
+/// The pass in which rows go may be the last one of its frame, as when an agent's edit comes in a frame's second pass.
+/// A click on a row that is left counts in the very next frame all the same.
+#[test]
+fn a_click_on_a_row_counts_right_after_rows_went() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    h.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.app_frame();
+    assert_menu(&h, &["Ignore All"], false);
+    let at = menu_entry(&h, "Font…").expect("the row");
+    click_at(&mut h, at);
+    steps(&mut h, 2);
+    assert!(h.state().modal_open(), "Font… ran");
+}
+
+/// An agent's request that comes while the first pass of a frame runs is served in the second, if there is one, and that
+/// pass may show the window twice: to measure it and to draw it. Rows go there as in any other pass: a press
+/// on one runs nothing, and the keyboard goes to a row that is left.
+#[test]
+fn rows_go_in_the_second_pass_of_a_frame_as_in_the_first() {
+    let mut wrong = Vec::new();
+    for pressed in [true, false] {
+        let request = std::rc::Rc::new(std::cell::Cell::new(false));
+        let waiting = request.clone();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                if waiting.get() && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("the test: run this pass again");
+                } else if waiting.take() {
+                    app.run("caret.docEnd", json!({})).unwrap();
+                }
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("The helo and wrld there.")), Default::default()),
+        );
+        steps(&mut h, 6);
+        let at = caret_point(&mut h, &Pos::body(0, 6));
+        right_click(&mut h, at);
+        let at = menu_entry(&h, "Add to Dictionary").expect("the row");
+        if pressed {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(button(at, egui::PointerButton::Primary, true));
+            steps(&mut h, 2);
+        }
+        request.set(true);
+        steps(&mut h, 3);
+        assert_menu(&h, &["Add to Dictionary"], false);
+        if pressed {
+            h.event(button(at, egui::PointerButton::Primary, false));
+            steps(&mut h, 3);
+            if !h.state().canvas.context_menu_open {
+                wrong.push("another row ran");
+            }
+        } else if h.query_all_by_role(egui::accesskit::Role::MenuItem).all(|n| !n.is_focused()) {
+            wrong.push("no row has the keyboard");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A typed letter and a screen reader's click name a row of the menu as it was last shown. When rows go in that frame,
+/// or went in the one before, they run no other row.
+#[test]
+fn a_letter_and_a_screen_readers_click_run_no_other_row_when_rows_go() {
+    let mut ran = Vec::new();
+    for by in ["the letter C", "a screen reader"] {
+        let mut h = text_window("The helo and wrld there.");
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) });
+        let at = caret_point(&mut h, &Pos::body(0, 6));
+        right_click(&mut h, at);
+        // Each event has a frame of its own, and the rows go in the first.
+        if by == "the letter C" {
+            h.key_press(egui::Key::C);
+        } else {
+            h.event(egui::Event::PointerMoved(at));
+            h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "Cut").click_accesskit();
+        }
+        h.state_mut().run("edit.replaceAll", json!({"text": "helo", "with": "hello"})).unwrap();
+        steps(&mut h, 4);
+        assert_menu(&h, &["Add to Dictionary"], false);
+        if !h.state().canvas.context_menu_open {
+            ran.push(by);
+        }
+    }
+    assert!(ran.is_empty(), "another row ran than Cut, by {ran:?}");
+}
+
 /// The menu from the keyboard has no pointer: in a selection it is for the word at the caret, also
 /// after a right click on another word of it.
 #[test]
