@@ -3848,7 +3848,13 @@ fn compare_ruby_coalesced_ordinary_ops_preserve_per_span_formatting() {
     assert_eq!(acc_ws.props_of_char(6).italic, Some(true));
     let rej_ws = resolve_para(&doc_ws_len, "review.rejectAll");
     assert_eq!(rej_ws.props_of_char(5).bold, Some(true));
-    assert_eq!(rej_ws.props_of_char(6).bold, Some(true));
+    assert_eq!(rej_ws.props_of_char(5).italic, None);
+    assert_eq!(rej_ws.props_of_char(6).bold, None, "surplus whitespace has no original bold counterpart");
+    assert_eq!(rej_ws.props_of_char(6).italic, Some(true), "Reject All retains the surplus space's revised formatting");
+    let tracked_ws = doc_ws_len.body[0].as_para().unwrap();
+    assert!(tracked_ws.props_of_char(5).fmt_change.is_some());
+    let surplus = tracked_ws.props_of_char(6);
+    assert!(surplus.fmt_change.is_none() && surplus.ins.is_none() && surplus.del.is_none());
 
     // Multi-byte case match (`\u{212A}` 3 bytes -> `k` 1 byte under `to_lowercase`) must stay in
     // DiffOp::Same without slicing on a non-char-boundary and preserve the bold second space.
@@ -4854,5 +4860,127 @@ fn compare_same_single_run_unmatched_whitespace_does_not_fabricate_format_revisi
         }
         assert_eq!(p.props_of_char(12).bold, None, "{tag}: unmatched trailing space must not borrow original bold");
         assert!(p.props_of_char(12).fmt_change.is_none(), "{tag}: unmatched trailing space must not record fmt_change");
+    }
+}
+
+fn formatting_ranges(p: &Paragraph) -> Vec<std::ops::Range<usize>> {
+    p.run_ranges().filter_map(|(range, props)| props.fmt_change.as_ref().map(|_| range)).collect()
+}
+
+#[test]
+fn compare_ignored_whitespace_preserves_surplus_in_single_run_and_span_tokens() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    for (position, old_suffix, new_suffix, leading, surplus, ranges) in [
+        ("leading", "same", "same", "\t", 0, vec![1..7, 15..19]),
+        ("trailing", "same", "same ", "", 18, vec![0..6, 14..18]),
+        ("interior-extra", "same\tend", "same\t\tend", "", 19, vec![0..6, 14..19, 20..23]),
+        ("interior-before-space", "same end", "same\t end", "", 18, vec![0..6, 14..18, 19..23]),
+        ("interior-doubled", "same end", "same  end", "", 19, vec![0..6, 14..19, 20..23]),
+    ] {
+        let original = Paragraph::with_text(&format!("start old {old_suffix}"), bold.clone());
+        let revised_text = format!("{leading}start new {new_suffix}");
+        let revised_surplus = if leading.is_empty() { surplus - "old ".len() } else { surplus };
+        let tracked_text = format!("{leading}start old new {new_suffix}");
+        let rejected_text = format!("{leading}start old {new_suffix}");
+        let old_edit = leading.len() + "start ".len();
+        for span_carrying in [false, true] {
+            let revised = if span_carrying {
+                // The surplus character creates a run boundary inside the matched token,
+                // and its nondefault style makes any loss of that span observable.
+                let mut p = Paragraph::with_text(&revised_text[..revised_surplus], plain.clone());
+                p.insert_text(revised_surplus, &revised_text[revised_surplus..revised_surplus + 1], &italic).unwrap();
+                p.insert_text(revised_surplus + 1, &revised_text[revised_surplus + 1..], &plain).unwrap();
+                p
+            } else {
+                Paragraph::with_text(&revised_text, plain.clone())
+            };
+            for formatting in [false, true] {
+                let tag = format!("{position}-span-{span_carrying}-formatting-{formatting}");
+                let (_, doc) = compare_ruby_docs(
+                    &tag,
+                    original.clone(),
+                    revised.clone(),
+                    json!({"whiteSpace": false, "formatting": formatting, "level": "word"}),
+                );
+                let tracked = doc.body[0].as_para().unwrap();
+                assert_eq!(tracked.text, tracked_text, "{tag}");
+                assert_eq!(formatting_ranges(tracked), if formatting { ranges.as_slice() } else { &[] }, "{tag}");
+                let surplus_props = tracked.props_of_char(surplus);
+                assert!(surplus_props.ins.is_none() && surplus_props.del.is_none(), "{tag}: surplus must be untracked");
+                for (cmd, expected) in [("review.acceptAll", &revised_text), ("review.rejectAll", &rejected_text)] {
+                    let resolved = resolve_body_para(&doc, cmd);
+                    assert_eq!(&resolved.text, expected, "{tag}: {cmd}");
+                    for off in 0..resolved.len() {
+                        let props = resolved.props_of_char(off);
+                        let rejecting = cmd == "review.rejectAll";
+                        let restored_bold = rejecting && off != revised_surplus && (formatting || (old_edit..old_edit + 4).contains(&off));
+                        assert_eq!(props.bold, restored_bold.then_some(true), "{tag}: {cmd}, byte {off}");
+                        assert_eq!(props.italic, (span_carrying && off == revised_surplus).then_some(true), "{tag}: {cmd}, byte {off}");
+                        assert!(props.fmt_change.is_none(), "{tag}: {cmd} must clear the snapshot");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compare_ignored_whitespace_records_real_format_change_on_matched_space() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let mut original = Paragraph::with_text("same", plain.clone());
+    original.insert_text(4, " ", &bold).unwrap();
+    original.insert_text(5, "old", &plain).unwrap();
+    for formatting in [false, true] {
+        let (_, doc) = compare_ruby_docs(
+            "matched-space-formatting",
+            original.clone(),
+            Paragraph::with_text("same new", plain.clone()),
+            json!({"whiteSpace": false, "formatting": formatting, "level": "word"}),
+        );
+        let tracked = doc.body[0].as_para().unwrap();
+        assert_eq!(tracked.text, "same oldnew");
+        let matched_range = 4..5;
+        assert_eq!(formatting_ranges(tracked), if formatting { std::slice::from_ref(&matched_range) } else { &[] });
+        let accepted = resolve_body_para(&doc, "review.acceptAll");
+        assert_eq!(accepted.text, "same new");
+        assert_eq!(accepted.props_of_char(4).bold, None);
+        let rejected = resolve_body_para(&doc, "review.rejectAll");
+        assert_eq!(rejected.text, "same old");
+        assert_eq!(rejected.props_of_char(4).bold, formatting.then_some(true));
+    }
+}
+
+#[test]
+fn compare_ignored_whitespace_formatting_work_is_linear_with_large_fonts() {
+    for (tag, old_unit, new_unit) in [("tabs", "x\t", "x\t\t"), ("tabs-and-space", "x\t ", "x\t\t ")] {
+        let measure = |n: usize| {
+            let build = |prefix: &str, unit: &str| {
+                let mut doc = Document::new();
+                // Independently owned equal N-byte names: comparing by value costs N steps.
+                let props = CharProps { font: Some("f".repeat(n)), ..CharProps::default() };
+                doc.body = vec![para_block(Paragraph::with_text(&format!("{prefix}{}", unit.repeat(n)), props))];
+                doc
+            };
+            let rev_path = save_temp_json(tag, &build("start new ", new_unit));
+            let params = json!({"path": rev_path.to_string_lossy(), "whiteSpace": false, "formatting": true, "level": "word"});
+            let mut session = Session::new(build("start old ", old_unit));
+            let steps = wordcraft_doc::work::count(|| {
+                session.run("review.compare", &params).unwrap();
+            });
+            let _ = std::fs::remove_file(&rev_path);
+            assert_all_revision_indices_valid(&session.doc);
+            let tracked = session.doc.body[0].as_para().unwrap();
+            assert_eq!(tracked.text, format!("start old new {}", new_unit.repeat(n)));
+            assert!(formatting_ranges(tracked).is_empty());
+            (steps, tracked.runs.len())
+        };
+        let (small, small_runs) = measure(4_096);
+        let (large, large_runs) = measure(8_192);
+        eprintln!("{tag}: N=4096: {small} steps; N=8192: {large} steps; {large_runs} output runs");
+        assert_eq!(small_runs, large_runs, "{tag}: output runs should coalesce");
+        assert!(small > 0 && large * 2 <= small * 5, "{tag}: {small} -> {large} steps when doubling input");
     }
 }
