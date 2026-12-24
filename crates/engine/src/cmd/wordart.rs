@@ -20,7 +20,7 @@ const EFFECT_PARAMS: &str = r#"{"style"?: "solid"|"outlined"|"hollow"|"gradient"
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("insert.wordArt", "Decorative Text", "Insert › Text", insert).params(
-            r#"{"text"?: string, "style"?: Decorative Text style id (see format.textEffects), "transform"?: "textArchUp"|"textArchDown"|"textCircle"|"textWave1"|… (a DrawingML preset text warp)}"#,
+            r#"{"text"?: string, "style"?: Decorative Text style id (see format.textEffects), "transform"?: "textArchUp"|"textArchDown"|"textCircle"|"textWave1"|… (a DrawingML preset text warp)}  (with text selected and no text or transform, styles the selection and adds no box)"#,
         ),
         CommandSpec::new("format.textEffects", "Text Effects", "Home › Font", text_effects).params(EFFECT_PARAMS),
         CommandSpec::new("wordArt.style", "Decorative Text Styles", "Shape Format › Decorative Text Styles", |s, v| {
@@ -262,10 +262,22 @@ fn text_width(s: &Session, text: &str, size: f32, bold: bool) -> f32 {
     wordcraft_fonts::shape(&face, text, &[], |c| c).iter().map(|g| g.x_advance as f32 * k).sum::<f32>()
 }
 
+/// Whether `insert.wordArt` with `v` styles the selected text instead of adding a box.
+pub(super) fn styles_selection(s: &Session, v: &Value) -> bool {
+    let wants_box = v.get("text").is_some_and(|t| !t.is_null()) || p::str(v, "transform").is_some_and(|t| t != "none");
+    !wants_box && !s.sel.is_collapsed() && super::objects::object_selection(s).is_none()
+}
+
 /// `insert.wordArt`: a floating text box without fill or line, its text in a WordArt style (and
 /// optionally bent), centred on the column at the caret's paragraph; its text is selected so
-/// typing replaces it.
+/// typing replaces it. With text selected (not a drawing), no box is made: the style is applied to
+/// the selection, as Decorative Text Styles and Text Effects do. An explicit `text` or a `transform` other
+/// than `none` asks for a new box, so those still insert one.
 fn insert(s: &mut Session, v: &Value) -> CmdResult {
+    if styles_selection(s, v) {
+        super::protect::check_before(s, "format.textEffects", v)?;
+        return text_effects(s, &json!({"style": p::str(v, "style").unwrap_or("solid")}));
+    }
     let text: String = p::str(v, "text").unwrap_or("Your text here").chars().filter(|c| !c.is_control()).take(1000).collect();
     let text = if text.trim().is_empty() { "Your text here".to_string() } else { text };
     let style = p::str(v, "style").unwrap_or("solid");

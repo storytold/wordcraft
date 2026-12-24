@@ -202,6 +202,8 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         "format.clear" => per_row(s, |s, _| super::format::clear(s, true), v, &segs),
         "format.changeCase" | "format.resetChar" => per_row(s, run, v, &segs),
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
+        // Styling the selected text is formatting too, so it keeps the block.
+        "insert.wordArt" if super::wordart::styles_selection(s, v) => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             // A paste that replaces a block of words keeps what is around them, as it does for

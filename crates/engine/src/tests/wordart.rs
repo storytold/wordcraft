@@ -259,6 +259,61 @@ fn wordart_reflection_and_outline_none_options() {
 }
 
 #[test]
+fn decorative_text_on_selected_text_styles_it_instead_of_adding_a_box() {
+    let mut d = Document::new();
+    d.body = vec![para_block(Paragraph::with_text("Title here", CharProps::default()))];
+    let mut s = Session::new(d);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)}));
+    run(&mut s, "insert.wordArt", json!({"style": "gradient"}));
+    assert!(s.doc.parts.is_empty(), "no text box is inserted");
+    let para = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(para.plain_text(), "Title here");
+    assert!(matches!(
+        para.props_at(0).text_effects.as_deref().and_then(|f| f.fill.as_ref()),
+        Some(wordcraft_doc::wordart::TextFill::Gradient { .. })
+    ));
+    assert!(para.props_at(7).text_effects.is_none(), "text outside the selection is untouched");
+}
+
+#[test]
+fn decorative_text_on_a_column_selection_styles_each_row() {
+    let mut s = Session::new(Document::from_text("AB\nAB"));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 1)}));
+    run(&mut s, "insert.wordArt", json!({"style": "gradient"}));
+    assert!(s.doc.parts.is_empty(), "no text box is inserted");
+    for row in 0..2 {
+        let para = s.doc.para_at(&Pos::body(row, 0)).unwrap();
+        assert!(para.props_of_char(0).text_effects.is_some());
+        assert!(para.props_of_char(1).text_effects.is_none(), "text outside the block is untouched");
+    }
+}
+
+#[test]
+fn decorative_text_on_selected_text_is_refused_when_formatting_is_protected() {
+    let mut d = Document::new();
+    d.body = vec![para_block(Paragraph::with_text("Title here", CharProps::default()))];
+    d.settings.protection = Some("none".into());
+    d.settings.protect_formatting = true;
+    let mut s = Session::new(d);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)}));
+    let err = s.run("insert.wordArt", &json!({"style": "gradient"})).unwrap_err().to_string();
+    assert!(err.contains("formatting is limited to the document's styles"), "unexpected error: {err}");
+    assert!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props_at(0).text_effects.is_none());
+}
+
+#[test]
+fn decorative_text_on_selected_text_and_explicit_text_or_transform_still_adds_a_box() {
+    for args in [json!({"text": "SALE"}), json!({"transform": "textArchUp"})] {
+        let mut d = Document::new();
+        d.body = vec![para_block(Paragraph::with_text("Title here", CharProps::default()))];
+        let mut s = Session::new(d);
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)}));
+        run(&mut s, "insert.wordArt", args);
+        assert_eq!(s.doc.parts.len(), 1, "a text box is inserted");
+    }
+}
+
+#[test]
 fn descriptive_feature_labels_keep_existing_command_ids() {
     let s = Session::new(Document::new());
     for (id, label) in [("insert.smartArt", "Diagram"), ("insert.wordArt", "Decorative Text"), ("wordArt.style", "Decorative Text Styles")] {
