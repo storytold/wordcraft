@@ -840,13 +840,13 @@ impl DocLayout {
             if let Some(t) = lines.get(here + 1) {
                 t
             } else {
-                adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
+                adjacent = if crosses_pages { page_lines(self.next_page(c.page, pos.story, 1)?) } else { Vec::new() };
                 adjacent.iter().find(|(path, _, li)| (*path, *li) > current)?
             }
         } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
             prev
         } else {
-            adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
+            adjacent = if crosses_pages { page_lines(self.next_page(c.page, pos.story, -1)?) } else { Vec::new() };
             adjacent.iter().rfind(|(path, _, li)| (*path, *li) < current)?
         };
         let gx = match goal {
@@ -885,12 +885,29 @@ impl DocLayout {
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
         }
         // Next/previous page.
-        let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
+        let np = self.next_page(c.page, pos.story, dir)?;
         let p = self.pages.get(np)?;
         let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
+        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top)) } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top)) };
+        let Some(l) = l else {
+            // Turned text alone, in a vertical section or in cells: the place in line with the caret, at the end of the text next
+            // to the page that it leaves. The height is one within that text, where `hit` knows the cell.
+            let spans =
+                items_of(p, pos.story).filter(|it| matches!(it, Placed::Lines { story, .. } if *story == pos.story)).map(Placed::vertical_span);
+            let y = if dir < 0 { spans.fold(0.0, |y, (_, bottom)| bottom.max(y)) - 1.0 } else { spans.fold(p.h, |y, (top, _)| top.min(y)) + 1.0 };
+            return self.hit(np, gx, y, pos.story).map(|to| (to, gx));
+        };
         let off = l.para.off_at_x(l.li, gx - l.x);
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+    }
+
+    /// The page on which `story` goes on after `page` (`dir < 0`: before it). For the body that is the next one with body text:
+    /// a section starting on an odd or even page can leave an empty page before it, and endnotes can have pages of their own.
+    /// Any other story stays with the adjacent page, as a header is laid out again on every page.
+    pub fn next_page(&self, page: usize, story: StoryRef, dir: i32) -> Option<usize> {
+        let has_text = |p: &Page| items_of(p, StoryRef::Body).any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, .. }));
+        let goes_on = |at: &usize| story != StoryRef::Body || self.pages.get(*at).is_some_and(has_text);
+        if dir < 0 { (0..page).rev().find(goes_on) } else { (page + 1..self.pages.len()).find(goes_on) }
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)
