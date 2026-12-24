@@ -806,10 +806,6 @@ impl Live {
                     // The engine left on its own (another document replaced this one).
                     if matches!(self.phase, Phase::Live | Phase::Waiting | Phase::Fetching) {
                         self.settle_pending_shell_saves(false);
-                        self.save_origins.clear();
-                        self.pending_origins.clear();
-                        self.pending_user_saves.clear();
-                        self.outstanding_save_ids.clear();
                         self.send_now(&Frame::Control(json!({"type": "bye"})));
                         self.disconnect(1000, "left");
                         self.phase = Phase::Closed;
@@ -1024,8 +1020,12 @@ impl Live {
                 if !echoed {
                     // Only settle a Save this browser actually delegated with this numeric id;
                     // an id-less or stale provider failure must not consume a newer outstanding Save.
-                    if id.is_some_and(|id| self.outstanding_save_ids.remove(&id)) {
-                        self.settle_shell_obligation();
+                    if let Some(id) = id.filter(|id| self.outstanding_save_ids.remove(id)) {
+                        let origin = self.pending_origins.remove(&id).unwrap_or(SaveOrigin::File);
+                        self.pending_user_saves.remove(&id);
+                        if origin == SaveOrigin::Shell {
+                            self.settle_shell_obligation();
+                        }
                         self.saved(false);
                     } else if id.is_some() && self.shell_saves_waiting > 0 && self.outstanding_save_ids.is_empty() {
                         // A provider-identified failure for a shell-delegated Save.
@@ -1215,15 +1215,17 @@ impl Live {
         }
         // Settle File Saves too before clearing their ids: their HTTP uploads may still finish
         // after this terminal transition, and must not be left without a shell result.
-        let pending_files = self.save_origins.iter().filter(|o| **o == SaveOrigin::File).count()
-            + self.pending_origins.values().filter(|o| **o == SaveOrigin::File).count();
-        for _ in 0..pending_files {
+        let waiting_files = self.save_origins.iter().filter(|o| **o == SaveOrigin::File).count();
+        for _ in 0..waiting_files {
             self.saved(success);
         }
-        self.pending_origins.clear();
-        self.pending_user_saves.clear();
-        self.outstanding_save_ids.clear();
         self.save_origins.clear();
+        // In-flight File uploads are reported when their HTTP outcome arrives; keep their ids
+        // and origin bookkeeping so uploaded() can emit the actual result once.
+        self.pending_origins.retain(|_, o| *o == SaveOrigin::File);
+        let keep: std::collections::HashSet<u64> = self.pending_origins.keys().copied().collect();
+        self.pending_user_saves.retain(|id| keep.contains(id));
+        self.outstanding_save_ids.retain(|id| keep.contains(id));
         self.upload_echo_pending = 0;
     }
 

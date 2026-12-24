@@ -1038,22 +1038,27 @@ fn file_save_upload_does_not_consume_a_pending_shell_save() {
 }
 
 #[test]
-fn terminal_transition_settles_pending_file_upload_once() {
+fn terminal_transition_keeps_inflight_file_upload_for_actual_result() {
     let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
     let a = room.open("ada", true);
     room.settle();
+    let saved_true = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == true).count();
     let saved_false = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == false).count();
-    room.tabs[a].live.begin_save_origin(SaveOrigin::File);
+    // A delegated File upload is in flight: origin was popped from save_origins at save_request.
+    room.tabs[a].live.saves_outstanding = 1;
     room.tabs[a].live.pending_user_saves.insert(7);
     room.tabs[a].live.outstanding_save_ids.insert(7);
     room.tabs[a].live.pending_origins.insert(7, SaveOrigin::File);
     let t = &mut room.tabs[a];
     t.live.expired(&mut t.s);
     room.step();
-    assert_eq!(saved_false(&room.tabs[a]), 1, "expiry settles the pending File Save");
-    // The already-running upload finishing later must not emit a second result.
+    assert_eq!(saved_false(&room.tabs[a]), 0, "in-flight upload waits for its actual outcome");
     let t = &mut room.tabs[a];
     t.live.uploaded(7, Ok((200, "{}".into())));
     room.step();
-    assert_eq!(saved_false(&room.tabs[a]), 1);
+    assert_eq!(saved_true(&room.tabs[a]), 1, "late upload success reports the actual result");
+    let t = &mut room.tabs[a];
+    t.live.uploaded(7, Ok((200, "{}".into())));
+    room.step();
+    assert_eq!(saved_true(&room.tabs[a]), 1, "upload completion reports only once");
 }
