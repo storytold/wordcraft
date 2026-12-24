@@ -824,6 +824,14 @@ impl WordApp {
         Ok(json!({"answered": answer}))
     }
 
+    /// Opening a File page can bring back a dismissed Home window on macOS.
+    fn set_backstage_visible(&mut self, visible: bool) {
+        self.ui.backstage = visible;
+        if visible {
+            self.windows.show_empty_window();
+        }
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -851,10 +859,7 @@ impl WordApp {
                 }
                 let was_shown = self.ui.backstage;
                 let was_page = self.ui.backstage_page.clone();
-                self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
-                if self.ui.backstage {
-                    self.windows.show_empty_window();
-                }
+                self.set_backstage_visible(p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage));
                 if let Some(pg) = pg.filter(|p| *p != "close") {
                     crate::backstage::go_to_page(self, pg);
                 }
