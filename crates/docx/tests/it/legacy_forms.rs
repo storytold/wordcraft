@@ -2,7 +2,7 @@
 //! (`w:gridBefore`/`w:wBefore`, `w:gridAfter`/`w:wAfter`) through a round trip (#1174). All
 //! markup here is synthetic, written from ECMA-376 §17.16.17 and §17.4.14-17.
 
-use wordcraft_doc::Block;
+use wordcraft_doc::{Block, InlineObject};
 use wordcraft_docx::{read, write};
 
 const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
@@ -76,6 +76,18 @@ fn form_fields_keep_their_ff_data() {
     // Each definition stays inside its own field's begin, ahead of its code.
     let begin = xml.find(r#"w:fldCharType="begin"><w:ffData><w:name w:val="Name1"/>"#).expect("ffData inside fldChar");
     assert!(xml.get(begin..).is_some_and(|s| s.find("FORMTEXT") < s.find("Example Ltd")), "{xml}");
+}
+
+/// A result the field can't hold as plain text makes it a range field, which keeps the definition too.
+#[test]
+fn a_form_field_with_a_clearing_break_keeps_its_ff_data() {
+    let field = text_input("Name1", "Example").replace("Example</w:t>", r#"Example</w:t><w:br w:type="textWrapping" w:clear="all"/><w:t>Ltd</w:t>"#);
+    let d = read(&package(&format!("<w:p>{field}</w:p>"))).unwrap();
+    assert!(matches!(&d.body[0].as_para().unwrap().objects[0], InlineObject::FieldStart { .. }));
+    let xml = document_xml(&write(&d).unwrap());
+    let ff = ff_data(&xml);
+    assert!(ff.len() == 1 && ff[0].contains(r#"<w:name w:val="Name1"/>"#) && ff[0].contains(r#"<w:maxLength w:val="40"/>"#), "{xml}");
+    assert!(xml.contains(r#"w:clear="all""#), "the break keeps its clear: {xml}");
 }
 
 #[test]

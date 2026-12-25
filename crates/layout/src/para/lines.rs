@@ -4,7 +4,7 @@ use super::justify::{HYPHENATION_ZONE, hyphen_glyph, shrink_line_spaces, space_r
 use super::model::{ClKind, Cluster, Line, LineEnd, ParaEnv};
 use super::paragraph::word_widths;
 use super::tabs::{next_tab, pl_text_at, ptab_stop, resolve_tab};
-use super::{Align, Arc, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, TabAlign, TabLeader, TabStop, VecDeque, WrapText};
+use super::{Align, Arc, BreakClear, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, TabAlign, TabLeader, TabStop, VecDeque, WrapText};
 
 /// Narrow cells and float spans must retain their usable width.
 const MIN_LINE_WIDTH: f32 = 1.0;
@@ -75,6 +75,8 @@ struct Breaker<'e> {
     /// The rest of the current row: spans on the far side of floating objects, left to right.
     row_rest: VecDeque<(f32, f32)>,
     row_first: usize,
+    /// The floats a text-wrapping break cleared, until the next line is placed below them.
+    clear: Option<BreakClear>,
     /// Spans skipped in a row because the next word didn't fit (see `Scan::skip`).
     skipped: usize,
     /// The paragraph goes on from the line of the one before (#3986): its first line starts right
@@ -278,6 +280,7 @@ impl<'e> Breaker<'e> {
             space_band: true,
             row_rest: VecDeque::new(),
             row_first: 0,
+            clear: None,
             skipped: 0,
             joined: env.joined,
             wrapped_tab: None,
@@ -311,6 +314,8 @@ impl<'e> Breaker<'e> {
         }
         let (mut guard, mut slots) = (0, 0);
         loop {
+            // Wrapping that moves the row down can bring it beside a cleared float again.
+            self.clear_floats(self.est_h, self.table_h);
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
             // its first line) is a block the first line must start below, with that space before
@@ -824,6 +829,18 @@ impl<'e> Breaker<'e> {
         if self.row_rest.is_empty() {
             self.top += even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
         }
+        // A clearing break is the line's last cluster; its clear holds while the next line looks
+        // for its row, however often that row moves down.
+        self.clear = if end == LineEnd::LineBreak {
+            self.i.checked_sub(1).and_then(|k| pl.clears.binary_search_by_key(&k, |c| c.0).ok()).and_then(|i| pl.clears.get(i)).map(|c| c.1)
+        } else {
+            None
+        };
+        if self.clear.is_some() && self.i >= self.n {
+            // The paragraph mark's line takes its whole height, with no text to judge it by.
+            let (.., h) = self.empty_line(pl);
+            self.clear_floats(h, h);
+        }
         if self.i >= self.n {
             // A paragraph ending with a line break gets an empty last line.
             if matches!(end, LineEnd::LineBreak | LineEnd::PageBreak | LineEnd::ColumnBreak) {
@@ -834,7 +851,35 @@ impl<'e> Breaker<'e> {
         self.lines.len() > 200_000
     }
 
-    fn empty_last_line(&mut self, pl: &ParaLayout) {
+    /// After a text-wrapping break that clears floats (`w:clear`), the next row (`h` high) starts
+    /// below every float on the cleared side that it would meet.
+    fn clear_floats(&mut self, h: f32, table_h: f32) {
+        let Some(clear) = self.clear else { return };
+        let (lo, hi) = (self.rp.indent_left, self.base_right);
+        // A float's side is where its centre falls in the text column, whatever the indents: an
+        // approximation for one text wraps on both sides.
+        let mid = self.width / 2.0;
+        // Right-to-left exclusions are mirrored: the page's left is the line's right.
+        let left_of = |e: &Exclusion| ((e.left + e.right) / 2.0 < mid) != self.rtl_para;
+        let cleared = |e: &Exclusion| match clear {
+            BreakClear::All => true,
+            BreakClear::Left => left_of(e),
+            BreakClear::Right => !left_of(e),
+            BreakClear::None => false,
+        };
+        // Each step passes the bottom of one at least.
+        for _ in self.exclusions {
+            let below =
+                self.exclusions.iter().filter(|e| cleared(e) && e.intersects_row(self.top, h, table_h, lo, hi)).map(|e| e.bottom).reduce(f32::max);
+            match below {
+                Some(b) if b > self.top => self.top = b,
+                _ => return,
+            }
+        }
+    }
+
+    /// The ascent, descent and height of the line a paragraph mark takes on its own.
+    fn empty_line(&self, pl: &ParaLayout) -> (f32, f32, f32) {
         let rp = &self.rp;
         let grid = self.grid.as_ref();
         let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| s.shifted(s.ascent, s.descent)).unwrap_or((10.0, 3.0));
@@ -846,6 +891,12 @@ impl<'e> Breaker<'e> {
             (LineSpacing::AtLeast(v), None) => natural.max(v),
             (LineSpacing::Exactly(v), _) => v,
         };
+        (asc, desc, h)
+    }
+
+    fn empty_last_line(&mut self, pl: &ParaLayout) {
+        let (rp, grid) = (&self.rp, self.grid.as_ref());
+        let (asc, desc, h) = self.empty_line(pl);
         // The empty line's caret follows the alignment, as an empty paragraph's does.
         let slack = (self.base_right - rp.indent_left).max(0.0);
         let shift = match rp.align {

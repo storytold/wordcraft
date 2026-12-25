@@ -2495,7 +2495,7 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
             if !row_shell_compatible(ra, rb) {
                 continue;
             }
-            if let Some(ch) = preserve_base_fmt(&ra.props, &rb.props, strip_row_props, |r| &r.fmt_change) {
+            if let Some(ch) = preserve_base_fmt(&ra.props, &rb.props, own_row_props, |r| &r.fmt_change) {
                 rb.props.fmt_change = Some(ch);
             }
             if let (Some(ea), Some(eb)) = (ra.props.exceptions.as_deref(), rb.props.exceptions.as_deref_mut())
@@ -2639,6 +2639,11 @@ fn strip_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::
     wordcraft_doc::props::RowProps { fmt_change: None, exceptions: r.exceptions.as_deref().map(|e| Box::new(strip_table_props(e))), ..r.clone() }
 }
 
+/// A row's own properties: no revision bookkeeping, nor the table properties it overrides.
+fn own_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::RowProps {
+    wordcraft_doc::props::RowProps { fmt_change: None, exceptions: None, ..r.clone() }
+}
+
 /// Strip revision bookkeeping and structural merge fields from cell properties.
 fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
     wordcraft_doc::props::CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
@@ -2697,15 +2702,20 @@ fn diff_table(
     t.props.fmt_change = record_prop_change(doc, ctx, strip_table_props(&a.props), &t.props)
         .or_else(|| track_fmt.then(|| preserve_base_fmt(&a.props, &t.props, strip_table_props, |p| &p.fmt_change)).flatten());
     for (ra, rb) in a.rows.iter().zip(&mut t.rows) {
+        // The table properties a row overrides have a change of their own, as in a file. None are empty ones.
+        let overrides = |r: &wordcraft_doc::props::RowProps| r.exceptions.as_deref().map(strip_table_props).unwrap_or_default();
+        let (old, new) = (overrides(&ra.props), overrides(&rb.props));
         rb.props = strip_row_props(&rb.props);
-        rb.props.fmt_change = record_prop_change(doc, ctx, strip_row_props(&ra.props), &rb.props)
-            .or_else(|| track_fmt.then(|| preserve_base_fmt(&ra.props, &rb.props, strip_row_props, |p| &p.fmt_change)).flatten());
-        if track_fmt
+        if let Some(ch) = record_prop_change(doc, ctx, old, &new) {
+            rb.props.exceptions.get_or_insert_default().fmt_change = Some(ch);
+        } else if track_fmt
             && let (Some(ea), Some(eb)) = (ra.props.exceptions.as_deref(), rb.props.exceptions.as_deref_mut())
             && let Some(ch) = preserve_base_fmt(ea, eb, strip_table_props, |p| &p.fmt_change)
         {
             eb.fmt_change = Some(ch);
         }
+        rb.props.fmt_change = record_prop_change(doc, ctx, own_row_props(&ra.props), &own_row_props(&rb.props))
+            .or_else(|| track_fmt.then(|| preserve_base_fmt(&ra.props, &rb.props, own_row_props, |p| &p.fmt_change)).flatten());
         for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
             cb.props.fmt_change = None;
             cb.props.merge_change = None;

@@ -61,7 +61,7 @@ fn remove_number(s: &mut Session, f: &Pos, n: NumRef) -> CmdResult {
 /// ordinary character, not an object, field or anchor marker or a page or column break. With Track
 /// Changes on it carries too, as in Word: the character stays, marked deleted (or goes, when this
 /// author inserted it), and the caret sits before it. Cleaned up the way the caret's own
-/// formatting is: no hyperlink, symbol font, note-number style or revision marks, so typed text
+/// formatting is: no hyperlink, symbol font, note-number style, float clearing or revision marks, so typed text
 /// gets its own insertion mark and never the deletion.
 fn deleted_char_props(s: &Session, a: &Pos, f: &Pos) -> Option<wordcraft_doc::props::CharProps> {
     let p = s.doc.para_at(f)?;
@@ -76,6 +76,7 @@ fn deleted_char_props(s: &Session, a: &Pos, f: &Pos) -> Option<wordcraft_doc::pr
     props.ins = None;
     props.del = None;
     props.fmt_change = None;
+    props.break_clear = None;
     Some(props)
 }
 

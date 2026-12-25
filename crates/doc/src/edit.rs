@@ -707,7 +707,7 @@ fn object_cost(o: &InlineObject) -> usize {
                 children.len().saturating_mul(std::mem::size_of::<crate::para::GroupChild>()).saturating_add(float(f))
             }
             InlineObject::Field { instr, result, form, .. } => instr.len().saturating_add(result.len()).saturating_add(form.len()),
-            InlineObject::FieldStart { instr, .. } => instr.len(),
+            InlineObject::FieldStart { instr, form, .. } => instr.len().saturating_add(form.len()),
             InlineObject::ControlStart { control } => std::mem::size_of::<crate::control::ContentControl>().saturating_add(serialized_len(control)),
             InlineObject::NoteRef { custom, .. } => custom.len(),
             InlineObject::BookmarkStart { name } | InlineObject::BookmarkEnd { name } => name.len(),
@@ -901,13 +901,12 @@ impl Relink<'_> {
             match b {
                 Block::Para(p) => self.para(p),
                 Block::Table(t) => {
-                    self.style(&mut t.props.style);
-                    self.shift_change(&mut t.props.fmt_change);
-                    if let Some(c) = t.props.fmt_change.as_mut() {
-                        self.style(&mut c.old.style);
-                    }
+                    self.table_props(&mut t.props);
                     for row in t.rows.iter_mut() {
                         self.shift_change(&mut row.props.fmt_change);
+                        if let Some(ex) = row.props.exceptions.as_deref_mut() {
+                            self.table_props(ex);
+                        }
                         for cell in row.cells.iter_mut() {
                             self.shift_cell_changes(&mut cell.props);
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
@@ -921,6 +920,15 @@ impl Relink<'_> {
     fn style(&self, id: &mut Option<String>) {
         if let Some(new) = id.as_ref().and_then(|i| self.styles.get(i)) {
             *id = Some(new.clone());
+        }
+    }
+
+    /// A table's properties, or the ones a row has of its own.
+    fn table_props(&self, t: &mut crate::props::TableProps) {
+        self.style(&mut t.style);
+        self.shift_change(&mut t.fmt_change);
+        if let Some(c) = t.fmt_change.as_mut() {
+            self.style(&mut c.old.style);
         }
     }
 

@@ -446,8 +446,8 @@ mod tests {
     #[test]
     fn every_shown_character_and_paragraph_property_has_a_label() {
         use wordcraft_doc::{CharProps, ParaProps};
-        // Tracked-change bookkeeping, never listed as a property.
-        let never_shown = ["ins", "del", "fmtChange", "numChange"];
+        // Tracked-change bookkeeping and a line break's float clearing, never listed as a property.
+        let never_shown = ["ins", "del", "fmtChange", "numChange", "breakClear"];
         let chr = serialized_field_names::<CharProps>();
         let para = serialized_field_names::<ParaProps>();
         assert!(!chr.is_empty() && !para.is_empty());

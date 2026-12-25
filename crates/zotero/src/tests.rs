@@ -727,3 +727,29 @@ fn note_style_bibliography_populates_after_switching_citations_to_footnotes() {
     assert_eq!(f[0], json!([cite, bib_id]));
     assert_eq!(f[2], json!([1, 0]));
 }
+
+/// A citation or text Zotero inserts right after a line break that clears floats doesn't take the
+/// break's clear, so its own line breaks don't jump below a float.
+#[test]
+fn inserts_after_a_clearing_break_do_not_take_its_clear() {
+    use wordcraft_doc::props::BreakClear;
+    let inserted: [fn(&mut Z); 2] = [
+        |z| {
+            z.cite(0, r"{\rtf (Doe,\line 2020)}");
+        },
+        |z| {
+            z.ok("Document_insertText", json!([1, "<p>one<br>two</p>"]));
+        },
+    ];
+    for insert in inserted {
+        let mut z = Z::new("Hello", 5);
+        let clear = wordcraft_doc::CharProps { break_clear: Some(BreakClear::All), ..Default::default() };
+        z.s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_text(5, "\n", &clear).unwrap();
+        z.s.sel = Selection::caret(Pos::body(0, 6));
+        z.begin();
+        insert(&mut z);
+        let p = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        let clears: Vec<_> = p.text.char_indices().filter_map(|(i, _)| p.props_of_char(i).break_clear.map(|c| (i, c))).collect();
+        assert_eq!(clears, [(5, BreakClear::All)], "{:?}", p.text);
+    }
+}

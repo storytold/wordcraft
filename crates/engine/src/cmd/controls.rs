@@ -192,9 +192,10 @@ fn placeholder_props(s: &mut Session, base: &CharProps) -> CharProps {
     CharProps { style: Some(placeholder_style_id(&s.doc)), link: None, ..base.clone() }
 }
 
-/// `base` without the placeholder style (for real content), whatever its localized id.
+/// `base` without the placeholder style (for real content), whatever its localized id, and without
+/// the float clearing of a break it may be from.
 fn content_props(doc: &wordcraft_doc::Document, base: &CharProps) -> CharProps {
-    let mut p = base.clone();
+    let mut p = CharProps { break_clear: None, ..base.clone() };
     if p.style.as_deref().is_some_and(|id| id == PLACEHOLDER_STYLE || id == placeholder_style_id(doc)) {
         p.style = None;
     }

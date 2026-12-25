@@ -2200,7 +2200,9 @@ fn compare_deletion_prepass_matches_accept_all_for_sections_headers_footers_hype
     let hdr_id = doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(hdr_para)]);
 
     let mut ftr_para = Paragraph::new();
-    ftr_para.insert_object(0, InlineObject::FieldStart { instr: "PAGE".into(), locked: false, dirty: false }, &CharProps::default()).unwrap();
+    ftr_para
+        .insert_object(0, InlineObject::FieldStart { instr: "PAGE".into(), locked: false, dirty: false, form: String::new() }, &CharProps::default())
+        .unwrap();
     let at = ftr_para.len();
     ftr_para.insert_text(at, "old ", &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
     let at = ftr_para.len();

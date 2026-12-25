@@ -383,7 +383,10 @@ fn toc_complex_field_spanning_paragraphs() {
     let p = paras(&d);
     assert_eq!(p.len(), 5);
     assert_eq!(p[0].text, "\u{FFFC}Intro\t\u{FFFC}");
-    assert_eq!(p[0].objects[0], InlineObject::FieldStart { instr: r#"TOC \o "1-3" \h \z \u"#.into(), locked: false, dirty: false });
+    assert_eq!(
+        p[0].objects[0],
+        InlineObject::FieldStart { instr: r#"TOC \o "1-3" \h \z \u"#.into(), locked: false, dirty: false, form: String::new() }
+    );
     assert_eq!(
         p[0].objects[1],
         InlineObject::Field {
@@ -2700,7 +2703,10 @@ fn includepicture_keeps_its_embedded_picture() {
             let p = paras(d);
             let objs = &p[0].objects;
             assert_eq!(objs.len(), 3, "{objs:?}");
-            assert_eq!(objs[0], InlineObject::FieldStart { instr: "INCLUDEPICTURE \"picture.png\"".into(), locked, dirty: false });
+            assert_eq!(
+                objs[0],
+                InlineObject::FieldStart { instr: "INCLUDEPICTURE \"picture.png\"".into(), locked, dirty: false, form: String::new() }
+            );
             let InlineObject::Image { media, .. } = &objs[1] else { panic!("{objs:?}") };
             assert_eq!(d.media.get(media).unwrap().as_slice(), png);
             assert_eq!(objs[2], InlineObject::FieldEnd);
@@ -4165,6 +4171,21 @@ fn do_not_expand_shift_return_is_read_and_kept() {
     assert_eq!(settings("<w:doNotExpandShiftReturn/>"), (true, true));
     assert_eq!(settings(r#"<w:doNotExpandShiftReturn w:val="0"/>"#), (false, false));
     assert_eq!(settings(""), (false, false));
+}
+
+/// `w:adjustLineHeightInTable` in the settings' `w:compat` stays in the file beside the switches kept raw.
+#[test]
+fn adjust_line_height_in_table_is_kept() {
+    let s = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}><w:compat><w:spaceForUL/><w:adjustLineHeightInTable/><w:useFELayout/></w:compat></w:settings>"#
+    );
+    let rels = [("rId9", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings", "settings.xml")];
+    let d = wordcraft_docx::read(&docx("<w:p/>", &rels, &[("word/settings.xml", &s)])).unwrap();
+    let saved = unzip(&wordcraft_docx::write(&d).unwrap());
+    let xml = String::from_utf8_lossy(&saved["word/settings.xml"]);
+    for switch in ["spaceForUL", "adjustLineHeightInTable", "useFELayout"] {
+        assert!(xml.contains(&format!("<w:{switch}/>")), "{switch}: {xml}");
+    }
 }
 
 /// A right triangle (`rtTriangle`) has its right angle at the bottom left: a cover page's white
