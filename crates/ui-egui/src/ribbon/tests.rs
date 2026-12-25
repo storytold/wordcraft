@@ -2570,6 +2570,68 @@ fn chart_title_menu_edits_the_title_text() {
     assert_eq!(title(&h).as_deref(), Some("Regions"));
 }
 
+/// #11920: Edit Chart Title belongs to the chart and the title it opened on. With the selection moved to another
+/// chart while it is open, OK is refused and neither chart changes; OK on the field as it opened changes nothing,
+/// whatever the title has become since and however a file spelled it.
+#[test]
+fn chart_title_dialog_keeps_to_the_chart_and_title_it_opened_on() {
+    let title = |h: &Harness| wordcraft_engine::cmd::chart::selected_chart(&h.state().session).and_then(|c| c.title.clone());
+    let is_open = |h: &Harness| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("chartTitle"));
+    let open = |h: &mut Harness| {
+        click_button(h, "Chart Title");
+        click_row(h, "Edit Title…");
+        assert!(is_open(h), "Edit Chart Title is open");
+    };
+    let press = |h: &mut Harness, key: egui::Key| {
+        h.key_press(key);
+        crate::test_harness::frames(h, 3);
+    };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Anchor")), crate::Services::default());
+    app.run("insert.chart", json!({"type": "pie", "title": "First"})).unwrap();
+    let first = app.session.sel.clone();
+    app.session.sel.anchor = first.focus.clone();
+    app.run("insert.chart", json!({"type": "pie", "title": "Second"})).unwrap();
+    let second = app.session.sel.clone();
+    app.session.sel = first.clone();
+    let mut h = tab_harness(app, "Chart Design");
+    let undo = h.state().session.undo_depth();
+
+    // The selection moves to the second chart, as a control client's request moves it, before OK.
+    open(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("Typed".into()));
+    h.step();
+    h.state_mut().session.sel = second.clone();
+    press(&mut h, egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Second"), "the other chart keeps its title");
+    assert!(is_open(&h), "the refused OK leaves the dialog open");
+    h.state_mut().session.sel = first.clone();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("First"), undo), "nothing was edited");
+    press(&mut h, egui::Key::Escape);
+    assert!(!is_open(&h), "Escape closes the dialog");
+
+    // The title changes under the open dialog: OK on the untouched field does not put the old one back.
+    open(&mut h);
+    h.state_mut().run("chart.title", json!({"text": "Agent"})).unwrap();
+    let undo = h.state().session.undo_depth();
+    press(&mut h, egui::Key::Enter);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("Agent"), undo));
+
+    // A native file may spell a title with spaces at its ends: OK on it as shown leaves it and the undo stack alone.
+    let file = serde_json::to_string(&h.state().session.doc).unwrap().replace("\"Agent\"", "\" Agent \"");
+    let mut app = WordApp::new(Session::new(wordcraft_engine::io::open_bytes("charts.json", file.as_bytes()).unwrap()), crate::Services::default());
+    app.session.sel = first;
+    let mut h = tab_harness(app, "Chart Design");
+    let before = (title(&h), h.state().session.undo_depth());
+    open(&mut h);
+    press(&mut h, egui::Key::Enter);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!((title(&h), h.state().session.undo_depth()), before);
+}
+
 #[test]
 fn chart_and_smart_art_ribbons_show_drawn_size_and_commit_one_side() {
     use wordcraft_doc::para::Wrap;
