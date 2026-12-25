@@ -1340,7 +1340,7 @@ fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
     typed(&mut a);
     a.session.path = Some("draft.docx".into());
     let core = a.session.doc.core.clone();
-    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png"] {
+    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png", "jxl"] {
         a.export_dialog(ext);
         let request = files.requests().pop().expect("the browser received an export");
         let name = request.file_name.as_deref().unwrap();
@@ -1351,6 +1351,7 @@ fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
         match ext {
             "pdf" => assert!(bytes.starts_with(b"%PDF-")),
             "png" => assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+            "jxl" => assert!(bytes.starts_with(b"\xff\x0a")),
             _ => {
                 let back = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
                 assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");

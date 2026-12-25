@@ -50,6 +50,7 @@ fn format_name(ext: &str) -> String {
         "fodt" => "Flat OpenDocument Text".into(),
         "tex" => "LaTeX".into(),
         "png" => "PNG Image".into(),
+        "jxl" => "JPEG XL Image".into(),
         "json" => "JSON".into(),
         "xml" => "XML".into(),
         other => other.to_ascii_uppercase(),

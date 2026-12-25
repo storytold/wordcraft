@@ -92,6 +92,13 @@ impl Rendered {
             }
         }
     }
+    /// Lossless JPEG XL bytes with the pixels of [`Rendered::to_png`], or why there are none.
+    pub fn to_jxl(&self) -> Result<Vec<u8>, String> {
+        if !self.encodable() {
+            return Err(format!("JPEG XL encode: {} bytes for {}×{} pixels", self.pixels.len(), self.width, self.height));
+        }
+        wordcraft_geom::picture::encode_jxl(self.to_straight(), self.width, self.height)
+    }
     /// JPEG bytes on white (empty on failure, logged).
     pub fn to_jpeg(&self, quality: u8) -> Vec<u8> {
         if !self.encodable() {

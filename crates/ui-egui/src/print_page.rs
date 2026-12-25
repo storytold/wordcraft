@@ -452,6 +452,7 @@ pub(crate) const EXPORT_FORMATS: &[(&str, &str)] = &[
     ("LaTeX (*.tex)", "tex"),
     ("Plain text (*.txt)", "txt"),
     ("Page image (*.png)", "png"),
+    ("Page image, JPEG XL (*.jxl)", "jxl"),
 ];
 
 /// The file extension an export format writes.

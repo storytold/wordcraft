@@ -242,8 +242,7 @@ pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions, inspect: impl FnO
     Ok(bytes)
 }
 
-/// Is `path` a PDF or PNG output (the only outputs a strict export applies to)?
+/// Is `path` a PDF or page image output (the only outputs a strict export applies to)?
 pub(crate) fn is_strict_output(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".pdf") || lower.ends_with(".png")
+    path.to_ascii_lowercase().ends_with(".pdf") || crate::io::is_page_image(path)
 }

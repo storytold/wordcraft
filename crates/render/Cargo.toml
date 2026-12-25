@@ -3,7 +3,7 @@ name = "wordcraft-render"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "WordCraft rasteriser: pages and thumbnails from the layout display list (vello_cpu), PNG/JPEG export"
+description = "WordCraft rasteriser: pages and thumbnails from the layout display list (vello_cpu), PNG/JPEG/JPEG XL export"
 
 [lints]
 workspace = true

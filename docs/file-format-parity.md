@@ -106,7 +106,7 @@ Weights are the share of a Word user's file traffic (estimate). Read/write: ✅ 
 | `.md` Markdown | — | (no) | ✅ | ✅ | — | — | `crates/formats/src/tests.rs` | Beyond Word |
 | `.tex` LaTeX | — | — | ✅ | ✅ | — | — | `crates/formats/src/tests.rs` | Beyond Word (#11), incl. math |
 | Pictures for Insert › Picture, drag-and-drop and paste | — | R | ✅ | — | — | — | `insert_picture_takes_a_windows_metafile` (engine), `paste_picture.rs`, `file_dialogs::picture_dispatch_tests` | PNG, JPEG, GIF, WebP, BMP, TIFF (`.tif`, `.tiff`, supported compression only), and Windows Metafile `.wmf` / Enhanced Metafile `.emf`, EMF+ records included (#6636), at their own frame size (#802), drawn with craft-libs' `craft-metafile`. Native, fallback and web picture choosers, platform file intake and pasted picture paths recognize both TIFF extensions (#6704). Not yet: SVG, ICO, HEIC |
-| `.png` page images | — | (Save as picture, Mac) | — | ✅ | — | — | `io_ext.rs` | |
+| `.png` and `.jxl` page images | — | (Save as picture, Mac) | — | ✅ | — | — | `io_ext.rs` | |
 | `.json` document model | — | — | ✅ | ✅ | — | — | engine tests | For agents. A table cell's span is any number in the file; Insert Column and Merge Cells count it as at most 63 columns, as the `.docx` reader does (#3637) |
 
 ## DOCX in depth

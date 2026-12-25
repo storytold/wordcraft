@@ -95,6 +95,8 @@ fn strict_passes_and_writes_when_nothing_is_missing() {
         ("file.save", "b.pdf", &b"%PDF-"[..]),
         ("file.exportPng", "a.png", &b"\x89PNG"[..]),
         ("file.save", "b.png", &b"\x89PNG"[..]),
+        ("file.exportPng", "a.jxl", &b"\xff\x0a"[..]),
+        ("file.save", "b.jxl", &b"\xff\x0a"[..]),
     ] {
         let path = d.join(file);
         s.run(cmd, &json!({"path": path, "strict": true})).unwrap();
@@ -115,7 +117,7 @@ fn strict_passes_a_document_the_same_pdf_as_without_it() {
 }
 
 #[test]
-fn strict_is_for_pdf_and_png_outputs_only() {
+fn strict_is_for_pdf_and_page_image_outputs_only() {
     let d = dir("other");
     let mut s = Session::new(Document::from_text("Hello"));
     for file in ["a.docx", "a.txt", "a.odt", "a.html"] {
@@ -188,7 +190,9 @@ fn an_undecodable_page_background_picture_is_refused_for_pdf_and_png() {
     assert!(msg.contains("bg.bin (background)"), "{msg}");
     refused(s.run("file.exportPng", &json!({"path": d.join("a.png"), "strict": true})));
     refused(s.run("file.save", &json!({"path": d.join("b.png"), "strict": true})));
-    assert!(!d.join("a.pdf").exists() && !d.join("a.png").exists() && !d.join("b.png").exists());
+    refused(s.run("file.exportPng", &json!({"path": d.join("a.jxl"), "strict": true})));
+    refused(s.run("file.save", &json!({"path": d.join("b.jxl"), "strict": true})));
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing is written");
     std::fs::remove_dir_all(d).unwrap();
 }
 

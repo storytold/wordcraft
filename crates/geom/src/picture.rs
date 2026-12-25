@@ -177,6 +177,16 @@ pub fn encode_format(img: &DynamicImage, format: ImageFormat) -> Result<Vec<u8>,
     codec_encode(&codec_img, codec_fmt, &EncodeOptions::default()).map_err(|e| e.to_string())
 }
 
+/// Encode straight-alpha RGBA8 pixels as lossless JPEG XL via `craft-image-codecs`, whose encoder
+/// needs at least 2 pixels each way.
+pub fn encode_jxl(rgba: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width < 2 || height < 2 {
+        return Err(format!("a JPEG XL image needs at least 2 × 2 pixels, and this one is {width} × {height}"));
+    }
+    let codec_img = CodecImage::from_u8(width, height, ChannelLayout::Rgba, rgba).map_err(|e| e.to_string())?;
+    codec_encode(&codec_img, CodecFormat::Jxl, &EncodeOptions::default()).map_err(|e| e.to_string())
+}
+
 /// Decode a raster image from memory using `craft-image-codecs` with default limits, which also bound a CMYK JPEG's conversion to RGBA.
 pub fn decode_memory(bytes: &[u8]) -> Result<DynamicImage, Refusal> {
     let codec_fmt = detect(bytes).ok_or(Refusal::NotAPicture)?;
