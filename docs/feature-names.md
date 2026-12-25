@@ -22,3 +22,7 @@ and its command locations. It does not ban public Rust types, command IDs, docum
 content or the external-format parity catalog. The companion catalog regression
 checks all renamed translations and pins the 17 shared GridCraft language/script
 variants. Missing translations continue to fall back to English.
+
+## Style markers
+
+**Style Markers** and **Direct Formatting Markers** (Styles pane) are our own descriptive names for marks on the page that show which style text has and what was formatted by hand. They replace the wording Word for Mac uses for its equivalent options (2026-12-25). The trademark registers in the naming standard were not searched.

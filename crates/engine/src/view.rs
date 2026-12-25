@@ -29,6 +29,12 @@ pub struct ViewState {
     /// Style Inspector pane (Home › Styles).
     #[serde(default)]
     pub style_inspector: bool,
+    /// Home › Styles › Style Markers: each paragraph's style beside it, character styles outlined (on screen only).
+    #[serde(default)]
+    pub style_markers: bool,
+    /// Home › Styles › Direct Formatting Markers: outlines formatting applied over the styles (on screen only).
+    #[serde(default)]
+    pub direct_markers: bool,
     pub comments_pane: bool,
     /// The Clipboard pane (Home › Clipboard): items collected by Copy and Cut.
     #[serde(default)]
@@ -188,6 +194,8 @@ impl Default for ViewState {
             styles_pane: false,
             styles_pane_dock: StylesPaneDock::Right,
             style_inspector: false,
+            style_markers: false,
+            direct_markers: false,
             comments_pane: false,
             clipboard_pane: false,
             smart_art_pane: false,

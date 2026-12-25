@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use craft::behavior::{IconId, Selection, SelectionChange, keyed};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props, SelectMode, Show, ShowCollection, ShowContainer, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
@@ -97,6 +98,16 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
         let _ = app.run("styles.inspector", json!({}));
     }
+    let view = &app.session.view;
+    for (label, id, on) in
+        [("Style Markers", "styles.markers", view.style_markers), ("Direct Formatting Markers", "styles.directMarkers", view.direct_markers)]
+    {
+        if let Some(&value) = Checkbox::new(Bind::given(on)).label(tl!(label).to_owned()).show(ui).events.committed() {
+            let _ = app.run(id, json!({"value": value}));
+        }
+    }
+    // While the markers show, the list is their key: each style with its number.
+    let numbers = app.session.view.style_markers.then(|| wordcraft_engine::cmd::style_markers::numbers(&app.session.doc.styles));
     let mut list: Vec<(String, String, bool, bool)> = app
         .session
         .doc
@@ -120,9 +131,11 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &source, &mut |key, _| {
-            let (_, name, is_char, _) = &list[*key];
+            let (id, name, is_char, _) = &list[*key];
             // The marker tells a character style from a paragraph style.
-            ListRow::new(name.clone()).trailing(if *is_char { "a" } else { "¶" })
+            let kind = if *is_char { "a" } else { "¶" };
+            let number = numbers.as_ref().and_then(|n| n.get(id.as_str()));
+            ListRow::new(name.clone()).trailing(number.map_or_else(|| kind.to_owned(), |n| format!("{n} {kind}")))
         });
     let mut asked = None;
     let mut picked_style = None;

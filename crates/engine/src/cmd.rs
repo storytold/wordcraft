@@ -42,6 +42,7 @@ pub mod review;
 pub mod shape_fill;
 pub mod smart_art;
 pub mod speech;
+pub mod style_markers;
 pub mod table;
 pub mod table_draw;
 pub mod table_formula;
@@ -75,6 +76,7 @@ pub fn registry() -> Registry {
     v.extend(para::specs());
     v.extend(lists::specs());
     v.extend(inspector::specs());
+    v.extend(style_markers::specs());
     v.extend(view::specs());
     v.extend(md_source::specs());
     v.extend(outline::specs());

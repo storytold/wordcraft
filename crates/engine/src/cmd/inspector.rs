@@ -4,6 +4,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use wordcraft_doc::StyleSheet;
 use wordcraft_doc::props::{CharProps, ParaProps};
 
 use super::sel_result;
@@ -77,26 +78,38 @@ fn style_name(s: &Session, id: &str) -> String {
     s.doc.styles.get(id).map(|st| st.name.clone()).unwrap_or_else(|| id.to_string())
 }
 
+/// The paragraph formatting that departs from the paragraph's style: `[{"prop", "value"}]`.
+pub fn direct_para(styles: &StyleSheet, pp: &ParaProps) -> Vec<Value> {
+    let pstyle = pp.style.clone().unwrap_or_else(|| "Normal".into());
+    let base = ParaProps { style: Some(pstyle.clone()), ..Default::default() };
+    let base = serde_json::to_value(styles.resolve_para(&base)).unwrap_or(Value::Null);
+    differences(pp, &PARA_SKIP, &base, &|mut one: ParaProps| {
+        one.style = Some(pstyle.clone());
+        serde_json::to_value(styles.resolve_para(&one)).unwrap_or(Value::Null)
+    })
+}
+
+/// The character formatting that departs from the styles of a run in a paragraph of style
+/// `pstyle`: `[{"prop", "value"}]`.
+pub fn direct_chars(styles: &StyleSheet, pstyle: &str, cp: &CharProps) -> Vec<Value> {
+    let cstyle = cp.style.clone();
+    let base = CharProps { style: cstyle.clone(), ..Default::default() };
+    let base = serde_json::to_value(styles.resolve_char(Some(pstyle), &base)).unwrap_or(Value::Null);
+    differences(cp, &CHAR_SKIP, &base, &|mut one: CharProps| {
+        one.style = cstyle.clone();
+        serde_json::to_value(styles.resolve_char(Some(pstyle), &one)).unwrap_or(Value::Null)
+    })
+}
+
 /// What the Style Inspector shows, as JSON.
 pub fn inspect(s: &Session) -> Value {
     let pp = para_props(s);
     let pstyle = pp.style.clone().unwrap_or_else(|| "Normal".into());
-    let styles = &s.doc.styles;
-    let para_base = ParaProps { style: Some(pstyle.clone()), ..Default::default() };
-    let pbase = serde_json::to_value(styles.resolve_para(&para_base)).unwrap_or(Value::Null);
-    let pdiff = differences(&pp, &PARA_SKIP, &pbase, &|mut one: ParaProps| {
-        one.style = Some(pstyle.clone());
-        serde_json::to_value(styles.resolve_para(&one)).unwrap_or(Value::Null)
-    });
+    let pdiff = direct_para(&s.doc.styles, &pp);
 
     let cp = char_props(s);
     let cstyle = cp.style.clone();
-    let char_base = CharProps { style: cstyle.clone(), ..Default::default() };
-    let cbase = serde_json::to_value(styles.resolve_char(Some(&pstyle), &char_base)).unwrap_or(Value::Null);
-    let cdiff = differences(&cp, &CHAR_SKIP, &cbase, &|mut one: CharProps| {
-        one.style = cstyle.clone();
-        serde_json::to_value(styles.resolve_char(Some(&pstyle), &one)).unwrap_or(Value::Null)
-    });
+    let cdiff = direct_chars(&s.doc.styles, &pstyle, &cp);
 
     json!({
         "paragraph": {
