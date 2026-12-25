@@ -40,7 +40,7 @@ use std::sync::{
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
-    hash::BuildHasher,
+    hash::{BuildHasher, Hash, Hasher},
 };
 
 use quick_xml::{
@@ -54,6 +54,7 @@ use crate::xml::{
 };
 use crate::{
     Limits, NS_MC,
+    mce_payload::LocalPayload,
     xml::{AttrResolveSite, AttrValue, AttributeNamespace, ResolvedUri, XmlReader, attr_value},
 };
 
@@ -203,6 +204,7 @@ pub(crate) struct PcPhaseCounters {
     pub(crate) wildcard_hits: usize,
     pub(crate) wildcard_inserts: usize,
     pub(crate) wildcard_removes: usize,
+    pub(crate) wildcard_table_eqs: usize,
     pub(crate) local_byte_hashes: usize,
     pub(crate) local_byte_hash_bytes: usize,
     pub(crate) long_local_byte_hash_calls: usize,
@@ -211,6 +213,7 @@ pub(crate) struct PcPhaseCounters {
     pub(crate) local_index_hits: usize,
     pub(crate) local_index_updates: usize,
     pub(crate) local_index_removes: usize,
+    pub(crate) local_index_table_eqs: usize,
     pub(crate) local_index_key_eqs: usize,
     pub(crate) log_entries_visited: usize,
     pub(crate) local_eq_calls: usize,
@@ -230,6 +233,7 @@ impl PcPhaseCounters {
             wildcard_hits: 0,
             wildcard_inserts: 0,
             wildcard_removes: 0,
+            wildcard_table_eqs: 0,
             local_byte_hashes: 0,
             local_byte_hash_bytes: 0,
             long_local_byte_hash_calls: 0,
@@ -238,6 +242,7 @@ impl PcPhaseCounters {
             local_index_hits: 0,
             local_index_updates: 0,
             local_index_removes: 0,
+            local_index_table_eqs: 0,
             local_index_key_eqs: 0,
             log_entries_visited: 0,
             local_eq_calls: 0,
@@ -263,6 +268,7 @@ pub(crate) struct ScopeMatchWork {
     pub(crate) pc_install: PcPhaseCounters,
     pub(crate) pc_match: PcPhaseCounters,
     pub(crate) pc_restore: PcPhaseCounters,
+    pub(crate) unphased_table_eqs: usize,
 }
 
 /// Exhaustive retention snapshot separating live byte payload from container metadata
@@ -621,37 +627,214 @@ struct Frame {
     scope: ScopeSnapshot,
 }
 
-/// Fixed-size index key `(uri_id, byte_len, keyed_hash)` for local `mc:ProcessContent` rules.
-/// Map growth, rebuild-after-deletion, and undo hash and move only this 24-byte scalar tuple.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct LocalRuleKey(u64, usize, u64);
+#[cfg(test)]
+const PC_PHASE_INSTALL: usize = 0;
+#[cfg(test)]
+const PC_PHASE_MATCH: usize = 1;
+#[cfg(test)]
+const PC_PHASE_RESTORE: usize = 2;
+#[cfg(test)]
+const PC_PHASE_NONE: usize = 3;
+#[cfg(test)]
+const PC_PHASE_FAULT_INJECT: usize = 4;
 
-/// Owned local-name bytes for a `mc:ProcessContent` rule, kept private behind metered
-/// length-gated comparison so every byte read during lookup is counted in tests.
-struct LocalPayload(Box<[u8]>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PcPhase {
+    Install,
+    Match,
+    Restore,
+}
 
-impl LocalPayload {
-    fn new(bytes: &[u8]) -> Self {
-        Self(Box::from(bytes))
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn eq_bytes(&self, other: &[u8], #[cfg(test)] phase: &mut PcPhaseCounters) -> bool {
-        if self.0.len() != other.len() {
-            return false;
+#[cfg(test)]
+impl PcPhase {
+    const fn slot(self) -> usize {
+        match self {
+            Self::Install => PC_PHASE_INSTALL,
+            Self::Match => PC_PHASE_MATCH,
+            Self::Restore => PC_PHASE_RESTORE,
         }
-        #[cfg(test)]
-        {
-            phase.local_eq_calls += 1;
-            phase.local_eq_bytes += other.len();
-            if other.len() >= LONG_KEY_HASH_THRESHOLD {
-                phase.long_local_eq_bytes += other.len();
+    }
+}
+
+/// Per-projector `HashMap`/`HashSet` `PartialEq` work counters routed by active [`PcPhase`].
+#[cfg(test)]
+struct PcTableEqState {
+    active_phase: AtomicUsize,
+    install_wildcard_eqs: AtomicUsize,
+    match_wildcard_eqs: AtomicUsize,
+    restore_wildcard_eqs: AtomicUsize,
+    install_local_index_eqs: AtomicUsize,
+    match_local_index_eqs: AtomicUsize,
+    restore_local_index_eqs: AtomicUsize,
+    unphased_eqs: AtomicUsize,
+}
+
+#[cfg(test)]
+struct PcPhaseGuard {
+    state: Arc<PcTableEqState>,
+    prev_phase: usize,
+}
+
+#[cfg(test)]
+impl Drop for PcPhaseGuard {
+    fn drop(&mut self) {
+        self.state.active_phase.store(self.prev_phase, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl PcTableEqState {
+    fn new() -> Self {
+        Self {
+            active_phase: AtomicUsize::new(PC_PHASE_NONE),
+            install_wildcard_eqs: AtomicUsize::new(0),
+            match_wildcard_eqs: AtomicUsize::new(0),
+            restore_wildcard_eqs: AtomicUsize::new(0),
+            install_local_index_eqs: AtomicUsize::new(0),
+            match_local_index_eqs: AtomicUsize::new(0),
+            restore_local_index_eqs: AtomicUsize::new(0),
+            unphased_eqs: AtomicUsize::new(0),
+        }
+    }
+
+    fn enter(state: &Arc<Self>, phase: PcPhase) -> PcPhaseGuard {
+        let prev_phase = state.active_phase.swap(phase.slot(), Ordering::Relaxed);
+        PcPhaseGuard { state: Arc::clone(state), prev_phase }
+    }
+
+    fn enter_fault_injection(state: &Arc<Self>) -> PcPhaseGuard {
+        let prev_phase = state.active_phase.swap(PC_PHASE_FAULT_INJECT, Ordering::Relaxed);
+        PcPhaseGuard { state: Arc::clone(state), prev_phase }
+    }
+
+    fn record_wildcard_eq(&self) {
+        match self.active_phase.load(Ordering::Relaxed) {
+            PC_PHASE_INSTALL => {
+                self.install_wildcard_eqs.fetch_add(1, Ordering::Relaxed);
+            }
+            PC_PHASE_MATCH => {
+                self.match_wildcard_eqs.fetch_add(1, Ordering::Relaxed);
+            }
+            PC_PHASE_RESTORE => {
+                self.restore_wildcard_eqs.fetch_add(1, Ordering::Relaxed);
+            }
+            PC_PHASE_FAULT_INJECT => {}
+            _ => {
+                self.unphased_eqs.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.0.as_ref() == other
+    }
+
+    fn record_local_index_eq(&self) {
+        match self.active_phase.load(Ordering::Relaxed) {
+            PC_PHASE_INSTALL => {
+                self.install_local_index_eqs.fetch_add(1, Ordering::Relaxed);
+            }
+            PC_PHASE_MATCH => {
+                self.match_local_index_eqs.fetch_add(1, Ordering::Relaxed);
+            }
+            PC_PHASE_RESTORE => {
+                self.restore_local_index_eqs.fetch_add(1, Ordering::Relaxed);
+            }
+            PC_PHASE_FAULT_INJECT => {}
+            _ => {
+                self.unphased_eqs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn apply_to_phases(&self, install: &mut PcPhaseCounters, match_work: &mut PcPhaseCounters, restore: &mut PcPhaseCounters) {
+        install.wildcard_table_eqs = self.install_wildcard_eqs.load(Ordering::Relaxed);
+        match_work.wildcard_table_eqs = self.match_wildcard_eqs.load(Ordering::Relaxed);
+        restore.wildcard_table_eqs = self.restore_wildcard_eqs.load(Ordering::Relaxed);
+        install.local_index_table_eqs = self.install_local_index_eqs.load(Ordering::Relaxed);
+        match_work.local_index_table_eqs = self.match_local_index_eqs.load(Ordering::Relaxed);
+        restore.local_index_table_eqs = self.restore_local_index_eqs.load(Ordering::Relaxed);
+    }
+
+    fn unphased_eqs(&self) -> usize {
+        self.unphased_eqs.load(Ordering::Relaxed)
+    }
+}
+
+/// Fixed-size index key `(uri_id, byte_len, keyed_hash)` for local `mc:ProcessContent` rules.
+/// Map growth, rebuild-after-deletion, and undo hash and move only this 24-byte scalar tuple
+/// (in tests, a shared handle meters actual `HashMap` `PartialEq` calls by active [`PcPhase`]).
+#[derive(Clone)]
+struct LocalRuleKey {
+    uri_id: u64,
+    byte_len: usize,
+    keyed_hash: u64,
+    #[cfg(test)]
+    table_eq: Arc<PcTableEqState>,
+}
+
+impl LocalRuleKey {
+    fn new(uri_id: u64, byte_len: usize, keyed_hash: u64, #[cfg(test)] table_eq: &Arc<PcTableEqState>) -> Self {
+        Self {
+            uri_id,
+            byte_len,
+            keyed_hash,
+            #[cfg(test)]
+            table_eq: Arc::clone(table_eq),
+        }
+    }
+
+    fn same_key(&self, other: &Self) -> bool {
+        self.uri_id == other.uri_id && self.byte_len == other.byte_len && self.keyed_hash == other.keyed_hash
+    }
+}
+
+impl PartialEq for LocalRuleKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        self.table_eq.record_local_index_eq();
+        self.same_key(other)
+    }
+}
+
+impl Eq for LocalRuleKey {}
+
+impl Hash for LocalRuleKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.uri_id.hash(state);
+        self.byte_len.hash(state);
+        self.keyed_hash.hash(state);
+    }
+}
+
+/// URI-ID key for `process_content_wildcards`, metering actual `HashSet` `PartialEq`
+/// comparisons per [`PcPhase`] in tests while compiling to a bare `u64` outside tests.
+#[derive(Clone)]
+struct WildcardRuleKey {
+    uri_id: u64,
+    #[cfg(test)]
+    table_eq: Arc<PcTableEqState>,
+}
+
+impl WildcardRuleKey {
+    fn new(uri_id: u64, #[cfg(test)] table_eq: &Arc<PcTableEqState>) -> Self {
+        Self {
+            uri_id,
+            #[cfg(test)]
+            table_eq: Arc::clone(table_eq),
+        }
+    }
+}
+
+impl PartialEq for WildcardRuleKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        self.table_eq.record_wildcard_eq();
+        self.uri_id == other.uri_id
+    }
+}
+
+impl Eq for WildcardRuleKey {}
+
+impl Hash for WildcardRuleKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.uri_id.hash(state);
     }
 }
 
@@ -665,12 +848,6 @@ enum LocalMatch {
     Matched,
     NotMatched,
     CorruptLink,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PcPhase {
-    Install,
-    Match,
 }
 
 fn attribute_ns_as_resolved(ns: AttributeNamespace) -> ResolvedUri {
@@ -791,7 +968,7 @@ pub(crate) struct MceProjector<'a> {
     ignorable_strip_set: HashSet<u64>,
     ignorable_strip_log: Vec<u64>,
     process_content_wildcard_hasher: CountingBuildHasher,
-    process_content_wildcards: HashSet<u64, CountingBuildHasher>,
+    process_content_wildcards: HashSet<WildcardRuleKey, CountingBuildHasher>,
     process_content_local_hasher: CountingBuildHasher,
     process_content_index_hasher: CountingBuildHasher,
     process_content_local_index: HashMap<LocalRuleKey, usize, CountingBuildHasher>,
@@ -811,6 +988,8 @@ pub(crate) struct MceProjector<'a> {
     pc_restore_work: PcPhaseCounters,
     #[cfg(test)]
     pc_local_payload_alloc: PayloadAllocWork,
+    #[cfg(test)]
+    pc_table_eq: Arc<PcTableEqState>,
 }
 
 impl<'a> MceProjector<'a> {
@@ -858,6 +1037,22 @@ impl<'a> MceProjector<'a> {
             CountingBuildHasher::with_deterministic_hash(),
             CountingBuildHasher::with_deterministic_hash(),
             CountingBuildHasher::with_deterministic_hash(),
+        )
+    }
+
+    /// Construct a projector forcing all `process_content_wildcards` and
+    /// `process_content_local_index` bucket hashes to collide while keeping local byte hashes
+    /// deterministic, so distinct table keys collide inside the `HashSet`/`HashMap`.
+    #[cfg(test)]
+    pub(crate) fn with_forced_pc_table_hash_collisions(text: &'a str, max_events: usize, max_depth: usize) -> Self {
+        let fixed = 0x5eed_cafe_1234_5678;
+        Self::from_empty_scope_reader_with_hashers(
+            XmlReader::with_deterministic_hashes(text),
+            max_events,
+            max_depth,
+            CountingBuildHasher::with_forced_hash(fixed),
+            CountingBuildHasher::with_deterministic_hash(),
+            CountingBuildHasher::with_forced_hash(fixed),
         )
     }
 
@@ -952,6 +1147,8 @@ impl<'a> MceProjector<'a> {
             pc_restore_work: PcPhaseCounters::new(),
             #[cfg(test)]
             pc_local_payload_alloc: PayloadAllocWork::new(),
+            #[cfg(test)]
+            pc_table_eq: Arc::new(PcTableEqState::new()),
         }
     }
 
@@ -988,14 +1185,19 @@ impl<'a> MceProjector<'a> {
 
     #[cfg(test)]
     pub(crate) fn scope_match_work(&self) -> ScopeMatchWork {
+        let mut pc_install = self.pc_install_work;
+        let mut pc_match = self.pc_match_work;
+        let mut pc_restore = self.pc_restore_work;
+        self.pc_table_eq.apply_to_phases(&mut pc_install, &mut pc_match, &mut pc_restore);
         ScopeMatchWork {
             uri_class: self.reader.uri_class_work(),
             wildcard_set_hash: self.process_content_wildcard_hasher.snapshot(),
             local_index_hash: self.process_content_index_hasher.snapshot(),
             local_byte_hash: self.process_content_local_hasher.snapshot(),
-            pc_install: self.pc_install_work,
-            pc_match: self.pc_match_work,
-            pc_restore: self.pc_restore_work,
+            pc_install,
+            pc_match,
+            pc_restore,
+            unphased_table_eqs: self.pc_table_eq.unphased_eqs(),
         }
     }
 
@@ -1026,15 +1228,15 @@ impl<'a> MceProjector<'a> {
                 ProcessContentEntry::Wildcard(_) => {
                     live_pc_wildcard_entries += 1;
                 }
-                ProcessContentEntry::Local(_, LocalPayload(bytes), _) => {
-                    live_pc_local_payload_bytes += bytes.len();
+                ProcessContentEntry::Local(_, payload, _) => {
+                    live_pc_local_payload_bytes += payload.retained_payload_bytes();
                     live_pc_local_entries += 1;
                 }
             }
         }
         let pc_log_capacity_bytes = self.process_content_log.capacity().saturating_mul(std::mem::size_of::<ProcessContentEntry>());
         let pc_index_capacity_bytes = hash_table_capacity_bytes::<(LocalRuleKey, usize)>(self.process_content_local_index.capacity());
-        let pc_wildcards_capacity_bytes = hash_table_capacity_bytes::<u64>(self.process_content_wildcards.capacity());
+        let pc_wildcards_capacity_bytes = hash_table_capacity_bytes::<WildcardRuleKey>(self.process_content_wildcards.capacity());
         let ignorable_capacity_bytes = hash_table_capacity_bytes::<u64>(self.ignorable_strip_set.capacity())
             .saturating_add(self.ignorable_strip_log.capacity().saturating_mul(std::mem::size_of::<u64>()));
         let frames_and_buffers_capacity_bytes = self
@@ -1083,7 +1285,7 @@ impl<'a> MceProjector<'a> {
         }
         let log_len = self.process_content_log.len();
         let mut reachable_locals = 0usize;
-        for (&key, &head) in &self.process_content_local_index {
+        for (key, &head) in &self.process_content_local_index {
             let mut idx = head;
             let mut steps = 0usize;
             loop {
@@ -1096,7 +1298,7 @@ impl<'a> MceProjector<'a> {
                 };
                 match entry {
                     ProcessContentEntry::Local(entry_key, _, prev) => {
-                        if *entry_key != key {
+                        if !entry_key.same_key(key) {
                             return Err("local index entry key mismatch");
                         }
                         reachable_locals += 1;
@@ -1122,7 +1324,7 @@ impl<'a> MceProjector<'a> {
             match entry {
                 ProcessContentEntry::Wildcard(id) => {
                     log_wildcards += 1;
-                    if !self.process_content_wildcards.iter().any(|&present| present == *id) {
+                    if !self.process_content_wildcards.iter().any(|present| present.uri_id == *id) {
                         return Err("wildcard log entry missing from wildcard set");
                     }
                 }
@@ -1153,7 +1355,8 @@ impl<'a> MceProjector<'a> {
         }
 
         let hash = self.process_content_local_hasher.hash_one(local);
-        let key = LocalRuleKey(uri_id, local.len(), hash);
+        let key = self.local_rule_key(uri_id, local.len(), hash);
+        let _fault_inject = PcTableEqState::enter_fault_injection(&self.pc_table_eq);
         self.process_content_local_index.insert(key, bad_idx);
     }
 
@@ -1400,25 +1603,22 @@ impl<'a> MceProjector<'a> {
                 self.ignorable_strip_set.remove(&id);
             }
         }
+        let restore_phase = PcPhase::Restore;
+        #[cfg(test)]
+        let _eq_phase = PcTableEqState::enter(&self.pc_table_eq, restore_phase);
         while self.process_content_log.len() > snapshot.process_content_log_len {
             match self.process_content_log.pop() {
                 Some(ProcessContentEntry::Wildcard(id)) => {
-                    self.process_content_wildcards.remove(&id);
+                    let wc_key = self.wildcard_rule_key(id);
+                    self.process_content_wildcards.remove(&wc_key);
                     #[cfg(test)]
                     {
-                        self.pc_restore_work.wildcard_removes += 1;
+                        self.pc_phase_counters_mut(restore_phase).wildcard_removes += 1;
                     }
                 }
                 Some(ProcessContentEntry::Local(key, payload, prev)) => {
                     let popped_idx = self.process_content_log.len();
-                    let len = payload.len();
-                    drop(payload);
-                    #[cfg(test)]
-                    {
-                        self.pc_restore_work.local_payload_drops += 1;
-                        self.pc_restore_work.local_payload_dropped_bytes += len;
-                        self.pc_local_payload_alloc.record_drop(len);
-                    }
+                    self.release_local_payload(payload, restore_phase);
                     if let Entry::Occupied(mut occ) = self.process_content_local_index.entry(key)
                         && *occ.get() == popped_idx
                     {
@@ -1427,14 +1627,14 @@ impl<'a> MceProjector<'a> {
                                 *occ.get_mut() = prev_idx;
                                 #[cfg(test)]
                                 {
-                                    self.pc_restore_work.local_index_updates += 1;
+                                    self.pc_phase_counters_mut(restore_phase).local_index_updates += 1;
                                 }
                             }
                             None => {
                                 occ.remove();
                                 #[cfg(test)]
                                 {
-                                    self.pc_restore_work.local_index_removes += 1;
+                                    self.pc_phase_counters_mut(restore_phase).local_index_removes += 1;
                                 }
                             }
                         }
@@ -1984,14 +2184,73 @@ impl<'a> MceProjector<'a> {
         }
     }
 
+    #[cfg(test)]
+    fn pc_phase_counters_mut(&mut self, phase: PcPhase) -> &mut PcPhaseCounters {
+        match phase {
+            PcPhase::Install => &mut self.pc_install_work,
+            PcPhase::Match => &mut self.pc_match_work,
+            PcPhase::Restore => &mut self.pc_restore_work,
+        }
+    }
+
+    fn local_rule_key(&self, uri_id: u64, byte_len: usize, keyed_hash: u64) -> LocalRuleKey {
+        LocalRuleKey::new(
+            uri_id,
+            byte_len,
+            keyed_hash,
+            #[cfg(test)]
+            &self.pc_table_eq,
+        )
+    }
+
+    fn wildcard_rule_key(&self, uri_id: u64) -> WildcardRuleKey {
+        WildcardRuleKey::new(
+            uri_id,
+            #[cfg(test)]
+            &self.pc_table_eq,
+        )
+    }
+
+    fn alloc_local_payload(&mut self, bytes: &[u8], phase: PcPhase) -> LocalPayload {
+        #[cfg(test)]
+        let counters = match phase {
+            PcPhase::Install => &mut self.pc_install_work,
+            PcPhase::Match => &mut self.pc_match_work,
+            PcPhase::Restore => &mut self.pc_restore_work,
+        };
+        #[cfg(not(test))]
+        let _ = phase;
+        LocalPayload::new(
+            bytes,
+            #[cfg(test)]
+            counters,
+            #[cfg(test)]
+            &mut self.pc_local_payload_alloc,
+        )
+    }
+
+    fn release_local_payload(&mut self, payload: LocalPayload, phase: PcPhase) {
+        #[cfg(test)]
+        let counters = match phase {
+            PcPhase::Install => &mut self.pc_install_work,
+            PcPhase::Match => &mut self.pc_match_work,
+            PcPhase::Restore => &mut self.pc_restore_work,
+        };
+        #[cfg(not(test))]
+        let _ = phase;
+        payload.release(
+            #[cfg(test)]
+            counters,
+            #[cfg(test)]
+            &mut self.pc_local_payload_alloc,
+        );
+    }
+
     fn hash_local_bytes(&mut self, local: &[u8], phase: PcPhase) -> u64 {
         let hash = self.process_content_local_hasher.hash_one(local);
         #[cfg(test)]
         {
-            let counters = match phase {
-                PcPhase::Install => &mut self.pc_install_work,
-                PcPhase::Match => &mut self.pc_match_work,
-            };
+            let counters = self.pc_phase_counters_mut(phase);
             counters.local_byte_hashes += 1;
             counters.local_byte_hash_bytes += local.len();
             if local.len() >= LONG_KEY_HASH_THRESHOLD {
@@ -1999,10 +2258,12 @@ impl<'a> MceProjector<'a> {
                 counters.long_local_byte_hash_bytes += local.len();
             }
         }
+        #[cfg(not(test))]
+        let _ = phase;
         hash
     }
 
-    fn find_local(&mut self, key: LocalRuleKey, local: &[u8], phase: PcPhase) -> LocalMatch {
+    fn find_local(&mut self, key: &LocalRuleKey, local: &[u8], phase: PcPhase) -> LocalMatch {
         observation_contract! {
             rules: "-";
             collections: "field.process_content_local_index*1,field.process_content_log*2";
@@ -2014,22 +2275,21 @@ impl<'a> MceProjector<'a> {
 
         #[cfg(test)]
         {
-            let counters = match phase {
-                PcPhase::Install => &mut self.pc_install_work,
-                PcPhase::Match => &mut self.pc_match_work,
-            };
-            counters.local_index_probes += 1;
+            self.pc_phase_counters_mut(phase).local_index_probes += 1;
         }
-        let Some(mut idx) = self.process_content_local_index.get(&key).copied() else {
+        #[cfg(not(test))]
+        let _ = phase;
+        let found_head = {
+            #[cfg(test)]
+            let _eq_phase = PcTableEqState::enter(&self.pc_table_eq, phase);
+            self.process_content_local_index.get(key).copied()
+        };
+        let Some(mut idx) = found_head else {
             return LocalMatch::NotMatched;
         };
         #[cfg(test)]
         {
-            let counters = match phase {
-                PcPhase::Install => &mut self.pc_install_work,
-                PcPhase::Match => &mut self.pc_match_work,
-            };
-            counters.local_index_hits += 1;
+            self.pc_phase_counters_mut(phase).local_index_hits += 1;
         }
         let log_len = self.process_content_log.len();
         let mut steps = 0usize;
@@ -2045,6 +2305,7 @@ impl<'a> MceProjector<'a> {
             let counters = match phase {
                 PcPhase::Install => &mut self.pc_install_work,
                 PcPhase::Match => &mut self.pc_match_work,
+                PcPhase::Restore => &mut self.pc_restore_work,
             };
             #[cfg(test)]
             {
@@ -2056,7 +2317,7 @@ impl<'a> MceProjector<'a> {
                     {
                         counters.local_index_key_eqs += 1;
                     }
-                    if *entry_key != key {
+                    if !entry_key.same_key(key) {
                         return LocalMatch::CorruptLink;
                     }
                     if stored.eq_bytes(
@@ -2093,23 +2354,30 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
+        let match_phase = PcPhase::Match;
         #[cfg(test)]
         {
-            self.pc_match_work.wildcard_probes += 1;
+            self.pc_phase_counters_mut(match_phase).wildcard_probes += 1;
         }
-        if self.process_content_wildcards.contains(&uri_id) {
+        let wc_key = self.wildcard_rule_key(uri_id);
+        let wildcard_matched = {
+            #[cfg(test)]
+            let _eq_phase = PcTableEqState::enter(&self.pc_table_eq, match_phase);
+            self.process_content_wildcards.contains(&wc_key)
+        };
+        if wildcard_matched {
             #[cfg(test)]
             {
-                self.pc_match_work.wildcard_hits += 1;
+                self.pc_phase_counters_mut(match_phase).wildcard_hits += 1;
             }
             return LocalMatch::Matched;
         }
         if self.process_content_local_index.is_empty() {
             return LocalMatch::NotMatched;
         }
-        let hash = self.hash_local_bytes(local, PcPhase::Match);
-        let key = LocalRuleKey(uri_id, local.len(), hash);
-        self.find_local(key, local, PcPhase::Match)
+        let hash = self.hash_local_bytes(local, match_phase);
+        let key = self.local_rule_key(uri_id, local.len(), hash);
+        self.find_local(&key, local, match_phase)
     }
 
     fn classify_regular_element_id(&mut self, ns_res: ResolvedUri, local: &[u8]) -> ElementOutcome {
@@ -2244,30 +2512,38 @@ impl<'a> MceProjector<'a> {
                 return Err(BudgetLimit::Scope);
             }
             self.process_content_rule_count += 1;
+            let install_phase = PcPhase::Install;
             if local_name == "*" {
-                if self.process_content_wildcards.insert(handle.id()) {
+                let wc_key = self.wildcard_rule_key(handle.id());
+                let inserted = {
+                    #[cfg(test)]
+                    let _eq_phase = PcTableEqState::enter(&self.pc_table_eq, install_phase);
+                    self.process_content_wildcards.insert(wc_key)
+                };
+                if inserted {
                     self.process_content_log.push(ProcessContentEntry::Wildcard(handle.id()));
                     #[cfg(test)]
                     {
-                        self.pc_install_work.wildcard_inserts += 1;
+                        self.pc_phase_counters_mut(install_phase).wildcard_inserts += 1;
                     }
                 }
             } else {
                 let local_bytes = local_name.as_bytes();
-                let hash = self.hash_local_bytes(local_bytes, PcPhase::Install);
-                let key = LocalRuleKey(handle.id(), local_bytes.len(), hash);
-                match self.find_local(key, local_bytes, PcPhase::Install) {
+                let hash = self.hash_local_bytes(local_bytes, install_phase);
+                let key = self.local_rule_key(handle.id(), local_bytes.len(), hash);
+                match self.find_local(&key, local_bytes, install_phase) {
                     LocalMatch::Matched => {}
                     LocalMatch::NotMatched => {
                         let new_idx = self.process_content_log.len();
-                        let prev_head = self.process_content_local_index.insert(key, new_idx);
-                        let payload = LocalPayload::new(local_bytes);
+                        let prev_head = {
+                            #[cfg(test)]
+                            let _eq_phase = PcTableEqState::enter(&self.pc_table_eq, install_phase);
+                            self.process_content_local_index.insert(key.clone(), new_idx)
+                        };
+                        let payload = self.alloc_local_payload(local_bytes, install_phase);
                         #[cfg(test)]
                         {
-                            self.pc_install_work.local_index_updates += 1;
-                            self.pc_install_work.local_payload_copies += 1;
-                            self.pc_install_work.local_payload_copied_bytes += payload.len();
-                            self.pc_local_payload_alloc.record_alloc(payload.len());
+                            self.pc_phase_counters_mut(install_phase).local_index_updates += 1;
                         }
                         self.process_content_log.push(ProcessContentEntry::Local(key, payload, prev_head));
                     }
