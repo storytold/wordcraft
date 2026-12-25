@@ -1203,8 +1203,11 @@ fn m3_5_truncated_stopped_skip_note_variants() {
 ///    slot 10,000, disclosure follows at slot 10,001, matching unshifted withdrawal exactly.
 /// 2. Main-substrate C auxiliary-note slot-freeing contrast: 9,999 unreferenced comments +
 ///    unowned `word/props.xml` + `C` with 200,001 `commentId` entries (triggering main's
-///    `read_comments_ids` 200,000-entry budget note). Without withdrawal (clean E), C's auxiliary
-///    note fills slot 10,000 and the schema note triggers truncation; with shifted-offset
+///    `read_comments_ids` 200,000-entry budget note), using matching `paraId="00000001"` across
+///    E and C for all three variants so Base emits zero counterpart findings and cannot
+///    substitute `Acc::allow`'s 5,000-finding overflow note for C's entry-budget note. Without
+///    withdrawal (clean E), C's exact entry-budget note occupies slot 10,000 when `word/props.xml`
+///    is omitted and triggers truncation when `word/props.xml` is present; with shifted-offset
 ///    withdrawal (both `DT_E` Warning/Incomplete and measured-adverse `InternalEntity` Error/Fail),
 ///    skipping `read_comments_ids` frees slot 10,000 so the schema note survives with no
 ///    truncation marker and the disclosure follows at slot 10,001.
@@ -1252,8 +1255,23 @@ fn f5_i8_shifted_offset_withdrawal_frees_c_auxiliary_note_slot_for_schema_note()
     assert_eq!(rep_shifted.coverage_notes, rep_unshifted.coverage_notes, "F5 shifted-offset note sequence must match unshifted withdrawal exactly");
 
     // Main-substrate C auxiliary-note slot-freeing contrast (200,001-entry C budget note):
-    let big_c = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}">{}</c:commentsIds>"#, r#"<c:commentId c:paraId="00000002"/>"#.repeat(200_001));
+    // Matching `paraId="00000001"` across E and C in all three variants produces zero counterpart
+    // findings in Base, preventing `Acc::allow`'s 5,000-finding overflow note from substituting
+    // for C's 200,000-entry budget note.
+    let big_c = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}">{}</c:commentsIds>"#, r#"<c:commentId c:paraId="00000001"/>"#.repeat(200_001));
+    let rep_base_no_props = validate_bytes(&build_note_budget_custom_pkg(9_999, &e_clean, &big_c, false));
+    assert_eq!(rep_base_no_props.verdict, Verdict::Incomplete, "F5-cap base without props verdict");
+    assert!(counterpart_findings(&rep_base_no_props).is_empty(), "F5-cap base without props must emit zero counterpart findings");
+    assert_eq!(rep_base_no_props.coverage_notes.len(), 10_000, "F5-cap base without props fills slot 10,000 with C budget note");
+    assert_eq!(
+        rep_base_no_props.coverage_notes[9_999],
+        "word/commentsIds.xml exceeded the 200000-entry budget; later paraIds were not recorded and commentsIds definition absence was not checked",
+        "F5-cap base without props must expose the exact C entry-budget note in slot 10,000"
+    );
+
     let rep_base_overflow = validate_bytes(&build_note_budget_custom_pkg(9_999, &e_clean, &big_c, true));
+    assert_eq!(rep_base_overflow.verdict, Verdict::Incomplete, "F5-cap base overflow verdict");
+    assert!(counterpart_findings(&rep_base_overflow).is_empty(), "F5-cap base overflow must emit zero counterpart findings");
     assert_eq!(rep_base_overflow.coverage_notes.len(), 10_000, "F5-cap base overflow fills ordinary budget");
     assert!(
         rep_base_overflow.coverage_notes[9_999].contains("coverage-note budget exhausted"),
