@@ -66,7 +66,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"unit": "word|sentence|line|paragraph|document", "start": Pos, "end": Pos, "pos": Pos}"#)
             .pure(),
         CommandSpec::new("select.line", "Select Line", "Navigation", select_line).params(r#"{"pos"?: Pos}"#).pure(),
-        CommandSpec::new("select.text", "Select Text", "Navigation", select_text).params(r#"{"text": string, "occurrence"?: n}"#).pure(),
+        CommandSpec::new("select.text", "Select Text", "Navigation", select_text)
+            .params(r#"{"text": string, "occurrence"?: n, "inFieldResults"?: bool (default false; true includes stored simple field results, selecting the whole field once and returning inField)}"#)
+            .pure(),
+        CommandSpec::new("select.field", "Select Field", "Navigation", select_field)
+            .params(r#"{"instr": string (exact simple field instruction, ignoring outer whitespace), "occurrence"?: n}"#)
+            .pure(),
         CommandSpec::new("select.collapse", "Collapse Selection", "Navigation", |s, v| {
             let to_end = p::bool(v, "end").unwrap_or(false);
             let (a, b) = s.sel.ordered();
@@ -688,29 +693,78 @@ fn drag_unit(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
-/// Select the n-th occurrence of `text` in the body (agents: "select the word X").
+enum MatchKind {
+    Plain,
+    WithResults,
+    Instruction,
+}
+
+/// Select the n-th occurrence of `text` in the current or requested story.
 fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     let needle = p::req_str(v, "text")?;
-    let n = p::u64(v, "occurrence").unwrap_or(1).max(1);
     if needle.is_empty() {
         return Err(CmdError::Params("`text` is empty".into()));
     }
-    let mut count = 0;
+    let kind = match v.get("inFieldResults") {
+        None | Some(Value::Bool(false)) => MatchKind::Plain,
+        Some(Value::Bool(true)) => MatchKind::WithResults,
+        _ => return Err(CmdError::Params("`inFieldResults` must be a boolean".into())),
+    };
+    select_match(s, v, needle, kind)
+}
+
+fn select_field(s: &mut Session, v: &Value) -> CmdResult {
+    let instr = p::req_str(v, "instr")?.trim();
+    if instr.is_empty() {
+        return Err(CmdError::Params("`instr` is empty".into()));
+    }
+    select_match(s, v, instr, MatchKind::Instruction)
+}
+
+/// A field result has no positions inside it. Count the field once and select its object marker.
+/// Merge the two ordered streams without flattening the paragraph or changing its byte offsets.
+fn select_match(s: &mut Session, v: &Value, needle: &str, kind: MatchKind) -> CmdResult {
+    let mut remaining = p::u64(v, "occurrence").unwrap_or(1).max(1);
     let story = super::story_param(s, v);
     for path in s.doc.para_paths(story) {
         let Some(p) = s.doc.para(story, &path) else { continue };
-        for (i, _) in p.text.match_indices(needle) {
-            count += 1;
-            if count == n {
-                s.sel =
-                    Selection { anchor: Pos { story, path: path.clone(), off: i }, focus: Pos { story, path: path.clone(), off: i + needle.len() } };
+        let mut plain = (!matches!(kind, MatchKind::Instruction)).then(|| p.text.match_indices(needle)).into_iter().flatten().peekable();
+        let mut fields = (!matches!(kind, MatchKind::Plain))
+            .then(|| p.objects_with_offsets())
+            .into_iter()
+            .flatten()
+            .filter_map(|(off, object)| {
+                let InlineObject::Field { instr, result, code, .. } = object else { return None };
+                let matched = match kind {
+                    MatchKind::Instruction => instr.trim() == needle,
+                    MatchKind::WithResults => *code == s.view.field_codes && result.contains(needle),
+                    MatchKind::Plain => false,
+                };
+                matched.then_some(off)
+            })
+            .peekable();
+        while plain.peek().is_some() || fields.peek().is_some() {
+            let field = fields.next_if(|off| plain.peek().is_none_or(|(i, _)| off < i));
+            let (start, len) = if let Some(off) = field {
+                (off, OBJ.len_utf8())
+            } else if let Some((off, _)) = plain.next() {
+                (off, needle.len())
+            } else {
+                break;
+            };
+            remaining -= 1;
+            if remaining == 0 {
+                s.sel = Selection { anchor: Pos { story, path: path.clone(), off: start }, focus: Pos { story, path, off: start + len } };
                 // Formatting picked for the old caret doesn't carry over (as `select.word`): what
                 // replaces the selection takes its formatting.
                 s.pending = None;
-                return sel_result(s);
+                let mut selected = sel_result(s)?;
+                if !matches!(kind, MatchKind::Plain) {
+                    selected["inField"] = Value::Bool(field.is_some());
+                }
+                return Ok(selected);
             }
         }
     }
-    let _ = StoryRef::Body;
     Err(CmdError::Failed(format!("`{needle}` not found")))
 }
