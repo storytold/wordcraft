@@ -1073,8 +1073,8 @@ fn validate_preserves_non_unicode_paths_with_batch_options() {
     assert_eq!(v.files, vec![PathBuf::from(&first), PathBuf::from(&second)]);
 }
 
-/// Default batch concurrency is bounded by memory arithmetic (pool size × per-file safety budget),
-/// not by core count alone.
+/// Default batch concurrency is bounded by the concurrency heuristic (`min(cores, 4)`),
+/// derived from the validator's two raw byte limits, not by core count alone.
 #[test]
 fn default_jobs_is_bounded_by_memory_arithmetic() {
     use crate::validate_batch::{VALIDATE_DEFAULT_MEMORY_MIB, VALIDATE_MAX_DEFAULT_JOBS, VALIDATE_PER_FILE_BUDGET_MIB, default_jobs_for};
@@ -1377,6 +1377,87 @@ fn collect_batch_files_skips_explicit_directory_symlink_operand() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// Directory symlink policy: a final directory symlink operand and directory symlinks discovered
+/// during a walk are skipped, while explicitly supplied ancestor components undergo normal OS
+/// resolution (`link/nested` and `link/nested/..`).
+#[cfg(unix)]
+#[test]
+fn collect_batch_files_resolves_explicit_ancestor_symlinks_but_skips_walked_and_final_links() {
+    use crate::validate_batch::collect_batch_files;
+    let scratch = BatchScratch::new("ancestor-symlink");
+    let root = scratch.0.clone();
+    let nested = root.join("real").join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("one.docx"), b"x").unwrap();
+    std::os::unix::fs::symlink(root.join("real"), nested.join("sub-link")).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+
+    // Final component is a directory symlink -> skipped.
+    let (files, errors) = collect_batch_files(std::slice::from_ref(&link));
+    assert!(files.is_empty(), "{files:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Ancestor component is a directory symlink, final component is a real directory -> walked,
+    // while `sub-link` discovered during the walk is still skipped (no loop or duplicate).
+    let through_ancestor = link.join("nested");
+    let (files, errors) = collect_batch_files(std::slice::from_ref(&through_ancestor));
+    assert_eq!(files, vec![through_ancestor.join("one.docx")]);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // `link/nested/..` resolves physically to `real` via OS path resolution -> walked without
+    // following `sub-link`.
+    let through_parent = link.join("nested").join("..");
+    let (files, errors) = collect_batch_files(std::slice::from_ref(&through_parent));
+    assert_eq!(files, vec![through_parent.join("nested").join("one.docx")]);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Windows paths and paths containing literal backslashes double each `\` in batch identifiers
+/// before JSON encoding or text formatting, and batch JSONL rows preserve `Report` and `Finding`
+/// field order recursively.
+#[test]
+fn format_native_path_and_render_batch_escape_windows_and_backslash_paths() {
+    use crate::validate_batch::{format_native_path, render_batch};
+
+    assert_eq!(format_native_path(Path::new(r"C:\Users\alice\report.docx")), r"C:\\Users\\alice\\report.docx");
+    assert_eq!(format_native_path(Path::new(r"\\server\share\dir\doc.docx")), r"\\\\server\\share\\dir\\doc.docx");
+    assert_eq!(format_native_path(Path::new(r"dir/a\b.docx")), r"dir/a\\b.docx");
+
+    let pass_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[]));
+    let fail_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[("word/a.bin", b"x"), ("word/b.bin", b"y")]));
+    let pass_compact = serde_json::to_string(&pass_report).unwrap();
+    let fail_compact = serde_json::to_string(&fail_report).unwrap();
+
+    let outcomes = vec![
+        (PathBuf::from(r"C:\Users\alice\pass.docx"), Ok(pass_report)),
+        (PathBuf::from(r"C:\Users\alice\fail.docx"), Ok(fail_report)),
+        (PathBuf::from(r"C:\Users\alice\missing.docx"), Err("not found".to_string())),
+    ];
+
+    let text = render_batch(&outcomes, false, false, 0.5);
+    let text_lines: Vec<&str> = text.lines().collect();
+    assert_eq!(text_lines[0], r"C:\\Users\\alice\\pass.docx: PASS (0 findings)");
+    assert_eq!(text_lines[1], r"C:\\Users\\alice\\fail.docx: FAIL (2 findings)");
+    assert_eq!(text_lines[2], r"C:\\Users\\alice\\missing.docx: ERROR not found");
+
+    let jsonl = render_batch(&outcomes, false, true, 0.25);
+    let json_lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(json_lines.len(), 4, "{jsonl}");
+    let pass_prefix = r#"{"path":"C:\\\\Users\\\\alice\\\\pass.docx","#;
+    let fail_prefix = r#"{"path":"C:\\\\Users\\\\alice\\\\fail.docx","#;
+    assert!(json_lines[0].starts_with(pass_prefix), "row 0: {}", json_lines[0]);
+    assert_eq!(format!("{{{}", &json_lines[0][pass_prefix.len()..]), pass_compact);
+    assert!(json_lines[1].starts_with(fail_prefix), "row 1: {}", json_lines[1]);
+    assert!(
+        json_lines[1].contains(r#""verdict":"Fail","findings":[{"rule":"#),
+        "recursive field order must start with verdict and findings[0].rule: {}",
+        json_lines[1]
+    );
+    assert_eq!(format!("{{{}", &json_lines[1][fail_prefix.len()..]), fail_compact);
+    assert_eq!(json_lines[2], r#"{"path":"C:\\\\Users\\\\alice\\\\missing.docx","error":"not found"}"#);
+}
+
 /// Native path formatting is injective over all native paths.
 #[cfg(unix)]
 #[test]
@@ -1414,17 +1495,49 @@ fn format_native_path_distinguishes_non_utf8_operands_and_preserves_utf8() {
     assert_ne!(format_native_path(&p_lit_bs), format_native_path(&p_two_raw));
 }
 
-/// Closed stdout (`BrokenPipe`) preserves the batch verdict status; other write errors fail with 1
-/// and write `error: ...` to stderr.
+/// Closed stdout (`BrokenPipe`) preserves the batch verdict status and never retries writing when
+/// the buffered writer drops; other write errors fail with 1 and write `error: ...` to stderr,
+/// also without retrying on drop.
 #[test]
 fn batch_closed_stdout_preserves_verdict_and_other_write_errors_fail_with_1() {
-    struct FailWrite(std::io::ErrorKind);
+    struct FailWrite {
+        kind: std::io::ErrorKind,
+        write_calls: usize,
+        flush_calls: usize,
+    }
+    impl FailWrite {
+        fn new(kind: std::io::ErrorKind) -> Self {
+            Self { kind, write_calls: 0, flush_calls: 0 }
+        }
+    }
     impl Write for FailWrite {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(self.0, "sink failed"))
+            self.write_calls += 1;
+            Err(std::io::Error::new(self.kind, "sink failed"))
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            Err(std::io::Error::new(self.0, "sink failed"))
+            self.flush_calls += 1;
+            Err(std::io::Error::new(self.kind, "sink failed"))
+        }
+    }
+
+    struct BrokenPipeOnceThenAccept {
+        write_calls: usize,
+        flush_calls: usize,
+        accepted_bytes: usize,
+    }
+    impl Write for BrokenPipeOnceThenAccept {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write_calls += 1;
+            if self.write_calls == 1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed"));
+            }
+            self.accepted_bytes += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flush_calls += 1;
+            Ok(())
         }
     }
 
@@ -1436,20 +1549,46 @@ fn batch_closed_stdout_preserves_verdict_and_other_write_errors_fail_with_1() {
     let good_s = good.to_string_lossy().into_owned();
     let bad_s = bad.to_string_lossy().into_owned();
 
-    // BrokenPipe on all-PASS batch -> exit 0, empty stderr.
+    // BrokenPipe on all-PASS batch -> exit 0, empty stderr, exactly 1 underlying write attempt.
+    let mut out = FailWrite::new(std::io::ErrorKind::BrokenPipe);
     let mut err = Vec::new();
-    let code = crate::run(["validate", &good_s, &good_s], &mut FailWrite(std::io::ErrorKind::BrokenPipe), &mut err);
+    let code = crate::run(["validate", &good_s, &good_s], &mut out, &mut err);
     assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+    assert_eq!((out.write_calls, out.flush_calls), (1, 0), "BufWriter drop must not retry after BrokenPipe");
 
-    // BrokenPipe on FAIL batch -> exit 1 (verdict preserved!), empty stderr.
+    // BrokenPipe on FAIL batch -> exit 1 (verdict preserved!), empty stderr, 1 write attempt.
+    let mut out = FailWrite::new(std::io::ErrorKind::BrokenPipe);
     err.clear();
-    let code = crate::run(["validate", &good_s, &bad_s], &mut FailWrite(std::io::ErrorKind::BrokenPipe), &mut err);
+    let code = crate::run(["validate", &good_s, &bad_s], &mut out, &mut err);
     assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (1, ""));
+    assert_eq!((out.write_calls, out.flush_calls), (1, 0), "BufWriter drop must not retry after BrokenPipe");
 
-    // Non-BrokenPipe write error on all-PASS batch -> exit 1 with `error: ...` on stderr.
+    // Non-BrokenPipe write error on all-PASS batch -> exit 1 with `error: ...` on stderr, 1 attempt.
+    let mut out = FailWrite::new(std::io::ErrorKind::PermissionDenied);
     err.clear();
-    let code = crate::run(["validate", &good_s, &good_s], &mut FailWrite(std::io::ErrorKind::PermissionDenied), &mut err);
+    let code = crate::run(["validate", &good_s, &good_s], &mut out, &mut err);
     let err_s = String::from_utf8_lossy(&err);
     assert_eq!(code, 1);
     assert!(err_s.starts_with("error: "), "{err_s}");
+    assert_eq!((out.write_calls, out.flush_calls), (1, 0), "BufWriter drop must not retry after write error");
+
+    // Mid-batch BrokenPipe with pending bytes left in BufWriter (32 JSONL rows > 8 KiB buffer):
+    // even if a writer would accept later writes, drop must discard the buffer without a 2nd write.
+    let control = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/validate/corpus/calibration/00-control.docx");
+    let control_s = control.to_string_lossy().into_owned();
+    let expected_code = match wordcraft_validate::validate_path(&control).unwrap().verdict {
+        wordcraft_validate::Verdict::Pass => 0,
+        wordcraft_validate::Verdict::Fail | wordcraft_validate::Verdict::Incomplete => 1,
+    };
+    let mut argv = vec!["validate".to_string(), "--json".to_string(), "--jobs".to_string(), "1".to_string()];
+    argv.extend(std::iter::repeat_n(control_s, 32));
+    let mut once = BrokenPipeOnceThenAccept { write_calls: 0, flush_calls: 0, accepted_bytes: 0 };
+    err.clear();
+    let code = crate::run(&argv, &mut once, &mut err);
+    assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (expected_code, ""));
+    assert_eq!(
+        (once.write_calls, once.flush_calls, once.accepted_bytes),
+        (1, 0, 0),
+        "pending BufWriter bytes must be discarded without a second write after BrokenPipe"
+    );
 }
