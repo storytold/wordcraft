@@ -355,8 +355,11 @@ fn field_dialog_date_and_time_defaults_follow_the_field_language_on_update() {
     use wordcraft_doc::InlineObject;
     use wordcraft_engine::cmd::{insert::format_date_at_in, local_offset_secs, now_unix};
 
-    let locales = [("de-DE", "HH:mm", "dd.MM.yyyy", "04.12.2026"), ("en-US", "h:mm am/pm", "M/d/yyyy", "12/4/2026")];
-    for (lang, time, date, created) in locales {
+    let locales = [
+        ("de-DE", "HH:mm", "dd.MM.yyyy", "dd.MM.yyyy", "04.12.2026"),
+        ("en-US", "h:mm am/pm", "M/d/yyyy", "M/d/yy h:mm:ss am/pm", "12/4/26 12:00:00 AM"),
+    ];
+    for (lang, time, date, timestamp, created) in locales {
         let mut a = app();
         a.session.doc.core.created = "2026-12-04".into();
         a.session.run("review.language", &json!({"lang": lang, "default": true})).unwrap();
@@ -364,7 +367,11 @@ fn field_dialog_date_and_time_defaults_follow_the_field_language_on_update() {
         let mut expected = Vec::new();
         let start = now_unix();
         for name in ["TIME", "DATE", "CREATEDATE", "SAVEDATE", "PRINTDATE"] {
-            let picture = if name == "TIME" { time } else { date };
+            let picture = match name {
+                "TIME" => time,
+                "CREATEDATE" | "SAVEDATE" => timestamp,
+                _ => date,
+            };
             a.run("insert.field", json!({"instr": name})).unwrap();
             expected.push((name.to_string(), picture));
 
