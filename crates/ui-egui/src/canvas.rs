@@ -136,6 +136,8 @@ pub struct CanvasState {
     /// `(document_id, comment_id)` picked in the Comments pane: its range is outlined on the page while the pane shows
     /// (#10108). A click on the page drops it, as it does a selected balloon.
     pub(crate) pane_comment: Option<(u64, u32)>,
+    /// The card under the pointer, separate from the picked comment and any open draft.
+    pub(crate) hovered_comment: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -319,6 +321,15 @@ struct LayoutPreview {
 }
 
 impl CanvasState {
+    /// The page draws before the balloons. Keep the last real hit across the shell's sizing
+    /// pass and repaint once when the pointer enters or leaves a card.
+    pub(crate) fn set_comment_hover(&mut self, ui: &Ui, hover: Option<(u64, u32)>) {
+        if !ui.is_sizing_pass() && self.hovered_comment != hover {
+            self.hovered_comment = hover;
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn shown_preview(&self) -> Option<&PreviewPage> {
         self.layout_preview.as_ref()?.shown.as_ref()
     }
@@ -489,6 +500,7 @@ impl Default for CanvasState {
             comment_draft_id: None,
             pending_comment_focus: None,
             pane_comment: None,
+            hovered_comment: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,

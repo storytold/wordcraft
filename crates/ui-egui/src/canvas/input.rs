@@ -209,14 +209,14 @@ impl<'a> PageTextTool<'a> {
         Some(format!("{target}\n{}", crate::i18n::fmt(tl!("{key}+Click to follow link"), &[("key", self.link_key)])))
     }
 
-    /// The tip for the tracked change under `pos`: its kind, author and time (#7887).
-    fn revision_tip(&self, pos: Pos2) -> Option<String> {
+    /// The tracked change or comment under the pointer. A tracked change keeps its own tip.
+    fn markup_tip(&self, pos: Pos2) -> Option<String> {
         let (page, x, y) = page_of(self.body.pages, pos)?;
         let layout = &*self.layout;
         // The story under the pointer, as a click there takes it: a note or text box over the body.
         let story = pointer_story(&*self.app, layout, page, x, y, self.app.session.sel.focus.story);
         let at = layout.hit(page, x, y, story)?;
-        revision_under(&*self.app, layout, page, x, y, &at)
+        revision_under(&*self.app, layout, page, x, y, &at).or_else(|| super::comment_mark::tip(self.app, layout, page, x, y, &at))
     }
 
     /// Highlighter mode over page text (not over an object handle, off the page, in the selection
@@ -340,7 +340,7 @@ impl CanvasTool for PageTextTool<'_> {
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         // PLAN: assumed `ToolContext::tip(&mut self, tip: impl Into<Tooltip>)` (canvas-w1, S-L238).
         // A link's tip comes first: following the link is what a click there can do.
-        if let Some(tip) = self.link_tip(pointer.pos).or_else(|| self.revision_tip(pointer.pos)) {
+        if let Some(tip) = self.link_tip(pointer.pos).or_else(|| self.markup_tip(pointer.pos)) {
             cx.tip(tip);
         }
     }

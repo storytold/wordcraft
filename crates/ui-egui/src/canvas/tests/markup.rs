@@ -371,6 +371,34 @@ fn comment_harness() -> (H, u32) {
     comment_harness_in(egui::vec2(1440.0, 900.0), 6)
 }
 
+#[test]
+fn hovering_commented_text_identifies_the_comment_without_selecting_it() {
+    let (mut h, id) = comment_harness();
+    let caret = h.state().session.sel.clone();
+    let depth = h.state().session.undo_depth();
+    let anchor = wordcraft_engine::cmd::review::comment_list(&h.state().session)
+        .into_iter()
+        .find_map(|(comment, pos)| (comment == id).then_some(pos).flatten())
+        .unwrap();
+    let point = |h: &mut H, off| {
+        let c = h.state_mut().session.layout().caret(&Pos { off, ..anchor.clone() }).unwrap();
+        let at = screen(h, c.x, c.top + c.height / 2.0);
+        h.event(egui::Event::PointerMoved(at));
+        super::rest_for_tip(h);
+    };
+    let has_tip = |h: &H| h.query_all_by_label_contains("Comment Original").next().is_some();
+    point(&mut h, anchor.off + wordcraft_doc::para::OBJ.len_utf8() + 2);
+    assert!(has_tip(&h), "the tip identifies the comment on the word");
+    point(&mut h, 1);
+    assert!(!has_tip(&h), "the adjacent word has no comment");
+    h.state_mut().session.view.show_markup = false;
+    point(&mut h, anchor.off + wordcraft_doc::para::OBJ.len_utf8() + 2);
+    assert!(!has_tip(&h), "hidden markup has no comment tip");
+    assert_eq!(h.state().session.sel, caret);
+    assert_eq!(h.state().session.undo_depth(), depth);
+    assert_eq!(h.state().canvas.selected_balloon(), None);
+}
+
 /// [`comment_harness`] in a window of `size`, after `settle` frames.
 fn comment_harness_in(size: egui::Vec2, settle: usize) -> (H, u32) {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
@@ -468,6 +496,19 @@ fn selecting_a_balloon_emphasizes_its_own_commented_range() {
     assert!(comment_mark::ranges(h.state(), &layout).is_empty());
     assert_eq!(ordinary.len(), 2, "both commented words have ordinary shading");
     assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
+    let caret = h.state().session.sel.clone();
+    let card = h.state().canvas.balloon_rects.iter().find(|(id, _)| *id == ids[1]).unwrap().1;
+    h.event(egui::Event::PointerMoved(card.left_top() + vec2(30.0, 8.0)));
+    steps(&mut h, 2);
+    let preview = comment_mark::ranges(h.state(), &layout);
+    assert_eq!(preview.len(), 1, "hovering the second card previews one range");
+    assert!(has_outline(&h, preview[0]), "hovering the second card outlines its text");
+    assert!(!has_outline(&h, (0, ordinary[0].0)));
+    assert_eq!(h.state().canvas.selected_balloon(), None);
+    assert_eq!(h.state().session.sel, caret);
+    h.event(egui::Event::PointerGone);
+    steps(&mut h, 2);
+    assert!(!has_outline(&h, preview[0]), "leaving the card clears the temporary outline");
     for (index, id) in ids.into_iter().enumerate() {
         select_balloon_card(&mut h, id);
         let layout = h.state_mut().session.layout();
@@ -476,6 +517,9 @@ fn selecting_a_balloon_emphasizes_its_own_commented_range() {
         assert_eq!(Some(&session.sel.focus), anchors.iter().find(|(comment, _)| *comment == id).and_then(|(_, pos)| pos.as_ref()));
         let marks = comment_mark::ranges(h.state(), &layout);
         assert_eq!(marks.len(), 1);
+        if index == 1 {
+            assert_eq!(preview, marks, "the preview and the selected range agree");
+        }
         let mark = marks[0].1;
         let center = |r: wordcraft_geom::Rect| wordcraft_geom::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
         assert!(mark.contains(center(ordinary[index].0)));
@@ -517,6 +561,17 @@ fn picking_a_comment_in_the_pane_emphasizes_its_own_commented_range() {
     assert!(marks(&mut h).is_empty(), "no comment is picked yet");
     let caret = h.state().session.sel.clone();
 
+    let field = pane_comment_field(&h, "Note Violet").rect().center();
+    h.event(egui::Event::PointerMoved(field));
+    steps(&mut h, 2);
+    let preview = marks(&mut h);
+    assert_eq!(preview.len(), 1, "hovering a card outlines its text");
+    assert_eq!(h.state().canvas.pane_comment, None);
+    assert_eq!(h.state().session.sel, caret);
+    h.event(egui::Event::PointerGone);
+    steps(&mut h, 2);
+    assert!(marks(&mut h).is_empty(), "hover alone makes no lasting pick");
+
     let mut picked = Vec::new();
     for word in words {
         let field = h
@@ -534,6 +589,7 @@ fn picking_a_comment_in_the_pane_emphasizes_its_own_commented_range() {
         picked.push(mark[0]);
     }
     let (amber, violet) = (picked[0].1, picked[1].1);
+    assert_eq!(preview, [picked[1]], "the preview and the picked range agree");
     assert!(amber.x + amber.w <= violet.x, "each pick outlines only its own word: {amber:?} then {violet:?}");
 
     let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");

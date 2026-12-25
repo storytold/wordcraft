@@ -22,6 +22,7 @@ use crate::documents::Parked;
 /// Draws the Comments pane: New Comment and comment and reply cards with edit, go-to, reply, resolve or
 /// reopen, and delete actions.
 pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
+    let mut hovered = None;
     let ctx = ui.ctx().clone();
     if Button::new(tl!("New Comment").to_owned()).icon(IconSpec::svg(IconId::new("newComment"))).show(ui).clicked() {
         let _ = app.run("review.newComment", json!({"text": ""}));
@@ -34,9 +35,13 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
         for c in list.as_array().cloned().unwrap_or_default() {
             let id = c.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
-            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
+            let group = GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
+            if group.output.response.container_hovered() {
+                hovered = Some((document, id));
+            }
         }
     });
+    app.canvas.set_comment_hover(ui, hovered);
 }
 
 /// One comment's card: its time and state, its text, and its actions.
