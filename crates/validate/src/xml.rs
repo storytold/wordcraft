@@ -703,6 +703,7 @@ pub(crate) struct TableRetention {
     pub(crate) live_uri_payload_bytes: usize,
     pub(crate) live_prefix_payload_bytes: usize,
     pub(crate) live_uri_slot_count: usize,
+    pub(crate) uri_slot_high_water: usize,
     pub(crate) live_prefix_slot_count: usize,
     pub(crate) uri_metadata_capacity_bytes: usize,
     pub(crate) prefix_metadata_capacity_bytes: usize,
@@ -1287,7 +1288,9 @@ impl AttributeNamespaceTable {
 
         let mut live_uri_payload_bytes = 0usize;
         let mut live_uri_slot_count = 0usize;
+        let mut uri_slot_high_water = 0usize;
         for entry in &self.uri_slots {
+            uri_slot_high_water += 1;
             let (bytes, count) = match entry {
                 Some(slot) => (slot.uri.len(), 1),
                 None => (0, 0),
@@ -1338,12 +1341,25 @@ impl AttributeNamespaceTable {
             live_uri_payload_bytes,
             live_prefix_payload_bytes,
             live_uri_slot_count,
+            uri_slot_high_water,
             live_prefix_slot_count,
             uri_metadata_capacity_bytes,
             prefix_metadata_capacity_bytes,
             uri_payload_alloc: self.uri_payload_alloc,
             prefix_payload_alloc: self.prefix_payload_alloc,
         }
+    }
+
+    fn uri_slot_handle(&self, slot_idx: usize) -> Option<UriHandle> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_slots*1";
+            scope: "test-only read of one dynamic URI slot handle by slot index";
+            loss: "none";
+            fallback: "return Some(handle) when slot_idx is currently occupied and None when free or out of range";
+            package_loss: "independent";
+        }
+        self.uri_slots.get(slot_idx).and_then(Option::as_ref).map(|slot| slot.handle)
     }
 
     fn set_next_uri_id_for_test(&mut self, next: u64) {
@@ -1556,6 +1572,11 @@ impl<'a> XmlReader<'a> {
     #[cfg(test)]
     pub(crate) fn table_retention(&self) -> TableRetention {
         self.attr_namespaces.retention()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_uri_slot(&self, slot_idx: usize) -> Option<UriHandle> {
+        self.attr_namespaces.uri_slot_handle(slot_idx)
     }
 
     #[cfg(test)]
