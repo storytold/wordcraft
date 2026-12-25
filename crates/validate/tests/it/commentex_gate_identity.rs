@@ -676,8 +676,8 @@ fn a8_undecodable_selected_c_with_doctype_prefix_and_clean_twin_does_not_join() 
 // =================================================================================================
 
 /// M2-2: Three owners where main and glossary1 share (E, C), and glossary2 shares E while its C is
-/// named `word/commentsIds.xml for word/document.xml` (via `%20`): all 3 owners must receive
-/// distinct disclosures, and the third quotes the non-plain C path.
+/// named `word/commentsIds.xml for word/document.xml` (with literal spaces): all 3 owners must
+/// receive distinct disclosures, and the third quotes the non-plain C path.
 #[test]
 fn m2_2_three_owner_embedded_for_collision_emits_three_distinct_quoted_notices() {
     let ext = format!("{DT_E}{}", e_body("00000001"));
