@@ -955,6 +955,7 @@ impl Relink<'_> {
     /// Earlier formatting can also carry a tracked cell merge from the source document.
     fn shift_cell_changes(&self, mut props: &mut CellProps) {
         loop {
+            props.del = props.del.and_then(|id| self.rev_id(id));
             props.merge_change = props.merge_change.and_then(|merge| self.rev_id(merge.rev).map(|rev| CellMergeChange { rev, ..merge }));
             self.shift_change(&mut props.fmt_change);
             let Some(change) = props.fmt_change.as_deref_mut() else { break };

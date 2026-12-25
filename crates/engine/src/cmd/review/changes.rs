@@ -187,6 +187,7 @@ pub(crate) enum Scope {
     Row,
     Cell,
     Merge,
+    CellDelete,
 }
 
 /// The navigated style change, when the selection is still the one navigation made.
@@ -224,16 +225,45 @@ fn is_target(c: &Change, t: &ReviewTarget) -> bool {
     c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
 }
 
+/// Reject only the text deletions made with the cells. Old deletions and
+/// other authors' insertions in the restored cells still belong to them.
+fn restore_cell_text(blocks: &mut wordcraft_doc::Blocks, rev: u32) {
+    let mut pending = vec![blocks];
+    while let Some(blocks) = pending.pop() {
+        for block in blocks {
+            match std::sync::Arc::make_mut(block) {
+                wordcraft_doc::Block::Para(p) => {
+                    if p.mark.del == Some(rev) {
+                        p.mark.del = None;
+                    }
+                    for run in &mut p.runs {
+                        if run.props.del == Some(rev) {
+                            run.props.del = None;
+                        }
+                    }
+                    p.normalize();
+                    p.touch();
+                }
+                wordcraft_doc::Block::Table(t) => {
+                    pending.extend(t.rows.iter_mut().flat_map(|r| &mut r.cells).map(|c| &mut c.blocks));
+                }
+            }
+        }
+    }
+}
+
 /// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
 /// Returns whether it was still there.
 fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, scope: Scope, accept: bool) -> Result<bool, CmdError> {
     let Some((tp, r, c)) = path.cell() else { return Ok(false) };
     let Some(t) = s.doc.table(story, &tp) else { return Ok(false) };
     let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
+    let deletion = cell.and_then(|x| x.props.del);
     let there = match scope {
         Scope::Table => t.props.fmt_change.is_some(),
         Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
+        Scope::CellDelete => deletion.is_some(),
         Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
     };
     if !there {
@@ -255,6 +285,21 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
                 cell.props.merge_change = merge;
             }
         }
+        Scope::CellDelete => {
+            let Some(rev) = deletion else { return Ok(false) };
+            if accept {
+                t.accept_deleted_cells(Some(rev));
+                if t.rows.is_empty() {
+                    s.doc.remove_block(story, &tp)?;
+                }
+            } else {
+                for cell in t.rows.iter_mut().flat_map(|row| &mut row.cells).filter(|c| c.props.del == Some(rev)) {
+                    cell.props.del = None;
+                    restore_cell_text(&mut cell.blocks, rev);
+                }
+            }
+            s.clamp_selection();
+        }
         // Accepted or rejected alike, only the record goes: the cells stay as they are (Word).
         Scope::Merge => {
             if let Some(cell) = t.rows.get_mut(r).and_then(|x| x.cells.get_mut(c)) {
@@ -266,7 +311,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
 }
 
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
-/// `delete`, `format`, `cellMerge`, `cellSplit`), revision, and for a formatting change the
+/// `delete`, `format`, `cellMerge`, `cellSplit`, `cellDelete`), revision, and for a formatting change the
 /// properties it set; for a style-definition change, the style's id; whether it is a table's,
 /// row's or cell's (resolved with the cell, [`resolve_cell`]).
 struct Change {
@@ -616,6 +661,9 @@ fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u
 // formatting change (one is built without it, but one from elsewhere may hold it).
 fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
+        if let Some(id) = c.del {
+            f(id);
+        }
         if let Some(m) = c.merge_change {
             f(m.rev);
         }
@@ -630,6 +678,7 @@ fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMu
 fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option<u32>]) -> bool {
     let mut changed = false;
     loop {
+        changed |= remap_opt_rev(&mut c.del, remap);
         if let Some(m) = c.merge_change {
             let next = lookup_rev(m.rev, remap).map(|rev| wordcraft_doc::props::CellMergeChange { rev, ..m });
             if next != c.merge_change {
@@ -1090,6 +1139,11 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         }
     }
     let (a, b) = s.sel.ordered();
+    // At a deleted cell, resolve its structural change with the other cells
+    // of that revision in this table, even when the cell has no text.
+    if a == b && resolve_scope(s, a.story, &a.path, Scope::CellDelete, accept)? {
+        return if next { select_next_unresolved(s) } else { sel_result(s) };
+    }
     // Capture this before text revisions are resolved: accepting a deletion or rejecting an
     // insertion can change the body's end position.
     let whole_body = a != b && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
@@ -1148,6 +1202,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
 
 fn changes(s: &Session) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
+    let mut deleted_cells = std::collections::BTreeSet::new();
     let mk = |path: &wordcraft_doc::Path, off| Pos { story: StoryRef::Body, path: path.clone(), off };
     // Style-definition changes sit at the start of the document, as Word shows them.
     let start = s.doc.start_of(StoryRef::Body);
@@ -1178,6 +1233,19 @@ fn changes(s: &Session) -> Vec<Change> {
             ];
             for (scope, rev, props) in found.into_iter().flatten() {
                 out.push(Change { scope: Some(scope), ..Change::format(mk(&path, 0), mk(&path, 0), rev, props) });
+            }
+            if let Some(rev) = cell.and_then(|x| x.props.del)
+                && deleted_cells.insert((tp, rev))
+            {
+                out.push(Change {
+                    a: mk(&path, 0),
+                    b: mk(&path, 0),
+                    kind: "cellDelete",
+                    rev: Some(rev),
+                    props: Vec::new(),
+                    style: None,
+                    scope: Some(Scope::CellDelete),
+                });
             }
             // A tracked merge or split of the cell: merged cells when the cell is in a merge after
             // it, else split cells (Word for Windows).
@@ -1405,6 +1473,7 @@ pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
                     v["props"] = json!(c.props);
                 }
                 match c.kind {
+                    "cellDelete" => v["description"] = json!("Deleted cells"),
                     "cellMerge" => v["description"] = json!("Merged cells"),
                     "cellSplit" => v["description"] = json!("Split cells"),
                     _ => {}

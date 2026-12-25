@@ -222,7 +222,7 @@ fn strip_row(r: &RowProps) -> RowProps {
     RowProps { fmt_change: None, ..r.clone() }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
-    CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
+    CellProps { fmt_change: None, merge_change: None, del: None, span: 0, vmerge: VMerge::None, ..c.clone() }
 }
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
@@ -487,13 +487,14 @@ pub fn resolve_containers(blocks: &mut Blocks, accept: bool, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
-    for b in blocks.iter_mut() {
+    let before = blocks.len();
+    blocks.retain_mut(|b| {
         let needs = match &**b {
             Block::Para(p) => p.section.as_ref().is_some_and(|s| s.fmt_change.is_some()),
             Block::Table(_) => true,
         };
         if !needs {
-            continue;
+            return true;
         }
         match Arc::make_mut(b) {
             Block::Para(p) => {
@@ -504,15 +505,26 @@ pub fn resolve_containers(blocks: &mut Blocks, accept: bool, depth: usize) {
             }
             Block::Table(t) => {
                 resolve_table(t, accept);
+                if accept && t.rows.iter().flat_map(|r| &r.cells).any(|c| c.props.del.is_some()) {
+                    t.accept_deleted_cells(None);
+                    if t.rows.is_empty() {
+                        return false;
+                    }
+                }
                 for r in &mut t.rows {
                     resolve_row(r, accept);
                     for c in &mut r.cells {
+                        c.props.del = None;
                         resolve_cell(c, accept);
                         resolve_containers(&mut c.blocks, accept, depth + 1);
                     }
                 }
             }
         }
+        true
+    });
+    if blocks.len() != before && (blocks.is_empty() || blocks.last().is_some_and(|b| b.as_table().is_some())) {
+        blocks.push(wordcraft_doc::para_block(Paragraph::new()));
     }
 }
 
@@ -536,7 +548,7 @@ pub fn resolve_row(r: &mut Row, accept: bool) {
 pub fn resolve_cell(c: &mut Cell, accept: bool) {
     c.props.merge_change = None;
     if let Some(ch) = c.props.fmt_change.take().filter(|_| !accept) {
-        c.props = CellProps { fmt_change: None, merge_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
+        c.props = CellProps { fmt_change: None, merge_change: None, del: c.props.del, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
     }
 }
 
@@ -588,8 +600,8 @@ pub fn cell_diff(c: &CellProps) -> Vec<Value> {
         .as_ref()
         .map(|ch| {
             diff(
-                &CellProps { fmt_change: None, merge_change: None, ..ch.old.clone() },
-                &CellProps { fmt_change: None, merge_change: None, ..c.clone() },
+                &CellProps { fmt_change: None, merge_change: None, del: None, ..ch.old.clone() },
+                &CellProps { fmt_change: None, merge_change: None, del: None, ..c.clone() },
             )
         })
         .unwrap_or_default()

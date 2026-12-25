@@ -309,6 +309,9 @@ pub struct CellProps {
     /// Tracked vertical merge or split of the cell (`w:cellMerge`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_change: Option<CellMergeChange>,
+    /// Tracked cell deletion (`w:cellDel`), a document revision index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub del: Option<u32>,
     /// A picture behind the cell's content (an ODF cell's `style:background-image`; Word has
     /// none).
     #[serde(skip_serializing_if = "Option::is_none")]

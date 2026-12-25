@@ -70,7 +70,7 @@ pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
     let story = s.sel.focus.story;
     let Some(t) = s.doc.table(story, &tp) else { return Err(CmdError::Failed("no table".into())) };
     let ncols = t.cols();
-    if ncols <= 1 {
+    if ncols <= 1 && !s.doc.settings.track_changes {
         return del_table(s, &Value::Null);
     }
     // Every grid column a selected cell covers goes (the caret's alone without a selection).
@@ -83,24 +83,32 @@ pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
     if cols.is_empty() {
         cols.insert(t.grid_col(r, c));
     }
-    if cols.len() >= ncols {
+    if cols.len() >= ncols && !s.doc.settings.track_changes {
         return del_table(s, &Value::Null);
     }
     // The cells that go with those columns, and their text: those all of whose columns go
     // (a merged cell that also spans a kept column just narrows, keeping its text).
     let mut prefixes = Vec::new();
+    let mut deleted = Vec::new();
     for (rr, row) in t.rows.iter().enumerate() {
         for (cc, x) in row.cells.iter().enumerate() {
             let g = t.grid_col(rr, cc);
             let covered = g..g.saturating_add(x.span()).min(ncols);
             if !covered.is_empty() && covered.clone().all(|k| cols.contains(&k)) {
                 prefixes.push(cell_prefix(&tp, rr, cc));
+                deleted.push((rr, cc));
             }
         }
     }
     let spans = text_spans(s, story, &prefixes);
-    if let Some(done) = guard_delete(s, &spans)? {
-        return Ok(done);
+    if let Some(rev) = super::clear::deletion_revision(s, &spans, true)? {
+        let t = s.doc.table_mut(story, &tp)?;
+        for (rr, cc) in deleted {
+            if let Some(cell) = t.rows.get_mut(rr).and_then(|row| row.cells.get_mut(cc)) {
+                cell.props.del.get_or_insert(rev);
+            }
+        }
+        return sel_result(s);
     }
     let t = s.doc.table_mut(story, &tp)?;
     for g in cols.iter().rev() {
