@@ -189,8 +189,8 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                     // The picker keeps its wheel proposal until Commit; the document still supplies the last committed font.
                     let picked = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::given(family));
                     follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
-                    if let Some(f) = &picked.picked {
-                        let _ = app.run("format.font", json!({"name": f}));
+                    if let Some(params) = crate::widgets::font_box::picked_font_params(&picked) {
+                        let _ = app.run("format.font", params);
                     }
 
                     let size = st.get("size").and_then(Value::as_f64).map(number_text).unwrap_or_default();

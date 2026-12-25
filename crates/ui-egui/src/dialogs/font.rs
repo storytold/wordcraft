@@ -424,12 +424,12 @@ fn font_row(
     settings: &mut FontPickerSettings,
     shown_as: Option<&str>,
     asks: &mut Vec<Asks>,
-) {
+) -> Option<(bool, bool)> {
     // Before the catalog check, so the grid's columns stay in step without one.
     Text::new(label.clone()).show(ui);
     let Some(catalog) = catalog.get() else {
         Text::new(Label::from(family.clone())).show(ui);
-        return;
+        return None;
     };
     let actions = [Label::from(tl!("Add Font…")), Label::from(tl!("Load System Installed Fonts…"))];
     let mut out = font_picker(label, Bind::bound(family), catalog, Bind::bound(settings), &actions, shown_as).show(ui);
@@ -439,6 +439,7 @@ fn font_row(
         Some(1) => asks.push(Asks::Run("font.loadSystem".into(), json!({}))),
         _ => {}
     }
+    crate::widgets::font_box::face_emphasis(&out)
 }
 
 /// A check box over `value`; true when this pass ticked or cleared it.
@@ -468,8 +469,8 @@ impl WordForm for FontForm {
         Stack::new().surface(SurfaceKind::Frame).pad(Pad::Regular).fill_width().show(ui, |ui, _| {
             Grid::new(&FONT_COLUMNS).fill_width().show(ui, |ui, _| {
                 // Word's two font boxes when East Asian text is in use: the Asian text font, then the Latin one.
-                if self.asian {
-                    font_row(
+                if self.asian
+                    && let Some(emphasis) = font_row(
                         ui,
                         Label::from(tl!("Asian text font:")),
                         &mut self.font_ea,
@@ -477,10 +478,16 @@ impl WordForm for FontForm {
                         &mut self.settings,
                         self.shown_as_ea.as_deref(),
                         asks,
-                    );
+                    )
+                {
+                    (self.bold, self.italic) = emphasis;
                 }
                 let latin = if self.asian { tl!("Latin text font:") } else { tl!("Font:") };
-                font_row(ui, Label::from(latin), &mut self.font, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks);
+                if let Some(emphasis) =
+                    font_row(ui, Label::from(latin), &mut self.font, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks)
+                {
+                    (self.bold, self.italic) = emphasis;
+                }
                 Text::new(Label::from(tl!("Size:"))).show(ui);
                 NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0).show(ui);
                 Text::new(Label::from(tl!("Font color:"))).show(ui);

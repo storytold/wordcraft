@@ -93,9 +93,31 @@ pub fn font_picker<'a>(
 pub(crate) fn picked_face_name(catalog: &Catalog, family: &str, style: &str) -> String {
     let faces = catalog.styles(family);
     match faces.iter().find(|f| f.style.eq_ignore_ascii_case(style)) {
-        Some(face) => face.legacy_family.clone().unwrap_or_else(|| wordcraft_fonts::legacy_family(&face.family, &face.style)),
+        Some(face) => face
+            .legacy_family
+            .as_ref()
+            .filter(|name| !name.eq_ignore_ascii_case(&face.family))
+            .cloned()
+            .unwrap_or_else(|| wordcraft_fonts::legacy_family(&face.family, &face.style)),
         None => wordcraft_fonts::legacy_family(family, style),
     }
+}
+
+/// A face such as Inter Bold has the same stored family as Inter Regular. The other
+/// weights carry their weight in the family name, so SemiBold must not also turn on Bold.
+pub(crate) fn face_emphasis(out: &FontPickerOutput) -> Option<(bool, bool)> {
+    use craft::font_manager::craft_font_catalog::{style_italic, style_weight};
+    let style = wordcraft_fonts::base_style(out.picked_style.as_deref()?);
+    Some((style_weight(style) == 700.0, style_italic(style)))
+}
+
+/// A typed family or a wheel step has no picked style and keeps the current emphasis.
+pub(crate) fn picked_font_params(out: &FontPickerOutput) -> Option<serde_json::Value> {
+    let name = out.picked.as_ref()?;
+    Some(match face_emphasis(out) {
+        Some((bold, italic)) => json!({"name": name, "bold": bold, "italic": italic}),
+        None => json!({"name": name}),
+    })
 }
 
 /// A pick from an expanded family's style rows commits the family alone: name the picked face
