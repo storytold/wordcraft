@@ -155,7 +155,7 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
 
 /// The offset just past the page breaks at the start of the paragraph at `pos`, skipping bookmark
 /// marks among them (a `_Ref` bookmark may start before the breaks): its text starts there.
-pub(crate) fn leading_breaks(doc: &Document, pos: &Pos) -> usize {
+pub fn leading_breaks(doc: &Document, pos: &Pos) -> usize {
     let Some(p) = doc.para(pos.story, &pos.path) else { return 0 };
     let mut after = 0;
     for (i, c) in p.text.char_indices() {
