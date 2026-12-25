@@ -1108,6 +1108,57 @@ fn triple_borders_export_three_lines() {
     }
 }
 
+/// #11670: OOXML compound borders export as 2 or 3 separate strokes with thick/thin weights
+/// and distinct gaps rather than a single solid bar.
+#[test]
+fn compound_borders_export_distinct_bands() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders};
+    let pdf = |style: BorderStyle| {
+        let mut p = Paragraph::with_text("Letterhead", CharProps::default());
+        p.props.borders = Some(Borders { bottom: Some(Border { style, width: 3.0, color: None, space: 1.0 }), ..Default::default() });
+        let mut d = Document::new();
+        d.body = vec![para_block(p)];
+        export(&d, &PdfOptions { tagged: false, ..Default::default() }).unwrap()
+    };
+    let paths = |style: BorderStyle| count_glyphs_and_paths(&pdf(style)).1;
+    let flat = |style: BorderStyle| -> Vec<(kurbo::Point, kurbo::Point, f64)> {
+        let mut segs: Vec<_> =
+            stroked_segments(&pdf(style)).into_iter().filter(|(a, b, _)| (a.y - b.y).abs() < 1e-3 && (a.x - b.x).abs() > 1.0).collect();
+        segs.sort_by(|l, r| l.0.y.total_cmp(&r.0.y));
+        segs
+    };
+    let single = paths(BorderStyle::Single);
+    for style in [
+        BorderStyle::ThinThickSmallGap,
+        BorderStyle::ThickThinSmallGap,
+        BorderStyle::ThinThickMediumGap,
+        BorderStyle::ThickThinMediumGap,
+        BorderStyle::ThinThickLargeGap,
+        BorderStyle::ThickThinLargeGap,
+    ] {
+        assert_eq!(paths(style), single + 1, "{style:?} should export 2 strokes");
+    }
+    for style in [BorderStyle::ThinThickThinSmallGap, BorderStyle::ThinThickThinMediumGap, BorderStyle::ThinThickThinLargeGap] {
+        assert_eq!(paths(style), single + 2, "{style:?} should export 3 strokes");
+    }
+    let tt = flat(BorderStyle::ThickThinSmallGap);
+    assert_eq!(tt.len(), 2, "{tt:?}");
+    assert!(tt[0].2 > tt[1].2, "thick top then thin bottom: {tt:?}");
+    let tth = flat(BorderStyle::ThinThickSmallGap);
+    assert_eq!(tth.len(), 2, "{tth:?}");
+    assert!(tth[0].2 < tth[1].2, "thin top then thick bottom: {tth:?}");
+    let ttt = flat(BorderStyle::ThinThickThinSmallGap);
+    assert_eq!(ttt.len(), 3, "{ttt:?}");
+    assert!(ttt[1].2 > ttt[0].2 && ttt[1].2 > ttt[2].2, "thick middle stroke: {ttt:?}");
+
+    let span = |style: BorderStyle| {
+        let s = flat(style);
+        s.last().unwrap().0.y - s.first().unwrap().0.y
+    };
+    assert!(span(BorderStyle::ThickThinSmallGap) < span(BorderStyle::ThickThinMediumGap));
+    assert!(span(BorderStyle::ThickThinMediumGap) < span(BorderStyle::ThickThinLargeGap));
+}
+
 #[test]
 fn field_results_are_extractable_text() {
     // Issue #97 (test from #112 by @LloydNicholson): a REF field's result, not the U+FFFC

@@ -108,6 +108,67 @@ fn triple_strokes_draw_three_lines() {
     assert_eq!(runs(line(2.0, 10.0, 18.0, 10.0, Stroke::Double), false), 2, "horizontal double");
 }
 
+#[test]
+fn compound_strokes_draw_distinct_thick_and_thin_bands() {
+    let line = |x0: f32, y0: f32, x1: f32, y1: f32, stroke: Stroke| Draw::Line {
+        x0,
+        y0,
+        x1,
+        y1,
+        width: 1.0,
+        color: Rgb::BLACK,
+        stroke,
+        alpha: 1.0,
+        text_bg: None,
+    };
+    // Lengths and outer span of dark runs walking across the line at its middle.
+    let measure = |it: Draw, vertical: bool| -> (Vec<usize>, usize) {
+        let r = render_items(&Document::new(), &[it], wordcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), 8.0, &RenderOptions::default());
+        let mut lens = Vec::new();
+        let mut run = 0;
+        let mut first = None;
+        let mut last = 0;
+        for i in 0..r.width.min(r.height) {
+            let px = if vertical { r.pixel(i, 80) } else { r.pixel(80, i) };
+            if px[3] > 128 {
+                if first.is_none() {
+                    first = Some(i as usize);
+                }
+                last = i as usize;
+                run += 1;
+            } else if run > 0 {
+                lens.push(run);
+                run = 0;
+            }
+        }
+        if run > 0 {
+            lens.push(run);
+        }
+        let span = first.map_or(0, |f| last - f + 1);
+        (lens, span)
+    };
+    let (thick_thin, small_span) = measure(line(2.0, 10.0, 18.0, 10.0, Stroke::ThickThinSmallGap), false);
+    assert_eq!(thick_thin.len(), 2, "thick-thin small gap: {thick_thin:?}");
+    assert!(thick_thin[0] > thick_thin[1], "thick top stroke then thin bottom stroke: {thick_thin:?}");
+
+    let (thin_thick, _) = measure(line(2.0, 10.0, 18.0, 10.0, Stroke::ThinThickSmallGap), false);
+    assert_eq!(thin_thick.len(), 2, "thin-thick small gap: {thin_thick:?}");
+    assert!(thin_thick[0] < thin_thick[1], "thin top stroke then thick bottom stroke: {thin_thick:?}");
+
+    let (triple, _) = measure(line(2.0, 10.0, 18.0, 10.0, Stroke::ThinThickThinSmallGap), false);
+    assert_eq!(triple.len(), 3, "thin-thick-thin small gap: {triple:?}");
+    assert!(triple[1] > triple[0] && triple[1] > triple[2], "thick middle stroke: {triple:?}");
+
+    let (v_two, _) = measure(line(10.0, 2.0, 10.0, 18.0, Stroke::ThickThinSmallGap), true);
+    assert_eq!(v_two.len(), 2, "vertical thick-thin: {v_two:?}");
+    let (v_three, _) = measure(line(10.0, 2.0, 10.0, 18.0, Stroke::ThinThickThinSmallGap), true);
+    assert_eq!(v_three.len(), 3, "vertical thin-thick-thin: {v_three:?}");
+
+    let (_, medium_span) = measure(line(2.0, 10.0, 18.0, 10.0, Stroke::ThickThinMediumGap), false);
+    let (_, large_span) = measure(line(2.0, 10.0, 18.0, 10.0, Stroke::ThickThinLargeGap), false);
+    assert!(small_span < medium_span && medium_span < large_span, "gaps grow: {small_span} < {medium_span} < {large_span}");
+}
+
 /// `rgb_jpeg` with `tag` in a comment segment, so each copy is a picture of its own (the document
 /// keeps equal bytes once).
 fn photo(rgb_jpeg: &[u8], tag: u8) -> Vec<u8> {

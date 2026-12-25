@@ -114,6 +114,17 @@ pub enum Stroke {
     BorderDotted,
     BorderDashed,
     BorderDotDash,
+    /// OOXML compound borders: two or three parallel lines of thin and thick weight separated by
+    /// a small, medium or large gap.
+    ThinThickSmallGap,
+    ThickThinSmallGap,
+    ThinThickThinSmallGap,
+    ThinThickMediumGap,
+    ThickThinMediumGap,
+    ThinThickThinMediumGap,
+    ThinThickLargeGap,
+    ThickThinLargeGap,
+    ThinThickThinLargeGap,
 }
 
 impl Stroke {
@@ -126,7 +137,57 @@ impl Stroke {
             Stroke::BorderDotted => Some(&[1.0, 1.0]),
             Stroke::BorderDashed => Some(&[3.0, 1.0]),
             Stroke::BorderDotDash => Some(&[3.0, 1.0, 1.0, 1.0]),
-            Stroke::Solid | Stroke::Double | Stroke::Triple | Stroke::Wave => None,
+            Stroke::Solid
+            | Stroke::Double
+            | Stroke::Triple
+            | Stroke::Wave
+            | Stroke::ThinThickSmallGap
+            | Stroke::ThickThinSmallGap
+            | Stroke::ThinThickThinSmallGap
+            | Stroke::ThinThickMediumGap
+            | Stroke::ThickThinMediumGap
+            | Stroke::ThinThickThinMediumGap
+            | Stroke::ThinThickLargeGap
+            | Stroke::ThickThinLargeGap
+            | Stroke::ThinThickThinLargeGap => None,
+        }
+    }
+
+    /// Parallel lines of a multi-line border: `(offset, thickness)` in multiples of the border's
+    /// base width, or `None` for single-path strokes.
+    ///
+    /// Positive `offset` shifts along the left-hand normal `(-dy, dx)` — downward for a
+    /// left-to-right horizontal line and leftward for a top-to-bottom vertical line. Negative
+    /// offsets therefore sit above (or right of) the centre line, so `ThickThin*` draws the thick
+    /// stroke on top and the thin stroke below on a left-to-right horizontal rule.
+    pub fn bands(self) -> Option<&'static [(f32, f32)]> {
+        const DOUBLE: &[(f32, f32)] = &[(-0.9, 0.6), (0.9, 0.6)];
+        const TRIPLE: &[(f32, f32)] = &[(-1.8, 0.6), (0.0, 0.6), (1.8, 0.6)];
+        // Thick = 1.0w, thin = 0.4w; gaps = 0.5w (small), 1.0w (medium), 1.5w (large).
+        const THIN_THICK_SMALL: &[(f32, f32)] = &[(-0.75, 0.4), (0.45, 1.0)];
+        const THICK_THIN_SMALL: &[(f32, f32)] = &[(-0.45, 1.0), (0.75, 0.4)];
+        const THIN_THICK_THIN_SMALL: &[(f32, f32)] = &[(-1.2, 0.4), (0.0, 1.0), (1.2, 0.4)];
+        const THIN_THICK_MEDIUM: &[(f32, f32)] = &[(-1.0, 0.4), (0.7, 1.0)];
+        const THICK_THIN_MEDIUM: &[(f32, f32)] = &[(-0.7, 1.0), (1.0, 0.4)];
+        const THIN_THICK_THIN_MEDIUM: &[(f32, f32)] = &[(-1.7, 0.4), (0.0, 1.0), (1.7, 0.4)];
+        const THIN_THICK_LARGE: &[(f32, f32)] = &[(-1.25, 0.4), (0.95, 1.0)];
+        const THICK_THIN_LARGE: &[(f32, f32)] = &[(-0.95, 1.0), (1.25, 0.4)];
+        const THIN_THICK_THIN_LARGE: &[(f32, f32)] = &[(-2.2, 0.4), (0.0, 1.0), (2.2, 0.4)];
+        match self {
+            Stroke::Double => Some(DOUBLE),
+            Stroke::Triple => Some(TRIPLE),
+            Stroke::ThinThickSmallGap => Some(THIN_THICK_SMALL),
+            Stroke::ThickThinSmallGap => Some(THICK_THIN_SMALL),
+            Stroke::ThinThickThinSmallGap => Some(THIN_THICK_THIN_SMALL),
+            Stroke::ThinThickMediumGap => Some(THIN_THICK_MEDIUM),
+            Stroke::ThickThinMediumGap => Some(THICK_THIN_MEDIUM),
+            Stroke::ThinThickThinMediumGap => Some(THIN_THICK_THIN_MEDIUM),
+            Stroke::ThinThickLargeGap => Some(THIN_THICK_LARGE),
+            Stroke::ThickThinLargeGap => Some(THICK_THIN_LARGE),
+            Stroke::ThinThickThinLargeGap => Some(THIN_THICK_THIN_LARGE),
+            Stroke::Solid | Stroke::Dotted | Stroke::Dashed | Stroke::Wave | Stroke::BorderDotted | Stroke::BorderDashed | Stroke::BorderDotDash => {
+                None
+            }
         }
     }
 }

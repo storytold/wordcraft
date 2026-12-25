@@ -20185,6 +20185,47 @@ fn triple_table_borders_draw_triple_lines() {
     assert_eq!(strokes, vec![display::Stroke::Double, display::Stroke::Solid, display::Stroke::Triple, display::Stroke::Triple]);
 }
 
+/// #11670: all 9 OOXML compound border styles map to their own `display::Stroke` variants with
+/// distinct thick/thin bands and increasing gap sizes instead of collapsing to `Stroke::Solid`.
+#[test]
+fn compound_borders_map_to_distinct_strokes() {
+    let cases = [
+        (BorderStyle::ThinThickSmallGap, display::Stroke::ThinThickSmallGap, 2),
+        (BorderStyle::ThickThinSmallGap, display::Stroke::ThickThinSmallGap, 2),
+        (BorderStyle::ThinThickThinSmallGap, display::Stroke::ThinThickThinSmallGap, 3),
+        (BorderStyle::ThinThickMediumGap, display::Stroke::ThinThickMediumGap, 2),
+        (BorderStyle::ThickThinMediumGap, display::Stroke::ThickThinMediumGap, 2),
+        (BorderStyle::ThinThickThinMediumGap, display::Stroke::ThinThickThinMediumGap, 3),
+        (BorderStyle::ThinThickLargeGap, display::Stroke::ThinThickLargeGap, 2),
+        (BorderStyle::ThickThinLargeGap, display::Stroke::ThickThinLargeGap, 2),
+        (BorderStyle::ThinThickThinLargeGap, display::Stroke::ThinThickThinLargeGap, 3),
+    ];
+    for (style, expected, n_bands) in cases {
+        let mut d = Document::from_text("Letterhead");
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.borders = Some(Borders { bottom: Some(Border { style, width: 3.0, color: None, space: 1.0 }), ..Default::default() });
+        let l = lay(&d);
+        let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+        let strokes: Vec<_> = items.iter().filter_map(|i| if let display::Draw::Line { stroke, .. } = i { Some(*stroke) } else { None }).collect();
+        assert_eq!(strokes, vec![expected], "{style:?}");
+        let bands = expected.bands().expect("compound stroke must define bands");
+        assert_eq!(bands.len(), n_bands, "{expected:?}");
+        assert!(expected.dashes().is_none(), "{expected:?} is not dashed");
+    }
+    let gap = |s: display::Stroke| {
+        let b = s.bands().unwrap();
+        (b[1].0 - b[1].1 / 2.0) - (b[0].0 + b[0].1 / 2.0)
+    };
+    let tt = display::Stroke::ThickThinSmallGap.bands().unwrap();
+    assert!(tt[0].0 < tt[1].0 && tt[0].1 > tt[1].1, "thick above thin: {tt:?}");
+    let tth = display::Stroke::ThinThickSmallGap.bands().unwrap();
+    assert!(tth[0].0 < tth[1].0 && tth[0].1 < tth[1].1, "thin above thick: {tth:?}");
+    let ttt = display::Stroke::ThinThickThinSmallGap.bands().unwrap();
+    assert!(ttt[1].1 > ttt[0].1 && ttt[1].1 > ttt[2].1, "thin-thick-thin: {ttt:?}");
+    assert!(gap(display::Stroke::ThickThinSmallGap) < gap(display::Stroke::ThickThinMediumGap));
+    assert!(gap(display::Stroke::ThickThinMediumGap) < gap(display::Stroke::ThickThinLargeGap));
+}
+
 #[test]
 fn row_nil_overrides_style() {
     crate::test_fonts();

@@ -770,36 +770,25 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     }
     let (dx, dy) = (x1 - x0, y1 - y0);
     let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-    match *stroke {
-        Stroke::Wave => {
-            let amp = (w * 1.2).max(0.8);
-            ctx.set_stroke(kurbo::Stroke::new(w * 0.8));
-            ctx.stroke_path(&wave_path(x0, y0, x1, y1, amp));
+    if let Some(bands) = stroke.bands() {
+        let (ux, uy) = (-dy / len, dx / len);
+        for &(off, thick) in bands {
+            let d = w * f64::from(off);
+            ctx.set_stroke(kurbo::Stroke::new(w * f64::from(thick)).with_caps(kurbo::Cap::Butt));
+            stroke_segment(ctx, (x0, y0, x1, y1), (ux * d, uy * d));
         }
-        // Three thin lines, spaced as a double's, across the line's direction (so a vertical
-        // border's lines stand side by side).
-        Stroke::Triple => {
-            let (nx, ny) = (-dy / len * w * 1.8, dx / len * w * 1.8);
-            ctx.set_stroke(kurbo::Stroke::new(w * 0.6));
-            for k in [-1.0, 0.0, 1.0] {
-                stroke_segment(ctx, (x0, y0, x1, y1), (nx * k, ny * k));
-            }
-        }
-        Stroke::Double => {
-            let (nx, ny) = (-dy / len * w * 0.9, dx / len * w * 0.9);
-            ctx.set_stroke(kurbo::Stroke::new(w * 0.6).with_caps(kurbo::Cap::Butt));
-            stroke_segment(ctx, (x0, y0, x1, y1), (nx, ny));
-            stroke_segment(ctx, (x0, y0, x1, y1), (-nx, -ny));
-        }
-        _ => {
-            let (st, off) = match snap_rule(fr.view, (x0, y0, x1, y1), w) {
-                // The width is across the rule: in points by the scale that way.
-                Some((w_px, off)) => (kurbo::Stroke { width: w_px / rule_scale(fr.view, y0 == y1), ..st }, off),
-                None => (st, (0.0, 0.0)),
-            };
-            ctx.set_stroke(st);
-            stroke_segment(ctx, (x0, y0, x1, y1), off);
-        }
+    } else if *stroke == Stroke::Wave {
+        let amp = (w * 1.2).max(0.8);
+        ctx.set_stroke(kurbo::Stroke::new(w * 0.8));
+        ctx.stroke_path(&wave_path(x0, y0, x1, y1, amp));
+    } else {
+        let (st, off) = match snap_rule(fr.view, (x0, y0, x1, y1), w) {
+            // The width is across the rule: in points by the scale that way.
+            Some((w_px, off)) => (kurbo::Stroke { width: w_px / rule_scale(fr.view, y0 == y1), ..st }, off),
+            None => (st, (0.0, 0.0)),
+        };
+        ctx.set_stroke(st);
+        stroke_segment(ctx, (x0, y0, x1, y1), off);
     }
 }
 
