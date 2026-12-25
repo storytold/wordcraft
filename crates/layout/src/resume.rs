@@ -227,7 +227,10 @@ impl Run {
         fronts.truncate(n);
         fronts.extend_from_slice(&old.front[n..]);
         restore(ctx, pb, &old.end, (pages, behind, fronts));
-        self.marks.extend(old.marks[k..].iter().map(|(b, m)| (b.saturating_add_signed(delta), Arc::clone(m))));
+        // A `Joint` names its block by number: once the numbers move, a mark holding one is left out
+        // (the next layout then resumes from the mark before it).
+        let kept = old.marks[k..].iter().filter(|(_, m)| delta == 0 || m.snap.pb.joint.is_none());
+        self.marks.extend(kept.map(|(b, m)| (b.saturating_add_signed(delta), Arc::clone(m))));
         self.met = true;
     }
 
@@ -680,6 +683,25 @@ mod tests {
                     doc.body.push(Arc::new(Block::Para(para(&mut r))));
                 }
             }
+            random_edits(doc, ViewMode::Print, (seed, r));
+        }
+    }
+
+    /// Text going on from a paragraph with a hidden mark (#3986), after blocks were added or
+    /// removed before it: the place it goes on from is known by its block number.
+    #[test]
+    fn edits_around_hidden_paragraph_marks_match_a_full_layout() {
+        for seed in [11, 502, 90_001] {
+            let mut r = Rng(seed);
+            let mut doc = Document::default();
+            doc.body = (0..400)
+                .map(|_| {
+                    let words = 1 + r.next(30);
+                    let mut p = Paragraph::with_text(&text(&mut r, words), CharProps::default());
+                    p.mark.hidden = (r.next(3) > 0).then_some(true);
+                    Arc::new(Block::Para(p))
+                })
+                .collect();
             random_edits(doc, ViewMode::Print, (seed, r));
         }
     }

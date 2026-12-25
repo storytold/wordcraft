@@ -383,7 +383,8 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
     let mut l = loop {
         let found = (&note_pages, marks.as_ref(), &chain_pages);
         let mut run = resume::Run::new(if first && opts.incremental && !per_page { resume::plan(doc, cache, opts) } else { None });
-        if !first || per_page {
+        // Off, it records no marks: a layout that isn't incremental doesn't pay for them.
+        if !first || per_page || !opts.incremental {
             run.turn_off();
         }
         let repeat = (&totals, passes < MAX_TOTAL_PASSES);
