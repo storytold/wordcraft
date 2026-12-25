@@ -296,7 +296,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete or the reachability frontier was truncated every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
         fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations on established parts retain Error severity with ByConstruction evidence pending complete attestations; on unestablished parts they route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
@@ -360,8 +360,7 @@ fn is_resolved_main(pkg: &Package, name: &str) -> bool {
 }
 
 /// Whether relationship or entry discovery was incomplete: the entry list is a prefix, an
-/// unreadable entry has no identity, the rooted reachability walk met a hidden or reader-collapsed
-/// relationships body on its frontier, or a relationships part that could extend reachability
+/// unreadable entry has no identity, or a relationships part that could extend reachability
 /// (`_rels/.rels`, or one whose owner is reachable or the main part) was not fully read or is
 /// not a well-formed relationships inventory (a malformed element can swallow a relationship
 /// without marking the part incomplete). A part
@@ -377,9 +376,6 @@ fn discovery_incomplete(pkg: &Package) -> bool {
     }
 
     if pkg.identity_incomplete || pkg.entries_truncated {
-        return true;
-    }
-    if pkg.reachability_truncated {
         return true;
     }
     pkg.rels.iter().any(|rp| {
@@ -423,19 +419,23 @@ fn rels_part_established(pkg: &Package, incomplete: bool, rels_name: &str) -> bo
 /// part is established iff its owning non-directory entry exists and is in `pkg.reachable`
 /// or is the resolved main document part; any
 /// other part is established iff it is in `pkg.reachable` or is the resolved main document part.
-/// While relationship or entry discovery is incomplete every part is established, so the cell's
-/// grade is kept rather than downgraded on a part that may be reached through an unread declaration.
+/// While relationship or entry discovery is incomplete — or the rooted reachability walk met a
+/// hidden or reader-collapsed relationships body on its frontier (`pkg.reachability_truncated`) —
+/// every part is established, so the cell's grade is kept rather than downgraded on a part that
+/// may be reached through an unread or competing declaration. Frontier loss is applied only here
+/// so it cannot qualify orphan sidecars for image selection (`MEDIA-MAGIC`) or `aFChunk` role
+/// classification.
 fn doctype_part_established(pkg: &Package, incomplete: bool, entry_name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "-";
         scope: "positive establishment of an XML or relationships part for measured-adverse XML-DOCTYPE grading";
-        loss: "archive entry cap or incomplete relationship discovery";
-        fallback: "positive establishment, or establishment kept while discovery is incomplete; unestablished parts return false only after complete discovery and route through XML_DOCTYPE_UNMEASURED";
+        loss: "archive entry cap, incomplete relationship discovery, or open reachability frontier";
+        fallback: "positive establishment, or establishment kept while discovery is incomplete or the reachability frontier was truncated; unestablished parts return false only after complete discovery and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
     }
 
-    if entry_name.eq_ignore_ascii_case("_rels/.rels") || incomplete {
+    if entry_name.eq_ignore_ascii_case("_rels/.rels") || incomplete || pkg.reachability_truncated {
         return true;
     }
     if rels_owner_name(entry_name).is_some_and(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(&owner))) {
