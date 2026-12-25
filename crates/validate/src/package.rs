@@ -580,6 +580,9 @@ pub(crate) struct Package {
     pub reachable: HashSet<String>,
     /// Leading-slash-trimmed view of `reachable`, populated only when any entry starts with `/`.
     pub reachable_trimmed: HashSet<String>,
+    /// Whether the rooted reachability walk met an open frontier from truncation, unexamined
+    /// duplicate records, or reader-collapsed relationship bodies.
+    pub reachability_truncated: bool,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
@@ -1001,7 +1004,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
-    let (reachable, _, _, _) =
+    let (reachable, _, reachability_truncated, _) =
         reachability(&rels, &reader_collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
     Some(Package {
         entries,
@@ -1022,6 +1025,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         roots_ambiguous,
         reachable,
         reachable_trimmed,
+        reachability_truncated,
         entry_names,
         xml_parts,
         xml_parts_complete,

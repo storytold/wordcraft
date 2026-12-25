@@ -4158,3 +4158,101 @@ fn cr8303_cr7_doctype_custom_xml_requires_reached_owner_edge() {
         "disconnected sidecar must stay Warning even under entry truncation: {f_tdisc:?}"
     );
 }
+
+/// Major 4: a hidden (raw record 20,001) or reader-collapsed twin of a reached `.rels` source
+/// (`word/_rels/document.xml.rels`) must mark DOCTYPE discovery incomplete so a measured Settings
+/// DOCTYPE keeps `Error / ByConstruction` (`Verdict::Fail`) in both ZIP orders. Duplicating
+/// unrelated padding past record 20,000 must leave an unreached Settings DOCTYPE at `Warning`,
+/// and the same hidden `.rels` twin must not escalate an unreached `XML-MALFORMED` part past
+/// `Warning / Incomplete` (commit-3 yield untouched).
+#[test]
+fn hidden_rels_twin_keeps_measured_doctype_grade_in_both_orders_without_tainting_padding_or_malformed() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/settings.xml", common::CT_SETTINGS)]);
+    let settings_xml = format!(r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY g "hi">]><w:settings {NS}/>"#).into_bytes();
+    let linked_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>"#));
+    let empty_rels = common::rels_xml("");
+
+    // 1. Hidden `.rels` twin at raw record 20,001 (20,000 distinct entries) AND reader-collapsed
+    //    prefix twin (5 distinct entries), in both ZIP orders -> Error / ByConstruction + Fail.
+    for (mode, pad_count) in [("record-20001 hidden twin", ENTRY_LIMIT - 5), ("prefix reader-collapsed twin", 0usize)] {
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linked_rels) } else { (&linked_rels, &empty_rels) };
+            let mut entries = vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".to_string(), first.clone()),
+                ("word/settings.xml".to_string(), settings_xml.clone()),
+            ];
+            push_bin_fillers(&mut entries, pad_count);
+            entries.push(("word/_rels/document.xml.xels".to_string(), second.clone()));
+            let zip = common::replace_all(&stored_zip(&entries), b"word/_rels/document.xml.xels", b"word/_rels/document.xml.rels");
+            let report = validate_bytes(&zip);
+            assert_eq!(report.verdict, Verdict::Fail, "{mode} swap={swap}: expected Fail: {report:?}");
+            let f = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/settings.xml"))
+                .unwrap_or_else(|| panic!("{mode} swap={swap}: expected XML-DOCTYPE on word/settings.xml: {report:?}"));
+            assert_eq!(
+                (f.severity, f.evidence),
+                (Severity::Error, Evidence::ByConstruction),
+                "{mode} swap={swap}: hidden/collapsed rels twin must keep measured Error grade: {f:?}"
+            );
+            assert!(f.message.contains("see corpus/EVIDENCE.md"), "{mode} swap={swap}: {f:?}");
+        }
+    }
+
+    // 2. Control: duplicating unrelated padding at raw record 20,001 leaves the rooted frontier
+    //    complete, so an unreached Settings DOCTYPE stays Warning (not Fail).
+    let mut pad_entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), empty_rels.clone()),
+        ("word/settings.xml".to_string(), settings_xml),
+    ];
+    push_bin_fillers(&mut pad_entries, ENTRY_LIMIT - 5);
+    pad_entries.push(("pad/f00000.xin".to_string(), b"dup-padding".to_vec()));
+    let pad_zip = common::replace_all(&stored_zip(&pad_entries), b"pad/f00000.xin", b"pad/f00000.bin");
+    let pad_report = validate_bytes(&pad_zip);
+    assert_eq!(pad_report.verdict, Verdict::Incomplete, "unrelated padding dup must not Fail: {pad_report:?}");
+    let f_pad = pad_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/settings.xml"))
+        .unwrap_or_else(|| panic!("padding control: expected XML-DOCTYPE on word/settings.xml: {pad_report:?}"));
+    assert_eq!(
+        (f_pad.severity, f_pad.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "unrelated padding dup must leave unreached Settings DOCTYPE at Warning: {f_pad:?}"
+    );
+    assert!(!f_pad.message.contains("see corpus/EVIDENCE.md"), "padding control must use UNMEASURED message: {f_pad:?}");
+
+    // 3. Hard boundary control: the same hidden `.rels` twin at record 20,001 (empty retained,
+    //    linking hidden) must NOT escalate an unreached `XML-MALFORMED` part beyond Warning/Incomplete.
+    let malformed_ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/broken.xml", common::CT_HEADER)]);
+    let linked_broken = common::rels_xml(&format!(r#"<Relationship Id="rB" Type="{R_NS}/header" Target="broken.xml"/>"#));
+    let mut mal_entries = vec![
+        ("[Content_Types].xml".to_string(), malformed_ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), linked_broken),
+        ("word/broken.xml".to_string(), b"<broken>".to_vec()),
+    ];
+    push_bin_fillers(&mut mal_entries, ENTRY_LIMIT - 5);
+    mal_entries.push(("word/_rels/document.xml.xels".to_string(), empty_rels));
+    let mal_zip = common::replace_all(&stored_zip(&mal_entries), b"word/_rels/document.xml.xels", b"word/_rels/document.xml.rels");
+    let mal_report = validate_bytes(&mal_zip);
+    assert_eq!(mal_report.verdict, Verdict::Incomplete, "XML-MALFORMED must stay Incomplete under hidden rels twin: {mal_report:?}");
+    let f_mal = mal_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/broken.xml"))
+        .unwrap_or_else(|| panic!("malformed control: expected XML-MALFORMED on word/broken.xml: {mal_report:?}"));
+    assert_eq!(
+        (f_mal.severity, f_mal.evidence),
+        (Severity::Warning, Evidence::Observed),
+        "XML-MALFORMED must not adopt DOCTYPE's adverse-grade policy under hidden rels twin: {f_mal:?}"
+    );
+}

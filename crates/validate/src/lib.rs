@@ -360,7 +360,8 @@ fn is_resolved_main(pkg: &Package, name: &str) -> bool {
 }
 
 /// Whether relationship or entry discovery was incomplete: the entry list is a prefix, an
-/// unreadable entry has no identity, or a relationships part that could extend reachability
+/// unreadable entry has no identity, the rooted reachability walk met a hidden or reader-collapsed
+/// relationships body on its frontier, or a relationships part that could extend reachability
 /// (`_rels/.rels`, or one whose owner is reachable or the main part) was not fully read or is
 /// not a well-formed relationships inventory (a malformed element can swallow a relationship
 /// without marking the part incomplete). A part
@@ -376,6 +377,9 @@ fn discovery_incomplete(pkg: &Package) -> bool {
     }
 
     if pkg.identity_incomplete || pkg.entries_truncated {
+        return true;
+    }
+    if pkg.reachability_truncated {
         return true;
     }
     pkg.rels.iter().any(|rp| {
