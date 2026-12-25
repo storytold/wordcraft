@@ -475,10 +475,10 @@ fn toc_numbers_past_a_deleted_heading_that_ends_a_section() {
 /// as a whole or only the field's run is.
 #[test]
 fn toc_skips_tc_fields_in_tracked_deletions() {
-    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nGone\nKept\nBody"));
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nGone\nKept\nLive words\nBody"));
     s.run("select.text", &json!({"text": "Gone"})).unwrap();
     s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
-    for (t, entry) in [("Gone", "Alpha mark"), ("Kept", "Beta mark")] {
+    for (t, entry) in [("Gone", "Alpha mark"), ("Kept", "Beta mark"), ("Live words", "Gamma mark")] {
         s.run("select.text", &json!({"text": t})).unwrap();
         s.run("caret.end", &json!({})).unwrap();
         s.run("insert.field", &json!({"instr": format!("TC \"{entry}\" \\l 1")})).unwrap();
@@ -497,9 +497,14 @@ fn toc_skips_tc_fields_in_tracked_deletions() {
     s.run("select.range", &json!({"anchor": {"block": 2, "off": field}, "focus": {"block": 2, "off": end}})).unwrap();
     s.run("text.delete", &json!({})).unwrap();
     assert!(s.doc.body[2].as_para().unwrap().deleted_ranges().iter().any(|r| r.contains(&field)), "the field's run is tracked-deleted");
+    // A word beside a TC field: the field stays live and keeps its entry.
+    s.run("select.text", &json!({"text": "words"})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(!s.doc.body[3].as_para().unwrap().deleted_ranges().is_empty(), "the word is tracked-deleted");
     s.run("references.updateToc", &json!({})).unwrap();
     let after = toc1(&s);
     assert!(!after.iter().any(|e| e.contains("Alpha mark") || e.contains("Beta mark")), "{after:?}");
+    assert!(after.iter().any(|e| e.contains("Gamma mark")), "{after:?}");
 }
 
 /// #402: Custom Table of Contents settings become TOC switches, and updating honours them:

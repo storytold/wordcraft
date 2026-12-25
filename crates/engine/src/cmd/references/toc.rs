@@ -164,7 +164,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             (a..=b).contains(&l).then_some(l)
         });
         if let Some(l) = by_style.or(by_outline).or(if hidden { None } else { by_heading }) {
-            // The heading as it reads with its tracked changes accepted (#4535).
+            // The heading without its tracked-deleted text (#4535).
             let t = p.final_text().replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
             if !t.is_empty() {
                 let text = number.map_or_else(|| t.clone(), |n| format!("{n}{t}"));
