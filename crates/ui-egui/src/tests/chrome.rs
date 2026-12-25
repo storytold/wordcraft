@@ -307,6 +307,41 @@ fn focus_screen_bar_offers_exit_focus_button() {
     assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
 }
 
+/// #11834: clicking the `...` ("Show the ribbon") button in the Focus screen bar drops the ribbon down over the
+/// page instead of being overwritten by `out.dropped` at the end of the frame.
+#[test]
+fn focus_screen_bar_more_button_drops_the_ribbon() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode);
+    assert!(!shows_tabs(&h));
+
+    h.get_by_label("Show the ribbon").click();
+    h.run_steps(3);
+    assert!(h.state().ribbon_dropped, "clicking Show the ribbon keeps the dropped ribbon open");
+    assert!(shows_tabs(&h), "ribbon tabs show after clicking Show the ribbon");
+}
+
+/// #11834: hovering at the top edge in Focus Mode must not reveal the standard title bar / QAT.
+#[test]
+fn focus_mode_top_edge_hover_does_not_reveal_title_bar() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode);
+
+    h.event(egui::Event::PointerMoved(egui::pos2(400.0, 2.0)));
+    for _ in 0..5 {
+        h.input_mut().predicted_dt = 0.25;
+        h.step();
+    }
+    assert!(h.query_by_label(SEARCH_NAME).is_none(), "top-edge hover in Focus must not reveal the title bar search");
+    assert!(h.query_by_label("AutoSave").is_none(), "top-edge hover in Focus must not reveal the QAT");
+}
+
 /// The Options toggle hides the community pill in the title bar; the backstage menu's
 /// Discord link hides with it — one setting, everywhere the link shows.
 ///

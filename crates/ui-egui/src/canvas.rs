@@ -216,6 +216,16 @@ pub struct CanvasState {
     /// Where in the selection the right click that opened the context menu landed, when its proofing rows are for the
     /// word there rather than for the selection or the caret.
     pub(crate) context_click: Option<Pos>,
+    /// The text of the paragraph that the rows' word is in, at `context_click` or else at the caret, when they were looked
+    /// up: the same place in a paragraph that has changed may hold another occurrence of the word.
+    context_text: Option<String>,
+    /// The document's layout and the selection when the proofing rows were looked up: while the layout is still the
+    /// same, so are the text and its proofing marks.
+    context_basis: (std::sync::Weak<DocLayout>, wordcraft_engine::Selection),
+    /// The pass in which proofing rows last went from the open context menu (not a flag, as one pass can show the menu
+    /// twice: to measure it and to draw it). The ids of the menu's rows are made with it, and in the next pass the first
+    /// row gets the keyboard if it was on one that went.
+    context_rows_went: Option<u64>,
     /// The right-click context menu is open (the mini toolbar stands down while it is).
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
@@ -515,6 +525,9 @@ impl Default for CanvasState {
             context_issue: None,
             context_synonyms: None,
             context_click: None,
+            context_text: None,
+            context_basis: Default::default(),
+            context_rows_went: None,
             context_menu_open: false,
             context_menu_at: None,
             mini_anchor: None,

@@ -35,6 +35,8 @@ pub struct Prefs {
     pub paste_adjusts_spacing: bool,
     /// The Insert key switches overtype on and off.
     pub insert_key_overtype: bool,
+    /// Home › Paragraph › Numbering and Bullets leave blank paragraphs unnumbered when applying a list.
+    pub skip_blank_list_paragraphs: bool,
     /// Overtype: typed characters replace the ones after the caret.
     pub overtype: bool,
     /// Preferred zoom for new/opened documents; absent keeps the existing view behavior.
@@ -95,6 +97,7 @@ impl Default for Prefs {
             typing_replaces_selection: true,
             paste_adjusts_spacing: true,
             insert_key_overtype: false,
+            skip_blank_list_paragraphs: true,
             overtype: false,
             default_zoom: None,
             override_document_zoom: false,
