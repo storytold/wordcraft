@@ -17,7 +17,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
@@ -45,11 +47,11 @@ fn audit_crate_boundary(crate_root: &Path) -> Result<(), String> {
     let tests_root = crate_root.join("tests");
 
     let mut src_files = Vec::new();
-    collect_rs_files(&src_root, &mut src_files);
+    collect_rs_files(&src_root, &mut src_files)?;
     src_files.sort();
 
     let mut test_files = Vec::new();
-    collect_rs_files(&tests_root, &mut test_files);
+    collect_rs_files(&tests_root, &mut test_files)?;
     test_files.sort();
 
     // Reviewed token-precise exception table for test/oracle files outside `package::authority`.
@@ -124,12 +126,16 @@ fn audit_crate_boundary(crate_root: &Path) -> Result<(), String> {
     let mut saw_authority = false;
 
     for path in src_files.iter().chain(test_files.iter()) {
-        let rel = path.strip_prefix(crate_root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = path
+            .strip_prefix(crate_root)
+            .map_err(|e| format!("failed to strip crate root {} from {}: {e}", crate_root.display(), path.display()))?
+            .to_string_lossy()
+            .replace('\\', "/");
         if rel == "src/contracts_generated.rs" {
             continue;
         }
-        let raw = fs::read_to_string(path).unwrap();
-        let all_tokens = parse_tokens(&raw, &rel);
+        let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {rel}: {e}"))?;
+        let all_tokens = try_parse_tokens(&raw, &rel)?;
 
         if rel == "src/package/authority.rs" {
             saw_authority = true;
@@ -274,22 +280,32 @@ fn raw_identifier_mutations_are_flagged_by_boundary_and_visibility_audits() {
     assert_eq!(raw_audit.forbidden_authority, BTreeSet::from(["CentralDirectory", "part_bytes("]));
     assert_eq!(raw_audit.forbidden_struct_literals, BTreeSet::from(["SealedPackage"]));
 
+    run_raw_identifier_mutation_checks(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+fn run_raw_identifier_mutation_checks(crate_root: &Path) {
     // Full temporary-copy audit covering Astra's raw-identifier mutation in an unlisted test file
     // and raw spellings of private authority identifiers in the visibility audit.
-    let tmp = TempCrateCopy::from_current_crate();
-    audit_crate_boundary(&tmp.root).expect("unmodified temporary copy must pass full audit");
+    let tmp_unlisted = TempCrateCopy::from_crate_root(crate_root);
+    audit_crate_boundary(&tmp_unlisted.root).expect("unmodified temporary copy must pass full audit");
 
     // Mutation 1: unlisted test file with `use r#zip::r#ZipArchive as ReviewZipArchive;`.
-    let unlisted_test = tmp.root.join("tests/it/raw_ident_mutation_probe.rs");
-    fs::write(&unlisted_test, "use r#zip::r#ZipArchive as ReviewZipArchive;\n").unwrap();
-    let err = audit_crate_boundary(&tmp.root).expect_err("raw-identifier ZIP import in unlisted test file must fail audit");
-    assert!(
-        err.contains("tests/it/raw_ident_mutation_probe.rs") && err.contains("zip::") && err.contains("ZipArchive"),
-        "expected audit error to flag raw ZIP import, got: {err}"
+    let unlisted_test = tmp_unlisted.create_unused_rs_file(
+        "tests/it",
+        "raw_ident_mutation_probe",
+        "use r#zip::r#ZipArchive as ReviewZipArchive;\n",
+        false,
+        &BTreeSet::new(),
     );
-    fs::remove_file(&unlisted_test).unwrap();
+    let err = audit_crate_boundary(&tmp_unlisted.root).expect_err("raw-identifier ZIP import in unlisted test file must fail audit");
+    assert!(
+        err.contains(&unlisted_test.rel_path) && err.contains("zip::") && err.contains("ZipArchive"),
+        "expected audit error to flag raw ZIP import at {}, got: {err}",
+        unlisted_test.rel_path
+    );
 
     // Mutation 2: raw private authority type, function, and Withheld constructor in `authority.rs`.
+    let tmp = TempCrateCopy::from_crate_root(crate_root);
     let authority_path = tmp.root.join("src/package/authority.rs");
     let orig_authority = fs::read_to_string(&authority_path).unwrap();
 
@@ -368,31 +384,33 @@ fn aliased_zip_crate_imports_are_flagged_while_std_iter_zip_passes() {
         control_audit.zip_and_raw
     );
 
-    let tmp = TempCrateCopy::from_current_crate();
-    let probe = tmp.root.join("tests/it/zip_alias_mutation_probe.rs");
+    run_aliased_zip_import_checks(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+fn run_aliased_zip_import_checks(crate_root: &Path) {
+    let tmp_test = TempCrateCopy::from_crate_root(crate_root);
+    let probe = tmp_test.create_unused_rs_file("tests/it", "zip_alias_mutation_probe", "", false, &BTreeSet::new());
 
     for control in ["use std::iter::zip as z;\n", "use std::{iter::zip, fmt};\n", "use {{crate::local::zip}};\n"] {
-        fs::write(&probe, control).unwrap();
-        audit_crate_boundary(&tmp.root).unwrap_or_else(|e| panic!("control `{control}` must pass full crate boundary audit: {e}"));
+        fs::write(&probe.path, control).unwrap();
+        audit_crate_boundary(&tmp_test.root).unwrap_or_else(|e| panic!("control `{control}` must pass full crate boundary audit: {e}"));
     }
 
     for src in ["use zip as zip_dep;\n", "extern crate zip as z;\n", "use {{zip as z}};\n", "use {{{zip}}};\n", "use {std::fmt, {zip as z}};\n"] {
-        fs::write(&probe, src).unwrap();
-        let err = audit_crate_boundary(&tmp.root).expect_err("aliased zip crate import must fail full crate boundary audit");
-        assert!(err.contains("tests/it/zip_alias_mutation_probe.rs") && err.contains("zip::"), "expected audit error to flag `{src}`, got: {err}");
+        fs::write(&probe.path, src).unwrap();
+        let err = audit_crate_boundary(&tmp_test.root).expect_err("aliased zip crate import must fail full crate boundary audit");
+        assert!(err.contains(&probe.rel_path) && err.contains("zip::"), "expected audit error to flag `{src}` at {}, got: {err}", probe.rel_path);
     }
 
-    fs::remove_file(&probe).unwrap();
-
     // Production file mutation (Astra Finding 2): `use {{zip as z}};` in `src/` must fail.
-    let prod_probe = tmp.root.join("src/nested_zip_alias_probe.rs");
-    fs::write(&prod_probe, "use {{zip as z}};\n").unwrap();
-    let err = audit_crate_boundary(&tmp.root).expect_err("nested root use group `use {{zip as z}};` in production src/ must fail");
+    let tmp_prod = TempCrateCopy::from_crate_root(crate_root);
+    let prod_probe = tmp_prod.create_unused_rs_file("src", "nested_zip_alias_probe", "use {{zip as z}};\n", false, &BTreeSet::new());
+    let err = audit_crate_boundary(&tmp_prod.root).expect_err("nested root use group `use {{zip as z}};` in production src/ must fail");
     assert!(
-        err.contains("src/nested_zip_alias_probe.rs") && err.contains("production") && err.contains("zip::"),
-        "expected production audit error for nested root use group, got: {err}"
+        err.contains(&prod_probe.rel_path) && err.contains("production") && err.contains("zip::"),
+        "expected production audit error for nested root use group at {}, got: {err}",
+        prod_probe.rel_path
     );
-    fs::remove_file(&prod_probe).unwrap();
 }
 
 #[test]
@@ -419,11 +437,19 @@ fn raw_use_module_identifier_is_not_mistaken_for_use_keyword() {
         assert!(audit.zip_and_raw.contains("zip::"), "expected ZIP crate reference for `{src}`, got {:?}", audit.zip_and_raw);
     }
 
-    let tmp = TempCrateCopy::from_current_crate();
-    let prod_probe = tmp.root.join("src/raw_use_mod_probe.rs");
-    fs::write(&prod_probe, "mod r#use { pub fn zip() {} }\nuse crate::r#use::zip as z;\n").unwrap();
+    run_raw_use_mod_probe_check(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+fn run_raw_use_mod_probe_check(crate_root: &Path) {
+    let tmp = TempCrateCopy::from_crate_root(crate_root);
+    let _prod_probe = tmp.create_unused_rs_file(
+        "src",
+        "raw_use_mod_probe",
+        "mod r#use { pub fn zip() {} }\nuse crate::r#use::zip as z;\n",
+        false,
+        &BTreeSet::new(),
+    );
     audit_crate_boundary(&tmp.root).expect("`use crate::r#use::zip as z;` in production src/ must stay clean");
-    fs::remove_file(&prod_probe).unwrap();
 }
 
 #[test]
@@ -752,39 +778,45 @@ fn forbidden_authority_names_are_rejected_in_const_static_mod_use_and_extern_cra
 
 #[test]
 fn grouped_use_tree_terminal_self_reproductions_and_controls() {
-    let tmp = TempCrateCopy::from_current_crate();
-    let authority_path = tmp.root.join("src/package/authority.rs");
-    let authority_dir = tmp.root.join("src/package/authority");
+    run_grouped_use_tree_terminal_self_checks(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+fn run_grouped_use_tree_terminal_self_checks(crate_root: &Path) {
+    // Reviewer acceptance case 1 + control in an isolated TempCrateCopy (cleanup owned by Drop).
+    let tmp_exports = TempCrateCopy::from_crate_root(crate_root);
+    let authority_path = tmp_exports.root.join("src/package/authority.rs");
     let orig = fs::read_to_string(&authority_path).unwrap();
-    fs::create_dir_all(&authority_dir).unwrap();
+    let existing_mods = collect_declared_mod_names(&orig);
+    let exports_child = tmp_exports.create_unused_rs_file("src/package/authority", "exports", "pub use std::io as open;\n", true, &existing_mods);
+    let exports_mod = &exports_child.stem;
 
     // Reviewer acceptance case 1: terminal `self` in a group re-exporting forbidden `open`.
-    let exports_child = authority_dir.join("exports.rs");
-    fs::write(&exports_child, "pub use std::io as open;\n").unwrap();
-    fs::write(&authority_path, format!("{orig}\nmod exports;\npub(crate) use exports::{{open::self}};\n")).unwrap();
-    let res_missed = audit_crate_boundary(&tmp.root);
+    fs::write(&authority_path, format!("{orig}\nmod {exports_mod};\npub(crate) use {exports_mod}::{{open::self}};\n")).unwrap();
+    let res_missed = audit_crate_boundary(&tmp_exports.root);
 
-    // Control: `exports::open::{self}` must remain rejected.
-    fs::write(&authority_path, format!("{orig}\nmod exports;\npub(crate) use exports::open::{{self}};\n")).unwrap();
-    let res_control = audit_crate_boundary(&tmp.root);
-    fs::remove_file(&exports_child).unwrap();
+    // Control: `<exports>::open::{self}` must remain rejected.
+    fs::write(&authority_path, format!("{orig}\nmod {exports_mod};\npub(crate) use {exports_mod}::open::{{self}};\n")).unwrap();
+    let res_control = audit_crate_boundary(&tmp_exports.root);
 
-    // Reviewer acceptance case 2: terminal `self` in a group re-exporting permitted `safe` under
-    // a private module named `open`.
-    let open_child = authority_dir.join("open.rs");
-    fs::write(&open_child, "pub use std::io as safe;\n").unwrap();
-    fs::write(&authority_path, format!("{orig}\nmod open;\npub(crate) use open::{{safe::self}};\n")).unwrap();
-    let res_fp = audit_crate_boundary(&tmp.root);
-    fs::remove_file(&open_child).unwrap();
+    // Reviewer acceptance case 2 in its own isolated TempCrateCopy: terminal `self` in a group
+    // re-exporting permitted `safe` under a private module named `open`.
+    let tmp_open = TempCrateCopy::from_crate_root(crate_root);
+    let open_authority_path = tmp_open.root.join("src/package/authority.rs");
+    let open_orig = fs::read_to_string(&open_authority_path).unwrap();
+    let open_child = tmp_open.create_unused_rs_file("src/package/authority", "open", "pub use std::io as safe;\n", true, &BTreeSet::new());
+    let open_mod_decl = if open_child.stem == "open" { "mod open;".to_string() } else { format!("#[path = \"{}.rs\"]\nmod open;", open_child.stem) };
+    fs::write(&open_authority_path, format!("{open_orig}\n{open_mod_decl}\npub(crate) use open::{{safe::self}};\n")).unwrap();
+    let res_fp = audit_crate_boundary(&tmp_open.root);
 
-    fs::remove_dir(&authority_dir).unwrap();
-    fs::write(&authority_path, &orig).unwrap();
-
-    assert_eq!(res_missed, Err("use open must remain private to package::authority".to_string()), "exports::{{open::self}} must fail naming open");
+    assert_eq!(
+        res_missed,
+        Err("use open must remain private to package::authority".to_string()),
+        "{exports_mod}::{{open::self}} must fail naming open"
+    );
     assert_eq!(
         res_control,
         Err("use open must remain private to package::authority".to_string()),
-        "exports::open::{{self}} control must still fail naming open"
+        "{exports_mod}::open::{{self}} control must still fail naming open"
     );
     assert_eq!(res_fp, Ok(()), "open::{{safe::self}} must pass without false-positiving on open");
 }
@@ -918,32 +950,354 @@ fn use_tree_segment_selection_resolves_effective_leaf_across_all_shapes() {
     assert!(mismatches.is_empty(), "use-tree segment selection mismatches:\n{}", mismatches.join("\n"));
 }
 
+#[test]
+fn grouped_use_tree_terminal_self_survives_extra_authority_child_module() {
+    // Regression control for fix8 Item 1 (Astra fix7 review charge 4, Low 1):
+    // A valid `#[cfg(test)]` external child module under `src/package/authority/` must pass the
+    // boundary audit and must not cause `grouped_use_tree_terminal_self_reproductions_and_controls`
+    // to panic during cleanup. (At base 0e565ba87 this layout panicked with DirectoryNotEmpty.)
+    let seed = TempCrateCopy::from_current_crate();
+    let authority_path = seed.root.join("src/package/authority.rs");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+    let existing_mods = collect_declared_mod_names(&orig);
+    let extra = seed.create_unused_rs_file("src/package/authority", "extra_tests", "", true, &existing_mods);
+    fs::write(&authority_path, format!("{orig}\n#[cfg(test)]\nmod {};\n", extra.stem)).unwrap();
+
+    audit_crate_boundary(&seed.root).expect("extra #[cfg(test)] authority child module must pass boundary audit");
+    run_grouped_use_tree_terminal_self_checks(&seed.root);
+    assert!(extra.path.is_file(), "seeded {} must remain intact", extra.rel_path);
+}
+
+#[test]
+fn harness_probe_tests_survive_colliding_files_case_aliases_and_directories() {
+    // Part A: directories placed at every formerly hardcoded probe/child path must not cause
+    // `IsADirectory` panics or clobbering across any of the four file-creating harness tests.
+    let seed_dirs = TempCrateCopy::from_current_crate();
+    for colliding_dir in [
+        "src/package/authority/exports.rs",
+        "src/package/authority/open.rs",
+        "tests/it/raw_ident_mutation_probe.rs",
+        "tests/it/zip_alias_mutation_probe.rs",
+        "src/nested_zip_alias_probe.rs",
+        "src/raw_use_mod_probe.rs",
+    ] {
+        let dir_path = seed_dirs.root.join(colliding_dir);
+        if fs::symlink_metadata(&dir_path).is_ok_and(|m| !m.is_dir()) {
+            fs::remove_file(&dir_path).unwrap();
+        }
+        seed_dirs.create_unused_rs_file(colliding_dir, "keep", "pub fn keep() {}\n", false, &BTreeSet::new());
+    }
+    audit_crate_boundary(&seed_dirs.root).expect("seeded colliding probe directories must pass boundary audit");
+    run_grouped_use_tree_terminal_self_checks(&seed_dirs.root);
+    run_raw_identifier_mutation_checks(&seed_dirs.root);
+    run_aliased_zip_import_checks(&seed_dirs.root);
+    run_raw_use_mod_probe_check(&seed_dirs.root);
+
+    // Part B: mixed-case files colliding with the base probe stems must never be overwritten or
+    // deleted on either case-sensitive (Linux) or case-insensitive (macOS) filesystems.
+    let seed_files = TempCrateCopy::from_current_crate();
+    let sentinels = [
+        ("src/package/authority", "Exports.rs", "exports", true, "// sentinel exports\n"),
+        ("src/package/authority", "Open.rs", "open", true, "// sentinel open\n"),
+        ("tests/it", "Raw_Ident_Mutation_Probe.rs", "raw_ident_mutation_probe", false, "// sentinel raw_ident\n"),
+        ("tests/it", "Zip_Alias_Mutation_Probe.rs", "zip_alias_mutation_probe", false, "// sentinel zip_alias\n"),
+        ("src", "Nested_Zip_Alias_Probe.rs", "nested_zip_alias_probe", false, "// sentinel nested_zip\n"),
+        ("src", "Raw_Use_Mod_Probe.rs", "raw_use_mod_probe", false, "// sentinel raw_use\n"),
+    ];
+    for &(dir, filename, stem, avoid_dir, sentinel) in &sentinels {
+        let dir_path = seed_files.root.join(dir);
+        fs::create_dir_all(&dir_path).unwrap();
+        let file_path = dir_path.join(filename);
+        if fs::symlink_metadata(&file_path).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&file_path).unwrap();
+        }
+        fs::write(&file_path, sentinel).unwrap();
+        let created = seed_files.create_unused_rs_file(dir, stem, "// fresh probe\n", avoid_dir, &BTreeSet::new());
+        assert_ne!(created.stem, stem, "probe creator must skip case-aliased {filename} for stem `{stem}`");
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), sentinel, "case-aliased {filename} must remain untouched");
+    }
+    audit_crate_boundary(&seed_files.root).expect("seeded case-aliased files and shifted probes must pass boundary audit");
+    run_grouped_use_tree_terminal_self_checks(&seed_files.root);
+    run_raw_identifier_mutation_checks(&seed_files.root);
+    run_aliased_zip_import_checks(&seed_files.root);
+    run_raw_use_mod_probe_check(&seed_files.root);
+
+    // Part C: creating a probe under a missing parent directory creates the directory rather than
+    // assuming the copied tree already contained it.
+    let empty_copy = TempCrateCopy::empty();
+    let created = empty_copy.create_unused_rs_file("tests/it", "probe", "fn ok() {}\n", false, &BTreeSet::new());
+    assert_eq!(created.rel_path, "tests/it/probe.rs");
+    assert_eq!(fs::read_to_string(&created.path).unwrap(), "fn ok() {}\n");
+}
+
+#[test]
+fn temp_crate_copy_avoids_leftover_temp_entries_without_clobbering() {
+    let parent = TempCrateCopy::empty();
+    let pid = std::process::id();
+    let prefix = "wordcraft-validate-leftover-test";
+
+    // Slot 0: pre-existing regular file (caused ENOTDIR/AlreadyExists panic in remove_dir_all + create_dir_all).
+    let slot0 = parent.root.join(format!("{prefix}-{pid}-0"));
+    fs::write(&slot0, "keep file\n").unwrap();
+
+    // Slot 1: pre-existing non-empty directory (must never be deleted or reused as dirty state).
+    let slot1 = parent.root.join(format!("{prefix}-{pid}-1"));
+    fs::create_dir(&slot1).unwrap();
+    let slot1_sentinel = slot1.join("sentinel.txt");
+    fs::write(&slot1_sentinel, "keep dir\n").unwrap();
+
+    // Slot 2 (Unix): dangling symlink at the candidate path.
+    #[cfg(unix)]
+    let expected_slot = {
+        let slot2 = parent.root.join(format!("{prefix}-{pid}-2"));
+        std::os::unix::fs::symlink(parent.root.join("nonexistent-target"), &slot2).unwrap();
+        3usize
+    };
+    #[cfg(not(unix))]
+    let expected_slot = 2usize;
+
+    let counter = AtomicUsize::new(0);
+    let created = create_unique_temp_dir_with_counter(&parent.root, prefix, &counter);
+    assert_eq!(created, parent.root.join(format!("{prefix}-{pid}-{expected_slot}")));
+    assert!(created.is_dir());
+    assert_eq!(fs::read_dir(&created).unwrap().count(), 0, "fresh temp dir must be empty");
+    assert_eq!(fs::read_to_string(&slot0).unwrap(), "keep file\n", "pre-existing file at slot 0 must remain intact");
+    assert_eq!(fs::read_to_string(&slot1_sentinel).unwrap(), "keep dir\n", "pre-existing dir at slot 1 must remain intact");
+}
+
+#[test]
+fn boundary_audit_and_temp_copy_handle_symlinks_uppercase_rs_and_missing_dirs() {
+    // Missing `tests/` directory returns an Err instead of panicking in `audit_crate_boundary`.
+    let missing_tests = TempCrateCopy::empty();
+    fs::create_dir_all(missing_tests.root.join("src")).unwrap();
+    let err = audit_crate_boundary(&missing_tests.root).expect_err("missing tests/ directory must return Err, not panic");
+    assert!(err.contains("failed to read directory"), "expected readable dir error, got: {err}");
+
+    // Case-sensitivity: uppercase `.RS` files are audited (cannot slip past on case-insensitive FS).
+    let upper_case = TempCrateCopy::from_current_crate();
+    let _upper_clean =
+        upper_case.create_unused_file_with_ext("tests/it", "uppercase_clean_control", Some("RS"), "pub fn ok() {}\n", false, &BTreeSet::new());
+    audit_crate_boundary(&upper_case.root).expect("clean uppercase .RS file must pass boundary audit");
+
+    let upper_leak =
+        upper_case.create_unused_file_with_ext("tests/it", "uppercase_leak_probe", Some("RS"), "use zip::ZipArchive;\n", false, &BTreeSet::new());
+    let err = audit_crate_boundary(&upper_case.root).expect_err("uppercase .RS ZIP leak must be rejected");
+    assert!(err.contains(&upper_leak.rel_path) && err.contains("ZipArchive"), "unexpected uppercase .RS error: {err}");
+
+    // Symlink safety: directory symlink loops, directory symlinks pointing to `src/package`,
+    // directory symlinks named `*.rs`, 2-node symlink cycles, and dangling symlinks (`.rs` and
+    // non-`.rs`) must never recurse infinitely, panic, or cause false-positive authority failures,
+    // while live symlinks to regular `.rs` files remain audited.
+    #[cfg(unix)]
+    {
+        let seed = TempCrateCopy::from_current_crate();
+        let external = TempCrateCopy::empty();
+        let clean_target = seed.create_unused_rs_file("src", "symlink_clean_target", "pub fn ok() {}\n", false, &BTreeSet::new());
+
+        let (dangling_rs, _) = seed.choose_unused_entry_path("src", "dangling_probe", Some("rs"));
+        std::os::unix::fs::symlink(external.root.join("nonexistent.rs"), &dangling_rs).unwrap();
+
+        let (broken_link, _) = seed.choose_unused_entry_path("src", "broken_link", None);
+        std::os::unix::fs::symlink(external.root.join("nonexistent"), &broken_link).unwrap();
+
+        let (loop_dir, _) = seed.choose_unused_entry_path("src", "loop_dir", None);
+        std::os::unix::fs::symlink(Path::new(".."), &loop_dir).unwrap();
+
+        let (dir_link, _) = seed.choose_unused_entry_path("src", "dir_link", None);
+        std::os::unix::fs::symlink(Path::new("package"), &dir_link).unwrap();
+
+        let (dir_link_rs, _) = seed.choose_unused_entry_path("src", "dir_link_rs", Some("rs"));
+        std::os::unix::fs::symlink(Path::new("package"), &dir_link_rs).unwrap();
+
+        let (cycle_a, _) = seed.choose_unused_entry_path("src", "cycle_a", Some("rs"));
+        let (cycle_b, _) = seed.choose_unused_entry_path("src", "cycle_b", Some("rs"));
+        std::os::unix::fs::symlink(&cycle_b, &cycle_a).unwrap();
+        std::os::unix::fs::symlink(&cycle_a, &cycle_b).unwrap();
+
+        let (clean_link, _) = seed.choose_unused_entry_path("src", "clean_link", Some("rs"));
+        std::os::unix::fs::symlink(&clean_target.path, &clean_link).unwrap();
+
+        audit_crate_boundary(&seed.root).expect("dangling, cyclic, and dir symlinks must not break boundary audit");
+        let recopied = TempCrateCopy::from_crate_root(&seed.root);
+        audit_crate_boundary(&recopied.root).expect("TempCrateCopy from tree with symlinks must succeed and pass boundary audit");
+
+        // Live symlink to a regular file leaking `zip::ZipArchive` must still be caught.
+        let payload = external.root.join("leak_payload.txt");
+        fs::write(&payload, "use zip::ZipArchive;\n").unwrap();
+        let (leak_link, leak_rel) = seed.choose_unused_entry_path("tests/it", "leak_link", Some("rs"));
+        std::os::unix::fs::symlink(&payload, &leak_link).unwrap();
+        let err = audit_crate_boundary(&seed.root).expect_err("live .rs symlink to leaking file must still be rejected");
+        assert!(err.contains(&leak_rel) && err.contains("ZipArchive"), "unexpected symlink leak error: {err}");
+    }
+}
+
+struct ProbeFile {
+    path: PathBuf,
+    rel_path: String,
+    stem: String,
+}
+
+fn create_unique_temp_dir_with_counter(parent: &Path, prefix: &str, counter: &AtomicUsize) -> PathBuf {
+    let pid = std::process::id();
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{prefix}-{pid}-{id}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return candidate,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("failed to create unique temp directory {}: {err}", candidate.display()),
+        }
+    }
+}
+
+fn collect_declared_mod_names(src: &str) -> BTreeSet<String> {
+    let Ok(tokens) = try_parse_tokens(src, "mod scan") else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    fn walk(tokens: &[TokenTree], out: &mut BTreeSet<String>) {
+        for (i, tt) in tokens.iter().enumerate() {
+            if is_keyword(tokens, i, "mod")
+                && let Some(name) = normalized_ident_at(tokens, i + 1)
+            {
+                out.insert(name);
+            }
+            if let TokenTree::Group(g) = tt {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                walk(&inner, out);
+            }
+        }
+    }
+    walk(&tokens, &mut out);
+    out
+}
+
 struct TempCrateCopy {
     root: PathBuf,
 }
 
 impl TempCrateCopy {
-    fn from_current_crate() -> Self {
-        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("wordcraft-validate-audit-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+    fn empty() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let root = create_unique_temp_dir_with_counter(&std::env::temp_dir(), "wordcraft-validate-audit", &COUNTER);
+        Self { root }
+    }
 
-        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    fn from_current_crate() -> Self {
+        Self::from_crate_root(Path::new(env!("CARGO_MANIFEST_DIR")))
+    }
+
+    fn from_crate_root(crate_root: &Path) -> Self {
+        let copy = Self::empty();
         for sub in ["src", "tests"] {
+            let sub_root = crate_root.join(sub);
+            if !fs::symlink_metadata(&sub_root).is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
             let mut files = Vec::new();
-            collect_rs_files(&crate_root.join(sub), &mut files);
+            collect_rs_files(&sub_root, &mut files).unwrap_or_else(|e| panic!("failed to scan {} for temporary copy: {e}", sub_root.display()));
+            files.sort();
             for src_path in files {
-                let rel = src_path.strip_prefix(crate_root).unwrap();
-                let dst_path = root.join(rel);
+                let rel = src_path
+                    .strip_prefix(crate_root)
+                    .unwrap_or_else(|e| panic!("failed to strip prefix {} from {}: {e}", crate_root.display(), src_path.display()));
+                let dst_path = copy.root.join(rel);
                 if let Some(parent) = dst_path.parent() {
-                    fs::create_dir_all(parent).unwrap();
+                    fs::create_dir_all(parent).unwrap_or_else(|e| panic!("failed to create directory {}: {e}", parent.display()));
                 }
-                fs::copy(&src_path, &dst_path).unwrap();
+                fs::copy(&src_path, &dst_path).unwrap_or_else(|e| panic!("failed to copy {} to {}: {e}", src_path.display(), dst_path.display()));
             }
         }
-        Self { root }
+        copy
+    }
+
+    fn create_unused_rs_file(
+        &self,
+        rel_dir: &str,
+        base_stem: &str,
+        content: &str,
+        avoid_dir_name: bool,
+        avoid_idents: &BTreeSet<String>,
+    ) -> ProbeFile {
+        self.create_unused_file_with_ext(rel_dir, base_stem, Some("rs"), content, avoid_dir_name, avoid_idents)
+    }
+
+    fn create_unused_file_with_ext(
+        &self,
+        rel_dir: &str,
+        base_stem: &str,
+        ext: Option<&str>,
+        content: &str,
+        avoid_dir_name: bool,
+        avoid_idents: &BTreeSet<String>,
+    ) -> ProbeFile {
+        let dir = self.root.join(rel_dir);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("failed to create probe directory {}: {e}", dir.display()));
+        let mut existing_folded = BTreeSet::new();
+        for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("failed to read probe directory {}: {e}", dir.display())) {
+            let entry = entry.unwrap_or_else(|e| panic!("failed to read entry in {}: {e}", dir.display()));
+            existing_folded.insert(entry.file_name().to_string_lossy().to_lowercase());
+        }
+        let avoid_folded: BTreeSet<String> = avoid_idents.iter().map(|s| s.to_lowercase()).collect();
+        let mut index = 0usize;
+        loop {
+            let stem = if index == 0 { base_stem.to_string() } else { format!("{base_stem}_{index}") };
+            index += 1;
+            let file_name = match ext {
+                Some(ext) => format!("{stem}.{ext}"),
+                None => stem.clone(),
+            };
+            let stem_lower = stem.to_lowercase();
+            let file_lower = file_name.to_lowercase();
+            if existing_folded.contains(&file_lower)
+                || (avoid_dir_name && existing_folded.contains(&stem_lower))
+                || avoid_folded.contains(&stem_lower)
+            {
+                continue;
+            }
+            let candidate = dir.join(&file_name);
+            if fs::symlink_metadata(&candidate).is_ok() || (avoid_dir_name && fs::symlink_metadata(dir.join(&stem)).is_ok()) {
+                continue;
+            }
+            match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(mut file) => {
+                    file.write_all(content.as_bytes()).unwrap_or_else(|e| panic!("failed to write probe file {}: {e}", candidate.display()));
+                    let rel_path = if rel_dir.is_empty() { file_name } else { format!("{rel_dir}/{file_name}") };
+                    return ProbeFile { path: candidate, rel_path, stem };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create probe file {}: {err}", candidate.display()),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn choose_unused_entry_path(&self, rel_dir: &str, base_stem: &str, ext: Option<&str>) -> (PathBuf, String) {
+        let dir = self.root.join(rel_dir);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("failed to create probe directory {}: {e}", dir.display()));
+        let mut existing_folded = BTreeSet::new();
+        for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("failed to read probe directory {}: {e}", dir.display())) {
+            let entry = entry.unwrap_or_else(|e| panic!("failed to read entry in {}: {e}", dir.display()));
+            existing_folded.insert(entry.file_name().to_string_lossy().to_lowercase());
+        }
+        let mut index = 0usize;
+        loop {
+            let stem = if index == 0 { base_stem.to_string() } else { format!("{base_stem}_{index}") };
+            index += 1;
+            let file_name = match ext {
+                Some(ext) => format!("{stem}.{ext}"),
+                None => stem.clone(),
+            };
+            if existing_folded.contains(&file_name.to_lowercase()) {
+                continue;
+            }
+            let candidate = dir.join(&file_name);
+            if fs::symlink_metadata(&candidate).is_ok() {
+                continue;
+            }
+            let rel_path = if rel_dir.is_empty() { file_name } else { format!("{rel_dir}/{file_name}") };
+            return (candidate, rel_path);
+        }
     }
 }
 
@@ -1025,9 +1379,13 @@ const FORBIDDEN_STRUCT_LITERALS: &[&str] = &[
 const ZIP_CRATE_TYPES: &[&str] =
     &["ZipArchive", "ZipFile", "ZipWriter", "SimpleFileOptions", "FileOptions", "ExtendedFileOptions", "CompressionMethod"];
 
+fn try_parse_tokens(src: &str, label: &str) -> Result<Vec<TokenTree>, String> {
+    let stream: TokenStream = src.parse().map_err(|e| format!("failed to tokenize {label}: {e}"))?;
+    Ok(stream.into_iter().collect())
+}
+
 fn parse_tokens(src: &str, label: &str) -> Vec<TokenTree> {
-    let stream: TokenStream = src.parse().unwrap_or_else(|e| panic!("failed to tokenize {label}: {e}"));
-    stream.into_iter().collect()
+    try_parse_tokens(src, label).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn audit_tokens(tokens: &[TokenTree]) -> TokenAudit {
@@ -1801,13 +2159,30 @@ fn find_struct_body(tokens: &[TokenTree], struct_name: &str) -> Option<Vec<Token
     None
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
+fn is_rs_file_name(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let ft = entry.file_type().map_err(|e| format!("failed to inspect entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if ft.is_file() {
+            if is_rs_file_name(&path) {
+                out.push(path);
+            }
+        } else if ft.is_symlink() {
+            // Never follow directory symlinks (avoids cycles and crate-root escapes) and never
+            // fail on dangling symlinks; still audit live symlinks whose target is a regular `.rs`
+            // file so symlinks cannot bypass the boundary audit.
+            if is_rs_file_name(&path) && fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                out.push(path);
+            }
         }
     }
+    Ok(())
 }
