@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"tab"?: "find|replace|goto" (default replace)}"#)
         .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", |s, v| replace_all(s, v, MAX_MATCHES))
-            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed. A footnote, picture, field or other object in text that ^& or a group puts back comes back with it (a second copy of the text repeats a picture, field or equation only). A match is left as found, and counted in "skipped", when that would put back one end of a field, content control, bookmark, comment or editable range without the other, or the ends out of order, or would move a text box that is linked to another. Returns {"replaced": n, "skipped"?: n}"#),
+            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed. A footnote, picture, field or other object in text that ^& or a group puts back comes back with it (a second copy of the text repeats a picture, field or equation only). A match is left as found, and counted in "skipped", when that would put back one end of a field, content control, bookmark, comment or editable range without the other, or the ends out of order, or would move a text box that is linked to another, or with Track Changes on would put back the start of an editable range that ends outside the match. Returns {"replaced": n, "skipped"?: n}"#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
             .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
@@ -777,7 +777,10 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     if out.len() >= limit {
                         return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
                     }
-                    last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
+                    // A match that is left alone (`carried`) stays as the text in front of the next.
+                    if carried.is_some() {
+                        last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
+                    }
                 }
                 out.push(Found { a, b, rep, keep, carried });
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
@@ -938,10 +941,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     match results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
         Some(Found { carried: None, .. }) => skipped = 1,
         Some(Found { a, rep, carried: Some(carried), .. }) => {
-            let with = rep.unwrap_or_default();
-            super::paste_text(s, &with)?;
-            let end = find_objects::put_back(s, &with, carried, s.sel.focus.clone())?;
-            s.sel = Selection::caret(end);
+            paste_replacement(s, &rep.unwrap_or_default(), carried)?;
             s.edit_after = Some(crate::Selection { anchor: a, focus: s.sel.focus.clone() });
             replaced = 1;
         }
@@ -1077,6 +1077,15 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     Ok(result)
 }
 
+/// Replace the selection by `with` as pasted text, with the objects it puts back; the caret goes behind it.
+fn paste_replacement(s: &mut Session, with: &str, carried: Vec<find_objects::Carried>) -> Result<(), CmdError> {
+    super::paste_text(s, with)?;
+    // A line break goes in as the paste keeps it, and the objects go by the text that is there.
+    let end = find_objects::put_back(s, &with.replace('\u{000B}', "\n"), carried, s.sel.focus.clone())?;
+    s.sel = Selection::caret(end);
+    Ok(())
+}
+
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
     for Found { a, b, rep, carried, .. } in results.into_iter().rev() {
@@ -1084,9 +1093,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
         if s.doc.settings.track_changes {
             // Same path as a single replace, so the change is a reviewable revision.
             s.sel = Selection { anchor: a, focus: b };
-            super::paste_text(s, &with)?;
-            let end = find_objects::put_back(s, &with, carried, s.sel.focus.clone())?;
-            s.sel = Selection::caret(end);
+            paste_replacement(s, &with, carried)?;
             continue;
         }
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.

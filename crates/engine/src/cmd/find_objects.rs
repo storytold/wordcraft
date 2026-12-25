@@ -57,6 +57,7 @@ pub(crate) fn sources(
 
 /// A second copy of the text may bring this object again. A note, a comment, a bookmark, a content
 /// control and a text box are what they are once: a second copy of the text comes without them.
+/// The two ends of a field repeat together ([`carried`]).
 fn repeats(obj: &InlineObject) -> bool {
     match obj {
         InlineObject::Image { .. }
@@ -86,6 +87,10 @@ fn nests(obj: &InlineObject) -> bool {
 /// `controls` holds the story's content controls once one is needed. A content control marker
 /// whose other end is outside the match is not carried: the deletion leaves it where it is. With
 /// Track Changes on it is struck out like the text, so there it is carried.
+///
+/// With Track Changes on, the start of an editable range that ends outside the match is not put
+/// back either, and the match is left alone: the struck-out start stays in the text, and a second
+/// start would open the range again, with no end of its own (`Document::perm_ranges`).
 pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, controls: &mut Option<Vec<ControlRange>>) -> Option<Vec<Carried>> {
     if from.is_empty() {
         return Some(Vec::new());
@@ -106,11 +111,18 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
     // Ranges with both ends in the match, as (start, end).
     let mut pairs: Vec<(&Pos, &Pos)> = Vec::new();
     let mut open_fields = Vec::new();
+    // Each whole field's start, by its end.
+    let mut fields: BTreeMap<&Pos, &Pos> = BTreeMap::new();
     let mut named: BTreeMap<(u8, &str, u32), &Pos> = BTreeMap::new();
     for (pos, (obj, _)) in &found {
         match obj {
             InlineObject::FieldStart { .. } => open_fields.push(pos),
-            InlineObject::FieldEnd => pairs.extend(open_fields.pop().map(|start| (start, pos))),
+            InlineObject::FieldEnd => {
+                if let Some(start) = open_fields.pop() {
+                    pairs.push((start, pos));
+                    fields.insert(pos, start);
+                }
+            }
             InlineObject::BookmarkStart { name } => {
                 named.insert((0, name.as_str(), 0), pos);
             }
@@ -126,6 +138,9 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
             _ => {}
         }
     }
+    // The editable ranges that start in the match and end outside it.
+    let open_ranges: BTreeSet<&Pos> = named.iter().filter(|((kind, ..), _)| *kind == 2).map(|(_, pos)| *pos).collect();
+    let field_starts: BTreeSet<&Pos> = fields.values().copied().collect();
     // Whole content controls in the match. The deletion takes these along, and leaves the markers
     // of all others, unless it is tracked.
     let mut whole: BTreeSet<&Pos> = BTreeSet::new();
@@ -141,18 +156,29 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
     // Where each object of the match first stands in the replacement.
     let mut placed: BTreeMap<&Pos, usize> = BTreeMap::new();
     let mut last_nested = None;
+    // The ends of whole fields as the replacement has them, each with its place in `out` and
+    // whether it is a second copy.
+    let mut field_ends: Vec<(&Pos, usize, bool)> = Vec::new();
     for (nth, pos) in from.iter().enumerate() {
         let Some((pos, (obj, props))) = pos.as_ref().and_then(|pos| found.get_key_value(pos)) else { continue };
         let boxes = obj.text_boxes();
         if !boxes.is_empty() && doc.text_box_chains().iter().flatten().any(|id| boxes.contains(id)) {
             return None;
         }
+        if doc.settings.track_changes && open_ranges.contains(pos) {
+            return None;
+        }
         let stays = !doc.settings.track_changes && !whole.contains(pos);
         if stays && matches!(obj, InlineObject::ControlStart { .. } | InlineObject::ControlEnd) {
             continue;
         }
-        if placed.contains_key(pos) {
-            if !repeats(obj) {
+        let whole_field = fields.contains_key(pos) || field_starts.contains(pos);
+        let again = placed.contains_key(pos);
+        if whole_field {
+            field_ends.push((pos, out.len(), again));
+        }
+        if again {
+            if !repeats(obj) && !whole_field {
                 continue;
             }
         } else {
@@ -172,7 +198,28 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
         (None, None) => true,
         _ => false,
     });
-    whole_or_gone.then_some(out)
+    if !whole_or_gone {
+        return None;
+    }
+    // A second copy of a field comes with both its ends, each start before its end. Should the
+    // copies not make whole fields, they come as text.
+    let mut open = Vec::new();
+    let closed = field_ends.iter().all(|(pos, ..)| match fields.get(pos) {
+        Some(start) => open.pop() == Some(*start),
+        None => {
+            open.push(*pos);
+            true
+        }
+    });
+    if !(closed && open.is_empty()) {
+        let copies: BTreeSet<usize> = field_ends.iter().filter(|(.., again)| *again).map(|(_, at, _)| *at).collect();
+        let mut at = 0;
+        out.retain(|_| {
+            at += 1;
+            !copies.contains(&(at - 1))
+        });
+    }
+    Some(out)
 }
 
 /// Put `carried` into the replacement `with`, which went in as text and ends at `end`: each object

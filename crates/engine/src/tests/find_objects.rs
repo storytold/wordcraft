@@ -213,3 +213,87 @@ fn a_match_with_a_linked_text_box_is_left_alone_and_reported() {
         assert_eq!(s.doc.text_box_chains(), [[first, second]], "{way:?}");
     }
 }
+
+#[test]
+fn a_match_left_alone_keeps_its_place_in_front_of_the_next_quote() {
+    let mut s = Session::new(Document::from_text("ax"));
+    (s.prefs.autocorrect.enabled, s.prefs.autocorrect.smart_quotes) = (true, true);
+    let text_box = |s: &mut Session, off| {
+        run(s, "caret.set", json!({"pos": Pos::body(0, off)}));
+        run(s, "insert.textBox", json!({}))["story"].as_u64().unwrap() as u32
+    };
+    // A linked box before each letter.
+    let (first, second) = (text_box(&mut s, 1), text_box(&mut s, 0));
+    s.doc.parts.get_mut(&first).unwrap().body.next = Some(second);
+    assert_eq!(replace(&mut s, Way::All, "?", "'^& ", "wildcards"), (2, 2));
+    // Both letters follow a box that stayed, not the space of a replacement that was not made:
+    // their quotes curl alike.
+    assert_eq!(written(&s), "\u{FFFC}\u{2019}a \u{FFFC}\u{2019}x ");
+}
+
+#[test]
+fn a_line_break_typed_in_the_replacement_keeps_the_object_in_its_place() {
+    for way in WAYS {
+        let mut s = one_two(false, &picture);
+        assert_eq!(replace(&mut s, way, "(o*) (two)", "\\1\u{000B}\\2", "wildcards"), (1, 0), "{way:?}");
+        assert!(written(&s).starts_with("one\u{FFFC}") && written(&s).ends_with("two"), "{way:?}: {:?}", written(&s));
+    }
+}
+
+/// "one two" with "one" the result of a field that has a start and an end.
+fn field_around_one() -> Session {
+    one_two(false, &|s| {
+        s.doc.insert_object(&Pos::body(0, 3), InlineObject::FieldEnd, &Default::default()).unwrap();
+        let start = InlineObject::FieldStart { instr: "AUTHOR".into(), locked: false, dirty: false };
+        s.doc.insert_object(&Pos::body(0, 0), start, &Default::default()).unwrap();
+    })
+}
+
+#[test]
+fn a_group_used_twice_repeats_a_whole_field_with_its_two_ends() {
+    let ends = |s: &Session| {
+        objects(s)
+            .iter()
+            .filter_map(|o| Some(matches!(o, InlineObject::FieldStart { .. })).filter(|start| *start || *o == InlineObject::FieldEnd))
+            .collect::<Vec<_>>()
+    };
+    for way in WAYS {
+        let mut s = field_around_one();
+        assert_eq!(replace(&mut s, way, "(?one?) two", r"\1, \1", "wildcards"), (1, 0), "{way:?}");
+        assert_eq!(written(&s), "\u{FFFC}one\u{FFFC}, \u{FFFC}one\u{FFFC}", "{way:?}");
+        assert_eq!(ends(&s), [true, false, true, false], "{way:?}");
+        // A second copy of the start alone would leave a field open: it comes without it.
+        let mut s = field_around_one();
+        assert_eq!(replace(&mut s, way, "(?on)(e?) two", r"\1\2\1", "wildcards"), (1, 0), "{way:?}");
+        assert_eq!(written(&s), "\u{FFFC}one\u{FFFC}on", "{way:?}");
+        assert_eq!(ends(&s), [true, false], "{way:?}");
+    }
+}
+
+#[test]
+fn a_tracked_replace_does_not_open_an_editable_range_a_second_time() {
+    for way in WAYS {
+        let mut s = Session::new(Document::from_text("End.  Next more"));
+        // "  Next" stays editable: the range starts just before the two spaces.
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 10)}));
+        run(&mut s, "review.restrict", json!({"exception": "add"}));
+        let end = s.doc.end_of(StoryRef::Body);
+        let done = if matches!(way, Way::Tracked) {
+            // The change is still to accept: the struck-out start stands beside any new one.
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            let r = run(&mut s, "edit.replaceAll", json!({"text": "(?) {2,}", "with": r"\1 ", "wildcards": true}));
+            (r["replaced"].as_u64().unwrap(), r["skipped"].as_u64().unwrap_or(0))
+        } else {
+            replace(&mut s, way, "(?) {2,}", r"\1 ", "wildcards")
+        };
+        assert_eq!(done.0 + done.1, 1, "{way:?}");
+        let ranges = s.doc.perm_ranges();
+        assert!(!ranges.is_empty(), "{way:?}");
+        assert!(ranges.iter().all(|r| r.end < end && s.doc.plain_text(StoryRef::Body).contains("more")), "{way:?}: {ranges:?}");
+        if matches!(way, Way::Tracked) {
+            assert_eq!(done, (0, 1), "left as found and reported");
+        } else {
+            assert_eq!((done, ranges.len()), ((1, 0), 1), "{way:?}");
+        }
+    }
+}
