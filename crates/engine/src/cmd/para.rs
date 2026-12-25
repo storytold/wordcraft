@@ -163,7 +163,8 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .key(super::mac_or("Ctrl+Q", "Mod+Q")),
-        CommandSpec::new("para.style", "Apply Style", "Home › Styles", apply_style).params(r#"{"style": string (name or id)}"#),
+        CommandSpec::new("para.style", "Apply Style", "Home › Styles", apply_style)
+            .params(r#"{"style": string (name or id), "block"?: n (zero-based body paragraph block; with it, apply a paragraph style there without moving the selection)}"#),
         CommandSpec::new("para.normal", "Normal Style", "Home › Styles", |s, _| apply_paragraph_style(s, "Normal")).key("Mod+Shift+N"),
         CommandSpec::new("para.heading1", "Heading 1", "Home › Styles", |s, _| apply_paragraph_style(s, "Heading1")).key("Mod+Alt+1"),
         CommandSpec::new("para.heading2", "Heading 2", "Home › Styles", |s, _| apply_paragraph_style(s, "Heading2")).key("Mod+Alt+2"),

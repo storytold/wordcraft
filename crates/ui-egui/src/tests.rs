@@ -4950,6 +4950,21 @@ fn select_all_does_not_scroll_to_the_end() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+#[test]
+fn targeted_paragraph_style_keeps_the_reading_view() {
+    let mut a = app();
+    a.execute("document.setText", json!({"text": "Chapter title\nBody text\nThe reader is here"})).unwrap();
+    a.execute("caret.set", json!({"pos": {"block": 2, "off": 4}})).unwrap();
+    let selection = a.session.sel.clone();
+    a.canvas.scroll_to_caret = true;
+    a.execute("para.style", json!({"style": "Heading1", "block": 0})).unwrap();
+    assert_eq!(a.session.sel, selection);
+    assert!(!a.canvas.scroll_to_caret, "an automation edit elsewhere must not follow the caret");
+    assert_eq!(a.session.doc.body[0].as_para().unwrap().props.style.as_deref(), Some("Heading1"));
+    a.execute("para.style", json!({"style": "Heading2"})).unwrap();
+    assert!(a.canvas.scroll_to_caret, "ordinary selection styling still follows the caret");
+}
+
 /// #1129: with no document open (the Start screen's empty window), `document.inspect` and
 /// `ui.render` on the control channel say so instead of reading the hidden placeholder.
 #[test]

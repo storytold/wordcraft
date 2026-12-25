@@ -1,7 +1,9 @@
-use super::format::fmt;
+use super::format::fmt_paths;
 use super::lists::touch_all;
 use super::{CharProps, CmdError, CmdResult, ParaProps, Pos, Session, Style, StyleKind, Value, json, p, sel_result};
+use crate::Selection;
 use std::sync::Arc;
+use wordcraft_doc::{Document, Path, StoryRef};
 
 pub(super) fn style_id(s: &Session, name: &str) -> Result<String, CmdError> {
     s.doc.styles.find(name).map(|x| x.id.clone()).ok_or_else(|| CmdError::Params(format!("no style `{name}`")))
@@ -23,7 +25,25 @@ pub(super) fn apply_styles(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 pub(super) fn apply_style(s: &mut Session, v: &Value) -> CmdResult {
-    apply_named_style(s, p::req_str(v, "style")?, true)
+    let name = p::req_str(v, "style")?;
+    let Some(block) = v.get("block") else { return apply_named_style(s, name, true) };
+    let block = block
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| CmdError::Params("`block` must be a nonnegative body block index".into()))?;
+    let target = Pos { story: StoryRef::Body, path: Path(vec![block]), off: 0 };
+    if s.doc.para_at(&target).is_none() {
+        return Err(CmdError::Params("`block` must name an existing body paragraph".into()));
+    }
+    let id = style_id(s, name)?;
+    if !s.doc.styles.get(&id).is_some_and(|st| st.kind == StyleKind::Paragraph) {
+        return Err(CmdError::Params("`block` requires a paragraph style".into()));
+    }
+    // Apply as at a caret in the target paragraph (never its linked character style).
+    // The person's live selection and pending caret formatting are not input to this edit.
+    let selection = Selection::caret(target.clone());
+    apply_named_para_style(s, &id, &selection, &[target.path])?;
+    sel_result(s)
 }
 
 /// The dedicated paragraph style shortcuts always target paragraphs.
@@ -50,19 +70,25 @@ fn apply_named_style(s: &mut Session, name: &str, use_linked_char: bool) -> CmdR
         crate::cmd::protect::check_before(s, "format.charStyle", &json!({"style": id}))?;
         return crate::cmd::format::apply(s, &|c| c.style = Some(id.clone()));
     }
+    let selection = s.sel.clone();
+    let paths = crate::cmd::selected_paths(s);
+    apply_named_para_style(s, &id, &selection, &paths)?;
+    s.pending = None;
+    sel_result(s)
+}
+
+fn apply_named_para_style(s: &mut Session, id: &str, selection: &Selection, paths: &[Path]) -> Result<(), CmdError> {
     // A style linked to a list level (a heading in a numbered-headings list) brings its number.
-    let numbered = s.doc.styles.resolve_para(&ParaProps { style: Some(id.clone()), ..Default::default() }).numbering.is_some();
-    fmt(s, &|p| {
-        p.style = Some(id.clone());
+    let numbered = s.doc.styles.resolve_para(&ParaProps { style: Some(id.to_string()), ..Default::default() }).numbering.is_some();
+    fmt_paths(&mut s.doc, selection.focus.story, paths, &|p| {
+        p.style = Some(id.to_string());
         // Applying a heading or Normal removes direct list numbering (except list styles); a
         // numbered style's own number replaces any direct numbering, even numbering switched off.
         if numbered || ((id.starts_with("Heading") || id == "Title" || id == "Normal") && p.numbering.is_some_and(|n| n.num != 0)) {
             p.numbering = None;
         }
     })?;
-    reset_direct_formatting(s)?;
-    s.pending = None;
-    sel_result(s)
+    reset_direct_formatting(&mut s.doc, selection, paths)
 }
 
 /// A nonempty stream of text within one paragraph, short of selecting all its text.
@@ -142,14 +168,13 @@ fn clear_resets(para: &mut wordcraft_doc::Paragraph, a: usize, b: usize, mark: b
 ///   stays everywhere, even where it covers a whole later paragraph.
 /// - A selection inside one paragraph: only the selection loses that formatting. Outside it,
 ///   nothing changes, however much of the paragraph it covers.
-fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
-    let story = s.sel.focus.story;
-    let (a, b) = s.sel.ordered();
-    let paths = crate::cmd::selected_paths(s);
+fn reset_direct_formatting(doc: &mut Document, selection: &Selection, paths: &[Path]) -> Result<(), CmdError> {
+    let story = selection.focus.story;
+    let (a, b) = selection.ordered();
     let Some(first) = paths.first() else { return Ok(()) };
     let all: Vec<fn(&mut CharProps)> = RESETS.iter().map(|(_, clear)| *clear).collect();
     if a != b && a.path == b.path && paths.len() == 1 {
-        let para = s.doc.para_mut(story, first)?;
+        let para = doc.para_mut(story, first)?;
         let (from, to) = (para.clamp(a.off), para.clamp(b.off));
         if from > 0 || to < para.len() {
             return clear_resets(para, from, to, false, &all);
@@ -157,7 +182,7 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     }
     // Characters of the first paragraph from `start`, the mark included, and how many of them set
     // each property.
-    let para = s.doc.para(story, first).ok_or_else(|| CmdError::Failed("the selected paragraph is gone".into()))?;
+    let para = doc.para(story, first).ok_or_else(|| CmdError::Failed("the selected paragraph is gone".into()))?;
     let start = if a != b && a.path == *first { para.clamp(a.off) } else { 0 };
     let total = para.text.get(start..).map_or(0, |t| t.chars().count()).saturating_add(1);
     let mut set = [0usize; RESETS.len()];
@@ -171,8 +196,8 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     }
     let reset: Vec<fn(&mut CharProps)> =
         set.iter().zip(RESETS.iter()).filter(|(count, _)| count.saturating_mul(2) >= total).map(|(_, (_, clear))| *clear).collect();
-    for path in &paths {
-        let para = s.doc.para_mut(story, path)?;
+    for path in paths {
+        let para = doc.para_mut(story, path)?;
         let len = para.len();
         clear_resets(para, 0, len, true, &reset)?;
     }

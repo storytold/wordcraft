@@ -151,6 +151,8 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 
 Tracked table edits (gap 5): pasted cell formatting history retains the source author of a tracked merge, and a merge whose revision is missing is discarded (#9867).
 
+> **Automation update** · 2026-12-18 · `para.style` can apply a paragraph style to an explicit body block while preserving the live selection and pending caret formatting (#10857, first part).
+
 Rich paste (#3303): the first of several pasted paragraphs now keeps its source paragraph formatting instead of the destination's. Synthetic HTML command tests cover Paste, Paste Special and Undo/Redo. Other source-formatting and clipboard fidelity gaps remain; no readiness estimate changes.
 
 Navigation search reliability (#4891): result snippets and their selectable ranges refresh after document edits, Undo and Redo, using the existing search options and original story. Refresh leaves the caret, document and edit history unchanged. A replacement rejected by protected-region checks refreshes matches against the restored text. Successful replacement and moving past an unmatched selection also retain selection-limited bounds or cleared Navigation results. This corrects stale positions in a core editing workflow; the ranked gaps and readiness estimates remain unchanged.
@@ -472,6 +474,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-30 | trivial | #5: a list item deleted whole under Track Changes shows its number as deleted text, in the deletion's colour and mark, and hides it where deletions are hidden (#4828); estimate unchanged |
 | 2026-10-30 | trivial | #29: typed `\int`, `\sum` and the other n-ary operators wait for their limits; `_x^y` then Space builds them and the operand typed next goes inside; any character that can't continue `\name` corrects it (`\int_0^1`), observed in Word for Windows on #4938 (#4917); estimate unchanged |
 | 2026-10-30 | trivial | #20 narrowed: layout resource caps and linear-time passes (#3867, #3866) |
+| 2026-12-18 | trivial | Targeted body-paragraph style application preserves the reader's selection and goes through the normal undo, protection and tracked-formatting paths (#10857). |
 | 2026-10-30 | trivial | Only the PDF sent to the printer omits link annotations; File › Print › Save these pages as PDF (`file.printPdf`) keeps them, like Export (#4734); no ranked gap changed; readiness estimates unchanged |
 | 2026-10-30 | trivial | Synchronize the existing Proofing pane and navigation/selection/undo regressions with main `3b7f7ed`; new-SHA validation pending, readiness unchanged |
 | 2026-10-29 | trivial | Page drawing indexes text-box warp lookups per paragraph (#3614); requested offsets only, bounded prefix traversal, original Linux display and persistence controls; readiness estimates unchanged |

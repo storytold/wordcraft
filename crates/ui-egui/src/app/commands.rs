@@ -484,7 +484,10 @@ impl WordApp {
             self.keep_web_font(id, &params, v);
             self.refresh_user_fonts(id, v);
         }
-        self.after_command(id, r.is_ok() && stroke_history_keeps_view);
+        // An explicit paragraph target is an edit elsewhere in the document (#10857).
+        // Following the still-unmoved caret would pull a reader away from the visible page.
+        let targeted_style = id == "para.style" && params.get("block").is_some();
+        self.after_command(id, targeted_style || (r.is_ok() && stroke_history_keeps_view));
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
@@ -605,7 +608,7 @@ impl WordApp {
         }
     }
 
-    fn after_command(&mut self, id: &str, history_keeps_view: bool) {
+    fn after_command(&mut self, id: &str, command_keeps_view: bool) {
         self.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         if id == "view.outline" {
             self.ui.nav_tab = "headings".into();
@@ -648,7 +651,7 @@ impl WordApp {
         if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
             || id == "select.all"
             || self.canvas.keep_view
-            || history_keeps_view
+            || command_keeps_view
         {
             self.canvas.scroll_to_caret = false;
         } else if !file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)) {
