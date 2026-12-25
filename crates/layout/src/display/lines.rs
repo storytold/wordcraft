@@ -435,34 +435,36 @@ fn word_spans(pl: &ParaLayout, line: &crate::para::Line, (k0, k1): (usize, usize
 /// phrase inside a commented sentence has a comment of its own, and a reply can carry a range over
 /// its parent's words. A range that began in an earlier paragraph runs from this one's start, and
 /// one that ends in a later paragraph runs to this one's end. An end marker ahead of its own start
-/// marker is a broken pair, which shades nothing.
+/// marker is a broken pair, which shades nothing: every such end is dropped, and that start shades
+/// only if an end marker of its own follows it in this paragraph.
 fn comment_ranges(para: &Paragraph) -> Vec<(usize, usize)> {
-    let mut open: HashMap<u32, usize> = HashMap::new();
-    // Ends with no start before them, by comment, as their place in `ranges`.
-    let mut lone_ends: HashMap<u32, usize> = HashMap::new();
+    // Open starts by comment: where, and whether an end of the same comment came ahead of it.
+    let mut open: HashMap<u32, (usize, bool)> = HashMap::new();
+    // Ends with no start before them, by comment, as their places in `ranges`.
+    let mut lone_ends: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut ranges: Vec<Option<(usize, usize)>> = Vec::new();
     for off in para.object_offsets() {
         match para.object_at(off) {
             Some(InlineObject::CommentStart { id }) => {
-                if let Some(broken) = lone_ends.get(id) {
-                    if let Some(range) = ranges.get_mut(*broken) {
+                let broken = lone_ends.remove(id);
+                for at in broken.iter().flatten() {
+                    if let Some(range) = ranges.get_mut(*at) {
                         *range = None;
                     }
-                } else {
-                    open.entry(*id).or_insert(off);
                 }
+                open.entry(*id).or_insert((off, broken.is_some()));
             }
             Some(InlineObject::CommentEnd { id }) => match open.remove(id) {
-                Some(start) => ranges.push(Some((start, off))),
+                Some((start, _)) => ranges.push(Some((start, off))),
                 None => {
-                    lone_ends.entry(*id).or_insert(ranges.len());
+                    lone_ends.entry(*id).or_default().push(ranges.len());
                     ranges.push(Some((0, off)));
                 }
             },
             _ => {}
         }
     }
-    ranges.extend(open.into_values().map(|start| Some((start, para.len()))));
+    ranges.extend(open.into_values().filter(|(_, broken)| !broken).map(|(start, _)| Some((start, para.len()))));
     let mut ranges: Vec<(usize, usize)> = ranges.into_iter().flatten().collect();
     ranges.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();

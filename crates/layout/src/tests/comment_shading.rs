@@ -157,3 +157,44 @@ fn an_end_marker_ahead_of_its_start_marker_shades_nothing() {
     let (_, rects) = shaded(&d);
     assert!(rects.is_empty(), "a broken pair is no range: {rects:?}");
 }
+
+/// The x of each of comment `id`'s start (or end) markers in the paragraph, in order.
+fn marker_xs(d: &Document, l: &DocLayout, para: usize, id: u32, is_start: bool) -> Vec<f32> {
+    let p = d.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(para)).unwrap();
+    p.objects_with_offsets()
+        .filter(|(_, o)| match o {
+            InlineObject::CommentStart { id: m } => is_start && *m == id,
+            InlineObject::CommentEnd { id: m } => !is_start && *m == id,
+            _ => false,
+        })
+        .map(|(off, _)| l.caret(&Pos::body(para, off)).unwrap().x)
+        .collect()
+}
+
+#[test]
+fn a_pair_after_a_broken_pair_of_the_same_comment_shades_from_its_start_marker() {
+    // A comment id met again in one paragraph: an end, then two starts, then an end.
+    let text = "Before the end then one start and another start to the end, after.";
+    let mut d = Document::from_text(text);
+    comment(&mut d, 1);
+    end(&mut d, 0, at(text, ", after"), 1);
+    start(&mut d, 0, at(text, "another"), 1);
+    start(&mut d, 0, at(text, "one start"), 1);
+    end(&mut d, 0, at(text, " then"), 1);
+    let (l, rects) = shaded(&d);
+    let (starts, ends) = (marker_xs(&d, &l, 0, 1, true), marker_xs(&d, &l, 0, 1, false));
+    assert!(starts[0] > ends[0] + 1.0, "the first start marker is past the lone end");
+    assert_covers(&l, &rects, 0, starts[0], ends[1], "pair after a broken pair");
+}
+
+#[test]
+fn every_end_marker_ahead_of_its_start_marker_shades_nothing() {
+    let text = "Before one end and another end then the start after.";
+    let mut d = Document::from_text(text);
+    comment(&mut d, 1);
+    start(&mut d, 0, at(text, "start"), 1);
+    end(&mut d, 0, at(text, " then"), 1);
+    end(&mut d, 0, at(text, " and another"), 1);
+    let (_, rects) = shaded(&d);
+    assert!(rects.is_empty(), "a broken pair is no range, with one end or two: {rects:?}");
+}
