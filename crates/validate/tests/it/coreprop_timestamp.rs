@@ -2717,3 +2717,116 @@ fn coreprop_timestamp_ns_decl_cap_retains_completed_prefix() {
     );
     assert!(!open_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "open timestamp at cap: {open_report:?}");
 }
+
+fn build_f30_n6_archive(body: &str) -> Vec<u8> {
+    let f30 = include_bytes!("../../corpus/calibration/30-coreprop-timestamp-control.docx");
+    const F6_DOCTYPE: &str = r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "dcterms:W3CDTF">]>"#;
+    const ORIG_PAIR: &str = concat!(
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+    );
+
+    rewrite_zip_member(f30, "docProps/core.xml", |bytes| {
+        let xml = String::from_utf8(bytes).expect("utf-8 core.xml");
+        assert!(xml.contains("<cp:coreProperties "), "expected root in fixture 30");
+        assert!(xml.contains(ORIG_PAIR), "expected original timestamp pair in fixture 30");
+        xml.replacen("<cp:coreProperties ", &format!("{F6_DOCTYPE}<cp:coreProperties "), 1).replacen(ORIG_PAIR, body, 1).into_bytes()
+    })
+}
+
+fn assert_disclosure_sets_match(label: &str, a: &Report, b: &Report) {
+    use std::collections::BTreeSet;
+
+    let set_a: BTreeSet<&str> = a.coverage_notes.iter().map(String::as_str).collect();
+    let set_b: BTreeSet<&str> = b.coverage_notes.iter().map(String::as_str).collect();
+    assert_eq!(set_a, set_b, "{label}: disclosure set must be order-independent");
+}
+
+fn assert_n6_doctype_withheld_base(label: &str, rep: &Report, expected_note_count: usize) {
+    assert_eq!(rep.verdict, Verdict::Fail, "{label}: {rep:?}");
+    assert_eq!(rep.findings.len(), 1, "{label}: {:?}", rep.findings);
+    let f = assert_finding(rep, "XML-DOCTYPE", Some("docProps/core.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{label}");
+    assert!(!has(rep, "COREPROP-TIMESTAMP"), "{label}: {:?}", rep.findings);
+    assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {rep:?}");
+    assert!(
+        rep.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")),
+        "{label}: expected DOCTYPE subset note, got {:?}",
+        rep.coverage_notes
+    );
+    assert_eq!(rep.coverage_notes.len(), expected_note_count, "{label}: {:?}", rep.coverage_notes);
+}
+
+/// Issue #11917 / Astra finding N6: a nested unresolved entity reference inside `dcterms:modified`
+/// (`<dc:title>&t;</dc:title>`) paired with an independent `dcterms:created` coverage loss (empty
+/// child `<dc:title/>` or 300 ASCII digits) must disclose every independent coverage loss in both
+/// sibling orders with an identical disclosure set, while preserving `XML-DOCTYPE`, zero
+/// `COREPROP-TIMESTAMP` findings, and withheld completion.
+#[test]
+fn n6_nested_unresolved_entity_and_independent_created_loss_disclosed_in_both_orders() {
+    let mod_nested_ref = r#"<dcterms:modified xsi:type="dcterms:W3CDTF"><dc:title>&t;</dc:title></dcterms:modified>"#;
+    let cre_empty_child = r#"<dcterms:created xsi:type="dcterms:W3CDTF"><dc:title/></dcterms:created>"#;
+    let cre_300_digits = format!(r#"<dcterms:created xsi:type="dcterms:W3CDTF">{}</dcterms:created>"#, "1".repeat(300));
+
+    for (variant, created_elem, created_detail) in [
+        ("empty nested child", cre_empty_child, "contains a nested child element"),
+        ("300 ASCII digits", cre_300_digits.as_str(), "exceeds the capture budget"),
+    ] {
+        let rep_mod_first = validate_bytes(&build_f30_n6_archive(&format!("{mod_nested_ref}{created_elem}")));
+        let rep_cre_first = validate_bytes(&build_f30_n6_archive(&format!("{created_elem}{mod_nested_ref}")));
+
+        for (order, rep) in [("modified first", &rep_mod_first), ("created first", &rep_cre_first)] {
+            let label = format!("N6 {variant} ({order})");
+            assert_n6_doctype_withheld_base(&label, rep, 3);
+            assert_abstain_note(&label, rep, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
+            assert_abstain_note(&label, rep, "docProps/core.xml", "dcterms:created", created_detail);
+        }
+
+        assert_disclosure_sets_match(&format!("N6 {variant}"), &rep_mod_first, &rep_cre_first);
+    }
+}
+
+/// Issue #11917 / Astra finding N6 extended boundaries: three distinct `(carrier, reason)` losses
+/// together, repeated identical losses sharing one counted note per `(carrier, reason)`, and the
+/// 5,003-empty-modified prefix all preserve order-independent disclosure sets.
+#[test]
+fn n6_multiple_repeated_and_overflow_prefixed_losses_are_order_independent() {
+    let mod_nested_ref = r#"<dcterms:modified xsi:type="dcterms:W3CDTF"><dc:title>&t;</dc:title></dcterms:modified>"#;
+    let cre_empty_child = r#"<dcterms:created xsi:type="dcterms:W3CDTF"><dc:title/></dcterms:created>"#;
+    let cre_300_digits = format!(r#"<dcterms:created xsi:type="dcterms:W3CDTF">{}</dcterms:created>"#, "1".repeat(300));
+
+    let rep_all_fwd = validate_bytes(&build_f30_n6_archive(&format!("{mod_nested_ref}{cre_empty_child}{cre_300_digits}")));
+    let rep_all_rev = validate_bytes(&build_f30_n6_archive(&format!("{cre_300_digits}{cre_empty_child}{mod_nested_ref}")));
+    for (label, rep) in [("three distinct forward", &rep_all_fwd), ("three distinct reverse", &rep_all_rev)] {
+        assert_n6_doctype_withheld_base(label, rep, 4);
+        assert_abstain_note(label, rep, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
+        assert_abstain_note(label, rep, "docProps/core.xml", "dcterms:created", "contains a nested child element");
+        assert_abstain_note(label, rep, "docProps/core.xml", "dcterms:created", "exceeds the capture budget");
+    }
+    assert_disclosure_sets_match("N6 three distinct losses", &rep_all_fwd, &rep_all_rev);
+
+    let rep_dup_mod_first = validate_bytes(&build_f30_n6_archive(&format!("{mod_nested_ref}{mod_nested_ref}{cre_empty_child}{cre_empty_child}")));
+    let rep_dup_cre_first = validate_bytes(&build_f30_n6_archive(&format!("{cre_empty_child}{cre_empty_child}{mod_nested_ref}{mod_nested_ref}")));
+    for (label, rep) in [("dup mod first", &rep_dup_mod_first), ("dup cre first", &rep_dup_cre_first)] {
+        assert_n6_doctype_withheld_base(label, rep, 3);
+        assert_abstain_note_count(label, rep, "docProps/core.xml", 2, "dcterms:modified", "contains an unresolved entity reference");
+        assert_abstain_note_count(label, rep, "docProps/core.xml", 2, "dcterms:created", "contains a nested child element");
+    }
+    assert_disclosure_sets_match("N6 repeated losses", &rep_dup_mod_first, &rep_dup_cre_first);
+
+    let empty_prefix = r#"<dcterms:modified xsi:type="dcterms:W3CDTF"/>"#.repeat(5_003);
+    let rep_pfx_mod_first = validate_bytes(&build_f30_n6_archive(&format!("{empty_prefix}{mod_nested_ref}{cre_300_digits}")));
+    let rep_pfx_cre_first = validate_bytes(&build_f30_n6_archive(&format!("{empty_prefix}{cre_300_digits}{mod_nested_ref}")));
+    for (label, rep) in [("5003 prefix mod first", &rep_pfx_mod_first), ("5003 prefix cre first", &rep_pfx_cre_first)] {
+        assert_eq!(rep.verdict, Verdict::Fail, "{label}");
+        assert_eq!(rep.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 5_000, "{label}");
+        assert!(has(rep, "XML-DOCTYPE"), "{label}");
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+        assert_eq!(rep.coverage_notes.iter().filter(|n| n.contains("more than 5000 COREPROP-TIMESTAMP findings")).count(), 1, "{label}");
+        assert_abstain_note(label, rep, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
+        assert_abstain_note(label, rep, "docProps/core.xml", "dcterms:created", "exceeds the capture budget");
+        assert!(rep.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")), "{label}");
+        assert_eq!(rep.coverage_notes.len(), 4, "{label}: {:?}", rep.coverage_notes);
+    }
+    assert_disclosure_sets_match("N6 with 5003 prefix", &rep_pfx_mod_first, &rep_pfx_cre_first);
+}
