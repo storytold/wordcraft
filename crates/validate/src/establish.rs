@@ -4,6 +4,34 @@
 //! depends on: main document, custom properties, and main numbering. Consumers read only
 //! three-valued answers ([`Answer`]) and never reselect sources, interpret Markup Compatibility
 //! arms, or convert `Withheld`/`Blocked` into `NotEstablished`.
+//!
+//! ## Closed-set approved conservative loss ledger (#8261 vs `e17428483`)
+//!
+//! Only the enumerated credit/firing losses below are approved (closed set; no open class):
+//! - **E1 (D1):** N1 shadowed duplicate/alias/superset Choices and complementary sibling/nested
+//!   bullet pairs; (1) identical whole-property agreement across arms (including N3 whitespace);
+//!   (2) complementary property siblings supplying one flag; (3) F5 one bullet per arm; (4) root
+//!   `mc:ProcessContent`, `mc:MustUnderstand`, protected or over-budget `mc:Ignorable`; (5) MCE
+//!   attributes on an item or Boolean value; (6) extra nested flag candidates under unrelated
+//!   subtrees.
+//! - **E3 (D3 / D5):** MCE content beside a direct item (pending MF-5; N2a/N2b under U-1);
+//!   MCE content inside a direct bullet (pending MF-6) or direct flag (separate custom-part
+//!   evidence required); case-variant `_MarkAsFinal` with Boolean `true` (pending MF-7).
+//! - **E4 (D4):** Deeper non-root bullets even without MCE (1 direct + 1 wrapped, or 2 wrapped).
+//! - **E6 (Major 3):** Pinned conservative owner alias veto (`%2Fword/document.xml` vs
+//!   `word/document.xml`).
+//! - **S-1 (E8) / S-2 (E7) / S-3 (E13):** Settled root protected namespaces (`{w, v, o, r}` /
+//!   `{custom-properties, vt}`); MCE attributes on unrelated elements below root; `Event::Empty`
+//!   at logical depth 513.
+//! - **Addendum §1 (2026-12-24):** (i) asymmetric whole-flag negatives across `AlternateContent`
+//!   arms; (ii) root `mc:PreserveElements` / `mc:PreserveAttributes`; (iii) MCE attribute on a
+//!   selected non-Boolean value.
+//! - **Addendum §5 (ruled accepted 2026-12-24):** (a) unnamed root MCE attribute (0 corpus hits);
+//!   (b) MCE block nested inside a non-Boolean value such as `vt:vector` (0 corpus hits).
+//! - **Build review Blocker 1 (ruled accepted 2026-12-24):** (i) property pairs differing in
+//!   value or type across both `AlternateContent` arms; (ii) the only flag in a shadowed arm;
+//!   (iii) duplicate `Ignorable` spelled under two prefixes resolving to one name; (iv)
+//!   single-bullet sibling blocks (0 corpus hits across all four).
 
 use std::borrow::Cow;
 
@@ -25,8 +53,11 @@ const MAX_ROOT_IGNORABLE_BYTES: usize = 1024;
 /// before each prefix lookup (D§6 / E12).
 const MAX_ROOT_IGNORABLE_PREFIXES: usize = 64;
 
-/// Maximum byte/character length retained for a diagnostic element QName (D§3.5 / E11).
-const MAX_SITE_NAME_BYTES: usize = 80;
+/// Maximum Unicode character length retained for a diagnostic element QName (D§3.5 / E11).
+const MAX_SITE_NAME_CHARS: usize = 80;
+
+/// Packed byte width for [`MAX_SITE_NAME_CHARS`] 21-bit Unicode scalar values (`80 * 21 / 8`).
+const PACKED_SITE_NAME_BYTES: usize = (MAX_SITE_NAME_CHARS * 21).div_ceil(8);
 
 const MARK_FINAL_UNESTABLISHED: &str = "the _MarkAsFinal property could not be established";
 const BULLETS_UNESTABLISHED: &str = "the numbering picture-bullet count could not be established";
@@ -217,40 +248,61 @@ impl WithheldReason {
     }
 }
 
-/// Fixed-size UTF-8 element QName truncated to at most [`MAX_SITE_NAME_BYTES`] bytes.
+/// Fixed-size element QName truncated to at most [`MAX_SITE_NAME_CHARS`] Unicode scalar values,
+/// stored inline as packed 21-bit codepoints so [`PartView`] stays constant-size with zero heap
+/// allocation (D§3.5 / E11 / E12).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BoundedName {
-    buf: [u8; MAX_SITE_NAME_BYTES],
+    buf: [u8; PACKED_SITE_NAME_BYTES],
     len: u8,
 }
 
 impl BoundedName {
     const fn empty() -> Self {
-        Self { buf: [0u8; MAX_SITE_NAME_BYTES], len: 0 }
+        Self { buf: [0u8; PACKED_SITE_NAME_BYTES], len: 0 }
     }
 
     fn from_qname(raw: &[u8]) -> Self {
-        let mut buf = [0u8; MAX_SITE_NAME_BYTES];
-        let mut len = 0usize;
+        let mut buf = [0u8; PACKED_SITE_NAME_BYTES];
+        let mut count = 0usize;
         let text = String::from_utf8_lossy(raw);
-        for ch in text.chars() {
-            let needed = ch.len_utf8();
-            if len + needed > MAX_SITE_NAME_BYTES {
-                break;
+        for ch in text.chars().take(MAX_SITE_NAME_CHARS) {
+            let bit_pos = count * 21;
+            let byte_idx = bit_pos / 8;
+            let bit_off = bit_pos % 8;
+            let shifted = (ch as u32) << bit_off;
+            let bytes = shifted.to_le_bytes();
+            let span = if bit_off <= 3 { 3 } else { 4 };
+            for (offset, &byte) in bytes.iter().take(span).enumerate() {
+                if let Some(slot) = buf.get_mut(byte_idx + offset) {
+                    *slot |= byte;
+                }
             }
-            if let Some(dst) = buf.get_mut(len..len + needed) {
-                ch.encode_utf8(dst);
-                len += needed;
-            } else {
-                break;
+            count += 1;
+        }
+        Self { buf, len: u8::try_from(count).unwrap_or(0) }
+    }
+}
+
+impl std::fmt::Display for BoundedName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        let count = usize::from(self.len).min(MAX_SITE_NAME_CHARS);
+        for i in 0..count {
+            let bit_pos = i * 21;
+            let byte_idx = bit_pos / 8;
+            let bit_off = bit_pos % 8;
+            let b0 = u32::from(self.buf.get(byte_idx).copied().unwrap_or(0));
+            let b1 = u32::from(self.buf.get(byte_idx + 1).copied().unwrap_or(0));
+            let b2 = u32::from(self.buf.get(byte_idx + 2).copied().unwrap_or(0));
+            let b3 = u32::from(self.buf.get(byte_idx + 3).copied().unwrap_or(0));
+            let word = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            let code = (word >> bit_off) & 0x1F_FFFF;
+            if let Some(ch) = char::from_u32(code) {
+                f.write_char(ch)?;
             }
         }
-        Self { buf, len: u8::try_from(len).unwrap_or(0) }
-    }
-
-    fn as_str(&self) -> &str {
-        let n = usize::from(self.len);
-        self.buf.get(..n).and_then(|bytes| std::str::from_utf8(bytes).ok()).unwrap_or("")
+        Ok(())
     }
 }
 
@@ -279,15 +331,15 @@ impl Count {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlagUnreadable {
-    UnrecognizedType(BoundedName),
+    UnrecognizedType,
     CaseVariantTrue,
     InvalidValue,
 }
 
 impl FlagUnreadable {
-    fn message(self) -> Cow<'static, str> {
+    fn message(self, site: BoundedName) -> Cow<'static, str> {
         match self {
-            Self::UnrecognizedType(name) => Cow::Owned(format!("{MARK_FINAL_UNESTABLISHED} (unrecognized value type <{}>)", name.as_str())),
+            Self::UnrecognizedType => Cow::Owned(format!("{MARK_FINAL_UNESTABLISHED} (unrecognized value type <{site}>)")),
             Self::CaseVariantTrue => Cow::Borrowed("the _MarkAsFinal property could not be established (case-variant boolean true is unmeasured)"),
             Self::InvalidValue => Cow::Borrowed(MARK_FINAL_UNESTABLISHED),
         }
@@ -305,14 +357,14 @@ enum FlagReading {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UndecidedCause {
     UnsettledRoot,
-    UnsupportedMceOnOrInItem(BoundedName),
-    UnsupportedMceContext(BoundedName),
-    MissingOrUnreadablePropertyName(BoundedName),
-    NestedItem(BoundedName),
+    UnsupportedMceOnOrInItem,
+    UnsupportedMceContext,
+    MissingOrUnreadablePropertyName,
+    NestedItem,
 }
 
 impl UndecidedCause {
-    fn message(self, role: Role) -> Cow<'static, str> {
+    fn message(self, role: Role, site: BoundedName) -> Cow<'static, str> {
         let base = match role {
             Role::Custom => MARK_FINAL_UNESTABLISHED,
             Role::Numbering => BULLETS_UNESTABLISHED,
@@ -325,30 +377,29 @@ impl UndecidedCause {
         };
         match self {
             Self::UnsettledRoot => Cow::Owned(format!("{base} (root element has an unsettled Markup Compatibility context)")),
-            Self::UnsupportedMceOnOrInItem(site) => {
-                Cow::Owned(format!("{base} (unsupported Markup Compatibility context on or inside <{}>)", site.as_str()))
-            }
-            Self::UnsupportedMceContext(site) => Cow::Owned(format!("{base} (unsupported Markup Compatibility context at <{}>)", site.as_str())),
-            Self::MissingOrUnreadablePropertyName(parent) => {
-                Cow::Owned(format!("{base} (a <property> under <{}> has a missing or unreadable name)", parent.as_str()))
-            }
-            Self::NestedItem(parent) => Cow::Owned(format!("{base} (a possible <{item}> under <{}> was not decided)", parent.as_str())),
+            Self::UnsupportedMceOnOrInItem => Cow::Owned(format!("{base} (unsupported Markup Compatibility context on or inside <{site}>)")),
+            Self::UnsupportedMceContext => Cow::Owned(format!("{base} (unsupported Markup Compatibility context at <{site}>)")),
+            Self::MissingOrUnreadablePropertyName => Cow::Owned(format!("{base} (a <property> under <{site}> has a missing or unreadable name)")),
+            Self::NestedItem => Cow::Owned(format!("{base} (a possible <{item}> under <{site}> was not decided)")),
         }
     }
 }
 
 /// Constant-size completed view of one part (D§3.1 / E12). Empty for main.
+/// `value` (for `UnrecognizedType`) and `undecided_cause` are mutually exclusive in answers, so
+/// one shared [`BoundedName`] carries the diagnostic QName for whichever applies.
 #[derive(Clone, Copy)]
 struct PartView {
     direct: Count,
     undecided: Count,
     value: FlagReading,
     undecided_cause: Option<UndecidedCause>,
+    site: BoundedName,
 }
 
 impl PartView {
     const fn empty() -> Self {
-        Self { direct: Count::Zero, undecided: Count::Zero, value: FlagReading::None, undecided_cause: None }
+        Self { direct: Count::Zero, undecided: Count::Zero, value: FlagReading::None, undecided_cause: None, site: BoundedName::empty() }
     }
 }
 
@@ -543,14 +594,14 @@ impl Establishment {
                 (Count::One, Count::Zero) => match view.value {
                     FlagReading::True => Answer::True,
                     FlagReading::False => Answer::False,
-                    FlagReading::Unreadable(reason) => Answer::Withheld(reason.message()),
+                    FlagReading::Unreadable(reason) => Answer::Withheld(reason.message(view.site)),
                     FlagReading::None => Answer::Withheld(Cow::Borrowed(MARK_FINAL_UNESTABLISHED)),
                 },
                 (Count::TwoOrMore, Count::Zero) => Answer::Withheld(Cow::Borrowed(
                     "the _MarkAsFinal property could not be established (multiple direct _MarkAsFinal properties compete)",
                 )),
                 (_, Count::One | Count::TwoOrMore) => match view.undecided_cause {
-                    Some(cause) => Answer::Withheld(cause.message(Role::Custom)),
+                    Some(cause) => Answer::Withheld(cause.message(Role::Custom, view.site)),
                     None => Answer::Withheld(Cow::Borrowed(MARK_FINAL_UNESTABLISHED)),
                 },
             },
@@ -570,7 +621,7 @@ impl Establishment {
                     Answer::False
                 } else {
                     match view.undecided_cause {
-                        Some(cause) => Answer::Withheld(cause.message(Role::Numbering)),
+                        Some(cause) => Answer::Withheld(cause.message(Role::Numbering, view.site)),
                         None => Answer::Withheld(Cow::Borrowed(BULLETS_UNESTABLISHED)),
                     }
                 }
@@ -1140,20 +1191,20 @@ fn next_flag_value_state(current: PropValState, elem: &OpenElem<'_>) -> PropValS
     }
 }
 
-fn finish_flag_reading(exact_name: bool, state: PropValState) -> FlagReading {
+fn finish_flag_reading(exact_name: bool, state: PropValState) -> (FlagReading, BoundedName) {
     match state {
         PropValState::BoolDone(Some(true)) => {
             if exact_name {
-                FlagReading::True
+                (FlagReading::True, BoundedName::empty())
             } else {
-                FlagReading::Unreadable(FlagUnreadable::CaseVariantTrue)
+                (FlagReading::Unreadable(FlagUnreadable::CaseVariantTrue), BoundedName::empty())
             }
         }
-        PropValState::BoolDone(Some(false)) => FlagReading::False,
-        PropValState::NonBool => FlagReading::False,
-        PropValState::UnrecognizedType(name) => FlagReading::Unreadable(FlagUnreadable::UnrecognizedType(name)),
+        PropValState::BoolDone(Some(false)) => (FlagReading::False, BoundedName::empty()),
+        PropValState::NonBool => (FlagReading::False, BoundedName::empty()),
+        PropValState::UnrecognizedType(name) => (FlagReading::Unreadable(FlagUnreadable::UnrecognizedType), name),
         PropValState::Waiting | PropValState::InBool(..) | PropValState::BoolDone(None) | PropValState::Invalid => {
-            FlagReading::Unreadable(FlagUnreadable::InvalidValue)
+            (FlagReading::Unreadable(FlagUnreadable::InvalidValue), BoundedName::empty())
         }
     }
 }
@@ -1168,7 +1219,8 @@ struct ViewWalker {
     direct: Count,
     undecided: Count,
     value: FlagReading,
-    first_undecided: Option<UndecidedCause>,
+    value_site: BoundedName,
+    first_undecided: Option<(UndecidedCause, BoundedName)>,
     external_mce: Option<BoundedName>,
     open_direct: Option<OpenDirectItem>,
 }
@@ -1193,16 +1245,17 @@ impl ViewWalker {
             direct: Count::Zero,
             undecided: Count::Zero,
             value: FlagReading::None,
+            value_site: BoundedName::empty(),
             first_undecided: None,
             external_mce: None,
             open_direct: None,
         }
     }
 
-    fn record_undecided(&mut self, cause: UndecidedCause) {
+    fn record_undecided(&mut self, cause: UndecidedCause, site: BoundedName) {
         self.undecided = self.undecided.inc();
         if self.first_undecided.is_none() {
-            self.first_undecided = Some(cause);
+            self.first_undecided = Some((cause, site));
         }
     }
 
@@ -1348,16 +1401,18 @@ impl ViewWalker {
     fn record_nested_item(&mut self, item_kind: ItemKind) {
         match item_kind {
             ItemKind::Bullet | ItemKind::Flag(_) => {
-                let cause = if self.root_unsettled { UndecidedCause::UnsettledRoot } else { UndecidedCause::NestedItem(self.current_parent()) };
-                self.record_undecided(cause);
+                if self.root_unsettled {
+                    self.record_undecided(UndecidedCause::UnsettledRoot, BoundedName::empty());
+                } else {
+                    self.record_undecided(UndecidedCause::NestedItem, self.current_parent());
+                }
             }
             ItemKind::UnreadablePropName => {
-                let cause = if self.root_unsettled {
-                    UndecidedCause::UnsettledRoot
+                if self.root_unsettled {
+                    self.record_undecided(UndecidedCause::UnsettledRoot, BoundedName::empty());
                 } else {
-                    UndecidedCause::MissingOrUnreadablePropertyName(self.current_parent())
-                };
-                self.record_undecided(cause);
+                    self.record_undecided(UndecidedCause::MissingOrUnreadablePropertyName, self.current_parent());
+                }
             }
             ItemKind::NotItem => {}
         }
@@ -1385,24 +1440,24 @@ impl ViewWalker {
         match item_kind {
             ItemKind::Bullet => {
                 if self.root_unsettled {
-                    self.record_undecided(UndecidedCause::UnsettledRoot);
+                    self.record_undecided(UndecidedCause::UnsettledRoot, BoundedName::empty());
                 } else if opens {
                     let mce_inside = if has_mce { Some(qname) } else { None };
                     self.open_direct = Some(OpenDirectItem { exact_name: false, val_state: PropValState::Waiting, mce_inside });
                 } else if has_mce {
-                    self.record_undecided(UndecidedCause::UnsupportedMceOnOrInItem(qname));
+                    self.record_undecided(UndecidedCause::UnsupportedMceOnOrInItem, qname);
                 } else {
                     self.direct = self.direct.inc();
                 }
             }
             ItemKind::Flag(exact_name) => {
                 if self.root_unsettled {
-                    self.record_undecided(UndecidedCause::UnsettledRoot);
+                    self.record_undecided(UndecidedCause::UnsettledRoot, BoundedName::empty());
                 } else if opens {
                     let mce_inside = if has_mce { Some(qname) } else { None };
                     self.open_direct = Some(OpenDirectItem { exact_name, val_state: PropValState::Waiting, mce_inside });
                 } else if has_mce {
-                    self.record_undecided(UndecidedCause::UnsupportedMceOnOrInItem(qname));
+                    self.record_undecided(UndecidedCause::UnsupportedMceOnOrInItem, qname);
                 } else {
                     self.direct = self.direct.inc();
                     if self.direct == Count::One {
@@ -1488,11 +1543,13 @@ impl ViewWalker {
             && let Some(open) = self.open_direct.take()
         {
             if let Some(site) = open.mce_inside {
-                self.record_undecided(UndecidedCause::UnsupportedMceOnOrInItem(site));
+                self.record_undecided(UndecidedCause::UnsupportedMceOnOrInItem, site);
             } else {
                 self.direct = self.direct.inc();
                 if self.spec.role == Role::Custom && self.direct == Count::One {
-                    self.value = finish_flag_reading(open.exact_name, open.val_state);
+                    let (value, value_site) = finish_flag_reading(open.exact_name, open.val_state);
+                    self.value = value;
+                    self.value_site = value_site;
                 }
             }
         }
@@ -1505,7 +1562,7 @@ impl ViewWalker {
         }
         let mut direct = self.direct;
         let mut undecided = self.undecided;
-        let mut undecided_cause = self.first_undecided;
+        let mut undecided_info = self.first_undecided;
         // Apply E7 once the entire walk finishes, because unsupported MCE context can follow
         // the direct items it demotes.
         if let Some(site) = self.external_mce
@@ -1514,56 +1571,109 @@ impl ViewWalker {
             let had_threshold_direct = direct == Count::TwoOrMore;
             undecided = undecided.add(direct);
             direct = Count::Zero;
-            if undecided_cause.is_none() || had_threshold_direct {
-                undecided_cause = Some(UndecidedCause::UnsupportedMceContext(site));
+            if undecided_info.is_none() || had_threshold_direct {
+                undecided_info = Some((UndecidedCause::UnsupportedMceContext, site));
             }
         }
-        Ok(PartView { direct, undecided, value: self.value, undecided_cause })
+        let (undecided_cause, site) = match undecided_info {
+            Some((cause, site)) => (Some(cause), site),
+            None => (None, self.value_site),
+        };
+        Ok(PartView { direct, undecided, value: self.value, undecided_cause, site })
     }
 }
 
 /// Complete, bounded View walk for a Custom Properties or Numbering part.
-/// Charges event and depth budgets before consumption, including for `Event::Empty` (E13).
+/// Charges event and depth budgets before consumption, including prolog events, `Event::DocType`,
+/// and `Event::Empty` depth (E12 / E13).
 fn walk_part_view(text: &str, spec: RoleSpec, guard: &mut ParseGuard) -> Result<PartView, ViewFailure> {
+    let mut events_read = 0usize;
+    walk_part_view_inner(text, spec, guard, &mut events_read)
+}
+
+fn walk_part_view_inner(text: &str, spec: RoleSpec, guard: &mut ParseGuard, events_read: &mut usize) -> Result<PartView, ViewFailure> {
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
         collections: "type.Vec*1";
-        scope: "complete namespace-aware View traversal of the selected Custom Properties or Numbering part";
+        scope: "complete namespace-aware View traversal of the selected Custom Properties or Numbering part with prolog DOCTYPE detection folded into the charged walk";
         loss: "wrong or unresolved root, unsupported entity expansion, unresolved item namespace, XML event/depth exhaustion (including Empty), or unreadable event";
         fallback: "fail closed via ViewFailure; a prefix never yields a PartView or structural exclusion";
         package_loss: "independent";
     }
 
-    let expanded = if scan::doctype_in_prolog(text).is_some() {
-        Some(scan::expand_content_entities(text).ok_or(ViewFailure::EntityExpansionUnsupported)?)
-    } else {
-        None
-    };
-    let mut reader = XmlReader::new(expanded.as_deref().unwrap_or(text));
+    let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
     let mut walker = ViewWalker::new(spec);
+    let mut in_prolog = true;
     while guard.tick() {
+        let at = usize::try_from(reader.buffer_position()).map_err(|_| ViewFailure::MalformedXml)?;
+        *events_read += 1;
         let event = reader.read_event_into(&mut buf).map_err(|_| ViewFailure::MalformedXml)?;
-        let is_start = matches!(event, Event::Start(_));
-        let is_empty = matches!(event, Event::Empty(_));
-        let is_end = matches!(event, Event::End(_));
-        if (is_start || is_empty) && !guard.enter() {
-            return Err(ViewFailure::DepthBudget);
-        }
-        let mut char_buf = [0u8; 4];
-        if let Some(adapted) = adapt_event(&event, &mut char_buf) {
-            let is_eof = matches!(adapted, ViewEvent::Eof);
-            walker.visit(adapted, reader.resolver())?;
-            if is_eof {
-                return walker.finish();
+        if in_prolog {
+            match &event {
+                Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_) => {}
+                Event::DocType(decl) => {
+                    in_prolog = false;
+                    if matches!(text.as_bytes().get(at..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                        let end = usize::try_from(reader.buffer_position()).map_err(|_| ViewFailure::MalformedXml)?;
+                        let expanded = scan::expand_content_entities_after_doctype(text, decl.as_ref(), at, end)
+                            .ok_or(ViewFailure::EntityExpansionUnsupported)?;
+                        return walk_part_view_tail(&expanded, walker, guard, events_read);
+                    }
+                }
+                _ => in_prolog = false,
             }
         }
-        if is_empty || is_end {
-            guard.leave();
+        if step_view_event(&event, reader.resolver(), &mut walker, guard)? {
+            return walker.finish();
         }
         buf.clear();
     }
     Err(ViewFailure::EventBudget)
+}
+
+fn walk_part_view_tail(text: &str, mut walker: ViewWalker, guard: &mut ParseGuard, events_read: &mut usize) -> Result<PartView, ViewFailure> {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "type.Vec*1";
+        scope: "post-DOCTYPE expanded tail traversal continuing the same charged View walk and ParseGuard";
+        loss: "wrong or unresolved root, unresolved item namespace, XML event/depth exhaustion (including Empty), or unreadable event";
+        fallback: "fail closed via ViewFailure; a prefix never yields a PartView or structural exclusion";
+        package_loss: "independent";
+    }
+
+    let mut reader = XmlReader::new(text);
+    let mut buf = Vec::new();
+    while guard.tick() {
+        *events_read += 1;
+        let event = reader.read_event_into(&mut buf).map_err(|_| ViewFailure::MalformedXml)?;
+        if step_view_event(&event, reader.resolver(), &mut walker, guard)? {
+            return walker.finish();
+        }
+        buf.clear();
+    }
+    Err(ViewFailure::EventBudget)
+}
+
+fn step_view_event(event: &Event<'_>, namespaces: &NamespaceResolver, walker: &mut ViewWalker, guard: &mut ParseGuard) -> Result<bool, ViewFailure> {
+    let is_start = matches!(event, Event::Start(_));
+    let is_empty = matches!(event, Event::Empty(_));
+    let is_end = matches!(event, Event::End(_));
+    if (is_start || is_empty) && !guard.enter() {
+        return Err(ViewFailure::DepthBudget);
+    }
+    let mut char_buf = [0u8; 4];
+    if let Some(adapted) = adapt_event(event, &mut char_buf) {
+        let is_eof = matches!(adapted, ViewEvent::Eof);
+        walker.visit(adapted, namespaces)?;
+        if is_eof {
+            return Ok(true);
+        }
+    }
+    if is_empty || is_end {
+        guard.leave();
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -1633,38 +1743,40 @@ mod tests {
     }
 
     #[test]
-    fn note_budget_truncation_preserves_marker_and_incomplete() {
+    fn note_budget_truncation_preserves_marker_and_incomplete() -> Result<(), Box<dyn std::error::Error>> {
         let s1 = include_bytes!("../corpus/calibration/30-markfinal-2bullets.docx");
-        // Inject a malformed AlternativeContent into S1 so both the general scan note and our
+        // Inject a malformed AlternateContent into S1 so both the general scan note and our
         // rule-specific note attempt to record, while notes budget is 1.
         let mut cursor = std::io::Cursor::new(s1.as_slice());
-        let mut archive = zip::ZipArchive::new(&mut cursor).ok();
-        let Some(ref mut zip_in) = archive else { return };
+        let mut zip_in = zip::ZipArchive::new(&mut cursor)?;
         let mut out_buf = std::io::Cursor::new(Vec::new());
+        let mut replaced = false;
         {
             let mut zip_out = zip::ZipWriter::new(&mut out_buf);
             for i in 0..zip_in.len() {
-                let Ok(mut entry) = zip_in.by_index(i) else { return };
+                let mut entry = zip_in.by_index(i)?;
                 let mut data = Vec::new();
-                if std::io::Read::read_to_end(&mut entry, &mut data).is_err() {
-                    return;
-                }
-                if entry.name() == "word/numbering.xml"
-                    && let Ok(text) = String::from_utf8(data.clone())
-                {
-                    data = text.replace("</w:numbering>", "<mc:AlternateContent>A<mc:Fallback/></mc:AlternateContent></w:numbering>").into_bytes();
+                std::io::Read::read_to_end(&mut entry, &mut data)?;
+                if entry.name() == "word/numbering.xml" {
+                    let text = String::from_utf8(data)?;
+                    assert!(text.contains("</w:numbering>"), "S1 word/numbering.xml must contain closing </w:numbering>");
+                    let updated = text.replacen("</w:numbering>", "<mc:AlternateContent>A<mc:Fallback/></mc:AlternateContent></w:numbering>", 1);
+                    assert_ne!(updated, text, "expected malformed AlternateContent replacement in word/numbering.xml");
+                    data = updated.into_bytes();
+                    replaced = true;
                 }
                 let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-                if zip_out.start_file(entry.name(), opts).is_err() || std::io::Write::write_all(&mut zip_out, &data).is_err() {
-                    return;
-                }
+                zip_out.start_file(entry.name(), opts)?;
+                std::io::Write::write_all(&mut zip_out, &data)?;
             }
-            let _ = zip_out.finish();
+            zip_out.finish()?;
         }
+        assert!(replaced, "S1 fixture must contain word/numbering.xml");
         let report = validate_bytes_limited(&out_buf.into_inner(), Limits { notes: 1, ..Limits::default() });
         assert_eq!(report.verdict, Verdict::Incomplete);
         assert!(!report.checks_run.contains(&"NUM-MARK-FINAL-PICTURE-BULLETS"));
         assert_eq!(report.coverage_notes, vec!["coverage-note budget exhausted; additional explanations omitted"]);
+        Ok(())
     }
 
     #[test]
@@ -1691,5 +1803,149 @@ mod tests {
                 "ignorable={ignorable}"
             );
         }
+    }
+
+    fn assert_prolog_budget_charged_for_role(spec: RoleSpec, body: &str, ext_dtd: &str, ok_dtd: &str) {
+        let long_comments = "<!--x-->".repeat(5_000);
+
+        // 1. Long comment prefix without DOCTYPE, with external DOCTYPE, and with internal-entity
+        // DOCTYPE against a small guard (10): each stops on EventBudget at read 10 and never scans
+        // ahead to EntityExpansionUnsupported.
+        for mid in ["", ext_dtd, ok_dtd] {
+            let xml = format!(r#"<?xml version="1.0"?>{long_comments}{mid}{body}"#);
+            let mut guard = ParseGuard::new(10, 512);
+            let mut reads = 0usize;
+            assert!(matches!(walk_part_view_inner(&xml, spec, &mut guard, &mut reads), Err(ViewFailure::EventBudget)));
+            assert_eq!(reads, 10);
+            assert_eq!(guard.events_charged(), 10);
+        }
+
+        // 2. Exact boundary at DOCTYPE: 9 comments + external DOCTYPE with guard 10 reaches
+        // DOCTYPE on event 10 -> EntityExpansionUnsupported; 10 comments exhausts before DOCTYPE.
+        let boundary_hit = format!("{}{ext_dtd}{body}", "<!--x-->".repeat(9));
+        let mut guard = ParseGuard::new(10, 512);
+        let mut reads = 0usize;
+        assert!(matches!(walk_part_view_inner(&boundary_hit, spec, &mut guard, &mut reads), Err(ViewFailure::EntityExpansionUnsupported)));
+        assert_eq!(reads, 10);
+        assert_eq!(guard.events_charged(), 10);
+
+        let boundary_miss = format!("{}{ext_dtd}{body}", "<!--x-->".repeat(10));
+        let mut guard = ParseGuard::new(10, 512);
+        let mut reads = 0usize;
+        assert!(matches!(walk_part_view_inner(&boundary_miss, spec, &mut guard, &mut reads), Err(ViewFailure::EventBudget)));
+        assert_eq!(reads, 10);
+        assert_eq!(guard.events_charged(), 10);
+
+        // 3. Moderate comment prefix (50) with and without DOCTYPE under sufficient guard:
+        // prolog comments are read once, never double-scanned, and reads == events_charged.
+        let fifty_comments = "<!--x-->".repeat(50);
+        for (mid, max_expected_reads) in [("", 70usize), (ok_dtd, 71usize)] {
+            let xml = format!("{fifty_comments}{mid}{body}");
+            let mut guard = ParseGuard::new(200, 512);
+            let mut reads = 0usize;
+            assert!(walk_part_view_inner(&xml, spec, &mut guard, &mut reads).is_ok());
+            assert_eq!(reads, guard.events_charged());
+            assert!(reads <= max_expected_reads);
+        }
+    }
+
+    #[test]
+    fn prolog_reads_are_charged_before_consumption_with_and_without_doctype() {
+        let num_spec = RoleSpec {
+            role: Role::Numbering,
+            root_ns: NS_W,
+            root_local: b"numbering",
+            item_ns: NS_W,
+            item_local: b"numPicBullet",
+            protected_ns: NUMBERING_PROTECTED_NS,
+        };
+        let custom_spec = RoleSpec {
+            role: Role::Custom,
+            root_ns: NS_CUSTOM_PROPS,
+            root_local: b"Properties",
+            item_ns: NS_CUSTOM_PROPS,
+            item_local: b"property",
+            protected_ns: CUSTOM_PROTECTED_NS,
+        };
+
+        let num_body = format!(r#"<w:numbering xmlns:w="{NS_W}"><w:numPicBullet/><w:numPicBullet/></w:numbering>"#);
+        let custom_body = format!(
+            r#"<Properties xmlns="{NS_CUSTOM_PROPS}" xmlns:vt="{NS_VARIANT_TYPES}"><property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property></Properties>"#
+        );
+
+        assert_prolog_budget_charged_for_role(
+            num_spec,
+            &num_body,
+            r#"<!DOCTYPE w:numbering SYSTEM "urn:external">"#,
+            r#"<!DOCTYPE w:numbering [<!ENTITY b "<w:numPicBullet/>">]>"#,
+        );
+        assert_prolog_budget_charged_for_role(
+            custom_spec,
+            &custom_body,
+            r#"<!DOCTYPE Properties SYSTEM "urn:external">"#,
+            r#"<!DOCTYPE Properties [<!ENTITY t "true">]>"#,
+        );
+
+        // Main root probe (`has_supported_root`) also charges prolog comments before consumption.
+        let main_xml = format!(r#"<?xml version="1.0"?>{}<w:document xmlns:w="{NS_W}"/>"#, "<!--x-->".repeat(5_000));
+        let mut main_guard = ParseGuard::new(10, 512);
+        assert!(!has_supported_root(&main_xml, NS_W, "document", &mut main_guard));
+        assert_eq!(main_guard.events_charged(), 10);
+
+        // Entity expansion after prolog comments still expands body entities cleanly on both roles.
+        let expanded_num =
+            format!(r#"<!--p--><!DOCTYPE w:numbering [<!ENTITY b "<w:numPicBullet/>">]><w:numbering xmlns:w="{NS_W}">&b;&b;</w:numbering>"#);
+        let mut guard = ParseGuard::new(50, 512);
+        let mut reads = 0usize;
+        let view = walk_part_view_inner(&expanded_num, num_spec, &mut guard, &mut reads);
+        assert!(matches!(view, Ok(v) if v.direct == Count::TwoOrMore && v.undecided == Count::Zero));
+        assert_eq!(reads, guard.events_charged());
+
+        let expanded_custom = format!(
+            r#"<!--p--><!DOCTYPE Properties [<!ENTITY t "true">]><Properties xmlns="{NS_CUSTOM_PROPS}" xmlns:vt="{NS_VARIANT_TYPES}"><property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal"><vt:bool>&t;</vt:bool></property></Properties>"#
+        );
+        let mut guard = ParseGuard::new(50, 512);
+        let mut reads = 0usize;
+        let view = walk_part_view_inner(&expanded_custom, custom_spec, &mut guard, &mut reads);
+        assert!(matches!(view, Ok(v) if v.direct == Count::One && v.value == FlagReading::True));
+        assert_eq!(reads, guard.events_charged());
+    }
+
+    #[test]
+    fn bounded_name_truncates_at_80_unicode_characters() {
+        // Review's discriminating case: 34 characters, 94 UTF-8 bytes (diverges after byte 80).
+        let base_30 = format!("vt:{}", "界".repeat(30));
+        let name_a = format!("{base_30}A");
+        let name_b = format!("{base_30}B");
+        assert!(name_a.len() > 80 && name_a.chars().count() == 34);
+        let ba = BoundedName::from_qname(name_a.as_bytes());
+        let bb = BoundedName::from_qname(name_b.as_bytes());
+        assert_eq!(ba.to_string(), name_a);
+        assert_eq!(bb.to_string(), name_b);
+        assert!(ba != bb);
+
+        // Exact 80-character boundary with 3-byte characters (238 bytes): char 80 distinguishes names.
+        let prefix_79_3b = "界".repeat(79);
+        let c80_a = format!("{prefix_79_3b}A");
+        let c80_b = format!("{prefix_79_3b}B");
+        assert_eq!(BoundedName::from_qname(c80_a.as_bytes()).to_string(), c80_a);
+        assert_eq!(BoundedName::from_qname(c80_b.as_bytes()).to_string(), c80_b);
+        assert!(BoundedName::from_qname(c80_a.as_bytes()) != BoundedName::from_qname(c80_b.as_bytes()));
+
+        // Character 81 is truncated cleanly to 80 characters (240 UTF-8 bytes).
+        let prefix_80_3b = "界".repeat(80);
+        let c81_a = format!("{prefix_80_3b}A");
+        let c81_b = format!("{prefix_80_3b}B");
+        assert_eq!(BoundedName::from_qname(c81_a.as_bytes()).to_string(), prefix_80_3b);
+        assert_eq!(BoundedName::from_qname(c81_b.as_bytes()).to_string(), prefix_80_3b);
+        assert_eq!(BoundedName::from_qname(c81_a.as_bytes()).to_string().chars().count(), 80);
+
+        // Exact 80-character boundary with 4-byte Unicode scalar values (317 bytes).
+        let prefix_79_4b = "𠀀".repeat(79);
+        let u80_a = format!("{prefix_79_4b}A");
+        let u80_b = format!("{prefix_79_4b}B");
+        assert_eq!(BoundedName::from_qname(u80_a.as_bytes()).to_string(), u80_a);
+        assert_eq!(BoundedName::from_qname(u80_b.as_bytes()).to_string(), u80_b);
+        assert!(BoundedName::from_qname(u80_a.as_bytes()) != BoundedName::from_qname(u80_b.as_bytes()));
     }
 }

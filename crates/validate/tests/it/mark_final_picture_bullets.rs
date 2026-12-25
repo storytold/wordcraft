@@ -1236,6 +1236,46 @@ fn u1_n2_separate_replay_and_controls() {
 fn n5_ignorable_box_inside_fallback_withholds_for_both_flag_values() {
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
     let prefix_with_x = prefix.replacen("mc:Ignorable=\"w14 w15\"", "xmlns:x=\"urn:example-x\" mc:Ignorable=\"w14 w15 x\"", 1);
+    let suffix_both_zero = suffix.replace(r#"<w:lvlPicBulletId w:val="1"/>"#, r#"<w:lvlPicBulletId w:val="0"/>"#);
+
+    // Original N5 construction (both levels pointing at bullet 0 so Fallback omitting bullet 1 has no dangling ref).
+    let numbering_both_zero = format!(
+        concat!(
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="x">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="x"/><mc:Fallback>{b0}<x:box>{b1}</x:box></mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix_with_x,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix_both_zero,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", numbering_both_zero.clone());
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+    }
+
+    // Controls with both levels pointing at bullet 0: direct pair fires / negative; sole-0 is credited negative.
+    for flag in [true, false] {
+        let mut pair_doc = s1_fixture();
+        set_s1_flag(&mut pair_doc, flag);
+        pair_doc.set("word/numbering.xml", format!("{prefix_with_x}{b0}{b1}{suffix_both_zero}"));
+        let pair_report = validate_bytes(&pair_doc.build());
+        assert_s1_established_for_flag(&pair_report, flag);
+        assert!(pair_report.coverage_notes.is_empty(), "direct pair flag={flag}: {pair_report:?}");
+
+        let mut sole_doc = s1_fixture();
+        set_s1_flag(&mut sole_doc, flag);
+        sole_doc.set("word/numbering.xml", format!("{prefix_with_x}{b0}{suffix_both_zero}"));
+        let sole_report = validate_bytes(&sole_doc.build());
+        assert_s1_credited_negative_without_rule_skip(&sole_report);
+        assert!(sole_report.coverage_notes.is_empty(), "sole-0 flag={flag}: {sole_report:?}");
+    }
+
+    // Retain the level-1-referenced variant as well -> W/W.
     let numbering = format!(
         concat!(
             r#"{prefix}"#,
@@ -1271,7 +1311,7 @@ fn n6_process_content_wrapper_flag_withholds_with_and_without_direct_flag() {
             ),
         );
     };
-    let wrapped_flag = |val: &str| {
+    let wrapped_flag_empty_choice = |val: &str| {
         format!(
             concat!(
                 r#"<mc:AlternateContent><mc:Choice Requires="x"/>"#,
@@ -1281,23 +1321,48 @@ fn n6_process_content_wrapper_flag_withholds_with_and_without_direct_flag() {
             val = val,
         )
     };
+    let wrapped_flag_other_choice = |val: &str| {
+        format!(
+            concat!(
+                r#"<mc:AlternateContent>"#,
+                r#"<mc:Choice Requires="x"><property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="3" name="Other"><vt:bool>false</vt:bool></property></mc:Choice>"#,
+                r#"<mc:Fallback><x:wrap><property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="3" name="_MarkAsFinal"><vt:bool>{val}</vt:bool></property></x:wrap></mc:Fallback>"#,
+                r#"</mc:AlternateContent>"#,
+            ),
+            val = val,
+        )
+    };
     let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
 
-    // N6a: direct flag (true/false) + second flag in Fallback wrapper named by mc:ProcessContent.
+    // N6a: direct flag (true/false) + second flag in Fallback wrapper named by mc:ProcessContent,
+    // covering both the original Other-Choice + boxed true pid 3 shape and empty-Choice + boxed false.
+    for block in [wrapped_flag_other_choice("true"), wrapped_flag_other_choice("false"), wrapped_flag_empty_choice("false")] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            bind_process_content(&mut doc);
+            replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{block}</Properties>"));
+            assert_clean_withheld(&validate_bytes(&doc.build()), "root element has an unsettled Markup Compatibility context");
+        }
+    }
+
+    // N6b: N6a without the direct flag (original Other-Choice + boxed true pid 3 and both empty-Choice values).
+    for block in
+        [wrapped_flag_other_choice("true"), wrapped_flag_other_choice("false"), wrapped_flag_empty_choice("true"), wrapped_flag_empty_choice("false")]
+    {
+        let mut doc = s1_fixture();
+        bind_process_content(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &block);
+        assert_clean_withheld(&validate_bytes(&doc.build()), "root element has an unsettled Markup Compatibility context");
+    }
+
+    // Control: unwrapped duplicate _MarkAsFinal (pid 2 + pid 3) retains independent PROP-DUP-NAME Fail + rule skipped.
+    let unwrapped_dup = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
     for flag in [true, false] {
         let mut doc = s1_fixture();
         set_s1_flag(&mut doc, flag);
-        bind_process_content(&mut doc);
-        replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{}</Properties>", wrapped_flag("false")));
-        assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
-    }
-
-    // N6b: N6a without the direct flag (both true and false inside the wrapper).
-    for val in ["true", "false"] {
-        let mut doc = s1_fixture();
-        bind_process_content(&mut doc);
-        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &wrapped_flag(val));
-        assert_clean_withheld(&validate_bytes(&doc.build()), "unsettled Markup Compatibility context");
+        replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{unwrapped_dup}</Properties>"));
+        assert_independent_failure(doc, "PROP-DUP-NAME");
     }
 }
 
@@ -1357,6 +1422,9 @@ fn n7_malformed_alternate_content_variants_withhold_for_both_flag_values() {
         format!(
             r#"{prefix}<mc:AlternateContent><mc:Choice Requires="1bad">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
         ),
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="xmlns">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
     ];
     for numbering in numbering_variants {
         for flag in [true, false] {
@@ -1372,9 +1440,30 @@ fn n7_malformed_alternate_content_variants_withhold_for_both_flag_values() {
 fn n8_long_uri_required_many_times_withholds_across_series() {
     use std::fmt::Write;
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
-    let long_uri = format!("http://example.invalid/{}", "a".repeat(8_192));
+    let long_uri = format!("http://example.invalid/{}", "a".repeat(16_384));
     let prefix_with_long = prefix.replacen("mc:Ignorable=", &format!(r#"xmlns:p="{long_uri}" mc:Ignorable="#), 1);
 
+    // 1. Actual N8 repeated-token single-Requires shape (L=16,384, T=1,024 / 2,048 / 4,096) for both flags.
+    for tokens in [1_024usize, 2_048, 4_096] {
+        let mut req = String::with_capacity(tokens * 2);
+        for i in 0..tokens {
+            if i > 0 {
+                req.push(' ');
+            }
+            req.push('p');
+        }
+        let numbering = format!(
+            r#"{prefix_with_long}<mc:AlternateContent><mc:Choice Requires="{req}">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        );
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+        }
+    }
+
+    // 2. Varying-arms series (1,024 / 2,048 / 4,096 Choice arms) for both flags.
     for arms in [1_024usize, 2_048, 4_096] {
         let mut numbering = String::with_capacity(prefix_with_long.len() + arms * 40 + b0.len() * 2 + b1.len() * 2 + suffix.len() + 128);
         numbering.push_str(&prefix_with_long);
@@ -1400,35 +1489,73 @@ fn n9_preceding_shadow_arm_namespaces_do_not_change_outcome() {
     use std::fmt::Write;
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
     let mut ns_decls = String::new();
-    for i in 0..12 {
-        let _ = write!(ns_decls, r#" xmlns:c{i}="urn:example-cap-{i}""#);
+    for i in 0..8 {
+        let _ = write!(ns_decls, r#" xmlns:u{i}="urn:example-n9-cap-{i}""#);
     }
     let prefix_with_caps = prefix.replacen("mc:Ignorable=", &format!("{ns_decls} mc:Ignorable="), 1);
-    let shadow_block = concat!(
-        r#"<mc:AlternateContent>"#,
-        r#"<mc:Choice Requires="w14"/>"#,
-        r#"<mc:Choice Requires="w14 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11"/>"#,
-        r#"<mc:Fallback/>"#,
-        r#"</mc:AlternateContent>"#,
-    );
-    let numbering = format!(
+
+    // 1. Original N9 slot-exhaustion fixture: empty first w15 Choice and Fallback, second (shadowed)
+    // w15 Choice holding a nested pair-versus-empty block requiring 8 fresh URIs u0..u7, followed by
+    // the w14 complementary siblings -> W/W (no slots remain).
+    let original_n9 = format!(
         concat!(
-            r#"{prefix}{shadow}"#,
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="w15"/>"#,
+            r#"<mc:Choice Requires="w15"><mc:AlternateContent><mc:Choice Requires="u0 u1 u2 u3 u4 u5 u6 u7">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent></mc:Choice>"#,
+            r#"<mc:Fallback/>"#,
+            r#"</mc:AlternateContent>"#,
             r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
             r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>"#,
             r#"{suffix}"#,
         ),
         prefix = prefix_with_caps,
-        shadow = shadow_block,
         b0 = b0,
         b1 = b1,
         suffix = suffix,
     );
-    for flag in [true, false] {
-        let mut doc = s1_fixture();
-        set_s1_flag(&mut doc, flag);
-        doc.set("word/numbering.xml", numbering.clone());
-        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+
+    // 2. Reverse control 1: nested 8-URI block replaced by the raw pair in the shadowed w15 Choice -> W/W.
+    let reverse_raw_pair = format!(
+        concat!(
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="w15"/>"#,
+            r#"<mc:Choice Requires="w15">{b0}{b1}</mc:Choice>"#,
+            r#"<mc:Fallback/>"#,
+            r#"</mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix_with_caps,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+
+    // 3. Reverse control 2: preceding w15 block empty in both arms -> W/W.
+    let reverse_empty_preceding = format!(
+        concat!(
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w15"/><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix_with_caps,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+
+    for numbering in [original_n9, reverse_raw_pair, reverse_empty_preceding] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+        }
     }
 }
 
@@ -2236,4 +2363,736 @@ fn addendum_5_boundary_case_probes_withhold_conservatively() {
         r#"<vt:vector size="1" baseType="lpstr"><mc:AlternateContent><mc:Choice Requires="w14"><vt:lpstr>a</vt:lpstr></mc:Choice><mc:Fallback><vt:lpstr>b</vt:lpstr></mc:Fallback></mc:AlternateContent></vt:vector>"#,
     );
     assert_clean_withheld(&validate_bytes(&vec_doc.build()), "unsupported Markup Compatibility context");
+}
+
+/// Blocker 1 — four orchestrator-approved enumerated synthetic losses (2026-12-24 ruling).
+/// Closed set, no open class; pins exact conservative withholding outcomes and clean controls.
+#[test]
+fn blocker_1_enumerated_synthetic_losses_withhold_conservatively() {
+    let bind_mc_w14 = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+    };
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+
+    // (i) Property pairs differing in value or type across both AlternateContent arms -> W,
+    // retaining general AlternateContent note; plain non-Boolean controls retain credit.
+    for (choice_val, fallback_val) in
+        [("<vt:lpwstr>red</vt:lpwstr>", "<vt:lpwstr>blue</vt:lpwstr>"), ("<vt:bool>false</vt:bool>", "<vt:i4>1</vt:i4>")]
+    {
+        let choice_prop =
+            format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal">{choice_val}</property>"#);
+        let fallback_prop =
+            format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal">{fallback_val}</property>"#);
+        let block = format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{choice_prop}</mc:Choice><mc:Fallback>{fallback_prop}</mc:Fallback></mc:AlternateContent>"#
+        );
+        let mut doc = s1_fixture();
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &block);
+        let report = validate_bytes(&doc.build());
+        assert_clean_withheld(&report, "a possible <property> under <mc:Choice> was not decided");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("docProps/custom.xml contains an element treated as mc:AlternateContent")),
+            "expected general AlternateContent note retained: {report:?}"
+        );
+    }
+    for plain in ["<vt:lpwstr>red</vt:lpwstr>", "<vt:lpwstr>blue</vt:lpwstr>", "<vt:i4>1</vt:i4>"] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", plain);
+        let report = validate_bytes(&doc.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "{plain}: {report:?}");
+    }
+
+    // (ii) The only flag in a shadowed arm (empty first w14 Choice + empty Fallback, or Other in both) -> W,
+    // retaining general AlternateContent note; Other-only negative control retains credit.
+    let other_prop = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="Other"><vt:bool>false</vt:bool></property>"#;
+    for arm_fill in ["", other_prop] {
+        let block = format!(
+            concat!(
+                r#"<mc:AlternateContent>"#,
+                r#"<mc:Choice Requires="w14">{arm_fill}</mc:Choice>"#,
+                r#"<mc:Choice Requires="w14">{direct_mark}</mc:Choice>"#,
+                r#"<mc:Fallback>{arm_fill}</mc:Fallback>"#,
+                r#"</mc:AlternateContent>"#,
+            ),
+            arm_fill = arm_fill,
+            direct_mark = direct_mark,
+        );
+        let mut doc = s1_fixture();
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &block);
+        let report = validate_bytes(&doc.build());
+        assert_clean_withheld(&report, "a possible <property> under <mc:Choice> was not decided");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("docProps/custom.xml contains an element treated as mc:AlternateContent")),
+            "expected general AlternateContent note retained: {report:?}"
+        );
+    }
+    {
+        let mut control = s1_fixture();
+        bind_mc_w14(&mut control);
+        replace_part_text(
+            &mut control,
+            "docProps/custom.xml",
+            direct_mark,
+            &format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="w14">{other_prop}</mc:Choice><mc:Fallback>{other_prop}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        );
+        assert_s1_credited_negative_without_rule_skip(&validate_bytes(&control.build()));
+    }
+
+    // (iii) Duplicate Ignorable spelled under two prefixes resolving to one name -> W/W, unsettled root.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(
+            &mut doc,
+            "word/numbering.xml",
+            r#"mc:Ignorable="w14 w15""#,
+            r#"xmlns:mc2="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14" mc2:Ignorable="w15""#,
+        );
+        let report = validate_bytes(&doc.build());
+        assert_clean_withheld(&report, "root element has an unsettled Markup Compatibility context");
+        assert_eq!(report.coverage_notes.len(), 1, "expected sole rule-specific note: {report:?}");
+    }
+
+    // (iv) Single-bullet sibling blocks (both levels pointed at 0; two w14 siblings with b0/empty and empty/b0) -> W/W.
+    let (prefix, b0, _b1, suffix) = s1_numbering_parts();
+    let suffix_both_zero = suffix.replace(r#"<w:lvlPicBulletId w:val="1"/>"#, r#"<w:lvlPicBulletId w:val="0"/>"#);
+    let single_bullet_siblings = format!(
+        concat!(
+            r#"{prefix}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{b0}</mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix,
+        b0 = b0,
+        suffix = suffix_both_zero,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", single_bullet_siblings.clone());
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+
+        // Control: single direct bullet 0 with both levels pointing at 0 -> credited Pass.
+        let mut control = s1_fixture();
+        set_s1_flag(&mut control, flag);
+        control.set("word/numbering.xml", format!("{prefix}{b0}{suffix_both_zero}"));
+        let control_report = validate_bytes(&control.build());
+        assert_s1_credited_negative_without_rule_skip(&control_report);
+        assert!(control_report.coverage_notes.is_empty(), "single-bullet control flag={flag}: {control_report:?}");
+    }
+}
+
+/// Minor 1 — diagnostic QNames truncate at 80 Unicode characters, not 80 UTF-8 bytes (D§3.5 / E11).
+#[test]
+fn minor1_diagnostic_names_truncate_at_80_characters_not_bytes() {
+    // 1. Review's discriminating case: `vt:` + 30 copies of `界` + `A`/`B` (34 chars, 94 bytes).
+    let name_a = format!("vt:{}A", "界".repeat(30));
+    let name_b = format!("vt:{}B", "界".repeat(30));
+    assert!(name_a.len() > 80 && name_a.chars().count() == 34);
+    let mut reports = Vec::new();
+    for name in [&name_a, &name_b] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", &format!("<{name}/>"));
+        let report = validate_bytes(&doc.build());
+        assert_clean_withheld(&report, &format!("unrecognized value type <{name}>"));
+        reports.push(report.coverage_notes);
+    }
+    assert_ne!(reports[0], reports[1], "names diverging after byte 80 within 80 chars must remain distinguishable");
+
+    // 2. Exact 80-character boundary (char 80 distinguishes) vs 81-character truncation.
+    let name_80_a = format!("vt:{}A", "界".repeat(76));
+    let name_80_b = format!("vt:{}B", "界".repeat(76));
+    assert_eq!(name_80_a.chars().count(), 80);
+    for name in [&name_80_a, &name_80_b] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", &format!("<{name}/>"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), &format!("unrecognized value type <{name}>"));
+    }
+
+    let prefix_80 = format!("vt:{}", "界".repeat(77));
+    assert_eq!(prefix_80.chars().count(), 80);
+    for suffix_char in ['A', 'B'] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "docProps/custom.xml", "<vt:bool>true</vt:bool>", &format!("<{prefix_80}{suffix_char}/>"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), &format!("unrecognized value type <{prefix_80}>"));
+    }
+
+    // 3. Nested parent diagnostic site also preserves full 80 Unicode characters.
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let wrap_a = format!("w:{}A", "界".repeat(30));
+    let wrap_b = format!("w:{}B", "界".repeat(30));
+    for wrap in [&wrap_a, &wrap_b] {
+        let mut doc = s1_fixture();
+        doc.set("word/numbering.xml", format!("{prefix}<{wrap}>{b0}{b1}</{wrap}>{suffix}"));
+        assert_clean_withheld(&validate_bytes(&doc.build()), &format!("a possible <w:numPicBullet> under <{wrap}> was not decided"));
+    }
+}
+
+/// Major 1 (F1) — missing numbering false-flag case twins and collapsed duplicate orders on both roles.
+#[test]
+fn major1_f1_missing_numbering_false_and_collapsed_duplicate_cells() {
+    let true_custom = s1_fixture().get("docProps/custom.xml").to_vec();
+    let false_custom = std::str::from_utf8(&true_custom).unwrap().replace("<vt:bool>true</vt:bool>", "<vt:bool>false</vt:bool>").into_bytes();
+    let two_bullets = s1_fixture().get("word/numbering.xml").to_vec();
+    let empty_numbering = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:numbering {NS}/>"#).into_bytes();
+
+    // 1. Numbering case collision in BOTH ZIP orders at flag=false (and flag=true).
+    for flag in [true, false] {
+        for first_has_bullets in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "word/_rels/document.xml.rels", r#"Target="numbering.xml""#, r#"Target="/%2Fword/numbering.xml""#);
+            doc.remove("word/numbering.xml");
+            if first_has_bullets {
+                doc.entries.push(("word/numbering.xml".to_string(), two_bullets.clone()));
+                doc.entries.push(("WORD/NUMBERING.XML".to_string(), empty_numbering.clone()));
+            } else {
+                doc.entries.push(("WORD/NUMBERING.XML".to_string(), empty_numbering.clone()));
+                doc.entries.push(("word/numbering.xml".to_string(), two_bullets.clone()));
+            }
+            let report = validate_bytes(&doc.build());
+            assert_eq!(report.verdict, Verdict::Fail, "flag={flag} first_has_bullets={first_has_bullets}: {report:?}");
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{report:?}");
+            assert_rule_skipped(&report);
+        }
+    }
+
+    // 2. Numbering collapsed duplicate ZIP records in BOTH duplicate orders for BOTH flag values.
+    for flag in [true, false] {
+        for first_has_bullets in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "word/_rels/document.xml.rels", r#"Target="numbering.xml""#, r#"Target="/%2Fword/numbering.xml""#);
+            doc.remove("word/numbering.xml");
+            if first_has_bullets {
+                doc.entries.push(("word/numbering.xml".to_string(), two_bullets.clone()));
+                doc.entries.push(("word/numberinx.xml".to_string(), empty_numbering.clone()));
+            } else {
+                doc.entries.push(("word/numbering.xml".to_string(), empty_numbering.clone()));
+                doc.entries.push(("word/numberinx.xml".to_string(), two_bullets.clone()));
+            }
+            let bytes = replace_all(&doc.build(), b"word/numberinx.xml", b"word/numbering.xml");
+            let report = validate_bytes(&bytes);
+            assert_eq!(report.verdict, Verdict::Fail, "dup num flag={flag} first_has_bullets={first_has_bullets}: {report:?}");
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{report:?}");
+            assert_rule_skipped(&report);
+        }
+    }
+
+    // 3. Custom collapsed duplicate ZIP records in BOTH duplicate orders (true-first and false-first).
+    for first_is_true in [true, false] {
+        let mut doc = s1_fixture();
+        replace_part_text(&mut doc, "_rels/.rels", r#"Target="docProps/custom.xml""#, r#"Target="%2FdocProps/custom.xml""#);
+        doc.remove("docProps/custom.xml");
+        if first_is_true {
+            doc.entries.push(("docProps/custom.xml".to_string(), true_custom.clone()));
+            doc.entries.push(("docProps/custox.xml".to_string(), false_custom.clone()));
+        } else {
+            doc.entries.push(("docProps/custom.xml".to_string(), false_custom.clone()));
+            doc.entries.push(("docProps/custox.xml".to_string(), true_custom.clone()));
+        }
+        let bytes = replace_all(&doc.build(), b"docProps/custox.xml", b"docProps/custom.xml");
+        let report = validate_bytes(&bytes);
+        assert_eq!(report.verdict, Verdict::Fail, "dup custom first_is_true={first_is_true}: {report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{report:?}");
+        assert_rule_skipped(&report);
+    }
+}
+
+/// Major 1 (F2) — false Default-exposure twins, affirmative false controls, and mixed-case Default exposure.
+#[test]
+fn major1_f2_missing_false_controls_and_mixed_case_default_exposure() {
+    // 1. Unrelated malformed Override affirmative control at flag=false (and true).
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(
+            &mut doc,
+            "[Content_Types].xml",
+            "</Types>",
+            r#"<Override PartName="/word/unrelated.xml" ContentType="application/xml" extra="x"/></Types>"#,
+        );
+        let report = validate_bytes(&doc.build());
+        assert_s1_established_for_flag(&report, flag);
+        assert!(report.coverage_notes.is_empty(), "unrelated override flag={flag}: {report:?}");
+    }
+
+    // 2. Default-backed custom part (both exact-case and mixed-case Extension/filename) across both flags.
+    let build_default_doc = |part_name: &str, ext_decl: &str, flag: bool| {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        let custom = doc.get("docProps/custom.xml").to_vec();
+        doc.remove("docProps/custom.xml");
+        doc.set(part_name, custom);
+        replace_part_text(&mut doc, "_rels/.rels", r#"Target="docProps/custom.xml""#, &format!(r#"Target="{part_name}""#));
+        replace_part_text(
+            &mut doc,
+            "[Content_Types].xml",
+            &format!(r#"<Override PartName="/docProps/custom.xml" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+            &format!(r#"<Default Extension="{ext_decl}" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+        );
+        doc
+    };
+
+    for (part_name, ext_decl) in [("docProps/custom.props", "props"), ("docProps/custom.PrOpS", "PROPS")] {
+        for flag in [true, false] {
+            // Affirmative Default control.
+            let control = validate_bytes(&build_default_doc(part_name, ext_decl, flag).build());
+            assert_s1_established_for_flag(&control, flag);
+            assert!(control.coverage_notes.is_empty(), "default control {part_name}/{ext_decl} flag={flag}: {control:?}");
+
+            // Rejected competing Override (lowercase or matching case) and rejected matching Default -> W/W.
+            for bad in [
+                r#"<Override PartName="/docProps/custom.props" ContentType="application/xml" extra="x"/>"#,
+                r#"<Override PartName="/DOCPROPS/CUSTOM.PROPS" ContentType="application/xml" extra="x"/>"#,
+                r#"<Default Extension="props" ContentType="application/xml" extra="x"/>"#,
+                r#"<Default Extension="PROPS" ContentType="application/xml" extra="x"/>"#,
+            ] {
+                let mut doc = build_default_doc(part_name, ext_decl, flag);
+                replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{bad}</Types>"));
+                assert_clean_withheld(&validate_bytes(&doc.build()), "the related part's content type could not be established");
+            }
+        }
+    }
+}
+
+/// Major 1 (F3) — mixed same-main edges with competing glossaries, sound main with competing glossaries,
+/// and generic early exits at flag=false.
+#[test]
+fn major1_f3_mixed_same_main_and_sound_main_with_competing_glossaries() {
+    let add_competing_glossaries = |doc: &mut Doc| {
+        let glossary_xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:glossaryDocument {NS}/>"#);
+        doc.add_with_override("word/g0.xml", CT_GLOSSARY, glossary_xml.clone());
+        doc.add_with_override("word/g1.xml", CT_GLOSSARY, glossary_xml);
+        replace_part_text(
+            doc,
+            "word/_rels/document.xml.rels",
+            "</Relationships>",
+            concat!(
+                r#"<Relationship Id="rG0" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" Target="g0.xml"/>"#,
+                r#"<Relationship Id="rG1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" Target="g1.xml"/>"#,
+                "</Relationships>",
+            ),
+        );
+    };
+
+    for flag in [true, false] {
+        // 1. Mixed Transitional + Strict edges to the same word/document.xml + competing glossaries -> W/W.
+        let mut mixed = s1_fixture();
+        set_s1_flag(&mut mixed, flag);
+        replace_part_text(
+            &mut mixed,
+            "_rels/.rels",
+            "</Relationships>",
+            r#"<Relationship Id="rStrictSame" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        );
+        add_competing_glossaries(&mut mixed);
+        assert_clean_withheld(&validate_bytes(&mixed.build()), "Strict OOXML profile is unsupported");
+
+        // 2. Sound Transitional main + competing glossaries still fires / credits negative without rule skip
+        // (general glossary ambiguity note keeps flag=false Incomplete while crediting #8261).
+        let mut sound = s1_fixture();
+        set_s1_flag(&mut sound, flag);
+        add_competing_glossaries(&mut sound);
+        let sound_rep = validate_bytes(&sound.build());
+        if flag {
+            assert_s1_fires_without_rule_skip(&sound_rep);
+        } else {
+            assert_eq!(sound_rep.verdict, Verdict::Incomplete, "sound main + competing glossaries flag=false: {sound_rep:?}");
+            assert!(sound_rep.findings.is_empty(), "{sound_rep:?}");
+            assert!(sound_rep.checks_run.contains(&RULE), "{sound_rep:?}");
+            assert!(!sound_rep.coverage_notes.iter().any(|n| n.starts_with(RULE)), "{sound_rep:?}");
+            assert!(sound_rep.coverage_notes.iter().any(|n| n.contains("ambiguous glossaryDocument selection")), "{sound_rep:?}");
+        }
+
+        // 3. Generic exits alone (Strict main alone, wrong root alone) retain generic exits with no rule note.
+        let mut strict_alone = s1_fixture();
+        set_s1_flag(&mut strict_alone, flag);
+        replace_part_text(
+            &mut strict_alone,
+            "_rels/.rels",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+        );
+        let strict_rep = validate_bytes(&strict_alone.build());
+        assert_eq!(strict_rep.verdict, Verdict::Incomplete, "strict alone flag={flag}: {strict_rep:?}");
+        assert!(strict_rep.findings.is_empty(), "{strict_rep:?}");
+        assert!(!strict_rep.checks_run.contains(&RULE), "{strict_rep:?}");
+        assert!(!strict_rep.coverage_notes.iter().any(|n| n.starts_with(RULE)), "{strict_rep:?}");
+
+        let mut wrong_root_alone = s1_fixture();
+        set_s1_flag(&mut wrong_root_alone, flag);
+        wrong_root_alone.set("word/document.xml", format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:styles {NS}/>"#));
+        let root_rep = validate_bytes(&wrong_root_alone.build());
+        assert_eq!(root_rep.verdict, Verdict::Incomplete, "wrong root alone flag={flag}: {root_rep:?}");
+        assert!(root_rep.findings.is_empty(), "{root_rep:?}");
+        assert!(!root_rep.checks_run.contains(&RULE), "{root_rep:?}");
+        assert!(!root_rep.coverage_notes.iter().any(|n| n.starts_with(RULE)), "{root_rep:?}");
+    }
+}
+
+/// Major 1 (F4) — all 8 omitted/Internal combinations, numeric spelling on all 3 edges, unknown beside
+/// valid on each role, and exact External alone or beside valid.
+#[test]
+fn major1_f4_full_target_mode_matrix_and_reverse_series() {
+    let edges = [
+        ("_rels/.rels", r#"Target="word/document.xml""#, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"),
+        ("_rels/.rels", r#"Target="docProps/custom.xml""#, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties"),
+        (
+            "word/_rels/document.xml.rels",
+            r#"Target="numbering.xml""#,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering",
+        ),
+    ];
+
+    // 1. All 8 combinations of {omitted, Internal} across (main, custom, numbering) x {true, false}.
+    for mask in 0u8..8 {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            for (bit, (rels_part, target_attr, _)) in edges.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    replace_part_text(&mut doc, rels_part, target_attr, &format!(r#"{target_attr} TargetMode="Internal""#));
+                }
+            }
+            let report = validate_bytes(&doc.build());
+            assert_s1_established_for_flag(&report, flag);
+            assert!(report.coverage_notes.is_empty(), "mask={mask:03b} flag={flag}: {report:?}");
+        }
+    }
+
+    // 2. Numeric-reference TargetMode="Int&#101;rnal" on all three edges x {true, false}.
+    for (rels_part, target_attr, _) in edges {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, rels_part, target_attr, &format!(r#"{target_attr} TargetMode="Int&#101;rnal""#));
+            let report = validate_bytes(&doc.build());
+            assert_s1_established_for_flag(&report, flag);
+            assert!(report.coverage_notes.is_empty(), "numeric {rels_part} {target_attr} flag={flag}: {report:?}");
+        }
+    }
+
+    // 3. Unknown TargetMode="Other" beside a valid internal edge (same target so only TargetMode
+    // is unknown, no competing target or REL-DANGLING) on each role -> clean W/W.
+    for (rels_part, target_attr, rel_type) in edges {
+        let extra = format!(r#"<Relationship Id="rUnknownMode" Type="{rel_type}" {target_attr} TargetMode="Other"/>"#);
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, rels_part, "</Relationships>", &format!("{extra}</Relationships>"));
+            assert_clean_withheld(&validate_bytes(&doc.build()), "unknown TargetMode");
+        }
+    }
+
+    // 4. Exact TargetMode="External" beside a valid internal edge on each role -> fires / credited negative.
+    for (rels_part, _, rel_type) in edges {
+        let extra = format!(r#"<Relationship Id="rExtMode" Type="{rel_type}" Target="https://example.invalid/x" TargetMode="External"/>"#);
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, rels_part, "</Relationships>", &format!("{extra}</Relationships>"));
+            let report = validate_bytes(&doc.build());
+            assert_s1_established_for_flag(&report, flag);
+            assert!(report.coverage_notes.is_empty(), "external beside {rel_type} flag={flag}: {report:?}");
+        }
+    }
+
+    // 5. Exact TargetMode="External" alone on each role -> NotEstablished (NoRelationship) -> credited negative
+    // (with PKG-NO-MAIN on main; clean Pass on custom; NUM-DANGLING or clean Pass on numbering once level refs removed).
+    for flag in [true, false] {
+        // Main External alone: no internal officeDocument edge -> PKG-NO-MAIN Fail, #8261 still credited negative.
+        let mut main_ext = s1_fixture();
+        set_s1_flag(&mut main_ext, flag);
+        replace_part_text(
+            &mut main_ext,
+            "_rels/.rels",
+            r#"Target="word/document.xml""#,
+            r#"Target="https://example.invalid/doc" TargetMode="External""#,
+        );
+        let main_rep = validate_bytes(&main_ext.build());
+        assert_eq!(main_rep.verdict, Verdict::Fail, "main external flag={flag}: {main_rep:?}");
+        assert!(main_rep.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{main_rep:?}");
+        assert!(!main_rep.findings.iter().any(|f| f.rule == RULE), "{main_rep:?}");
+        assert!(main_rep.checks_run.contains(&RULE), "{main_rep:?}");
+
+        // Custom External alone: no internal custom-properties edge -> credited Pass, zero notes.
+        let mut custom_ext = s1_fixture();
+        set_s1_flag(&mut custom_ext, flag);
+        replace_part_text(
+            &mut custom_ext,
+            "_rels/.rels",
+            r#"Target="docProps/custom.xml""#,
+            r#"Target="https://example.invalid/custom" TargetMode="External""#,
+        );
+        let custom_rep = validate_bytes(&custom_ext.build());
+        assert_s1_credited_negative_without_rule_skip(&custom_rep);
+        assert!(custom_rep.coverage_notes.is_empty(), "custom external flag={flag}: {custom_rep:?}");
+
+        // Numbering External alone: no internal numbering edge -> NotEstablished(NoRelationship) ->
+        // clean Pass, credited negative, zero findings, zero notes.
+        let mut num_ext = s1_fixture();
+        set_s1_flag(&mut num_ext, flag);
+        replace_part_text(
+            &mut num_ext,
+            "word/_rels/document.xml.rels",
+            r#"Target="numbering.xml""#,
+            r#"Target="https://example.invalid/num" TargetMode="External""#,
+        );
+        let num_rep = validate_bytes(&num_ext.build());
+        assert_s1_credited_negative_without_rule_skip(&num_rep);
+        assert!(num_rep.coverage_notes.is_empty(), "num external flag={flag}: {num_rep:?}");
+    }
+}
+
+/// Major 1 (F5) — false twins for all threshold-crossing AlternateContent shapes and shared-ref control.
+#[test]
+fn major1_f5_threshold_crossing_false_twins_and_shared_ref_false() {
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let suffix_both_zero = suffix.replace(r#"<w:lvlPicBulletId w:val="1"/>"#, r#"<w:lvlPicBulletId w:val="0"/>"#);
+
+    let cases = [
+        format!(
+            r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback>{b0}</mc:Fallback></mc:AlternateContent>{suffix}"#
+        ),
+        format!(r#"{prefix}<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice></mc:AlternateContent>{suffix}"#),
+        format!(r#"{prefix}{b0}<mc:AlternateContent><mc:Choice Requires="w14">{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>{suffix}"#),
+    ];
+    for numbering in cases {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            doc.set("word/numbering.xml", numbering.clone());
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+        }
+    }
+
+    // Shared-reference 1-bullet control at flag=false (and true) -> credited Pass, zero notes.
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", format!("{prefix}{b0}{suffix_both_zero}"));
+        let report = validate_bytes(&doc.build());
+        assert_s1_credited_negative_without_rule_skip(&report);
+        assert!(report.coverage_notes.is_empty(), "shared-ref flag={flag}: {report:?}");
+    }
+}
+
+/// Major 1 (F7) — full 24-cell matrix (3 roles x 2 flags x 4 corruptions incl. attribute numeric ref)
+/// plus malformed custom and numbering suffixes for both flag values.
+#[test]
+fn major1_f7_complete_24_cell_matrix_and_malformed_suffix_false_twins() {
+    let roles = [
+        ("word/numbering.xml", "</w:numbering>", r#"<w:x a="&#x0001;"/>"#),
+        ("docProps/custom.xml", "</Properties>", r#"<x a="&#x0001;"/>"#),
+        ("word/document.xml", "</w:document>", r#"<w:x a="&#x0001;"/>"#),
+    ];
+    for (part, close, attr_char_ref) in roles {
+        let corruptions = [
+            ("\u{0001}", "XML-INVALID-CHAR"),
+            ("<u:other/>", "XML-UNDECLARED-PREFIX"),
+            ("&#x0001;", "XML-INVALID-CHAR"),
+            (attr_char_ref, "XML-INVALID-CHAR"),
+        ];
+        for (injection, expected_rule) in corruptions {
+            for flag in [true, false] {
+                let mut doc = s1_fixture();
+                set_s1_flag(&mut doc, flag);
+                replace_part_text(&mut doc, part, close, &format!("{injection}{close}"));
+                let report = validate_bytes(&doc.build());
+                assert_eq!(report.verdict, Verdict::Fail, "{part} {injection:?} flag={flag}: {report:?}");
+                assert!(report.findings.iter().any(|f| f.rule == expected_rule), "{part} {injection:?} flag={flag}: {report:?}");
+                assert_rule_skipped(&report);
+            }
+        }
+    }
+
+    // Malformed custom and numbering suffixes for both flag values -> independent XML-MALFORMED Fail + skipped.
+    for (part, close, bad_suffix) in
+        [("docProps/custom.xml", "</Properties>", "<extra></wrong>"), ("word/numbering.xml", "</w:numbering>", "<w:num></w:other>")]
+    {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, part, close, &format!("{bad_suffix}{close}"));
+            assert_independent_failure(doc, "XML-MALFORMED");
+        }
+    }
+}
+
+/// Major 1 (N3) — complete whole-property whitespace, non-whitespace, predefined, and invalid reference
+/// series in custom.xml and invalid reference in numbering.xml.
+#[test]
+fn major1_n3_complete_custom_and_numbering_serialization_series() {
+    let bind_mc_w14 = |doc: &mut Doc| {
+        replace_part_text(
+            doc,
+            "docProps/custom.xml",
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#,
+            concat!(
+                r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
+            ),
+        );
+    };
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+
+    // 1. Custom whole-property AlternateContent: all 5 whitespace + all 5 non-whitespace/predefined spellings -> W/W.
+    for val in ["true", "false"] {
+        let prop =
+            format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="_MarkAsFinal"><vt:bool>{val}</vt:bool></property>"#);
+        for token in [" ", "&#32;", "&#x20;", "<![CDATA[ ]]>", "<![CDATA[\t\r\n]]>", "A", "<![CDATA[A]]>", "&#65;", "&#x41;", "&amp;"] {
+            let block = format!(
+                r#"<mc:AlternateContent>{token}<mc:Choice Requires="w14">{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#
+            );
+            let mut doc = s1_fixture();
+            bind_mc_w14(&mut doc);
+            replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &block);
+            assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <property> under <mc:Choice> was not decided");
+        }
+
+        // Invalid numeric character reference inside custom AlternateContent -> XML-INVALID-CHAR Fail + skipped.
+        let invalid_block = format!(
+            r#"<mc:AlternateContent>&#x0001;<mc:Choice Requires="w14">{prop}</mc:Choice><mc:Fallback>{prop}</mc:Fallback></mc:AlternateContent>"#
+        );
+        let mut doc = s1_fixture();
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, &invalid_block);
+        assert_independent_failure(doc, "XML-INVALID-CHAR");
+    }
+
+    // 2. Numbering AlternateContent with invalid numeric character reference -> XML-INVALID-CHAR Fail + skipped.
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let invalid_num = format!(
+        r#"{prefix}<mc:AlternateContent>&#x0001;<mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>{suffix}"#
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", invalid_num.clone());
+        assert_independent_failure(doc, "XML-INVALID-CHAR");
+    }
+}
+
+/// Major 1 (N4) — 25,000-PartName false twin plus 19,999 / 20,000 / 20,001 declaration cap boundaries,
+/// late competing keys, and effective Defaults across both flag values.
+#[test]
+fn major1_n4_false_twin_and_declaration_cap_boundaries() {
+    use std::fmt::Write;
+
+    // 1. 25,000-PartName Override at BOTH flag=true and flag=false -> XML-MALFORMED Fail + rule skipped.
+    let mut repeated = String::from("<Override");
+    for i in 0..25_000usize {
+        let _ = write!(repeated, r#" PartName="/k{i}""#);
+    }
+    repeated.push_str(r#" ContentType="application/xml"/>"#);
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{repeated}</Types>"));
+        assert_independent_failure(doc, "XML-MALFORMED");
+    }
+
+    // Count S1's baseline manifest declarations (3 Defaults + 5 Overrides = 8).
+    let base_ct = std::str::from_utf8(s1_fixture().get("[Content_Types].xml")).unwrap().to_string();
+    let base_decls = base_ct.matches("<Default ").count() + base_ct.matches("<Override ").count();
+    assert_eq!(base_decls, 8);
+
+    let make_unrelated_malformed = |count: usize| -> String {
+        let mut s = String::with_capacity(count * 72);
+        for i in 0..count {
+            let _ = write!(s, r#"<Override PartName="/word/u{i}.xml" ContentType="application/xml" extra="x"/>"#);
+        }
+        s
+    };
+
+    // 2. Declaration cap boundaries at 19,999, 20,000, and 20,001 total declarations (unrelated keys).
+    // Through 20,000, unrelated malformed keys retain credit; at 20,001, cap exhaustion withholds W/W.
+    for total in [19_999usize, 20_000, 20_001] {
+        let extra = make_unrelated_malformed(total - base_decls);
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{extra}</Types>"));
+            let report = validate_bytes(&doc.build());
+            if total <= 20_000 {
+                assert_s1_established_for_flag(&report, flag);
+                assert!(report.coverage_notes.is_empty(), "total={total} flag={flag}: {report:?}");
+            } else {
+                assert_clean_withheld(&report, "the related part's content type could not be established");
+            }
+        }
+    }
+
+    // 3. Late competing malformed Override at declaration #20,000 (within cap) withholds W/W.
+    let prefix_19999 = make_unrelated_malformed(20_000 - base_decls - 1);
+    for competitor in [
+        r#"<Override PartName="/docProps/custom.xml" ContentType="application/xml" extra="x"/>"#,
+        r#"<Override PartName="/word/numbering.xml" ContentType="application/xml" extra="x"/>"#,
+    ] {
+        for flag in [true, false] {
+            let mut doc = s1_fixture();
+            set_s1_flag(&mut doc, flag);
+            replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{prefix_19999}{competitor}</Types>"));
+            assert_clean_withheld(&validate_bytes(&doc.build()), "the related part's content type could not be established");
+        }
+    }
+
+    // 4. Effective Default (`docProps/custom.props`) across 19,999 / 20,000 / 20,001 boundaries and late competitor.
+    let build_default_s1 = |flag: bool| {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        let custom = doc.get("docProps/custom.xml").to_vec();
+        doc.remove("docProps/custom.xml");
+        doc.set("docProps/custom.props", custom);
+        replace_part_text(&mut doc, "_rels/.rels", r#"Target="docProps/custom.xml""#, r#"Target="docProps/custom.props""#);
+        replace_part_text(
+            &mut doc,
+            "[Content_Types].xml",
+            &format!(r#"<Override PartName="/docProps/custom.xml" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+            &format!(r#"<Default Extension="props" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+        );
+        doc
+    };
+
+    for total in [19_999usize, 20_000, 20_001] {
+        let extra = make_unrelated_malformed(total - base_decls);
+        for flag in [true, false] {
+            let mut doc = build_default_s1(flag);
+            replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{extra}</Types>"));
+            let report = validate_bytes(&doc.build());
+            if total <= 20_000 {
+                assert_s1_established_for_flag(&report, flag);
+                assert!(report.coverage_notes.is_empty(), "default total={total} flag={flag}: {report:?}");
+            } else {
+                assert_clean_withheld(&report, "the related part's content type could not be established");
+            }
+        }
+    }
+    for competitor in [
+        r#"<Override PartName="/docProps/custom.props" ContentType="application/xml" extra="x"/>"#,
+        r#"<Default Extension="props" ContentType="application/xml" extra="x"/>"#,
+    ] {
+        for flag in [true, false] {
+            let mut doc = build_default_s1(flag);
+            replace_part_text(&mut doc, "[Content_Types].xml", "</Types>", &format!("{prefix_19999}{competitor}</Types>"));
+            assert_clean_withheld(&validate_bytes(&doc.build()), "the related part's content type could not be established");
+        }
+    }
 }

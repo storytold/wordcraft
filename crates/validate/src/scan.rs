@@ -566,6 +566,12 @@ impl ParseGuard {
         self.depth = self.depth.saturating_sub(1);
     }
 
+    /// Number of XML events charged to this guard so far.
+    #[cfg(test)]
+    pub(crate) fn events_charged(&self) -> usize {
+        self.events
+    }
+
     /// Whether any resource budget (event count or recursion depth) has been exhausted.
     pub(crate) fn exhausted(&self) -> bool {
         self.exhausted
@@ -5713,6 +5719,35 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     if out.starts_with('\u{feff}') {
         return None;
     }
+    Some(out)
+}
+
+/// Expand internal general entities in `text[doctype_end..]` using an already-read prolog
+/// `Event::DocType` slice without re-reading the XML prolog. Preserves the exact distinct-name
+/// cap (4,096 retained names), byte-work limit (`2 * text.len() + 8192`, pre-charged with
+/// `doctype_start`), and recursion depth (4) of [`expand_content_entities`].
+pub(crate) fn expand_content_entities_after_doctype(text: &str, decl: &[u8], doctype_start: usize, doctype_end: usize) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.is_complete*1,parser.parse_doctype_entities*1";
+        scope: "source-local bounded entity expansion for the post-DOCTYPE tail using an already-charged prolog Event::DocType";
+        loss: "external or parameter entity, unsupported declaration, 4,096-name cap, reference in attribute, unbalanced entity markup, recursion > 4, or work limit";
+        fallback: "return None so the caller withholds without re-reading the prolog";
+        package_loss: "independent";
+    }
+
+    let prefix_len = text.get(..doctype_start)?.len();
+    let (declared, entities) = parse_doctype_entities(decl, 4096);
+    if !declared.is_complete() {
+        return None;
+    }
+    let work_limit = text.len().saturating_mul(2).saturating_add(8192);
+    let mut work_done = prefix_len;
+    if work_done > work_limit {
+        return None;
+    }
+    let mut out = String::new();
+    expand_into(text.get(doctype_end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
     Some(out)
 }
 
