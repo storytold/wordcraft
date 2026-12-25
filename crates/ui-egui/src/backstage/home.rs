@@ -288,6 +288,11 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
         });
     }
+    // The whole list can be emptied without knowing a row's menu has the command (#3324).
+    let clear = Button::new(label("Clear All")).id_salt("recent-clear-all").tooltip(tl!("Remove every document from the Recent list.").to_owned());
+    if clicked(&clear.show(ui)) {
+        actions.push(StartAction::ClearRecent);
+    }
     *cx.keep::<Option<PathBuf>>() = lead;
     actions
 }

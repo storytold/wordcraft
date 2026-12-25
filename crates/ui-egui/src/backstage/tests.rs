@@ -575,6 +575,32 @@ fn recent_rows_can_be_removed_one_by_one_or_all_at_once() {
     assert!(recent_row(&h, "beta.docx").is_none());
 }
 
+/// #3324: the Recent list's own Clear All button empties the list on both File pages, by pointer
+/// and by keyboard, with no row's menu opened first. An empty list offers no such button.
+#[test]
+fn the_recent_list_has_a_clear_all_button_of_its_own() {
+    use egui::accesskit::Role;
+    for (page, by_keyboard) in [("open", false), ("home", true)] {
+        let mut a = new_app();
+        a.ui.recent = vec!["/tmp/alpha.docx".into(), "/tmp/beta.docx".into()];
+        let mut h = file_page(a, page);
+        h.run_steps(3);
+        let button = h.get_by_role_and_label(Role::Button, "Clear All");
+        if by_keyboard {
+            button.focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+        } else {
+            button.click();
+        }
+        h.run_steps(4);
+        assert!(h.state().ui.recent.is_empty(), "{page}: Clear All empties the list");
+        assert!(h.state().ui.backstage, "{page}: clearing opens nothing");
+        assert!(recent_row(&h, "alpha.docx").is_none() && recent_row(&h, "beta.docx").is_none(), "{page}: no row is left");
+        assert!(h.query_by_role_and_label(Role::Button, "Clear All").is_none(), "{page}: nothing is left to clear");
+    }
+}
+
 /// #260, #262: the Info fields once lost typed text when File was left by Escape (or the
 /// browser's Save) before the field lost focus, and dropped the document's last editor and
 /// title or author. Typing now lands in the document as it happens, one undo step per field,
