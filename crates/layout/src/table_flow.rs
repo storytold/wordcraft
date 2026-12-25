@@ -2,7 +2,7 @@ use super::boxes::{BoxInput, clear_of_float_tables, layout_box};
 use super::ctx::{Ctx, with_pct_base};
 use super::floats::{AreaKind, WrapArea, align_in, body_wraps, rel_exclusions};
 use super::flow::again;
-use super::headers::{begins_section, header_items_cap, header_table_areas, placed_cost};
+use super::headers::{begins_section, header_footer_slot, header_items_cap, header_table_areas, part_for_slot, placed_cost};
 use super::notes::table_notes;
 use super::page::{PageBuilder, PageFrame, page_frame};
 use super::para::block_spans;
@@ -28,14 +28,8 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
         return Vec::new();
     }
     let set = hf.feet.set(page.section);
-    let id = if sect.title_page && first {
-        set.first
-    } else if doc.settings.even_odd_headers && page.number.is_multiple_of(2) {
-        set.even.or(set.default)
-    } else {
-        set.default
-    };
-    let Some(id) = id else { return Vec::new() };
+    let slot = header_footer_slot(sect, first, doc.settings.even_odd_headers, page.number);
+    let Some(id) = part_for_slot(set, slot) else { return Vec::new() };
     let Some(part) = doc.parts.get(&id) else { return Vec::new() };
     let blocks = part.blocks.clone();
     let x = sect.margin_left + sect.gutter;

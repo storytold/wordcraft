@@ -21228,6 +21228,26 @@ fn footer_absolute_height() {
 }
 
 #[test]
+fn an_odd_page_footer_table_does_not_wrap_the_body_on_an_empty_even_page() {
+    crate::test_fonts();
+    let mut doc = absolute_footer("Decoration", 80.0);
+    let id = doc.last_section.footers.default.unwrap();
+    let Block::Table(table) = Arc::make_mut(&mut doc.parts.get_mut(&id).unwrap().blocks[1]) else { panic!("table") };
+    table.props.float.as_mut().unwrap().y = doc.last_section.margin_top;
+    table.props.float.as_mut().unwrap().x = doc.last_section.margin_left;
+    table.props.width = Some(150.0);
+    table.grid = vec![150.0];
+    doc.body = page_break_paragraphs(2).body;
+    doc.settings.even_odd_headers = true;
+    let layout = lay(&doc);
+    let odd = layout.caret(&Pos::body(0, 0)).unwrap();
+    let even = layout.caret(&Pos::body(1, 0)).unwrap();
+    assert_eq!(layout.pages[odd.page].footer_story, Some(id));
+    assert_eq!(layout.pages[even.page].footer_story, None);
+    assert!(odd.x > even.x, "only the odd page wraps around the footer table");
+}
+
+#[test]
 fn footer_float_wraps_body() {
     crate::test_fonts();
     use wordcraft_doc::props::LineSpacing;
