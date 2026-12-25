@@ -30,6 +30,24 @@ const MAX_COMMANDS: usize = 200;
 const MAX_NAME: usize = 64;
 const MAX_ID: usize = 128;
 
+/// What marks a file as a Quick Access Toolbar saved by [`RibbonLayout::qat_file`].
+pub const QAT_FILE_FORMAT: &str = "wordcraft-quick-access-toolbar";
+/// The newest toolbar file version this build reads and the one it writes.
+pub const QAT_FILE_VERSION: u64 = 1;
+/// The suffix toolbar files are saved with.
+pub const QAT_FILE_EXT: &str = "json";
+/// Largest toolbar file read: [`MAX_COMMANDS`] ids of [`MAX_ID`] bytes fit many times over.
+pub const MAX_QAT_FILE: u64 = 1 << 20;
+
+/// What reading a toolbar file did ([`RibbonLayout::qat_from_file`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QatImport {
+    /// How many commands the toolbar has now.
+    pub commands: usize,
+    /// Commands in the file that this version doesn't have, left off the toolbar.
+    pub skipped: Vec<String>,
+}
+
 /// A ribbon tab in the customized order: a built-in tab (which can be hidden and gain custom
 /// groups) or a custom one.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -414,6 +432,53 @@ impl RibbonLayout {
         true
     }
 
+    /// The Quick Access Toolbar as the text of a file another WordCraft can read with
+    /// [`RibbonLayout::qat_from_file`]: its commands in order, nothing else of the ribbon.
+    pub fn qat_file(&self) -> String {
+        let file = serde_json::json!({"format": QAT_FILE_FORMAT, "version": QAT_FILE_VERSION, "commands": self.qat()});
+        let mut text = serde_json::to_string_pretty(&file).unwrap_or_else(|_| file.to_string());
+        text.push('\n');
+        text
+    }
+
+    /// Replace the Quick Access Toolbar with the one in `text`, a file [`RibbonLayout::qat_file`]
+    /// wrote. Unlike a saved layout, a file the user picked is read strictly: anything that isn't
+    /// a toolbar file, or is one from a newer version, is refused and the toolbar stays as it
+    /// was. Commands this version doesn't have are left off and named in the result; a file
+    /// whose commands are all unknown is refused, so it can't empty the toolbar.
+    pub fn qat_from_file(&mut self, reg: &Registry, text: &str) -> Result<QatImport, String> {
+        let not_ours = || "this is not a Quick Access Toolbar file".to_string();
+        let v: Value = serde_json::from_str(text).map_err(|_| not_ours())?;
+        if v.get("format").and_then(Value::as_str) != Some(QAT_FILE_FORMAT) {
+            return Err(not_ours());
+        }
+        match v.get("version").and_then(Value::as_u64) {
+            Some(n) if (1..=QAT_FILE_VERSION).contains(&n) => {}
+            Some(_) => return Err("this Quick Access Toolbar file was saved by a newer version".into()),
+            None => return Err(not_ours()),
+        }
+        let listed = v.get("commands").and_then(Value::as_array).ok_or_else(not_ours)?;
+        if listed.len() > MAX_COMMANDS {
+            return Err(format!("this Quick Access Toolbar file lists more than {MAX_COMMANDS} commands"));
+        }
+        let mut ids: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for id in listed {
+            let id = id.as_str().filter(|id| !id.is_empty() && id.len() <= MAX_ID).ok_or_else(not_ours)?;
+            let list = if reg.get(id).is_some() { &mut ids } else { &mut skipped };
+            if !list.iter().any(|c| c == id) {
+                list.push(id.to_string());
+            }
+        }
+        if ids.is_empty() && !skipped.is_empty() {
+            return Err("this version has none of the commands in this Quick Access Toolbar file".into());
+        }
+        let commands = ids.len();
+        // The default toolbar stays the default one, so a round trip changes nothing.
+        self.qat = (ids != DEFAULT_QAT).then_some(ids);
+        Ok(QatImport { commands, skipped })
+    }
+
     /// Move a Quick Access Toolbar command by `by` places.
     pub fn qat_move(&mut self, id: &str, by: i64) -> Result<(), String> {
         let mut q: Vec<String> = self.qat().into_iter().map(str::to_string).collect();
@@ -513,5 +578,91 @@ mod tests {
         for v in [json!(null), json!(5), json!("x"), json!({"tabs": {"a": 1}, "qat": "file.save"})] {
             assert_eq!(serde_json::from_value::<RibbonLayout>(v).unwrap(), RibbonLayout::default());
         }
+    }
+    /// A folder of this test's own under the temp folder, emptied first.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("wordcraft-qat-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// #5890: a toolbar set up in one session is saved to a file and read into another, where it
+    /// replaces that session's toolbar in the same order and leaves its ribbon alone. Under
+    /// automation roots both the file read and the file written must be inside them.
+    #[test]
+    fn the_toolbar_travels_between_sessions_in_a_file_inside_the_automation_roots() {
+        let root = scratch("root");
+        let outside = scratch("outside");
+        let file = root.join("toolbar.json").to_string_lossy().into_owned();
+        let stray = outside.join("toolbar.json").to_string_lossy().into_owned();
+        let roots = crate::file_access::AutomationRoots::new(Some(&root), Some(&root)).unwrap();
+        let mut a = crate::Session::new(wordcraft_doc::Document::new());
+        a.run("tools.customizeRibbon", &json!({"qatAdd": "format.bold", "qatRemove": "file.save"})).unwrap();
+        a.run("tools.customizeRibbon", &json!({"qatAdd": "edit.copy", "qatMove": {"command": "edit.copy", "by": -9}})).unwrap();
+        let mut b = crate::Session::new(wordcraft_doc::Document::new());
+        b.run("tools.customizeRibbon", &json!({"hide": "Draw", "qatAdd": "format.italic"})).unwrap();
+        let (ribbon, toolbar) = (b.ribbon.tabs.clone(), b.ribbon.qat.clone());
+        crate::file_access::confine(roots.as_ref(), || {
+            assert!(a.run("tools.customizeRibbon", &json!({"qatExport": stray})).is_err(), "outside the write root");
+            assert!(!std::path::Path::new(&stray).exists());
+            a.run("tools.customizeRibbon", &json!({"qatExport": file})).unwrap();
+            std::fs::copy(&file, &stray).unwrap();
+            assert!(b.run("tools.customizeRibbon", &json!({"qatImport": stray})).is_err(), "outside the read root");
+            assert_eq!(b.ribbon.qat, toolbar, "a refused read changes nothing");
+            let r = b.run("tools.customizeRibbon", &json!({"qatImport": file})).unwrap();
+            assert_eq!(r["imported"], a.ribbon.qat().len());
+            assert_eq!(r["skipped"], json!([]));
+        });
+        assert_eq!(b.ribbon.qat(), a.ribbon.qat());
+        assert_ne!(b.ribbon.qat, toolbar);
+        assert_eq!(b.ribbon.tabs, ribbon, "only the toolbar is replaced");
+        // The default toolbar travels too, and arrives as the default one.
+        let mut c = crate::Session::new(wordcraft_doc::Document::new());
+        c.run("tools.customizeRibbon", &json!({"qatExport": file})).unwrap();
+        b.run("tools.customizeRibbon", &json!({"qatImport": file})).unwrap();
+        assert_eq!(b.ribbon.qat, c.ribbon.qat);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// #5890: a picked file that isn't a toolbar file (other JSON, a saved layout, text, a newer
+    /// version's file, one whose commands are all unknown here) is refused and the toolbar stays;
+    /// a file from a version with a command this one lacks brings the rest and names the one left off.
+    #[test]
+    fn a_file_that_is_not_a_toolbar_is_refused_and_unknown_commands_are_reported() {
+        let dir = scratch("refused");
+        let file = dir.join("toolbar.json");
+        let path = file.to_string_lossy().into_owned();
+        let mut s = crate::Session::new(wordcraft_doc::Document::new());
+        s.run("tools.customizeRibbon", &json!({"qatAdd": "format.bold"})).unwrap();
+        let before = s.ribbon.clone();
+        let ours = |version: u64, commands: Value| json!({"format": QAT_FILE_FORMAT, "version": version, "commands": commands}).to_string();
+        let refused = [
+            "not json at all".to_string(),
+            json!({"qat": ["edit.undo"], "tabs": []}).to_string(),
+            json!({"format": "something-else", "version": 1, "commands": ["edit.undo"]}).to_string(),
+            ours(QAT_FILE_VERSION + 1, json!(["edit.undo"])),
+            ours(QAT_FILE_VERSION, json!("edit.undo")),
+            ours(QAT_FILE_VERSION, json!(["edit.undo", 7])),
+            ours(QAT_FILE_VERSION, json!(["gone.command", "other.gone"])),
+        ];
+        for text in &refused {
+            std::fs::write(&file, text).unwrap();
+            let r = s.run("tools.customizeRibbon", &json!({"qatImport": path}));
+            assert!(r.is_err(), "{text} was read as a toolbar");
+            assert_eq!(s.ribbon, before, "{text} changed the toolbar");
+        }
+        assert!(s.run("tools.customizeRibbon", &json!({"qatImport": dir.join("missing.json").to_string_lossy()})).is_err());
+        assert_eq!(s.ribbon, before);
+        std::fs::write(&file, ours(QAT_FILE_VERSION, json!(["edit.redo", "gone.command", "edit.undo", "edit.redo"]))).unwrap();
+        let r = s.run("tools.customizeRibbon", &json!({"qatImport": path})).unwrap();
+        assert_eq!(r["skipped"], json!(["gone.command"]));
+        assert_eq!(s.ribbon.qat(), ["edit.redo", "edit.undo"]);
+        // An empty toolbar is a toolbar: it can be saved and read back.
+        std::fs::write(&file, ours(QAT_FILE_VERSION, json!([]))).unwrap();
+        s.run("tools.customizeRibbon", &json!({"qatImport": path})).unwrap();
+        assert!(s.ribbon.qat().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
