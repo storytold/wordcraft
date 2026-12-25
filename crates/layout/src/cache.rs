@@ -84,8 +84,8 @@ impl LayoutCache {
         self.styleref = None;
     }
 
-    /// The STYLEREF style index for `doc`, rebuilt only when the body or the styles changed.
-    pub(crate) fn style_index(&mut self, doc: &Document) -> Arc<styleref::StyleIndex> {
+    /// The STYLEREF style index for `doc`, keyed by the body and layout environment, including deletion visibility.
+    pub(crate) fn style_index(&mut self, doc: &Document, hide: HideDeleted) -> Arc<styleref::StyleIndex> {
         if let Some((body, env, ix)) = &self.styleref
             && *env == self.env
             && body.len() == doc.body.len()
@@ -93,7 +93,7 @@ impl LayoutCache {
         {
             return ix.clone();
         }
-        let ix = Arc::new(styleref::StyleIndex::build(doc));
+        let ix = Arc::new(styleref::StyleIndex::build_for_view(doc, hide));
         self.styleref = Some((doc.body.to_vec(), self.env, ix.clone()));
         ix
     }

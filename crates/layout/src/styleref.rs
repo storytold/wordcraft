@@ -163,6 +163,10 @@ fn clean(s: &str) -> String {
 
 impl StyleIndex {
     pub fn build(doc: &Document) -> StyleIndex {
+        Self::build_for_view(doc, crate::HideDeleted::default())
+    }
+
+    pub(crate) fn build_for_view(doc: &Document, hide: crate::HideDeleted) -> StyleIndex {
         let mut styles = HashMap::new();
         for st in &doc.styles.styles {
             let v = (st.id.clone(), st.kind == StyleKind::Character);
@@ -185,6 +189,7 @@ impl StyleIndex {
             let num = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
             let (mut label, mut levels, mut level) = (None, Vec::new(), 0u8);
             if let Some(n) = num
+                && !hide.skips_list_item(doc, p)
                 && let Some((l, def)) = counters.next_label_indexed(&numbering, n.num, n.level)
                 && def.format != NumFormat::Bullet
             {

@@ -316,18 +316,22 @@ impl Ctx<'_> {
                 && p.runs.iter().all(|r| r.len == 0 || self.doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &r.props).hidden))
     }
 
-    /// The list label of `p`, advancing the list counters: call it once per paragraph, in
-    /// document order (only for paragraphs that will show).
-    /// Whether `p` gets a list label ([`Ctx::next_label`] is `Some`), without counting it.
-    pub(crate) fn has_label(&self, p: &Paragraph) -> bool {
+    /// Numbering used by both placement and keep-with-next lookahead.
+    pub(crate) fn list_numbering(&self, p: &Paragraph) -> Option<wordcraft_doc::props::NumRef> {
         p.props
             .numbering
             .or_else(|| self.doc.styles.resolve_para(&p.props).numbering)
-            .filter(|n| n.num != 0)
-            .is_some_and(|n| self.numbering.shows_label(n.num, n.level))
+            .filter(|n| n.num != 0 && !self.hide_deleted.skips_list_item(self.doc, p))
     }
+
+    /// Whether `p` gets a list label ([`Ctx::next_label`] is `Some`), without counting it.
+    pub(crate) fn has_label(&self, p: &Paragraph) -> bool {
+        self.list_numbering(p).is_some_and(|n| self.numbering.shows_label(n.num, n.level))
+    }
+
+    /// Advance the list counters once per paragraph in document order.
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
-        let n = p.props.numbering.or_else(|| self.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
+        let n = self.list_numbering(p)?;
         if let Some(log) = &mut self.num_log
             && !log.contains(&n.num)
         {

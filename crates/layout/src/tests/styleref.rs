@@ -392,3 +392,19 @@ fn field_results_mirror_brackets_with_their_bidi_runs() {
     }
     assert_eq!(got, ["{ PAGE }", "(Chapter 1)", "12", "Part 1 (קרפ)", "א קרפ"]);
 }
+
+#[test]
+fn no_markup_header_uses_the_visible_list_number() {
+    crate::test_fonts();
+    let mut d = doc(&[("Normal", "One", false), ("Normal", "Two", false), ("Heading1", "Three", false)], &[r#"STYLEREF "Heading 1" \n"#]);
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 5), &|p| p.numbering = Some(NumRef { num, level: 0 })).unwrap();
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", "2026-10-29T12:00:00Z"));
+    d.format_range(&Pos::body(1, 0), &Pos::body(1, 3), &|c| c.del = Some(0)).unwrap();
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.del = Some(0);
+    let mut cache = LayoutCache::new();
+    for (hide_deleted, expected) in [(false, "3"), (true, "2"), (false, "3")] {
+        let l = layout(&d, &mut cache, &LayoutOptions { hide_deleted, ..Default::default() });
+        assert_eq!(shown(&l.pages[0].header), [expected]);
+    }
+}
