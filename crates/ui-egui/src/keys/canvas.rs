@@ -432,6 +432,16 @@ fn chars_range(text: &str, r: &std::ops::Range<usize>) -> std::ops::Range<usize>
     chars(r.start)..chars(r.end)
 }
 
+/// A page press ends a live composition before it moves the caret. This is an application
+/// change, so the platform must discard a late commit for the same composition.
+pub(crate) fn commit_preedit_on_click(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context) {
+    let text = std::mem::take(&mut app.canvas.ime_preedit);
+    app.canvas.ime_preedit_range = None;
+    app.canvas.ime_interrupted_preedit = true;
+    type_text(app, pass, ctx, &text, false);
+    pass.ime_application_change(ctx);
+}
+
 /// A committed IME string.
 fn ime_commit(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, text: &str) {
     app.canvas.ime_preedit.clear();
