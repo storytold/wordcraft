@@ -137,6 +137,21 @@ fn assert_protected_compare_refusal(mut doc: Document, tag: &str, deletion_in: O
 }
 
 #[test]
+fn compare_accepts_unprotected_original_file_with_protected_document_open() {
+    let mut open = Document::from_text("Unrelated open document.");
+    open.settings.protection = Some("trackedChanges".into());
+    let mut session = Session::new(open);
+    let original = Document::from_text("Original body.");
+    let path = save_temp_docx(&original, "unprotected-original");
+
+    let result = session.run("review.compare", &json!({"original": path.to_string_lossy(), "text": "Revised body."}));
+    std::fs::remove_file(&path).unwrap();
+
+    result.expect("Compare should use the unprotected original file");
+    assert_eq!(reject_all_text(&session.doc, StoryRef::Body), original.plain_text(StoryRef::Body));
+}
+
+#[test]
 fn compare_accepts_original_with_tracked_changes_protection_enforcement_off() {
     let mut doc = doc_with_deleted_text("Draft original body.", "Draft ");
     doc.settings.protection = Some("trackedChanges".into());
