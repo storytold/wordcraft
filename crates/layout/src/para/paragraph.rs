@@ -63,6 +63,7 @@ impl Slot {
             obj_d,
             run_h: 0.0,
             dot: false,
+            warichu: false,
             kern: 0.0,
             font_notice: 0,
         }
@@ -290,6 +291,16 @@ impl<'a> Shaped<'a> {
             let style = self.b.style(rc, None, false, false);
             let slot = Slot { start: range.start + i, end: range.start + i + c.len_utf8(), style, g: self.b.glyphs.len() as u32 };
             self.special(cx, c, slot, (rc, props));
+        }
+        // 割注 (`w:eastAsianLayout/@w:combine`): the whole run on two half-size sub-lines inside
+        // one line. A run holding a tab, break or object is left as ordinary text (its pieces
+        // would need brackets of their own); Word's dialog applies the setting to plain text.
+        if seg == 0
+            && let Some(brackets) = rc.combine
+            && !text.chars().any(|c| matches!(c, '\t' | LINE_BREAK | PAGE_BREAK | COLUMN_BREAK | OBJ | '\r'))
+            && self.b.shape_warichu(text, range.start, rc, brackets)
+        {
+            return;
         }
         if let Some(s) = text.get(seg..) {
             self.b.shape_around(s, range.start + seg, rc, None, Dir::Para, ShapeContext { before, after: around.after });
@@ -757,6 +768,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         clusters: Vec::new(),
         levels,
         shown: Vec::new(),
+        force_face: None,
         substituted: Vec::new(),
         font_notices: Default::default(),
     };
