@@ -476,6 +476,31 @@ impl Entry {
     pub(crate) fn prefix_bytes(&self) -> Option<&[u8]> {
         self.has_bytes.then(|| &self.prefix[..usize::from(self.prefix_len)])
     }
+
+    /// Verified decompressed byte length of this entry when its content was read within budgets.
+    #[cfg(test)]
+    pub(crate) fn decompressed_len(&self) -> Option<u64> {
+        self.has_bytes.then(|| self.reload.map(|r| r.decompressed_len)).flatten()
+    }
+
+    /// Build an `Entry` carrying an optional verified decompressed length for budget unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_decompressed_len(decompressed_len: Option<u64>) -> Self {
+        let Some(decompressed_len) = decompressed_len else {
+            return blank_entry(String::new(), false);
+        };
+        let reload = ReloadIdentity {
+            zip_index: 0,
+            leading_slashes: 0,
+            header_start: 0,
+            data_start: 0,
+            compressed_size: 0,
+            decompressed_len,
+            crc32: 0,
+            compression: zip::CompressionMethod::Stored,
+        };
+        binary_entry(String::new(), reload, [0; 4], 0)
+    }
 }
 
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,

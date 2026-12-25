@@ -14,18 +14,21 @@
 //!   value bytes as supplied, unchanged — callers that need the original spelling
 //!   must pass the attribute before XML 1.0 normalization or reference expansion;
 //!   and
-//! - [`RawCandidate::from_entry`], which borrows the package reader's
-//!   [`crate::package::Entry`] stored bytes as supplied.
+//! - [`RawCandidate::from_entry`], which reads the package reader's
+//!   [`crate::package::Entry`] availability flag (`has_bytes`) and verified
+//!   `decompressed_len` as supplied (the streaming package loader does not
+//!   retain raw entry byte buffers in memory).
 //!
 //! No constructor accepts [`crate::xml::AttrValue`], a generic string (`&str`),
-//! or a generic byte slice (`&[u8]`), and the charged cost is always the length
-//! of the slice a constructor was given. That is a crate-internal boundary
-//! discipline, not a provenance proof: both carrier types can be assembled by
-//! other code inside this crate, so a caller could hand a constructor a carrier
-//! whose bytes were normalized upstream, and the meter would charge those bytes
-//! as given. Type-level sealing — opaque raw values issued at XML extraction
-//! and package loading, with private construction — is future work and is not
-//! claimed here.
+//! a generic byte slice (`&[u8]`), or a bare length (`u64`/`usize`), and the
+//! charged cost is always the length of the slice or verified decompressed entry
+//! length a constructor was given. That is a crate-internal boundary discipline,
+//! not a provenance proof: both carrier types can be assembled by other code
+//! inside this crate, so a caller could hand a constructor a carrier whose bytes
+//! were normalized or whose length was fabricated upstream, and the meter would
+//! charge that value as given. Type-level sealing — opaque raw values issued at
+//! XML extraction and package loading, with private construction — is future work
+//! and is not claimed here.
 //!
 //! # Call-order monotonicity and adoption requirements
 //!
@@ -44,47 +47,61 @@
 
 use quick_xml::events::attributes::Attribute;
 
-/// Single-use source slice for one encountered candidate.
+enum RawCandidateSource<'a> {
+    Attribute(&'a [u8]),
+    EntryLen(u64),
+}
+
+/// Single-use source for one encountered candidate.
 ///
-/// The only construction paths offered are [`Self::from_attribute`] and [`Self::from_entry`];
-/// normalized types such as [`crate::xml::AttrValue`], generic strings (`&str`), and generic byte
-/// slices (`&[u8]`) are intentionally not accepted. The charged cost is the length of the slice
-/// the constructor was given — see the module docs for the exact scope of that guarantee
-/// (crate-internal boundary discipline, not a provenance proof).
+/// The only construction paths offered are [`Self::from_attribute`] (borrowing an attribute's
+/// raw value slice) and [`Self::from_entry`] (carrying a package entry's verified decompressed
+/// byte length when `entry.has_bytes` is true); normalized types such as
+/// [`crate::xml::AttrValue`], generic strings (`&str`), generic byte slices (`&[u8]`), and bare
+/// lengths are intentionally not accepted. The charged cost is the length supplied by the chosen
+/// constructor — see the module docs for the exact scope of that guarantee (crate-internal
+/// boundary discipline, not a provenance proof).
 ///
 /// Neither `Clone` nor `Copy` is implemented so a constructed candidate can be consumed and
 /// charged at most once.
-pub(crate) struct RawCandidate<'a>(&'a [u8]);
+pub(crate) struct RawCandidate<'a>(RawCandidateSource<'a>);
 
 impl<'a> RawCandidate<'a> {
     /// Construct a candidate borrowing the supplied attribute's value bytes unchanged.
     /// Callers that need the original spelling must pass the attribute before XML 1.0
     /// attribute-value normalization or reference expansion.
     pub(crate) fn from_attribute(attr: &'a Attribute<'_>) -> Self {
-        Self(attr.value.as_ref())
+        Self(RawCandidateSource::Attribute(attr.value.as_ref()))
     }
 
-    /// Construct a candidate from a package reader [`crate::package::Entry`]'s stored bytes.
+    /// Construct a length-carrying candidate from a package reader [`crate::package::Entry`].
     ///
-    /// Returns `None` if and only if `entry.bytes` is `None` (for example, a directory or an
-    /// unreadable entry); otherwise the returned candidate borrows the stored bytes for a
-    /// subsequent [`CandidateBudget::charge`], which is what debits their length.
+    /// Returns `None` when `!entry.has_bytes` or the verified decompressed length is absent (for
+    /// example, a directory, oversized, or unreadable entry); otherwise the returned candidate
+    /// carries `entry.decompressed_len()` for a subsequent [`CandidateBudget::charge`], which
+    /// debits that length.
     pub(crate) fn from_entry(entry: &'a crate::package::Entry) -> Option<Self> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*1";
-            scope: "raw byte slice of a single package reader Entry for CandidateBudget accounting";
+            collections: "-";
+            scope: "availability flag (has_bytes) and verified decompressed byte length of a single package reader Entry for CandidateBudget accounting";
             loss: "entry bytes unavailable (directory, oversized, or unreadable ZIP entry)";
-            fallback: "return None when entry.bytes is None; never synthesizes bytes or concludes absence";
+            fallback: "return None when !entry.has_bytes or decompressed_len is absent; never synthesizes bytes or concludes absence";
             package_loss: "independent";
         }
 
-        entry.bytes.as_deref().map(Self)
+        if !entry.has_bytes {
+            return None;
+        }
+        entry.decompressed_len().map(|len| Self(RawCandidateSource::EntryLen(len)))
     }
 
     /// Raw byte length charged against the retained-byte limit.
     pub(crate) fn raw_len(self) -> u64 {
-        u64::try_from(self.0.len()).unwrap_or(u64::MAX)
+        match self.0 {
+            RawCandidateSource::Attribute(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            RawCandidateSource::EntryLen(len) => len,
+        }
     }
 }
 
@@ -157,8 +174,8 @@ impl Encounter<'_> {
 /// - Charges append strictly in **call order** with no reorder, refund, release, decrement, or
 ///   reset method, and neither `Clone` nor `Copy` is implemented so callers cannot snapshot and
 ///   roll back a budget.
-/// - Each [`RawCandidate`] is single-use and can be charged at most once, on the byte length of
-///   the slice supplied through [`RawCandidate::from_attribute`] or [`RawCandidate::from_entry`] —
+/// - Each [`RawCandidate`] is single-use and can be charged at most once, on the byte length
+///   supplied through [`RawCandidate::from_attribute`] or [`RawCandidate::from_entry`] —
 ///   the only construction paths offered.
 /// - Findings can only be charged through the scoped [`Encounter`] handle returned by
 ///   [`Self::charge`].
@@ -252,9 +269,9 @@ mod tests {
     use crate::xml::AttrValue;
     use quick_xml::{Reader, events::Event};
 
-    /// Build a package reader `Entry` carrying optional raw bytes for unit tests.
+    /// Build a package reader `Entry` carrying an optional verified decompressed length for unit tests.
     fn entry_with_bytes(bytes: Option<&[u8]>) -> Entry {
-        Entry { name: String::new(), bytes: bytes.map(<[u8]>::to_vec), is_dir: false, decoded: None, decode_error: None, content_unavailable: false }
+        Entry::with_decompressed_len(bytes.map(|b| b.len() as u64))
     }
 
     /// Charge a raw byte payload via the `Entry` -> `RawCandidate::from_entry` boundary.
