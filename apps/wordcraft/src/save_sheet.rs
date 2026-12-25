@@ -1,8 +1,6 @@
 //! "Save changes?" as a sheet on the document's own window, the way Mac apps ask it, instead of
-//! the built-in prompt: the hook for [`Services::save_prompt`](wordcraft_ui_egui::Services::save_prompt)
-//! and the launcher that shows what it queues. A sheet holds only its window: the other windows
-//! take input, and each can have a sheet of its own. The answer goes back through
-//! `ui.saveChanges`, so quitting, closing and opening still wait on it.
+//! the built-in prompt. A sheet holds only its window. The other windows take input while the
+//! close guard waits for this document's answer before asking about the next one.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 

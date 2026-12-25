@@ -41,6 +41,8 @@ impl WordApp {
             self.cancel_closing();
             return Err("the document the prompt asked about has been replaced".into());
         }
+        // An answer from the control channel also retires the sheet's receiver.
+        self.native_prompt = None;
         if let Some(id) = self.closing.as_mut().and_then(|c| c.prompt.take()) {
             self.close_prompt(window, id);
         }
@@ -152,9 +154,11 @@ impl WordApp {
             self.cancel_closing();
             return Err(e);
         }
-        let Some((scope, remaining)) = self.closing.as_ref().map(|c| (c.guard.scope(), c.guard.remaining())) else {
-            return Ok(json!({"done": false}));
-        };
+        let Some(closing) = self.closing.as_mut() else { return Ok(json!({"done": false})) };
+        closing.window = self.windows.shown();
+        closing.document = doc;
+        closing.prompt = None;
+        let (scope, remaining) = (closing.guard.scope(), closing.guard.remaining());
         // With a native prompt hook (a sheet on the document's window on macOS) the host asks
         // instead of the built-in dialog, when it can place one on this window.
         let native_answer = self.services.save_prompt.as_ref().and_then(|hook| {
@@ -167,11 +171,8 @@ impl WordApp {
             }
             hook(self.window_title(), question, detail)
         });
-        if let Some(answer) = native_answer {
-            self.native_prompt = Some((doc, Some(answer)));
-            if let Some(closing) = self.closing.as_mut() {
-                closing.prompt = None;
-            }
+        self.native_prompt = native_answer;
+        if self.native_prompt.is_some() {
             return Ok(json!({"pending": "saveChanges"}));
         }
         let mut dialog = UnsavedChangesDialog::new(scope, self.prompt_name()).remaining(remaining);
@@ -182,8 +183,6 @@ impl WordApp {
         let id = self.dialog_host.open(HostedUnsavedChangesDialog::new(dialog));
         if let Some(closing) = self.closing.as_mut() {
             closing.prompt = Some(id);
-            closing.window = self.windows.shown();
-            closing.document = doc;
         }
         Ok(json!({"pending": "saveChanges"}))
     }
@@ -258,6 +257,7 @@ impl WordApp {
 
     /// End the operation without running anything; its owning window's prompt closes with it.
     fn cancel_closing(&mut self) {
+        self.native_prompt = None;
         if let Some(closing) = self.closing.take()
             && let Some(id) = closing.prompt
         {
@@ -290,33 +290,17 @@ impl WordApp {
     /// from `logic`.
     pub(crate) fn pump_close_prompt(&mut self) {
         // A native Save Changes prompt (a sheet on macOS) answers through its channel.
-        if self.native_prompt.is_some() {
-            let taken = self.native_prompt.take();
-            match taken.as_ref().and_then(|(_, rx)| rx.as_ref().map(|rx| rx.try_recv())) {
-                Some(Ok(answer)) => {
-                    let answer = match answer.as_str() {
-                        "save" => CloseAnswer::Save,
-                        "dontSave" => CloseAnswer::DontSave,
-                        _ => CloseAnswer::Cancel,
-                    };
-                    if let Err(e) = self.apply_close_answer(answer, false) {
-                        self.status(e);
-                    }
-                }
-                // A dropped sender answers Cancel.
-                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                    if let Err(e) = self.apply_close_answer(CloseAnswer::Cancel, false) {
-                        self.status(e);
-                    }
-                }
-                // Still asking: the prompt stays up.
-                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => self.native_prompt = taken,
-                // The host gave no channel: the built-in prompt takes over below.
-                None => {}
+        if let Some(rx) = &self.native_prompt {
+            let answer = match rx.try_recv() {
+                Ok(reply) if reply == "save" => CloseAnswer::Save,
+                Ok(reply) if reply == "dontSave" => CloseAnswer::DontSave,
+                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => CloseAnswer::Cancel,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            };
+            if let Err(e) = self.apply_close_answer(answer, false) {
+                self.status(e);
             }
-            if self.native_prompt.is_none() {
-                return;
-            }
+            return;
         }
         let Some((window, id)) = self.closing.as_ref().and_then(|c| c.prompt.map(|id| (c.window, id))) else { return };
         let Some(result) = self.window_dialog_host_mut(window).and_then(|host| host.take_by_id::<HostedUnsavedChangesDialog>(id)) else { return };

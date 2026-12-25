@@ -872,6 +872,59 @@ fn quitting_asks_about_each_document_in_its_window() {
     assert!(a.quit_requested);
 }
 
+#[test]
+fn native_quit_follows_each_document_and_retires_a_cancelled_sheet() {
+    let mut rig = Rig::new();
+    let mut a = app("One");
+    let one = a.session.document_id();
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Two"})).unwrap();
+    rig.frames(&mut a, 2);
+    let (asked, prompts) = std::sync::mpsc::channel();
+    a.services.save_prompt = Some(Box::new(move |_, _, _| {
+        let (answer, replies) = std::sync::mpsc::channel();
+        asked.send(answer).unwrap();
+        Some(replies)
+    }));
+
+    assert!(!a.quit());
+    let first = prompts.try_recv().unwrap();
+    assert!(!a.quit());
+    assert!(prompts.try_recv().is_err(), "a repeated Quit keeps the same sheet");
+    first.send("dontSave".into()).unwrap();
+    a.pump_close_prompt();
+    let second = prompts.try_recv().unwrap();
+    assert_eq!(a.session.document_id(), one);
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(second.send("dontSave".into()).is_err(), "the old sheet can no longer answer");
+    assert!(!a.quit_requested && a.session.dirty && a.closing.is_none());
+    assert!(!a.quit());
+    prompts.try_recv().unwrap().send("dontSave".into()).unwrap();
+    a.pump_close_prompt();
+    assert!(a.quit_requested);
+}
+
+#[test]
+fn replacing_a_document_retires_its_native_save_answer() {
+    let mut a = app("Draft");
+    let (asked, prompts) = std::sync::mpsc::channel();
+    a.services.save_prompt = Some(Box::new(move |_, _, _| {
+        let (answer, replies) = std::sync::mpsc::channel();
+        asked.send(answer).unwrap();
+        Some(replies)
+    }));
+    a.run("file.close", json!({})).unwrap();
+    let stale = prompts.try_recv().unwrap();
+    a.session.set_document(wordcraft_doc::Document::new());
+    a.sync_document();
+    a.run("text.insert", json!({"text":"Replacement"})).unwrap();
+    assert!(stale.send("dontSave".into()).is_err());
+    a.pump_close_prompt();
+    assert_eq!(text(&a), "Replacement");
+    assert!(a.closing.is_none() && a.session.dirty);
+}
+
 /// The app menu's Quit (`ui.quit`) asks about unsaved documents like the Dock's Quit, instead of
 /// closing one window (#8709).
 #[test]
