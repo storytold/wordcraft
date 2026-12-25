@@ -365,6 +365,19 @@ pub struct CellText {
     pub chr: CharProps,
 }
 
+/// The room from a column of body text to the paper's left and right edges, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageRoom {
+    pub left: f32,
+    pub right: f32,
+}
+
+impl PageRoom {
+    pub(crate) fn key(self) -> (u32, u32) {
+        (self.left.to_bits(), self.right.to_bits())
+    }
+}
+
 /// Inputs that change a paragraph's layout beyond its own content.
 pub struct ParaEnv<'a> {
     pub doc: &'a Document,
@@ -395,8 +408,8 @@ pub struct ParaEnv<'a> {
     pub read_line_spacing: Option<f32>,
     /// The section's document grid (`Grid::default()`: none).
     pub grid: Grid,
-    /// Body text: the room from the column's right edge to the paper's edge (`None` elsewhere).
-    pub page_room: Option<f32>,
+    /// Body text: the room beside the column, up to the paper's edges (`None` elsewhere).
+    pub page_room: Option<PageRoom>,
     /// Shrink inline drawings wider than the line to fit it: in text boxes, which don't clip what
     /// runs past their sides. Elsewhere such a drawing keeps its size and the page edge clips it.
     pub fit_objects: bool,

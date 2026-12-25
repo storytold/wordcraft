@@ -30,8 +30,9 @@ struct Breaker<'e> {
     /// Word 2013+ ends the text after a right or centre stop past the right margin at the right
     /// indent ([`Scan::tab`]).
     clamp_far_tabs: bool,
-    /// The paper's right edge, from the column's left edge, for body text: no right or decimal
-    /// stop goes past it ([`Scan::tab`]). `None` in tables, frames, headers and footers.
+    /// The paper's edge the text runs towards, from the column's start edge (a right-to-left
+    /// paragraph's is the left one), for body text: no right or decimal stop goes past it
+    /// ([`Scan::tab`]). `None` in tables, frames, headers and footers.
     page_edge: Option<f32>,
     /// Word 2003's indent rules (`w:doNotSuppressIndentation`) before Word 2013's layout, for an
     /// unnumbered paragraph: a row starts right after a floating object before the indent.
@@ -200,7 +201,7 @@ impl<'e> Breaker<'e> {
             tab_origin: if settings.odf.is_some_and(|o| o.tabs_from_indent) { rp.indent_left } else { 0.0 },
             shrink_spaces: rp.align == Align::Justify && settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
             clamp_far_tabs: settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
-            page_edge: env.page_room.map(|r| width + r.max(0.0)),
+            page_edge: env.page_room.map(|r| width + if rp.bidi { r.left } else { r.right }.max(0.0)),
             tight_indent: settings.do_not_suppress_indentation
                 && settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT
                 && level.is_none()

@@ -1,6 +1,6 @@
 use super::boxes::{BoxInput, BoxLayout, Edges, joined, layout_box, push_para};
 use super::cache::has_page_number_fields;
-use super::ctx::Ctx;
+use super::ctx::{Ctx, with_page_room};
 use super::floats::{
     FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, late_floats, place_late,
     place_objects,
@@ -161,9 +161,10 @@ struct Flow<'a> {
     float_rects: HashMap<usize, Rect>,
     pl: Arc<ParaLayout>,
     rel: Vec<para::Exclusion>,
-    /// The page its fields were laid out for, and the width.
+    /// The page its fields were laid out for, the width, and the room beside its column.
     laid_page: u32,
     laid_width: f32,
+    laid_room: Option<para::PageRoom>,
     /// The anchor paragraph's top (above its space before) the floats were placed from.
     anchor_y: f32,
     /// The pages this paragraph's fields are on after its first (`FieldCtx::page_from`), kept here
@@ -214,6 +215,7 @@ impl<'a> Flow<'a> {
             rel,
             laid_page: pb.number,
             laid_width: pb.col_w(),
+            laid_room: pb.tab_room(ctx, p, (0.0, pb.col_w())),
             anchor_y: pb.y,
             page_map: Vec::new(),
             page_relays: 0,
@@ -244,12 +246,21 @@ impl<'a> Flow<'a> {
         (self.float_rects, self.pl, self.rel) = (rects, pl, rel);
         self.late = LateFloats::new(&late);
         (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
+        self.laid_room = self.room(ctx, pb);
     }
 
-    /// Lay the paragraph out again around the wrap areas `rel`, with its fields on their pages.
-    fn relay(&mut self, ctx: &mut Ctx, rel: &[para::Exclusion]) -> Arc<ParaLayout> {
+    /// The room beside the paragraph in the current column.
+    fn room(&self, ctx: &Ctx, pb: &PageBuilder) -> Option<para::PageRoom> {
+        pb.tab_room(ctx, self.p, (0.0, self.laid_width))
+    }
+
+    /// Lay the paragraph out again around the wrap areas `rel` with `room` beside its column, and
+    /// with its fields on their pages.
+    fn relay(&mut self, ctx: &mut Ctx, rel: &[para::Exclusion], room: Option<para::PageRoom>) -> Arc<ParaLayout> {
         let (p, width, eq_start, label) = (self.p, self.laid_width, self.eq_start, &self.label);
-        with_page_map(ctx, &mut self.page_map, |ctx| again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, rel, label.clone())))
+        with_page_map(ctx, &mut self.page_map, |ctx| {
+            again(ctx, eq_start, |ctx| with_page_room(ctx, room, |ctx| ctx.para_labelled(p, width, None, rel, label.clone())))
+        })
     }
 
     /// The space before the paragraph, after the one between it and the previous paragraph is
@@ -346,7 +357,7 @@ impl<'a> Flow<'a> {
         if !(rp.keep_lines || (rp.keep_next && pb.y + height <= pb.bottom + 0.01)) {
             return before;
         }
-        let need = height + if rp.keep_next { next_first_line(ctx, self.block, self.width, 0, &mut ctx.counters.clone()) } else { 0.0 };
+        let need = height + if rp.keep_next { next_first_line(ctx, pb, (self.block, self.width), 0, &mut ctx.counters.clone()) } else { 0.0 };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take.
         if pb.y + need > pb.bottom + 0.01 && !pb.fresh() && need <= pb.next_room(self.body_top) {
@@ -359,27 +370,30 @@ impl<'a> Flow<'a> {
 
     /// The lines going into a new column (or page) were broken around the wrap areas where the
     /// paragraph started: break them again around this column's (the lines before stay as they
-    /// were, and so do the paragraph's own floating objects), when they differ (#1374).
+    /// were, and so do the paragraph's own floating objects), when they differ (#1374). So do the
+    /// far tab stops in them, which end at the paper's edge: how far that is from the column
+    /// changes with it (#6447).
     fn relay_wrap(&mut self, ctx: &mut Ctx, pb: &PageBuilder) {
         if self.l0 == 0 || pb.web || self.wrap_relays >= MAX_WRAP_RELAYS {
             return;
         }
         let Some((resume, t)) = self.pl.lines.get(self.l0).map(|l| (l.start, l.top)) else { return };
         let here = continued_exclusions(&self.rel, &body_wraps(ctx, pb), pb.col_x(), pb.y, t, self.laid_width);
-        if here == self.rel {
+        let room = self.room(ctx, pb);
+        if here == self.rel && room.map(para::PageRoom::key) == self.laid_room.map(para::PageRoom::key) {
             return;
         }
         self.wrap_relays += 1;
         ctx.fields.page = self.laid_page;
         #[cfg(test)]
         WRAP_RELAYS.with(|c| c.set(c.get() + 1));
-        let relaid = self.relay(ctx, &here);
+        let relaid = self.relay(ctx, &here, room);
         // Only if the rest still starts at the same line, at the same height (an outline
         // reaching above it could move the lines before down, and the column's areas with them).
         if let Some(k) = relaid.lines.iter().position(|l| l.start == resume)
             && relaid.lines.get(k).is_some_and(|l| (l.top - t).abs() < 0.01)
         {
-            (self.pl, self.rel, self.l0) = (relaid, here, k);
+            (self.pl, self.rel, self.l0, self.laid_room) = (relaid, here, k, room);
         }
     }
 
@@ -399,7 +413,7 @@ impl<'a> Flow<'a> {
         self.page_map.push((resume, pb.number));
         ctx.fields.page = self.laid_page;
         let rel = self.rel.clone();
-        let relaid = self.relay(ctx, &rel);
+        let relaid = self.relay(ctx, &rel, self.laid_room);
         match relaid.lines.iter().position(|l| l.start == resume) {
             Some(k) => (self.pl, self.l0) = (relaid, k),
             None => {
@@ -632,6 +646,7 @@ impl<'a> Flow<'a> {
         if let Some(k) = relaid.lines.iter().position(|l| l.start == resume) {
             (self.float_rects, self.pl, self.rel) = (rects, relaid, relaid_rel);
             (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
+            self.laid_room = self.room(ctx, pb);
             self.anchor_y = y0;
             self.l0 = k;
         }
@@ -918,7 +933,8 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
     let width = (pb.col_w() - indent - outline::SYMBOL_W).max(72.0);
     let q = outline::outline_para(ctx.doc, p, o.view.plain);
     ctx.fields.page = pb.number;
-    let pl = ctx.para_labelled(&q, width, None, &[], label);
+    let room = pb.tab_room(ctx, &q, (indent + outline::SYMBOL_W, width));
+    let pl = with_page_room(ctx, room, |ctx| ctx.para_labelled(&q, width, None, &[], label));
     pb.y += pl.rp.space_before.max(0.0);
     let n = pl.lines.len();
     let l1 = if o.view.first_line_only && level >= outline::BODY { n.min(1) } else { n };
@@ -1006,14 +1022,15 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
 /// of it under keep lines together — or all of it and what it keeps with in turn when it is
 /// kept with the next too (a chain moves together in Word). Word carries a kept heading over
 /// when the paragraph after it cannot start on the page (#966).
-fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, counters: &mut Counters) -> f32 {
+fn next_first_line(ctx: &mut Ctx, pb: &PageBuilder, (block, width): (usize, f32), depth: usize, counters: &mut Counters) -> f32 {
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(p)) => {
             // Keep list indents and label metrics without consuming the document counters.
             let rp = ctx.doc.styles.resolve_para(&p.props);
             let label =
                 p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| counters.next_label(&ctx.doc.numbering, n.num, n.level));
-            let pl = match ctx.para_ahead(p, width, label.clone()) {
+            let room = pb.tab_room(ctx, p, (0.0, width));
+            let pl = match with_page_room(ctx, room, |ctx| ctx.para_ahead(p, width, label.clone())) {
                 Some(pl) => pl,
                 None => {
                     let env = para::ParaEnv {
@@ -1032,7 +1049,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, counte
                         eq_number: ctx.eq_count,
                         read_line_spacing: if ctx.opts.view == ViewMode::Read { ctx.opts.read_line_spacing } else { None },
                         grid: ctx.grid,
-                        page_room: ctx.page_room,
+                        page_room: room,
                         fit_objects: false,
                         fitted: &[],
                     };
@@ -1044,7 +1061,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, counte
             let top = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block), None) { 0.0 } else { own.top };
             if pl.rp.keep_next && depth < 8 {
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
-                pl.rp.space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, block + 1, width, depth + 1, counters)
+                pl.rp.space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, pb, (block + 1, width), depth + 1, counters)
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).

@@ -37,9 +37,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) chains: textbox::Chains,
     /// The current section's document grid (body text only: none for headers and footers).
     pub(crate) grid: para::Grid,
-    /// Body text only: the room from the text column's right edge to the paper's edge
-    /// ([`para::ParaEnv::page_room`]); `None` in tables, headers and footers.
-    pub(crate) page_room: Option<f32>,
+    /// The room beside the body paragraph being laid out ([`with_page_room`]); `None` otherwise.
+    pub(crate) page_room: Option<para::PageRoom>,
     /// Whether tracked deletions are left out in the story being laid out
     /// ([`LayoutOptions::hides_deleted`]): the body's, or the story of the [`layout_box`] at work.
     pub(crate) hide_deleted: HideDeleted,
@@ -414,7 +413,7 @@ impl Ctx<'_> {
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
-            page_room: self.page_room.map(f32::to_bits),
+            page_room: self.page_room.map(para::PageRoom::key),
             fit: self.boxes.inside(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
@@ -469,6 +468,16 @@ pub(crate) fn with_pct_base<T>(ctx: &mut Ctx, base: Option<f32>, f: impl FnOnce(
     let before = std::mem::replace(&mut ctx.pct_base, base);
     let out = f(ctx);
     ctx.pct_base = before;
+    out
+}
+
+/// Lay out body text with `room` beside its column ([`PageBuilder::tab_room`]).
+///
+/// [`PageBuilder::tab_room`]: super::page::PageBuilder::tab_room
+pub(crate) fn with_page_room<T>(ctx: &mut Ctx, room: Option<para::PageRoom>, f: impl FnOnce(&mut Ctx) -> T) -> T {
+    let before = std::mem::replace(&mut ctx.page_room, room);
+    let out = f(ctx);
+    ctx.page_room = before;
     out
 }
 

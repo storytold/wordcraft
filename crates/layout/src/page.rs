@@ -3,7 +3,7 @@ use super::ctx::{Ctx, with_pin};
 use super::floats::{EarlyFloats, WrapArea};
 use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
 use super::placed::Placed;
-use super::{Block, Border, FloatAlign, Page, ParaLayout, Rect, SectionProps, StoryRef};
+use super::{Block, Border, FloatAlign, Page, ParaLayout, Paragraph, Rect, SectionProps, StoryRef, para};
 
 #[derive(Clone)]
 pub(crate) struct PageBuilder<'a> {
@@ -429,6 +429,17 @@ impl PageBuilder<'_> {
     }
     pub(crate) fn col_w(&self) -> f32 {
         self.cols.get(self.col).map(|c| c.1).unwrap_or_else(|| self.sect.text_width())
+    }
+    /// The room beside body paragraph `p`, laid out `width` wide from `dx` into the current column,
+    /// up to the paper's edges once mirrored margins have moved an even page's text
+    /// ([`para::ParaEnv::page_room`]). `None` when it has no tab: its layout doesn't depend
+    /// on the room, so it keeps its cached layout from one column or page to another.
+    pub(crate) fn tab_room(&self, ctx: &Ctx, p: &Paragraph, (dx, width): (f32, f32)) -> Option<para::PageRoom> {
+        if !p.text.contains('\t') {
+            return None;
+        }
+        let left = self.col_x() + page_frame(self, ctx.mirror).sides().2 + dx;
+        Some(para::PageRoom { left, right: self.sect.page_w - left - width })
     }
     pub(crate) fn at_top(&self) -> bool {
         self.y <= self.top + 0.01

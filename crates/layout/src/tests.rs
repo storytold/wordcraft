@@ -2002,6 +2002,103 @@ fn right_tab_past_the_paper_edge_keeps_its_text_on_the_page() {
     }
 }
 
+/// The paper's edge for a far tab stop in a Word 2010 document is measured from the column the
+/// text is in: a stop past the first column that is still on the page keeps its place, and one
+/// past the paper ends at its edge in every column, also when the paragraph runs on into the next
+/// column or moves there between two layouts. Letter page, 1 in margins, columns at 72 and 324 pt.
+#[test]
+fn far_right_tab_ends_at_the_paper_edge_from_every_column() {
+    use wordcraft_doc::para::COLUMN_BREAK;
+    let doc = |text: &str, pos: f32| {
+        let mut d = far_tab_doc(text, pos);
+        d.last_section.columns = wordcraft_doc::section::Columns { count: 2, space: 36.0, separator: false, widths: Vec::new() };
+        d
+    };
+    let l = lay(&doc("Date\t1 May", 400.0));
+    assert_text_ends(&l, 0, 10, 472.0, "a stop on the page, past the first column");
+    let l = lay(&doc("Date\t1 May", 600.0));
+    assert_text_ends(&l, 0, 10, 612.0, "a stop past the paper, first column");
+    // One paragraph over both columns: its second line is measured from the second one.
+    let text = format!("Date\t1 May{COLUMN_BREAK}Date\t2 May");
+    let l = lay(&doc(&text, 600.0));
+    assert_text_ends(&l, 0, 10, 612.0, "before the column break");
+    assert_text_ends(&l, 0, text.len(), 612.0, "after the column break");
+    // A decimal stop ends at the paper's edge in Word 2013 documents too.
+    let mut d = doc(&text, 600.0);
+    d.settings.compat_mode = 15;
+    let at = Pos::body(0, 0);
+    d.format_paragraphs(&at, &at, &|p| p.tabs.iter_mut().flatten().for_each(|t| t.align = wordcraft_doc::props::TabAlign::Decimal)).unwrap();
+    let l = lay(&d);
+    assert_text_ends(&l, 0, 10, 612.0, "Word 2013, decimal stop, first column");
+    assert_text_ends(&l, 0, text.len(), 612.0, "Word 2013, decimal stop, second column");
+    // The same paragraph, laid out in the first column, then pushed to the second.
+    let mut d = doc("Above\nDate\t1 May", 600.0);
+    let mut cache = LayoutCache::new();
+    let l = layout(&d, &mut cache, &LayoutOptions::default());
+    assert_text_ends(&l, 1, 10, 612.0, "first column");
+    d.insert_text(&Pos::body(0, 5), &COLUMN_BREAK.to_string(), &Default::default()).unwrap();
+    let l = layout(&d, &mut cache, &LayoutOptions::default());
+    assert!(l.caret(&Pos::body(1, 0)).unwrap().x > 300.0, "it moved to the second column");
+    assert_text_ends(&l, 1, 10, 612.0, "moved to the second column");
+}
+
+/// A right-to-left paragraph's tab stops are measured from the right, so its text runs towards
+/// the paper's left edge and the left margin is the room there (Word 2010 documents).
+#[test]
+fn far_tab_of_a_right_to_left_paragraph_ends_at_the_papers_left_edge() {
+    let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}\t\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+    // (left margin, right margin, stop, where the text ends); the text is 468 pt wide.
+    for (left, right, pos, want) in [(108.0, 36.0, 540.0, 36.0), (108.0, 36.0, 800.0, 0.0), (36.0, 108.0, 800.0, 0.0)] {
+        let mut d = far_tab_doc(text, pos);
+        (d.last_section.margin_left, d.last_section.margin_right) = (left, right);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.bidi = Some(true)).unwrap();
+        assert_text_ends(&lay(&d), 0, text.len(), want, &format!("margins {left} and {right}, stop at {pos}"));
+    }
+}
+
+/// With mirrored margins the room to the paper's right edge is the outside margin on odd pages
+/// and the inside margin with the gutter on even ones (Word 2010 documents), also for a paragraph
+/// that runs from one onto the other.
+#[test]
+fn far_right_tab_ends_at_the_paper_edge_on_mirrored_pages() {
+    use wordcraft_doc::para::PAGE_BREAK;
+    let text = format!("Date\t1 May{PAGE_BREAK}Date\t2 May{PAGE_BREAK}Date\t3 May");
+    let mut d = far_tab_doc(&text, 800.0);
+    d.settings.mirror_margins = true;
+    (d.last_section.margin_left, d.last_section.margin_right, d.last_section.gutter) = (90.0, 36.0, 18.0);
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 3);
+    for (page, end) in [10, 21, 32].into_iter().enumerate() {
+        assert_text_ends(&l, 0, end, 612.0, &format!("page {}", page + 1));
+    }
+    let mut d = far_tab_doc("First\nDate\t1 May", 800.0);
+    d.settings.mirror_margins = true;
+    (d.last_section.margin_left, d.last_section.margin_right) = (108.0, 36.0);
+    d.format_paragraphs(&Pos::body(1, 0), &Pos::body(1, 0), &|p| p.page_break_before = Some(true)).unwrap();
+    assert_text_ends(&lay(&d), 1, 10, 612.0, "a paragraph starting on an even page");
+}
+
+/// `text` in Word 2010's layout (compatibility mode 14), every paragraph with a right tab stop at
+/// `pos`, on a Letter page.
+fn far_tab_doc(text: &str, pos: f32) -> Document {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::from_text(text);
+    d.settings.compat_mode = 14;
+    let last = d.body.len() - 1;
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(last, 1), &|p| {
+        p.tabs = Some(vec![TabStop { pos, align: TabAlign::Right, leader: TabLeader::None }])
+    })
+    .unwrap();
+    d
+}
+
+/// The text of body paragraph `block` up to `off` ends at `want` across the page.
+#[track_caller]
+fn assert_text_ends(l: &DocLayout, block: usize, off: usize, want: f32, case: &str) {
+    let x = l.caret(&Pos::body(block, off)).unwrap().x;
+    assert!((x - want).abs() < 0.5, "{case}: the text ends at {x}, not {want}");
+}
+
 /// A bookmark before such a tab is not text: the tab does not wrap away from it, and the
 /// paragraph breaks as it does without the bookmark (no line holding only the bookmark).
 #[test]
