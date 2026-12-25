@@ -187,14 +187,40 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     if s.doc.styles.find(&name).is_some() {
         return Err(CmdError::Failed(format!("a style named `{name}` already exists")));
     }
+    let kind = match v.get("kind") {
+        None => StyleKind::Paragraph,
+        Some(value) => match value.as_str() {
+            Some("paragraph") => StyleKind::Paragraph,
+            Some("character") => StyleKind::Character,
+            _ => return Err(CmdError::Params("kind must be paragraph or character".into())),
+        },
+    };
     let id = s.doc.styles.new_id(&name);
-    let based = p::str(v, "basedOn").and_then(|b| s.doc.styles.find(b).map(|x| x.id.clone())).or(Some("Normal".into()));
+    let based_on = if kind == StyleKind::Character {
+        if v.get("para").is_some() || v.get("next").is_some() {
+            return Err(CmdError::Params("a character style cannot have paragraph formatting or a next style".into()));
+        }
+        let parent = match v.get("basedOn") {
+            Some(_) => {
+                let base = p::req_str(v, "basedOn")?;
+                let style = s.doc.styles.find(base).ok_or_else(|| CmdError::Params(format!("no style `{base}`")))?;
+                if style.kind != StyleKind::Character {
+                    return Err(CmdError::Params("a character style must be based on a character style".into()));
+                }
+                Some(style)
+            }
+            None => s.doc.styles.get("DefaultParagraphFont").filter(|st| st.kind == StyleKind::Character),
+        };
+        parent.map(|st| st.id.clone())
+    } else {
+        p::str(v, "basedOn").and_then(|b| s.doc.styles.find(b).map(|x| x.id.clone())).or(Some("Normal".into()))
+    };
     let mut st = Style {
         id: id.clone(),
         name,
-        kind: StyleKind::Paragraph,
-        based_on: based,
-        next: Some(id.clone()),
+        kind,
+        based_on,
+        next: (kind == StyleKind::Paragraph).then(|| id.clone()),
         quick: true,
         priority: Some(50),
         ..Default::default()
@@ -202,9 +228,12 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     if p::bool(v, "fromSelection").unwrap_or(true)
         && let Some(para) = s.doc.para_at(&s.sel.focus)
     {
-        st.para = para.props.clone();
-        st.para.style = None;
-        st.para.numbering = None;
+        if kind == StyleKind::Paragraph {
+            st.para = para.props.clone();
+            st.para.style = None;
+            st.para.numbering = None;
+            st.para = st.para.formatting();
+        }
         // A symbol's own font is the symbol's, not the style's.
         st.chr = para.props_at(s.sel.focus.off).clone().without_symbol();
         st.chr.style = None;
@@ -212,7 +241,6 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         st.chr.ins = None;
         st.chr.del = None;
         st.chr.fmt_change = None;
-        st.para = st.para.formatting();
     }
     Arc::make_mut(&mut s.doc.styles).upsert(st);
     apply_style(s, &json!({"style": id}))?;
