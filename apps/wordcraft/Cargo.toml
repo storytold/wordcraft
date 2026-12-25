@@ -84,4 +84,5 @@ arboard = { workspace = true }
 craft = { workspace = true, features = ["update"] }
 # The nightly Windows identity: an explicit AppUserModelID, so Nightly gets its own taskbar
 # button instead of sharing the stable app's (#16335's rule for the suite).
-winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }
+# The input hook also reads the user's hexadecimal Alt code setting.
+winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "user", "shell"] }

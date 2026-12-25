@@ -20,6 +20,8 @@ mod build_flavor;
 mod control_server;
 mod default_apps;
 mod gpu_memory;
+#[cfg(any(windows, test))]
+mod hex_numpad;
 mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
 mod native_menu;
@@ -302,6 +304,8 @@ impl eframe::ViewportHooks for ChildWindows {
     }
 
     fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(windows)]
+        hex_numpad::filter(_ctx, raw);
         if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
             self.drops.dropped(dropped_files(raw));
             raw.dropped_files.clear();
