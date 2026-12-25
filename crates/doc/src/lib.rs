@@ -71,7 +71,7 @@ pub use table::{Cell, Row, Table};
 
 mod review;
 
-pub use review::{AUTO_TEXT_GALLERY, BuildingBlock, Comment, QUICK_PARTS_GALLERY, Revision, RevisionKind};
+pub use review::{AUTO_TEXT_GALLERY, BuildingBlock, Comment, CompareHfFlags, QUICK_PARTS_GALLERY, Revision, RevisionKind};
 
 mod block;
 mod compare;
@@ -138,10 +138,6 @@ pub struct Document {
     /// by `==`).
     #[serde(skip)]
     media_index: MediaIndex,
-    /// Text-box part allocation failures from note/comment adoption carried into the matching
-    /// fragment paste so one cross-document paste logs once (#9918); never saved, ignored by `==`.
-    #[serde(skip)]
-    pub(crate) pending_box_alloc: document::PendingBoxAlloc,
     /// Markup kept from the file it was opened from, for writing back what isn't edited (see
     /// [`kept`]); never saved, ignored by `==`.
     #[serde(skip)]
@@ -153,6 +149,10 @@ pub struct Document {
     /// Cumulative fit-to-page typography reduction state; internal tracking outside user-visible custom properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_state: Option<shrink::FitState>,
+    /// The header/footer selection flags as they were before Compare changed them (#5837). Not a
+    /// user-visible property.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_hf: Option<CompareHfFlags>,
 }
 
 #[cfg(test)]

@@ -187,7 +187,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
         if a == b {
             return Err(CmdError::Params("select the content to save".into()));
         }
-        let frag = s.doc.copy_range(&a, &b);
+        let mut frag = s.doc.copy_range(&a, &b);
         if in_document {
             if name.trim().is_empty() {
                 return Err(CmdError::Params("a building block needs a name".into()));
@@ -204,6 +204,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
                 }),
             }
         } else {
+            frag.record_radio_origin(s.document_id());
             s.building_blocks.insert(name.to_string(), frag);
         }
     }
@@ -215,13 +216,17 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
     }
     if let Some(name) = p::str(v, "insert") {
         let frag = match s.building_blocks.get(name) {
-            Some(f) => f.clone(),
+            Some(f) => {
+                let mut frag = f.clone();
+                s.remap_pasted_radio_forms(&mut frag)?;
+                frag
+            }
             None => {
                 let e = document_entry(&s.doc, name, gallery).and_then(|i| s.doc.glossary.get(i));
                 let e = e.ok_or_else(|| CmdError::Params(format!("no Quick Part `{name}`")))?;
                 let blocks: Vec<_> = e.blocks.iter().map(|b| (**b).clone()).collect();
                 let media = s.doc.media_of_blocks(&blocks);
-                wordcraft_doc::edit::Fragment { blocks, parts: Default::default(), media }
+                wordcraft_doc::edit::Fragment::new(blocks, Default::default(), media)
             }
         };
         let at = delete_selection(s)?;
@@ -261,28 +266,41 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
     sel_result(s)
 }
 
+/// The most ranges `select.similar` returns; `runs` still counts every match.
+const MAX_SIMILAR_RANGES: usize = 500;
+
+/// Until separate selections are supported, select only the first match. Return the first
+/// [`MAX_SIMILAR_RANGES`] ranges so a caller can act on the matches without selecting the
+/// differently formatted text between; `truncated` says when more matches were left out.
 pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.ordered().0;
     let target = s.doc.para_at(&f).map(|p| p.props_of_char(f.off).clone()).unwrap_or_default();
-    let mut first: Option<Pos> = None;
-    let mut last: Option<Pos> = None;
-    let mut count = 0;
+    let mut ranges = Vec::new();
     for path in s.doc.para_paths(f.story) {
         let Some(p) = s.doc.para(f.story, &path) else { continue };
         for (r, c) in p.run_ranges() {
             if *c == target {
-                count += 1;
-                if first.is_none() {
-                    first = Some(Pos { story: f.story, path: path.clone(), off: r.start });
-                }
-                last = Some(Pos { story: f.story, path: path.clone(), off: r.end });
+                ranges.push(Selection {
+                    anchor: Pos { story: f.story, path: path.clone(), off: r.start },
+                    focus: Pos { story: f.story, path: path.clone(), off: r.end },
+                });
             }
         }
     }
-    if let (Some(a), Some(b)) = (first, last) {
-        s.sel = Selection { anchor: a, focus: b };
+    let runs = ranges.len();
+    if let Some(first) = ranges.first() {
+        s.sel = first.clone();
+        // The same corners can belong to an old column or table-cell selection.
+        s.column = None;
+        s.column_mode = false;
+        s.pending = None;
     }
-    Ok(json!({"runs": count}))
+    if runs > 1 {
+        s.status = format!("Selected the first of {runs} runs with similar formatting; the others are not selected.");
+    }
+    let truncated = runs > MAX_SIMILAR_RANGES;
+    ranges.truncate(MAX_SIMILAR_RANGES);
+    Ok(json!({"runs": runs, "ranges": ranges, "truncated": truncated}))
 }
 
 /// Tools › Customize Keyboard: read and change the custom keyboard shortcuts (the session's

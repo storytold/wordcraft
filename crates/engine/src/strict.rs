@@ -211,7 +211,7 @@ pub(crate) fn png_display() -> DisplayOptions {
     opts.display
 }
 
-/// The document's PDF output layout, shared by strict checks and font notices.
+/// The PDF output layout for a strict check or export.
 pub(crate) fn pdf_layout(doc: &Document, pdf: &wordcraft_pdf::PdfOptions) -> DocLayout {
     wordcraft_layout::layout(doc, &mut LayoutCache::new(), &pdf.layout_options())
 }
@@ -225,17 +225,21 @@ pub(crate) fn pdf_report(doc: &Document, opts: &ExportOptions) -> StrictReport {
 
 /// The PDF of `doc`; with `opts.strict`, only if nothing is missing, laid out once for the check
 /// and the export.
-pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions) -> Result<Vec<u8>, String> {
+pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions, inspect: impl FnOnce(&DocLayout)) -> Result<Vec<u8>, String> {
     let pdf = pdf_options(opts);
-    if !opts.strict {
-        return wordcraft_pdf::export(doc, &pdf).map_err(|e| e.to_string());
-    }
-    let lay = pdf_layout(doc, &pdf);
-    let report = strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf);
-    if !report.passed() {
-        return Err(report.refusal());
-    }
-    wordcraft_pdf::export_layout(doc, &lay, &pdf).map_err(|e| e.to_string())
+    let (bytes, lay) = if opts.strict {
+        let lay = pdf_layout(doc, &pdf);
+        let report = strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf);
+        if !report.passed() {
+            return Err(report.refusal());
+        }
+        let bytes = wordcraft_pdf::export_layout(doc, &lay, &pdf).map_err(|e| e.to_string())?;
+        (bytes, lay)
+    } else {
+        wordcraft_pdf::export_and_layout(doc, &pdf).map_err(|e| e.to_string())?
+    };
+    inspect(&lay);
+    Ok(bytes)
 }
 
 /// Is `path` a PDF or PNG output (the only outputs a strict export applies to)?
