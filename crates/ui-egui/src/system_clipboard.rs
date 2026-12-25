@@ -162,6 +162,26 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         return PasteFill::Continue;
     };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+    if !explicit
+        && !o.contains_key("privateClipboard")
+        && app.clipboard_fenced
+        && app.session.clipboard.is_some()
+        && app.ctx.as_ref().is_some_and(|ctx| app.synthetic_clipboard_fenced(ctx))
+    {
+        // A fenced Copy/Cut updated only WordCraft's internal clipboard (#10737); a synthetic
+        // Paste keeps reaching that fragment without pulling the user's system clipboard.
+        o.insert("privateClipboard".into(), Value::Bool(true));
+        o.insert("text".into(), Value::String(app.session.clipboard_text.clone()));
+        if id == "edit.pasteSpecial"
+            && let Some(png) = paste_picture::clipboard_png(app)
+        {
+            let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+            if data.len() <= MAX_PICTURE_BYTES {
+                o.insert("picture".into(), Value::String(data));
+            }
+        }
+        return PasteFill::Continue;
+    }
     let mut live_text = None;
     if let Some(raw_event_text) = raw_event_text {
         let read = clip.read_text().ok().flatten();
@@ -277,6 +297,7 @@ pub(crate) fn put_command_result(app: &mut WordApp, ctx: &egui::Context, r: &Val
     }
     if !app.user_origin {
         app.clipboard_published = false;
+        app.clipboard_fenced = true;
         return;
     }
     put_result(app, ctx, r);
@@ -298,8 +319,10 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     }
     if app.synthetic_clipboard_fenced(ctx) {
         app.clipboard_published = false;
+        app.clipboard_fenced = true;
         return;
     }
+    app.clipboard_fenced = false;
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
     let items: Vec<ClipItem> = match copied_image(app) {
@@ -1455,5 +1478,37 @@ mod tests {
         a.run("select.all", json!({})).unwrap();
         a.run("edit.copy", json!({})).unwrap();
         assert_eq!(copied_texts(&ctx), ["User copy"], "un-fenced copy emits copy_text again");
+        assert!(!a.clipboard_fenced, "un-fenced copy clears clipboard_fenced");
+    }
+
+    /// #10737: a fenced Copy keeps its internal fragment reachable from a synthetic Paste
+    /// (including when `pasteEventText` carries the untouched system clipboard), while a real
+    /// user Paste still reads the system clipboard instead of the fenced fragment.
+    #[test]
+    fn fenced_copy_is_reachable_from_synthetic_paste_only() {
+        let mut a = app_holding(&[Flavor::text("user-system-clipboard")]);
+        a.run("document.setText", json!({"text": "Secret"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+
+        a.synthetic_input = true;
+        a.run("edit.copy", json!({})).unwrap();
+        assert!(!a.clipboard_published);
+        assert!(a.clipboard_fenced);
+
+        let ctx = a.ctx.clone().unwrap();
+        assert_eq!(ClipboardHandle::of(&ctx).read_text().unwrap().as_deref(), Some("user-system-clipboard"));
+
+        // Synthetic Paste (even with pasteEventText from the system clipboard) pastes the fenced fragment.
+        a.run("document.setText", json!({"text": ""})).unwrap();
+        a.run("edit.paste", json!({"pasteEventText": "user-system-clipboard"})).unwrap();
+        assert_eq!(first_para(&a), "Secret", "synthetic paste must reach the fenced internal fragment");
+        assert!(bold_at(&a, 0), "synthetic paste must preserve the fenced fragment's formatting");
+
+        // A real user Paste still reads the untouched system clipboard.
+        a.synthetic_input = false;
+        a.run("document.setText", json!({"text": ""})).unwrap();
+        a.run("edit.paste", json!({})).unwrap();
+        assert_eq!(first_para(&a), "user-system-clipboard", "user paste must read the system clipboard");
     }
 }

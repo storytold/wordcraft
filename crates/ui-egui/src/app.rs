@@ -118,6 +118,7 @@ impl WordApp {
             search_cache: None,
             fonts_frames: 0,
             clipboard_published: false,
+            clipboard_fenced: false,
             primary_published: 0,
             printing: Default::default(),
             pending_print_properties: None,

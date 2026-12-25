@@ -452,6 +452,9 @@ pub struct WordApp {
     pub(crate) fonts_frames: u8,
     /// Only a successfully published copy may reuse this window's private fragment.
     pub clipboard_published: bool,
+    /// True when the latest Copy/Cut was fenced off the system clipboard, so a synthetic Paste
+    /// still reaches WordCraft's internal fragment while a user's Paste reads the system clipboard (#10737).
+    pub(crate) clipboard_fenced: bool,
     /// Successful writes to the primary selection so far, from any window (#6473): a failed
     /// write is retried only while no newer one has been published since.
     pub(crate) primary_published: u64,
