@@ -21,4 +21,5 @@ mod strict;
 mod styles;
 mod text_stories;
 mod text_tracked;
+mod validate_batch;
 mod wrote_on_stdout;
