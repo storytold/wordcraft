@@ -4004,11 +4004,13 @@ fn cr8303_cr4_ct_conflict_applies_consumption_exemption_per_type_in_both_orders(
     }
 }
 
-/// PR #8303 CR fix item 7 (MAJOR): `classify_doctype_entry` must use the reachability walk's
-/// rooted `customXml` targets (not `relationship_targets` over all loaded `.rels` bodies) for both
-/// `CustomXmlItem` and `CustomXmlItemRels` grading. A disconnected part's sidecar must not promote
-/// a generic XML item or its sidecar to measured `Error`, while a reached owner's edge still
-/// selects the measured cell (`Error / ByConstruction`).
+/// PR #8303 CR fix item 7 (MAJOR) + #8244 establishment reconciliation: `classify_doctype_entry`
+/// must require a reached, established selecting relationships source for both `CustomXmlItem`
+/// and `CustomXmlItemRels` grading. A disconnected part's sidecar and a reached-but-missing
+/// (dangling) owner's sidecar must not promote a generic XML item or its sidecar to measured
+/// `Error` under complete discovery, while a present reached owner's edge still selects the
+/// measured cell (`Error / ByConstruction`) and incomplete discovery preserves #8244's
+/// conservative owner-existence fallback without admitting unreached sidecars.
 #[test]
 fn cr8303_cr7_doctype_custom_xml_requires_reached_owner_edge() {
     let ct = common::content_types_xml(&[], &[("/word/orphan.xml", common::CT_HEADER), ("/customXml/item1.xml", "application/xml")]);
@@ -4043,17 +4045,17 @@ fn cr8303_cr7_doctype_custom_xml_requires_reached_owner_edge() {
         );
     }
 
-    // 2. Control: reached owner (`word/document.xml` links `word/orphan.xml`) -> Error for both item and sidecar.
+    // 2. Control: reached present owner (`word/document.xml` links present `word/orphan.xml`) -> Error for both item and sidecar.
     let reached_doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="orphan.xml"/>"#));
     let reached = validate_bytes(&stored_zip(&[
-        ("[Content_Types].xml".to_string(), ct),
+        ("[Content_Types].xml".to_string(), ct.clone()),
         ("_rels/.rels".to_string(), common::package_rels_xml()),
         ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
-        ("word/_rels/document.xml.rels".to_string(), reached_doc_rels),
+        ("word/_rels/document.xml.rels".to_string(), reached_doc_rels.clone()),
         ("word/orphan.xml".to_string(), orphan_hdr),
-        ("word/_rels/orphan.xml.rels".to_string(), orphan_rels),
-        ("customXml/item1.xml".to_string(), item),
-        ("customXml/_rels/item1.xml.rels".to_string(), item_sidecar),
+        ("word/_rels/orphan.xml.rels".to_string(), orphan_rels.clone()),
+        ("customXml/item1.xml".to_string(), item.clone()),
+        ("customXml/_rels/item1.xml.rels".to_string(), item_sidecar.clone()),
     ]));
     for part in ["customXml/item1.xml", "customXml/_rels/item1.xml.rels"] {
         let f = reached
@@ -4067,4 +4069,92 @@ fn cr8303_cr7_doctype_custom_xml_requires_reached_owner_edge() {
             "reached owner customXml edge must grade {part} as measured Error: {f:?}"
         );
     }
+
+    // 3. Dangling owner (`word/document.xml` links missing `word/header.xml`, whose orphaned
+    //    `word/_rels/header.xml.rels` selects `customXml/item1.xml`): under complete discovery,
+    //    the missing owner cannot establish its sidecar, so both item and sidecar stay Warning
+    //    (while `REL-DANGLING` reports the missing header).
+    let dangling_ct = common::content_types_xml(&[], &[("/customXml/item1.xml", "application/xml")]);
+    let dangling_doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header.xml"/>"#));
+    let dangling_zip = stored_zip(&[
+        ("[Content_Types].xml".to_string(), dangling_ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), dangling_doc_rels),
+        ("word/_rels/header.xml.rels".to_string(), orphan_rels.clone()),
+        ("customXml/item1.xml".to_string(), item.clone()),
+        ("customXml/_rels/item1.xml.rels".to_string(), item_sidecar.clone()),
+    ]);
+    let dangling = validate_bytes(&dangling_zip);
+    assert!(
+        dangling.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.message.contains("word/header.xml")),
+        "dangling header must still report REL-DANGLING: {dangling:?}"
+    );
+    for part in ["customXml/item1.xml", "customXml/_rels/item1.xml.rels"] {
+        let f = dangling
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("dangling: expected XML-DOCTYPE on {part}: {dangling:?}"));
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "dangling owner sidecar must not promote {part} to Error: {f:?}"
+        );
+        assert!(!f.message.contains("see corpus/EVIDENCE.md"), "dangling owner finding must route through XML_DOCTYPE_UNMEASURED: {f:?}");
+    }
+
+    // 4. Incomplete-discovery control: when entry truncation (past `ENTRY_LIMIT`) hides whether
+    //    `word/orphan.xml` exists beyond the cap, the reached `word/_rels/orphan.xml.rels` keeps
+    //    the measured Error grade for `customXml/item1.xml` (#8244 incomplete-discovery policy),
+    //    while an unreached disconnected sidecar still stays Warning under the same entry cap.
+    let trunc_ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/orphan.xml", common::CT_HEADER), ("/customXml/item1.xml", "application/xml")],
+    );
+    let mut trunc_dangling_entries = vec![
+        ("[Content_Types].xml".to_string(), trunc_ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), reached_doc_rels),
+        ("word/_rels/orphan.xml.rels".to_string(), orphan_rels.clone()),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ];
+    let pad = ENTRY_LIMIT - trunc_dangling_entries.len();
+    push_bin_fillers(&mut trunc_dangling_entries, pad);
+    trunc_dangling_entries.push(("word/orphan.xml".to_string(), format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes()));
+    let truncated_dangling = validate_bytes(&stored_zip(&trunc_dangling_entries));
+    let f_td = truncated_dangling
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("truncated_dangling: expected XML-DOCTYPE on customXml/item1.xml: {truncated_dangling:?}"));
+    assert_eq!(
+        (f_td.severity, f_td.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "reached owner past entry cap must retain measured Error under incomplete discovery: {f_td:?}"
+    );
+
+    let mut trunc_disc_entries = vec![
+        ("[Content_Types].xml".to_string(), trunc_ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("word/_rels/orphan.xml.rels".to_string(), orphan_rels),
+        ("customXml/item1.xml".to_string(), item),
+    ];
+    let pad = ENTRY_LIMIT - trunc_disc_entries.len();
+    push_bin_fillers(&mut trunc_disc_entries, pad);
+    trunc_disc_entries.push(("word/orphan.xml".to_string(), format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes()));
+    let truncated_disconnected = validate_bytes(&stored_zip(&trunc_disc_entries));
+    let f_tdisc = truncated_disconnected
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("truncated_disconnected: expected XML-DOCTYPE on customXml/item1.xml: {truncated_disconnected:?}"));
+    assert_eq!(
+        (f_tdisc.severity, f_tdisc.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "disconnected sidecar must stay Warning even under entry truncation: {f_tdisc:?}"
+    );
 }

@@ -305,6 +305,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     acc.ran("XML-DOCTYPE");
     let mut roles = None;
     let mut alt_chunk_targets = None;
+    let mut custom_xml_targets = None;
     let mut incomplete = None;
     for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
@@ -315,7 +316,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             None => None,
         };
         if let Some(form) = declared {
-            let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets);
+            let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
             match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
                 Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
@@ -470,11 +471,12 @@ fn classify_doctype_entry(
     form: scan::DoctypeForm,
     roles: &mut Option<HashMap<String, scan::PartRole>>,
     alt_chunk_targets: &mut Option<HashSet<String>>,
+    custom_xml_targets: &mut Option<HashSet<String>>,
 ) -> Option<DoctypeRole> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*2,field.reachable_custom_xml*2,type.HashMap*1,type.HashSet*1";
-        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, reached customXml targets, or uniquely resolved relationships owners";
+        collections: "field.content_types*2,type.HashMap*1,type.HashSet*2";
+        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, reached established customXml targets, or uniquely resolved relationships owners";
         loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
         fallback: "unclassified parts, Other declaration forms, and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
@@ -528,7 +530,7 @@ fn classify_doctype_entry(
         if content_type == Some(package::CHART_CONTENT_TYPE) {
             return Some(DoctypeRole::ChartRels);
         }
-        if pkg.reachable_custom_xml.contains(owner) {
+        if custom_xml_targets.get_or_insert_with(|| established_custom_xml_targets(pkg)).contains(owner) {
             return Some(DoctypeRole::CustomXmlItemRels);
         }
         match content_type {
@@ -565,7 +567,7 @@ fn classify_doctype_entry(
             return Some(role);
         }
     }
-    if pkg.reachable_custom_xml.contains(lower.as_str()) {
+    if custom_xml_targets.get_or_insert_with(|| established_custom_xml_targets(pkg)).contains(lower.as_str()) {
         return Some(DoctypeRole::CustomXmlItem);
     }
     if let Some(role) = ct_role {
@@ -5478,6 +5480,52 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
     let mut reader = decoder.read_info().map_err(map_error)?;
     while reader.next_row().map_err(map_error)?.is_some() {}
     Ok(())
+}
+
+/// Collect lowercased internal `customXml` targets selected by reached, established
+/// relationships sources. Walks from `_rels/.rels` so unreached sources never confer a
+/// custom-XML role (preserving the rooted-edge requirement), and expands a part's sidecar
+/// `.rels` only when its owner exists in `pkg.entry_names` or discovery is incomplete
+/// (preserving #8244's owner-existence check and incomplete-discovery policy), without
+/// altering generic `pkg.reachable` for unrelated rules.
+fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entry_names*1,field.rels*3,type.HashMap*2,type.HashSet*2,type.Vec*2";
+        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent";
+        package_loss: "independent";
+    }
+
+    let incomplete = discovery_incomplete(pkg);
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, rp) in pkg.rels.iter().enumerate() {
+        by_name.entry(rp.name.to_ascii_lowercase()).or_default().push(i);
+    }
+    let mut set = HashSet::new();
+    let mut pending: Vec<usize> = by_name.remove("_rels/.rels").unwrap_or_default();
+    while let Some(index) = pending.pop() {
+        let rp = &pkg.rels[index];
+        for r in &rp.rels {
+            if !r.is_effective_external()
+                && let Some(t) = &r.target_abs
+            {
+                let key = t.trim_start_matches('/').to_ascii_lowercase();
+                if r.role.kind() == Some("customXml") {
+                    set.insert(key.clone());
+                }
+                let next_rels = package::rels_part_name(t).to_ascii_lowercase();
+                if (incomplete || pkg.entry_names.contains(&key))
+                    && rels_owner_name(&next_rels).is_some_and(|owner| next_rels.eq_ignore_ascii_case(&package::rels_part_name(&owner)))
+                    && let Some(indices) = by_name.remove(&next_rels)
+                {
+                    pending.extend(indices);
+                }
+            }
+        }
+    }
+    set
 }
 
 /// Collect lowercased internal target paths for an official relationship kind from established

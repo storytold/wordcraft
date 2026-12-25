@@ -1252,8 +1252,11 @@ mod tests {
         let pkg = package::load(&bytes, &mut acc).unwrap();
         let mut roles = None;
         let mut alt_chunk = None;
-        let main_role = classify_doctype_entry(&pkg, "word/document.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk);
-        let layout_role = classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk);
+        let mut custom_xml = None;
+        let main_role =
+            classify_doctype_entry(&pkg, "word/document.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
+        let layout_role =
+            classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
         assert!(main_role == Some(DoctypeRole::MainDocument));
         assert!(layout_role == Some(DoctypeRole::DiagramLayout));
 
