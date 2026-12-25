@@ -2,9 +2,10 @@
 //! abstention surface, structural boundaries, `xsi:type` handling, and anchored calibration fixtures.
 
 use crate::common::{CT_COMMENTS, CT_CORE_PROPS, Doc, REL_CORE_PROPS, rels_xml, sha256_hex};
+use crate::validate_bytes;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
-use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes};
+use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 

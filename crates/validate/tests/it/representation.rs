@@ -1,7 +1,8 @@
 //! Numeric identity regressions for the representation lane.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use crate::common::{CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_NUMBERING, CT_STYLES, Doc, NS};
-use wordcraft_validate::{Report, validate_bytes};
+use crate::validate_bytes;
+use wordcraft_validate::Report;
 
 fn rel(kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)

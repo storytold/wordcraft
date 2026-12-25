@@ -11,7 +11,7 @@
 //! still do not run.
 
 use crate::common::{Doc, NS};
-use wordcraft_validate::validate_bytes;
+use crate::validate_bytes;
 
 const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 

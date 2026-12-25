@@ -4,7 +4,8 @@
 use crate::common::{
     CT_COMMENTS, CT_CORE_PROPS, CT_CUSTOM_PROPS, CT_GLOSSARY, CT_HEADER, Doc, NS, REL_CORE_PROPS, document_xml, package_rels_xml, rels_xml,
 };
-use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
+use crate::validate_bytes;
+use wordcraft_validate::{Evidence, Report, Severity, Verdict};
 
 fn rel(kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
