@@ -8,14 +8,17 @@
 //!   validated-slot invariance.
 //! - Measured opening cells return `TimestampOutcome::Open` (no finding).
 //! - Everything outside the measured predicates returns `TimestampOutcome::Unprobed` (abstains;
-//!   no finding). There is no catch-all lexical fallback and no library RFC 3339 / chrono
-//!   delegation deciding verdicts.
+//!   no finding). There is no catch-all lexical fallback and no library RFC 3339 / chrono string
+//!   parsing deciding verdicts (`chrono::NaiveDate` constructors are used only for calendar-date
+//!   validity predicates on already byte-matched numeric fields).
 //! - Classification sees XML-normalized character data — the capture path has already applied
 //!   XML 1.0 line-end normalization (physical CRLF/CR become LF; character references such as
 //!   `&#13;` stay distinct) — and the classifier applies no application-level trimming or further
 //!   normalization.
 //! - `dcterms:modified` and `dcterms:created` use separate tables scoped strictly to each
 //!   carrier's own measured branches and refusal shapes.
+
+use chrono::{NaiveDate, Weekday};
 
 use crate::scan::CoreTimestampKind;
 
@@ -307,7 +310,7 @@ fn match_modified_invalid_calendar_or_clock(raw: &str) -> Option<TimestampOutcom
 
 /// Enumerated invalid calendar dates on canonical `YYYY-MM-DDTHH:MM:SSZ` `[T, B, G01-14]`.
 fn is_measured_bad_calendar_ymd(y: u16, m: u8, d: u8) -> bool {
-    if y == 0 && (1..=12).contains(&m) && (1..=days_in_month(2026, m)).contains(&d) {
+    if y == 0 && is_valid_ymd(2026, m, d) {
         return true;
     }
     if (1..=9999).contains(&y) && (m == 0 || m == 13) && (1..=31).contains(&d) {
@@ -321,7 +324,7 @@ fn is_measured_bad_calendar_ymd(y: u16, m: u8, d: u8) -> bool {
 
 /// Nonexistent month-day combinations measured on both datetime and date-only (`[T, B, B3, G01-03, G12-18]`).
 fn is_measured_bad_month_day(y: u16, m: u8, d: u8) -> bool {
-    (1..=9999).contains(&y) && ((m == 2 && d == 29 && !is_leap_year(y)) || (m == 2 && d == 30) || (m == 4 && d == 31))
+    (1..=9999).contains(&y) && ((m == 2 && d == 29 && !is_valid_ymd(y, 2, 29)) || (m == 2 && d == 30) || (m == 4 && d == 31))
 }
 
 /// Enumerated invalid clock triples on canonical `YYYY-MM-DDTHH:MM:SSZ` `[T, B]`.
@@ -496,18 +499,9 @@ fn is_us_week_ordinal_or_epoch(raw: &str) -> bool {
             .is_some_and(|((m, d), y)| is_valid_ymd(y, m, d));
     }
     if b.len() == 10 && b[4] == b'-' && b[5] == b'W' && b[8] == b'-' {
-        return read_digits_u16(&b[0..4])
-            .filter(|y| (1..=9999).contains(y))
-            .zip(read_two_digits(&b[6..8]))
-            .is_some_and(|(y, w)| (1..=iso_weeks_in_year(y)).contains(&w))
-            && matches!(b[9], b'1'..=b'7');
+        return read_digits_u16(&b[0..4]).zip(read_two_digits(&b[6..8])).is_some_and(|(y, w)| is_valid_iso_week_date(y, w, b[9]));
     }
-    b.len() == 8
-        && b[4] == b'-'
-        && read_digits_u16(&b[0..4])
-            .filter(|y| (1..=9999).contains(y))
-            .zip(read_digits_u16(&b[5..8]))
-            .is_some_and(|(y, d)| (1..=days_in_year(y)).contains(&d))
+    b.len() == 8 && b[4] == b'-' && read_digits_u16(&b[0..4]).zip(read_digits_u16(&b[5..8])).is_some_and(|(y, d)| is_valid_ordinal_date(y, d))
 }
 
 fn is_wrong_year_width_utc(raw: &str) -> bool {
@@ -669,7 +663,7 @@ fn is_created_space_sep_utc(raw: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Pure ASCII carrier-slot helpers (byte-indexed; no chrono, no panics)
+// Pure ASCII carrier-slot helpers (byte-indexed; calendar predicates via chrono::NaiveDate, no panics)
 // ---------------------------------------------------------------------------
 
 fn is_canonical_utc(s: &str) -> bool {
@@ -716,45 +710,29 @@ fn is_valid_year(b: &[u8]) -> bool {
 }
 
 fn is_valid_ymd(y: u16, m: u8, d: u8) -> bool {
-    (1..=9999).contains(&y) && (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d)
+    (1..=9999).contains(&y) && NaiveDate::from_ymd_opt(i32::from(y), u32::from(m), u32::from(d)).is_some()
+}
+
+fn is_valid_ordinal_date(y: u16, ordinal: u16) -> bool {
+    (1..=9999).contains(&y) && NaiveDate::from_yo_opt(i32::from(y), u32::from(ordinal)).is_some()
+}
+
+fn is_valid_iso_week_date(y: u16, week: u8, day_byte: u8) -> bool {
+    let weekday = match day_byte {
+        b'1' => Weekday::Mon,
+        b'2' => Weekday::Tue,
+        b'3' => Weekday::Wed,
+        b'4' => Weekday::Thu,
+        b'5' => Weekday::Fri,
+        b'6' => Weekday::Sat,
+        b'7' => Weekday::Sun,
+        _ => return false,
+    };
+    (1..=9999).contains(&y) && NaiveDate::from_isoywd_opt(i32::from(y), u32::from(week), weekday).is_some()
 }
 
 fn is_valid_hms(hh: u8, mm: u8, ss: u8) -> bool {
     hh <= 23 && mm <= 59 && ss <= 59
-}
-
-fn is_leap_year(y: u16) -> bool {
-    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
-}
-
-fn days_in_year(y: u16) -> u16 {
-    if is_leap_year(y) { 366 } else { 365 }
-}
-
-/// Proleptic Gregorian weekday of December 31 in year `y` (`0` = Sunday .. `6` = Saturday).
-fn dec31_weekday(y: u16) -> u16 {
-    (y + y / 4 - y / 100 + y / 400) % 7
-}
-
-/// Number of ISO 8601 weeks (`52` or `53`) in Gregorian year `y` (`1..=9999`).
-/// A year has 53 ISO weeks iff Dec 31 is Thursday (`p(y) == 4`) or Jan 1 is Thursday (`p(y - 1) == 3`).
-fn iso_weeks_in_year(y: u16) -> u8 {
-    if dec31_weekday(y) == 4 || dec31_weekday(y - 1) == 3 { 53 } else { 52 }
-}
-
-fn days_in_month(y: u16, m: u8) -> u8 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(y) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
 }
 
 /// Decode an exact 6-byte colon offset `±HH:MM` (2 ASCII digits each) into `(sign, hh, mm, total_minutes)`.
@@ -1039,5 +1017,28 @@ mod tests {
             assert!(!is_wrong_year_width_utc(s), "is_wrong_year_width_utc {s:?}");
             assert!(!is_basic_or_no_colons_utc(s), "is_basic_or_no_colons_utc {s:?}");
         }
+    }
+
+    #[test]
+    fn chrono_calendar_predicates_match_year_bounds_and_iso_week_rules() {
+        // Year 0000 is valid in proleptic Gregorian chrono::NaiveDate but must remain outside 1..=9999.
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0000-01-01T00:00:00Z") == TimestampOutcome::Refuse(RefuseReason::Calendar));
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0000-02-29T00:00:00Z") == TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0000-01-01") == TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0000-001") == TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0000-W01-1") == TimestampOutcome::Unprobed);
+
+        // Endpoint years 0001 and 9999 stay valid for YMD, ordinal, and ISO week predicates.
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0001-01-01T00:00:00Z") == TimestampOutcome::Open);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "9999-12-31T23:59:59Z") == TimestampOutcome::Open);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0001-365") == TimestampOutcome::Refuse(RefuseReason::Lexical));
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0001-366") == TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0001-W52-7") == TimestampOutcome::Refuse(RefuseReason::Lexical));
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0001-W53-1") == TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "0004-W53-7") == TimestampOutcome::Refuse(RefuseReason::Lexical));
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "9999-W52-7") == TimestampOutcome::Refuse(RefuseReason::Lexical));
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "9999-W53-1") == TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "2026-W53-0") == TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "2026-W53-8") == TimestampOutcome::Unprobed);
     }
 }

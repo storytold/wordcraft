@@ -9,6 +9,7 @@ description = "Structural integrity validation for WordCraft OOXML (.docx) packa
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 zip = { workspace = true }
 quick-xml = { workspace = true }
 serde = { workspace = true }

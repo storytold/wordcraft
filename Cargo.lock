@@ -9230,6 +9230,7 @@ name = "wordcraft-validate"
 version = "0.22.0"
 dependencies = [
  "cfb",
+ "chrono",
  "craft-cfb",
  "craft-image-codecs",
  "craft-tiff",
