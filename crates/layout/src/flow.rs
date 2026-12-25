@@ -6,7 +6,7 @@ use super::floats::{
     drawing_wrap, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
-use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
+use super::page::{FrameColumn, FrameRun, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
@@ -111,7 +111,9 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
 /// A body frame anchored to the page, placed at its page position. One with no vertical offset or
 /// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
 /// paragraph is, in the text flow, as Word lays it out (#10287). There it still takes the place
-/// across its frame gives it ([`flow_frame_column`]).
+/// across its frame gives it ([`flow_frame_column`]). A paragraph right after one with the same
+/// frame properties goes in that one's frame, below its text: adjacent paragraphs with identical
+/// frame properties are one frame (ECMA-376 Part 1, §17.3.1.11 `framePr`).
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) -> bool {
     // Read view's pages are reflowed columns as wide as the window, where a position on the
     // printed page means nothing: the frame stays in the text flow there, as in the continuous
@@ -124,6 +126,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         return false;
     }
     let float = frame_float(&fr);
+    let run = pb.frame_run.take().filter(|r| r.block + 1 == block && r.page == pb.pages.len() && r.frame == fr);
     if fr.y.abs() < 0.01 && float.v_align.is_none() {
         let Some(column) = flow_frame_column(ctx, pb, &fr, &float) else { return false };
         pb.frame_column = Some(column);
@@ -131,7 +134,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.frame_column = None;
         return true;
     }
-    let initial_width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
+    let initial_width = run.as_ref().map_or_else(|| fr.w.unwrap_or_else(|| pb.col_w()), |r| r.w).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
@@ -139,25 +142,63 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let eq_start = ctx.eq_count;
     let mut pl = ctx.para_labelled(p, initial_width, None, &[], 0.0, label.clone());
     // With no explicit width, fit the text before positioning an aligned frame on the page.
-    let width = fr.w.map_or_else(|| natural_width(&pl).clamp(1.0, 1584.0), |_| initial_width);
+    // The frame is as wide as the widest of the paragraphs that share it.
+    let width = if run.is_some() || fr.w.is_some() {
+        initial_width
+    } else {
+        natural_width(&pl).max(frame_run_ahead(ctx, block, &fr, initial_width, PrevGap::of(&pl.rp, label.is_some()), None).0).clamp(1.0, 1584.0)
+    };
     if (width - initial_width).abs() > 0.01 {
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &[], 0.0, label.clone()));
     }
-    let mut rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
+    // A frame placed from its height is placed from that of all its paragraphs.
+    let below = if run.is_none() && float.v_align.is_some() {
+        let end = PrevGap::of(&pl.rp, label.is_some());
+        let plain = frame_run_ahead(ctx, block, &fr, width, end.clone(), None).1;
+        // Again with each one's text around its own floating objects, from about where it goes.
+        let at = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height + plain), &float);
+        let floats = frame_float_areas(ctx, p, page, at, width);
+        let mut text = pl.height;
+        if !floats.is_empty() {
+            let excl = rel_exclusions(&floats, at.x, at.y, 0.0);
+            text = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone())).height;
+        }
+        frame_run_ahead(ctx, block, &fr, width, end, Some((page, at.x, at.y + text, floats))).1
+    } else {
+        0.0
+    };
+    // In the frame of the paragraph before: at its left edge, below its text and the space
+    // between the two, which stays put whatever this one's height.
+    let continued = run.as_ref().map(|r| {
+        let (after, before) = settle_gap(&r.end, pl.rp.space_before, &pl.rp, label.is_some(), ctx.doc.settings.sum_paragraph_spacing);
+        (r.x, r.bottom + after + before)
+    });
+    let place = |pb: &PageBuilder, text: f32| match continued {
+        Some((x, y)) => Rect { x, y, w: width, h: text },
+        None => float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(text + below), &float),
+    };
+    let mut rect = place(pb, pl.height);
     let plain_top = pl.lines.first().map_or(0.0, |l| l.top);
     // Its floating objects, placed from the frame: its own text goes around them as their
     // wrapping says, as the body text after it does.
     // A frame placed from its height (aligned to the bottom or the middle) moves when its text
     // does, and its floats with it: laid out again until it stays put (a few times at most).
+    // Those of the paragraphs above it in the frame may reach down beside it too.
+    let above = run.as_ref().map_or_else(Vec::new, |r| r.floats.clone());
+    let around = |own: &[WrapArea], rect: Rect| {
+        let mut excl = rel_exclusions(&above, rect.x, rect.y, 0.0);
+        excl.extend(rel_exclusions(own, rect.x, rect.y, 0.0));
+        excl
+    };
     let mut own = frame_float_areas(ctx, p, page, rect, width);
-    let mut settled = own.is_empty();
+    let mut settled = own.is_empty() && around(&own, rect).is_empty();
     for _ in 0..MAX_FRAME_RELAYOUTS {
         if settled {
             break;
         }
-        let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
+        let excl = around(&own, rect);
         pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone()));
-        let moved = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
+        let moved = place(pb, pl.height);
         settled = (moved.y - rect.y).abs() < 0.01 && (moved.x - rect.x).abs() < 0.01;
         rect = moved;
         own = frame_float_areas(ctx, p, page, rect, width);
@@ -166,9 +207,9 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // ended up, and its text goes around the floats there. It is as tall as that text is, so the
     // body text after it keeps clear of all its lines.
     if !settled {
-        let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
-        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label));
-        rect.h = height(pl.height);
+        let excl = around(&own, rect);
+        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone()));
+        rect.h = height(pl.height + below);
     }
     // A float above the first line (wrapped top and bottom) moves the text down in the frame, as
     // the flow's lead does: the lines start that much further below the frame's top.
@@ -201,20 +242,96 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // As the flow adds a piece: behind the text at the front, the rest after it, its floating
     // objects raised over the text of the page laid out later.
     let mut items = Vec::new();
-    push_para(&mut items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), origin, width, Edges::own(&pl, 0, pl.lines.len()));
+    let bottom = push_para(&mut items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), origin, width, Edges::own(&pl, 0, pl.lines.len()));
     let raised = items.len()..items.len() + front.len();
     items.extend(front);
     add_items(pb, behind, items, raised);
     // The body text after the frame wraps around it as its wrap mode says, and around its
-    // floating objects as theirs say.
-    if let Some(area) = wrap_area(rect, &float, None) {
+    // floating objects as theirs say. An exactly sized frame takes its height whatever its
+    // paragraphs hold: the first one's area is all of it.
+    let exact_rest = run.is_some() && fr.h_exact && fr.h.is_some();
+    // The space between two of its paragraphs is the frame's too.
+    let top = run.as_ref().map_or(rect.y, |r| r.bottom.min(rect.y));
+    if !exact_rest && let Some(area) = wrap_area(Rect { y: top, h: rect.bottom() - top, ..rect }, &float, None) {
         pb.framed.push(area.0);
         pb.excl.push(area);
     }
+    pb.frame_run = Some(FrameRun {
+        frame: fr,
+        block,
+        page: pb.pages.len(),
+        x: rect.x,
+        w: width,
+        bottom,
+        end: PrevGap::of(&pl.rp, label.is_some()),
+        floats: above.into_iter().chain(own.iter().cloned()).collect(),
+    });
     // They obstruct the page's top as the frame does: a page they reach into is not fresh.
     pb.framed.extend(own.iter().map(|a| a.0));
     pb.excl.extend(own);
     true
+}
+
+/// Whether body block `block` is the last on its page because the section it closes is followed by
+/// one that starts a page.
+fn page_ends_at(doc: &Document, block: usize) -> bool {
+    let closes = |b: &wordcraft_doc::Block| b.as_para().and_then(|p| p.section.as_ref()).map(|s| s.start);
+    doc.body.get(block).is_some_and(|b| closes(b).is_some())
+        && doc.body.iter().skip(block + 1).find_map(|b| closes(b)).unwrap_or(doc.last_section.start)
+            != wordcraft_doc::section::SectionStart::Continuous
+}
+
+/// The paragraphs after `block` that go in its frame `fr` too (up to a section that starts a
+/// page), at `width`: the widest one's natural width, and the height they add below the first
+/// paragraph, which ended as `end`, the space between them included. With `at` (the page, the left
+/// edge and bottom of the first one there, and the wrap areas of its floating objects) their text
+/// goes around the frame's floating objects.
+/// Counts no labels or equations.
+fn frame_run_ahead(
+    ctx: &mut Ctx,
+    block: usize,
+    fr: &TextFrame,
+    width: f32,
+    mut end: PrevGap,
+    mut at: Option<(PageFrame, f32, f32, Vec<WrapArea>)>,
+) -> (f32, f32) {
+    let doc = ctx.doc;
+    let mut counters = ctx.counters.clone();
+    let (mut widest, mut height) = (0.0f32, 0.0);
+    if page_ends_at(doc, block) {
+        return (widest, height);
+    }
+    again(ctx, ctx.eq_count, |ctx| {
+        for (i, q) in doc.body.iter().enumerate().skip(block + 1).map_while(|(i, b)| Some((i, b.as_para()?))) {
+            if doc.styles.resolve_para_in(&q.props, None).frame.as_ref() != Some(fr) {
+                break;
+            }
+            let label = q
+                .props
+                .numbering
+                .or_else(|| doc.styles.resolve_para(&q.props).numbering)
+                .filter(|n| n.num != 0)
+                .and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
+            let listed = label.is_some();
+            let mut pl = ctx.para_labelled(q, width, None, &[], 0.0, label.clone());
+            let (after, before) = settle_gap(&end, pl.rp.space_before, &pl.rp, listed, doc.settings.sum_paragraph_spacing);
+            if let Some((page, x, y, floats)) = &mut at {
+                let rect = Rect { x: *x, y: *y + height + after + before, w: width, h: pl.height };
+                floats.extend(frame_float_areas(ctx, q, *page, rect, width));
+                let excl = rel_exclusions(floats, rect.x, rect.y, 0.0);
+                if !excl.is_empty() {
+                    pl = ctx.para_labelled(q, width, None, &excl, 0.0, label);
+                }
+            }
+            widest = widest.max(natural_width(&pl));
+            height += after + before + pl.height;
+            end = PrevGap::of(&pl.rp, listed);
+            if page_ends_at(doc, i) {
+                break;
+            }
+        }
+    });
+    (widest, height)
 }
 
 /// Whether the view lays the body out as one page as wide as the window (`PageBuilder::web`).
@@ -1500,7 +1617,7 @@ fn mirror_shift(rp: &wordcraft_doc::resolve::ResolvedPara, number: u32, web: boo
 /// Whether a paragraph (resolved as `rp`, `labelled` when it gets a list label) takes away the
 /// space after of the paragraph above it (`above`, as in `PageBuilder::prev`): same-style
 /// contextual spacing the one above asks for, or automatic spacing between two list items. The
-/// tests `Flow::merge_gap` makes.
+/// tests [`settle_gap`] makes.
 fn drops_space_after(above: &(String, bool, f32, bool, bool), rp: &wordcraft_doc::resolve::ResolvedPara, labelled: bool) -> bool {
     let (style, ctxl, _, after_auto, listed) = above;
     (*style == rp.style && *ctxl) || (*listed && labelled && *after_auto)
@@ -1546,7 +1663,8 @@ fn ends_in_break_mark(p: &Paragraph, pl: &ParaLayout) -> bool {
 
 /// A paragraph's spacing state carried into the gap before the next paragraph (same fields as
 /// `PageBuilder::prev`).
-struct PrevGap {
+#[derive(Clone, Debug)]
+pub(crate) struct PrevGap {
     style: String,
     contextual: bool,
     after: f32,
