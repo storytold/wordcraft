@@ -202,3 +202,34 @@ fn legacy_footer_page_or_margin_object_set_above_the_text_takes_room() {
         assert!(body_bottom(&l) < body_bottom(&plain) - 0.5, "{what}: body ends at {}", body_bottom(&l));
     }
 }
+
+#[test]
+fn page_anchored_footer_table_does_not_advance_body_list_counters() {
+    use crate::Arc;
+    use wordcraft_doc::props::{NumRef, TableFloat};
+    use wordcraft_doc::{Block, ListKind, Table};
+
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nSecond");
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    for i in 0..2 {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+    }
+    let mut p = Paragraph::with_text("Footer item", Default::default());
+    p.props.numbering = Some(NumRef { num, level: 0 });
+    let mut t = Table::new(1, 1, 200.0);
+    t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 760.0, ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![para_block(p)];
+    let id = d.add_part(PartKind::Footer, vec![Arc::new(Block::Table(t))]);
+    d.last_section.footers.default = Some(id);
+    let l = lay(&d);
+    let labels: Vec<&str> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { story: StoryRef::Body, para, l0: 0, .. } => para.label.as_ref().map(|label| label.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["1.", "2."]);
+}
