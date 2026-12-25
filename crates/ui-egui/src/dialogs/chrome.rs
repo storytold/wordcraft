@@ -187,9 +187,7 @@ impl AccessKitNodeMap {
             if let Some(widget) = ctx.widget_rect_last_pass(current) {
                 return Some(widget.layer_id);
             }
-            let Some(&parent) = self.parents.get(&current) else {
-                return None;
-            };
+            let &parent = self.parents.get(&current)?;
             if parent == current || hops >= self.parents.len() {
                 return None;
             }
