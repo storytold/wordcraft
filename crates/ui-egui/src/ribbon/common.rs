@@ -189,9 +189,9 @@ fn group_items<'a>(ids: &[&'static str], menus: &'a [HostMenu]) -> Vec<GroupItem
     let whole = |menu: &&HostMenu| menu.items.iter().all(|item| ids.contains(&item.command.id.as_str()));
     let menu_of = |id: &str| menus.iter().filter(whole).find(|menu| menu.runs(id));
     let mut items = Vec::new();
-    for (at, id) in ids.iter().enumerate() {
+    for id in ids {
         match menu_of(id) {
-            Some(menu) if ids[..at].iter().any(|earlier| menu.runs(earlier)) => {}
+            Some(menu) if items.iter().any(|item| matches!(item, GroupItem::Menu(shown) if std::ptr::eq(*shown, menu))) => {}
             Some(menu) => items.push(GroupItem::Menu(menu)),
             None => items.push(GroupItem::Command(id)),
         }

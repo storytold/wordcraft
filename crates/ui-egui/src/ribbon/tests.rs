@@ -2994,14 +2994,15 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
 #[test]
 fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
     use egui::accesskit::Role;
+    use wordcraft_doc::{StoryRef, para::PAGE_BREAK};
     let shown = |commands: &[&str]| {
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
         let item = |id: &str, label| super::HostMenuItem { command: craft::keymap::CommandRef::new(id), label };
-        app.host_menus = vec![super::HostMenu {
-            label: "Breaks",
-            icon: craft::behavior::IconId::new("pageBreak"),
-            items: vec![item("insert.pageBreak", None), item("insert.blankPage", Some("Empty Sheet"))],
-        }];
+        let menu = |label, items| super::HostMenu { label, icon: craft::behavior::IconId::new("pageBreak"), items };
+        app.host_menus = vec![
+            menu("Breaks", vec![item("insert.pageBreak", None), item("insert.blankPage", Some("Empty Sheet"))]),
+            menu("Pages", vec![item("insert.blankPage", None), item("insert.coverPage", None)]),
+        ];
         let ribbon = &mut app.session.ribbon;
         let tab = ribbon.new_tab(Some("Mine"), Some("Home")).unwrap();
         for id in commands {
@@ -3017,9 +3018,14 @@ fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
     h.get_by_role_and_label(Role::Button, "Breaks").click();
     crate::test_harness::frames(&mut h, 3);
     assert!(h.query_all(menu_row("Page Break")).next().is_some());
-    let before = h.state().session.doc.clone();
+    let breaks = |h: &Harness| h.state().session.doc.final_text(StoryRef::Body).matches(PAGE_BREAK).count();
+    let before = breaks(&h);
     click_row(&mut h, "Empty Sheet");
-    assert!(h.state().session.doc != before, "the row ran its command");
+    assert_eq!(breaks(&h), before + 2, "a blank page is two breaks, a page break one");
+
+    // Menus that share a command both show, so the commands only one of them has stay in reach.
+    let h = shown(&["insert.pageBreak", "insert.blankPage", "insert.coverPage"]);
+    assert!(button(&h, "Breaks") && button(&h, "Pages"));
 
     let h = shown(&["insert.blankPage", "insert.table"]);
     assert!(button(&h, "Blank Page") && !button(&h, "Breaks"));
