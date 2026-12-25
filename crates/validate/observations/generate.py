@@ -4,7 +4,7 @@
 The audit checks declared collection consumption, typed-accessor bypasses and register drift.
 It deliberately does not certify the semantic truth of a declaration; fixtures do that.
 """
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import argparse, atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from contextlib import ExitStack
 from functools import lru_cache, wraps
@@ -256,38 +256,127 @@ def discover_fields(sources):
         FIELDS.update(discovered_fields(text))
 
 
-def module_base_dir(name, inline_path=()):
-    path = Path(name)
-    if name in ('lib.rs', 'main.rs') or path.name == 'mod.rs':
-        base = path.parent
-    else:
-        base = path.parent / path.stem
-    for segment in inline_path:
-        base = base / segment
-    return base
+def file_base_state(name):
+    path = PurePosixPath(name)
+    parts = [part for part in path.parent.parts if part not in ('', '.')]
+    owns_dir = name in ('lib.rs', 'main.rs') or path.name == 'mod.rs'
+    return parts, None if owns_dir else path.stem
 
 
-def module_candidates(name, module, inline_path=()):
-    base = module_base_dir(name, inline_path)
+def apply_relative_path(parts, raw_path, *, is_file):
+    if not isinstance(raw_path, str):
+        raise ValueError(f'invalid #[path]: expected string literal, got {raw_path!r}')
+    if '\0' in raw_path:
+        raise ValueError(f'invalid #[path = {raw_path!r}]: NUL byte is unsupported')
+    if '\\' in raw_path:
+        raise ValueError(f"invalid #[path = {raw_path!r}]: use '/' path separators")
+    has_drive = len(raw_path) >= 2 and raw_path[0].isascii() and raw_path[0].isalpha() and raw_path[1] == ':'
+    if raw_path.startswith('/') or has_drive:
+        raise ValueError(f'invalid #[path = {raw_path!r}]: absolute paths are unsupported')
+    if is_file and (raw_path == '' or raw_path.endswith('/')):
+        raise ValueError(f'invalid #[path = {raw_path!r}]: external module path must name a file, not a directory')
+    stack = list(parts)
+    last_raw_seg = None
+    for seg in raw_path.split('/'):
+        if seg == '':
+            continue
+        last_raw_seg = seg
+        if seg == '.':
+            continue
+        if seg == '..':
+            if not stack:
+                raise ValueError(f'invalid #[path = {raw_path!r}]: escapes crate source root')
+            stack.pop()
+        else:
+            stack.append(seg)
+    if is_file and (not stack or last_raw_seg in (None, '.', '..')):
+        raise ValueError(f'invalid #[path = {raw_path!r}]: external module path must name a file, not a directory')
+    return stack
+
+
+def parse_module_segments(decl):
+    if isinstance(decl, str):
+        return ((decl, None),)
+    if not isinstance(decl, (list, tuple)) or not decl:
+        raise ValueError(f'malformed external module declaration: {decl!r}')
+    segments = []
+    for entry in decl:
+        if isinstance(entry, str):
+            segments.append((entry, None))
+        elif (
+            isinstance(entry, dict)
+            and set(entry) == {'name', 'path'}
+            and isinstance(entry['name'], str)
+            and isinstance(entry['path'], str)
+        ):
+            segments.append((entry['name'], entry['path']))
+        else:
+            raise ValueError(f'malformed external module segment: {entry!r}')
+    return tuple(segments)
+
+
+def resolve_module_candidates(name, segments):
+    parts, unowned_stem = file_base_state(name)
+    *inline_segments, (leaf_name, leaf_path) = segments
+    for seg_name, seg_path in inline_segments:
+        if seg_path is not None:
+            parts = apply_relative_path(parts, seg_path, is_file=False)
+            unowned_stem = None
+        else:
+            if unowned_stem is not None:
+                parts.append(unowned_stem)
+                unowned_stem = None
+            parts.append(seg_name)
+    if leaf_path is not None:
+        target_parts = apply_relative_path(parts, leaf_path, is_file=True)
+        return ['/'.join(target_parts)]
+    if unowned_stem is not None:
+        parts.append(unowned_stem)
+    base = PurePosixPath(*parts) if parts else PurePosixPath('.')
     return [
-        (base / f'{module}.rs').as_posix(),
-        (base / module / 'mod.rs').as_posix(),
+        (base / f'{leaf_name}.rs').as_posix(),
+        (base / leaf_name / 'mod.rs').as_posix(),
     ]
 
 
-def parse_module_decl(decl):
-    if isinstance(decl, str):
-        return decl, ()
-    return decl[-1], tuple(decl[:-1])
+def module_base_dir(name, inline_path=()):
+    parts, unowned_stem = file_base_state(name)
+    if unowned_stem is not None:
+        parts.append(unowned_stem)
+    parts.extend(inline_path)
+    return PurePosixPath(*parts) if parts else PurePosixPath('.')
 
 
-def resolve_external_module(name, decl, sources, allowed_targets, errors):
-    module, inline_path = parse_module_decl(decl)
-    label = '::'.join((*inline_path, module)) if inline_path else module
-    candidates = module_candidates(name, module, inline_path)
+def module_candidates(name, module, inline_path=()):
+    segments = tuple((seg, None) for seg in inline_path) + ((module, None),)
+    return resolve_module_candidates(name, segments)
+
+
+def resolve_external_module(name, decl, sources, allowed_targets, errors, *, allow_path=False):
+    try:
+        segments = parse_module_segments(decl)
+    except ValueError as err:
+        errors.append(f'{name}: {err}')
+        return
+    label = '::'.join(seg_name for seg_name, _ in segments)
+    has_path = any(seg_path is not None for _, seg_path in segments)
+    if has_path and not allow_path:
+        errors.append(f'{name}: external module {label} uses #[path] outside #[cfg(test)]')
+        return
+    try:
+        candidates = resolve_module_candidates(name, segments)
+    except ValueError as err:
+        errors.append(f'{name}: external module {label}: {err}')
+        return
     present = [candidate for candidate in candidates if candidate in sources]
     if not present:
-        errors.append(f'{name}: external module {label} has no supplied audited source or explicit excluded table/test/policy source')
+        if has_path:
+            resolved_desc = candidates[0] if len(candidates) == 1 else ', '.join(candidates)
+            errors.append(
+                f'{name}: external module {label} (#[path] -> {resolved_desc}) has no supplied audited source or explicit excluded table/test/policy source'
+            )
+        else:
+            errors.append(f'{name}: external module {label} has no supplied audited source or explicit excluded table/test/policy source')
         return
     if len(present) > 1:
         errors.append(f'{name}: external module {label} is ambiguous across supplied sources {present}')
@@ -436,9 +525,9 @@ def declarations(sources):
         if name in EXCLUDED_SOURCES:
             continue
         for decl in recognized[name]['modules']:
-            resolve_external_module(name, decl, sources, allowed_prod_modules, errors)
+            resolve_external_module(name, decl, sources, allowed_prod_modules, errors, allow_path=False)
         for decl in recognized[name].get('test_modules', ()):
-            resolve_external_module(name, decl, sources, sources, errors)
+            resolve_external_module(name, decl, sources, sources, errors, allow_path=True)
         surface = surface_text(name, tuple(recognized[name]['surface']), sources['lib.rs'])
         if re.search(r'\bPackageRegistryContext\b|(?:\.|::)\s*contexts\b', surface):
             errors.append(f'{name}: module-scope package-registry aliases/queries are unsupported')
@@ -1189,6 +1278,18 @@ def module_audit_self_test(sources, rows):
     assert module_candidates('lib.rs', 'inner', ('outer',)) == ['outer/inner.rs', 'outer/inner/mod.rs']
     assert module_candidates('package.rs', 'leaf', ('outer', 'mid')) == ['package/outer/mid/leaf.rs', 'package/outer/mid/leaf/mod.rs']
     assert module_candidates('package/mod.rs', 'leaf', ('outer',)) == ['package/outer/leaf.rs', 'package/outer/leaf/mod.rs']
+    # Rust #[path] candidate resolution unit checks matching rustc's DirOwnership + #[path] rules.
+    assert resolve_module_candidates('lib.rs', (('outer', None), ('inner', 'custom.rs'))) == ['outer/custom.rs']
+    assert resolve_module_candidates('package.rs', (('outer', None), ('inner', 'custom.rs'))) == ['package/outer/custom.rs']
+    assert resolve_module_candidates('package.rs', (('renamed', 'bar.rs'),)) == ['bar.rs']
+    assert resolve_module_candidates('package.rs', (('outer', 'custom'), ('inner', None))) == ['custom/inner.rs', 'custom/inner/mod.rs']
+    assert resolve_module_candidates('package.rs', (('outer', None), ('mid', 'sub'), ('inner', None))) == [
+        'package/outer/sub/inner.rs',
+        'package/outer/sub/inner/mod.rs',
+    ]
+    assert resolve_module_candidates('sub/child.rs', (('outer', None), ('inner', 'bar.rs'))) == ['sub/child/outer/bar.rs']
+    assert resolve_module_candidates('sub/child.rs', (('outer', 'custom'), ('inner', None))) == ['sub/custom/inner.rs', 'sub/custom/inner/mod.rs']
+    assert resolve_module_candidates('package.rs', (('outer', None), ('inner', '../shared.rs'))) == ['package/shared.rs']
 
     # Astra Finding 1 mutation: removing `#[cfg(test)]` from root `mod model_tests;`, adding an
     # unregistered Vec consumer to `src/model_tests.rs`, and supplying a clean decoy
@@ -1299,6 +1400,103 @@ def module_audit_self_test(sources, rows):
     nested_inline_pkg_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
     nested_inline_pkg_clean['package/outer_probe/inner_probe.rs'] = 'pub fn ok() {}\n'
     assert declarations(nested_inline_pkg_clean) == rows, 'clean nested inline module declaration in package.rs should pass audit'
+
+    # Low A regression: nested #[cfg(test)] external modules with #[path = "..."] must resolve
+    # using rustc rules (declaring file directory composed with inline-module path stack), never
+    # reading a wrong-directory decoy or rejecting a valid #[path] layout.
+    nested_path_clean = dict(sources)
+    nested_path_clean['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
+    nested_path_clean['outer_probe/custom_leaf.rs'] = 'pub fn ok() {}\n'
+    assert declarations(nested_path_clean) == rows, 'nested #[cfg(test)] external module with #[path] in lib.rs should resolve to outer_probe/custom_leaf.rs'
+
+    nested_path_decoy = dict(sources)
+    nested_path_decoy['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
+    nested_path_decoy['outer_probe/inner_probe.rs'] = 'pub fn wrong_unpathed_decoy() {}\n'
+    try:
+        declarations(nested_path_decoy)
+    except ValueError as error:
+        assert 'outer_probe/custom_leaf.rs' in str(error) and 'outer_probe::inner_probe' in str(error), (
+            f'unexpected diagnostic for missing #[path] target with decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted nested #[path] module via unpathed decoy outer_probe/inner_probe.rs')
+
+    # Non-root declaring file (package.rs): inline mod without #[path] owns package/outer_probe/,
+    # so leaf #[path = "custom_leaf.rs"] resolves to package/outer_probe/custom_leaf.rs.
+    nested_path_pkg_clean = dict(sources)
+    nested_path_pkg_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
+    nested_path_pkg_clean['package/outer_probe/custom_leaf.rs'] = 'pub fn ok() {}\n'
+    assert declarations(nested_path_pkg_clean) == rows, 'nested #[path] module in package.rs should resolve to package/outer_probe/custom_leaf.rs'
+
+    nested_path_pkg_wrong = dict(sources)
+    nested_path_pkg_wrong['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
+    nested_path_pkg_wrong['outer_probe/custom_leaf.rs'] = 'pub fn missing_package_dir() {}\n'
+    nested_path_pkg_wrong['package/outer_probe/inner_probe.rs'] = 'pub fn wrong_unpathed_decoy() {}\n'
+    try:
+        declarations(nested_path_pkg_wrong)
+    except ValueError as error:
+        assert 'package/outer_probe/custom_leaf.rs' in str(error), f'unexpected diagnostic for package.rs nested #[path] wrong dir: {error}'
+    else:
+        raise AssertionError('audit accepted package.rs nested #[path] module from wrong directory')
+
+    # Non-root declaring file (package.rs): #[path] on top-level inline mod or top-level external
+    # #[cfg(test)] mod resolves relative to package.rs's parent directory (not package/).
+    inline_path_pkg_clean = dict(sources)
+    inline_path_pkg_clean['package.rs'] += '\n#[cfg(test)]\n#[path = "custom_dir"]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    inline_path_pkg_clean['custom_dir/inner_probe.rs'] = 'pub fn ok() {}\n'
+    assert declarations(inline_path_pkg_clean) == rows, 'inline #[path] in package.rs should resolve relative to declaring file directory'
+
+    inline_path_pkg_wrong = dict(sources)
+    inline_path_pkg_wrong['package.rs'] += '\n#[cfg(test)]\n#[path = "custom_dir"]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    inline_path_pkg_wrong['package/custom_dir/inner_probe.rs'] = 'pub fn wrong_subdir() {}\n'
+    try:
+        declarations(inline_path_pkg_wrong)
+    except ValueError as error:
+        assert 'outer_probe::inner_probe' in str(error), f'unexpected diagnostic for inline #[path] wrong dir: {error}'
+    else:
+        raise AssertionError('audit resolved package.rs top-level inline #[path] under package/ instead of declaring dir')
+
+    top_path_pkg_clean = dict(sources)
+    top_path_pkg_clean['package.rs'] += '\n#[cfg(test)]\n#[path = "top_alt.rs"]\nmod renamed_probe;\n'
+    top_path_pkg_clean['top_alt.rs'] = 'pub fn ok() {}\n'
+    assert declarations(top_path_pkg_clean) == rows, 'top-level #[cfg(test)] #[path] in package.rs should resolve relative to declaring dir'
+
+    # Relative `..` staying inside src/ resolves cleanly; escaping src/ fails closed.
+    rel_parent_clean = dict(sources)
+    rel_parent_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "../shared_leaf.rs"]\n    mod inner_probe;\n}\n'
+    rel_parent_clean['package/shared_leaf.rs'] = 'pub fn ok() {}\n'
+    assert declarations(rel_parent_clean) == rows, 'nested #[path = "../shared_leaf.rs"] inside package.rs should resolve to package/shared_leaf.rs'
+
+    escape_path = dict(sources)
+    escape_path['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "../../outside.rs"]\n    mod inner_probe;\n}\n'
+    try:
+        declarations(escape_path)
+    except ValueError as error:
+        assert 'escapes crate source root' in str(error), f'unexpected diagnostic for escaping #[path]: {error}'
+    else:
+        raise AssertionError('audit accepted escaping #[path] leaving src/')
+
+    # Leaf #[path = "bar"] matches only the exact file, never bar/mod.rs or bar.rs.
+    exact_file_only = dict(sources)
+    exact_file_only['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "bar"]\n    mod inner_probe;\n}\n'
+    exact_file_only['outer_probe/bar/mod.rs'] = 'pub fn dir_not_file() {}\n'
+    exact_file_only['outer_probe/bar.rs'] = 'pub fn ext_not_added() {}\n'
+    try:
+        declarations(exact_file_only)
+    except ValueError as error:
+        assert 'outer_probe/bar' in str(error), f'unexpected diagnostic for exact-file #[path]: {error}'
+    else:
+        raise AssertionError('audit resolved #[path = "bar"] as bar.rs or bar/mod.rs instead of exact path')
+
+    # Production #[path] remains forbidden.
+    prod_path = dict(sources)
+    prod_path['lib.rs'] += '\n#[path = "model_tests.rs"]\nmod prod_path_probe;\n'
+    try:
+        declarations(prod_path)
+    except ValueError as error:
+        assert 'unrecognized attribute' in str(error), f'unexpected diagnostic for production #[path]: {error}'
+    else:
+        raise AssertionError('audit accepted #[path] on a production module declaration')
 
     # Unconditional production modules ending in `_tests.rs` must still be audited, never skipped by suffix.
     nested_leak = dict(sources)

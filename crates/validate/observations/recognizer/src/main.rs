@@ -157,6 +157,147 @@ fn field_shape(fields: &Fields, names: &semantics::Names) -> Value {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModuleSegment {
+    name: String,
+    path: Option<String>,
+}
+
+impl ModuleSegment {
+    fn to_json(&self) -> Value {
+        match &self.path {
+            None => Value::String(self.name.clone()),
+            Some(path) => json!({"name": self.name, "path": path}),
+        }
+    }
+}
+
+fn attr_mentions_path_in_cfg_attr(meta: &Meta) -> Check<bool> {
+    let Meta::List(list) = meta else {
+        return Err(bad("cfg_attr attribute", meta));
+    };
+    let parsed = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone()).map_err(|_| bad("cfg_attr attribute", meta))?;
+    if parsed.is_empty() {
+        return Err(bad("cfg_attr attribute", meta));
+    }
+    for nested in parsed.iter().skip(1) {
+        let name = tokens(nested.path());
+        if name == "path" {
+            return Ok(true);
+        }
+        if name == "cfg_attr" && attr_mentions_path_in_cfg_attr(nested)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn extract_mod_path(attrs: &[Attribute]) -> Check<Option<String>> {
+    let mut found: Option<String> = None;
+    for attr in attrs {
+        let name = tokens(attr.path());
+        if name == "path" {
+            let Meta::NameValue(nv) = &attr.meta else {
+                return Err(bad("path attribute", attr));
+            };
+            let Expr::Lit(expr_lit) = &nv.value else {
+                return Err(bad("path attribute", attr));
+            };
+            if !expr_lit.attrs.is_empty() {
+                return Err(bad("path attribute", attr));
+            }
+            let Lit::Str(lit) = &expr_lit.lit else {
+                return Err(bad("path attribute", attr));
+            };
+            if found.replace(lit.value()).is_some() {
+                return Err(format!("duplicate path attribute: {}", tokens(attr)));
+            }
+        } else if name == "cfg_attr" && attr_mentions_path_in_cfg_attr(&attr.meta)? {
+            return Err(format!("conditional path attribute is unsupported: {}", tokens(attr)));
+        }
+    }
+    Ok(found)
+}
+
+fn file_base_state(file: &str) -> (Vec<String>, Option<String>) {
+    let mut parts: Vec<String> = file.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_owned).collect();
+    let filename = parts.pop().unwrap_or_default();
+    let owns_dir = matches!(file, "lib.rs" | "main.rs") || filename == "mod.rs";
+    let unowned_stem = if owns_dir { None } else { Some(filename.strip_suffix(".rs").unwrap_or(&filename).to_owned()) };
+    (parts, unowned_stem)
+}
+
+fn apply_relative_path(parts: &mut Vec<String>, raw: &str, is_file: bool) -> Check<()> {
+    if raw.contains('\0') {
+        return Err(format!("invalid #[path = {raw:?}]: NUL byte is unsupported"));
+    }
+    if raw.contains('\\') {
+        return Err(format!("invalid #[path = {raw:?}]: use '/' path separators"));
+    }
+    let has_drive_prefix = raw.as_bytes().get(1) == Some(&b':') && raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    if raw.starts_with('/') || has_drive_prefix {
+        return Err(format!("invalid #[path = {raw:?}]: absolute paths are unsupported"));
+    }
+    if is_file && (raw.is_empty() || raw.ends_with('/')) {
+        return Err(format!("invalid #[path = {raw:?}]: external module path must name a file, not a directory"));
+    }
+    let mut last_raw_seg: Option<&str> = None;
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        last_raw_seg = Some(seg);
+        match seg {
+            "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!("invalid #[path = {raw:?}]: escapes crate source root"));
+                }
+            }
+            other => parts.push(other.to_owned()),
+        }
+    }
+    if is_file && (parts.is_empty() || matches!(last_raw_seg, None | Some("." | ".."))) {
+        return Err(format!("invalid #[path = {raw:?}]: external module path must name a file, not a directory"));
+    }
+    Ok(())
+}
+
+fn resolve_inline_dir(file: &str, inline: &[ModuleSegment]) -> Check<(Vec<String>, Option<String>)> {
+    let (mut parts, mut unowned_stem) = file_base_state(file);
+    for seg in inline {
+        if let Some(raw) = &seg.path {
+            apply_relative_path(&mut parts, raw, false)?;
+            unowned_stem = None;
+        } else {
+            if let Some(stem) = unowned_stem.take() {
+                parts.push(stem);
+            }
+            parts.push(seg.name.clone());
+        }
+    }
+    Ok((parts, unowned_stem))
+}
+
+fn resolve_module_candidates(file: &str, decl: &[ModuleSegment]) -> Check<Vec<String>> {
+    let Some((leaf, inline)) = decl.split_last() else {
+        return Err("empty external module declaration".into());
+    };
+    let (mut parts, unowned_stem) = resolve_inline_dir(file, inline)?;
+    if let Some(raw) = &leaf.path {
+        apply_relative_path(&mut parts, raw, true)?;
+        return Ok(vec![parts.join("/")]);
+    }
+    if let Some(stem) = unowned_stem {
+        parts.push(stem);
+    }
+    let mut file_parts = parts.clone();
+    file_parts.push(format!("{}.rs", leaf.name));
+    parts.push(leaf.name.clone());
+    parts.push("mod.rs".into());
+    Ok(vec![file_parts.join("/"), parts.join("/")])
+}
+
 struct Audit {
     file: String,
     names: semantics::Names,
@@ -169,9 +310,9 @@ struct Audit {
     readers: Vec<Value>,
     derive_context: bool,
     scope: Vec<String>,
-    mod_path: Vec<String>,
+    mod_path: Vec<ModuleSegment>,
     modules: Vec<Vec<String>>,
-    test_modules: Vec<Vec<String>>,
+    test_modules: Vec<Vec<ModuleSegment>>,
     templates: HashMap<String, Template>,
     depth: usize,
     in_unit: usize,
@@ -236,17 +377,34 @@ impl Audit {
             Err(e) => self.fail(format!("unsupported item macro expansion: {e}")),
         }
     }
-    fn collect_test_modules(&mut self, items: &[Item], inline_path: &mut Vec<String>) {
+    fn collect_test_modules(&mut self, items: &[Item], inline_path: &mut Vec<ModuleSegment>) {
         for item in items {
             if let Item::Mod(m) = item {
+                let explicit_path = match extract_mod_path(&m.attrs) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.fail(err);
+                        return;
+                    }
+                };
+                let seg = ModuleSegment { name: ident(&m.ident), path: explicit_path };
                 if let Some((_, nested)) = &m.content {
-                    inline_path.push(ident(&m.ident));
+                    inline_path.push(seg);
+                    if let Err(err) = resolve_inline_dir(&self.file, inline_path) {
+                        self.fail(err);
+                        inline_path.pop();
+                        return;
+                    }
                     self.collect_test_modules(nested, inline_path);
                     inline_path.pop();
                 } else {
-                    let mut path = inline_path.clone();
-                    path.push(ident(&m.ident));
-                    self.test_modules.push(path);
+                    let mut entry = inline_path.clone();
+                    entry.push(seg);
+                    if let Err(err) = resolve_module_candidates(&self.file, &entry) {
+                        self.fail(err);
+                        return;
+                    }
+                    self.test_modules.push(entry);
                 }
             }
         }
@@ -414,24 +572,54 @@ impl<'ast> Visit<'ast> for Audit {
                     && m.attrs.iter().any(|a| matches!(&a.meta, Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string() == "test")) =>
             {
                 // Inline unit tests are explicitly outside the production audit, while external
-                // `mod foo;` declarations inside them still record their inline-module path stack.
+                // `mod foo;` declarations inside them still record their inline-module path stack
+                // and any `#[path]` overrides.
+                let explicit_path = match extract_mod_path(&m.attrs) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.fail(err);
+                        return;
+                    }
+                };
                 if let Some((_, items)) = &m.content {
                     let mut inline_path = self.mod_path.clone();
-                    inline_path.push(ident(&m.ident));
+                    inline_path.push(ModuleSegment { name: ident(&m.ident), path: explicit_path });
+                    if let Err(err) = resolve_inline_dir(&self.file, &inline_path) {
+                        self.fail(err);
+                        return;
+                    }
                     self.collect_test_modules(items, &mut inline_path);
                 }
             }
             Item::Mod(m) if m.content.is_none() => {
                 let is_cfg_test =
                     m.attrs.iter().any(|a| matches!(&a.meta, Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string() == "test"));
-                let mut path = self.mod_path.clone();
-                path.push(ident(&m.ident));
                 if is_cfg_test {
-                    self.test_modules.push(path);
+                    let explicit_path = match extract_mod_path(&m.attrs) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            self.fail(err);
+                            return;
+                        }
+                    };
+                    let mut entry = self.mod_path.clone();
+                    entry.push(ModuleSegment { name: ident(&m.ident), path: explicit_path });
+                    if let Err(err) = resolve_module_candidates(&self.file, &entry) {
+                        self.fail(err);
+                        return;
+                    }
+                    self.test_modules.push(entry);
+                    for attr in &m.attrs {
+                        if tokens(attr.path()) != "path" {
+                            self.visit_attribute(attr);
+                        }
+                    }
                 } else {
+                    let mut path: Vec<String> = self.mod_path.iter().map(|seg| seg.name.clone()).collect();
+                    path.push(ident(&m.ident));
                     self.modules.push(path);
+                    visit::visit_item_mod(self, m);
                 }
-                visit::visit_item_mod(self, m);
             }
             Item::Macro(m) if tokens(&m.mac.path) == "macro_rules" => {
                 let Some(name) = &m.ident else {
@@ -702,8 +890,9 @@ fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Chec
     if let Some(e) = audit.error {
         return Err(e);
     }
+    let test_modules: Vec<Vec<Value>> = audit.test_modules.iter().map(|decl| decl.iter().map(ModuleSegment::to_json).collect()).collect();
     Ok((
-        json!({"units":audit.units,"surface":audit.surface,"enum_variants":audit.enum_variants,"collection_fields":audit.collection_fields,"modules":audit.modules,"test_modules":audit.test_modules,"readers":audit.readers}),
+        json!({"units":audit.units,"surface":audit.surface,"enum_variants":audit.enum_variants,"collection_fields":audit.collection_fields,"modules":audit.modules,"test_modules":test_modules,"readers":audit.readers}),
         audit.templates,
     ))
 }
@@ -971,5 +1160,103 @@ mod cache_tests {
         let (data, _) = audit("lib.rs", src, HashMap::new()).unwrap();
         assert_eq!(data["modules"], json!([["prod_child"]]));
         assert_eq!(data["test_modules"], json!([["root_tests"], ["outer", "inner"], ["outer", "mid", "leaf"]]));
+    }
+
+    #[test]
+    fn nested_test_modules_preserve_path_attributes() -> Check<()> {
+        let src = r#"
+            #[cfg(test)]
+            mod outer {
+                #[path = "custom_leaf.rs"]
+                mod inner;
+            }
+        "#;
+        let (data, _) = audit("lib.rs", src, HashMap::new())?;
+        assert_eq!(data["test_modules"], json!([["outer", {"name": "inner", "path": "custom_leaf.rs"}]]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_modules_preserve_path_attributes_and_reject_invalid_shapes() -> Check<()> {
+        let src = r#"
+            #[cfg(test)]
+            #[path = "alt_root.rs"]
+            mod root_alt;
+            #[cfg(test)]
+            mod outer {
+                #[path = "custom_leaf.rs"]
+                mod inner;
+                #[path = "sub"]
+                mod mid {
+                    mod plain_leaf;
+                    #[path = r"raw_leaf.rs"]
+                    mod raw_leaf;
+                }
+                mod inner_attr_dir {
+                    #![path = "inner_sub"]
+                    mod leaf;
+                }
+            }
+            #[cfg(test)]
+            #[path = "override_dir"]
+            mod top_inline {
+                mod leaf;
+            }
+        "#;
+        let (data, _) = audit("lib.rs", src, HashMap::new())?;
+        assert_eq!(
+            data["test_modules"],
+            json!([
+                [{"name": "root_alt", "path": "alt_root.rs"}],
+                ["outer", {"name": "inner", "path": "custom_leaf.rs"}],
+                ["outer", {"name": "mid", "path": "sub"}, "plain_leaf"],
+                ["outer", {"name": "mid", "path": "sub"}, {"name": "raw_leaf", "path": "raw_leaf.rs"}],
+                ["outer", {"name": "inner_attr_dir", "path": "inner_sub"}, "leaf"],
+                [{"name": "top_inline", "path": "override_dir"}, "leaf"],
+            ])
+        );
+
+        // Production #[path] remains forbidden.
+        assert!(audit("lib.rs", r#"#[path = "prod.rs"] mod prod;"#, HashMap::new()).is_err());
+
+        // Malformed, duplicate, conditional, absolute, directory-like, or escaping #[path] fail closed.
+        for bad_src in [
+            r#"#[cfg(test)] mod outer { #[path = 123] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[path("a.rs")] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[path = "a.rs"] #[path = "b.rs"] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(test, path = "a.rs")] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[path = "/abs.rs"] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[path = "../../escape.rs"] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[path = ""] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[path = "dir/"] mod inner; }"#,
+            r#"#[cfg(test)] mod outer { #[path = "sub\\leaf.rs"] mod inner; }"#,
+        ] {
+            assert!(audit("lib.rs", bad_src, HashMap::new()).is_err(), "expected failure for: {bad_src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_module_candidates_matches_rustc_path_rules() -> Check<()> {
+        let seg = |name: &str, path: Option<&str>| ModuleSegment { name: name.into(), path: path.map(str::to_owned) };
+        assert_eq!(resolve_module_candidates("lib.rs", &[seg("outer", None), seg("inner", Some("custom.rs"))])?, vec!["outer/custom.rs"]);
+        assert_eq!(resolve_module_candidates("package.rs", &[seg("outer", None), seg("inner", Some("custom.rs"))])?, vec!["package/outer/custom.rs"]);
+        assert_eq!(resolve_module_candidates("package.rs", &[seg("renamed", Some("bar.rs"))])?, vec!["bar.rs"]);
+        assert_eq!(
+            resolve_module_candidates("package.rs", &[seg("outer", Some("custom")), seg("inner", None)])?,
+            vec!["custom/inner.rs", "custom/inner/mod.rs"]
+        );
+        assert_eq!(
+            resolve_module_candidates("package.rs", &[seg("outer", None), seg("mid", Some("sub")), seg("inner", None)])?,
+            vec!["package/outer/sub/inner.rs", "package/outer/sub/inner/mod.rs"]
+        );
+        assert_eq!(resolve_module_candidates("sub/child.rs", &[seg("outer", None), seg("inner", Some("bar.rs"))])?, vec!["sub/child/outer/bar.rs"]);
+        assert_eq!(
+            resolve_module_candidates("sub/child.rs", &[seg("outer", Some("custom")), seg("inner", None)])?,
+            vec!["sub/custom/inner.rs", "sub/custom/inner/mod.rs"]
+        );
+        assert_eq!(resolve_module_candidates("package.rs", &[seg("outer", None), seg("inner", Some("../shared.rs"))])?, vec!["package/shared.rs"]);
+        assert!(resolve_module_candidates("package.rs", &[seg("outer", None), seg("inner", Some("../../../escape.rs"))]).is_err());
+        Ok(())
     }
 }
