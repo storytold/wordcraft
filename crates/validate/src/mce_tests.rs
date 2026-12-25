@@ -4317,21 +4317,98 @@ fn projector_f3_real_mc_empty_prefix_both_orders_and_replay() {
     }
 }
 
+const CLASS_STRIP: (bool, bool, bool) = (false, false, false);
+const CLASS_KEEP_SUPPORTED: (bool, bool, bool) = (false, true, true);
+const CLASS_MC: (bool, bool, bool) = (true, false, false);
+const CLASS_KEEP_ONLY: (bool, bool, bool) = (false, true, false);
+
+fn live_uri_slots(proj: &MceProjector<'_>) -> Vec<(usize, crate::xml::UriHandle)> {
+    let high_water = proj.retention_stats().table.uri_slot_high_water;
+    (0..high_water).filter_map(|idx| proj.live_uri_slot(idx).map(|handle| (idx, handle))).collect()
+}
+
+fn uri_policy_bits(handle: crate::xml::UriHandle) -> (bool, bool, bool) {
+    (handle.is_mc(), handle.is_ignorable_keep(), handle.is_requires_supported())
+}
+
+fn assert_recycled_slot_start(
+    proj: &MceProjector<'_>,
+    local_str: &str,
+    steady_uri_meta_cap: Option<usize>,
+    active_checks: &mut usize,
+    slot0_history: &mut Vec<(u64, (bool, bool, bool))>,
+    slot1_ids: &mut Vec<u64>,
+) {
+    let ret = proj.retention_stats();
+    let slots = live_uri_slots(proj);
+    let observed: Vec<(usize, (bool, bool, bool))> = slots.iter().map(|&(i, h)| (i, uri_policy_bits(h))).collect();
+    match local_str {
+        "r" => {
+            assert_eq!(ret.table.live_uri_slot_count, 0);
+            assert_eq!(ret.table.uri_slot_high_water, 0);
+            assert!(slots.is_empty());
+        }
+        "c1" | "c2" | "c4" | "c5" => {
+            *active_checks += 1;
+            let expected_slot0 = match local_str {
+                "c2" => CLASS_KEEP_SUPPORTED,
+                "c4" => CLASS_KEEP_ONLY,
+                _ => CLASS_STRIP,
+            };
+            assert_eq!(ret.table.live_uri_slot_count, 2, "{local_str}: expected 2 live dynamic URI slots");
+            assert_eq!(ret.table.uri_slot_high_water, 2, "{local_str}: must reuse slots 0..2 without appending");
+            assert_eq!(observed, vec![(0, expected_slot0), (1, CLASS_MC)], "{local_str}: unexpected slot indices/classes");
+            slot0_history.push((slots[0].1.id(), uri_policy_bits(slots[0].1)));
+            slot1_ids.push(slots[1].1.id());
+            if let Some(cap) = steady_uri_meta_cap {
+                assert_eq!(ret.table.uri_metadata_capacity_bytes, cap, "{local_str}: freed URI slots must be reused without growing uri_slots");
+            }
+        }
+        "c3" => {
+            *active_checks += 1;
+            assert_eq!(ret.table.live_uri_slot_count, 1, "c3: NS_MC must occupy one freshly acquired recycled slot");
+            assert_eq!(ret.table.uri_slot_high_water, 2, "c3: NS_MC must reuse freed slot 0 without appending");
+            assert_eq!(observed, vec![(0, CLASS_MC)], "c3: NS_MC must reuse slot 0 previously held by NS_W");
+            slot0_history.push((slots[0].1.id(), uri_policy_bits(slots[0].1)));
+            let cap = steady_uri_meta_cap.expect("steady capacity established after first sep");
+            assert_eq!(ret.table.uri_metadata_capacity_bytes, cap, "c3: NS_MC must reuse freed slot");
+        }
+        _ => {}
+    }
+}
+
+fn assert_recycled_slot_sep(proj: &MceProjector<'_>, idle_checks: &mut usize, steady_uri_meta_cap: &mut Option<usize>) {
+    // Deferred pop from closing c1..c5 has already run before reading <sep/>.
+    *idle_checks += 1;
+    let ret = proj.retention_stats();
+    assert_eq!(ret.table.live_uri_slot_count, 0, "sep #{idle_checks}: all child URI slots must be freed");
+    assert_eq!(ret.table.uri_slot_high_water, 2, "sep #{idle_checks}: slot vector high-water must stay at 2");
+    assert!(live_uri_slots(proj).is_empty(), "sep #{idle_checks}: no slot may remain occupied");
+    assert_eq!(ret.table.live_uri_payload_bytes, 0, "sep #{idle_checks}: zero live URI payload bytes");
+    assert_eq!(ret.table.uri_payload_alloc.alloc_count, ret.table.uri_payload_alloc.drop_count);
+    match *steady_uri_meta_cap {
+        None => *steady_uri_meta_cap = Some(ret.table.uri_metadata_capacity_bytes),
+        Some(cap) => assert_eq!(ret.table.uri_metadata_capacity_bytes, cap, "sep #{idle_checks}: URI table capacity must stay flat as slots recycle"),
+    }
+}
+
 #[test]
 fn projector_f9_recycled_uri_slot_reclassifies_for_new_bytes() {
-    // DESIGN §3 F8/F9: recycle freed dynamic URI slots across 5 distinct MCE policy classes
-    // (Strip -> NS_W -> NS_MC -> chartex 2016/5/11 -> Strip) without keeping root NS_MC alive,
-    // asserting actual slot release, constant slot-table capacity (true free-list reuse across
-    // 9 allocations in <= 2 concurrent slots), and fresh classification for every class
-    // including NS_MC in c3.
+    // DESIGN §3 F8/F9: recycle freed dynamic URI slot 0 across all 4 distinct MCE policy classes
+    // over 5 child scopes (Strip -> NS_W [Keep+Supported] -> NS_MC [MC] -> chartex 2016/5/11
+    // [Keep-only] -> Strip) without keeping root NS_MC alive. Ordering `xmlns:a` before `xmlns:mc`
+    // places `a` in slot 0 (and `mc` in slot 1) so c3's sole `xmlns:a="{NS_MC}"` directly reuses
+    // slot 0 from NS_W and c4 replaces NS_MC in slot 0 with chartex. Asserts exact occupied slot
+    // indices, slot high-water mark == 2 (catching spare-capacity appends), strictly increasing
+    // dynamic handle IDs per slot, and fresh classification on every acquisition.
     let xml = format!(
         concat!(
             r#"<r>"#,
-            r#"<c1 xmlns:mc="{NS_MC}" xmlns:a="urn:strip-1" mc:Ignorable="a"><a:gone/></c1><sep/>"#,
-            r#"<c2 xmlns:mc="{NS_MC}" xmlns:a="{NS_W}" mc:Ignorable="a"><a:kept/><mc:AlternateContent><mc:Choice Requires="a"><a:fromW/></mc:Choice><mc:Fallback><a:no/></mc:Fallback></mc:AlternateContent></c2><sep/>"#,
+            r#"<c1 xmlns:a="urn:strip-1" xmlns:mc="{NS_MC}" mc:Ignorable="a"><a:gone/></c1><sep/>"#,
+            r#"<c2 xmlns:a="{NS_W}" xmlns:mc="{NS_MC}" mc:Ignorable="a"><a:kept/><mc:AlternateContent><mc:Choice Requires="a"><a:fromW/></mc:Choice><mc:Fallback><a:no/></mc:Fallback></mc:AlternateContent></c2><sep/>"#,
             r#"<c3 xmlns:a="{NS_MC}"><a:AlternateContent><a:Fallback><okMc/></a:Fallback></a:AlternateContent></c3><sep/>"#,
-            r#"<c4 xmlns:mc="{NS_MC}" xmlns:a="{CHARTEX_2016_5_11}" mc:Ignorable="a"><a:keptCx/><mc:AlternateContent><mc:Choice Requires="a"><a:no/></mc:Choice><mc:Fallback><fbCx/></mc:Fallback></mc:AlternateContent></c4><sep/>"#,
-            r#"<c5 xmlns:mc="{NS_MC}" xmlns:a="urn:strip-2" mc:Ignorable="a"><a:gone2/></c5><sep/>"#,
+            r#"<c4 xmlns:a="{CHARTEX_2016_5_11}" xmlns:mc="{NS_MC}" mc:Ignorable="a"><a:keptCx/><mc:AlternateContent><mc:Choice Requires="a"><a:no/></mc:Choice><mc:Fallback><fbCx/></mc:Fallback></mc:AlternateContent></c4><sep/>"#,
+            r#"<c5 xmlns:a="urn:strip-2" xmlns:mc="{NS_MC}" mc:Ignorable="a"><a:gone2/></c5><sep/>"#,
             r#"</r>"#,
         ),
         NS_MC = NS_MC,
@@ -4343,52 +4420,22 @@ fn projector_f9_recycled_uri_slot_reclassifies_for_new_bytes() {
     let mut idle_checks = 0usize;
     let mut active_checks = 0usize;
     let mut steady_uri_meta_cap: Option<usize> = None;
+    let mut slot0_history: Vec<(u64, (bool, bool, bool))> = Vec::new();
+    let mut slot1_ids: Vec<u64> = Vec::new();
     loop {
         match proj.next_event().expect("recycled slot") {
             ProjectedEvent::Event(Event::Eof) => break,
             ProjectedEvent::Event(Event::Start(e)) => {
                 let (ns, local) = resolve_element(proj.resolver(), e.name());
                 let local_str = String::from_utf8_lossy(local.as_ref()).into_owned();
-                let ret = proj.retention_stats();
-                match local_str.as_str() {
-                    "r" => assert_eq!(ret.table.live_uri_slot_count, 0),
-                    "c1" | "c2" | "c4" | "c5" => {
-                        active_checks += 1;
-                        assert_eq!(ret.table.live_uri_slot_count, 2, "{local_str}: expected 2 live dynamic URI slots");
-                        if let Some(cap) = steady_uri_meta_cap {
-                            assert_eq!(
-                                ret.table.uri_metadata_capacity_bytes, cap,
-                                "{local_str}: freed URI slots must be reused without growing uri_slots"
-                            );
-                        }
-                    }
-                    "c3" => {
-                        active_checks += 1;
-                        assert_eq!(ret.table.live_uri_slot_count, 1, "c3: NS_MC must occupy one freshly acquired recycled slot");
-                        let cap = steady_uri_meta_cap.expect("steady capacity established after first sep");
-                        assert_eq!(ret.table.uri_metadata_capacity_bytes, cap, "c3: NS_MC must reuse freed slot");
-                    }
-                    _ => {}
-                }
+                assert_recycled_slot_start(&proj, &local_str, steady_uri_meta_cap, &mut active_checks, &mut slot0_history, &mut slot1_ids);
                 steps.push(Step::Start(ns_label(ns), local_str));
             }
             ProjectedEvent::Event(Event::Empty(e)) => {
                 let (ns, local) = resolve_element(proj.resolver(), e.name());
                 let local_str = String::from_utf8_lossy(local.as_ref()).into_owned();
                 if local_str == "sep" {
-                    // Deferred pop from closing c1..c5 has already run before reading <sep/>.
-                    idle_checks += 1;
-                    let ret = proj.retention_stats();
-                    assert_eq!(ret.table.live_uri_slot_count, 0, "sep #{idle_checks}: all child URI slots must be freed");
-                    assert_eq!(ret.table.live_uri_payload_bytes, 0, "sep #{idle_checks}: zero live URI payload bytes");
-                    assert_eq!(ret.table.uri_payload_alloc.alloc_count, ret.table.uri_payload_alloc.drop_count);
-                    match steady_uri_meta_cap {
-                        None => steady_uri_meta_cap = Some(ret.table.uri_metadata_capacity_bytes),
-                        Some(cap) => assert_eq!(
-                            ret.table.uri_metadata_capacity_bytes, cap,
-                            "sep #{idle_checks}: URI table capacity must stay flat as slots recycle"
-                        ),
-                    }
+                    assert_recycled_slot_sep(&proj, &mut idle_checks, &mut steady_uri_meta_cap);
                 }
                 steps.push(Step::Empty(ns_label(ns), local_str));
             }
@@ -4404,9 +4451,17 @@ fn projector_f9_recycled_uri_slot_reclassifies_for_new_bytes() {
     assert_eq!(active_checks, 5);
     assert_eq!(idle_checks, 5);
     assert!(!proj.saw_unresolved());
+    // Slot 0 recycled through all 4 distinct MCE policy classes across 5 children (and back to Strip)
+    // with 5 strictly increasing dynamic handle IDs; slot 1 recycled across 4 MC acquisitions.
+    let slot0_classes: Vec<(bool, bool, bool)> = slot0_history.iter().map(|&(_, cls)| cls).collect();
+    assert_eq!(slot0_classes, vec![CLASS_STRIP, CLASS_KEEP_SUPPORTED, CLASS_MC, CLASS_KEEP_ONLY, CLASS_STRIP]);
+    assert!(slot0_history.windows(2).all(|w| w[0].0 < w[1].0), "slot 0 must receive a fresh handle ID each child: {slot0_history:?}");
+    assert_eq!(slot1_ids.len(), 4);
+    assert!(slot1_ids.windows(2).all(|w| w[0] < w[1]), "slot 1 must receive a fresh handle ID each child: {slot1_ids:?}");
     let ret = proj.retention_stats();
     // 9 dynamic URI acquisitions across 5 children (c1: 2, c2: 2, c3: 1 fresh NS_MC, c4: 2, c5: 2),
-    // all served within <= 2 concurrent slots via free-list reuse, each freshly classified.
+    // all served within slot indices 0..2 via free-list reuse, each freshly classified.
+    assert_eq!(ret.table.uri_slot_high_water, 2);
     assert_eq!(ret.table.uri_payload_alloc.alloc_count, 9);
     assert_eq!(ret.table.uri_payload_alloc.drop_count, 9);
     assert_eq!(proj.scope_match_work().uri_class.classify_calls, 9);
