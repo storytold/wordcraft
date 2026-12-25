@@ -3027,6 +3027,12 @@ fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
     let h = shown(&["insert.pageBreak", "insert.blankPage", "insert.coverPage"]);
     assert!(button(&h, "Breaks") && button(&h, "Pages"));
 
-    let h = shown(&["insert.blankPage", "insert.table"]);
+    let mut h = shown(&["insert.blankPage", "insert.table"]);
     assert!(button(&h, "Blank Page") && !button(&h, "Breaks"));
+
+    // The host can change its menus while the ribbon rests.
+    let table = super::HostMenuItem { command: craft::keymap::CommandRef::new("insert.table"), label: None };
+    h.state_mut().host_menus[0].items = vec![table];
+    crate::test_harness::frames(&mut h, 3);
+    assert!(button(&h, "Breaks") && !button(&h, "Table"));
 }
