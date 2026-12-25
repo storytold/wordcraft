@@ -614,6 +614,142 @@ fn modifier_prefixed_authority_functions_are_rejected_by_visibility_audit() {
     fs::write(&authority_path, &orig).unwrap();
 }
 
+#[test]
+fn forbidden_authority_types_are_rejected_across_all_type_declaration_forms() {
+    let tmp = TempCrateCopy::from_current_crate();
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+
+    // Existing struct/enum controls, the four CodeRabbit reproductions (union, trait, type,
+    // unsafe trait), additional trait modifiers (auto/unsafe auto/const), visibility variants,
+    // raw identifiers, generic/where-clause shapes, and representative coverage of all six
+    // forbidden authority type names.
+    for (decl, expected_err) in [
+        ("pub struct RawZip;", "struct RawZip must remain private to package::authority"),
+        ("pub(crate) enum RawZip {}", "enum RawZip must remain private to package::authority"),
+        ("pub(crate) union RawZip { f: u32 }", "union RawZip must remain private to package::authority"),
+        ("pub trait RawZip {}", "trait RawZip must remain private to package::authority"),
+        ("pub type RawZip = u8;", "type RawZip must remain private to package::authority"),
+        ("pub unsafe trait RawZip {}", "trait RawZip must remain private to package::authority"),
+        ("pub auto trait RawZip {}", "trait RawZip must remain private to package::authority"),
+        ("pub(crate) unsafe auto trait RawZip {}", "trait RawZip must remain private to package::authority"),
+        ("pub(crate) const trait RawZip {}", "trait RawZip must remain private to package::authority"),
+        ("pub(in crate::package) union RawZip { f: u32 }", "union RawZip must remain private to package::authority"),
+        // Representative spread across all six forbidden type names in newly covered forms.
+        ("pub(crate) union SealedEntry { f: u32 }", "union SealedEntry must remain private to package::authority"),
+        ("pub trait RecordMeta {}", "trait RecordMeta must remain private to package::authority"),
+        ("pub unsafe trait RawDirectory {}", "trait RawDirectory must remain private to package::authority"),
+        ("pub type RawDirectoryView = u8;", "type RawDirectoryView must remain private to package::authority"),
+        ("pub(crate) type UnconditionalArchiveFatalProof = u8;", "type UnconditionalArchiveFatalProof must remain private to package::authority"),
+        // Raw identifiers on newly covered forms.
+        ("pub(crate) union r#RawZip { f: u32 }", "union RawZip must remain private to package::authority"),
+        ("pub trait r#SealedEntry {}", "trait SealedEntry must remain private to package::authority"),
+        ("pub unsafe trait r#RecordMeta {}", "trait RecordMeta must remain private to package::authority"),
+        ("pub(crate) type r#RawDirectory = u8;", "type RawDirectory must remain private to package::authority"),
+        // Generic and where-clause shapes on newly covered forms.
+        ("pub(crate) union RawZip<T: Copy> where T: Sized { f: T }", "union RawZip must remain private to package::authority"),
+        ("pub trait RawZip<'a>: Send where Self: 'a {}", "trait RawZip must remain private to package::authority"),
+        ("pub unsafe trait RawZip<T> where T: Copy {}", "trait RawZip must remain private to package::authority"),
+        ("pub type RawZip<T> = Option<T>;", "type RawZip must remain private to package::authority"),
+        ("pub type RawZip<'a, T> where T: 'a = &'a T;", "type RawZip must remain private to package::authority"),
+    ] {
+        let mutated = format!("{orig}\n{decl}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        let err = audit_crate_boundary(&tmp.root).expect_err("forbidden type declaration must fail visibility audit");
+        assert_eq!(err, expected_err, "unexpected visibility audit result for `{decl}`");
+    }
+
+    // All six forbidden type names verified in one newly-covered form (shared normalization).
+    for name in ["RawZip", "SealedEntry", "RecordMeta", "RawDirectory", "RawDirectoryView", "UnconditionalArchiveFatalProof"] {
+        let decl = format!("pub(crate) type {name} = u8;");
+        let mutated = format!("{orig}\n{decl}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        let err = audit_crate_boundary(&tmp.root).expect_err("forbidden type alias must fail visibility audit");
+        assert_eq!(err, format!("type {name} must remain private to package::authority"), "unexpected error for `{decl}`");
+    }
+
+    // Positive controls: non-forbidden type declarations and contextual/raw struct field names pass.
+    for control in [
+        "pub(crate) union SafeUnionControl { f: u32 }",
+        "pub(crate) trait SafeTraitControl {}",
+        "pub(crate) unsafe trait SafeUnsafeTraitControl {}",
+        "pub(crate) auto trait SafeAutoTraitControl {}",
+        "pub(crate) type SafeAliasControl<T> = Option<T>;",
+        "pub(crate) struct ContextualFieldControl { pub union: u32, pub auto: u32, pub safe: u32, pub r#type: u32 }",
+    ] {
+        let mutated = format!("{orig}\n{control}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        audit_crate_boundary(&tmp.root).unwrap_or_else(|e| panic!("control `{control}` must pass visibility audit: {e}"));
+    }
+
+    fs::write(&authority_path, &orig).unwrap();
+}
+
+#[test]
+fn forbidden_authority_names_are_rejected_in_const_static_mod_use_and_extern_crate() {
+    let tmp = TempCrateCopy::from_current_crate();
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+
+    for (decl, expected_err) in [
+        // Value-namespace const and static items (including mut, extern-block safe/unsafe, inherent impl).
+        ("pub(crate) const RawZip: u8 = 0;", "const RawZip must remain private to package::authority"),
+        ("pub(crate) const part_bytes: usize = 0;", "const part_bytes must remain private to package::authority"),
+        ("pub const r#part_bytes: usize = 0;", "const part_bytes must remain private to package::authority"),
+        ("impl SealedPackage { pub(crate) const part_bytes: usize = 0; }", "const part_bytes must remain private to package::authority"),
+        ("pub static RawZip: u8 = 0;", "static RawZip must remain private to package::authority"),
+        ("pub(crate) static part_bytes: usize = 0;", "static part_bytes must remain private to package::authority"),
+        ("pub(crate) static mut RawZip: u8 = 0;", "static RawZip must remain private to package::authority"),
+        ("pub(crate) static mut r#part_bytes: usize = 0;", "static part_bytes must remain private to package::authority"),
+        ("unsafe extern \"C\" { pub safe static RawZip: u8; }", "static RawZip must remain private to package::authority"),
+        ("unsafe extern \"C\" { pub unsafe static part_bytes: usize; }", "static part_bytes must remain private to package::authority"),
+        // Rust 2024 extern-block safe fn and inherent impl method.
+        ("unsafe extern \"C\" { pub safe fn part_bytes(); }", "fn part_bytes must remain private to package::authority"),
+        ("impl SealedPackage { pub(crate) fn part_bytes() {} }", "fn part_bytes must remain private to package::authority"),
+        // Module declarations.
+        ("pub mod RawZip {}", "mod RawZip must remain private to package::authority"),
+        ("pub(crate) mod r#SealedEntry;", "mod SealedEntry must remain private to package::authority"),
+        ("pub(crate) mod part_bytes {}", "mod part_bytes must remain private to package::authority"),
+        // Use re-exports (direct path, alias to forbidden name, renamed forbidden source, groups, self, raw idents).
+        ("pub use self::RawZip;", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use self::SealedPackage as RawZip;", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use self::helper as part_bytes;", "use part_bytes must remain private to package::authority"),
+        ("pub(crate) use self::RawZip as PublicAlias;", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use self::{SealedPackage, RawDirectoryView};", "use RawDirectoryView must remain private to package::authority"),
+        ("pub(crate) use self::RecordMeta::{self};", "use RecordMeta must remain private to package::authority"),
+        (
+            "pub(crate) use self::SealedPackage::{self as r#UnconditionalArchiveFatalProof};",
+            "use UnconditionalArchiveFatalProof must remain private to package::authority",
+        ),
+        ("pub use ::self::r#RawZip;", "use RawZip must remain private to package::authority"),
+        // Extern crate declarations.
+        ("pub extern crate RawZip;", "extern crate RawZip must remain private to package::authority"),
+        ("pub(crate) extern crate std as RawZip;", "extern crate RawZip must remain private to package::authority"),
+        ("pub(crate) extern crate std as r#part_bytes;", "extern crate part_bytes must remain private to package::authority"),
+    ] {
+        let mutated = format!("{orig}\n{decl}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        let err = audit_crate_boundary(&tmp.root).expect_err("forbidden declaration must fail visibility audit");
+        assert_eq!(err, expected_err, "unexpected visibility audit error for `{decl}`");
+    }
+
+    for control in [
+        "pub(crate) const PART_BYTES_CONTROL: usize = 0;",
+        "pub(crate) static SAFE_STATIC_CONTROL: usize = 0;",
+        "pub(crate) mod safe_mod_control {}",
+        "pub(crate) use crate::resolution::Resolution;",
+        "pub(crate) use self::open::SafeHelper;",
+        "pub(crate) use self::SealedPackage as _;",
+        "pub(crate) extern crate std as safe_std_control;",
+    ] {
+        let mutated = format!("{orig}\n{control}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        audit_crate_boundary(&tmp.root).unwrap_or_else(|e| panic!("control `{control}` must pass visibility audit: {e}"));
+    }
+
+    fs::write(&authority_path, &orig).unwrap();
+}
+
 struct TempCrateCopy {
     root: PathBuf,
 }
@@ -1269,7 +1405,7 @@ fn count_withheld_ctors_excluding_nested_fns(tokens: &[TokenTree], count: &mut u
 fn skip_fn_modifiers(tokens: &[TokenTree], mut next: usize) -> usize {
     loop {
         match tokens.get(next) {
-            Some(TokenTree::Ident(id)) if matches!(id.to_string().as_str(), "const" | "async" | "unsafe") => {
+            Some(TokenTree::Ident(id)) if matches!(id.to_string().as_str(), "const" | "async" | "safe" | "unsafe") => {
                 next += 1;
             }
             Some(TokenTree::Ident(id)) if id == "extern" => {
@@ -1286,25 +1422,182 @@ fn skip_fn_modifiers(tokens: &[TokenTree], mut next: usize) -> usize {
     }
 }
 
+fn skip_trait_modifiers(tokens: &[TokenTree], mut next: usize) -> usize {
+    while matches!(tokens.get(next), Some(TokenTree::Ident(id)) if matches!(id.to_string().as_str(), "unsafe" | "auto" | "const")) {
+        next += 1;
+    }
+    next
+}
+
+fn normalized_ident_at(tokens: &[TokenTree], idx: usize) -> Option<String> {
+    match tokens.get(idx) {
+        Some(TokenTree::Ident(id)) => Some(normalize_ident_name(&id.to_string()).to_string()),
+        _ => None,
+    }
+}
+
+fn is_forbidden_name(name: &str, forbidden_types: &[&str], forbidden_fns: &[&str]) -> bool {
+    forbidden_types.contains(&name) || forbidden_fns.contains(&name)
+}
+
+fn check_pub_type_or_mod_item(tokens: &[TokenTree], after_vis: usize, forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<bool, String> {
+    if let (Some(TokenTree::Ident(kw)), Some(name_s)) = (tokens.get(after_vis), normalized_ident_at(tokens, after_vis + 1)) {
+        let kw_s = kw.to_string();
+        if matches!(kw_s.as_str(), "struct" | "enum" | "union" | "type") {
+            if forbidden_types.contains(&name_s.as_str()) {
+                return Err(format!("{kw_s} {name_s} must remain private to package::authority"));
+            }
+            return Ok(true);
+        }
+        if kw_s == "mod" {
+            if is_forbidden_name(&name_s, forbidden_types, forbidden_fns) {
+                return Err(format!("mod {name_s} must remain private to package::authority"));
+            }
+            return Ok(true);
+        }
+    }
+    let trait_kw_idx = skip_trait_modifiers(tokens, after_vis);
+    if is_keyword(tokens, trait_kw_idx, "trait")
+        && let Some(name_s) = normalized_ident_at(tokens, trait_kw_idx + 1)
+    {
+        if forbidden_types.contains(&name_s.as_str()) {
+            return Err(format!("trait {name_s} must remain private to package::authority"));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn check_pub_fn_item(tokens: &[TokenTree], after_vis: usize, forbidden_fns: &[&str]) -> Result<bool, String> {
+    let fn_kw_idx = skip_fn_modifiers(tokens, after_vis);
+    if is_keyword(tokens, fn_kw_idx, "fn")
+        && let Some(name_s) = normalized_ident_at(tokens, fn_kw_idx + 1)
+    {
+        if forbidden_fns.contains(&name_s.as_str()) {
+            return Err(format!("fn {name_s} must remain private to package::authority"));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn check_pub_value_item(tokens: &[TokenTree], after_vis: usize, forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
+    if is_keyword(tokens, after_vis, "const")
+        && let Some(name_s) = normalized_ident_at(tokens, after_vis + 1)
+    {
+        if is_forbidden_name(&name_s, forbidden_types, forbidden_fns) {
+            return Err(format!("const {name_s} must remain private to package::authority"));
+        }
+        return Ok(());
+    }
+    let static_kw_idx = if matches!(tokens.get(after_vis), Some(TokenTree::Ident(id)) if matches!(id.to_string().as_str(), "safe" | "unsafe")) {
+        after_vis + 1
+    } else {
+        after_vis
+    };
+    if is_keyword(tokens, static_kw_idx, "static") {
+        let name_idx = if is_keyword(tokens, static_kw_idx + 1, "mut") { static_kw_idx + 2 } else { static_kw_idx + 1 };
+        if let Some(name_s) = normalized_ident_at(tokens, name_idx)
+            && is_forbidden_name(&name_s, forbidden_types, forbidden_fns)
+        {
+            return Err(format!("static {name_s} must remain private to package::authority"));
+        }
+    }
+    Ok(())
+}
+
+fn check_pub_use_tree(tokens: &[TokenTree], parent_leaf: Option<&str>, forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
+    for entry in tokens.split(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ',')) {
+        if !entry.is_empty() {
+            check_pub_use_entry(entry, parent_leaf, forbidden_types, forbidden_fns)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_pub_use_entry(entry: &[TokenTree], parent_leaf: Option<&str>, forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
+    let mut i = usize::from(is_path_colon_colon(entry, 0)) * 2;
+    let mut last_segment: Option<String> = None;
+    while i < entry.len() {
+        match &entry[i] {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                let next_parent = last_segment.as_deref().or(parent_leaf);
+                return check_pub_use_tree(&inner, next_parent, forbidden_types, forbidden_fns);
+            }
+            TokenTree::Punct(p) if p.as_char() == '*' => return Ok(()),
+            TokenTree::Ident(id) => {
+                let raw = id.to_string();
+                if is_path_colon_colon(entry, i + 1) {
+                    last_segment = Some(normalize_ident_name(&raw).to_string());
+                    i += 3;
+                    continue;
+                }
+                let source_name = if raw == "self" { parent_leaf } else { Some(normalize_ident_name(&raw)) };
+                if let Some(src) = source_name
+                    && is_forbidden_name(src, forbidden_types, forbidden_fns)
+                {
+                    return Err(format!("use {src} must remain private to package::authority"));
+                }
+                if is_keyword(entry, i + 1, "as")
+                    && let Some(TokenTree::Ident(alias)) = entry.get(i + 2)
+                {
+                    let alias_raw = alias.to_string();
+                    let alias_s = normalize_ident_name(&alias_raw);
+                    if alias_raw != "_" && is_forbidden_name(alias_s, forbidden_types, forbidden_fns) {
+                        return Err(format!("use {alias_s} must remain private to package::authority"));
+                    }
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+fn check_pub_extern_crate(tokens: &[TokenTree], name_idx: usize, forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
+    let Some(crate_s) = normalized_ident_at(tokens, name_idx) else {
+        return Ok(());
+    };
+    if is_forbidden_name(&crate_s, forbidden_types, forbidden_fns) {
+        return Err(format!("extern crate {crate_s} must remain private to package::authority"));
+    }
+    if is_keyword(tokens, name_idx + 1, "as")
+        && let Some(TokenTree::Ident(alias)) = tokens.get(name_idx + 2)
+    {
+        let alias_raw = alias.to_string();
+        let alias_s = normalize_ident_name(&alias_raw);
+        if alias_raw != "_" && is_forbidden_name(alias_s, forbidden_types, forbidden_fns) {
+            return Err(format!("extern crate {alias_s} must remain private to package::authority"));
+        }
+    }
+    Ok(())
+}
+
 fn check_pub_item_at(tokens: &[TokenTree], pub_idx: usize, forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
     let mut after_vis = pub_idx + 1;
     if matches!(tokens.get(after_vis), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
         after_vis += 1;
     }
-    let kw_idx = skip_fn_modifiers(tokens, after_vis);
-    let (Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(name))) = (tokens.get(kw_idx), tokens.get(kw_idx + 1)) else {
+    if is_keyword(tokens, after_vis, "use") {
+        let use_start = after_vis + 1;
+        let use_end = tokens[use_start..]
+            .iter()
+            .position(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ';'))
+            .map_or(tokens.len(), |rel| use_start + rel);
+        return check_pub_use_tree(&tokens[use_start..use_end], None, forbidden_types, forbidden_fns);
+    }
+    if is_keyword(tokens, after_vis, "extern") && is_keyword(tokens, after_vis + 1, "crate") {
+        return check_pub_extern_crate(tokens, after_vis + 2, forbidden_types, forbidden_fns);
+    }
+    if check_pub_type_or_mod_item(tokens, after_vis, forbidden_types, forbidden_fns)? {
         return Ok(());
-    };
-    let kw_s = kw.to_string();
-    let name_raw = name.to_string();
-    let name_s = normalize_ident_name(&name_raw);
-    if kw_idx == after_vis && matches!(kw_s.as_str(), "struct" | "enum") && forbidden_types.contains(&name_s) {
-        return Err(format!("{kw_s} {name_s} must remain private to package::authority"));
     }
-    if kw_s == "fn" && forbidden_fns.contains(&name_s) {
-        return Err(format!("fn {name_s} must remain private to package::authority"));
+    if check_pub_fn_item(tokens, after_vis, forbidden_fns)? {
+        return Ok(());
     }
-    Ok(())
+    check_pub_value_item(tokens, after_vis, forbidden_types, forbidden_fns)
 }
 
 fn audit_authority_visibility(tokens: &[TokenTree], forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
