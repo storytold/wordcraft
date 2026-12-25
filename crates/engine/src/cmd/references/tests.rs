@@ -406,14 +406,21 @@ fn toc_entries_leave_out_tracked_deletions() {
 
 /// #4535: a numbered heading deleted as a whole (text and paragraph mark) under Track Changes gets
 /// no entry and takes no number, so the next heading's entry is numbered as it is once accepted.
-/// That holds too when the deletion starts after the bookmark the TOC put at the heading's start.
+/// That holds too when the deletion starts after the bookmark the TOC put at the heading's start,
+/// or leaves a picture: accepting joins the next heading into what is left, so they take one number.
 #[test]
 fn toc_skips_a_heading_deleted_as_a_whole() {
-    for start in [0, wordcraft_doc::para::OBJ.len_utf8()] {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    // From the start, from after the TOC's bookmark, and from after a picture after it.
+    for (start, picture) in [(0, false), (obj, false), (2 * obj, true)] {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nGone\nNext\nBody"));
         for t in ["Gone", "Next"] {
             s.run("select.text", &json!({"text": t})).unwrap();
             s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        }
+        if picture {
+            s.sel = Selection::caret(Pos::body(1, 0));
+            s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
         }
         let num = std::sync::Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
         for b in s.doc.body.iter_mut() {
@@ -429,12 +436,13 @@ fn toc_skips_a_heading_deleted_as_a_whole() {
         s.run("review.trackChanges", &json!({"value": true})).unwrap();
         s.run("select.range", &json!({"anchor": {"block": 1, "off": start}, "focus": {"block": 2, "off": 0}})).unwrap();
         s.run("text.delete", &json!({})).unwrap();
+        assert_eq!(s.doc.body[1].as_para().unwrap().live_objects().iter().any(|o| matches!(o, InlineObject::Image { .. })), picture);
         let gone = s.doc.body[1].as_para().unwrap();
         assert!(gone.mark.del.is_some() && gone.final_text().is_empty(), "the heading is tracked-deleted as a whole");
         s.run("references.updateToc", &json!({})).unwrap();
         let entries = toc1(&s);
-        assert_eq!(entries.len(), 1, "start {start}: {entries:?}");
-        assert!(entries[0].starts_with("1.\tNext\t"), "start {start}: {entries:?}");
+        assert_eq!(entries.len(), 1, "start {start}, picture {picture}: {entries:?}");
+        assert!(entries[0].starts_with("1.\tNext\t"), "start {start}, picture {picture}: {entries:?}");
         // Accepted, one numbered heading is left, and it reads "Next".
         s.run("review.acceptAll", &json!({})).unwrap();
         let headings: Vec<String> = s
@@ -445,7 +453,7 @@ fn toc_skips_a_heading_deleted_as_a_whole() {
             .filter(|p| p.props.numbering.is_some_and(|n| n.num == num))
             .map(|p| p.plain_text())
             .collect();
-        assert_eq!(headings, ["Next"], "start {start}");
+        assert_eq!(headings, ["Next"], "start {start}, picture {picture}");
     }
 }
 
