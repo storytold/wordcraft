@@ -9,6 +9,9 @@ use super::{Block, Border, FloatAlign, Page, ParaLayout, Paragraph, Rect, Sectio
 pub(crate) struct PageBuilder<'a> {
     pub(crate) pages: Vec<Page>,
     pub(crate) sect: &'a SectionProps,
+    /// The section the current page started in, whose width and mirrored shift the page keeps when
+    /// a continuous section starts on it.
+    pub(crate) page_sect: &'a SectionProps,
     /// The current document section's numbering format, even when reflow uses first-section page geometry.
     pub(crate) page_format: wordcraft_doc::section::NumFormat,
     pub(crate) sect_idx: usize,
@@ -328,6 +331,7 @@ impl PageBuilder<'_> {
         self.page_items_start = decor.len();
         self.block_marks.clear();
         self.page_valign = s.valign;
+        self.page_sect = s;
         self.pages.push(Page { w, h, section: self.sect_idx, number: self.number, body, first_block, items: decor, ..Default::default() });
         self.behind.push(0);
         self.col = 0;
@@ -432,14 +436,16 @@ impl PageBuilder<'_> {
     }
     /// The room beside body paragraph `p`, laid out `width` wide from `dx` into the current column,
     /// up to the paper's edges once mirrored margins have moved an even page's text
-    /// ([`para::ParaEnv::page_room`]). `None` when it has no tab: its layout doesn't depend
+    /// ([`para::ParaEnv::page_room`]): the paper and that move are those of the section the page
+    /// started in, also after a continuous break. `None` when it has no tab: its layout doesn't depend
     /// on the room, so it keeps its cached layout from one column or page to another.
     pub(crate) fn tab_room(&self, ctx: &Ctx, p: &Paragraph, (dx, width): (f32, f32)) -> Option<para::PageRoom> {
         if !p.text.contains('\t') {
             return None;
         }
-        let left = self.col_x() + page_frame(self, ctx.mirror).sides().2 + dx;
-        Some(para::PageRoom { left, right: self.sect.page_w - left - width })
+        let page = PageFrame { sect: self.page_sect, ..page_frame(self, ctx.mirror) };
+        let left = self.col_x() + page.sides().2 + dx;
+        Some(para::PageRoom { left, right: self.page_sect.page_w - left - width })
     }
     pub(crate) fn at_top(&self) -> bool {
         self.y <= self.top + 0.01

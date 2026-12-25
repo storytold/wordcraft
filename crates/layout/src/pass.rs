@@ -197,6 +197,7 @@ fn new_page_builder<'p>(
     PageBuilder {
         pages: Vec::new(),
         sect,
+        page_sect: sect,
         page_format,
         sect_idx: 0,
         col: 0,

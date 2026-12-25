@@ -2078,6 +2078,42 @@ fn far_right_tab_ends_at_the_paper_edge_on_mirrored_pages() {
     assert_text_ends(&lay(&d), 1, 10, 612.0, "a paragraph starting on an even page");
 }
 
+/// A continuous section goes on the page the section before it started, so the paper's edge there
+/// is that page's: its width, and on an even page its mirrored margins (Word 2010 documents). The
+/// next page is the new section's own.
+#[test]
+fn far_right_tab_after_a_continuous_break_ends_at_its_pages_paper_edge() {
+    use wordcraft_doc::para::PAGE_BREAK;
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let doc = |text: &str, pos: f32| {
+        let mut d = far_tab_doc(text, pos);
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+        d.last_section.start = SectionStart::Continuous;
+        d
+    };
+    // A Letter page, then a section 400 pt wide.
+    let text = format!("First\nDate\t1 May{PAGE_BREAK}Date\t2 May");
+    for (pos, first, second) in [(400.0, 472.0, 400.0), (800.0, 612.0, 400.0)] {
+        let mut d = doc(&text, pos);
+        d.last_section.page_w = 400.0;
+        let l = lay(&d);
+        assert_eq!(l.pages.iter().map(|p| p.w).collect::<Vec<_>>(), [612.0, 400.0]);
+        assert_text_ends(&l, 1, 10, first, &format!("stop at {pos}, on the Letter page"));
+        assert_text_ends(&l, 1, 21, second, &format!("stop at {pos}, on the narrow page"));
+    }
+    // An even page mirrored for margins of 108 and 36 pt (72 pt to the left), then the reverse.
+    for (pos, want) in [(576.0, 540.0), (800.0, 612.0)] {
+        let mut d = doc("First\nDate\t1 May", pos);
+        d.settings.mirror_margins = true;
+        let even = SectionProps { margin_left: 108.0, margin_right: 36.0, page_num_start: Some(2), ..Default::default() };
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(even));
+        (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 108.0);
+        let l = lay(&d);
+        assert_eq!(l.pages.iter().map(|p| p.number).collect::<Vec<_>>(), [2]);
+        assert_text_ends(&l, 1, 10, want, &format!("stop at {pos}, on a mirrored page"));
+    }
+}
+
 /// `text` in Word 2010's layout (compatibility mode 14), every paragraph with a right tab stop at
 /// `pos`, on a Letter page.
 fn far_tab_doc(text: &str, pos: f32) -> Document {
