@@ -1,5 +1,14 @@
 use super::{Arc, Border, ParaLayout, Path, Rect, Rgb, Spin, StoryRef, TextDirection, Wrap};
 
+/// The foot of a table cell: what a page its row is split on keeps below its text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellFoot {
+    /// Where its content ends, its last paragraph's space after included.
+    pub end: f32,
+    /// The bottom cell margin and border band below that.
+    pub below: f32,
+}
+
 /// Something placed on a page (page coordinates, points, y down).
 #[derive(Clone, Debug)]
 pub enum Placed {
@@ -89,6 +98,9 @@ pub enum Placed {
         /// Its row is exactly as tall as it says and the content is taller: what runs past the
         /// cell is cut off when drawn, as in Word.
         clip: bool,
+        /// What its text needs below it on a page; `None` for turned text, a covered cell and a
+        /// row of an exact height.
+        foot: Option<CellFoot>,
     },
     /// The area of a picture, shape or text box, for hit testing, selection handles and dragging
     /// (drawn by `Image`/`Shape`/`Lines`). The object is the U+FFFC at byte `off` of paragraph
@@ -119,13 +131,16 @@ impl Placed {
                 *x += dx;
                 *y += dy;
             }
-            Placed::Fill { rect, .. }
-            | Placed::Image { rect, .. }
-            | Placed::Shape { rect, .. }
-            | Placed::Graphic { rect, .. }
-            | Placed::Cell { rect, .. } => {
+            Placed::Fill { rect, .. } | Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
+            }
+            Placed::Cell { rect, foot, .. } => {
+                rect.x += dx;
+                rect.y += dy;
+                if let Some(foot) = foot {
+                    foot.end += dy;
+                }
             }
             Placed::Object { rect, origin, .. } => {
                 rect.x += dx;
@@ -197,12 +212,12 @@ impl Placed {
                     *t = turn;
                 }
             }
-            Placed::Fill { rect, .. }
-            | Placed::Image { rect, .. }
-            | Placed::Shape { rect, .. }
-            | Placed::Graphic { rect, .. }
-            | Placed::Cell { rect, .. } => {
+            Placed::Fill { rect, .. } | Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } => {
                 *rect = turn_rect(turn, x, y, *rect);
+            }
+            Placed::Cell { rect, foot, .. } => {
+                *rect = turn_rect(turn, x, y, *rect);
+                *foot = None;
             }
             Placed::Object { rect, origin, group_boxes, .. } => {
                 let old = *rect;
