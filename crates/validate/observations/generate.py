@@ -169,7 +169,7 @@ def stop_recognizer(process, directory):
 def recognizer_target_dir():
     env_target = os.environ.get('CARGO_TARGET_DIR')
     if env_target:
-        return Path(env_target)
+        return Path(env_target).resolve()
     return Path(__file__).resolve().parents[3] / 'target/observation-recognizer'
 
 
@@ -186,7 +186,7 @@ def recognize(sources, *, files=None, dirs=None):
         build_start=time.perf_counter()
         build=subprocess.run(['cargo', 'build', '--locked', '--quiet', '--manifest-path', str(manifest),
                               '--target-dir', str(target), '--message-format=json'],
-                             check=True, stdout=subprocess.PIPE, text=True)
+                             check=True, stdout=subprocess.PIPE, text=True, encoding='utf-8')
         if _TIMINGS: print(f'recognizer build: {time.perf_counter()-build_start:.3f}s', file=sys.stderr)
         executable=recognizer_artifact(build.stdout, manifest)
         directory=tempfile.TemporaryDirectory(prefix='wordcraft-observation-recognizer-')
@@ -194,7 +194,7 @@ def recognize(sources, *, files=None, dirs=None):
             binary=recognizer_binary(executable, directory.name)
             if _TIMINGS: print(f'recognizer artifact: {executable}', file=sys.stderr)
             _RECOGNIZER = subprocess.Popen([str(binary)],
-                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
         except BaseException:
             directory.cleanup()
             raise
@@ -567,10 +567,10 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
 
 def declarations(sources, *, dirs=(), extra_files=()):
     rows=[];errors=[]
-    providers_text = (Path(__file__).parent / 'representation-contracts.json').read_text()
+    providers_text = (Path(__file__).parent / 'representation-contracts.json').read_text(encoding='utf-8')
     providers = json.loads(providers_text)
     seen_providers = set()
-    entry_loss_text = (Path(__file__).parent / 'entry-loss-contracts.json').read_text()
+    entry_loss_text = (Path(__file__).parent / 'entry-loss-contracts.json').read_text(encoding='utf-8')
     entry_loss = json.loads(entry_loss_text)
     seen_entry_loss = {}
     FIELDS.clear(); FIELDS.update(BASE_FIELDS)
@@ -581,7 +581,7 @@ def declarations(sources, *, dirs=(), extra_files=()):
     all_files = set(sources) | set(extra_files)
     path_tree = PathTree(files=all_files, dirs=dirs)
     recognized = recognize(audited, files=all_files, dirs=dirs)
-    reader_contracts = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text())
+    reader_contracts = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text(encoding='utf-8'))
     allowed_readers = Counter(json.dumps(r, sort_keys=True) for r in reader_contracts['readers'])
     actual_readers = Counter(json.dumps(r, sort_keys=True) for f in recognized.values() for r in f['readers'])
     for record in actual_readers - allowed_readers:
@@ -671,7 +671,7 @@ def outputs(rows):
         'Duplicate relationship IDs bind the first XML declaration in every reference path; swapping duplicates changes binding evidence.\n\n'
         '| Helper | Rules/conclusion | Collections/accessors | Intentional scope | Incompleteness causes | Fallback | Unknown package identity |\n'
         '|---|---|---|---|---|---|---|\n')
-    policy = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text())
+    policy = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text(encoding='utf-8'))
     pairs = sorted({r['type']+' + '+r['derive'] for r in policy['readers']})
     marker = '| Helper | Rules/conclusion |'
     at = header.index(marker)
@@ -1240,18 +1240,40 @@ def checked_mutations():
 
 
 def scan_src_inventory(src_root):
-    sources = {p.relative_to(src_root).as_posix(): p.read_text() for p in sorted(src_root.rglob('*.rs'))}
-    source_dirs = frozenset(
-        p.relative_to(src_root).as_posix()
-        for p in sorted(src_root.rglob('*'))
-        if p.is_dir() and not p.is_symlink()
-    )
-    extra_files = frozenset(
-        p.relative_to(src_root).as_posix()
-        for p in sorted(src_root.rglob('*'))
-        if not p.is_dir() and p.suffix != '.rs'
-    )
-    return sources, source_dirs, extra_files
+    src_root = Path(src_root)
+    sources = {}
+    source_dirs = set()
+    extra_files = set()
+    # Single non-following walk: directories named `*.rs` are traversed as dirs (never read as
+    # text), directory symlinks are never followed and are recorded in `extra_files` (so they
+    # stay occupied and cannot satisfy `..` traversal), and dangling symlinks (including `*.rs`)
+    # are recorded in `extra_files` without opening their targets.
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        real_dirs = []
+        for dn in dirnames:
+            entry = cur / dn
+            rel = entry.relative_to(src_root).as_posix()
+            if entry.is_symlink():
+                extra_files.add(rel)
+            else:
+                source_dirs.add(rel)
+                real_dirs.append(dn)
+        dirnames[:] = real_dirs
+        for fn in filenames:
+            entry = cur / fn
+            rel = entry.relative_to(src_root).as_posix()
+            try:
+                is_reg_file = entry.is_file()
+            except OSError:
+                is_reg_file = False
+            if entry.suffix == '.rs' and is_reg_file:
+                sources[rel] = entry.read_text(encoding='utf-8')
+            else:
+                extra_files.add(rel)
+    return sources, frozenset(source_dirs), frozenset(extra_files)
 
 
 def occupied_inventory_paths(sources, *, dirs=(), extra_files=(), extra_reserved=()):
@@ -1407,10 +1429,10 @@ def case_pool(rows, mutations, controls, jobs, timings):
         children=[]
         try:
             for index in range(jobs):
-                stdin=stack.enter_context(tempfile.TemporaryFile(mode='w+t'))
+                stdin=stack.enter_context(tempfile.TemporaryFile(mode='w+t', encoding='utf-8'))
                 json.dump(rows, stdin); stdin.seek(0)
-                stdout=stack.enter_context(tempfile.TemporaryFile(mode='w+t'))
-                stderr=stack.enter_context(tempfile.TemporaryFile(mode='w+t'))
+                stdout=stack.enter_context(tempfile.TemporaryFile(mode='w+t', encoding='utf-8'))
+                stderr=stack.enter_context(tempfile.TemporaryFile(mode='w+t', encoding='utf-8'))
                 command=[sys.executable, str(Path(__file__).resolve()), '--self-test',
                          '--shard', f'{index}/{jobs}', '--no-verify']
                 if timings: command.append('--timings')
@@ -1519,8 +1541,72 @@ def ident_fs_collision_self_test():
         write_new_text(root / final_outer / 'README.md', '')
         final_shared = choose_unused_ident('shared', inv_occupied, reserved={final_outer}, fs_root=root)
         write_new_text(root / f'{final_shared}.rs', '')
-        assert (root / 'Outer/README.md').read_text() == 'real dir\n'
-        assert (root / 'Shared.rs').read_text() == '// keep original\n'
+        assert (root / 'Outer/README.md').read_text(encoding='utf-8') == 'real dir\n'
+        assert (root / 'Shared.rs').read_text(encoding='utf-8') == '// keep original\n'
+
+
+def scan_inventory_and_symlink_self_test():
+    # Verify scan_src_inventory and symlink-preserving copytree handle directories named `*.rs`,
+    # dangling symlinks (including `*.rs`), directory symlinks, directory symlink loops, and live
+    # `.rs` file symlinks without crashing, looping, or dropping entries from inventory.
+    with tempfile.TemporaryDirectory(prefix='wordcraft-validate-scan-') as directory:
+        root = Path(directory) / 'src'
+        root.mkdir()
+        write_new_text(root / 'lib.rs', 'pub fn ok() {}\n')
+        (root / 'dir_mod.rs').mkdir()
+        write_new_text(root / 'dir_mod.rs/inner.rs', 'pub fn inner() {}\n')
+        (root / 'pkg').mkdir()
+        write_new_text(root / 'pkg/note.txt', 'hello\n')
+
+        symlinks_created = False
+        if hasattr(os, 'symlink'):
+            try:
+                os.symlink(root / 'nonexistent.rs', root / 'dangling.rs')
+                os.symlink(root / 'nonexistent', root / 'broken_link')
+                os.symlink(Path('.'), root / 'loop_dir')
+                os.symlink(Path('pkg'), root / 'dir_link')
+                os.symlink(Path('pkg'), root / 'dir_link.rs')
+                os.symlink(Path('cycle_b.rs'), root / 'cycle_a.rs')
+                os.symlink(Path('cycle_a.rs'), root / 'cycle_b.rs')
+                os.symlink(Path('lib.rs'), root / 'file_link.rs')
+                symlinks_created = True
+            except OSError:
+                pass
+
+        sources, source_dirs, extra_files = scan_src_inventory(root)
+        assert 'lib.rs' in sources and 'dir_mod.rs/inner.rs' in sources
+        assert 'dir_mod.rs' in source_dirs and 'pkg' in source_dirs
+        assert 'dir_mod.rs' not in sources
+        assert 'pkg/note.txt' in extra_files
+
+        occupied = occupied_inventory_paths(sources, dirs=source_dirs, extra_files=extra_files)
+        assert choose_unused_ident('dir_mod', occupied) == 'dir_mod_1'
+
+        if symlinks_created:
+            assert 'file_link.rs' in sources
+            assert 'dangling.rs' not in sources and 'dangling.rs' in extra_files
+            assert 'broken_link' in extra_files
+            assert 'dir_link' not in source_dirs and 'dir_link' in extra_files
+            assert 'dir_link.rs' not in sources and 'dir_link.rs' in extra_files
+            assert 'cycle_a.rs' not in sources and 'cycle_a.rs' in extra_files
+            assert 'cycle_b.rs' not in sources and 'cycle_b.rs' in extra_files
+            assert 'loop_dir' not in source_dirs and 'loop_dir' in extra_files
+            assert choose_unused_ident('dir_link', occupied) == 'dir_link_1'
+            assert choose_unused_ident('dangling', occupied) == 'dangling_1'
+
+            tree = PathTree(files=set(sources) | set(extra_files), dirs=source_dirs)
+            for non_dir in ('dir_link', 'loop_dir', 'dangling.rs'):
+                try:
+                    tree.check_dir(non_dir, f'{non_dir}/../lib.rs')
+                except ValueError as err:
+                    assert f"non-directory '{non_dir}'" in str(err), f'unexpected symlink check_dir error: {err}'
+                else:
+                    raise AssertionError(f'PathTree allowed .. traversal across symlink {non_dir}')
+
+            copied = Path(directory) / 'copied_src'
+            shutil.copytree(root, copied, symlinks=True)
+            copied_sources, copied_dirs, copied_extra = scan_src_inventory(copied)
+            assert copied_sources == sources and copied_dirs == source_dirs and copied_extra == extra_files
 
 
 def module_audit_self_test(sources, rows, *, dirs=(), extra_files=(), src_root=None):
@@ -2023,11 +2109,12 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
     # module_audit_self_test, mutations, positive controls, and shard workers.
     with tempfile.TemporaryDirectory(prefix='wordcraft-validate-e2e-') as directory:
         tmp_crate = Path(directory) / 'validate'
-        shutil.copytree(root / 'src', tmp_crate / 'src')
+        shutil.copytree(root / 'src', tmp_crate / 'src', symlinks=True)
         shutil.copytree(
             root / 'observations',
             tmp_crate / 'observations',
             ignore=shutil.ignore_patterns('target', '__pycache__'),
+            symlinks=True,
         )
         shutil.copy2(root / 'observation-contracts.md', tmp_crate / 'observation-contracts.md')
 
@@ -2051,9 +2138,43 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
                 readme_path.parent.mkdir()
                 write_new_text(readme_path, '')
 
+        # Also seed an unrelated directory named `*.rs` and (where symlinks are supported)
+        # dangling/directory/cyclic symlinks to verify end-to-end --check and --self-test survival.
+        pre_sources, pre_dirs, pre_extra = scan_src_inventory(src_dir)
+        pre_occupied = occupied_inventory_paths(
+            pre_sources, dirs=pre_dirs, extra_files=pre_extra, extra_reserved=EXCLUDED_SOURCES,
+        )
+        dir_rs_stem = choose_unused_ident('dir_rs_e2e', pre_occupied, prefixes=('',), fs_root=src_dir)
+        dir_rs_path = src_dir / f'{dir_rs_stem}.rs'
+        dir_rs_path.mkdir()
+        write_new_text(dir_rs_path / 'README.md', 'Directory ending in .rs.\n')
+        if hasattr(os, 'symlink'):
+            e2e_reserved = {dir_rs_stem}
+            missing_target = choose_unused_ident(
+                'missing_e2e_target', pre_occupied, prefixes=('',), reserved=e2e_reserved, fs_root=src_dir,
+            )
+            e2e_reserved.add(missing_target)
+            dir_link_target = (
+                Path('package')
+                if (src_dir / 'package').is_dir() and not (src_dir / 'package').is_symlink()
+                else Path(f'{dir_rs_stem}.rs')
+            )
+            for base, suffix, target in (
+                ('broken_link_e2e', '', Path(missing_target)),
+                ('dangling_e2e', '.rs', Path(f'{missing_target}.rs')),
+                ('loop_dir_e2e', '', Path('.')),
+                ('dir_link_e2e', '', dir_link_target),
+            ):
+                stem = choose_unused_ident(base, pre_occupied, prefixes=('',), reserved=e2e_reserved, fs_root=src_dir)
+                e2e_reserved.add(stem)
+                try:
+                    os.symlink(target, src_dir / f'{stem}{suffix}')
+                except OSError:
+                    break
+
         plain_check = subprocess.run(
             [sys.executable, str(tmp_crate / 'observations/generate.py'), '--check'],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
         )
         if plain_check.returncode != 0 or expected_consumers not in plain_check.stdout:
             raise ValueError(
@@ -2062,13 +2183,12 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
             )
 
         lib_path = src_dir / 'lib.rs'
-        lib_text = lib_path.read_text()
+        lib_text = lib_path.read_text(encoding='utf-8')
         e2e_sources, e2e_dirs, e2e_extra = scan_src_inventory(src_dir)
-        fs_entries = frozenset(p.relative_to(src_dir).as_posix() for p in src_dir.rglob('*'))
         e2e_occupied = occupied_inventory_paths(
             e2e_sources,
             dirs=e2e_dirs,
-            extra_files=e2e_extra | fs_entries,
+            extra_files=e2e_extra,
             extra_reserved=EXCLUDED_SOURCES,
         )
 
@@ -2102,10 +2222,13 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
         empty_shared = f'{empty_shared_stem}.rs'
         write_new_text(src_dir / empty_shared, '')
 
+        if lib_path.is_symlink():
+            lib_path.unlink()
         lib_path.write_text(
             lib_text
             + f'\n#[cfg(test)]\nmod {outer_name} {{\n    #[path = "../{shared_name}"]\n    mod leaf;\n}}\n'
-            + f'\n#[cfg(test)]\nmod {empty_name} {{\n    #[path = "../{empty_shared}"]\n    mod leaf;\n}}\n'
+            + f'\n#[cfg(test)]\nmod {empty_name} {{\n    #[path = "../{empty_shared}"]\n    mod leaf;\n}}\n',
+            encoding='utf-8',
         )
 
         command = [
@@ -2118,7 +2241,7 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
         ]
         if timings:
             command.append('--timings')
-        result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
         if result.returncode != 0:
             raise ValueError(
                 f'end-to-end --check --self-test control with {outer_name}/README.md and colliding README dirs failed (exit {result.returncode}):\n'
@@ -2135,6 +2258,7 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
 def self_test(sources, rows, jobs=1, timings=False, *, dirs=(), extra_files=(), src_root=None):
     artifact_self_test()
     ident_fs_collision_self_test()
+    scan_inventory_and_symlink_self_test()
     module_audit_self_test(sources, rows, dirs=dirs, extra_files=extra_files, src_root=src_root)
     if not os.environ.get(_E2E_SELF_TEST_GUARD):
         # Regression check: colliding README-only directories matching both default
@@ -2243,8 +2367,8 @@ def main():
     # Verify currency before spending time on mutations, even on the default test path.
     for path,value in zip(files,values):
         if args.check or args.self_test:
-            verify_output(path.name, path.read_text() if path.exists() else '', value)
-        else: path.write_text(value)
+            verify_output(path.name, path.read_text(encoding='utf-8') if path.exists() else '', value)
+        else: path.write_text(value, encoding='utf-8')
     if args.self_test:
         self_test(
             sources, rows, args.jobs, args.timings, dirs=source_dirs, extra_files=extra_files, src_root=src_root,
