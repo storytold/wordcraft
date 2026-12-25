@@ -87,6 +87,7 @@ fn a_form_field_with_a_clearing_break_keeps_its_ff_data() {
     let xml = document_xml(&write(&d).unwrap());
     let ff = ff_data(&xml);
     assert!(ff.len() == 1 && ff[0].contains(r#"<w:name w:val="Name1"/>"#) && ff[0].contains(r#"<w:maxLength w:val="40"/>"#), "{xml}");
+    assert!(xml.contains(r#"w:clear="all""#), "the break keeps its clear: {xml}");
 }
 
 #[test]

@@ -255,7 +255,9 @@ impl Bridge {
                 let html = arg_str(c, 1)?;
                 self.begin_edit(s);
                 let at = delete_selection(s)?;
-                let base = s.doc.para_at(&at).map(|p| p.props_at(at.off).clone()).unwrap_or_default();
+                let mut base = s.doc.para_at(&at).map(|p| p.props_at(at.off).clone()).unwrap_or_default();
+                // A break's float clearing stays with that break.
+                base.break_clear = None;
                 let frag = rich::fragment(&html, true, &base);
                 let end = s.doc.insert_fragment(&at, &frag).map_err(|e| e.to_string())?;
                 s.sel = Selection::caret(end);
@@ -383,7 +385,7 @@ impl Bridge {
         }
         let at = delete_selection(s)?;
         let base = s.doc.para_at(&at).map(|p| p.props_at(at.off).clone()).unwrap_or_default();
-        let base = CharProps { style: base.style.filter(|st| !st.ends_with("Reference")), ..base };
+        let base = CharProps { style: base.style.filter(|st| !st.ends_with("Reference")), break_clear: None, ..base };
         let start = at.clone();
         let mut cur = s
             .doc

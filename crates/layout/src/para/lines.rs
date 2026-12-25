@@ -75,6 +75,8 @@ struct Breaker<'e> {
     /// The rest of the current row: spans on the far side of floating objects, left to right.
     row_rest: VecDeque<(f32, f32)>,
     row_first: usize,
+    /// The floats a text-wrapping break cleared, until the next line is placed below them.
+    clear: Option<BreakClear>,
     /// Spans skipped in a row because the next word didn't fit (see `Scan::skip`).
     skipped: usize,
     /// The paragraph goes on from the line of the one before (#3986): its first line starts right
@@ -278,6 +280,7 @@ impl<'e> Breaker<'e> {
             space_band: true,
             row_rest: VecDeque::new(),
             row_first: 0,
+            clear: None,
             skipped: 0,
             joined: env.joined,
             wrapped_tab: None,
@@ -311,6 +314,8 @@ impl<'e> Breaker<'e> {
         }
         let (mut guard, mut slots) = (0, 0);
         loop {
+            // Wrapping that moves the row down can bring it beside a cleared float again.
+            self.clear_floats(self.est_h, self.table_h);
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
             // its first line) is a block the first line must start below, with that space before
@@ -824,8 +829,17 @@ impl<'e> Breaker<'e> {
         if self.row_rest.is_empty() {
             self.top += even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
         }
-        if end == LineEnd::LineBreak {
-            self.clear_floats(pl);
+        // A clearing break is the line's last cluster; its clear holds while the next line looks
+        // for its row, however often that row moves down.
+        self.clear = if end == LineEnd::LineBreak {
+            self.i.checked_sub(1).and_then(|k| pl.clears.binary_search_by_key(&k, |c| c.0).ok()).and_then(|i| pl.clears.get(i)).map(|c| c.1)
+        } else {
+            None
+        };
+        if self.clear.is_some() && self.i >= self.n {
+            // The paragraph mark's line takes its whole height, with no text to judge it by.
+            let (.., h) = self.empty_line(pl);
+            self.clear_floats(h, h);
         }
         if self.i >= self.n {
             // A paragraph ending with a line break gets an empty last line.
@@ -837,12 +851,10 @@ impl<'e> Breaker<'e> {
         self.lines.len() > 200_000
     }
 
-    /// A text-wrapping break that clears floats (`w:clear`, the line's last cluster) starts the
-    /// next line below every float on the cleared side that its row would meet.
-    fn clear_floats(&mut self, pl: &ParaLayout) {
-        let Some(k) = self.i.checked_sub(1) else { return };
-        // `clears` is in cluster order.
-        let Some(&(_, clear)) = pl.clears.binary_search_by_key(&k, |c| c.0).ok().and_then(|i| pl.clears.get(i)) else { return };
+    /// After a text-wrapping break that clears floats (`w:clear`), the next row (`h` high) starts
+    /// below every float on the cleared side that it would meet.
+    fn clear_floats(&mut self, h: f32, table_h: f32) {
+        let Some(clear) = self.clear else { return };
         let (lo, hi) = (self.rp.indent_left, self.base_right);
         // A float's side is where its centre falls in the text column, whatever the indents: an
         // approximation for one text wraps on both sides.
@@ -854,13 +866,6 @@ impl<'e> Breaker<'e> {
             BreakClear::Left => left_of(e),
             BreakClear::Right => !left_of(e),
             BreakClear::None => false,
-        };
-        // The paragraph mark's line takes its whole height, with no text to judge it by.
-        let (h, table_h) = if self.i >= self.n {
-            let (.., h) = self.empty_line(pl);
-            (h, h)
-        } else {
-            (self.est_h, self.table_h)
         };
         // Each step passes the bottom of one at least.
         for _ in self.exclusions {

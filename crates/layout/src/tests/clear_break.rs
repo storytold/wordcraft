@@ -143,3 +143,22 @@ fn a_tall_mark_line_clears_the_float_below_its_text() {
         assert_eq!(tops_around("A\n", (1, BreakClear::All), &[(0.0, 100.0, 60.0, 160.0)], change), [0.0, 160.0]);
     }
 }
+
+/// Wrapping that moves the next line down past another float still clears the cleared side's
+/// floats it meets there.
+#[test]
+fn a_line_moved_down_by_wrapping_still_clears() {
+    let exact: fn(&mut Paragraph) = |p| p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    // Full width (judged right by its centre) from 20 to 100; on the left from 60 to 160.
+    let tops = tops_around("A\nB", (1, BreakClear::Left), &[(0.0, 468.0, 20.0, 100.0), (0.0, 100.0, 60.0, 160.0)], exact);
+    assert_eq!(tops, [0.0, 160.0]);
+}
+
+/// So does a line whose first word doesn't fit beside a float and moves down to the next row.
+#[test]
+fn a_word_moved_down_past_a_float_still_clears() {
+    let exact: fn(&mut Paragraph) = |p| p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    // Right of 50 (judged right by its centre) from 20 to 100; on the left from 60 to 160.
+    let tops = tops_around("A\nExtraordinarily", (1, BreakClear::Left), &[(50.0, 468.0, 20.0, 100.0), (0.0, 100.0, 60.0, 160.0)], exact);
+    assert_eq!(tops, [0.0, 160.0]);
+}
