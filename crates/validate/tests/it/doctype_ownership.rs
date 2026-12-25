@@ -464,6 +464,50 @@ fn encoded_leading_slash_target_keeps_the_measured_grade_of_the_part_and_its_rel
 }
 
 #[test]
+fn encoded_leading_slash_custom_xml_target_agrees_with_relative_spelling() {
+    // Leading-slash normalization in `established_custom_xml_targets` aligns `/%2FcustomXml/item1.xml`
+    // (percent-decoded to `/customXml/item1.xml`) with `../customXml/item1.xml`, matching
+    // `part_reached` for both the custom-XML item and its sidecar relationships part.
+    let item_doctype = r#"<?xml version="1.0"?><!DOCTYPE item [<!ENTITY g "hi">]><item/>"#;
+    let rels_doctype = r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY g "hi">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+
+    let mut outcomes = Vec::new();
+    for target in ["../customXml/item1.xml", "/%2FcustomXml/item1.xml"] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("customXml/item1.xml", "application/xml", item_doctype);
+        doc.set("customXml/_rels/item1.xml.rels", rels_doctype);
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="{target}"/>"#));
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "{target}: {report:?}");
+        let item_f = doctype_finding(&report, "customXml/item1.xml");
+        let rels_f = doctype_finding(&report, "customXml/_rels/item1.xml.rels");
+        for (part, f) in [("customXml/item1.xml", &item_f), ("customXml/_rels/item1.xml.rels", &rels_f)] {
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{target} {part}: {report:?}");
+            assert!(f.message.contains("see corpus/EVIDENCE.md"), "{target} {part}: {f:?}");
+        }
+        outcomes.push((report.verdict, (item_f.severity, item_f.evidence), (rels_f.severity, rels_f.evidence)));
+    }
+    assert_eq!(outcomes[0], outcomes[1], "ordinary relative and encoded-leading-slash spellings must agree");
+
+    // Control: the same encoded-leading-slash target from an unreached orphan sidecar still
+    // stays Warning / ByConstruction / Pass (owner-establishment policy unchanged).
+    let mut orphan = Doc::minimal();
+    orphan.add_with_override("customXml/item1.xml", "application/xml", item_doctype);
+    orphan.set("customXml/_rels/item1.xml.rels", rels_doctype);
+    orphan.set(
+        "word/_rels/unreached.xml.rels",
+        rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="/%2FcustomXml/item1.xml"/>"#)),
+    );
+    let orphan_report = validate_bytes(&orphan.build());
+    assert_eq!(orphan_report.verdict, Verdict::Pass, "orphan encoded customXml target must not Fail: {orphan_report:?}");
+    for part in ["customXml/item1.xml", "customXml/_rels/item1.xml.rels"] {
+        let f = doctype_finding(&orphan_report, part);
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "orphan {part}: {orphan_report:?}");
+        assert!(!f.message.contains("see corpus/EVIDENCE.md"), "orphan {part}: {f:?}");
+    }
+}
+
+#[test]
 fn incomplete_relationship_discovery_keeps_the_measured_grade() {
     // A mismatched end tag leaves the document relationships only partly read, so the header
     // relationship after it is unseen: the header is not proven unreached.

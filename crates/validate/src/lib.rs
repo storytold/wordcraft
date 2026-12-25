@@ -5492,11 +5492,17 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
 /// `.rels` only when its owner exists in `pkg.entry_names` or discovery is incomplete
 /// (preserving #8244's owner-existence check and incomplete-discovery policy), without
 /// altering generic `pkg.reachable` for unrelated rules.
+///
+/// Leading slashes are stripped from each resolved target before lowercasing so percent-decoded
+/// spellings such as `/%2FcustomXml/item1.xml` (which resolve to `/customXml/item1.xml`) match
+/// stored entry names in `pkg.entry_names` and the lookup keys in [`classify_doctype_entry`]
+/// (`customXml/item1.xml` and `customXml/_rels/item1.xml.rels`), agreeing with [`part_reached`]
+/// and the ordinary relative target `../customXml/item1.xml`.
 fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
     observation_contract! {
         rules: "-";
         collections: "field.entry_names*1,field.rels*3,type.HashMap*2,type.HashSet*2,type.Vec*2";
-        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification";
+        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification (target keys strip leading slashes to match part_reached and stored entry names)";
         loss: "archive entry cap or incomplete relationship discovery";
         fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent";
         package_loss: "independent";
@@ -5515,6 +5521,9 @@ fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
             if !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
+                // Strip leading slashes so percent-decoded targets like `/%2FcustomXml/item1.xml`
+                // (resolved to `/customXml/item1.xml`) align with `pkg.entry_names`,
+                // `classify_doctype_entry` keys, and `part_reached`.
                 let key = t.trim_start_matches('/').to_ascii_lowercase();
                 if r.role.kind() == Some("customXml") {
                     set.insert(key.clone());
