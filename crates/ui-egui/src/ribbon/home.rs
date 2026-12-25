@@ -345,7 +345,12 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         {
             paste = paste.tooltip(craft::ui::contract::TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
         }
-        if paste.show(ui).activated {
+        let paste_out = paste.show(ui);
+        // Keep `edit.paste` attached to the inspected element for language-independent keytips.
+        if !ui.is_sizing_pass() {
+            crate::keytips::note_menu_button(ui.ctx(), paste_out.response.id, Some("edit.paste"));
+        }
+        if paste_out.activated {
             let _ = app.run("edit.paste", json!({}));
             app.canvas.focus_page(ui.ctx());
             ui.ctx().request_repaint();
