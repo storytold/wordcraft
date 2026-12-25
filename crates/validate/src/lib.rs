@@ -224,8 +224,21 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 
 /// Validate an open regular file on disk by streaming entries directly from the file handle
 /// without materializing the archive in memory. Propagates underlying OS I/O errors.
+///
+/// The reader treats `len` (the extent measured before reading) as end of file. A verdict is
+/// returned only when the file still has that length afterwards; a file that changed size while
+/// it was read yields an `INCOMPLETE` report instead of a verdict on a partial snapshot.
 pub(crate) fn validate_file_limited(file: std::fs::File, len: u64, limits: Limits) -> std::io::Result<Report> {
-    validate_bounded_file_limited(package::BoundedFile::new(file, len), limits)
+    let probe = file.try_clone()?;
+    let report = validate_bounded_file_limited(package::BoundedFile::new(file, len), limits)?;
+    let final_len = probe.metadata()?.len();
+    if final_len != len {
+        let mut acc = Acc::with_limits(limits);
+        acc.note(format!("the file changed size while being read (from {len} to {final_len} bytes); it was not examined"));
+        acc.set_incomplete();
+        return Ok(acc.finish());
+    }
+    Ok(report)
 }
 
 /// Validate a bounded seekable file source, propagating underlying OS I/O or concurrent-change errors.
@@ -12534,6 +12547,29 @@ mod budget_tests {
         assert!(!report.coverage_notes.iter().any(|n| n.contains("could not be parsed")), "{report:?}");
     }
 
+    /// A file whose size differs from the extent captured before reading (it changed while being
+    /// validated) must not produce a verdict on the captured prefix.
+    #[test]
+    fn file_that_changes_size_during_validation_is_incomplete() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-resize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = minimal_zip();
+        let stable = dir.join("stable.docx");
+        std::fs::write(&stable, &zip).unwrap();
+        let stable_report = validate_path_limited(&stable, Limits::default()).unwrap();
+        assert_eq!(stable_report.verdict, Verdict::Pass, "{stable_report:?}");
+
+        // The captured extent is the stable archive's length; the file has grown past it since.
+        let grown = dir.join("grown.docx");
+        std::fs::write(&grown, [zip.as_slice(), b"x"].concat()).unwrap();
+        let file = std::fs::File::open(&grown).unwrap();
+        let report = validate_file_limited(file, zip.len() as u64, Limits::default()).unwrap();
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("changed size while being read")), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// M1 & M2 regressions: underlying OS I/O errors propagate out of `validate_path`, `Interrupted`
     /// reads are retried, concurrent shrinkage fails, and in-place mutations between pass 1 and
     /// reload (H5 XML or mismatched media) are rejected.
@@ -12710,8 +12746,8 @@ mod budget_tests {
         // injection to fire and propagate the exact original OS error.
         let (clean_rep, total_reads, total_seeks, total_seek_zeros) = assert_every_read_and_seek_propagates_eio("ordinary-fixture", &fixture);
         assert_eq!(serde_json::to_string(&clean_rep).unwrap(), expected_json);
-        assert!(total_reads >= 35, "expected clean trace to cover H5 + media reload reads, got {total_reads}");
-        assert!(total_seek_zeros >= 4, "expected clean trace to cover H5 + media reload seeks, got {total_seek_zeros} (total seeks {total_seeks})");
+        assert!(total_reads >= 14, "expected clean trace to cover H5 + media reload reads, got {total_reads}");
+        assert!(total_seek_zeros >= 3, "expected clean trace to cover H5 + media reload seeks, got {total_seek_zeros} (total seeks {total_seeks})");
 
         // M1c (two-footer recoverable ZIP, Pass variant): appending a duplicate 22-byte EOCD with
         // comment length 22 lets ZipArchive fall back to the first footer after EIO on the second
@@ -12731,7 +12767,7 @@ mod budget_tests {
             let (dup_clean, dup_reads, _, dup_seek_zeros) = assert_every_read_and_seek_propagates_eio(label, &dup);
             assert_eq!(dup_clean.verdict, Verdict::Fail, "{label}: {dup_clean:?}");
             assert!(
-                dup_reads >= 35 && dup_seek_zeros >= 4,
+                dup_reads >= 14 && dup_seek_zeros >= 3,
                 "{label}: expected H5 + media reload coverage ({dup_reads} reads, {dup_seek_zeros} zero seeks)"
             );
         }

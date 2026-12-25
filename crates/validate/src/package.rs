@@ -389,6 +389,15 @@ impl<'a> ArchiveReader<'a> {
         }
     }
 
+    /// Seek and drop any buffered file bytes, so the next read comes from the open file. Used by
+    /// on-demand reloads, which must not be served from bytes read before the reload began.
+    fn seek_discarding_buffer(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Bytes(cursor) => cursor.seek(pos),
+            Self::File(reader) => reader.seek(pos),
+        }
+    }
+
     fn into_file(self) -> Option<BoundedFile> {
         match self {
             Self::Bytes(_) => None,
@@ -410,15 +419,18 @@ impl Seek for ArchiveReader<'_> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         match self {
             Self::Bytes(cursor) => cursor.seek(pos),
-            Self::File(reader) => reader.seek(pos),
+            Self::File(reader) => seek_keeping_buffer(reader, pos),
         }
     }
 }
 
-/// Seek a buffered file reader, keeping its buffer when an absolute seek lands inside the
-/// buffered window: a plain `BufReader::seek` discards the buffer and the next small read
-/// would refill the whole 64 KiB.
+/// Seek a buffered file reader, keeping its buffer when the seek lands inside the buffered
+/// window: a plain `BufReader::seek` discards the buffer and the next small read would refill
+/// the whole 64 KiB. A zero-offset relative seek (a position query) never needs to move.
 fn seek_keeping_buffer(reader: &mut BufReader<BoundedFile>, pos: SeekFrom) -> std::io::Result<u64> {
+    if let SeekFrom::Current(0) = pos {
+        return reader.stream_position();
+    }
     if let SeekFrom::Start(target) = pos
         && target <= reader.get_ref().len
     {
@@ -1407,7 +1419,7 @@ fn decode_unconventional_xml_entries(
     let is_file = reader.is_file();
     let io_slot = reader.io_error_slot();
     let check_io = || -> std::io::Result<()> { io_slot.as_ref().map_or(Ok(()), IoErrorSlot::check) };
-    if let Err(err) = reader.seek(SeekFrom::Start(0)) {
+    if let Err(err) = reader.seek_discarding_buffer(SeekFrom::Start(0)) {
         check_io()?;
         if is_file {
             return Err(err);
