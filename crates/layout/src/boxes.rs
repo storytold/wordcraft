@@ -952,7 +952,11 @@ impl Joint {
         cell_frame: impl Fn(&wordcraft_doc::props::TextFrame) -> bool,
     ) -> Option<TakenUp> {
         let own = ctx.doc.styles.resolve_para_in(&p.props, table.map(|t| &t.para));
-        if own.page_break_before || own.bidi || own.frame.as_ref().is_some_and(|fr| frames && cell_frame(fr)) {
+        if own.page_break_before
+            || ctx.starts_with_break(p, table.map(|t| &t.chr))
+            || own.bidi
+            || own.frame.as_ref().is_some_and(|fr| frames && cell_frame(fr))
+        {
             return None;
         }
         let mut para = p.clone();
