@@ -693,7 +693,8 @@ fn form_settle<F: WordForm>(app: &mut WordApp, ctx: &Context, id: DialogId) -> S
 }
 
 /// A framework dialog that reports no key, opened under its dg.A2 name so `ui.dialogState` and tests can tell it.
-pub(crate) struct Keyed<D: StackDialog> {
+pub(crate) struct Keyed<D: StackDialog, B = ()> {
+    pub(super) basis: B,
     key: &'static str,
     id: DialogId,
     windowed: bool,
@@ -704,7 +705,14 @@ pub(crate) struct Keyed<D: StackDialog> {
 impl<D: StackDialog> Keyed<D> {
     /// Wraps `dialog`, whose id becomes `dialog_id(key)`.
     pub(crate) fn new(key: &'static str, dialog: D) -> Self {
-        Keyed { key, id: dialog_id(key), windowed: false, window_title: None, dialog }
+        Self::with_basis(key, dialog, ())
+    }
+}
+
+impl<D: StackDialog, B> Keyed<D, B> {
+    /// A modeless edit compares its answer with what it opened on, even if another view has edited the document.
+    pub(super) fn with_basis(key: &'static str, dialog: D, basis: B) -> Self {
+        Keyed { key, id: dialog_id(key), windowed: false, window_title: None, dialog, basis }
     }
 
     /// Shows the dialog in a window of its own — a utility panel on macOS — titled `title`, when
@@ -727,7 +735,7 @@ impl<D: StackDialog> Keyed<D> {
     }
 }
 
-impl<D: StackDialog> StackDialog for Keyed<D> {
+impl<D: StackDialog, B: Send + 'static> StackDialog for Keyed<D, B> {
     type Result = D::Result;
 
     fn id(&self) -> DialogId {

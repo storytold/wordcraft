@@ -2749,6 +2749,36 @@ fn paragraph_without_the_window_service_stays_in_the_document_window() {
     assert!(!is_open(h.state(), "paragraph"), "cancel closes it");
 }
 
+#[test]
+fn editing_a_stop_preserves_an_interval_changed_in_another_view() {
+    for windowed in [true, false] {
+        let mut app = app_with("a\tb");
+        app.services.paragraph_window = windowed;
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        let id = open_named(&mut h, if windowed { "paragraph" } else { "tabs" }, json!({}));
+        h.state_mut().run("para.tabs", json!({"default": 54.0})).expect("another view changes the interval");
+        let before = h.state().session.undo_depth();
+        let host = &mut h.state_mut().dialog_host;
+        let page = if windowed {
+            host.get_mut_by_id::<ParagraphHost>(id).expect("Paragraph").inner_mut().tabs_page_mut().expect("Tabs page")
+        } else {
+            host.get_mut_by_id::<super::dialogs_para::TabStopsHost>(id).expect("Tabs dialog").inner_mut()
+        };
+        page.new_stop();
+        page.edit_position(0, 72.0);
+        confirm(&mut h, id);
+        let (stops, interval) = super::dialogs_para::caret_tabs(h.state()).expect("paragraph");
+        assert_eq!(interval, 54.0, "an untouched interval stays changed");
+        assert!(stops.iter().any(|stop| stop.pos == 72.0));
+        assert_eq!(h.state().session.undo_depth(), before + 1);
+        h.state_mut().run("edit.undo", json!({})).expect("undo the stop");
+        let (stops, interval) = super::dialogs_para::caret_tabs(h.state()).expect("paragraph");
+        assert!(stops.is_empty());
+        assert_eq!(interval, 54.0);
+    }
+}
+
 /// With `Services::paragraph_window`, Format › Tabs opens the Paragraph panel on its Tabs page.
 #[test]
 fn tabs_open_the_paragraph_panel_on_its_tabs_page_with_the_window_service() {
@@ -2757,6 +2787,7 @@ fn tabs_open_the_paragraph_panel_on_its_tabs_page_with_the_window_service() {
     let mut h = app_harness(app);
     h.run_steps(2);
     let id = open_named(&mut h, "tabs", json!({}));
+    assert_eq!(id_of(h.state(), "tabs"), id, "the requested dialog remains addressable");
     let host = h.state_mut().dialog_host.get_mut_by_id::<ParagraphHost>(id).unwrap_or_else(|| panic!("the paragraph dialog is on the host"));
     assert!(craft::ui::dialog::StackDialog::windowed(host), "in a window of its own");
     assert!(host.inner_mut().tabs_page_mut().is_some(), "with its Tabs page");

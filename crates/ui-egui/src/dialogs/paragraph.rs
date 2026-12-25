@@ -18,7 +18,7 @@ use crate::WordApp;
 use crate::options::unit_kind;
 
 /// The Paragraph dialog as the dialog host holds it, under its dialog name.
-pub(crate) type ParagraphHost = Keyed<ParagraphDialog>;
+pub(crate) type ParagraphHost = Keyed<ParagraphDialog, (ParagraphFormat, Option<super::dialogs_para::TabBasis>)>;
 
 /// The fields `para.set` reads as seen on the page rather than as stored: a new direction keeps them where the
 /// dialog shows them.
@@ -30,20 +30,20 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     let (key, tab) = match name {
         "paragraph" => ("paragraph", ParagraphTab::IndentsAndSpacing),
         "asianTypography" => ("asianTypography", ParagraphTab::AsianTypography),
-        "tabs" => ("paragraph", ParagraphTab::Tabs),
+        "tabs" => ("tabs", ParagraphTab::Tabs),
         _ => return None,
     };
     let format = read(app)?;
     // Only pixel units read the resolution, and WordCraft never shows pixels.
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
     let windowed = app.services.paragraph_window;
-    let dialog = ParagraphDialog::new(format).word(true).tab(tab).unit(unit).held_ok().bare(windowed);
+    let mut dialog = ParagraphDialog::new(format.clone()).word(true).tab(tab).unit(unit).held_ok().bare(windowed);
     // In a window of its own, Tabs is a page of the dialog instead of a second window.
-    let dialog = match super::dialogs_para::tab_stops(app) {
-        Some(tabs) if windowed => dialog.tabs_page(tabs),
-        _ => dialog,
-    };
-    let keyed = Keyed::new(key, dialog);
+    let tabs = if windowed { super::dialogs_para::caret_tabs(app) } else { None };
+    if let Some(basis) = &tabs {
+        dialog = dialog.tabs_page(super::dialogs_para::tab_stops(app, basis));
+    }
+    let keyed = Keyed::with_basis(key, dialog, (format, tabs));
     // On macOS the Paragraph dialog opens as a utility panel in a window of its own
     // (Services::paragraph_window), titled as in the document window.
     let keyed = if app.services.paragraph_window { keyed.in_own_window(crate::i18n::t("Paragraph")) } else { keyed };
@@ -54,15 +54,14 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 /// reason, when it failed. Tabs… applies first and then opens the Tabs dialog; a Tabs page's stops run as `para.tabs` after the format, in the same undo step. The hook always keeps itself: a
 /// refused OK leaves the dialog open and files its next answer here, and the host drops the hook once the dialog closed.
 fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    let Some(answer) = app.dialog_host.get_mut_by_id::<ParagraphHost>(id).and_then(|host| host.inner_mut().take_ok()) else {
-        return Settle::Keep;
-    };
-    let start = read(app).unwrap_or_default();
-    let (basis, default_basis) = super::dialogs_para::caret_tabs(app).unwrap_or_default();
+    let Some(host) = app.dialog_host.get_mut_by_id::<ParagraphHost>(id) else { return Settle::Keep };
+    let Some(answer) = host.inner_mut().take_ok() else { return Settle::Keep };
+    let (start, basis) = &host.basis;
     // The format, then the Tabs page's stops: one undo step, and nothing applied if either fails.
-    let tabs = answer.tabs.as_ref().and_then(|tabs| super::dialogs_para::tabs_params(&basis, default_basis, tabs));
+    let tabs =
+        answer.tabs.as_ref().zip(basis.as_ref()).and_then(|(tabs, (stops, interval))| super::dialogs_para::tabs_params(stops, *interval, tabs));
     let commands: Vec<(String, Value)> =
-        paragraph_command(&answer.format, &start).into_iter().chain(tabs.map(|params| ("para.tabs".to_owned(), params))).collect();
+        paragraph_command(&answer.format, start).into_iter().chain(tabs.map(|params| ("para.tabs".to_owned(), params))).collect();
     let result = run_as_one_step(app, commands);
     let applied = result.is_ok();
     if let Some(host) = app.dialog_host.get_mut_by_id::<ParagraphHost>(id) {

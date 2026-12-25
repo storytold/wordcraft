@@ -34,7 +34,8 @@ use crate::colors::{AutoFace, ColorFieldEmpty, Palette, color_field};
 use crate::options::unit_kind;
 
 /// The Tabs dialog as the dialog host holds it, under its dialog name.
-pub(crate) type TabStopsHost = Keyed<TabStopsDialog>;
+pub(super) type TabBasis = (Vec<TabStop>, f32);
+pub(crate) type TabStopsHost = Keyed<TabStopsDialog, TabBasis>;
 
 /// An interface string as a label.
 pub(super) fn word(text: impl std::fmt::Display) -> Label {
@@ -144,7 +145,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 /// [`MAX_STOPS`]), and the document's default interval, points. The paragraph is the first one `para.tabs` changes: a
 /// selection that ends at the start of the next paragraph (a whole paragraph selected) leaves that one out (#418), so
 /// its stops are not the ones shown.
-pub(super) fn caret_tabs(app: &WordApp) -> Option<(Vec<TabStop>, f32)> {
+pub(super) fn caret_tabs(app: &WordApp) -> Option<TabBasis> {
     let s = &app.session;
     let first = wordcraft_engine::cmd::selected_paths(s).into_iter().next().and_then(|path| s.doc.para(s.sel.focus.story, &path));
     let rp = first.or_else(|| s.doc.para_at(&s.sel.focus)).map(|p| s.doc.styles.resolve_para(&p.props))?;
@@ -155,7 +156,8 @@ pub(super) fn caret_tabs(app: &WordApp) -> Option<(Vec<TabStop>, f32)> {
 /// The Tabs dialog over the caret paragraph's stops, its OK held until `para.tabs` has run. The alignment names
 /// and the leader fills are the framework dialog's.
 pub(crate) fn tabs_dialog(app: &WordApp) -> Option<TabStopsHost> {
-    Some(Keyed::new("tabs", tab_stops(app)?.held_ok()))
+    let basis = caret_tabs(app)?;
+    Some(Keyed::with_basis("tabs", tab_stops(app, &basis).held_ok(), basis))
 }
 
 fn ui_align(a: TabAlign) -> UiAlign {
@@ -199,12 +201,11 @@ fn doc_leader(l: UiLeader) -> TabLeader {
 }
 
 /// The Tabs dialog's content over the caret paragraph's stops: the Tabs dialog, or the Paragraph dialog's Tabs page.
-pub(super) fn tab_stops(app: &WordApp) -> Option<TabStopsDialog> {
-    let (stops, default) = caret_tabs(app)?;
+pub(super) fn tab_stops(app: &WordApp, (stops, default): &TabBasis) -> TabStopsDialog {
     let stops = stops.iter().map(|t| UiStop::new(t.pos, ui_align(t.align), ui_leader(t.leader))).collect();
     // Only pixel units read the resolution, and WordCraft never shows pixels.
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
-    Some(TabStopsDialog::new(stops, default).unit(unit))
+    TabStopsDialog::new(stops, *default).unit(unit)
 }
 
 /// `para.tabs` parameters for what the Tabs dialog changed (`None` when nothing did). `basis` and `default_basis`
@@ -236,11 +237,10 @@ pub(crate) fn tabs_params(basis: &[TabStop], default_basis: f32, result: &TabSto
 /// stays, showing the reason, when it failed. The hook always keeps itself: a refused OK files its next answer here,
 /// and the host drops the hook once the dialog closed.
 fn settle_tabs(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    let Some(result) = app.dialog_host.get_mut_by_id::<TabStopsHost>(id).and_then(|host| host.inner_mut().take_ok()) else {
-        return Settle::Keep;
-    };
-    let (basis, default_basis) = caret_tabs(app).unwrap_or_default();
-    let ran = match tabs_params(&basis, default_basis, &result) {
+    let Some(host) = app.dialog_host.get_mut_by_id::<TabStopsHost>(id) else { return Settle::Keep };
+    let Some(result) = host.inner_mut().take_ok() else { return Settle::Keep };
+    let (basis, default_basis) = &host.basis;
+    let ran = match tabs_params(basis, *default_basis, &result) {
         Some(params) => app.run("para.tabs", params).map(|_| ()),
         None => Ok(()),
     };
