@@ -67,6 +67,58 @@ fn typed(keys: &str) -> Session {
     s
 }
 
+/// #11536: selecting a font and size before inserting a table applies to every new cell,
+/// including cells visited after pending caret formatting has been discarded and after reopening.
+#[test]
+fn new_table_cells_inherit_direct_caret_font_and_size() {
+    for existing_text in [false, true] {
+        let mut s = if existing_text { typed("Text") } else { s() };
+        if existing_text {
+            run(&mut s, "select.all", json!({}));
+        }
+        run(&mut s, "format.font", json!({"name": "DejaVu Serif", "eastAsia": "Noto Sans CJK JP"}));
+        run(&mut s, "format.size", json!({"size": 20}));
+        if existing_text {
+            run(&mut s, "caret.docEnd", json!({}));
+        }
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        let (table, _, _) = s.sel.focus.path.cell().unwrap();
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [s.doc.clone(), reopened] {
+            let mut session = Session::new(doc);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let mut path = table.clone();
+                    path.0.extend([row, col, 0]);
+                    let pos = Pos::new(StoryRef::Body, path, 0);
+                    run(&mut session, "caret.set", json!({"pos": pos}));
+                    typ(&mut session, "Ab");
+                    let p = session.doc.para_at(&pos).unwrap();
+                    assert_eq!(p.plain_text(), "Ab");
+                    let props = p.props_of_char(0);
+                    assert_eq!(props.font.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_cs.as_deref(), Some("DejaVu Serif"));
+                    assert_eq!(props.font_ea.as_deref(), Some("Noto Sans CJK JP"));
+                    assert_eq!(props.size, Some(20.0));
+                    assert_eq!(props.size_cs, Some(20.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn new_table_cells_leave_inherited_font_and_size_unset() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let t = s.doc.table(StoryRef::Body, &path).unwrap();
+    for p in t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()) {
+        assert!(p.mark.font.is_none() && p.mark.font_cs.is_none() && p.mark.font_ea.is_none());
+        assert!(p.mark.size.is_none() && p.mark.size_cs.is_none());
+    }
+}
+
 #[test]
 fn sample_text_formulas_expand_on_enter() {
     for name in ["rand", "lorem"] {
@@ -477,6 +529,80 @@ fn autocorrect_as_you_type() {
     // Fractions; "iPhone" and file names stay as typed.
     let s = typed("1/2 cup. iPhone. see readme.txt ");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "½ cup. iPhone. See readme.txt ");
+}
+
+/// #11595: an IME commits a Vietnamese word together with its finishing delimiter.
+#[test]
+fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {
+    for ending in [" ", ".", "!", ". ", "! ", "?! ", "  "] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        let before = "Xin chào. ";
+        run(&mut s, "text.insert", json!({"text": before}));
+        s.run_ime("text.insert", &json!({"text": format!("đây{ending}")})).unwrap();
+        let expected = format!("{before}Đây{ending}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+        assert_eq!(s.sel.focus.off, expected.len());
+        assert!(s.ime_edit_outcome().transformed, "the capitalization is an application change");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}đây{ending}"));
+    }
+}
+
+/// Multiple finishing delimiters in an IME commit have the same AutoCorrect effect as
+/// typing the word and delimiters individually, including replacement and ellipsis handling.
+#[test]
+fn ime_finishing_delimiters_match_typed_word_boundaries() {
+    for commit in ["teh! ", "wait... "] {
+        let before = "I said. ";
+        let mut keyboard = s();
+        let mut ime = s();
+        for session in [&mut keyboard, &mut ime] {
+            session.set_editing_language(Some("en-US"));
+            run(session, "text.insert", json!({"text": before}));
+        }
+        typ(&mut keyboard, commit);
+        ime.run_ime("text.insert", &json!({"text": commit})).unwrap();
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), keyboard.doc.plain_text(StoryRef::Body));
+        assert_eq!(ime.sel, keyboard.sel);
+        assert!(ime.ime_edit_outcome().transformed);
+        run(&mut ime, "edit.undo", json!({}));
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert_eq!(ime.sel.focus.off, before.len() + commit.len());
+    }
+}
+
+#[test]
+fn ime_word_boundary_respects_preferences_and_literal_insertions() {
+    for (before, ime, raw, capitals, commit) in [
+        ("Xin chào. ", false, false, true, "đây "), // ordinary bulk insertion
+        ("Xin chào. ", true, true, true, "đây "),   // explicit raw insertion
+        ("Xin chào. ", true, false, false, "đây "), // sentence capitals off
+        ("Xin chào. ", true, false, false, "đây! "),
+        ("Xin chào. ", true, true, true, "đây! "),
+        ("Xin chào. ", false, false, true, "đây! "),
+        ("Hỏi Dr. ", true, false, true, "đây! "),
+        ("Hỏi Dr. ", true, false, true, "đây "),  // abbreviation
+        ("Xin chào ", true, false, true, "đây "), // mid-sentence
+        ("Xin chào. ", true, false, true, "đây"), // word still being typed
+    ] {
+        let mut s = s();
+        s.set_editing_language(Some("vi-VN"));
+        run(&mut s, "tools.autocorrect", json!({"capSentences": capitals}));
+        run(&mut s, "text.insert", json!({"text": before}));
+        let params = json!({"text": commit, "raw": raw});
+        if ime {
+            s.run_ime("text.insert", &params).unwrap();
+        } else {
+            s.run("text.insert", &params).unwrap();
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}{commit}"));
+        assert!(!s.ime_edit_outcome().transformed);
+        if !commit.ends_with(' ') {
+            typ(&mut s, " ");
+            assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{before}Đây "));
+        }
+    }
 }
 
 #[test]
@@ -1653,6 +1779,56 @@ fn typing_at_either_end_of_a_link_is_not_linked() {
     typ(&mut s, "\nmore");
     assert_eq!(texts(&s), ["see a sixte", "more! now"]);
     assert_eq!(links(&s), [("sixte".into(), false), (String::new(), false)]);
+}
+
+/// Plain text pasted inside a hyperlink follows that link in the current paragraph, but a
+/// pasted paragraph break, like Enter, ends the link for the newly inserted text (#4560).
+#[test]
+fn plain_text_paste_does_not_extend_hyperlink_across_paragraphs() {
+    for (command, params) in [
+        ("edit.pasteText", json!({"text": "X\nY\nZ"})),
+        ("edit.pasteSpecial", json!({"as": "text", "text": "X\nY\nZ"})),
+        ("edit.paste", json!({"text": "X\nY\nZ"})),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("site tail\nfollowing"));
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        run(&mut s, "insert.link", json!({"url": "https://example.org/"}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 2)}));
+        let before = s.doc.clone();
+        run(&mut s, command, params);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "siX\nY\nZte tail\nfollowing", "{command}");
+        assert_eq!(links(&s), [("siX".into(), false), (String::new(), false), ("te".into(), false), (String::new(), false)], "{command}");
+        // Destination character formatting survives the break even though the hyperlink does not.
+        for block in [1, 2] {
+            let p = s.doc.para_at(&Pos::body(block, 0)).unwrap();
+            assert_eq!(p.props_of_char(0).bold, Some(true));
+            assert_ne!(p.props_of_char(0).style.as_deref(), Some("Hyperlink"));
+        }
+        assert_eq!(s.sel.focus, Pos::body(2, 1));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel.focus, Pos::body(0, 2));
+    }
+}
+
+#[test]
+fn plain_text_paste_ends_a_pending_hyperlink_at_a_paragraph_break() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("site"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 2)}));
+    // Highlight is a character format that waits at the caret, including the link it is in.
+    run(&mut s, "format.highlight", json!({"color": "yellow"}));
+    assert!(s.caret_props().link.is_some());
+    run(&mut s, "edit.pasteText", json!({"text": "X\nY"}));
+    run(&mut s, "text.insert", json!({"text": "Z", "raw": true}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "siX\nYZte");
+    assert_eq!(links(&s), [("siX".into(), false), ("te".into(), false)]);
+    let p = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    for off in [0, 1] {
+        assert_eq!(p.props_of_char(off).highlight, Some(wordcraft_doc::props::Highlight::Yellow));
+    }
 }
 
 #[test]
@@ -5359,6 +5535,37 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
         assert_eq!(second.drop_cap_distance, None, "{position}");
         assert_eq!(second.drop_cap_font, None, "{position}");
     }
+}
+
+/// #6074, Word for Windows (build 16.0.20527): `a^b^c` + Space typed key by key, as the canvas
+/// sends each key to `equation.type` while an equation is edited, builds a^(b^c).
+#[test]
+fn stacked_scripts_typed_key_by_key_nest_to_the_right() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::math::{MNode, ScriptKind, parse_linear};
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    for c in "a^b^c ".chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let at = s.math.as_ref().expect("still editing the equation").at.clone();
+    let nodes = match s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) {
+        Some(InlineObject::Equation { math, linear, .. }) => {
+            if math.nodes.is_empty() && !math.linear {
+                parse_linear(linear)
+            } else {
+                math.nodes.clone()
+            }
+        }
+        other => panic!("no equation at the caret: {other:?}"),
+    };
+    let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = &nodes[..] else { panic!("{nodes:#?}") };
+    assert!(matches!(base.as_slice(), [MNode::Run(r)] if r.text == "a"), "{nodes:#?}");
+    assert!(
+        matches!(sup.as_slice(), [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }]
+            if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "b") && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "c")),
+        "{nodes:#?}"
+    );
 }
 
 #[test]
