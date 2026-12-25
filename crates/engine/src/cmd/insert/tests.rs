@@ -500,6 +500,16 @@ fn date_pictures_keep_quoted_text() {
 }
 
 #[test]
+fn date_picture_names_follow_the_field_language() {
+    let names = |lang| format_date_parts_in("dddd ddd MMMM MMM", Some(lang), 1970, 1, 1, (0, 0, 0), 0);
+    assert_eq!(names("fr-FR"), "jeudi jeu. janvier janv.");
+    assert_eq!(names("es-ES"), "jueves jue enero ene");
+    assert_eq!(names("de-AT"), "Donnerstag Do Jänner Jän");
+    assert_eq!(names("en-US"), "Thursday Thu January Jan");
+    assert_eq!(names("fr-FR"), "jeudi jeu. janvier janv.");
+}
+
+#[test]
 fn date_pictures() {
     // Word accepts either case for the day and year instructions.
     assert_eq!(format_date_parts("MM/DD/YYYY", 2026, 10, 21, (17, 27, 3), 0), "10/21/2026");
