@@ -1,5 +1,6 @@
 use std::ops::RangeInclusive;
 
+use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button};
@@ -123,27 +124,103 @@ pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -
         .inner
 }
 
+/// A menu from the program that embeds the editor. A custom group that holds every command its items run shows it in
+/// their place, so the saved ribbon still lists plain commands and Customize Ribbon can move each one out again.
+#[derive(Clone, Debug)]
+pub struct HostMenu {
+    /// English; translated when drawn.
+    pub label: &'static str,
+    pub icon: IconId,
+    pub items: Vec<HostMenuItem>,
+}
+
+/// A row of a [`HostMenu`].
+#[derive(Clone, Debug)]
+pub struct HostMenuItem {
+    pub command: CommandRef,
+    /// Instead of the command's own label, for a menu that runs one command with different parameters.
+    pub label: Option<&'static str>,
+}
+
+impl HostMenu {
+    fn runs(&self, id: &str) -> bool {
+        self.items.iter().any(|item| item.command.id == id)
+    }
+
+    fn show(&self, ui: &mut Ui, arrangement: Arrangement) {
+        // The menu opens while any of its commands can run.
+        let can_run = |id: &&str| craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new(*id)).enabled;
+        let mut ids = self.items.iter().map(|item| item.command.id.as_str());
+        let about = ids.clone().find(can_run).or_else(|| ids.next());
+        let label = tl!(self.label);
+        let face = Button::new(label).icon(self.icon.clone()).tooltip(label).arrangement(arrangement);
+        menu_button(ui, face, label, about, |ui, _| {
+            for item in &self.items {
+                let row = MenuItem::command(item.command.clone()).icon(icons::for_command(&item.command.id));
+                match item.label {
+                    Some(label) => row.label(tl!(label)).show(ui),
+                    None => row.show(ui),
+                };
+            }
+        });
+    }
+}
+
+/// What a custom group shows for its commands, in order.
+#[derive(Clone, Copy)]
+enum GroupItem<'a> {
+    Command(&'static str),
+    Menu(&'a HostMenu),
+}
+
+impl GroupItem<'_> {
+    fn show(self, ui: &mut Ui, arrangement: Arrangement) {
+        match self {
+            Self::Command(id) => {
+                Button::command(CommandRef::new(id)).icon(icons::for_command(id)).arrangement(arrangement).show(ui);
+            }
+            Self::Menu(menu) => menu.show(ui, arrangement),
+        }
+    }
+}
+
+/// `ids` with each menu whose commands are all among them at the place of the first.
+fn group_items<'a>(ids: &[&'static str], menus: &'a [HostMenu]) -> Vec<GroupItem<'a>> {
+    let whole = |menu: &&HostMenu| menu.items.iter().all(|item| ids.contains(&item.command.id.as_str()));
+    let menu_of = |id: &str| menus.iter().filter(whole).find(|menu| menu.runs(id));
+    let mut items = Vec::new();
+    for (at, id) in ids.iter().enumerate() {
+        match menu_of(id) {
+            Some(menu) if ids[..at].iter().any(|earlier| menu.runs(earlier)) => {}
+            Some(menu) => items.push(GroupItem::Menu(menu)),
+            None => items.push(GroupItem::Command(id)),
+        }
+    }
+    items
+}
+
 /// Custom groups (Customize Ribbon, #379): up to three commands as stacked buttons, more as inline
-/// buttons in columns of three. Each shows the command's own icon and label.
+/// buttons in columns of three. Each shows the command's own icon and label; a [`HostMenu`] counts as one.
 pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: &[wordcraft_engine::ribbon::CustomGroup]) {
     for g in groups {
         let ids: Vec<&'static str> = g.commands.iter().filter_map(|id| app.session.registry.get(id).map(|s| s.id)).collect();
         let Some(first) = ids.first() else { continue };
+        let items = group_items(&ids, &app.host_menus);
         let group = RibbonGroup::new(&g.name, g.name.clone(), icons::for_command(first));
         row.group(group, |ui| {
-            if ids.len() <= 3 {
+            if items.len() <= 3 {
                 Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                    for id in &ids {
-                        Button::command(CommandRef::new(*id)).icon(icons::for_command(id)).arrangement(Arrangement::Stacked).show(ui);
+                    for item in &items {
+                        item.show(ui, Arrangement::Stacked);
                     }
                 });
                 return;
             }
             Row::new().show(ui, |ui, _| {
-                for column in ids.chunks(3) {
+                for column in items.chunks(3) {
                     Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                        for id in column {
-                            Button::command(CommandRef::new(*id)).icon(icons::for_command(id)).show(ui);
+                        for item in column {
+                            item.show(ui, Arrangement::Inline);
                         }
                     });
                 }

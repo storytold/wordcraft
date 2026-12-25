@@ -197,6 +197,7 @@ impl WordApp {
             quit_recheck: _,
             autosave: _,
             zotero: _,
+            host_menus: _,
             ctx: _,
             read_aloud_error: _,
             saves_in_flight: _,

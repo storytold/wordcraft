@@ -142,6 +142,7 @@ impl WordApp {
             quit_recheck: false,
             autosave: true,
             zotero: zotero::ZoteroLink::default(),
+            host_menus: Vec::new(),
             ctx: None,
             ime_origin: false,
             user_origin: false,

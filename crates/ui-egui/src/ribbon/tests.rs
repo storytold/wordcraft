@@ -2988,3 +2988,39 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+/// A host's menu stands in for its commands in a custom group that holds them all, and each row runs its command. A group
+/// that lost one keeps plain buttons, so no command is on the ribbon that the user took off it.
+#[test]
+fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
+    use egui::accesskit::Role;
+    let shown = |commands: &[&str]| {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        let item = |id: &str, label| super::HostMenuItem { command: craft::keymap::CommandRef::new(id), label };
+        app.host_menus = vec![super::HostMenu {
+            label: "Breaks",
+            icon: craft::behavior::IconId::new("pageBreak"),
+            items: vec![item("insert.pageBreak", None), item("insert.blankPage", Some("Empty Sheet"))],
+        }];
+        let ribbon = &mut app.session.ribbon;
+        let tab = ribbon.new_tab(Some("Mine"), Some("Home")).unwrap();
+        for id in commands {
+            ribbon.add(&app.session.registry, &tab, "New Group", id, None).unwrap();
+        }
+        tab_harness(app, "Mine")
+    };
+    let button = |h: &Harness, name: &str| h.query_by_role_and_label(Role::Button, name).is_some();
+
+    let mut h = shown(&["insert.blankPage", "insert.table", "insert.pageBreak"]);
+    assert!(button(&h, "Breaks") && button(&h, "Table"));
+    assert!(!button(&h, "Page Break") && !button(&h, "Blank Page"));
+    h.get_by_role_and_label(Role::Button, "Breaks").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_all(menu_row("Page Break")).next().is_some());
+    let before = h.state().session.doc.clone();
+    click_row(&mut h, "Empty Sheet");
+    assert!(h.state().session.doc != before, "the row ran its command");
+
+    let h = shown(&["insert.blankPage", "insert.table"]);
+    assert!(button(&h, "Blank Page") && !button(&h, "Breaks"));
+}
