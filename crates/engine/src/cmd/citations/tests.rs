@@ -556,6 +556,56 @@ fn fields(s: &Session) -> Vec<(String, String)> {
 }
 
 #[test]
+fn paragraph_number_cross_references_follow_list_context_through_docx() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::{Document, ListKind, Path};
+
+    let mut doc = Document::from_text("Parent\nEarlier\nSource\nSee ");
+    let numbering = Arc::make_mut(&mut doc.numbering);
+    let num = numbering.add_list(ListKind::Numbered);
+    numbering.nums[0].level_overrides = vec![(1, Level { text: "[%2]".into(), ..Default::default() })];
+    for (i, level) in [(0, 0), (2, 1), (3, 1)] {
+        doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(NumRef { num, level });
+    }
+    let mut s = Session::new(doc);
+    s.run("select.text", &json!({"text":"Source"})).unwrap();
+    s.run("insert.bookmark", &json!({"name":"SourceMark"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    assert_eq!(s.run("insert.crossReference", &json!({"to":"listItem"})).unwrap(), json!(["Parent", "Source", "See"]));
+    let relative = s.run("insert.crossReference", &json!({"to":"bookmark", "target":"SourceMark", "show":"paragraphNumber"})).unwrap();
+    let full = s
+        .run("insert.crossReference", &json!({"to":"numberedParagraph", "target":"Source", "show":"paragraphNumberFull", "mergeFormat":true}))
+        .unwrap();
+    assert_eq!(relative["inserted"], "[1]");
+    assert_eq!(full["inserted"], "1[1]");
+    let saved = wordcraft_docx::write(&s.doc).unwrap();
+    let mut reopened = Session::new(wordcraft_docx::read(&saved).unwrap());
+    let refs = fields(&reopened);
+    assert_eq!(refs[0].0, r"REF SourceMark \r \h");
+    assert!(refs[1].0.starts_with("REF _Ref") && refs[1].0.ends_with(r" \w \h \* MERGEFORMAT"));
+    // The source is now the second item under the same parent.
+    let source = reopened.doc.para(StoryRef::Body, &Path::top(2)).unwrap().props.numbering;
+    reopened.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.numbering = source;
+    reopened.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&reopened)[0].1, "[2]");
+    assert_eq!(fields(&reopened)[1].1, "1[2]");
+}
+
+#[test]
+fn paragraph_number_requires_a_numbered_target() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Plain\nKeep this"));
+    s.run("select.text", &json!({"text":"Plain"})).unwrap();
+    s.run("insert.bookmark", &json!({"name":"PlainMark"})).unwrap();
+    s.run("select.text", &json!({"text":"Keep this"})).unwrap();
+    let params = json!({"to":"bookmark", "target":"PlainMark", "show":"paragraphNumber"});
+    assert!(s.run("insert.crossReference", &params).is_err());
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Plain\nKeep this");
+    assert!(fields(&s).is_empty());
+}
+
+#[test]
 fn cross_references_point_at_real_bookmarks() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns\nSee here."));
     s.run("caret.docStart", &json!({})).unwrap();
