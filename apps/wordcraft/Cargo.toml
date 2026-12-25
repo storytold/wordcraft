@@ -10,6 +10,10 @@ description = "WordCraft desktop app"
 [lints]
 workspace = true
 
+[[test]]
+name = "mac_font_panel"
+harness = false
+
 [dependencies]
 wordcraft-doc = { workspace = true }
 wordcraft-engine = { workspace = true }
