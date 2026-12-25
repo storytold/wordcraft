@@ -877,6 +877,9 @@ struct State {
     fld_extra_end: usize,
     /// A noncanonical spelling makes field balance unreliable for this story (#8850).
     fld_noncanonical: bool,
+    /// A content entity reference had an unexamined or unresolved replacement
+    /// (`UncheckedReplacement` or `UnresolvedSubset`), so field markup in this part
+    /// cannot be completely observed (#8911).
     fld_state_unknown: bool,
     move_from_start: BTreeSet<DecimalId>,
     move_from_end: BTreeSet<DecimalId>,
@@ -1566,13 +1569,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
     // Pairing reports split into three classes. PREFIX-ESTABLISHED reports are true of the scanned
     // prefix alone (monotone), so they are emitted on every scan. Extra `w:fldChar` `end` reports
-    // need the whole syntax scan (`out.syntax_complete`), because a later noncanonical
-    // `w:fldCharType` suppresses them for the whole part (#8850, #8911). COMPLETION-DEPENDENT
-    // reports need the whole unskipped, uncapped part; emitting them from a truncated state would
-    // invent findings the rest of the part might contradict. A budget/cap stop already marked
-    // INCOMPLETE at its own site; on the malformed path, a withheld check that would have reported
-    // something marks the run INCOMPLETE below (the malformed part itself is Warning-only by
-    // calibration).
+    // need the whole syntax scan (`out.syntax_complete`) with no unexamined/unresolved content
+    // entity reference (`!state.fld_state_unknown`), because a later noncanonical `w:fldCharType`
+    // observed by the ordinary field tracker suppresses them for the whole part (#8850, #8911).
+    // COMPLETION-DEPENDENT reports need the whole unskipped, uncapped part; emitting them from a
+    // truncated state would invent findings the rest of the part might contradict. A budget/cap
+    // stop already marked INCOMPLETE at its own site; on the malformed path, a withheld check that
+    // would have reported something marks the run INCOMPLETE below (the malformed part itself is
+    // Warning-only by calibration).
     let skipped_content = state.alt_noted;
     let scan_complete = out.malformed.is_none()
         && !budget_stopped
@@ -1659,6 +1663,7 @@ fn handle_general_ref_event(
                 acc.set_incomplete();
                 entity_refs.unresolved_subset = true;
             }
+            state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             false
         }
@@ -4409,9 +4414,10 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
 ///   the prefix, the duplicate exists regardless of the rest.
 /// - `PARAID-DUP` for a repeated `w14:paraId` value in the part — same reasoning.
 ///
-/// Extra `w:fldChar` `end` markers are NOT in this class: because any later noncanonical
-/// `w:fldCharType` suppresses them for the whole part (#8850), reporting them from a truncated
-/// prefix would not be monotone (#8911). They are emitted by [`finish_extra_field_end`].
+/// Extra `w:fldChar` `end` markers are NOT in this class: because a later noncanonical
+/// `w:fldCharType` observed by the ordinary field tracker suppresses them for the whole part
+/// (#8850), reporting them from a truncated prefix would not be monotone (#8911). They are emitted
+/// by [`finish_extra_field_end`].
 fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "PARAID-DUP";
@@ -4438,22 +4444,24 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
 
 /// Whether [`finish_extra_field_end`] would emit `FLD-UNBALANCED` once the syntax scan completes.
 fn extra_field_end_pending(state: &State) -> bool {
-    state.fld_extra_end > 0 && !state.fld_noncanonical
+    state.fld_extra_end > 0 && !state.fld_noncanonical && !state.fld_state_unknown
 }
 
 /// Report extra `w:fldChar` `end` markers at field depth 0 only after the part's XML syntax scan
-/// has completed (`syntax_complete`). Because a later noncanonical `w:fldCharType` spelling in the
-/// same part suppresses the report (#8850), emitting it on a truncated scan violates prefix
-/// monotonicity (#8911). It is gated on `syntax_complete` rather than `scan_complete` so parts
+/// has completed (`syntax_complete`) and no content entity reference left field markup unexamined
+/// (`!state.fld_state_unknown`). Because a later noncanonical `w:fldCharType` spelling observed by
+/// the ordinary field tracker suppresses the report (#8850), emitting it on a truncated scan or
+/// with an unresolved content entity reference violates prefix/budget monotonicity (#8911). It is
+/// gated on `syntax_complete` and `!state.fld_state_unknown` rather than `scan_complete` so parts
 /// with `mc:AlternateContent` blocks or capped unrelated fact/reference tables keep the same
 /// full-part behaviour as before.
 fn finish_extra_field_end(state: &State, part: &str, syntax_complete: bool, acc: &mut Acc) {
     observation_contract! {
         rules: "FLD-UNBALANCED";
         collections: "-";
-        scope: "source-local full syntax scan; suppressed by any noncanonical w:fldCharType in the part";
-        loss: "malformed XML; XML event/depth/declaration budget; unexpanded entity replacement";
-        fallback: "suppress extra-field-end on incomplete syntax scan; mark the part incomplete via budget, entity, or malformed pairing note";
+        scope: "source-local full syntax scan; suppressed by a noncanonical w:fldCharType observed by the ordinary field tracker";
+        loss: "malformed XML; XML event/depth/declaration budget; unexpanded or unresolved content entity replacement";
+        fallback: "suppress extra-field-end on incomplete syntax scan or unresolved content entity replacement; mark the part incomplete via budget, entity, or malformed pairing note";
         package_loss: "independent";
     }
 
@@ -4501,7 +4509,7 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
     if open(FAMILY_COMMENT) {
         report_comment_ranges(acc, part, &state.comment_range_start_ids, &state.comment_range_end_ids, &comment_starts, &comment_ends);
     }
-    if state.fld_depth > 0 && !state.fld_noncanonical && open(FAMILY_FIELD) {
+    if state.fld_depth > 0 && !state.fld_noncanonical && !state.fld_state_unknown && open(FAMILY_FIELD) {
         acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
     }
 }

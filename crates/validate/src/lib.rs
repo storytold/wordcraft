@@ -9330,6 +9330,263 @@ mod budget_tests {
         assert!(!entity_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "entity findings: {entity_report:?}");
     }
 
+    /// Regression test for #8911 (B1): on identical bytes, exhausting the declaration fact budget
+    /// (or stopping at an unmodelled declaration) must not flip a part from `Incomplete` to `Fail`
+    /// by firing `FLD-UNBALANCED` past an unresolved content entity reference whose replacement may
+    /// hold a suppressing marker. A control without any entity reference keeps `FLD-UNBALANCED` at
+    /// both budgets.
+    #[test]
+    fn unresolved_content_entity_withholds_extra_field_end_across_declaration_budgets() {
+        let unused_zip = |unused_xml: String| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/unused.xml", unused_xml.into_bytes()),
+            ])
+        };
+
+        // Same bytes tested at 3 vs 4 declarations allowed: `nc` is the 4th entity and expands to a
+        // suppressing noncanonical `Begin` marker. Putting the DOCTYPE in `word/unused.xml` makes
+        // `XML-DOCTYPE` a Warning so the verdict isolates `FLD-UNBALANCED`.
+        let with_ref = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&nc;</w:r></w:p></w:body></w:document>"#
+        ));
+
+        let at_three = validate_bytes_limited(&with_ref, Limits { facts: 3, ..Limits::default() });
+        assert_eq!(at_three.verdict, Verdict::Incomplete, "3 declarations must degrade to Incomplete: {at_three:?}");
+        assert!(
+            !at_three.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "3 declarations must withhold FLD-UNBALANCED: {:?}",
+            at_three.findings
+        );
+        assert!(
+            at_three.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "3 declarations must record the unresolvable-subset coverage note: {:?}",
+            at_three.coverage_notes
+        );
+
+        let at_four = validate_bytes_limited(&with_ref, Limits { facts: 4, ..Limits::default() });
+        assert_eq!(at_four.verdict, Verdict::Incomplete, "4 declarations must stay Incomplete: {at_four:?}");
+        assert!(
+            !at_four.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "4 declarations must withhold FLD-UNBALANCED via unchecked replacement: {:?}",
+            at_four.findings
+        );
+        assert!(
+            at_four.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("replacement text")),
+            "4 declarations must record the unexpanded-replacement coverage note: {:?}",
+            at_four.coverage_notes
+        );
+
+        // Replacing `&nc;` with its literal markup suppresses the extra `end` and passes.
+        let literal_markup = unused_zip(format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="Begin"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let literal_report = validate_bytes(&literal_markup);
+        assert_eq!(literal_report.verdict, Verdict::Pass, "literal suppressing marker must Pass: {literal_report:?}");
+
+        // Reverse ordering (`&nc;` before `end`) also withholds `FLD-UNBALANCED` at 3 declarations.
+        let ref_before_end = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r>&nc;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let rev_three = validate_bytes_limited(&ref_before_end, Limits { facts: 3, ..Limits::default() });
+        assert_eq!(rev_three.verdict, Verdict::Incomplete, "ref before end at 3 decls: {rev_three:?}");
+        assert!(!rev_three.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "ref before end at 3 decls: {:?}", rev_three.findings);
+        assert!(
+            rev_three.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "ref before end at 3 decls note: {:?}",
+            rev_three.coverage_notes
+        );
+
+        // Control with the exact same DOCTYPE and extra `end`, but no `&nc;` reference:
+        // `FLD-UNBALANCED` still fires at both budgets.
+        let control_no_ref = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        for facts in [3usize, 4] {
+            let report = validate_bytes_limited(&control_no_ref, Limits { facts, ..Limits::default() });
+            assert_eq!(report.verdict, Verdict::Fail, "control without reference must Fail at facts={facts}: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/unused.xml")),
+                "control without reference must report FLD-UNBALANCED at facts={facts}: {:?}",
+                report.findings
+            );
+        }
+
+        // Unmodelled declaration (`<!ELEMENT ...>`) at default limits stops declaration collection
+        // before `nc`: the unresolved content reference must withhold `FLD-UNBALANCED` here too.
+        let unmodelled = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ELEMENT w:document ANY><!ENTITY nc '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&nc;</w:r></w:p></w:body></w:document>"#
+        ));
+        let unmodelled_report = validate_bytes(&unmodelled);
+        assert_eq!(unmodelled_report.verdict, Verdict::Incomplete, "unmodelled decl must stay Incomplete: {unmodelled_report:?}");
+        assert!(
+            !unmodelled_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "unmodelled decl must withhold FLD-UNBALANCED: {:?}",
+            unmodelled_report.findings
+        );
+        assert!(
+            unmodelled_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "unmodelled decl must keep the coverage note: {:?}",
+            unmodelled_report.coverage_notes
+        );
+
+        // Unclosed-begin mirror on the same 3/4 declaration boundary: `&nc;` could expand to the
+        // closing `end`, so both budgets withhold `FLD-UNBALANCED` and stay `Incomplete`.
+        let unclosed_begin = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="end"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/>&nc;</w:r></w:p></w:body></w:document>"#
+        ));
+        let begin_three = validate_bytes_limited(&unclosed_begin, Limits { facts: 3, ..Limits::default() });
+        assert_eq!(begin_three.verdict, Verdict::Incomplete, "unclosed begin at 3 decls: {begin_three:?}");
+        assert!(!begin_three.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "unclosed begin at 3 decls: {:?}", begin_three.findings);
+        assert!(
+            begin_three.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "unclosed begin at 3 decls note: {:?}",
+            begin_three.coverage_notes
+        );
+        let begin_four = validate_bytes_limited(&unclosed_begin, Limits { facts: 4, ..Limits::default() });
+        assert_eq!(begin_four.verdict, Verdict::Incomplete, "unclosed begin at 4 decls: {begin_four:?}");
+        assert!(!begin_four.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "unclosed begin at 4 decls: {:?}", begin_four.findings);
+        assert!(
+            begin_four.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("replacement text")),
+            "unclosed begin at 4 decls note: {:?}",
+            begin_four.coverage_notes
+        );
+    }
+
+    /// The field-reporting gate keys specifically on content-reference loss (`fld_state_unknown`),
+    /// not on the shared `unresolved_subset` note flag (which attribute references also set) and
+    /// not on unrelated fact/reference caps; unrelated pairing rules keep running on unresolved
+    /// content entities.
+    #[test]
+    fn extra_field_end_gate_keys_on_content_entity_not_attribute_ref_or_unrelated_caps() {
+        let unused_zip = |unused_xml: String| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/unused.xml", unused_xml.into_bytes()),
+            ])
+        };
+
+        // 1. Attribute entity reference with an unresolvable subset sets the shared
+        // `unresolved_subset` note flag, but cannot introduce `<w:fldChar>` markup in XML 1.0, so
+        // `FLD-UNBALANCED` still fires.
+        let attr_only = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ELEMENT w:document ANY><!ENTITY a '00000001'>]><w:document xmlns:w="{NS_W}"><w:body><w:p w:rsidR="&a;"><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let attr_report = validate_bytes(&attr_only);
+        assert!(
+            attr_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "attribute ref must still record the shared unresolvable-subset note: {:?}",
+            attr_report.coverage_notes
+        );
+        assert!(
+            attr_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/unused.xml")),
+            "attribute-only unresolved subset must not suppress FLD-UNBALANCED: {:?}",
+            attr_report.findings
+        );
+        assert_eq!(attr_report.verdict, Verdict::Fail, "attribute-only unresolved subset must keep Fail: {attr_report:?}");
+
+        // 2. Unrelated style-reference and relationship-reference fact caps do not suppress
+        // extra `w:fldChar end`.
+        let doc_zip = |doc_xml: String| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc_xml.into_bytes()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+
+        let style_capped = doc_zip(format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="A"/></w:pPr></w:p><w:p><w:pPr><w:pStyle w:val="B"/></w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let style_report = validate_bytes_limited(&style_capped, Limits { facts: 1, ..Limits::default() });
+        assert!(
+            style_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("fact/reference budget")),
+            "style cap must record fact/reference budget note: {:?}",
+            style_report.coverage_notes
+        );
+        assert!(
+            style_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "style fact cap must not suppress FLD-UNBALANCED: {:?}",
+            style_report.findings
+        );
+        assert_eq!(style_report.verdict, Verdict::Fail, "style fact cap must keep Fail: {style_report:?}");
+
+        let rel_capped = doc_zip(format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:object r:id="rId1"/><w:object r:id="rId2"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let rel_report = validate_bytes_limited(&rel_capped, Limits { facts: 1, ..Limits::default() });
+        assert!(
+            rel_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("fact/reference budget")),
+            "relationship cap must record fact/reference budget note: {:?}",
+            rel_report.coverage_notes
+        );
+        assert!(
+            rel_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "relationship ref cap must not suppress FLD-UNBALANCED: {:?}",
+            rel_report.findings
+        );
+        assert_eq!(rel_report.verdict, Verdict::Fail, "relationship ref cap must keep Fail: {rel_report:?}");
+
+        // 3. Unrelated pairing rules (e.g. `BOOKMARK-UNPAIRED`) are not suppressed by an
+        // unresolved content entity reference.
+        let unrelated_pairing = doc_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ELEMENT w:document ANY><!ENTITY nc 'x'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:bookmarkStart w:id="1" w:name="b1"/>&nc;</w:p></w:body></w:document>"#
+        ));
+        let pairing_report = validate_bytes(&unrelated_pairing);
+        assert!(
+            pairing_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "unrelated pairing case must keep unresolvable-subset note: {:?}",
+            pairing_report.coverage_notes
+        );
+        assert!(
+            pairing_report.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED" && f.part.as_deref() == Some("word/document.xml")),
+            "unrelated BOOKMARK-UNPAIRED must not be suppressed: {:?}",
+            pairing_report.findings
+        );
+    }
+
+    /// Regression pin for #8911 (L1): a noncanonical `w:fldCharType` solely inside a skipped
+    /// `mc:Choice` is not observed by the ordinary field tracker and does not suppress a visible
+    /// extra `end`; adding a visible noncanonical marker after the block does suppress it.
+    #[test]
+    fn skipped_choice_noncanonical_fld_char_does_not_suppress_visible_extra_end() {
+        let make_doc_zip = |tail: &str| {
+            let doc = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="Begin"/></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r></w:p>{tail}</w:body></w:document>"#
+            )
+            .into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+
+        let skipped_only = validate_bytes(&make_doc_zip(""));
+        assert!(
+            skipped_only.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "noncanonical Begin solely inside skipped mc:Choice must not suppress visible extra end: {:?}",
+            skipped_only.findings
+        );
+        assert_eq!(skipped_only.verdict, Verdict::Fail, "skipped-only noncanonical must keep Fail: {skipped_only:?}");
+
+        let with_visible = validate_bytes(&make_doc_zip(r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p>"#));
+        assert!(
+            !with_visible.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "visible noncanonical Begin must suppress extra end: {:?}",
+            with_visible.findings
+        );
+        assert_eq!(with_visible.verdict, Verdict::Pass, "visible noncanonical marker must Pass: {with_visible:?}");
+    }
+
     #[test]
     fn malformed_unused_softening_requires_complete_relationship_inventory() {
         // The reachable/unused boundary is computed from the parsed relationship inventory, so
