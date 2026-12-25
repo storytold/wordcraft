@@ -66,12 +66,16 @@ pub(crate) enum Command {
     ///
     /// With one plain file and no batch flags, prints the full human report (or pretty JSON with
     /// `--json`). Multiple files, a folder (walked recursively for `.docx` files; directory
-    /// symlinks are never entered), `--jobs`, or `--quiet` run batch mode with a shared part cache,
-    /// deterministic sorted output (JSONL with `--json`), and a closing summary.
+    /// symlinks are skipped as an operand's final target and during walks, while explicitly
+    /// supplied ancestor path components undergo normal OS resolution), `--jobs`, or `--quiet` run
+    /// batch mode with a shared part cache, deterministic sorted output (JSONL with `--json`), and
+    /// a closing summary.
     ///
-    /// Batch workers default to min(available parallelism, 4) (falling back to 4; derived from a
-    /// 4 GiB worker memory envelope at 1 GiB per file). An explicit positive `--jobs N` overrides
-    /// the four-worker default cap and is bounded by the number of collected files.
+    /// Batch workers default to min(available parallelism, 4) (falling back to 4), a concurrency
+    /// heuristic sized from the validator's two raw byte limits (`input_bytes` + `total_bytes`,
+    /// 1 GiB per worker against a 4 GiB nominal target; not a hard cap on total live allocations).
+    /// An explicit positive `--jobs N` overrides the four-worker default cap and is bounded by the
+    /// number of collected files.
     ///
     /// Exit 0 iff every file PASSes; 1 for FAIL, INCOMPLETE or a file that can't be read (the
     /// verdict is the first line of a single-file report, per-file in batch output, and `verdict`
@@ -301,7 +305,7 @@ pub(crate) struct ValidateArgs {
     /// JSON alone on stdout (pretty JSON for one file; JSONL in batch mode)
     #[arg(long)]
     pub(crate) json: bool,
-    /// Number of batch workers (default: min(available parallelism, 4), from a 4 GiB worker memory envelope at 1 GiB per file; an explicit positive N overrides the default cap and is bounded by the collected file count)
+    /// Number of batch workers (default: min(available parallelism, 4), a concurrency heuristic sized from the 512 MiB input and 512 MiB decompressed byte limits; an explicit positive N overrides the default cap and is bounded by the collected file count)
     #[arg(long, value_name = "N", allow_negative_numbers = true, value_parser = jobs)]
     pub(crate) jobs: Option<usize>,
     /// In batch mode, restrict output to FAIL, INCOMPLETE and error lines (plus the closing summary)
