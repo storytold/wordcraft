@@ -652,7 +652,7 @@ impl WordApp {
             let main = windowless && self.windows.main_window == Some(id);
             if main {
                 // Every frame, so the place is saved as the user moves or sizes the window.
-                window = window.remember(SaveKey::new("wordcraft.main_window"));
+                window = window.remember(SaveKey::new(crate::os_window::MAIN_WINDOW_KEY));
             }
             let mut maximize = false;
             if place && let Some((rect, maximized)) = self.cascade_from(ui, id, step) {

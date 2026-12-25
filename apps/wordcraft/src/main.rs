@@ -21,6 +21,8 @@ mod control_server;
 mod default_apps;
 mod gpu_memory;
 mod launch_profile;
+#[cfg(any(windows, test))]
+mod main_window;
 #[cfg(any(target_os = "macos", test))]
 mod native_menu;
 mod nightly_session;
@@ -852,6 +854,8 @@ fn main() -> eframe::Result {
         None => Store::in_memory(),
     };
     let (settings, report) = prefs::open(prefs::enabled(), &mut placement);
+    #[cfg(windows)]
+    main_window::restore(&mut placement);
     if report.has_problems() {
         log::warn!("preferences: {report:?}");
     }
