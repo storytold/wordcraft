@@ -833,6 +833,30 @@ mod comment_wrapping {
     }
 }
 
+#[test]
+fn navigation_goes_to_heading_text_after_a_leading_page_break() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use serde_json::json;
+    use wordcraft_doc::{Document, Path, Pos, StoryRef};
+
+    let mut doc = Document::from_text("First\n\u{000c}Next chapter\nDetails");
+    for (i, style) in ["Heading1", "Heading1", "Heading2"].into_iter().enumerate() {
+        doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.style = Some(style.into());
+    }
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    app.run("view.navigationPane", json!({"value":true})).unwrap();
+    let mut h = pane_harness(app);
+    let heading = h.get_by_label("Next chapter");
+    assert!(!heading.accesskit_node().is_disabled());
+    heading.click();
+    h.run_steps(4);
+    let sel = &h.state().session.sel;
+    assert!(sel.is_collapsed());
+    assert_eq!(h.state().session.page_hint, 1);
+    assert_eq!(sel.focus, Pos::body(1, 1));
+    assert!(h.state().canvas.focused(&h.ctx));
+}
+
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in
 /// the same list still count (#3418).
 #[test]
