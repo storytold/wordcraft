@@ -826,6 +826,7 @@ fn shared_base64_preserves_command_payload_bytes() {
     assert_eq!(super::objects::base64_decode("-___"), Some(vec![251, 255, 255]));
     assert_eq!(super::objects::base64_decode("Z g\n"), Some(b"f".to_vec()));
     assert_eq!(super::objects::base64_decode("!!!!"), None);
+    assert_eq!(super::objects::base64_decode("A"), None);
 }
 
 /// Each paragraph of `lines` bookmarked whole, as Word keys them (`K0`, `K1`...).
@@ -995,13 +996,15 @@ fn text_from_file_and_object_accept_base64_data() {
         assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep", "{id}");
 
         // Bad base64 fails as a parameter error before modifying the selection or document.
-        let mut s = Session::new(wordcraft_doc::Document::from_text("Keep selected"));
-        s.run("select.text", &json!({"text": "selected"})).unwrap();
-        let sel_before = s.sel.clone();
-        let err = s.run(id, &json!({"path": "note.docx", "data": "not base64!"})).unwrap_err();
-        assert!(matches!(err, CmdError::Params(ref m) if m == "bad base64"), "{id}: {err:?}");
-        assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep selected", "{id}");
-        assert_eq!(s.sel, sel_before, "{id}");
+        for bad in ["not base64!", "A"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("Keep selected"));
+            s.run("select.text", &json!({"text": "selected"})).unwrap();
+            let sel_before = s.sel.clone();
+            let err = s.run(id, &json!({"path": "note.docx", "data": bad})).unwrap_err();
+            assert!(matches!(err, CmdError::Params(ref m) if m == "bad base64"), "{id} ({bad}): {err:?}");
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep selected", "{id} ({bad})");
+            assert_eq!(s.sel, sel_before, "{id} ({bad})");
+        }
 
         // `path` is still required to name the file format.
         let mut s = Session::new(wordcraft_doc::Document::from_text("Keep"));
