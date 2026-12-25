@@ -59,6 +59,8 @@ mod media_workspace;
 #[cfg(test)]
 mod mce;
 #[cfg(test)]
+mod mce_payload;
+#[cfg(test)]
 mod mce_tests;
 mod scan;
 mod tiff_admission;

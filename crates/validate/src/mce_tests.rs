@@ -3881,6 +3881,32 @@ fn projector_f4_repeated_alias_tokens_and_other_uri_local_rule_miss() {
     assert_eq!(end.local_index_hash.byte_hash_bytes, 0);
 }
 
+fn assert_f7_churn_end_work(proj: &MceProjector<'_>, siblings: usize, long_len: usize, seed_run: usize) {
+    let end = proj.scope_match_work();
+    assert_eq!(end.local_byte_hash.long_key_hash_calls, 1, "seed {seed_run}: long root local must never be rehashed");
+    assert_eq!(end.local_byte_hash.long_key_hash_bytes, long_len);
+    assert_eq!(end.local_index_hash.byte_hash_bytes, 0, "seed {seed_run}: local_index must hash fixed keys only");
+    assert_eq!(end.local_index_hash.long_key_hash_calls, 0);
+    assert_eq!(end.pc_install.long_local_eq_bytes, 0);
+    assert_eq!(end.pc_match.long_local_eq_bytes, 0);
+    assert_eq!(end.pc_restore.local_byte_hashes, 0, "restore must never hash local bytes");
+    assert_eq!(end.pc_restore.local_eq_calls, 0, "restore must never compare local bytes");
+    assert_eq!(end.pc_restore.local_eq_bytes, 0, "restore must never compare local bytes");
+    assert_eq!(end.pc_restore.local_index_probes, 0, "restore must never probe find_local");
+    assert_eq!(end.pc_restore.log_entries_visited, 0, "restore must never walk log chains");
+    assert_eq!(end.pc_restore.local_payload_copies, 0);
+    assert_eq!(end.pc_install.local_payload_copies, 1 + siblings * 27);
+    assert_eq!(end.pc_restore.local_payload_drops, 1 + siblings * 27);
+    assert_eq!(end.pc_restore.local_payload_dropped_bytes, end.pc_install.local_payload_copied_bytes);
+    assert!(
+        end.pc_restore.local_index_table_eqs >= end.pc_restore.local_payload_drops,
+        "seed {seed_run}: every popped local must meter HashMap::entry PartialEq under PcPhase::Restore"
+    );
+    assert_eq!(end.unphased_table_eqs, 0, "seed {seed_run}: all PC table PartialEq calls must route through PcPhase");
+    assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
+    assert!(proj.verify_scope_invariants().is_ok());
+}
+
 fn run_f7_churn_seed(xml: &str, siblings: usize, long_len: usize, seed_run: usize) {
     let mut proj = MceProjector::with_limits(xml, 10_000, 64);
     assert!(matches!(proj.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
@@ -3907,20 +3933,7 @@ fn run_f7_churn_seed(xml: &str, siblings: usize, long_len: usize, seed_run: usiz
         }
     }
     assert_eq!(emitted_x, siblings);
-    let end = proj.scope_match_work();
-    assert_eq!(end.local_byte_hash.long_key_hash_calls, 1, "seed {seed_run}: long root local must never be rehashed");
-    assert_eq!(end.local_byte_hash.long_key_hash_bytes, long_len);
-    assert_eq!(end.local_index_hash.byte_hash_bytes, 0, "seed {seed_run}: local_index must hash fixed keys only");
-    assert_eq!(end.local_index_hash.long_key_hash_calls, 0);
-    assert_eq!(end.pc_install.long_local_eq_bytes, 0);
-    assert_eq!(end.pc_match.long_local_eq_bytes, 0);
-    assert_eq!(end.pc_restore.local_byte_hashes, 0, "restore must never hash local bytes");
-    assert_eq!(end.pc_restore.local_eq_bytes, 0, "restore must never compare local bytes");
-    assert_eq!(end.pc_restore.local_payload_copies, 0);
-    assert_eq!(end.pc_install.local_payload_copies, 1 + siblings * 27);
-    assert_eq!(end.pc_restore.local_payload_drops, 1 + siblings * 27);
-    assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
-    assert!(proj.verify_scope_invariants().is_ok());
+    assert_f7_churn_end_work(&proj, siblings, long_len, seed_run);
 }
 
 #[test]
@@ -3965,8 +3978,21 @@ fn assert_forced_collision_work(work: &crate::mce::ScopeMatchWork, long_len: usi
     assert_eq!(work.pc_match.long_local_eq_bytes, long_len, "buffered={buffered}: short probes must never read long payload");
     assert_eq!(work.pc_match.local_eq_bytes, 11 * 2 + long_len, "buffered={buffered}: exact local comparison bytes");
     assert_eq!(work.pc_match.long_local_byte_hash_calls, 1);
+    assert!(work.pc_match.wildcard_table_eqs >= work.pc_match.wildcard_hits, "buffered={buffered}: wildcard hits must meter HashSet PartialEq");
+    assert!(work.pc_match.wildcard_hits >= 2, "buffered={buffered}: expected wildcard hits inside wrap");
+    assert!(work.pc_match.local_index_table_eqs >= work.pc_match.local_index_hits, "buffered={buffered}: local hits must meter HashMap PartialEq");
+    assert!(
+        work.pc_restore.wildcard_table_eqs >= work.pc_restore.wildcard_removes,
+        "buffered={buffered}: wildcard removes must meter HashSet PartialEq under PcPhase::Restore"
+    );
+    assert!(
+        work.pc_restore.local_index_table_eqs >= work.pc_restore.local_index_updates + work.pc_restore.local_index_removes,
+        "buffered={buffered}: local index restores must meter HashMap PartialEq under PcPhase::Restore"
+    );
     assert_eq!(work.pc_restore.local_byte_hashes, 0);
+    assert_eq!(work.pc_restore.local_eq_calls, 0);
     assert_eq!(work.pc_restore.local_eq_bytes, 0);
+    assert_eq!(work.unphased_table_eqs, 0, "buffered={buffered}: no PC table PartialEq may bypass PcPhase");
 }
 
 #[test]
@@ -4521,5 +4547,155 @@ fn projector_live_binding_cap_reaches_depth_plus_one_times_256() {
         assert!(matches!(proj.next_event().expect("close e"), ProjectedEvent::Event(Event::End(_))));
     }
     assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    assert_eof_retention_clean(&proj);
+}
+
+fn assert_forced_table_install_work(work: &ScopeMatchWork) {
+    // Installing 4 colliding wildcards costs 0+1+2+3=6 table eqs; duplicate `b:*` adds 1..=4.
+    assert_eq!(work.pc_install.wildcard_inserts, 4);
+    assert!((7..=10).contains(&work.pc_install.wildcard_table_eqs), "install wildcard_table_eqs={}", work.pc_install.wildcard_table_eqs);
+    // Installing 4 distinct colliding LocalRuleKeys costs 2*(0+1+2+3)=12 (find_local get + insert); duplicate `e:r2` adds 1..=4.
+    assert_eq!(work.pc_install.local_index_updates, 4);
+    assert_eq!(work.pc_install.local_payload_copies, 4);
+    assert!((13..=16).contains(&work.pc_install.local_index_table_eqs), "install local_index_table_eqs={}", work.pc_install.local_index_table_eqs);
+    assert_eq!(work.unphased_table_eqs, 0);
+}
+
+fn assert_forced_table_match_work(after_m1: &ScopeMatchWork, after_m2: &ScopeMatchWork) {
+    assert_eq!(after_m1.pc_match.wildcard_probes, 2);
+    assert_eq!(after_m1.pc_match.wildcard_hits, 1);
+    assert!((5..=8).contains(&after_m1.pc_match.wildcard_table_eqs), "miss(4)+hit(1..=4), got {}", after_m1.pc_match.wildcard_table_eqs);
+    assert_eq!(after_m1.pc_match.local_index_probes, 1);
+    assert_eq!(after_m1.pc_match.local_index_hits, 0);
+    assert_eq!(after_m1.pc_match.log_entries_visited, 0);
+    assert_eq!(after_m1.pc_match.local_index_table_eqs, 4, "forced-collision local miss must meter all 4 HashMap PartialEq checks");
+
+    assert_eq!(after_m2.pc_match.wildcard_probes, 3);
+    assert_eq!(after_m2.pc_match.wildcard_hits, 1);
+    assert_eq!(after_m2.pc_match.wildcard_table_eqs - after_m1.pc_match.wildcard_table_eqs, 4);
+    assert_eq!(after_m2.pc_match.local_index_probes, 2);
+    assert_eq!(after_m2.pc_match.local_index_hits, 1);
+    assert_eq!(after_m2.pc_match.log_entries_visited, 1);
+    let r2_table_eqs = after_m2.pc_match.local_index_table_eqs - after_m1.pc_match.local_index_table_eqs;
+    assert!((1..=4).contains(&r2_table_eqs), "forced-collision local hit must meter 1..=4 HashMap PartialEq checks, got {r2_table_eqs}");
+    assert_eq!(after_m2.pc_restore.wildcard_table_eqs, 0);
+    assert_eq!(after_m2.pc_restore.local_index_table_eqs, 0);
+}
+
+fn assert_forced_table_restore_work(work: &ScopeMatchWork) {
+    assert_eq!(work.pc_restore.wildcard_removes, 4);
+    assert!(work.pc_restore.wildcard_table_eqs >= 4, "restore wildcard_table_eqs={}", work.pc_restore.wildcard_table_eqs);
+    assert_eq!(work.pc_restore.local_index_removes, 4);
+    assert_eq!(work.pc_restore.local_index_updates, 0);
+    assert!(work.pc_restore.local_index_table_eqs >= 4, "restore local_index_table_eqs={}", work.pc_restore.local_index_table_eqs);
+    assert_eq!(work.pc_restore.local_payload_drops, 4);
+    assert_eq!(work.pc_restore.local_payload_dropped_bytes, 8);
+    assert_eq!(work.pc_restore.local_byte_hashes, 0);
+    assert_eq!(work.pc_restore.local_eq_calls, 0);
+    assert_eq!(work.pc_restore.local_eq_bytes, 0);
+    assert_eq!(work.pc_restore.log_entries_visited, 0);
+    assert_eq!(work.pc_restore.local_payload_copies, 0);
+    assert_eq!(work.unphased_table_eqs, 0);
+}
+
+#[test]
+fn projector_f8_pc_table_partial_eq_metered_across_install_match_and_restore() {
+    // Item 4 sub-items (ii) & (iii): meter actual HashSet/HashMap PartialEq calls for
+    // process_content_wildcards and LocalRuleKey across Install, Match, and Restore phases,
+    // including forced bucket collisions where misses run table PartialEq with zero hits.
+    let xml = format!(
+        concat!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:a="urn:a" xmlns:b="urn:b" xmlns:c="urn:c" xmlns:d="urn:d" xmlns:e="urn:e" mc:Ignorable="a b c d e">"#,
+            r#"<scope mc:ProcessContent="a:* b:* c:* d:* b:* e:r1 e:r2 e:r3 e:r4 e:r2">"#,
+            r#"<e:miss/>"#,
+            r#"<c:hit><m1/></c:hit>"#,
+            r#"<e:r2><m2/></e:r2>"#,
+            r#"</scope>"#,
+            r#"</r>"#,
+        ),
+        NS_MC = NS_MC,
+    );
+    let mut proj = MceProjector::with_forced_pc_table_hash_collisions(&xml, 1_000, 64);
+    assert!(matches!(proj.next_event().expect("r"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(proj.next_event().expect("scope"), ProjectedEvent::Event(Event::Start(_))));
+
+    let after_install = proj.scope_match_work();
+    // Test-only invariant check must not mutate PartialEq or phase counters.
+    assert!(proj.verify_scope_invariants().is_ok());
+    assert!(proj.scope_match_work() == after_install, "verify_scope_invariants must not pollute PartialEq counters");
+    assert_forced_table_install_work(&after_install);
+
+    assert!(matches!(proj.next_event().expect("m1"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m1"));
+    let after_m1 = proj.scope_match_work();
+    assert!(matches!(proj.next_event().expect("m2"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m2"));
+    let after_m2 = proj.scope_match_work();
+    assert_forced_table_match_work(&after_m1, &after_m2);
+
+    assert!(matches!(proj.next_event().expect("end scope"), ProjectedEvent::Event(Event::End(_))));
+    assert_forced_table_restore_work(&proj.scope_match_work());
+
+    assert!(matches!(proj.next_event().expect("end r"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    let ret = proj.retention_stats();
+    assert_eq!(ret.pc_local_payload_alloc.alloc_count, 4);
+    assert_eq!(ret.pc_local_payload_alloc.drop_count, 4);
+    assert_eq!(ret.pc_local_payload_alloc.alloc_bytes, 8);
+    assert_eq!(ret.pc_local_payload_alloc.drop_bytes, 8);
+    assert_eof_retention_clean(&proj);
+}
+
+fn assert_restore_phase_clean(work: &ScopeMatchWork, expected_updates: usize, expected_removes: usize, expected_drops: usize, expected_bytes: usize) {
+    assert_eq!(work.pc_restore.wildcard_removes, 1);
+    assert_eq!(work.pc_restore.wildcard_table_eqs, 1);
+    assert_eq!(work.pc_restore.local_index_updates, expected_updates);
+    assert_eq!(work.pc_restore.local_index_removes, expected_removes);
+    assert_eq!(work.pc_restore.local_index_table_eqs, expected_updates + expected_removes);
+    assert_eq!(work.pc_restore.local_payload_drops, expected_drops);
+    assert_eq!(work.pc_restore.local_payload_dropped_bytes, expected_bytes);
+    assert_eq!(work.pc_restore.local_byte_hashes, 0);
+    assert_eq!(work.pc_restore.local_eq_calls, 0);
+    assert_eq!(work.pc_restore.local_eq_bytes, 0);
+    assert_eq!(work.pc_restore.log_entries_visited, 0);
+    assert_eq!(work.unphased_table_eqs, 0);
+}
+
+#[test]
+fn projector_f8_pc_phase_restore_routes_head_update_remove_and_wildcard_separately() {
+    // Item 4 sub-item (iii): verify PcPhase::Restore routes wildcard remove, local head update
+    // (prev = Some), local head remove (prev = None), and payload release into pc_restore without
+    // bleeding into pc_install, pc_match, or unphased table equality.
+    let xml = format!(
+        concat!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="z:aa">"#,
+            r#"<c mc:ProcessContent="z:ab z:*"><z:any><m1/></z:any></c>"#,
+            r#"<z:aa><m2/></z:aa><z:ab/>"#,
+            r#"</r>"#,
+        ),
+        NS_MC = NS_MC,
+    );
+    let mut proj = MceProjector::with_forced_hash_collisions(&xml, 1_000, 64);
+    assert!(matches!(proj.next_event().expect("r"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(proj.next_event().expect("c"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(proj.next_event().expect("m1"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m1"));
+    let before_inner_restore = proj.scope_match_work();
+    assert_eq!(before_inner_restore.pc_match.wildcard_hits, 1);
+    assert_eq!(before_inner_restore.pc_match.wildcard_table_eqs, 1);
+    assert_eq!(before_inner_restore.pc_restore.local_index_table_eqs, 0);
+
+    // Closing `</c>` pops `z:*` (wildcard remove) and `z:ab` (colliding key head update back to `z:aa`).
+    assert!(matches!(proj.next_event().expect("end c"), ProjectedEvent::Event(Event::End(_))));
+    let after_inner_restore = proj.scope_match_work();
+    assert_restore_phase_clean(&after_inner_restore, 1, 0, 1, 2);
+    assert!(after_inner_restore.pc_match == before_inner_restore.pc_match);
+
+    // Outer `z:aa` still unwraps `<m2/>`; popped `z:ab` is now stripped.
+    assert!(matches!(proj.next_event().expect("m2"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m2"));
+    assert!(matches!(proj.next_event().expect("end r"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    let end = proj.scope_match_work();
+    assert_eq!(end.pc_match.local_index_probes, 2);
+    assert_eq!(end.pc_match.local_index_hits, 2);
+    assert_eq!(end.pc_match.local_index_table_eqs, 2);
+    assert_restore_phase_clean(&end, 1, 1, 2, 4);
     assert_eof_retention_clean(&proj);
 }
