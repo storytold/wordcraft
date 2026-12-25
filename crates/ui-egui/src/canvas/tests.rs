@@ -361,14 +361,21 @@ fn read_mode_layout_switch_keeps_the_reading_place() {
         app.canvas.read_first_visible = reading_page_start(&laid, 12);
     }
     steps(&mut h, 3);
-    for layout in ["pages", "columns"] {
+    // The command itself, then a macro that runs it.
+    for (layout, by_macro) in [("pages", false), ("columns", false), ("pages", true), ("columns", true)] {
         let anchor = h.state_mut().canvas.read_first_visible.clone().expect("the first text on screen");
-        h.state_mut().run("view.readLayout", json!({"value": layout})).unwrap();
+        if by_macro {
+            let steps = json!([{"command": "view.readLayout", "params": {"value": layout}}]);
+            h.state_mut().run("tools.macros", json!({"define": {"name": "layout", "steps": steps}})).unwrap();
+            h.state_mut().run("tools.macros", json!({"run": "layout"})).unwrap();
+        } else {
+            h.state_mut().run("view.readLayout", json!({"value": layout})).unwrap();
+        }
         steps(&mut h, 4);
         let laid = h.state_mut().session.layout();
         let at = reading_anchor_page(&laid, &anchor).expect("the text is laid out");
-        assert!(at > 0, "{layout}: not back at the start");
-        assert_eq!(h.state_mut().canvas.reading.column, at, "{layout}: the page or column holding the text");
+        assert!(at > 0, "{layout}, macro {by_macro}: not back at the start");
+        assert_eq!(h.state_mut().canvas.reading.column, at, "{layout}, macro {by_macro}: the page or column holding the text");
     }
 }
 

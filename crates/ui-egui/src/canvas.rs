@@ -178,6 +178,9 @@ pub struct CanvasState {
     pub(crate) nav_to_caret: bool,
     /// Reading controls (as opposed to window resizes) must reflow at once.
     pub(crate) read_force_reflow: bool,
+    /// Read Mode's layout and line spacing as last drawn. A macro sets them without a reading control of its own, and
+    /// the text on screen has to stay then too.
+    read_drawn: Option<(bool, Option<f32>)>,
     /// Web Layout's width follows the window once a drag has settled, not on every frame of it.
     web_viewport: reading::Settle,
     /// Side gutter the last `PageView` pass laid pages out with (`PageSpacing::side`), in screen points.
@@ -486,6 +489,7 @@ impl Default for CanvasState {
             keep_view: false,
             nav_to_caret: false,
             read_force_reflow: false,
+            read_drawn: None,
             web_viewport: Default::default(),
             page_side: None,
             web_force_reflow: false,
@@ -552,7 +556,9 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
     let ctx = ui.ctx();
     let mut reflow_anchor: Option<Pos> = None;
     if app.session.view.read_mode {
-        let forced = std::mem::take(&mut app.canvas.read_force_reflow);
+        let now = (app.session.view.read_pages, app.session.view.read_line_spacing);
+        let switched = app.canvas.read_drawn.replace(now).is_some_and(|drawn| drawn != now);
+        let forced = std::mem::take(&mut app.canvas.read_force_reflow) || switched;
         if app.session.view.read_pages {
             // The printed pages keep their size (#7634): only a change of layout moves the text.
             if forced {
@@ -595,6 +601,7 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
             app.canvas.web_force_reflow = false;
         }
         app.canvas.read_force_reflow = false;
+        app.canvas.read_drawn = None;
         app.canvas.read_first_visible = None;
     }
     reflow_anchor
