@@ -187,8 +187,6 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
     }
 }
 
-/// The Format Painter button. A click arms it for one use (outlined); a double-click keeps
-/// it on across several uses (selected look), like Word. Esc or another click turns it off.
 /// The line spacing multiple every selected paragraph shares (the caret's paragraph when nothing is
 /// selected): `None` when they differ, or when the spacing is a height in points (At least, Exactly).
 fn shared_line_multiple(s: &wordcraft_engine::Session) -> Option<f32> {
@@ -203,6 +201,8 @@ fn shared_line_multiple(s: &wordcraft_engine::Session) -> Option<f32> {
     }
 }
 
+/// The Format Painter button. A click arms it for one use (outlined); a double-click keeps
+/// it on across several uses (selected look), like Word. Esc or another click turns it off.
 fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     let sticky = matches!(app.session.painter, Some((_, _, true)));
     let armed = app.session.painter.is_some();
