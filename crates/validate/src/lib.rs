@@ -112,7 +112,10 @@ pub(crate) struct Limits {
     pub events: usize,
     /// Most collected facts per category (200 000).
     pub facts: usize,
-    /// Most coverage notes recorded (10 000).
+    /// Most ordinary coverage notes recorded (10 000). Withdrawal disclosures are not counted
+    /// here: they are stored separately, at most one per owner pair and never more than
+    /// `entries + 1`, and are appended after the ordinary notes. A report's `coverage_notes`
+    /// can therefore be longer than this limit.
     pub notes: usize,
     /// Most findings recorded per rule (5 000).
     pub findings_per_rule: usize,
@@ -1200,33 +1203,61 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
-/// Whether the main XML scan observed a prolog DOCTYPE declaration on this exact ZIP entry.
-fn xml_part_has_doctype(xml: &XmlScan, entry: &package::Entry) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "field.entry_scans*1";
-        scope: "source-local bounded extraction bound to concrete ZIP entry identity; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "presence-only lexical DOCTYPE signal from the exact entry's part scan; no declaration parsing or DTD modelling";
-        package_loss: "independent";
-    }
-
-    xml.entry_scans.get(&entry.index).is_some_and(|s| s.has_doctype)
+/// Source readiness passed directly into the commentEx / commentsIds readers so neither reader
+/// performs a scan lookup of its own.
+#[derive(Clone, Copy)]
+struct SourceState {
+    readable: bool,
 }
 
-/// Whether this exact ZIP entry finished main XML scanning within event/depth budgets without
-/// malformation or unexamined replacement, independent of any case-colliding twin.
-fn xml_entry_readable(xml: &XmlScan, entry: &package::Entry) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "field.entry_scans*1";
-        scope: "source-local bounded extraction bound to concrete ZIP entry identity; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "concrete-entry readability check for counterpart withdrawal; unavailable or malformed entries are not withdrawn as readable pairs";
-        package_loss: "independent";
-    }
+/// Concrete readiness of one selected side of a commentEx/commentsIds pair.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideReadiness {
+    Ready,
+    Failed,
+    Unavailable,
+}
 
-    !entry.content_unavailable && xml.entry_scans.get(&entry.index).is_some_and(|s| s.syntax_complete)
+/// Concrete selection and scan state for one selected side of a commentEx/commentsIds pair,
+/// read once from that entry's own scan record (`XmlScan::entry_scans[entry.index]`).
+#[derive(Clone, Copy)]
+struct SelectedSide<'a> {
+    entry: &'a package::Entry,
+    doctype: bool,
+    readiness: SideReadiness,
+    concrete: SourceState,
+}
+
+impl<'a> SelectedSide<'a> {
+    /// Capture presence and readiness once from the concrete entry's own scan record. This is the
+    /// only scan-record lookup on the DOCTYPE path.
+    fn from_scan(xml: &XmlScan, entry: &'a package::Entry) -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entry_scans*1";
+            scope: "source-local bounded extraction bound to concrete ZIP entry identity; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "capture presence and readiness once from the concrete entry's own scan record";
+            package_loss: "independent";
+        }
+
+        let scan = if entry.content_unavailable { None } else { xml.entry_scans.get(&entry.index).copied() };
+        let doctype = scan.is_some_and(|s| s.has_doctype);
+        let (readiness, concrete) = match scan {
+            Some(s) => {
+                let readiness = if s.syntax_complete { SideReadiness::Ready } else { SideReadiness::Failed };
+                (readiness, SourceState { readable: s.syntax_complete })
+            }
+            None => (SideReadiness::Unavailable, SourceState { readable: false }),
+        };
+        Self { entry, doctype, readiness, concrete }
+    }
+}
+
+/// Build the folded `SourceState` for Base mode (clean pairs and singletons), preserving pinned
+/// base behavior on pairs with no prolog DOCTYPE on either selected entry (S1).
+fn folded_source_state(xml: &XmlScan, entry: &package::Entry) -> SourceState {
+    SourceState { readable: xml_source_complete(xml, entry) }
 }
 
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
@@ -3109,11 +3140,8 @@ fn owner_rel_selection<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct
     }
 }
 
-/// Select only the owner's own role target (J2), with an explicit unknown outcome when distinct
-/// official targets compete. The no-owner unique-content-type fallback remains separate: it
-/// serves lone-supporting-part fixtures and does not assert an owner relationship selection.
-fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &str, acc: &mut Acc) -> Resolution<&'a package::Entry> {
-    let selection = owner_rel_selection(pkg, owner, kind, ct);
+/// Record the coverage note (and mark Incomplete) for an ambiguous or unknown role selection.
+fn note_supporting_selection(selection: Resolution<&package::Entry>, owner: Option<&str>, kind: &str, acc: &mut Acc) {
     let note = match selection {
         Resolution::One(_) | Resolution::Absent => None,
         Resolution::Ambiguous(reason) => {
@@ -3127,6 +3155,14 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
         acc.note_once(note);
         acc.set_incomplete();
     }
+}
+
+/// Select only the owner's own role target (J2), with an explicit unknown outcome when distinct
+/// official targets compete. The no-owner unique-content-type fallback remains separate: it
+/// serves lone-supporting-part fixtures and does not assert an owner relationship selection.
+fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &str, acc: &mut Acc) -> Resolution<&'a package::Entry> {
+    let selection = owner_rel_selection(pkg, owner, kind, ct);
+    note_supporting_selection(selection, owner, kind, acc);
     selection
 }
 
@@ -3832,49 +3868,183 @@ fn report_dups_values(acc: &mut Acc, values: &[DecimalId], part: &str, what: &st
     }
 }
 
-/// Withdraw `COMMENTEX-LINK` counterpart checks for a readable `(commentsExtended, commentsIds)`
-/// pair when either part contains a prolog DOCTYPE declaration, emitting one pair withdrawal
-/// disclosure asserting only DOCTYPE presence in the named part(s) (and naming the owner scope
-/// when multiple owners share the same target pair) in dedicated bounded storage, and marking the
-/// report incomplete.
-fn withdraw_doctype_counterpart_pair(
-    xml: &XmlScan,
-    ext_entry: &package::Entry,
-    cid_entry: &package::Entry,
-    owner_scope: Option<&str>,
-    acc: &mut Acc,
-) -> bool {
-    let ext_has_doctype = xml_part_has_doctype(xml, ext_entry);
-    let cid_has_doctype = xml_part_has_doctype(xml, cid_entry);
-    if !ext_has_doctype && !cid_has_doctype {
-        return false;
+/// Total mode partition for one owner's `(commentsExtended, commentsIds)` pair.
+/// Tuple variants keep production pattern matching within the observation recognizer's closed grammar.
+enum PairMode<'a> {
+    /// No resolved pair, or neither selected entry carries a prolog DOCTYPE; keeps folded base behavior.
+    Base,
+    /// Both sides select one entry, at least one carries a prolog DOCTYPE, and both are `Ready`.
+    Withdrawn(SelectedSide<'a>, SelectedSide<'a>),
+    /// Both sides select one entry, at least one carries a prolog DOCTYPE, and at least one is not `Ready`.
+    Stopped(SelectedSide<'a>, SelectedSide<'a>),
+}
+
+/// Precomputed per-owner selection and mode plan built once before the `check_commentex` loop.
+struct OwnerPairPlan<'a> {
+    owner: OwnerId,
+    root: Option<&'a str>,
+    ext: Resolution<&'a package::Entry>,
+    cid: Resolution<&'a package::Entry>,
+    mode: PairMode<'a>,
+}
+
+/// Decide the pair's total mode from its two concrete selected sides alone.
+fn decide_pair_mode<'a>(xml: &XmlScan, ext: Resolution<&'a package::Entry>, cid: Resolution<&'a package::Entry>) -> PairMode<'a> {
+    let ext_entry = match ext {
+        Resolution::One(entry) => entry,
+        Resolution::Absent => return PairMode::Base,
+        Resolution::Ambiguous(_) => return PairMode::Base,
+        Resolution::Unknown(_) => return PairMode::Base,
+    };
+    let cid_entry = match cid {
+        Resolution::One(entry) => entry,
+        Resolution::Absent => return PairMode::Base,
+        Resolution::Ambiguous(_) => return PairMode::Base,
+        Resolution::Unknown(_) => return PairMode::Base,
+    };
+    let ext_side = SelectedSide::from_scan(xml, ext_entry);
+    let cid_side = SelectedSide::from_scan(xml, cid_entry);
+    if !ext_side.doctype && !cid_side.doctype {
+        return PairMode::Base;
     }
-    let ext_name = &ext_entry.name;
-    let cid_name = &cid_entry.name;
-    let scope = owner_scope.map(|owner| format!(" for {owner}")).unwrap_or_default();
-    let notice = if ext_has_doctype && cid_has_doctype && !ext_name.eq_ignore_ascii_case(cid_name) {
+    if ext_side.readiness == SideReadiness::Ready && cid_side.readiness == SideReadiness::Ready {
+        PairMode::Withdrawn(ext_side, cid_side)
+    } else {
+        PairMode::Stopped(ext_side, cid_side)
+    }
+}
+
+/// Select E and C once per owner in `owner_scopes` order and assign each owner's pair mode.
+fn build_commentex_plans<'a>(pkg: &'a Package, xml: &XmlScan, owners: &'a [OwnerContext]) -> Vec<OwnerPairPlan<'a>> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery";
+        fallback: "select E and C once per owner and classify each pair into Base, Withdrawn, or Stopped from concrete selected-entry scan state alone";
+        package_loss: "independent";
+    }
+
+    owners
+        .iter()
+        .enumerate()
+        .map(|(i, owner)| {
+            let root = owner.root();
+            let ext = owner_rel_selection(pkg, root, "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE);
+            let cid = owner_rel_selection(pkg, root, "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE);
+            let mode = decide_pair_mode(xml, ext, cid);
+            OwnerPairPlan { owner: OwnerId(i), root, ext, cid, mode }
+        })
+        .collect()
+}
+
+/// Format a part or owner name for a withdrawal disclosure. When `quote_non_plain` is true
+/// (`W >= 2`), any name containing Unicode whitespace or `"` is quoted with `\` and `"` escaped;
+/// plain names and single-withdrawal (`W == 1`) disclosures are written raw.
+fn format_disclosure_name(name: &str, quote_non_plain: bool) -> std::borrow::Cow<'_, str> {
+    if !quote_non_plain || !name.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for ch in name.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    std::borrow::Cow::Owned(out)
+}
+
+/// Emit one pair withdrawal disclosure for a `Withdrawn` `(commentsExtended, commentsIds)` pair,
+/// keyed by concrete `(owner, ext_entry, cid_entry)` identity in dedicated bounded storage, and
+/// mark the report incomplete.
+///
+/// Skipping `read_comments_ids` for a withdrawn pair omits C's auxiliary coverage notes (while
+/// leaving main-scan notes intact). Under I8 / F5 qualification, when a pair newly withdraws
+/// (including behind a shifted leading U+FEFF), freeing those ordinary note slots can change
+/// ordinary-note visibility and truncation-marker emission at the `Limits::notes` boundary.
+fn withdraw_doctype_counterpart_pair(
+    owner: OwnerId,
+    ext: SelectedSide<'_>,
+    cid: SelectedSide<'_>,
+    owner_scope: Option<&str>,
+    quote_non_plain: bool,
+    acc: &mut Acc,
+) {
+    let ext_name = format_disclosure_name(&ext.entry.name, quote_non_plain);
+    let cid_name = format_disclosure_name(&cid.entry.name, quote_non_plain);
+    let scope = owner_scope.map(|root| format!(" for {}", format_disclosure_name(root, quote_non_plain))).unwrap_or_default();
+    let notice = if ext.doctype && cid.doctype && ext.entry.index != cid.entry.index {
         format!(
             "{ext_name} and {cid_name} contain DOCTYPE declarations; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name}{scope} were not run"
         )
     } else {
-        let doctype_part = if ext_has_doctype { ext_name.as_str() } else { cid_name.as_str() };
+        let doctype_part = if ext.doctype { ext_name.as_ref() } else { cid_name.as_ref() };
         format!(
             "{doctype_part} contains a DOCTYPE declaration; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name}{scope} were not run"
         )
     };
-    acc.withdraw_disclosure(notice);
+    let key = grades::DisclosureKey { owner: owner.0, ext_entry: ext.entry.index, cid_entry: cid.entry.index };
+    acc.withdraw_disclosure(key, notice);
     acc.set_incomplete();
-    true
+}
+
+/// Emit `COMMENTEX-LINK` counterpart checks in both directions for a `Base`-mode owner pair.
+/// Reachable exclusively from the `PairMode::Base` arm in [`check_commentex`] (I10).
+fn check_commentex_base_counterparts(
+    pkg: &Package,
+    xml: &XmlScan,
+    plan: &OwnerPairPlan<'_>,
+    ext: Option<(&package::Entry, scan::CommentEx)>,
+    ex_para: Option<CompleteSet<HexId>>,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "COMMENTEX-LINK";
+        collections: "access.into_complete_set*1,access.missing*2,field.entries*1,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
+        scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
+        fallback: "suppress only dependent absence directions and report Incomplete; reachable only in Base mode when neither selected counterpart part has a prolog DOCTYPE";
+        package_loss: "COMMENTEX-LINK";
+    }
+
+    let cid_entry = match plan.cid {
+        Resolution::One(entry) => entry,
+        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => return,
+    };
+    let cid_source = folded_source_state(xml, cid_entry);
+    let cid = read_comments_ids(cid_entry, cid_source, acc.limits.facts, acc);
+    let Some((cid_name, cid_ids, cid_complete)) = &cid else { return };
+    let cid_set = Observed::with_status(
+        cid_ids.iter().cloned().collect::<HashSet<_>>(),
+        if *cid_complete && !discovery_unavailable(pkg, plan.root) { Completeness::Complete } else { Completeness::Incomplete("commentsIds budget") },
+    )
+    .into_complete_set();
+    let counterpart_ext = if discovery_unavailable(pkg, plan.root) { None } else { ex_para.as_ref() };
+    for id in cid_ids {
+        if counterpart_ext.as_ref().is_some_and(|set| set.missing(id)) {
+            acc.add(&COMMENTEX_LINK, Some(cid_name.clone()), format!("commentsIds paraId {id} has no commentEx counterpart"));
+        }
+    }
+    if let Some((entry, e)) = &ext {
+        for (para, _) in &e.entries {
+            if cid_set.as_ref().is_some_and(|set| set.missing(para)) {
+                acc.add(&COMMENTEX_LINK, Some(entry.name.clone()), format!("commentEx paraId {para} has no commentsIds paraId counterpart"));
+            }
+        }
+    }
 }
 
 /// Verify comment-threading relationships between comments, commentsExtended, and commentsIds parts.
 fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*4,type.HashMap*2,type.HashSet*3,type.Observed*3";
+        collections: "access.into_complete_set*2,access.missing*2,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*3,type.HashMap*2,type.HashSet*2,type.Observed*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss; DOCTYPE declaration in either counterpart part";
-        fallback: "suppress only dependent absence directions and report Incomplete; withdraw counterpart checks in both directions with one per-owner disclosure in dedicated bounded storage when either counterpart part has a DOCTYPE; independent owner, parent, paragraph, and prefix findings survive";
+        fallback: "suppress only dependent absence directions and report Incomplete; withdraw readable counterpart pairs with one concrete-keyed disclosure in dedicated bounded storage and stop unready DOCTYPE pairs with concrete skip diagnostics and an independent Incomplete mark; independent owner, parent, paragraph, and prefix findings survive";
         package_loss: "COMMENTEX-LINK";
     }
 
@@ -3883,32 +4053,29 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let owners = owner_scopes(pkg);
     let owner_map = &xml.graph;
     let roles = story_roles(pkg);
-    let active = |owner: &OwnerContext| {
-        !matches!(owner_rel_selection(pkg, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE), Resolution::Absent)
-            || !matches!(owner_rel_selection(pkg, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE), Resolution::Absent)
-    };
-    if !owners.iter().any(active) {
+    let plans = build_commentex_plans(pkg, xml, &owners);
+    if !plans.iter().any(|plan| !matches!(plan.ext, Resolution::Absent) || !matches!(plan.cid, Resolution::Absent)) {
         return;
     }
     let mut pair_owner_counts: HashMap<(usize, usize), usize> = HashMap::new();
-    if owners.len() > 1 {
-        for owner in &owners {
-            if let (Resolution::One(ext_entry), Resolution::One(cid_entry)) = (
-                owner_rel_selection(pkg, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE),
-                owner_rel_selection(pkg, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE),
-            ) {
-                *pair_owner_counts.entry((ext_entry.index, cid_entry.index)).or_default() += 1;
-            }
+    let mut withdrawn_count = 0usize;
+    for plan in &plans {
+        if let (Resolution::One(ext_entry), Resolution::One(cid_entry)) = (plan.ext, plan.cid) {
+            *pair_owner_counts.entry((ext_entry.index, cid_entry.index)).or_default() += 1;
+        }
+        if matches!(plan.mode, PairMode::Withdrawn(_, _)) {
+            withdrawn_count += 1;
         }
     }
+    let quote_non_plain = withdrawn_count >= 2;
     acc.ran("COMMENTEX-LINK");
-    for (i, owner) in owners.iter().enumerate() {
-        if !active(owner) {
+    for plan in &plans {
+        if matches!(plan.ext, Resolution::Absent) && matches!(plan.cid, Resolution::Absent) {
             continue;
         }
-        let i = OwnerId(i);
-        let comments_source = supporting_part(pkg, owner.root(), "comments", package::COMMENTS_CONTENT_TYPE, acc);
-        let selected = owner.root().is_some();
+        let i = plan.owner;
+        let comments_source = supporting_part(pkg, plan.root, "comments", package::COMMENTS_CONTENT_TYPE, acc);
+        let selected = plan.root.is_some();
         let contributes = |part: &str| {
             if selected {
                 match comments_source {
@@ -3920,7 +4087,7 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             }
         };
         let mut comments_complete = matches!(comments_source, Resolution::One(_) | Resolution::Absent)
-            && !discovery_unavailable(pkg, owner.root())
+            && !discovery_unavailable(pkg, plan.root)
             && (selected || !descendant_discovery_incomplete(pkg, owner_map, i));
         for entry in pkg.entries.iter().filter(|e| {
             !e.is_dir
@@ -3943,14 +4110,14 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 comments_complete = false;
                 acc.note(format!(
                     "comment-threading paragraphs for {} could not be fully checked: contributing source {} had unresolved ownership or was not fully examined",
-                    owner.root().unwrap_or("the package"), entry.name
+                    plan.root.unwrap_or("the package"), entry.name
                 ));
             }
         }
         if !comments_complete {
             acc.note(format!(
                 "comment-threading paragraphs for {} could not be fully checked (comments ownership or source facts were not fully examined)",
-                owner.root().unwrap_or("the package")
+                plan.root.unwrap_or("the package")
             ));
             acc.set_incomplete();
         }
@@ -3961,10 +4128,18 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             if comments_complete { Completeness::Complete } else { Completeness::Incomplete("comments paragraphs unavailable") },
         )
         .into_complete_set();
-        let ext_source = supporting_part(pkg, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, acc);
-        let ext = match ext_source {
-            Resolution::One(entry) => read_comments_ext(entry, xml, cap, acc).map(|e| (entry, e)),
-            Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
+        note_supporting_selection(plan.ext, plan.root, "commentsExtended", acc);
+        let ext = match &plan.mode {
+            PairMode::Base => match plan.ext {
+                Resolution::One(entry) => {
+                    let source = folded_source_state(xml, entry);
+                    read_comments_ext(entry, source, cap, acc).map(|e| (entry, e))
+                }
+                Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
+            },
+            PairMode::Withdrawn(ext_side, _) | PairMode::Stopped(ext_side, _) => {
+                read_comments_ext(ext_side.entry, ext_side.concrete, cap, acc).map(|e| (ext_side.entry, e))
+            }
         };
         let ex_para = ext.as_ref().and_then(|(_, e)| {
             Observed::with_status(
@@ -3995,50 +4170,41 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         }
         // commentsIds ids keep their own part name, so an unmatched id is reported at the part it
         // came from, never at another owner's (H9).
-        let cid_entry = match supporting_part(pkg, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE, acc) {
-            Resolution::One(entry) => Some(entry),
-            Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
-        };
-        let Some(cid_entry) = cid_entry else { continue };
-        if let Some((ext_entry, _)) = &ext
-            && xml_entry_readable(xml, cid_entry)
-        {
-            let shared_pair = pair_owner_counts.get(&(ext_entry.index, cid_entry.index)).copied().unwrap_or(0) > 1;
-            let owner_scope = shared_pair.then(|| owner.root().unwrap_or("the package"));
-            if withdraw_doctype_counterpart_pair(xml, ext_entry, cid_entry, owner_scope, acc) {
-                continue;
+        note_supporting_selection(plan.cid, plan.root, "commentsIds", acc);
+        match &plan.mode {
+            PairMode::Base => {
+                check_commentex_base_counterparts(pkg, xml, plan, ext, ex_para, acc);
             }
-        }
-        let cid = read_comments_ids(cid_entry, xml, cap, acc);
-        let Some((cid_name, cid_ids, cid_complete)) = &cid else { continue };
-        let cid_set = Observed::with_status(
-            cid_ids.iter().cloned().collect::<HashSet<_>>(),
-            if *cid_complete && !discovery_unavailable(pkg, owner.root()) {
-                Completeness::Complete
-            } else {
-                Completeness::Incomplete("commentsIds budget")
-            },
-        )
-        .into_complete_set();
-        let counterpart_ext = if discovery_unavailable(pkg, owner.root()) { None } else { ex_para.as_ref() };
-        for id in cid_ids {
-            if counterpart_ext.as_ref().is_some_and(|set| set.missing(id)) {
-                acc.add(&COMMENTEX_LINK, Some(cid_name.clone()), format!("commentsIds paraId {id} has no commentEx counterpart"));
+            PairMode::Withdrawn(ext_side, cid_side) => {
+                // Skipping `read_comments_ids` here avoids emitting C's auxiliary coverage notes
+                // (such as C's entry-budget note), while main-scan notes stay independent. Under
+                // I8 / F5 qualification, when a pair newly withdraws (including behind a shifted
+                // leading U+FEFF), freeing those ordinary note slots can change ordinary-note
+                // visibility and truncation-marker emission at the `Limits::notes` (10,000)
+                // boundary (for example, allowing a later ordinary note such as an unattached
+                // custom-XML schema-ref note to survive in slot 10,000 instead of triggering
+                // truncation).
+                let shared_pair = pair_owner_counts.get(&(ext_side.entry.index, cid_side.entry.index)).copied().unwrap_or(0) > 1;
+                let owner_scope = shared_pair.then(|| plan.root.unwrap_or("the package"));
+                withdraw_doctype_counterpart_pair(plan.owner, *ext_side, *cid_side, owner_scope, quote_non_plain, acc);
             }
-        }
-        if let Some((entry, e)) = &ext {
-            for (para, _) in &e.entries {
-                if cid_set.as_ref().is_some_and(|set| set.missing(para)) {
-                    acc.add(&COMMENTEX_LINK, Some(entry.name.clone()), format!("commentEx paraId {para} has no commentsIds paraId counterpart"));
-                }
+            PairMode::Stopped(_, cid_side) => {
+                // Stopped still reads a ready C for its own diagnostics, or submits C's ordinary
+                // skip note if C is unready. `set_incomplete` is also called directly so the
+                // Incomplete mark does not depend on whether any skip note's text survives the
+                // ordinary `Limits::notes` budget (F3). Counterpart emitters and withdrawal
+                // disclosures are both unreachable here.
+                let _ = read_comments_ids(cid_side.entry, cid_side.concrete, cap, acc);
+                acc.set_incomplete();
             }
         }
     }
 }
 
-/// Parse a commentsExtended part, recording a note (and INCOMPLETE for a budget exhaustion) when it
-/// cannot be checked. `None` when the part's link checks must be skipped.
-fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> Option<scan::CommentEx> {
+/// Parse a commentsExtended part using its caller-supplied [`SourceState`], recording a note
+/// (and INCOMPLETE for a budget exhaustion) when it cannot be checked. `None` when the part's
+/// link checks must be skipped. Takes no `XmlScan` so it cannot reintroduce a folded lookup.
+fn read_comments_ext(entry: &package::Entry, source: SourceState, cap: usize, acc: &mut Acc) -> Option<scan::CommentEx> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_extended*1";
@@ -4049,7 +4215,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     }
 
     let name = &entry.name;
-    if !xml_source_complete(xml, entry) {
+    if !source.readable {
         acc.note(format!("{name} was not fully examined; commentEx definition absence was not checked"));
         acc.set_incomplete();
         return None;
@@ -4078,9 +4244,11 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     Some(ext)
 }
 
-/// Parse a commentsIds part, returning its part name and `w16cid:paraId` values. `None` when the part's link
-/// checks must be skipped. The returned boolean says whether the definition set is complete.
-fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> Option<(String, Vec<HexId>, bool)> {
+/// Parse a commentsIds part using its caller-supplied [`SourceState`], returning its part name
+/// and `w16cid:paraId` values. `None` when the part's link checks must be skipped. The returned
+/// boolean says whether the definition set is complete. Takes no `XmlScan` so it cannot
+/// reintroduce a folded lookup.
+fn read_comments_ids(entry: &package::Entry, source: SourceState, cap: usize, acc: &mut Acc) -> Option<(String, Vec<HexId>, bool)> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_ids*1,type.Vec*1";
@@ -4091,7 +4259,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     }
 
     let name = &entry.name;
-    if !xml_source_complete(xml, entry) {
+    if !source.readable {
         acc.note(format!("{name} was not fully examined; commentsIds definition absence was not checked"));
         acc.set_incomplete();
         return None;
