@@ -3136,9 +3136,10 @@ fn fld_noncanonical_scoping_keeps_unrelated_imbalances_failing_and_valid_fields_
             "1 unclosed w:fldChar begin(s)",
         ),
         (
-            "balanced noncanonical field before stray end",
+            "balanced noncanonical field before two stray ends (Rule 31 boundary check)",
             concat!(
                 r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
                 r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
             ),
             "1 w:fldChar end(s)",
@@ -3164,6 +3165,19 @@ fn fld_noncanonical_scoping_keeps_unrelated_imbalances_failing_and_valid_fields_
     }
 
     let pass_cases = [
+        (
+            // Rule 31 decision (M1): `[b Begin e] [e]` passes because `Begin` may open an inner
+            // field closed by the second `end`, matching its joined form `[b Begin e e]` below.
+            "split nested field with noncanonical inner opener (Rule 31: T 2939-2944)",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "joined nested field with noncanonical inner opener (Rule 31 control)",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        ),
         (
             "canonical multi-paragraph field",
             concat!(
