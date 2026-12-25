@@ -418,6 +418,25 @@ fn new_draft_restarts_restores_unsaved_and_explicitly_discards() {
     assert!(records(&t.0).is_empty());
 }
 
+/// The marks of an automatic correction are on screen only: the copy is the corrected text.
+#[test]
+fn a_corrected_draft_is_kept() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "You ate a apple."})).unwrap();
+    s.run("review.correctAll", &json!({})).unwrap();
+    assert!(crate::cmd::review::has_marks(&s.doc));
+    save_now(&mut s);
+    assert_eq!(s.recovery_error(), None);
+    drop(s);
+    let mut s = session(&t.0);
+    let id = s.recovery_documents()[0].id.clone();
+    s.run("file.recover", &json!({"restore": id})).unwrap();
+    settle(&mut s);
+    assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body), "You ate an apple.");
+    assert!(s.doc.revisions.is_empty());
+}
+
 #[test]
 fn existing_file_is_unchanged_and_successful_save_removes_copy() {
     let t = Temp::new();

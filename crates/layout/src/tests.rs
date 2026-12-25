@@ -6188,6 +6188,39 @@ fn a_style_definition_format_change_does_not_draw_change_bars_on_every_line() {
     assert!(change_bars.is_empty(), "a style definition revision must not draw change bars on every line using that style");
 }
 
+/// The marks of an automatic correction keep their colours when tracked insertions and deletions
+/// aren't shown, and bring no change bar, on a paragraph mark either.
+#[test]
+fn an_automatic_correction_shows_apart_from_tracked_changes() {
+    let mut d = Document::from_text("recieved received");
+    for kind in [wordcraft_doc::RevisionKind::Delete, wordcraft_doc::RevisionKind::Insert] {
+        let mut r = wordcraft_doc::Revision::new(kind, "Editor", "");
+        r.screen_only = true;
+        d.revisions.push(r);
+    }
+    let para = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    para.format(0, 8, &|c| c.del = Some(0)).unwrap();
+    para.format(9, 17, &|c| c.ins = Some(1)).unwrap();
+    para.mark.ins = Some(1);
+    let l = lay(&d);
+    let glyph_color = |items: &[display::Draw], want: &str| {
+        items.iter().find_map(|i| match i {
+            display::Draw::Glyphs { text, color, .. } if text.contains(want) => Some(*color),
+            _ => None,
+        })
+    };
+    let bars =
+        |items: &[display::Draw]| items.iter().filter(|i| matches!(i, display::Draw::Line { color, .. } if *color == display::CHANGE_BAR)).count();
+    for shown in [true, false] {
+        let mut o = display::DisplayOptions { markup: true, ..Default::default() };
+        o.revisions.insertions_deletions = shown;
+        let items = display::page_display(&d, &l.pages[0], &o);
+        assert_eq!(glyph_color(&items, "recieved"), Some(display::REMOVED_COLOR), "{shown}");
+        assert_eq!(glyph_color(&items, "received"), Some(display::CORRECTED_COLOR), "{shown}");
+        assert_eq!(bars(&items), 0);
+    }
+}
+
 #[test]
 fn section_breaks_show_with_formatting_marks() {
     crate::test_fonts();

@@ -1268,6 +1268,22 @@ fn the_title_bar_search_keeps_its_index_until_the_commands_or_the_language_chang
     }
 }
 
+/// Correcting on demand, and the corrections that wait, don't need Correct as You Type.
+#[test]
+fn the_correction_pane_works_with_correct_as_you_type_off() {
+    let mut app = new_app();
+    app.run("document.setText", json!({"text": "You ate a apple."})).unwrap();
+    app.run("view.correctionPane", json!({"value": true})).unwrap();
+    app.run("review.suggestCorrections", json!({})).unwrap();
+    assert!(!app.session.prefs.correct_as_you_type);
+    let mut h = harness(app);
+    assert!(!h.get_by_label("Correct the document").accesskit_node().is_disabled());
+    h.get_by_label("Accept").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(wordcraft_engine::cmd::review::suggestions_waiting(&h.state().session).count(), 0);
+    assert!(wordcraft_engine::cmd::review::has_marks(&h.state().session.doc));
+}
+
 #[test]
 fn slot_versions_stay_stable_while_idle_or_scrolling_and_invalidate_on_changes() {
     let mut app = new_app();
@@ -1285,6 +1301,15 @@ fn slot_versions_stay_stable_while_idle_or_scrolling_and_invalidate_on_changes()
     assert_eq!(app.title_bar_slot_version(), Some(tb0));
     assert_eq!(app.ribbon_slot_version(), Some(rb0));
     assert_ne!(app.status_bar_slot_version(), Some(sb0));
+
+    // The toggles of automatic correction, on the Review tab.
+    app.run("ui.tab", json!({"tab": "Review"})).unwrap();
+    for id in ["review.correctAsYouType", "review.showCorrections"] {
+        let before = app.ribbon_slot_version();
+        app.run(id, json!({})).unwrap();
+        assert_ne!(app.ribbon_slot_version(), before, "{id}");
+    }
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
 
     // Switching ribbon tab invalidates ribbon only; opening popups/keytips bypasses memoization.
     app.run("ui.tab", json!({"tab": "Insert"})).unwrap();

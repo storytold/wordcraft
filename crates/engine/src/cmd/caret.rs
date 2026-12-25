@@ -209,9 +209,17 @@ fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden
 fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     let ext = extend(v);
     s.goal_x = None;
-    let from = s.sel.focus.clone();
+    let mut from = s.sel.focus.clone();
     let l = s.layout();
-    let to = match l.visual_step(&from, is_left, s.page_hint) {
+    let mut step = l.visual_step(&from, is_left, s.page_hint);
+    // Over the letters an automatic correction took out, and the one after them, in one go.
+    while let Some(wordcraft_layout::VisualStep::Moved(p)) = &step
+        && over_corrected(s, &from, p)
+    {
+        from = p.clone();
+        step = l.visual_step(&from, is_left, s.page_hint);
+    }
+    let to = match step {
         Some(wordcraft_layout::VisualStep::Moved(p)) => p,
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
@@ -282,6 +290,16 @@ pub(super) fn past_corrected(s: &Session, at: &Pos, off: usize, is_left: bool) -
         }
         _ => off,
     }
+}
+
+/// Whether the letter between `from` and `to`, one step apart on the screen, is one an automatic
+/// correction took out.
+fn over_corrected(s: &Session, from: &Pos, to: &Pos) -> bool {
+    super::review::correct::has_marks(&s.doc)
+        && s.doc.para_at(from).is_some_and(|para| {
+            let run = run_at_byte(para, from.off.min(to.off)).and_then(|(i, _)| para.runs.get(i));
+            run.is_some_and(|run| HideDeleted::CORRECTED.hides(&s.doc, run.props.del))
+        })
 }
 
 /// `to` out of the middle of what an automatic correction took out: at its end.

@@ -29,9 +29,7 @@ pub(crate) struct CorrectionPane {
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     let mut st = std::mem::take(&mut app.correction);
     correction(app, ui, &mut st);
-    if app.session.prefs.correct_as_you_type {
-        waiting(app, ui, &mut st);
-    }
+    waiting(app, ui, &mut st);
     if !st.message.is_empty() {
         Notice::new(Tone::Info, st.message.clone()).show(ui);
     }
@@ -46,7 +44,7 @@ fn correction(app: &mut WordApp, ui: &mut Ui, st: &mut CorrectionPane) {
     let on = app.session.prefs.correct_as_you_type;
     let mode = app.session.prefs.correction_mode;
     Section::fixed(tl!("Correction")).show(ui, |ui, _| {
-        if let Some(value) = Checkbox::new(Bind::given(on)).label(tl!("Turn correction on")).show(ui).value().copied() {
+        if let Some(value) = Checkbox::new(Bind::given(on)).label(tl!("Correct as You Type")).show(ui).value().copied() {
             run(app, st, "review.correctAsYouType", json!({"value": value}));
         }
         let shown = !app.session.prefs.markup.hide_corrections;
@@ -55,7 +53,7 @@ fn correction(app: &mut WordApp, ui: &mut Ui, st: &mut CorrectionPane) {
         }
     });
     Section::fixed(tl!("How to correct")).show(ui, |ui, _| {
-        let picked = RadioGroup::new(tl!("How to correct"), Bind::given(mode)).enabled(on).show(ui, |ui, _| {
+        let picked = RadioGroup::new(tl!("How to correct"), Bind::given(mode)).show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
                 Radio::new(CorrectionMode::Automatic).label(tl!("Automatically, as you type")).show(ui);
                 Radio::new(CorrectionMode::Suggest).label(tl!("Ask me about each correction")).show(ui);
@@ -68,7 +66,7 @@ fn correction(app: &mut WordApp, ui: &mut Ui, st: &mut CorrectionPane) {
         let command = if mode == CorrectionMode::Suggest { "review.suggestCorrections" } else { "review.correctAll" };
         Row::new().wrap(true).show(ui, |ui, _| {
             let busy = app.session.corrections.under_way();
-            if Button::new(tl!("Correct the document")).enabled(on && !busy).show(ui).clicked() {
+            if Button::new(tl!("Correct the document")).enabled(!busy).show(ui).clicked() {
                 run(app, st, command, json!({"background": true}));
             }
             if Button::new(tl!("Clear the marks")).enabled(review::has_marks(&app.session.doc)).show(ui).clicked() {
@@ -86,11 +84,11 @@ fn correction(app: &mut WordApp, ui: &mut Ui, st: &mut CorrectionPane) {
 
 /// The corrections that wait for a yes or a no.
 fn waiting(app: &mut WordApp, ui: &mut Ui, st: &mut CorrectionPane) {
-    let all: Vec<(usize, String)> = review::suggestions_waiting(&app.session)
-        .map(|(i, x)| {
+    let all: Vec<(u64, String)> = review::suggestions_waiting(&app.session)
+        .map(|x| {
             let (before, after) = x.around();
             let to = if x.to.is_empty() { "∅" } else { &x.to };
-            (i, format!("…{before}[{} → {to}]{after}…", x.from()))
+            (x.id, format!("…{before}[{} → {to}]{after}…", x.from()))
         })
         .collect();
     if all.is_empty() {
@@ -121,7 +119,7 @@ fn waiting(app: &mut WordApp, ui: &mut Ui, st: &mut CorrectionPane) {
             });
         }
         if let Some((command, i)) = done {
-            run(app, st, command, json!({"index": i}));
+            run(app, st, command, json!({"id": i}));
         }
     });
 }

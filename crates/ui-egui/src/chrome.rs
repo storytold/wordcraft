@@ -527,6 +527,9 @@ impl WordApp {
         self.font_generation.hash(&mut h);
         if self.ui.tab == "Review" {
             wordcraft_engine::proof::dictionary_generation().hash(&mut h);
+            // The toggles of automatic correction.
+            self.session.prefs.correct_as_you_type.hash(&mut h);
+            self.session.prefs.markup.hide_corrections.hash(&mut h);
         }
         self.equation_symbol_set.hash(&mut h);
         self.smart_art_item.hash(&mut h);

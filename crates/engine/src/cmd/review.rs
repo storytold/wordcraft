@@ -92,11 +92,12 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("review.finishCorrections", "Finish Corrections", "Review › Proofing", correct::finish_corrections)
             .params("puts in the corrections found so far in the background; the window does it by itself"),
         CommandSpec::new("review.suggestCorrections", "Suggest Corrections", "Review › Proofing", correct::suggest_corrections)
-            .params(r#"{"scope"?: "document" (default) | "selection" (its paragraphs), "background"?: bool (in a window, answer {"started": true} at once)} → {"suggestions": [{"index", "from", "to", "text": the paragraph}] (at most 200), "missingDictionaries": [...]}: finds what review.correctAll would correct and lists it without changing the text; review.takeCorrection makes one of them"#),
+            .params(r#"{"scope"?: "document" (default) | "selection" (its paragraphs), "background"?: bool (in a window, answer {"started": true} at once)} → {"suggestions": [{"id", "from", "to", "text": the paragraph}] (at most 200), "missingDictionaries": [...]}: finds what review.correctAll would correct and lists it without changing the text; review.takeCorrection makes one of them"#)
+            .pure(),
         CommandSpec::new("review.takeCorrection", "Take Correction", "Review › Proofing", correct::take_correction)
-            .params(r#"{"index"?: n (of review.suggestCorrections; omit for all of them)} → as review.correctAll. The other indexes after it move down by one"#),
+            .params(r#"{"id"?: n (of review.suggestCorrections; omit for all of them)} → as review.correctAll. The others keep their ids"#),
         CommandSpec::new("review.leaveCorrection", "Leave Correction", "Review › Proofing", correct::leave_correction)
-            .params(r#"{"index"?: n (of review.suggestCorrections; omit for all of them)} → {"left": n}: takes it off the list, the text stays as it is"#)
+            .params(r#"{"id"?: n (of review.suggestCorrections; omit for all of them)} → {"left": n}: takes it off the list, the text stays as it is"#)
             .pure(),
         CommandSpec::new("review.correctionMode", "Correction Mode", "Review › Proofing", correct::correction_mode)
             .params(r#"{"mode"?: "automatic" (Enter corrects the paragraph it ends) | "suggest" (its corrections wait to be taken or left) | "onDemand" (nothing until review.correctAll); omit to read it}"#)

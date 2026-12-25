@@ -3,11 +3,12 @@
 //! The marks are revisions flagged [`Revision::screen_only`]: [`without_marks`] gives the document
 //! as it is saved, exported, printed and copied, with the corrections and no trace of them.
 
+use wordcraft_doc::control::ControlRange;
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Path, Revision, RevisionKind};
 use wordcraft_proof::{Issue, IssueKind};
 
-use super::{CmdError, CmdResult, Document, InlineObject, Paragraph, Pos, Session, StoryRef, Value, json, now_iso, p};
+use super::{CmdError, CmdResult, Document, Paragraph, Pos, Session, StoryRef, Value, json, now_iso, p};
 
 /// Rounds over one paragraph: a correction can bring out another (`les enfant mange`).
 const MAX_ROUNDS: usize = 5;
@@ -96,8 +97,20 @@ pub(crate) fn copy_source(s: &Session, a: &Pos, b: &Pos) -> Option<(Document, Po
     Some((doc, a, b))
 }
 
+/// [`copy_source`] for the pieces of a column block.
+pub(crate) fn copy_source_of(s: &Session, pieces: &[(Pos, Pos)]) -> Option<(Document, Vec<(Pos, Pos)>)> {
+    if !has_marks(&s.doc) {
+        return None;
+    }
+    let (mut doc, mut pieces) = (s.doc.clone(), pieces.to_vec());
+    let mut ends: Vec<&mut Pos> = pieces.iter_mut().flat_map(|(a, b)| [a, b]).collect();
+    clear_marks(&mut doc, &mut ends);
+    drop(ends);
+    Some((doc, pieces))
+}
+
 /// The languages told apart.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Tongue {
     French,
     English,
@@ -151,7 +164,8 @@ fn tongue(lead: i32, least: i32) -> Option<Tongue> {
 
 /// Where the text of `para` is marked as the other of the two languages than it is written in: a
 /// French text typed in a document whose language is English would be "corrected" into English.
-fn retag(doc: &Document, para: &mut Paragraph, language: Tongue) -> bool {
+/// The `locked` places keep their mark.
+fn retag(doc: &Document, para: &mut Paragraph, language: Tongue, locked: &[(usize, usize)]) -> bool {
     let other = match language {
         Tongue::French => "en",
         Tongue::English => "fr",
@@ -163,7 +177,13 @@ fn retag(doc: &Document, para: &mut Paragraph, language: Tongue) -> bool {
         .collect();
     let mut changed = false;
     for r in wrong {
-        changed |= para.format(r.start, r.end, &|c| c.lang = Some(language.tag().to_string())).is_ok();
+        let mut from = r.start;
+        for (a, b) in locked.iter().copied().chain([(r.end, r.end)]).filter(|(a, b)| *b >= r.start && *a <= r.end) {
+            if from < a {
+                changed |= para.format(from, a, &|c| c.lang = Some(language.tag().to_string())).is_ok();
+            }
+            from = from.max(b);
+        }
     }
     changed
 }
@@ -443,18 +463,36 @@ impl Work {
     }
 }
 
-/// Where the text of a paragraph can't be edited: inside content controls whose content is locked.
-fn locked_ranges(doc: &Document, story: StoryRef, path: &Path, para: &Paragraph) -> Vec<(usize, usize)> {
-    if !para.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd)) {
-        return match doc.control_at(&Pos { story, path: path.clone(), off: 0 }) {
-            Some(r) if !r.control.lock.can_edit() => vec![(0, para.len())],
-            _ => Vec::new(),
-        };
+/// Where a paragraph of `len` bytes can't be edited, in order: inside the content controls of its
+/// story (`controls`) whose content is locked. The innermost control decides.
+fn locked_ranges(controls: &[ControlRange], path: &Path, len: usize) -> Vec<(usize, usize)> {
+    let mut cuts = vec![0, len];
+    for r in controls {
+        cuts.extend([r.content_start(), r.end.clone()].into_iter().filter(|p| p.path == *path).map(|p| p.off));
     }
-    para.run_ranges()
-        .filter(|(r, _)| doc.control_at(&Pos { story, path: path.clone(), off: r.start }).is_some_and(|c| !c.control.lock.can_edit()))
-        .map(|(r, _)| (r.start, r.end))
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None })
+        .filter(|(a, b)| {
+            let around = |r: &&ControlRange| {
+                let start = r.content_start();
+                (&start.path, start.off) <= (path, *a) && (path, *b) <= (&r.end.path, r.end.off)
+            };
+            let inner = controls.iter().filter(around).max_by(|x, y| (&x.start.path, x.start.off).cmp(&(&y.start.path, y.start.off)));
+            inner.is_some_and(|r| !r.control.lock.can_edit())
+        })
         .collect()
+}
+
+/// The content controls of each story, read once for all its paragraphs.
+#[derive(Default)]
+struct Controls(std::collections::HashMap<StoryRef, Vec<ControlRange>>);
+
+impl Controls {
+    fn locked(&mut self, doc: &Document, story: StoryRef, path: &Path, len: usize) -> Vec<(usize, usize)> {
+        locked_ranges(self.0.entry(story).or_insert_with(|| doc.control_ranges(story)), path, len)
+    }
 }
 
 fn revision(s: &mut Session, kind: RevisionKind, screen_only: bool) -> u32 {
@@ -501,10 +539,22 @@ struct Job {
     suggest: bool,
 }
 
+/// What tells a paragraph from another with the same text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ParaMark {
+    /// [`Paragraph::rev`]: no other paragraph has it, and any change gives a new one.
+    rev: u64,
+    /// No other paragraph of its story had its text. Typing a line above it gives it a new `rev`,
+    /// but the text alone still names it.
+    alone: bool,
+}
+
 struct Target {
     story: StoryRef,
     path: Path,
     para: Paragraph,
+    mark: ParaMark,
+    language: Option<Tongue>,
     locked: Vec<(usize, usize)>,
 }
 
@@ -520,6 +570,9 @@ struct FoundEdits {
     path: Path,
     /// The text the edits are for.
     text: String,
+    mark: ParaMark,
+    /// The language it is written in, to mark it so.
+    language: Option<Tongue>,
     edits: Vec<Edit>,
     left: usize,
 }
@@ -527,11 +580,15 @@ struct FoundEdits {
 /// A correction that waits for the person (`review.suggestCorrections`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggestion {
+    /// Names it for as long as it waits, whatever comes or goes in the list.
+    pub id: u64,
     document: u64,
     story: StoryRef,
     path: Path,
     /// The paragraph's text when the correction was found, and where in it.
     text: String,
+    mark: ParaMark,
+    language: Option<Tongue>,
     start: usize,
     end: usize,
     pub to: String,
@@ -562,6 +619,7 @@ pub struct Corrections {
     under_way: usize,
     ready: Vec<Found>,
     suggestions: Vec<Suggestion>,
+    last_id: u64,
     /// Set by a front end that calls [`poll`]: Enter then doesn't wait for the correction.
     pub in_background: bool,
 }
@@ -572,6 +630,8 @@ impl Corrections {
         self.under_way > 0
     }
 
+    /// Hands `job` to the other thread. Without one (none can be made), it is done here, and
+    /// what it found waits for [`poll`] all the same.
     fn start(&mut self, job: Job) {
         if self.worker.is_none() {
             let (jobs, todo) = std::sync::mpsc::channel::<Job>();
@@ -587,8 +647,18 @@ impl Corrections {
                 self.worker = Some((jobs, std::sync::Mutex::new(found)));
             }
         }
-        if self.worker.as_ref().is_some_and(|(jobs, _)| jobs.send(job).is_ok()) {
-            self.under_way += 1;
+        let refused = match &self.worker {
+            Some((jobs, _)) => jobs.send(job).err().map(|e| e.0),
+            None => Some(job),
+        };
+        match refused {
+            None => self.under_way += 1,
+            Some(job) => {
+                let found = job.run();
+                // What the thread that ended had found is taken in first.
+                self.collect();
+                self.ready.push(found);
+            }
         }
     }
 
@@ -610,9 +680,18 @@ impl Corrections {
     }
 }
 
+/// Lets go of what was found for documents closed since.
+fn forget_closed(s: &mut Session) {
+    let mut corrections = std::mem::take(&mut s.corrections);
+    corrections.ready.retain(|f| s.is_open(f.document));
+    corrections.suggestions.retain(|x| s.is_open(x.document));
+    s.corrections = corrections;
+}
+
 /// Puts in the corrections found on the other thread since the last call.
 pub fn poll(s: &mut Session) {
     s.corrections.collect();
+    forget_closed(s);
     let document = s.document_id();
     if s.corrections.ready.iter().any(|f| f.document == document) {
         // Refused in a document that can't be edited now: what was found for it is let go.
@@ -623,34 +702,41 @@ pub fn poll(s: &mut Session) {
 }
 
 /// The corrections that wait for the person in the active document.
-pub fn suggestions_waiting(s: &Session) -> impl Iterator<Item = (usize, &Suggestion)> {
+pub fn suggestions_waiting(s: &Session) -> impl Iterator<Item = &Suggestion> {
     let document = s.document_id();
-    s.corrections.suggestions.iter().enumerate().filter(move |(_, x)| x.document == document)
+    s.corrections.suggestions.iter().filter(move |x| x.document == document)
 }
 
-/// The job of correcting the paragraphs at `places`; text marked as the wrong one of the two
-/// languages is marked right on the way.
-fn prepare(s: &mut Session, places: &[(StoryRef, Path)], out: &mut Outcome) -> Result<Job, CmdError> {
+/// The job of correcting the paragraphs at `places`. Text marked as the wrong one of the two
+/// languages is read as the right one; the document itself is marked by [`put_in`].
+fn prepare(s: &Session, places: &[(StoryRef, Path)], out: &mut Outcome) -> Job {
     let leads: Vec<i32> = places.iter().map(|(st, path)| s.doc.para(*st, path).map_or(0, |p| french_lead(&p.text))).collect();
     // A heading of two words is in the language of the text around it.
     let main = tongue(leads.iter().sum(), 3);
     let mut targets = Vec::new();
+    let mut controls = Controls::default();
+    // How many paragraphs of each story have the same text.
+    let mut texts: std::collections::HashMap<(StoryRef, &str), usize> = std::collections::HashMap::new();
+    for story in places.iter().map(|(story, _)| *story).collect::<std::collections::HashSet<_>>() {
+        for para in s.doc.para_paths(story).iter().filter_map(|path| s.doc.para(story, path)) {
+            *texts.entry((story, para.text.as_str())).or_default() += 1;
+        }
+    }
     for ((story, path), lead) in places.iter().zip(leads) {
         let Some(mut para) = s.doc.para(*story, path).filter(|p| !p.text.trim().is_empty()).cloned() else { continue };
+        let mark = ParaMark { rev: para.rev, alone: texts.get(&(*story, para.text.as_str())) == Some(&1) };
         let language = tongue(lead, 2).or(main);
+        let locked = controls.locked(&s.doc, *story, path, para.len());
         if let Some(l) = language {
             if !wordcraft_proof::has_dictionary(Some(l.tag())) {
                 out.missing.insert(l.code());
             }
-            if retag(&s.doc, &mut para, l) {
-                *s.doc.para_mut(*story, path)? = para.clone();
-            }
+            retag(&s.doc, &mut para, l, &locked);
         }
-        let locked = locked_ranges(&s.doc, *story, path, &para);
-        targets.push(Target { story: *story, path: path.clone(), para, locked });
+        targets.push(Target { story: *story, path: path.clone(), para, mark, language, locked });
     }
     let (document, options) = (s.document_id(), s.prefs.spelling());
-    Ok(Job { document, doc: s.doc.clone(), options, targets, suggest: false })
+    Job { document, doc: s.doc.clone(), options, targets, suggest: false }
 }
 
 impl Job {
@@ -659,12 +745,12 @@ impl Job {
         let cx = Reading { doc: &doc, options: &options };
         let paragraphs = targets
             .into_iter()
-            .map(|Target { story, path, para, locked }| {
+            .map(|Target { story, path, para, mark, language, locked }| {
                 let text = para.text.clone();
                 let mut work = Work::new(para, locked);
                 let left = work.rules(&cx);
                 let edits = work.edits.iter().filter_map(|e| trim(&text, e)).collect();
-                FoundEdits { story, path, text, edits, left }
+                FoundEdits { story, path, text, mark, language, edits, left }
             })
             .collect();
         Found { document, paragraphs, suggest }
@@ -672,8 +758,8 @@ impl Job {
 }
 
 /// Where the paragraph that was `text` at `path` is now, when it hasn't changed.
-fn find_again(doc: &Document, story: StoryRef, path: &Path, text: &str) -> Option<Path> {
-    let same = |p: &Path| doc.para(story, p).is_some_and(|x| x.text == text);
+fn find_again(doc: &Document, story: StoryRef, path: &Path, text: &str, mark: ParaMark) -> Option<Path> {
+    let same = |p: &Path| doc.para(story, p).is_some_and(|x| (mark.alone || x.rev == mark.rev) && x.text == text);
     if same(path) {
         return Some(path.clone());
     }
@@ -687,14 +773,33 @@ fn find_again(doc: &Document, story: StoryRef, path: &Path, text: &str) -> Optio
 fn put_in(s: &mut Session, found: Found, out: &mut Outcome) -> Result<(), CmdError> {
     let screen_only = !s.doc.settings.track_changes;
     let mut ids: Option<(u32, u32)> = None;
-    for FoundEdits { story, path, text, edits, left } in found.paragraphs {
+    // Marking the language is formatting, which a protected document may not take.
+    let formats = !(crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting);
+    // A control may have been locked since the corrections were found.
+    let mut controls = Controls::default();
+    for FoundEdits { story, path, text, mark, language, edits, left } in found.paragraphs {
         out.left += left;
-        if edits.is_empty() {
-            continue;
+        let Some(path) = find_again(&s.doc, story, &path, &text, mark) else { continue };
+        let Some(mut para) = s.doc.para(story, &path).cloned() else { continue };
+        let locked = controls.locked(&s.doc, story, &path, para.len());
+        if let Some(l) = language.filter(|_| formats)
+            && retag(&s.doc, &mut para, l, &locked)
+        {
+            *s.doc.para_mut(story, &path)? = para.clone();
         }
-        let Some(path) = find_again(&s.doc, story, &path, &text) else { continue };
-        let Some(para) = s.doc.para(story, &path).cloned() else { continue };
         for e in edits.iter().rev() {
+            // Text that is itself a tracked insertion is corrected in place: it stays the one
+            // insertion it is. With Track Changes on, only the author's own is.
+            let mut inserted = para.run_ranges().filter(|(r, _)| r.start < e.end && e.start < r.end).map(|(_, c)| c.ins);
+            let first = inserted.next().flatten();
+            let one = inserted.all(|i| i == first);
+            let tracked = one && first.is_some_and(|i| screen_only || s.doc.revisions.get(i as usize).is_some_and(|r| r.author == s.author));
+            // One that is so in part has no place for the correction off the record: it is left.
+            let mixed = !one && screen_only;
+            if mixed || locked.iter().any(|(a, b)| e.start < *b && *a < e.end.max(e.start + 1)) {
+                out.left += 1;
+                continue;
+            }
             out.count += 1;
             if out.corrected.len() < LISTED {
                 out.corrected.push(json!({"from": para.text.get(e.start..e.end).unwrap_or(""), "to": e.text}));
@@ -704,10 +809,7 @@ fn put_in(s: &mut Session, found: Found, out: &mut Outcome) -> Result<(), CmdErr
                 None => *ids.insert((revision(s, RevisionKind::Insert, screen_only), revision(s, RevisionKind::Delete, screen_only))),
             };
             let props = para.props_of_char(e.start).clone();
-            let tracked = para.run_ranges().any(|(r, c)| r.start < e.end && e.start < r.end && c.ins.is_some());
             let target = s.doc.para_mut(story, &path)?;
-            // Text that is itself a tracked insertion is corrected in place: it stays the one
-            // insertion it is.
             if tracked {
                 target.delete(e.start, e.end)?;
                 target.insert_text(e.start, &e.text, &props)?;
@@ -739,7 +841,7 @@ fn put_in(s: &mut Session, found: Found, out: &mut Outcome) -> Result<(), CmdErr
 /// Corrects the paragraphs at `places` before it returns.
 fn correct(s: &mut Session, places: &[(StoryRef, Path)]) -> Result<Outcome, CmdError> {
     let mut out = Outcome::default();
-    let found = prepare(s, places, &mut out)?.run();
+    let found = prepare(s, places, &mut out).run();
     put_in(s, found, &mut out)?;
     Ok(out)
 }
@@ -748,14 +850,16 @@ fn correct(s: &mut Session, places: &[(StoryRef, Path)]) -> Result<Outcome, CmdE
 /// paragraphs.
 fn suggest(s: &mut Session, found: Found) -> usize {
     let document = found.document;
-    let list = &mut s.corrections.suggestions;
-    list.retain(|x| x.document != document || !found.paragraphs.iter().any(|p| p.story == x.story && p.text == x.text));
+    let Corrections { suggestions: list, last_id, .. } = &mut s.corrections;
+    list.retain(|x| x.document != document || !found.paragraphs.iter().any(|p| p.story == x.story && (p.path == x.path || p.mark.rev == x.mark.rev)));
     let before = list.len();
     for p in found.paragraphs {
         for e in p.edits {
             if list.len() < WAITING {
-                let (story, path, text) = (p.story, p.path.clone(), p.text.clone());
-                list.push(Suggestion { document, story, path, text, start: e.start, end: e.end, to: e.text });
+                *last_id += 1;
+                let (id, story, path, text) = (*last_id, p.story, p.path.clone(), p.text.clone());
+                let (mark, language) = (p.mark, p.language);
+                list.push(Suggestion { id, document, story, path, text, mark, language, start: e.start, end: e.end, to: e.text });
             }
         }
     }
@@ -782,7 +886,7 @@ pub(super) fn correct_all(s: &mut Session, v: &Value) -> CmdResult {
     clear_all(s);
     let places = scope(s, v)?;
     if p::bool(v, "background").unwrap_or(false) && s.corrections.in_background {
-        let job = prepare(s, &places, &mut Outcome::default())?;
+        let job = prepare(s, &places, &mut Outcome::default());
         s.corrections.start(job);
         return Ok(json!({"started": true}));
     }
@@ -803,6 +907,7 @@ fn report(s: &mut Session, out: Outcome) -> Value {
 /// `review.finishCorrections`: puts in what the other thread found for this document.
 pub(super) fn finish_corrections(s: &mut Session, _: &Value) -> CmdResult {
     s.corrections.collect();
+    forget_closed(s);
     let document = s.document_id();
     let (mine, others): (Vec<Found>, Vec<Found>) = std::mem::take(&mut s.corrections.ready).into_iter().partition(|f| f.document == document);
     s.corrections.ready = others;
@@ -821,7 +926,7 @@ pub(super) fn finish_corrections(s: &mut Session, _: &Value) -> CmdResult {
 pub(super) fn suggest_corrections(s: &mut Session, v: &Value) -> CmdResult {
     let places = scope(s, v)?;
     let mut out = Outcome::default();
-    let mut job = prepare(s, &places, &mut out)?;
+    let mut job = prepare(s, &places, &mut out);
     job.suggest = true;
     if p::bool(v, "background").unwrap_or(false) && s.corrections.in_background {
         s.corrections.start(job);
@@ -833,7 +938,7 @@ pub(super) fn suggest_corrections(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn suggestions_json(s: &Session) -> Vec<Value> {
-    suggestions_waiting(s).take(LISTED).map(|(i, x)| json!({"index": i, "from": x.from(), "to": x.to, "text": x.text})).collect()
+    suggestions_waiting(s).take(LISTED).map(|x| json!({"id": x.id, "from": x.from(), "to": x.to, "text": x.text})).collect()
 }
 
 /// `review.takeCorrection`: makes one of the corrections that wait, or all of them.
@@ -843,21 +948,23 @@ pub(super) fn take_correction(s: &mut Session, v: &Value) -> CmdResult {
     // The last of a paragraph first: the places of the others hold.
     for i in wanted.into_iter().rev() {
         let x = s.corrections.suggestions.remove(i);
-        let Some(path) = find_again(&s.doc, x.story, &x.path, &x.text) else { continue };
+        let Some(path) = find_again(&s.doc, x.story, &x.path, &x.text, x.mark) else { continue };
         let edit = Edit { start: x.start, end: x.end, text: x.to.clone() };
-        let paragraphs = vec![FoundEdits { story: x.story, path: path.clone(), text: x.text.clone(), edits: vec![edit], left: 0 }];
+        let (story, text, mark, language) = (x.story, x.text.clone(), x.mark, x.language);
+        let paragraphs = vec![FoundEdits { story, path: path.clone(), text, mark, language, edits: vec![edit], left: 0 }];
         put_in(s, Found { document: x.document, paragraphs, suggest: false }, &mut out)?;
         // The other corrections of the paragraph are for the text it has now.
-        let now = s.doc.para(x.story, &path).map_or(String::new(), |p| p.text.clone());
+        let (now, rev) = s.doc.para(x.story, &path).map_or((String::new(), 0), |p| (p.text.clone(), p.rev));
         let grown = now.len() as isize - x.text.len() as isize;
         for other in
-            s.corrections.suggestions.iter_mut().filter(|o| o.document == x.document && o.story == x.story && o.text == x.text && o.path == x.path)
+            s.corrections.suggestions.iter_mut().filter(|o| o.document == x.document && o.story == x.story && o.mark == x.mark && o.path == x.path)
         {
             if other.start >= x.end {
                 other.start = other.start.saturating_add_signed(grown);
                 other.end = other.end.saturating_add_signed(grown);
             }
             other.text.clone_from(&now);
+            other.mark = ParaMark { rev, alone: false };
             other.path.clone_from(&path);
         }
     }
@@ -874,16 +981,13 @@ pub(super) fn leave_correction(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"left": left}))
 }
 
+/// The places in the list of the correction `id` names, or of all that wait for this document.
 fn chosen(s: &Session, v: &Value) -> Result<Vec<usize>, CmdError> {
-    let mine = suggestions_waiting(s).map(|(i, _)| i);
-    match v.get("index") {
-        None => Ok(mine.collect()),
-        Some(i) => {
-            let i = i.as_u64().and_then(|i| usize::try_from(i).ok());
-            let found: Vec<usize> = mine.filter(|m| Some(*m) == i).collect();
-            if found.is_empty() { Err(CmdError::Params("`index`: no such correction waits".into())) } else { Ok(found) }
-        }
-    }
+    let document = s.document_id();
+    let id = v.get("id").map(Value::as_u64);
+    let list = s.corrections.suggestions.iter().enumerate();
+    let found: Vec<usize> = list.filter(|(_, x)| x.document == document && id.is_none_or(|id| id == Some(x.id))).map(|(at, _)| at).collect();
+    if id.is_some() && found.is_empty() { Err(CmdError::Params("`id`: no such correction waits".into())) } else { Ok(found) }
 }
 
 fn clear_all(s: &mut Session) {
@@ -918,22 +1022,20 @@ pub(crate) fn after_enter(s: &mut Session, ended: &Pos) {
     if !s.prefs.correct_as_you_type || mode == CorrectionMode::OnDemand {
         return;
     }
-    let (doc, sel) = (s.doc.clone(), s.sel.clone());
     let places = [(ended.story, ended.path.clone())];
-    let done = if s.corrections.in_background || mode == CorrectionMode::Suggest {
-        prepare(s, &places, &mut Outcome::default()).map(|mut job| {
-            job.suggest = mode == CorrectionMode::Suggest;
-            if s.corrections.in_background {
-                s.corrections.start(job);
-            } else {
-                let found = job.run();
-                suggest(s, found);
-            }
-        })
-    } else {
-        correct(s, &places).map(|_| ())
-    };
-    if done.is_err() {
+    if s.corrections.in_background || mode == CorrectionMode::Suggest {
+        let mut job = prepare(s, &places, &mut Outcome::default());
+        job.suggest = mode == CorrectionMode::Suggest;
+        if s.corrections.in_background {
+            s.corrections.start(job);
+        } else {
+            let found = job.run();
+            suggest(s, found);
+        }
+        return;
+    }
+    let (doc, sel) = (s.doc.clone(), s.sel.clone());
+    if correct(s, &places).is_err() {
         (s.doc, s.sel) = (doc, sel);
     }
 }
@@ -1097,15 +1199,18 @@ mod tests {
         s.run("review.correctionMode", &json!({"mode": "suggest"})).unwrap();
         enter(&mut s, WRONG);
         assert_eq!(text(&s.doc), format!("{WRONG}\n"));
-        let waiting: Vec<String> = suggestions_waiting(&s).map(|(_, x)| format!("{}>{}", x.from(), x.to)).collect();
+        let waiting: Vec<String> = suggestions_waiting(&s).map(|x| format!("{}>{}", x.from(), x.to)).collect();
+        let ids: Vec<u64> = suggestions_waiting(&s).map(|x| x.id).collect();
         assert_eq!(waiting, ["a>an", "is is>is", "recieved>received"]);
         // The first moves the places of the two others.
-        s.run("review.takeCorrection", &json!({"index": 0})).unwrap();
-        s.run("review.leaveCorrection", &json!({"index": 0})).unwrap();
+        s.run("review.takeCorrection", &json!({"id": ids[0]})).unwrap();
+        // One that is gone names nothing else.
+        assert!(s.run("review.takeCorrection", &json!({"id": ids[0]})).is_err());
+        s.run("review.leaveCorrection", &json!({"id": ids[1]})).unwrap();
         s.run("review.takeCorrection", &json!({})).unwrap();
         assert_eq!(suggestions_waiting(&s).count(), 0);
         assert_eq!(text(&without_marks(&s.doc).unwrap()), "You ate an apple. This is is a letter you received.\n");
-        for bad in [json!({"index": 0}), json!({"index": -1}), json!({"index": "x"})] {
+        for bad in [json!({"id": ids[2]}), json!({"id": -1}), json!({"id": "x"}), json!({"id": null})] {
             assert!(s.run("review.takeCorrection", &bad).is_err());
         }
     }
@@ -1117,6 +1222,145 @@ mod tests {
         s.run("document.setText", &json!({"text": "Something else entirely."})).unwrap();
         assert_eq!(s.run("review.takeCorrection", &json!({})).unwrap()["corrected"], 0);
         assert_eq!((text(&s.doc).as_str(), suggestions_waiting(&s).count()), ("Something else entirely.", 0));
+    }
+
+    #[test]
+    fn a_suggestion_stays_with_its_own_paragraph() {
+        let mut s = session("You ate a apple.\nYou ate a apple.");
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)})).unwrap();
+        s.run("review.suggestCorrections", &json!({"scope": "selection"})).unwrap();
+        assert_eq!(suggestions_waiting(&s).count(), 1);
+        s.run("text.insert", &json!({"text": "We", "raw": true})).unwrap();
+        assert_eq!(s.run("review.takeCorrection", &json!({})).unwrap()["corrected"], 0);
+        assert_eq!(text(&s.doc), "We ate a apple.\nYou ate a apple.");
+    }
+
+    #[test]
+    fn suggestions_go_with_their_document() {
+        let mut s = session("You ate a apple.");
+        s.run("review.suggestCorrections", &json!({})).unwrap();
+        assert_eq!(s.corrections.suggestions.len(), 1);
+        s.close_document(s.document_id()).unwrap();
+        poll(&mut s);
+        assert_eq!(s.corrections.suggestions.len(), 0);
+    }
+
+    #[test]
+    fn looking_for_corrections_leaves_the_document_as_it_is() {
+        let french = "Les enfants sont dans la rue et il fait froid.";
+        let mut s = session(french);
+        let before = s.doc.clone();
+        s.run("review.suggestCorrections", &json!({})).unwrap();
+        assert!(s.doc == before);
+        // Correcting marks the text as French, unless the document takes no formatting.
+        for (protected, tag) in [(true, None), (false, Some("fr-FR"))] {
+            let mut s = session(french);
+            if protected {
+                s.run("review.restrict", &json!({"mode": "none", "formatting": true})).unwrap();
+            }
+            s.run("review.correctAll", &json!({})).unwrap();
+            assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props_of_char(0).lang.as_deref(), tag);
+        }
+    }
+
+    /// "We recieved it." with the misspelled word in a content control.
+    fn with_control() -> Session {
+        let mut s = session("We recieved it.");
+        s.run("select.range", &json!({"anchor": Pos::body(0, 3), "focus": Pos::body(0, 11)})).unwrap();
+        s.run("developer.plainText", &json!({"tag": "word"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_locked_control_keeps_its_text() {
+        let lock = |s: &mut Session| s.run("developer.properties", &json!({"control": "word", "lockEdit": true})).unwrap();
+        let mut s = with_control();
+        s.run("review.correctAll", &json!({})).unwrap();
+        assert!(without_marks(&s.doc).is_some_and(|d| text(&d).contains("received")), "an open one is corrected");
+        let mut s = with_control();
+        lock(&mut s);
+        s.run("review.correctAll", &json!({})).unwrap();
+        assert!(text(&s.doc).contains("recieved") && !has_marks(&s.doc));
+        // Locked between finding the correction and taking it.
+        let mut s = with_control();
+        s.run("review.suggestCorrections", &json!({})).unwrap();
+        assert_eq!(suggestions_waiting(&s).count(), 1);
+        lock(&mut s);
+        s.run("review.takeCorrection", &json!({})).unwrap();
+        assert!(text(&s.doc).contains("recieved") && !has_marks(&s.doc));
+    }
+
+    #[test]
+    fn a_word_that_is_a_tracked_insertion_in_part_is_left() {
+        let mut s = session("He reved it.");
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.range", &json!({"anchor": Pos::body(0, 5), "focus": Pos::body(0, 5)})).unwrap();
+        s.run("text.insert", &json!({"text": "ciev", "raw": true})).unwrap();
+        s.run("text.deleteForward", &json!({})).ok();
+        let before = s.doc.clone();
+        s.run("review.trackChanges", &json!({"value": false})).unwrap();
+        s.run("review.correctAll", &json!({})).unwrap();
+        s.run("review.clearCorrectionMarks", &json!({})).unwrap();
+        s.run("review.rejectAll", &json!({})).unwrap();
+        let mut rejected = session("");
+        rejected.doc = before;
+        rejected.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(text(&s.doc), text(&rejected.doc));
+    }
+
+    #[test]
+    fn a_column_is_copied_without_what_was_taken_out() {
+        let mut s = session("We recieved it.\nWe recieved it.");
+        s.run("review.correctAll", &json!({})).unwrap();
+        let end = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().len();
+        s.run("select.column", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, end)})).unwrap();
+        assert!(s.column_segments().is_some());
+        let clean = "We received it.\nWe received it.";
+        assert_eq!((s.selected_text().as_str(), s.selected_clipboard_text().as_str()), (clean, clean));
+        assert_eq!(s.run("edit.copy", &json!({})).unwrap()["text"], clean);
+        assert_eq!(s.run("edit.cut", &json!({})).unwrap()["text"], clean);
+    }
+
+    #[test]
+    fn deleting_a_word_joins_paragraphs_past_struck_out_text() {
+        let corrected = |text: &str| {
+            let mut s = session(text);
+            s.run("review.correctAll", &json!({})).unwrap();
+            s
+        };
+        // Only the struck-out word comes between the caret and the start of its paragraph.
+        let mut s = corrected("One\nrecieved");
+        s.sel = crate::Selection::caret(Pos::body(1, 8));
+        s.run("text.deleteWordBack", &json!({})).unwrap();
+        assert_eq!(text(&without_marks(&s.doc).unwrap()), "OneReceived");
+        // Or between the caret and its end, once the correction was deleted.
+        let mut s = corrected("He recieved\nTwo");
+        s.doc.delete_range(&Pos::body(0, 11), &Pos::body(0, 19)).unwrap();
+        s.sel = crate::Selection::caret(Pos::body(0, 3));
+        s.run("text.deleteWordForward", &json!({})).unwrap();
+        assert_eq!(text(&without_marks(&s.doc).unwrap()), "He Two");
+    }
+
+    #[test]
+    fn arrows_never_stick_in_struck_out_text_among_right_to_left_words() {
+        for (command, from) in [("caret.left", 1), ("caret.right", 0)] {
+            let mut s = session("recieved שלום");
+            s.run("review.correctAll", &json!({})).unwrap();
+            let len = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+            assert_eq!(&s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text[..16], "recievedReceived");
+            s.sel = crate::Selection::caret(Pos::body(0, if from == 1 { 16 } else { 0 }));
+            let mut seen = vec![s.sel.focus.off];
+            for _ in 0..len {
+                s.run(command, &json!({})).unwrap();
+                let at = s.sel.focus.off;
+                assert!(at == 0 || at >= 8, "{command}: {at} is inside the struck-out word");
+                if seen.contains(&at) {
+                    break;
+                }
+                seen.push(at);
+            }
+            assert!(seen.len() > 8, "{command}: stuck at {seen:?}");
+        }
     }
 
     #[test]

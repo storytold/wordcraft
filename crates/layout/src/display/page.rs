@@ -448,7 +448,7 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
         let Some(first) = pl.lines.get(*l0) else { continue };
         let (text, fmt) = (m.insertions_deletions, m.formatting);
         let para = doc.para(*story, path);
-        let mark_rev = para.is_some_and(|p| (text && (p.mark.ins.is_some() || p.mark.del.is_some())) || (fmt && p.mark.fmt_change.is_some()));
+        let mark_rev = para.is_some_and(|p| (text && (seen(p.mark.ins) || seen(p.mark.del))) || (fmt && p.mark.fmt_change.is_some()));
         // A paragraph whose own formatting changed is marked on every line.
         let para_fmt = fmt && para.is_some_and(|p| p.props.fmt_change.is_some());
         for li in *l0..*l1 {

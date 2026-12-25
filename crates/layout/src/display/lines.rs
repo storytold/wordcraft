@@ -210,9 +210,10 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if rc.del.is_some() && (!opts.markup || m.hidden_deletions().hides(doc, rc.del)) {
             continue;
         }
-        let shown = opts.markup && m.insertions_deletions;
-        let del = rc.del.filter(|_| shown);
-        let ins = rc.ins.filter(|r| shown && del.is_none() && !(m.hide_corrections && doc.screen_only(*r)));
+        // The marks of an automatic correction have their own switch (`hide_corrections`).
+        let shown = |r: &u32| opts.markup && (m.insertions_deletions || doc.screen_only(*r));
+        let del = rc.del.filter(shown);
+        let ins = rc.ins.filter(|r| shown(r) && del.is_none() && !(m.hide_corrections && doc.screen_only(*r)));
         let author = |r: u32| authors.color(r);
         // Moved text: the Moves marks and colours (by default green, double strikethrough
         // where it was, double underline where it went).

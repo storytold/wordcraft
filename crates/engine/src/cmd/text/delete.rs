@@ -299,7 +299,7 @@ pub(super) fn delete_word_back(s: &mut Session, v: &Value) -> CmdResult {
     }
     let f = s.sel.focus.clone();
     let Some(para) = s.doc.para_at(&f) else { return sel_result(s) };
-    if f.off == 0 {
+    if crate::cmd::caret::past_corrected(s, &f, f.off, true) == 0 {
         return backspace(s, v);
     }
     let a = Pos { off: crate::cmd::caret::kept_word_start(s, para, f.off), ..f.clone() };
@@ -318,7 +318,7 @@ pub(super) fn delete_word_fwd(s: &mut Session, v: &Value) -> CmdResult {
     }
     let f = s.sel.focus.clone();
     let Some(para) = s.doc.para_at(&f) else { return sel_result(s) };
-    if f.off >= para.len() {
+    if crate::cmd::caret::past_corrected(s, &f, f.off, false) >= para.len() {
         return delete(s, v);
     }
     let len = para.len();

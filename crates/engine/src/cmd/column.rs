@@ -241,11 +241,13 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
 /// Copy: one paragraph per block row (formatting kept); the plain text is the fragment's clipboard
 /// text ([`Fragment::clipboard_text`]), a line per row.
 fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
+    let clean = super::review::correct::copy_source_of(s, segs);
+    let (doc, segs) = clean.as_ref().map_or((&s.doc, segs), |(doc, segs)| (doc, segs.as_slice()));
     let mut blocks = Vec::new();
     let mut parts = std::collections::BTreeMap::new();
     for (a, b) in segs {
-        let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
-        let frag = if a.path == b.path && a.story == b.story && a != b { s.doc.copy_range(&a, &b) } else { Fragment::default() };
+        let (a, b) = (doc.clamp(a), doc.clamp(b));
+        let frag = if a.path == b.path && a.story == b.story && a != b { doc.copy_range(&a, &b) } else { Fragment::default() };
         // Text boxes in a row keep their stories (keyed by this document's part ids).
         parts.extend(frag.parts);
         let mut para = frag
@@ -259,9 +261,9 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
         para.section = None;
         blocks.push(Block::Para(para));
     }
-    let media = s.doc.media_of_blocks(&blocks);
+    let media = doc.media_of_blocks(&blocks);
     // The boxes the rows' boxes link to are marked, so a cut box pasted back keeps its link (#10051).
-    let f = s.doc.with_link_marks(Fragment::new(blocks, parts, media));
+    let f = doc.with_link_marks(Fragment::new(blocks, parts, media));
     // The plain text is the fragment's own, so a paste that hands it back matches the saved
     // fragment and keeps its formatting and links.
     let text = f.clipboard_text();
