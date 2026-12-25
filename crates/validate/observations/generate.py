@@ -1239,8 +1239,60 @@ def checked_mutations():
     return mutations
 
 
+def scan_src_inventory(src_root):
+    sources = {p.relative_to(src_root).as_posix(): p.read_text() for p in sorted(src_root.rglob('*.rs'))}
+    source_dirs = frozenset(
+        p.relative_to(src_root).as_posix()
+        for p in sorted(src_root.rglob('*'))
+        if p.is_dir() and not p.is_symlink()
+    )
+    extra_files = frozenset(
+        p.relative_to(src_root).as_posix()
+        for p in sorted(src_root.rglob('*'))
+        if not p.is_dir() and p.suffix != '.rs'
+    )
+    return sources, source_dirs, extra_files
+
+
+def occupied_inventory_paths(sources, *, dirs=(), extra_files=(), extra_reserved=()):
+    tree = PathTree(files=set(sources) | set(extra_files), dirs=dirs)
+    return tree.files | tree.dirs | frozenset(extra_reserved)
+
+
+def choose_unused_ident(base, occupied, *, prefixes=('',), sources=None, mod_files=(), reserved=(), suffix=''):
+    def is_free(name):
+        if name in reserved:
+            return False
+        for prefix in prefixes:
+            rel = f'{prefix}/{name}' if prefix else name
+            if rel in occupied or f'{rel}.rs' in occupied:
+                return False
+        if sources is not None:
+            pattern = rf'\bmod\s+(?:r#)?{re.escape(name)}\b'
+            for src_file in mod_files:
+                if re.search(pattern, sources[src_file]):
+                    return False
+        return True
+
+    candidate = f'{base}{suffix}'
+    index = 0
+    while not is_free(candidate):
+        index += 1
+        candidate = f'{base}_{index}{suffix}'
+    return candidate
+
+
 def reject_mutation(sources, label, case, *, dirs=(), extra_files=()):
     name, mutation = case
+    expected = EXPECTED_REJECTIONS[label]
+    if label == 'external module without supplied source':
+        occupied = occupied_inventory_paths(
+            sources, dirs=dirs, extra_files=extra_files, extra_reserved=EXCLUDED_SOURCES,
+        )
+        missing_mod = choose_unused_ident('hidden', occupied, prefixes=('',), sources=sources, mod_files=('lib.rs',))
+        if missing_mod != 'hidden':
+            mutation = lambda s, mod_name=missing_mod: s + f'\nmod {mod_name};'
+            expected = expected.replace('external module hidden ', f'external module {missing_mod} ', 1)
     changed=dict(sources); changed[name]=mutation(changed[name])
     if changed[name] == sources[name]:
         raise ValueError('mutation did not change source: '+label)
@@ -1250,7 +1302,6 @@ def reject_mutation(sources, label, case, *, dirs=(), extra_files=()):
         message = str(error).splitlines()[0] if str(error) else ''
         if not message.strip():
             raise ValueError('mutation has no rejection message: '+label)
-        expected = EXPECTED_REJECTIONS[label]
         if message != expected:
             raise ValueError(f'mutation rejected with unexpected diagnostic for {label}: got {message!r}, expected {expected!r}')
         return dict(label=label, message=message)
@@ -1370,6 +1421,15 @@ def case_pool(rows, mutations, controls, jobs, timings):
 def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
     base_dirs = frozenset(dirs)
     base_extra_files = frozenset(extra_files)
+    occupied = occupied_inventory_paths(
+        sources, dirs=base_dirs, extra_files=base_extra_files, extra_reserved=EXCLUDED_SOURCES,
+    )
+
+    def pick_name(base, *, prefixes=('',), mod_files=(), reserved=(), suffix=''):
+        return choose_unused_ident(
+            base, occupied, prefixes=prefixes, sources=sources, mod_files=mod_files,
+            reserved=reserved, suffix=suffix,
+        )
 
     def audit(case_sources, *, case_dirs=(), case_extra_files=()):
         return declarations(
@@ -1455,220 +1515,252 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
     assert audit(clean_control) == rows, 'pristine crate with #[cfg(test)] mod model_tests must pass audit'
 
     # Ambiguity between `foo.rs` and `foo/mod.rs` must be rejected (matches rustc E0761).
+    ambig_mod = pick_name('ambig_probe', prefixes=('',), mod_files=('lib.rs',))
     ambiguous = dict(sources)
-    ambiguous['lib.rs'] += '\nmod ambig_probe;\n'
-    ambiguous['ambig_probe.rs'] = 'pub fn a() {}\n'
-    ambiguous['ambig_probe/mod.rs'] = 'pub fn b() {}\n'
+    ambiguous['lib.rs'] += f'\nmod {ambig_mod};\n'
+    ambiguous[f'{ambig_mod}.rs'] = 'pub fn a() {}\n'
+    ambiguous[f'{ambig_mod}/mod.rs'] = 'pub fn b() {}\n'
     try:
         audit(ambiguous)
     except ValueError as error:
-        assert 'lib.rs: external module ambig_probe is ambiguous' in str(error), f'unexpected diagnostic for ambiguous module: {error}'
+        assert f'lib.rs: external module {ambig_mod} is ambiguous' in str(error), f'unexpected diagnostic for ambiguous module: {error}'
     else:
         raise AssertionError('audit accepted ambiguous external module with both .rs and /mod.rs')
 
     # Non-root file (`package.rs`) must NOT resolve `mod sibling_decoy;` to sibling `sibling_decoy.rs`.
+    sibling_mod = pick_name('sibling_decoy', prefixes=('', 'package'), mod_files=('package.rs',))
     sibling_decoy = dict(sources)
-    sibling_decoy['package.rs'] += '\nmod sibling_decoy;\n'
-    sibling_decoy['sibling_decoy.rs'] = 'pub fn wrong_dir() {}\n'
+    sibling_decoy['package.rs'] += f'\nmod {sibling_mod};\n'
+    sibling_decoy[f'{sibling_mod}.rs'] = 'pub fn wrong_dir() {}\n'
     try:
         audit(sibling_decoy)
     except ValueError as error:
-        assert 'package.rs: external module sibling_decoy has no supplied audited source' in str(error), (
+        assert f'package.rs: external module {sibling_mod} has no supplied audited source' in str(error), (
             f'unexpected diagnostic for sibling decoy: {error}'
         )
     else:
         raise AssertionError('audit allowed package.rs external module to resolve to sibling root file')
 
     # `mod.rs` file owns its parent directory (`dir_mod/mod.rs` -> `dir_mod/child.rs`, never `dir_mod/mod/child.rs`).
+    dir_mod = pick_name('dir_mod', prefixes=('',), mod_files=('lib.rs',))
     mod_rs_wrong = dict(sources)
-    mod_rs_wrong['lib.rs'] += '\nmod dir_mod;\n'
-    mod_rs_wrong['dir_mod/mod.rs'] = 'mod child;\n'
-    mod_rs_wrong['dir_mod/mod/child.rs'] = 'pub fn wrong() {}\n'
+    mod_rs_wrong['lib.rs'] += f'\nmod {dir_mod};\n'
+    mod_rs_wrong[f'{dir_mod}/mod.rs'] = 'mod child;\n'
+    mod_rs_wrong[f'{dir_mod}/mod/child.rs'] = 'pub fn wrong() {}\n'
     try:
         audit(mod_rs_wrong)
     except ValueError as error:
-        assert 'dir_mod/mod.rs: external module child has no supplied audited source' in str(error), (
+        assert f'{dir_mod}/mod.rs: external module child has no supplied audited source' in str(error), (
             f'unexpected diagnostic for mod.rs wrong-dir decoy: {error}'
         )
     else:
-        raise AssertionError('audit allowed dir_mod/mod.rs external module to resolve to dir_mod/mod/child.rs')
+        raise AssertionError(f'audit allowed {dir_mod}/mod.rs external module to resolve to {dir_mod}/mod/child.rs')
 
     mod_rs_clean = dict(sources)
-    mod_rs_clean['lib.rs'] += '\nmod dir_mod;\n'
-    mod_rs_clean['dir_mod/mod.rs'] = 'mod child;\n'
-    mod_rs_clean['dir_mod/child.rs'] = 'pub fn ok() {}\n'
+    mod_rs_clean['lib.rs'] += f'\nmod {dir_mod};\n'
+    mod_rs_clean[f'{dir_mod}/mod.rs'] = 'mod child;\n'
+    mod_rs_clean[f'{dir_mod}/child.rs'] = 'pub fn ok() {}\n'
     assert audit(mod_rs_clean) == rows, 'clean mod.rs -> sibling child.rs should pass audit'
 
     # Nested inline-module declaration case: `#[cfg(test)] mod outer { mod inner; }` resolves
     # relative to `<dir(F)>/outer/`, rejecting wrong-directory decoys and accepting the rustc path.
+    lib_inline_outer = pick_name('outer_probe', prefixes=('', 'lib'), mod_files=('lib.rs',))
+    lib_inline_inner = pick_name('inner_probe', prefixes=('',), reserved={lib_inline_outer})
     nested_inline_wrong = dict(sources)
-    nested_inline_wrong['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
-    nested_inline_wrong['inner_probe.rs'] = 'pub fn wrong_root() {}\n'
-    nested_inline_wrong['lib/outer_probe/inner_probe.rs'] = 'pub fn wrong_lib_dir() {}\n'
+    nested_inline_wrong['lib.rs'] += f'\n#[cfg(test)]\nmod {lib_inline_outer} {{\n    mod {lib_inline_inner};\n}}\n'
+    nested_inline_wrong[f'{lib_inline_inner}.rs'] = 'pub fn wrong_root() {}\n'
+    nested_inline_wrong[f'lib/{lib_inline_outer}/{lib_inline_inner}.rs'] = 'pub fn wrong_lib_dir() {}\n'
     try:
         audit(nested_inline_wrong)
     except ValueError as error:
-        assert 'lib.rs: external module outer_probe::inner_probe has no supplied audited source' in str(error), (
+        assert f'lib.rs: external module {lib_inline_outer}::{lib_inline_inner} has no supplied audited source' in str(error), (
             f'unexpected diagnostic for nested inline wrong-dir decoy: {error}'
         )
     else:
         raise AssertionError('audit accepted nested inline module declaration via wrong directory')
 
     nested_inline_clean = dict(sources)
-    nested_inline_clean['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
-    nested_inline_clean['outer_probe/inner_probe.rs'] = 'pub fn ok() {}\n'
+    nested_inline_clean['lib.rs'] += f'\n#[cfg(test)]\nmod {lib_inline_outer} {{\n    mod {lib_inline_inner};\n}}\n'
+    nested_inline_clean[f'{lib_inline_outer}/{lib_inline_inner}.rs'] = 'pub fn ok() {}\n'
     assert audit(nested_inline_clean) == rows, 'clean nested inline module declaration in lib.rs should pass audit'
 
+    pkg_inline_outer = pick_name('outer_probe', prefixes=('', 'package'), mod_files=('package.rs',))
+    pkg_inline_inner = pick_name('inner_probe', prefixes=('package',), reserved={pkg_inline_outer})
     nested_inline_pkg_wrong = dict(sources)
-    nested_inline_pkg_wrong['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
-    nested_inline_pkg_wrong['outer_probe/inner_probe.rs'] = 'pub fn missing_package_dir() {}\n'
-    nested_inline_pkg_wrong['package/inner_probe.rs'] = 'pub fn missing_outer_dir() {}\n'
+    nested_inline_pkg_wrong['package.rs'] += f'\n#[cfg(test)]\nmod {pkg_inline_outer} {{\n    mod {pkg_inline_inner};\n}}\n'
+    nested_inline_pkg_wrong[f'{pkg_inline_outer}/{pkg_inline_inner}.rs'] = 'pub fn missing_package_dir() {}\n'
+    nested_inline_pkg_wrong[f'package/{pkg_inline_inner}.rs'] = 'pub fn missing_outer_dir() {}\n'
     try:
         audit(nested_inline_pkg_wrong)
     except ValueError as error:
-        assert 'package.rs: external module outer_probe::inner_probe has no supplied audited source' in str(error), (
+        assert f'package.rs: external module {pkg_inline_outer}::{pkg_inline_inner} has no supplied audited source' in str(error), (
             f'unexpected diagnostic for nested inline package wrong-dir decoy: {error}'
         )
     else:
         raise AssertionError('audit accepted nested inline module declaration in package.rs via wrong directory')
 
     nested_inline_pkg_clean = dict(sources)
-    nested_inline_pkg_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
-    nested_inline_pkg_clean['package/outer_probe/inner_probe.rs'] = 'pub fn ok() {}\n'
+    nested_inline_pkg_clean['package.rs'] += f'\n#[cfg(test)]\nmod {pkg_inline_outer} {{\n    mod {pkg_inline_inner};\n}}\n'
+    nested_inline_pkg_clean[f'package/{pkg_inline_outer}/{pkg_inline_inner}.rs'] = 'pub fn ok() {}\n'
     assert audit(nested_inline_pkg_clean) == rows, 'clean nested inline module declaration in package.rs should pass audit'
 
     # Low A regression: nested #[cfg(test)] external modules with #[path = "..."] must resolve
     # using rustc rules (declaring file directory composed with inline-module path stack), never
     # reading a wrong-directory decoy or rejecting a valid #[path] layout.
+    lib_path_outer = pick_name('outer_probe', prefixes=('',), mod_files=('lib.rs',))
     nested_path_clean = dict(sources)
-    nested_path_clean['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
-    nested_path_clean['outer_probe/custom_leaf.rs'] = 'pub fn ok() {}\n'
-    assert audit(nested_path_clean) == rows, 'nested #[cfg(test)] external module with #[path] in lib.rs should resolve to outer_probe/custom_leaf.rs'
+    nested_path_clean['lib.rs'] += f'\n#[cfg(test)]\nmod {lib_path_outer} {{\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}}\n'
+    nested_path_clean[f'{lib_path_outer}/custom_leaf.rs'] = 'pub fn ok() {}\n'
+    assert audit(nested_path_clean) == rows, (
+        f'nested #[cfg(test)] external module with #[path] in lib.rs should resolve to {lib_path_outer}/custom_leaf.rs'
+    )
 
     nested_path_decoy = dict(sources)
-    nested_path_decoy['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
-    nested_path_decoy['outer_probe/inner_probe.rs'] = 'pub fn wrong_unpathed_decoy() {}\n'
+    nested_path_decoy['lib.rs'] += f'\n#[cfg(test)]\nmod {lib_path_outer} {{\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}}\n'
+    nested_path_decoy[f'{lib_path_outer}/inner_probe.rs'] = 'pub fn wrong_unpathed_decoy() {}\n'
     try:
         audit(nested_path_decoy)
     except ValueError as error:
-        assert 'outer_probe/custom_leaf.rs' in str(error) and 'outer_probe::inner_probe' in str(error), (
+        assert f'{lib_path_outer}/custom_leaf.rs' in str(error) and f'{lib_path_outer}::inner_probe' in str(error), (
             f'unexpected diagnostic for missing #[path] target with decoy: {error}'
         )
     else:
-        raise AssertionError('audit accepted nested #[path] module via unpathed decoy outer_probe/inner_probe.rs')
+        raise AssertionError(f'audit accepted nested #[path] module via unpathed decoy {lib_path_outer}/inner_probe.rs')
 
-    # Non-root declaring file (package.rs): inline mod without #[path] owns package/outer_probe/,
-    # so leaf #[path = "custom_leaf.rs"] resolves to package/outer_probe/custom_leaf.rs.
+    # Non-root declaring file (package.rs): inline mod without #[path] owns package/<outer>/,
+    # so leaf #[path = "custom_leaf.rs"] resolves to package/<outer>/custom_leaf.rs.
+    pkg_path_outer = pick_name('outer_probe', prefixes=('', 'package'), mod_files=('package.rs',))
     nested_path_pkg_clean = dict(sources)
-    nested_path_pkg_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
-    nested_path_pkg_clean['package/outer_probe/custom_leaf.rs'] = 'pub fn ok() {}\n'
-    assert audit(nested_path_pkg_clean) == rows, 'nested #[path] module in package.rs should resolve to package/outer_probe/custom_leaf.rs'
+    nested_path_pkg_clean['package.rs'] += f'\n#[cfg(test)]\nmod {pkg_path_outer} {{\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}}\n'
+    nested_path_pkg_clean[f'package/{pkg_path_outer}/custom_leaf.rs'] = 'pub fn ok() {}\n'
+    assert audit(nested_path_pkg_clean) == rows, (
+        f'nested #[path] module in package.rs should resolve to package/{pkg_path_outer}/custom_leaf.rs'
+    )
 
     nested_path_pkg_wrong = dict(sources)
-    nested_path_pkg_wrong['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}\n'
-    nested_path_pkg_wrong['outer_probe/custom_leaf.rs'] = 'pub fn missing_package_dir() {}\n'
-    nested_path_pkg_wrong['package/outer_probe/inner_probe.rs'] = 'pub fn wrong_unpathed_decoy() {}\n'
+    nested_path_pkg_wrong['package.rs'] += f'\n#[cfg(test)]\nmod {pkg_path_outer} {{\n    #[path = "custom_leaf.rs"]\n    mod inner_probe;\n}}\n'
+    nested_path_pkg_wrong[f'{pkg_path_outer}/custom_leaf.rs'] = 'pub fn missing_package_dir() {}\n'
+    nested_path_pkg_wrong[f'package/{pkg_path_outer}/inner_probe.rs'] = 'pub fn wrong_unpathed_decoy() {}\n'
     try:
         audit(nested_path_pkg_wrong)
     except ValueError as error:
-        assert 'package/outer_probe/custom_leaf.rs' in str(error), f'unexpected diagnostic for package.rs nested #[path] wrong dir: {error}'
+        assert f'package/{pkg_path_outer}/custom_leaf.rs' in str(error), f'unexpected diagnostic for package.rs nested #[path] wrong dir: {error}'
     else:
         raise AssertionError('audit accepted package.rs nested #[path] module from wrong directory')
 
     # Non-root declaring file (package.rs): #[path] on top-level inline mod or top-level external
     # #[cfg(test)] mod resolves relative to package.rs's parent directory (not package/).
+    pkg_custom_dir = pick_name('custom_dir', prefixes=('', 'package'))
+    pkg_custom_outer = pick_name('outer_probe', prefixes=('package',), mod_files=('package.rs',), reserved={pkg_custom_dir})
     inline_path_pkg_clean = dict(sources)
-    inline_path_pkg_clean['package.rs'] += '\n#[cfg(test)]\n#[path = "custom_dir"]\nmod outer_probe {\n    mod inner_probe;\n}\n'
-    inline_path_pkg_clean['custom_dir/inner_probe.rs'] = 'pub fn ok() {}\n'
+    inline_path_pkg_clean['package.rs'] += (
+        f'\n#[cfg(test)]\n#[path = "{pkg_custom_dir}"]\nmod {pkg_custom_outer} {{\n    mod inner_probe;\n}}\n'
+    )
+    inline_path_pkg_clean[f'{pkg_custom_dir}/inner_probe.rs'] = 'pub fn ok() {}\n'
     assert audit(inline_path_pkg_clean) == rows, 'inline #[path] in package.rs should resolve relative to declaring file directory'
 
     inline_path_pkg_wrong = dict(sources)
-    inline_path_pkg_wrong['package.rs'] += '\n#[cfg(test)]\n#[path = "custom_dir"]\nmod outer_probe {\n    mod inner_probe;\n}\n'
-    inline_path_pkg_wrong['package/custom_dir/inner_probe.rs'] = 'pub fn wrong_subdir() {}\n'
+    inline_path_pkg_wrong['package.rs'] += (
+        f'\n#[cfg(test)]\n#[path = "{pkg_custom_dir}"]\nmod {pkg_custom_outer} {{\n    mod inner_probe;\n}}\n'
+    )
+    inline_path_pkg_wrong[f'package/{pkg_custom_dir}/inner_probe.rs'] = 'pub fn wrong_subdir() {}\n'
     try:
         audit(inline_path_pkg_wrong)
     except ValueError as error:
-        assert 'outer_probe::inner_probe' in str(error), f'unexpected diagnostic for inline #[path] wrong dir: {error}'
+        assert f'{pkg_custom_outer}::inner_probe' in str(error), f'unexpected diagnostic for inline #[path] wrong dir: {error}'
     else:
         raise AssertionError('audit resolved package.rs top-level inline #[path] under package/ instead of declaring dir')
 
+    pkg_top_alt = pick_name('top_alt', prefixes=('',))
+    pkg_top_renamed = pick_name('renamed_probe', prefixes=('package',), mod_files=('package.rs',), reserved={pkg_top_alt})
     top_path_pkg_clean = dict(sources)
-    top_path_pkg_clean['package.rs'] += '\n#[cfg(test)]\n#[path = "top_alt.rs"]\nmod renamed_probe;\n'
-    top_path_pkg_clean['top_alt.rs'] = 'pub fn ok() {}\n'
+    top_path_pkg_clean['package.rs'] += f'\n#[cfg(test)]\n#[path = "{pkg_top_alt}.rs"]\nmod {pkg_top_renamed};\n'
+    top_path_pkg_clean[f'{pkg_top_alt}.rs'] = 'pub fn ok() {}\n'
     assert audit(top_path_pkg_clean) == rows, 'top-level #[cfg(test)] #[path] in package.rs should resolve relative to declaring dir'
 
     # Low 2: Relative `..` may only fold across an existing directory (never missing or regular file).
+    pkg_rel_outer = pick_name('outer_probe', prefixes=('package',), mod_files=('package.rs',))
+    pkg_rel_shared = pick_name('shared_leaf', prefixes=('package',), reserved={pkg_rel_outer})
+    pkg_rel_dir = f'package/{pkg_rel_outer}'
+    assert pkg_rel_dir not in occupied
     rel_parent_missing_dir = dict(sources)
-    rel_parent_missing_dir['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "../shared_leaf.rs"]\n    mod inner_probe;\n}\n'
-    rel_parent_missing_dir['package/shared_leaf.rs'] = 'pub fn ok() {}\n'
+    rel_parent_missing_dir['package.rs'] += (
+        f'\n#[cfg(test)]\nmod {pkg_rel_outer} {{\n    #[path = "../{pkg_rel_shared}.rs"]\n    mod inner_probe;\n}}\n'
+    )
+    rel_parent_missing_dir[f'package/{pkg_rel_shared}.rs'] = 'pub fn ok() {}\n'
     try:
         audit(rel_parent_missing_dir)
     except ValueError as error:
-        assert "missing directory 'package/outer_probe'" in str(error), (
-            f'unexpected diagnostic for missing package/outer_probe dir: {error}'
+        assert f"missing directory '{pkg_rel_dir}'" in str(error), (
+            f'unexpected diagnostic for missing {pkg_rel_dir} dir: {error}'
         )
     else:
-        raise AssertionError('audit accepted ../shared_leaf.rs without existing package/outer_probe directory')
+        raise AssertionError(
+            f'audit accepted ../{pkg_rel_shared}.rs without existing {pkg_rel_dir} directory'
+        )
 
-    assert audit(rel_parent_missing_dir, case_dirs=('package/outer_probe',)) == rows, (
-        'nested #[path = "../shared_leaf.rs"] inside package.rs should resolve when package/outer_probe/ exists'
+    assert audit(rel_parent_missing_dir, case_dirs=(pkg_rel_dir,)) == rows, (
+        f'nested #[path = "../{pkg_rel_shared}.rs"] inside package.rs should resolve when {pkg_rel_dir}/ exists'
     )
 
     # Low 2 named cases in lib.rs: missing directory, regular file, and real directory (empty + non-empty).
+    l2_outer = pick_name('outer_l2', prefixes=('',), mod_files=('lib.rs',))
+    l2_shared = pick_name('shared_l2', prefixes=('',), reserved={l2_outer})
+    assert l2_outer not in occupied
     l2_missing = dict(sources)
-    l2_missing['lib.rs'] += '\n#[cfg(test)]\nmod outer_l2 {\n    #[path = "../shared_l2.rs"]\n    mod leaf;\n}\n'
-    l2_missing['shared_l2.rs'] = 'pub fn ok() {}\n'
+    l2_missing['lib.rs'] += f'\n#[cfg(test)]\nmod {l2_outer} {{\n    #[path = "../{l2_shared}.rs"]\n    mod leaf;\n}}\n'
+    l2_missing[f'{l2_shared}.rs'] = 'pub fn ok() {}\n'
     try:
         audit(l2_missing)
     except ValueError as error:
-        assert "missing directory 'outer_l2'" in str(error), f'unexpected Low 2 missing-dir diagnostic: {error}'
+        assert f"missing directory '{l2_outer}'" in str(error), f'unexpected Low 2 missing-dir diagnostic: {error}'
     else:
-        raise AssertionError('audit accepted outer_l2/../shared_l2.rs without outer_l2/ directory')
+        raise AssertionError(f'audit accepted {l2_outer}/../{l2_shared}.rs without {l2_outer}/ directory')
 
-    assert audit(l2_missing, case_dirs=('outer_l2',)) == rows, (
-        'outer_l2/../shared_l2.rs should pass when empty outer_l2/ directory exists'
+    assert audit(l2_missing, case_dirs=(l2_outer,)) == rows, (
+        f'{l2_outer}/../{l2_shared}.rs should pass when empty {l2_outer}/ directory exists'
     )
-    assert audit(l2_missing, case_dirs=('outer_l2',), case_extra_files=('outer_l2/README.md',)) == rows, (
-        'outer_l2/../shared_l2.rs should pass when outer_l2/ contains only README.md'
+    assert audit(l2_missing, case_dirs=(l2_outer,), case_extra_files=(f'{l2_outer}/README.md',)) == rows, (
+        f'{l2_outer}/../{l2_shared}.rs should pass when {l2_outer}/ contains only README.md'
     )
-    assert audit(l2_missing, case_extra_files=('outer_l2/README.md',)) == rows, (
-        'outer_l2/../shared_l2.rs should pass when outer_l2/ is carried via extra_files'
+    assert audit(l2_missing, case_extra_files=(f'{l2_outer}/README.md',)) == rows, (
+        f'{l2_outer}/../{l2_shared}.rs should pass when {l2_outer}/ is carried via extra_files'
     )
     l2_non_empty = dict(l2_missing)
-    l2_non_empty['outer_l2/keep.rs'] = 'pub fn ok() {}\n'
+    l2_non_empty[f'{l2_outer}/keep.rs'] = 'pub fn ok() {}\n'
     assert audit(l2_non_empty) == rows, (
-        'outer_l2/../shared_l2.rs should pass when non-empty outer_l2/ directory exists'
+        f'{l2_outer}/../{l2_shared}.rs should pass when non-empty {l2_outer}/ directory exists'
     )
 
     l2_reg_file = dict(sources)
-    l2_reg_file['lib.rs'] += '\n#[cfg(test)]\nmod outer_l2 {\n    #[path = "other.rs/../shared_l2.rs"]\n    mod leaf;\n}\n'
-    l2_reg_file['outer_l2/other.rs'] = 'pub fn other() {}\n'
-    l2_reg_file['outer_l2/shared_l2.rs'] = 'pub fn shared() {}\n'
+    l2_reg_file['lib.rs'] += f'\n#[cfg(test)]\nmod {l2_outer} {{\n    #[path = "other.rs/../{l2_shared}.rs"]\n    mod leaf;\n}}\n'
+    l2_reg_file[f'{l2_outer}/other.rs'] = 'pub fn other() {}\n'
+    l2_reg_file[f'{l2_outer}/{l2_shared}.rs'] = 'pub fn shared() {}\n'
     try:
         audit(l2_reg_file)
     except ValueError as error:
-        assert "non-directory 'outer_l2/other.rs'" in str(error), f'unexpected Low 2 regular-file diagnostic: {error}'
+        assert f"non-directory '{l2_outer}/other.rs'" in str(error), f'unexpected Low 2 regular-file diagnostic: {error}'
     else:
-        raise AssertionError('audit accepted other.rs/../shared_l2.rs traversing regular file other.rs')
+        raise AssertionError(f'audit accepted other.rs/../{l2_shared}.rs traversing regular file other.rs')
 
     l2_extra_reg_file = dict(sources)
-    l2_extra_reg_file['lib.rs'] += '\n#[cfg(test)]\nmod outer_l2 {\n    #[path = "README.md/../shared_l2.rs"]\n    mod leaf;\n}\n'
-    l2_extra_reg_file['outer_l2/shared_l2.rs'] = 'pub fn shared() {}\n'
+    l2_extra_reg_file['lib.rs'] += f'\n#[cfg(test)]\nmod {l2_outer} {{\n    #[path = "README.md/../{l2_shared}.rs"]\n    mod leaf;\n}}\n'
+    l2_extra_reg_file[f'{l2_outer}/{l2_shared}.rs'] = 'pub fn shared() {}\n'
     try:
-        audit(l2_extra_reg_file, case_dirs=('outer_l2',), case_extra_files=('outer_l2/README.md',))
+        audit(l2_extra_reg_file, case_dirs=(l2_outer,), case_extra_files=(f'{l2_outer}/README.md',))
     except ValueError as error:
-        assert "non-directory 'outer_l2/README.md'" in str(error), (
+        assert f"non-directory '{l2_outer}/README.md'" in str(error), (
             f'unexpected Low 2 extra-file regular-file diagnostic: {error}'
         )
     else:
-        raise AssertionError('audit accepted README.md/../shared_l2.rs traversing non-Rust file README.md')
+        raise AssertionError(f'audit accepted README.md/../{l2_shared}.rs traversing non-Rust file README.md')
 
     # Verify reject_mutation and check_controls/accept_control preserve both dirs and extra_files
     # when the crate traverses a non-Rust directory (empty or README-only).
     sample_mutation = mutation_cases()['undeclared consumer']
     for label_suffix, case_dirs, case_extra_files in (
-        ('empty dir', ('outer_l2',), ()),
-        ('README-only dir', ('outer_l2',), ('outer_l2/README.md',)),
+        ('empty dir', (l2_outer,), ()),
+        ('README-only dir', (l2_outer,), (f'{l2_outer}/README.md',)),
     ):
         merged_dirs = base_dirs | frozenset(case_dirs)
         merged_extra_files = base_extra_files | frozenset(case_extra_files)
@@ -1685,53 +1777,60 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
         )
 
     # Low 1 named cases: a file loaded via #[path] owns its parent directory (no extra stem).
+    l1_alt = pick_name('alt_l1', prefixes=('',))
+    l1_renamed = pick_name('renamed_l1', prefixes=('',), mod_files=('lib.rs',), reserved={l1_alt})
+    l1_outer = pick_name('outer_l1', prefixes=('',), reserved={l1_alt, l1_renamed})
+    l1_ord = pick_name('renamed_ord', prefixes=('',), mod_files=('lib.rs',), reserved={l1_alt, l1_renamed, l1_outer})
+    l1_alt_body = f'#[cfg(test)]\nmod {l1_outer} {{\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}}\n'
+
     l1_row1 = dict(sources)
-    l1_row1['lib.rs'] += '\n#[cfg(test)]\n#[path = "alt_l1.rs"]\nmod renamed_l1;\n'
-    l1_row1['alt_l1.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
-    l1_row1['outer_l1/custom_l1.rs'] = 'pub fn ok() {}\n'
+    l1_row1['lib.rs'] += f'\n#[cfg(test)]\n#[path = "{l1_alt}.rs"]\nmod {l1_renamed};\n'
+    l1_row1[f'{l1_alt}.rs'] = l1_alt_body
+    l1_row1[f'{l1_outer}/custom_l1.rs'] = 'pub fn ok() {}\n'
     assert audit(l1_row1) == rows, (
-        '#[path]-loaded alt_l1.rs should resolve outer_l1/custom_l1.rs without an alt_l1/ stem'
+        f'#[path]-loaded {l1_alt}.rs should resolve {l1_outer}/custom_l1.rs without an {l1_alt}/ stem'
     )
 
     l1_row2 = dict(sources)
-    l1_row2['lib.rs'] += '\n#[cfg(test)]\n#[path = "alt_l1.rs"]\nmod renamed_l1;\n'
-    l1_row2['alt_l1.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
-    l1_row2['alt_l1/outer_l1/custom_l1.rs'] = 'pub fn wrong_stem_dir() {}\n'
+    l1_row2['lib.rs'] += f'\n#[cfg(test)]\n#[path = "{l1_alt}.rs"]\nmod {l1_renamed};\n'
+    l1_row2[f'{l1_alt}.rs'] = l1_alt_body
+    l1_row2[f'{l1_alt}/{l1_outer}/custom_l1.rs'] = 'pub fn wrong_stem_dir() {}\n'
     try:
         audit(l1_row2)
     except ValueError as error:
-        assert 'outer_l1/custom_l1.rs' in str(error), f'unexpected Low 1 row2 diagnostic: {error}'
+        assert f'{l1_outer}/custom_l1.rs' in str(error), f'unexpected Low 1 row2 diagnostic: {error}'
     else:
-        raise AssertionError('audit accepted alt_l1/outer_l1/custom_l1.rs for a #[path]-loaded file')
+        raise AssertionError(f'audit accepted {l1_alt}/{l1_outer}/custom_l1.rs for a #[path]-loaded file')
 
-    # Ordinary file module control: keeps stem (renamed_ord/outer_l1/custom_l1.rs passes; outer_l1/custom_l1.rs fails).
+    # Ordinary file module control: keeps stem (<l1_ord>/<l1_outer>/custom_l1.rs passes; <l1_outer>/custom_l1.rs fails).
     l1_ord_ok = dict(sources)
-    l1_ord_ok['lib.rs'] += '\n#[cfg(test)]\nmod renamed_ord;\n'
-    l1_ord_ok['renamed_ord.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
-    l1_ord_ok['renamed_ord/outer_l1/custom_l1.rs'] = 'pub fn ok() {}\n'
+    l1_ord_ok['lib.rs'] += f'\n#[cfg(test)]\nmod {l1_ord};\n'
+    l1_ord_ok[f'{l1_ord}.rs'] = l1_alt_body
+    l1_ord_ok[f'{l1_ord}/{l1_outer}/custom_l1.rs'] = 'pub fn ok() {}\n'
     assert audit(l1_ord_ok) == rows, 'ordinary file module should retain its stem directory'
 
     l1_ord_bad = dict(sources)
-    l1_ord_bad['lib.rs'] += '\n#[cfg(test)]\nmod renamed_ord;\n'
-    l1_ord_bad['renamed_ord.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
-    l1_ord_bad['outer_l1/custom_l1.rs'] = 'pub fn missing_stem() {}\n'
+    l1_ord_bad['lib.rs'] += f'\n#[cfg(test)]\nmod {l1_ord};\n'
+    l1_ord_bad[f'{l1_ord}.rs'] = l1_alt_body
+    l1_ord_bad[f'{l1_outer}/custom_l1.rs'] = 'pub fn missing_stem() {}\n'
     try:
         audit(l1_ord_bad)
     except ValueError as error:
-        assert 'renamed_ord/outer_l1/custom_l1.rs' in str(error), f'unexpected ordinary stem diagnostic: {error}'
+        assert f'{l1_ord}/{l1_outer}/custom_l1.rs' in str(error), f'unexpected ordinary stem diagnostic: {error}'
     else:
         raise AssertionError('audit skipped stem directory for ordinary file module')
 
     # Low 3 named case: path-free test module under #[cfg_attr(true, doc = "hello")] passes;
     # conditional #[path] under #[cfg_attr(true, path = ...)] is rejected.
+    l3_outer = pick_name('outer_l3', prefixes=('',), mod_files=('lib.rs',))
     l3_ok = dict(sources)
-    l3_ok['lib.rs'] += '\n#[cfg(test)]\nmod outer_l3 {\n    #[cfg_attr(true, doc = "hello")]\n    mod leaf_l3;\n}\n'
-    l3_ok['outer_l3/leaf_l3.rs'] = 'pub fn ok() {}\n'
+    l3_ok['lib.rs'] += f'\n#[cfg(test)]\nmod {l3_outer} {{\n    #[cfg_attr(true, doc = "hello")]\n    mod leaf_l3;\n}}\n'
+    l3_ok[f'{l3_outer}/leaf_l3.rs'] = 'pub fn ok() {}\n'
     assert audit(l3_ok) == rows, 'path-free test module under #[cfg_attr(true, doc = "hello")] should pass'
 
     l3_cond_path = dict(sources)
-    l3_cond_path['lib.rs'] += '\n#[cfg(test)]\nmod outer_l3 {\n    #[cfg_attr(true, path = "leaf_l3.rs")]\n    mod leaf_l3;\n}\n'
-    l3_cond_path['outer_l3/leaf_l3.rs'] = 'pub fn ok() {}\n'
+    l3_cond_path['lib.rs'] += f'\n#[cfg(test)]\nmod {l3_outer} {{\n    #[cfg_attr(true, path = "leaf_l3.rs")]\n    mod leaf_l3;\n}}\n'
+    l3_cond_path[f'{l3_outer}/leaf_l3.rs'] = 'pub fn ok() {}\n'
     try:
         audit(l3_cond_path)
     except ValueError as error:
@@ -1739,8 +1838,9 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
     else:
         raise AssertionError('audit accepted conditional #[path] under #[cfg_attr(true, path = ...)]')
 
+    escape_outer = pick_name('outer_probe', prefixes=('',), mod_files=('lib.rs',))
     escape_path = dict(sources)
-    escape_path['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "../../outside.rs"]\n    mod inner_probe;\n}\n'
+    escape_path['lib.rs'] += f'\n#[cfg(test)]\nmod {escape_outer} {{\n    #[path = "../../outside.rs"]\n    mod inner_probe;\n}}\n'
     try:
         audit(escape_path)
     except ValueError as error:
@@ -1749,20 +1849,22 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
         raise AssertionError('audit accepted escaping #[path] leaving src/')
 
     # Leaf #[path = "bar"] matches only the exact file, never bar/mod.rs or bar.rs.
+    exact_outer = pick_name('outer_probe', prefixes=('',), mod_files=('lib.rs',))
     exact_file_only = dict(sources)
-    exact_file_only['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "bar"]\n    mod inner_probe;\n}\n'
-    exact_file_only['outer_probe/bar/mod.rs'] = 'pub fn dir_not_file() {}\n'
-    exact_file_only['outer_probe/bar.rs'] = 'pub fn ext_not_added() {}\n'
+    exact_file_only['lib.rs'] += f'\n#[cfg(test)]\nmod {exact_outer} {{\n    #[path = "bar"]\n    mod inner_probe;\n}}\n'
+    exact_file_only[f'{exact_outer}/bar/mod.rs'] = 'pub fn dir_not_file() {}\n'
+    exact_file_only[f'{exact_outer}/bar.rs'] = 'pub fn ext_not_added() {}\n'
     try:
         audit(exact_file_only)
     except ValueError as error:
-        assert 'outer_probe/bar' in str(error), f'unexpected diagnostic for exact-file #[path]: {error}'
+        assert f'{exact_outer}/bar' in str(error), f'unexpected diagnostic for exact-file #[path]: {error}'
     else:
         raise AssertionError('audit resolved #[path = "bar"] as bar.rs or bar/mod.rs instead of exact path')
 
     # Production #[path] remains forbidden.
+    prod_path_mod = pick_name('prod_path_probe', prefixes=('',), mod_files=('lib.rs',))
     prod_path = dict(sources)
-    prod_path['lib.rs'] += '\n#[path = "model_tests.rs"]\nmod prod_path_probe;\n'
+    prod_path['lib.rs'] += f'\n#[path = "model_tests.rs"]\nmod {prod_path_mod};\n'
     try:
         audit(prod_path)
     except ValueError as error:
@@ -1771,20 +1873,21 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
         raise AssertionError('audit accepted #[path] on a production module declaration')
 
     # Unconditional production modules ending in `_tests.rs` must still be audited, never skipped by suffix.
+    nested_tests_mod = pick_name('fixture', prefixes=('package',), mod_files=('package.rs',), suffix='_tests')
     nested_leak = dict(sources)
-    nested_leak['package.rs'] += '\nmod fixture_tests;\n'
-    nested_leak['package/fixture_tests.rs'] = 'fn leak(pkg: &crate::package::Package) -> usize { pkg.entries.len() }\n'
+    nested_leak['package.rs'] += f'\nmod {nested_tests_mod};\n'
+    nested_leak[f'package/{nested_tests_mod}.rs'] = 'fn leak(pkg: &crate::package::Package) -> usize { pkg.entries.len() }\n'
     try:
         audit(nested_leak)
     except ValueError as error:
-        assert 'package/fixture_tests.rs::leak' in str(error), f'unexpected diagnostic for nested _tests.rs leak: {error}'
+        assert f'package/{nested_tests_mod}.rs::leak' in str(error), f'unexpected diagnostic for nested _tests.rs leak: {error}'
     else:
         raise AssertionError('audit skipped unconditional nested _tests.rs production module with undeclared consumption')
 
     # Clean non-consuming unconditional nested `_tests.rs` module is audited and accepted.
     nested_clean = dict(sources)
-    nested_clean['package.rs'] += '\nmod fixture_tests;\n'
-    nested_clean['package/fixture_tests.rs'] = 'pub(crate) fn helper() -> usize { 1 }\n'
+    nested_clean['package.rs'] += f'\nmod {nested_tests_mod};\n'
+    nested_clean[f'package/{nested_tests_mod}.rs'] = 'pub(crate) fn helper() -> usize { 1 }\n'
     assert audit(nested_clean) == rows, 'clean unconditional nested _tests.rs module should pass audit'
 
     # Removing `#[cfg(test)]` from an allowlisted test module must fail closed.
@@ -1799,14 +1902,17 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
     else:
         raise AssertionError('audit accepted allowlisted test module declared unconditionally without #[cfg(test)]')
 
+    return {'pkg_rel_outer': pkg_rel_dir, 'l2_outer': l2_outer}
+
 
 _E2E_SELF_TEST_GUARD = '_WORDCRAFT_OBSERVATION_E2E_SELF_TEST'
 
 
 def readme_dir_e2e_self_test(root, rows, jobs, timings):
-    # End-to-end --check --self-test control: a real on-disk directory containing
-    # only outer/README.md (no Rust files, so the directory survives checkout)
-    # plus an empty directory must survive every self-test re-audit, including
+    # End-to-end --check --self-test control: real on-disk README-only directories
+    # (including colliding default control names outer_l2/README.md and
+    # package/outer_probe/README.md, plus outer/README.md and an empty directory)
+    # must survive plain --check and every self-test re-audit, including
     # module_audit_self_test, mutations, positive controls, and shard workers.
     with tempfile.TemporaryDirectory(prefix='wordcraft-validate-e2e-') as directory:
         tmp_crate = Path(directory) / 'validate'
@@ -1819,19 +1925,45 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
         shutil.copy2(root / 'observation-contracts.md', tmp_crate / 'observation-contracts.md')
 
         src_dir = tmp_crate / 'src'
+        env = dict(os.environ)
+        env[_E2E_SELF_TEST_GUARD] = '1'
+        env['CARGO_TARGET_DIR'] = str(recognizer_target_dir())
+        expected_mutations = f'{len(MUTATION_INVENTORY)} source mutations rejected'
+        expected_consumers = f'{len(rows)} declared bounded consumers; register and access audit passed'
+
+        # Permanent collision regression: keep real empty README.md files at the two
+        # default missing-directory control paths (`outer_l2/` and `package/outer_probe/`).
+        for rel_readme in ('outer_l2/README.md', 'package/outer_probe/README.md'):
+            readme_path = src_dir / rel_readme
+            if not os.path.lexists(readme_path.parent):
+                readme_path.parent.mkdir(parents=True)
+            if readme_path.parent.is_dir() and not os.path.lexists(readme_path):
+                readme_path.write_text('')
+
+        plain_check = subprocess.run(
+            [sys.executable, str(tmp_crate / 'observations/generate.py'), '--check'],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if plain_check.returncode != 0 or expected_consumers not in plain_check.stdout:
+            raise ValueError(
+                f'end-to-end --check with colliding README directories failed (exit {plain_check.returncode}):\n'
+                f'{plain_check.stderr}\n{plain_check.stdout}'
+            )
+
         lib_path = src_dir / 'lib.rs'
         lib_text = lib_path.read_text()
+        e2e_sources, e2e_dirs, e2e_extra = scan_src_inventory(src_dir)
+        fs_entries = frozenset(p.relative_to(src_dir).as_posix() for p in src_dir.rglob('*'))
+        e2e_occupied = occupied_inventory_paths(
+            e2e_sources,
+            dirs=e2e_dirs,
+            extra_files=e2e_extra | fs_entries,
+            extra_reserved=EXCLUDED_SOURCES,
+        )
 
-        outer_name, shared_name = 'outer', 'shared.rs'
-        suffix = 0
-        while (
-            (src_dir / outer_name).exists()
-            or (src_dir / shared_name).exists()
-            or re.search(rf'\bmod\s+{outer_name}\b', lib_text)
-        ):
-            suffix += 1
-            outer_name = f'outer_e2e_{suffix}'
-            shared_name = f'shared_e2e_{suffix}.rs'
+        outer_name = choose_unused_ident('outer', e2e_occupied, prefixes=('',), sources=e2e_sources, mod_files=('lib.rs',))
+        shared_stem = choose_unused_ident('shared', e2e_occupied, prefixes=('',), reserved={outer_name})
+        shared_name = f'{shared_stem}.rs'
 
         outer_dir = src_dir / outer_name
         outer_dir.mkdir()
@@ -1839,16 +1971,15 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
         assert [p.name for p in outer_dir.iterdir()] == ['README.md'], f'{outer_name}/ must contain only README.md'
         (src_dir / shared_name).write_text('')
 
-        empty_name, empty_shared = 'outer_empty_e2e', 'shared_empty_e2e.rs'
-        suffix = 0
-        while (
-            (src_dir / empty_name).exists()
-            or (src_dir / empty_shared).exists()
-            or re.search(rf'\bmod\s+{empty_name}\b', lib_text)
-        ):
-            suffix += 1
-            empty_name = f'outer_empty_e2e_{suffix}'
-            empty_shared = f'shared_empty_e2e_{suffix}.rs'
+        empty_name = choose_unused_ident(
+            'outer_empty_e2e', e2e_occupied, prefixes=('',), sources=e2e_sources, mod_files=('lib.rs',),
+            reserved={outer_name, shared_stem},
+        )
+        empty_shared_stem = choose_unused_ident(
+            'shared_empty_e2e', e2e_occupied, prefixes=('',),
+            reserved={outer_name, shared_stem, empty_name},
+        )
+        empty_shared = f'{empty_shared_stem}.rs'
         (src_dir / empty_name).mkdir()
         (src_dir / empty_shared).write_text('')
 
@@ -1858,9 +1989,6 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
             + f'\n#[cfg(test)]\nmod {empty_name} {{\n    #[path = "../{empty_shared}"]\n    mod leaf;\n}}\n'
         )
 
-        env = dict(os.environ)
-        env[_E2E_SELF_TEST_GUARD] = '1'
-        env['CARGO_TARGET_DIR'] = str(recognizer_target_dir())
         command = [
             sys.executable,
             str(tmp_crate / 'observations/generate.py'),
@@ -1874,22 +2002,34 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
         result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if result.returncode != 0:
             raise ValueError(
-                f'end-to-end --check --self-test control with {outer_name}/README.md failed (exit {result.returncode}):\n'
+                f'end-to-end --check --self-test control with {outer_name}/README.md and colliding README dirs failed (exit {result.returncode}):\n'
                 f'{result.stderr}\n{result.stdout}'
             )
-        expected_mutations = f'{len(MUTATION_INVENTORY)} source mutations rejected'
-        expected_consumers = f'{len(rows)} declared bounded consumers; register and access audit passed'
         if expected_mutations not in result.stdout or expected_consumers not in result.stdout:
             raise ValueError(
                 f'end-to-end --check --self-test control produced unexpected output:\n{result.stdout}\n{result.stderr}'
             )
         if timings:
-            print(f'e2e {outer_name}/README.md control passed ({jobs} jobs)', file=sys.stderr)
+            print(f'e2e {outer_name}/README.md + colliding README control passed ({jobs} jobs)', file=sys.stderr)
 
 
 def self_test(sources, rows, jobs=1, timings=False, *, dirs=(), extra_files=()):
     artifact_self_test()
     module_audit_self_test(sources, rows, dirs=dirs, extra_files=extra_files)
+    if not os.environ.get(_E2E_SELF_TEST_GUARD):
+        # Regression check: colliding README-only directories matching both default
+        # missing-directory control names must shift both controls onto unused names
+        # while keeping the actual missing-directory assertions active.
+        chosen = module_audit_self_test(
+            sources,
+            rows,
+            dirs=frozenset(dirs) | {'outer_l2', 'package/outer_probe'},
+            extra_files=frozenset(extra_files) | {'outer_l2/README.md', 'package/outer_probe/README.md'},
+        )
+        assert chosen['l2_outer'] != 'outer_l2', "control l2_outer collided with real directory 'outer_l2'"
+        assert chosen['pkg_rel_outer'] != 'package/outer_probe', (
+            "control pkg_rel_outer collided with real directory 'package/outer_probe'"
+        )
     mutations=checked_mutations()
     controls=checked_controls(sources)
     if jobs == 1:
@@ -1950,17 +2090,7 @@ def main():
         parser.error('--no-verify is only for --self-test --shard i/n workers without --check')
     root=Path(__file__).resolve().parents[1]
     src_root=root/'src'
-    sources={p.relative_to(src_root).as_posix():p.read_text() for p in sorted(src_root.rglob('*.rs'))}
-    source_dirs=frozenset(
-        p.relative_to(src_root).as_posix()
-        for p in sorted(src_root.rglob('*'))
-        if p.is_dir() and not p.is_symlink()
-    )
-    extra_files=frozenset(
-        p.relative_to(src_root).as_posix()
-        for p in sorted(src_root.rglob('*'))
-        if not p.is_dir() and p.suffix != '.rs'
-    )
+    sources, source_dirs, extra_files = scan_src_inventory(src_root)
     start=time.perf_counter()
     if args.shard is not None:
         index, count=args.shard
