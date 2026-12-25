@@ -152,6 +152,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-11-03: Security: removing a Zotero citation that was alone in a note finds the note's reference mark in one pass over each paragraph's objects, instead of counting the objects before every mark again. Readiness unchanged.
 - 2026-12-21: Layout: text in Apple's Helvetica takes 1.2 em lines, as in Word for Mac, instead of its own one em: a form whose empty paragraphs are set in Helvetica no longer starts its pages higher than Word does (#9320).
 - 2026-11-22: On desktop, Ctrl/⌘+click on a hyperlink opens only web links with a host and email links that parse as URLs, and hands the parsed URL to the system, with any `|` percent-encoded. A link such as `https://example.com:99999/` used to pass the scheme check, and the desktop opener then read it as a local file path. The web build checks only the scheme; the browser's `window.open` never opens a local file. (#3732)
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
