@@ -511,6 +511,83 @@ fn moved_sole_withheld_constructor_is_rejected_by_surface_audit() {
 }
 
 #[test]
+fn nested_fn_with_braced_type_macro_cannot_hide_withheld_constructor() {
+    let tmp = TempCrateCopy::from_current_crate();
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+    let target = "        Withheld(self._brand)\n    }";
+    assert!(orig.contains(target), "expected sole Withheld constructor at end of CheckCtx::issue_withheld");
+
+    // Low B core mutation: hide sole construction inside a nested `fn` whose return type is a
+    // braced type macro (`review_ty!{Withheld<'s>}`).
+    for (label, replacement) in [
+        (
+            "braced type macro return",
+            "        macro_rules! review_ty { ($t:ty) => { $t }; }\n        fn rogue<'s>(b: InvariantBrand<'s>) -> review_ty!{Withheld<'s>} { Withheld(b) }\n        rogue(self._brand)\n    }",
+        ),
+        (
+            "qualified braced type macro return",
+            "        fn rogue<'s>(b: InvariantBrand<'s>) -> crate::review_ty!{Withheld<'s>} { Withheld(b) }\n        rogue(self._brand)\n    }",
+        ),
+        (
+            "braced type macro in where clause",
+            "        fn rogue<'s, F>(b: InvariantBrand<'s>) -> Withheld<'s> where review_ty!{()}: Copy, F: Fn() -> review_ty!{()} { Withheld(b) }\n        rogue::<fn()>(self._brand)\n    }",
+        ),
+        (
+            "raw-ident braced type macro return",
+            "        fn rogue<'s>(b: InvariantBrand<'s>) -> r#type!{Withheld<'s>} { Withheld(b) }\n        rogue(self._brand)\n    }",
+        ),
+        (
+            "never-type nested fn hiding Withheld",
+            "        fn rogue<'s>(b: InvariantBrand<'s>) -> ! { let _ = Withheld(b); loop {} }\n        rogue(self._brand)\n    }",
+        ),
+    ] {
+        let mutated = orig.replacen(target, replacement, 1);
+        assert_ne!(mutated, orig, "mutation `{label}` must change authority.rs");
+        fs::write(&authority_path, &mutated).unwrap();
+        let Err(err) = audit_crate_boundary(&tmp.root) else {
+            panic!("`{label}` must fail CheckCtx::issue_withheld audit");
+        };
+        assert!(err.contains("CheckCtx::issue_withheld"), "expected `{label}` to fail CheckCtx::issue_withheld audit, got: {err}");
+    }
+
+    // Braced macro in `struct SealedPackage` where-clause must not hide a `pub` field.
+    let sealed_where_pub = orig.replacen("pub struct SealedPackage {", "pub struct SealedPackage where review_ty!{()}: Copy {\n    pub leak: u8,", 1);
+    assert_ne!(sealed_where_pub, orig, "expected SealedPackage definition in authority.rs");
+    fs::write(&authority_path, &sealed_where_pub).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("pub field after braced macro in SealedPackage where-clause must fail");
+    assert_eq!(err, "SealedPackage must not expose any pub or pub(...) fields");
+
+    // Positive control 1: legitimate `CheckCtx::issue_withheld` with a braced type macro in its own
+    // signature still passes when `Withheld(self._brand)` resides directly in its body.
+    let sig_target = "    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld<'scope> {";
+    assert!(orig.contains(sig_target), "expected CheckCtx::issue_withheld signature in authority.rs");
+    let braced_macro_sig =
+        orig.replacen(sig_target, "    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> review_ty!{Withheld<'scope>} {", 1);
+    fs::write(&authority_path, &braced_macro_sig).unwrap();
+    audit_crate_boundary(&tmp.root).expect("legitimate CheckCtx::issue_withheld with braced type macro return must pass");
+
+    // Positive control 2: diverging nested helpers returning `!`, `&'a !`, `&'a mut !`, `*const !`
+    // must NOT be mistaken for braced macros (their bodies end cleanly before `Withheld(self._brand)`).
+    let never_helpers = orig.replacen(
+        target,
+        "        fn helper_never() -> ! { loop {} }\n        fn helper_ref<'a>() -> &'a ! { loop {} }\n        fn helper_mut<'a>() -> &'a mut ! { loop {} }\n        fn helper_ptr() -> *const ! { loop {} }\n        Withheld(self._brand)\n    }",
+        1,
+    );
+    fs::write(&authority_path, &never_helpers).unwrap();
+    audit_crate_boundary(&tmp.root).expect("never-type nested helpers before sole Withheld(...) must pass");
+
+    // Negative control for `strip_cfg_test_items`: a `#[cfg(test)]` item-level braced macro must
+    // end at its own closing brace and must NOT swallow a following production visibility violation.
+    let cfg_test_item_macro = format!("{orig}\n#[cfg(test)]\nreview_test_item! {{ fn ok() {{}} }}\npub(crate) fn part_bytes() {{}}\n");
+    fs::write(&authority_path, &cfg_test_item_macro).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("production fn after #[cfg(test)] braced macro item must still be audited");
+    assert!(err.contains("fn part_bytes must remain private"), "expected part_bytes visibility error, got: {err}");
+
+    fs::write(&authority_path, &orig).unwrap();
+}
+
+#[test]
 fn modifier_prefixed_authority_functions_are_rejected_by_visibility_audit() {
     let tmp = TempCrateCopy::from_current_crate();
     let authority_path = tmp.root.join("src/package/authority.rs");
@@ -913,6 +990,90 @@ fn is_arrow_gt(tokens: &[TokenTree], idx: usize) -> bool {
         )
 }
 
+fn is_braced_macro_invocation(tokens: &[TokenTree], brace_idx: usize) -> bool {
+    if brace_idx < 2 {
+        return false;
+    }
+    if !matches!(&tokens[brace_idx - 1], TokenTree::Punct(p) if p.as_char() == '!') {
+        return false;
+    }
+    let TokenTree::Ident(id) = &tokens[brace_idx - 2] else {
+        return false;
+    };
+    // A lifetime (`'a`, `'static`, `'r#async`) immediately before `!` introduces the never type
+    // (`&'a !`), never a macro path.
+    if brace_idx >= 3 && matches!(&tokens[brace_idx - 3], TokenTree::Punct(p) if p.as_char() == '\'' && p.spacing() == proc_macro2::Spacing::Joint) {
+        return false;
+    }
+    // Unescaped keywords before `!` cannot name a macro (in type positions `mut`, `const`, `for`,
+    // `impl`, etc. precede the never type `!`); raw identifiers (`r#...`) remain valid macro names.
+    !matches!(
+        id.to_string().as_str(),
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+    )
+}
+
+fn item_level_braced_macro_end(tokens: &[TokenTree], start: usize) -> Option<usize> {
+    let mut i = start;
+    if is_path_colon_colon(tokens, i) {
+        i += 2;
+    }
+    let mut saw_ident = false;
+    while matches!(tokens.get(i), Some(TokenTree::Ident(_))) {
+        saw_ident = true;
+        i += 1;
+        if is_path_colon_colon(tokens, i) {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if saw_ident
+        && matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+        && matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
+        && is_braced_macro_invocation(tokens, i + 1)
+    {
+        return Some(i + 2);
+    }
+    None
+}
+
 fn find_item_end(tokens: &[TokenTree], mut i: usize) -> Option<(usize, Option<&proc_macro2::Group>)> {
     let mut angle_depth = 0usize;
     while i < tokens.len() {
@@ -922,7 +1083,9 @@ fn find_item_end(tokens: &[TokenTree], mut i: usize) -> Option<(usize, Option<&p
                 angle_depth = angle_depth.saturating_sub(1);
             }
             TokenTree::Punct(p) if p.as_char() == ';' && angle_depth == 0 => return Some((i + 1, None)),
-            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && angle_depth == 0 => return Some((i + 1, Some(g))),
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && angle_depth == 0 && !is_braced_macro_invocation(tokens, i) => {
+                return Some((i + 1, Some(g)));
+            }
             _ => {}
         }
         i += 1;
@@ -931,7 +1094,7 @@ fn find_item_end(tokens: &[TokenTree], mut i: usize) -> Option<(usize, Option<&p
 }
 
 fn skip_single_item(tokens: &[TokenTree], start: usize) -> usize {
-    find_item_end(tokens, start).map_or(tokens.len(), |(next, _)| next)
+    item_level_braced_macro_end(tokens, start).unwrap_or_else(|| find_item_end(tokens, start).map_or(tokens.len(), |(next, _)| next))
 }
 
 fn is_mod_body(tokens: &[TokenTree], brace_idx: usize) -> bool {
@@ -1084,7 +1247,7 @@ fn count_withheld_ctors_excluding_nested_fns(tokens: &[TokenTree], count: &mut u
     let mut i = 0;
     while i < tokens.len() {
         if is_keyword(tokens, i, "fn") && matches!(tokens.get(i + 1), Some(TokenTree::Ident(_))) {
-            i = skip_single_item(tokens, i + 2);
+            i = find_item_end(tokens, i + 2).map_or(tokens.len(), |(next, _)| next);
             continue;
         }
         match &tokens[i] {
