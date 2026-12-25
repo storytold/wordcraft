@@ -1,4 +1,5 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
+//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
+//! Edit Chart Title.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
 
@@ -14,9 +15,9 @@ use super::host::{DialogHooks, Settle, open_with};
 use crate::WordApp;
 
 /// Opens the dialog `name` when it is one of this file's. An unavailable dialog (Edit Field Code without a field, Cell
-/// Margins outside a table) opens nothing. The context only recalls a dialog's remembered values
-/// (`HostedParamDialog::new`); before the window's first frame there is none, and a bare context recalls nothing, so
-/// the dialog still opens for the user who asked (as production's did).
+/// Margins outside a table, Edit Chart Title without a chart WordCraft can edit) opens nothing. The context only
+/// recalls a dialog's remembered values (`HostedParamDialog::new`); before the window's first frame there is none, and
+/// a bare context recalls nothing, so the dialog still opens for the user who asked (as production's did).
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let ctx = app.ctx.clone().unwrap_or_default();
     match name {
@@ -29,6 +30,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
             Some(open_field_code(app, &ctx, parent, Some(field.instr.clone())))
         }
         "tableCellMargins" => open_cell_margins(app, &ctx, parent),
+        "chartTitle" => open_chart_title(app, &ctx, parent),
         _ => None,
     }
 }
@@ -124,6 +126,33 @@ fn settle_watermark(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         let text = result.fields.text("text").unwrap_or_default().to_string();
         let diagonal = result.fields.text("layout") != Some("horizontal");
         app.run("design.watermark", json!({"text": text, "diagonal": diagonal})).map(|_| ())
+    })
+}
+
+/// Chart Design › Chart Title › Edit Title…: the selected chart's title as text. `None` without a chart WordCraft can
+/// edit (the same charts `chart.title` takes).
+fn open_chart_title(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> Option<DialogId> {
+    let chart = wordcraft_engine::cmd::chart::selected_chart(&app.session)?;
+    let fields = DialogFields::from_pairs([("text", chart.title.clone().unwrap_or_default())]);
+    let dialog = HostedParamDialog::new(ctx, "chartTitle", fields, |fields| {
+        let params =
+            vec![Param::new("text", tl!("Title").to_string(), ParamKind::text("")).max_chars(wordcraft_doc::chart::MAX_TEXT).field_chars(38)];
+        ParamDialog::command("chartTitle", tl!("Edit Chart Title").to_string(), params).values(Bind::bound(fields)).alt_resets(false)
+    });
+    Some(open_hosted(app, parent, dialog, settle_chart_title))
+}
+
+/// OK sets the title's text with `chart.title`, as an agent would; an empty field is a chart without a title.
+fn settle_chart_title(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    settle_with(app, id, |app, result| {
+        let text = result.fields.text("text").unwrap_or_default().trim();
+        // OK on the title as it is changes nothing, and adds no undo step.
+        let current = wordcraft_engine::cmd::chart::selected_chart(&app.session).and_then(|c| c.title.clone());
+        if current.as_deref().unwrap_or_default() == text {
+            return Ok(());
+        }
+        let text = if text.is_empty() { Value::Null } else { json!(text) };
+        app.run("chart.title", json!({"text": text})).map(|_| ())
     })
 }
 

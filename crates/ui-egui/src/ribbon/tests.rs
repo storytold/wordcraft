@@ -2508,6 +2508,68 @@ fn picture_ribbon_shows_drawn_size_and_locks_its_proportions() {
     assert_ribbon_drawing_size(&h, before.0);
 }
 
+/// #11920: Chart Design › Chart Title › Edit Title… opens a one-field dialog on the title as it is, with the keyboard
+/// in the field. Enter sets the text through `chart.title` as one undo step; an emptied field takes the title away,
+/// and typing one into a chart without a title gives it one.
+#[test]
+fn chart_title_menu_edits_the_title_text() {
+    use egui::accesskit::Role;
+    let title = |h: &Harness| wordcraft_engine::cmd::chart::selected_chart(&h.state().session).and_then(|c| c.title.clone());
+    let is_open = |h: &Harness| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("chartTitle"));
+    // Opens the dialog from the ribbon and returns what its focused field shows.
+    let open = |h: &mut Harness| {
+        click_button(h, "Chart Title");
+        click_row(h, "Edit Title…");
+        assert!(is_open(h), "Edit Chart Title is open");
+        let field = h.query_all(By::new().role(Role::TextInput)).find(|n| n.accesskit_node().is_focused()).expect("the title field has the focus");
+        assert!(field.accesskit_node().label().is_some_and(|l| l.starts_with("Title")), "the field is named for its label");
+        field.value().unwrap_or_default()
+    };
+    // Selects the field's text, types `text` over it (nothing: deletes it) and presses `end`.
+    let retype = |h: &mut Harness, text: &str, end: egui::Key| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        if text.is_empty() {
+            h.key_press(egui::Key::Backspace);
+        } else {
+            h.event(egui::Event::Text(text.into()));
+        }
+        h.step();
+        h.key_press(end);
+        crate::test_harness::frames(h, 3);
+        assert!(!is_open(h), "{end:?} closes the dialog");
+    };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Anchor")), crate::Services::default());
+    app.run("insert.chart", json!({"type": "pie", "title": "Sales"})).unwrap();
+    let mut h = tab_harness(app, "Chart Design");
+    let undo = h.state().session.undo_depth();
+    assert_eq!(open(&mut h), "Sales", "the field opens on the chart's title");
+    retype(&mut h, "Ventes par région", egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Ventes par région"));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(title(&h).as_deref(), Some("Sales"), "Undo brings the old title back");
+
+    // Enter on the title as it is adds no undo step, and Escape drops what was typed.
+    let undo = h.state().session.undo_depth();
+    assert_eq!(open(&mut h), "Sales");
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!(open(&mut h), "Sales");
+    retype(&mut h, "Dropped", egui::Key::Escape);
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("Sales"), undo));
+
+    // Emptied: no title. Then a title typed into the chart that has none.
+    open(&mut h);
+    retype(&mut h, "", egui::Key::Enter);
+    assert_eq!(title(&h), None, "an empty field takes the title away");
+    assert_eq!(open(&mut h), "", "a chart without a title opens an empty field");
+    retype(&mut h, "Regions", egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Regions"));
+}
+
 #[test]
 fn chart_and_smart_art_ribbons_show_drawn_size_and_commit_one_side() {
     use wordcraft_doc::para::Wrap;
