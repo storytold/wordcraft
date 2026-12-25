@@ -59,6 +59,7 @@ pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         });
         if let Some(j) = pb.joint.as_mut() {
             (j.page, j.col) = (pb.pages.len(), pb.col);
+            *j = j.with_previous(goes_on.filter(|prev| (prev.page, prev.col) == (j.page, j.col)));
         }
     }
 }
@@ -95,7 +96,7 @@ fn place_para_joined(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, (block,
     // The shared line is at least as tall as the first paragraph's, with its bottom border: what
     // follows starts below it.
     if (pb.pages.len(), pb.col) == (j.page, j.col) {
-        pb.y = pb.y.max(j.bottom() + ctx.resolve_spaced(&q.props).space_after);
+        pb.y = pb.y.max(j.bottom + ctx.resolve_spaced(&q.props).space_after);
     }
 }
 
