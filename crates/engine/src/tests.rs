@@ -12,9 +12,11 @@ use wordcraft_doc::{Pos, StoryRef};
 use crate::{Session, cmd};
 
 mod bidi;
+mod clear_formatting;
 mod documents;
 mod find_apostrophes;
 mod find_paragraphs;
+mod find_picked_formatting;
 mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
@@ -22,6 +24,7 @@ mod fonts;
 mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
+mod language_on_blocks;
 mod linked_styles;
 mod normal_template;
 mod page_number_formats_in_lists;
@@ -29,6 +32,7 @@ mod para_tools;
 mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
+mod replace_all_caret;
 mod revision_checks;
 mod similar;
 mod table_sort;
@@ -1262,7 +1266,7 @@ fn a_synonym_replaces_the_word_and_keeps_its_quotes() {
         let mut s = s();
         run(&mut s, "text.insert", json!({"text": text, "raw": true}));
         run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": caret}}));
-        let (a, b) = crate::cmd::review::thesaurus_word(&s).unwrap();
+        let (a, b) = crate::cmd::review::thesaurus_word(&s, &s.sel.focus).unwrap();
         s.set_selection(crate::Selection { anchor: a, focus: b });
         run(&mut s, "text.insert", json!({"text": "fine", "raw": true}));
         s.doc.plain_text(StoryRef::Body)
@@ -1569,6 +1573,66 @@ fn replace_all_keeps_the_retained_search_after_refusing_a_typo() {
     let retained = run(&mut s, "edit.replaceAll", json!({"with": "birch"}));
     assert_eq!(retained["replaced"], 1);
     assert_eq!(text(&s), "birch Cedar maple");
+}
+
+#[test]
+fn replace_all_refuses_wrong_typed_parameters_before_editing() {
+    let original = "cedar Cedar maple";
+    let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
+    let selection = fresh.sel.clone();
+    let undo = fresh.undo_mark();
+
+    for bad in [
+        json!({"text": "cedar", "with": "birch", "matchCase": "true"}),
+        json!({"text": "cedar", "with": "birch", "matchCase": 1}),
+        json!({"text": "cedar", "with": "birch", "wholeWord": "false"}),
+    ] {
+        let err = fresh.run("edit.replaceAll", &bad).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains("must be a boolean")));
+        assert_eq!(text(&fresh), original);
+        assert_eq!(fresh.sel, selection);
+        assert_eq!(fresh.undo_mark(), undo);
+        assert!(!fresh.dirty);
+        assert!(fresh.find.query.is_empty() && fresh.find.replace.is_empty());
+    }
+
+    // `null` is treated as absent, keeping the default value.
+    let ok = run(&mut fresh, "edit.replaceAll", json!({"text": "cedar", "with": "birch", "matchCase": null}));
+    assert_eq!(ok["replaced"], 2);
+    assert_eq!(text(&fresh), "birch birch maple");
+}
+
+#[test]
+fn replace_all_refuses_wrong_typed_text_with_or_non_object_with_retained_search() {
+    let original = "cedar Cedar maple";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "cedar", "matchCase": true}))["count"], 1);
+    s.find.replace = "oak".into();
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+
+    for (bad, expected) in [
+        (json!({"text": 123, "with": "birch"}), "`text` must be a string"),
+        (json!({"with": 123}), "`with` must be a string"),
+        (json!("cedar"), "parameters must be an object"),
+        (json!(42), "parameters must be an object"),
+        (json!(["x"]), "parameters must be an object"),
+    ] {
+        let err = s.run("edit.replaceAll", &bad).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg == expected), "bad={bad}");
+        assert_eq!(text(&s), original);
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_mark(), undo);
+        assert!(!s.dirty);
+        assert_eq!(s.find.query, "cedar");
+        assert_eq!(s.find.replace, "oak");
+        assert!(s.find.match_case);
+    }
+
+    // A `null` `params` counts as absent, like `{}`: the retained search is used.
+    let retained = run(&mut s, "edit.replaceAll", json!(null));
+    assert_eq!(retained["replaced"], 1);
+    assert_eq!(text(&s), "oak Cedar maple");
 }
 
 #[test]
@@ -2994,14 +3058,18 @@ fn copy_exports_style_inherited_paragraph_shading_to_clipboard_html() {
     assert_eq!(p.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
 }
 
-/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps run
-/// shading on that word alone and leaves the destination paragraph unshaded (#6157).
+/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps its
+/// colour on that word alone and leaves the destination paragraph unshaded (#6157). A CSS
+/// background stays run shading; a `<mark>` is a highlighter mark, so it comes in as a yellow
+/// highlight, as Word pastes it.
 #[test]
 fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
-    for (html, want) in [
-        (r#"<span style="background-color:yellow">word</span>"#, wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r"<mark>word</mark>", wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r#"<code style="background-color:#eeeeee">word</code>"#, wordcraft_doc::Rgb(0xee, 0xee, 0xee)),
+    use wordcraft_doc::props::Highlight;
+    let yellow = wordcraft_doc::Rgb(0xff, 0xff, 0x00);
+    for (html, want, want_highlight) in [
+        (r#"<span style="background-color:yellow">word</span>"#, Some(yellow), None),
+        (r"<mark>word</mark>", None, Some(Highlight::Yellow)),
+        (r#"<code style="background-color:#eeeeee">word</code>"#, Some(wordcraft_doc::Rgb(0xee, 0xee, 0xee)), None),
     ] {
         let mut s = self::s();
         run(&mut s, "document.setText", json!({"text": "before  after"}));
@@ -3011,8 +3079,11 @@ fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
         let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
         assert_eq!(p.props.shading, None, "destination paragraph stays unshaded: {html}");
         assert_eq!(p.props_of_char(0).shading, None, "{html}");
-        assert_eq!(p.props_of_char(7).shading, Some(want), "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).shading, want, "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).highlight, want_highlight, "pasted word keeps its highlight: {html}");
+        assert_eq!(p.props_of_char(0).highlight, None, "{html}");
         assert_eq!(p.props_of_char(12).shading, None, "{html}");
+        assert_eq!(p.props_of_char(12).highlight, None, "{html}");
     }
 }
 
@@ -3361,6 +3432,37 @@ fn new_table_rows_type_in_the_rows_font() {
     run(&mut s, "text.tab", json!({}));
     run(&mut s, "text.insert", json!({"text": "tab"}));
     assert_eq!(typed(&s, 4, 0), courier("tab"));
+}
+
+/// A new row types in the font of the first character of the cell it was copied from. A bookmark's
+/// or a comment's start in front of it is no character and has no font, and neither a content
+/// control's placeholder nor a link passes on its style.
+#[test]
+fn new_table_rows_type_in_the_font_of_the_first_character() {
+    // What is done to the "A2" of a cell "A2 sum" after it is set in Courier New.
+    for (case, steps) in [
+        ("a bookmark and a comment on it", vec![("insert.bookmark", json!({"name": "Total"})), ("review.newComment", json!({"text": "Check"}))]),
+        ("a field in its place", vec![("insert.field", json!({"instr": "AUTHOR", "result": "Ann"}))]),
+        ("an empty content control in its place", vec![("developer.datePicker", json!({}))]),
+        ("a link on it", vec![("insert.link", json!({"url": "https://example.com"}))]),
+    ] {
+        let mut s = table_doc();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 0, 0], "off": 2}}));
+        run(&mut s, "text.insert", json!({"text": " sum"}));
+        run(&mut s, "select.text", json!({"text": "A2"}));
+        run(&mut s, "format.font", json!({"name": "Courier New"}));
+        for (cmd, params) in steps {
+            run(&mut s, "select.text", json!({"text": "A2"}));
+            run(&mut s, cmd, params);
+        }
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 1, 0], "off": 2}}));
+        run(&mut s, "text.tab", json!({}));
+        run(&mut s, "text.insert", json!({"text": "new"}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        let p = t.rows[2].cells[0].blocks[0].as_para().unwrap();
+        let typed = (p.plain_text(), p.props_at(0).font.clone(), p.props_at(0).style.clone());
+        assert_eq!(typed, ("new".to_string(), Some("Courier New".to_string()), None), "{case}");
+    }
 }
 
 fn body_table_cells(s: &Session) -> Vec<Vec<String>> {
@@ -5129,6 +5231,45 @@ fn layout_size_when_focus_is_in_header_updates_correct_section() {
     // Section 1 remains Letter (612.0 x 792.0)
     let s0 = s.doc.sections()[0].1;
     assert_eq!((s0.page_w, s0.page_h), (612.0, 792.0));
+}
+
+/// The first section has no section before it to link to: Link to Previous is refused there
+/// instead of dropping its header or footer, in a one-section document and in the first of two.
+#[test]
+fn link_to_previous_keeps_the_first_sections_header_and_footer() {
+    use wordcraft_doc::StoryRef;
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "body"}));
+    let header = run(&mut s, "insert.header", json!({"text": "H"}))["story"].as_u64().map(|id| id as u32);
+    let footer = run(&mut s, "insert.footer", json!({"text": "F"}))["story"].as_u64().map(|id| id as u32);
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in a one-section document");
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err());
+    }
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in the first of two sections");
+        let last_before = s.last_command.clone();
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section");
+        assert_eq!(s.last_command, last_before, "a refused Link to Previous is not what Repeat repeats");
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(header.unwrap_or_default())));
+        s.page_hint = 0;
+        let last_before = s.last_command.clone();
+        s.recording = Some(("m".into(), Vec::new()));
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section's header");
+        assert_eq!(s.last_command, last_before, "a refusal in the header is not what Repeat repeats");
+        assert!(s.recording.take().is_some_and(|(_, steps)| steps.is_empty()), "nor a step of the macro being recorded");
+    }
+    assert_eq!(s.doc.sections()[0].1.headers.default, header);
+    assert_eq!(s.doc.sections()[0].1.footers.default, footer);
+    assert!(s.layout().pages.first().is_some_and(|pg| pg.header_story.is_some() && pg.footer_story.is_some()), "page 1 still shows them");
+    // A later section still links.
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    assert!(s.why_disabled("layout.linkToPrevious").is_none(), "available in a later section");
+    run(&mut s, "layout.linkToPrevious", json!({}));
 }
 
 /// #3639: with the caret in section 2's header, the header and footer commands change section 2.
@@ -13121,6 +13262,102 @@ fn table_cell_text(t: &wordcraft_doc::Table) -> String {
 }
 
 #[test]
+fn column_edits_follow_the_grid_across_rows_with_skipped_cells() {
+    let mut s = table_from("A\tB\tC\tD\n-\tX\tY\t-");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    let row = &mut t.rows[1];
+    row.cells.remove(0);
+    row.cells.pop();
+    row.props.grid_before = 1;
+    row.props.w_before = t.grid.first().copied();
+    row.props.grid_after = 1;
+    row.props.w_after = t.grid.last().copied();
+    let original = t.clone();
+
+    // B and X share a grid column even though X is the first cell of its row.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 1, 0], "off": 0}}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    let texts = table_texts(&s);
+    assert_eq!(texts[0], ["A", "C", "D"]);
+    assert_eq!(texts[1], ["Y"]);
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(table_texts(&reopened), texts);
+    let sparse = &reopened.doc.body[0].as_table().unwrap().rows[1];
+    assert_eq!((sparse.first_grid(), sparse.grid_after()), (1, 1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body[0].as_table(), Some(&original));
+
+    // At either edge, the caret lands in the new cell between the old text and the gap.
+    let edges = [("table.insertColumnLeft", 0, 0, ["", "X", "Y"]), ("table.insertColumnRight", 1, 2, ["X", "Y", ""])];
+    for (command, from, to, expected) in edges {
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 1, from, 0], "off": 0}}));
+        run(&mut s, command, json!({}));
+        assert_eq!(table_texts(&s)[1], expected);
+        assert_eq!(s.sel.focus.path.0, [0, 1, to, 0]);
+        let t = s.doc.body[0].as_table().unwrap();
+        assert_eq!(t.rows[1].props.w_before, t.grid.first().copied());
+        assert_eq!(t.rows[1].props.w_after, t.grid.last().copied());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&original));
+    }
+}
+
+#[test]
+fn column_edits_reach_cells_beyond_the_explicit_grid() {
+    let mut s = table_from("A\tB\nX\tY");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.rows[1].props.grid_before = 3;
+    let original = t.clone();
+    let caret = json!({"pos": {"story": "body", "path": [0, 1, 0, 0], "off": 0}});
+    for (command, to, expected) in [("table.insertColumnLeft", 0, ["", "X", "Y"]), ("table.insertColumnRight", 1, ["X", "", "Y"])] {
+        run(&mut s, "caret.set", caret.clone());
+        run(&mut s, command, json!({}));
+        let texts = table_texts(&s);
+        assert_eq!(texts[0], ["A", "B"]);
+        assert_eq!(texts[1], expected);
+        assert_eq!(s.sel.focus.path.0, [0, 1, to, 0]);
+        let t = s.doc.body[0].as_table().unwrap();
+        let g = t.grid_col(1, to as usize);
+        assert_eq!(g, 3 + to as usize);
+        assert!(g < t.grid.len());
+        assert!((t.total_width() - original.total_width()).abs() < 0.01);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&original));
+    }
+
+    // Deleting X needs no new grid widths and must leave both explicit columns alone.
+    run(&mut s, "caret.set", caret);
+    run(&mut s, "table.deleteColumn", json!({}));
+    let texts = table_texts(&s);
+    assert_eq!(texts[0], ["A", "B"]);
+    assert_eq!(texts[1], ["Y"]);
+    assert_eq!(s.doc.body[0].as_table().unwrap().grid, original.grid);
+}
+
+#[test]
+fn deleting_the_only_explicit_column_keeps_cells_in_implicit_columns() {
+    let mut s = table_from("A\tB");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.grid.truncate(1);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert_eq!(table_texts(&s), [["B"]]);
+}
+
+#[test]
+fn a_saturated_gap_refuses_column_insertion_without_moving_the_caret_or_rescaling() {
+    let mut s = table_from("A\tB\nX\tY");
+    let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
+    t.rows[1].props.grid_before = wordcraft_doc::table::MAX_COLS as u32;
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    let before = s.doc.body[0].clone();
+    let caret = s.sel.focus.clone();
+    assert!(s.run("table.insertColumnRight", &json!({})).is_err());
+    assert_eq!(s.doc.body[0], before);
+    assert_eq!(s.sel.focus, caret);
+}
+
+#[test]
 fn delete_columns_deletes_every_selected_column() {
     // Issue #431: only the selection's focus column went.
     let cell = |r: u32, c: u32, off: usize| json!({"story": "body", "path": [0, r, c, 0], "off": off});
@@ -15099,6 +15336,15 @@ fn new_documents_follow_the_region() {
     assert_eq!(us.format_length(72.0), "1\"");
     run(&mut us, "file.options", json!({"units": "centimeters"}));
     assert_eq!(us.format_length(72.0), "2.54 cm");
+
+    // A decimal mark the system sets (a customised regional format) is the one lengths use,
+    // until the user picks a region of their own.
+    let mut custom = Session::new(wordcraft_doc::Document::new());
+    custom.system_region = wordcraft_geom::Region { decimal_mark: Some(','), ..wordcraft_geom::Region::from_tag("en-US") };
+    run(&mut custom, "file.options", json!({"units": "centimeters"}));
+    assert_eq!(custom.format_length(72.0), "2,54 cm");
+    run(&mut custom, "file.options", json!({"region": "en-US"}));
+    assert_eq!(custom.format_length(72.0), "2.54 cm", "a chosen region writes numbers its own way");
 
     // Templates keep their own size; a headless session is en-US; junk is refused or read as en-US.
     let mut t = Session::new(wordcraft_doc::Document::new());
@@ -18453,6 +18699,67 @@ fn paste_reports_or_falls_back_when_html_import_fails() {
         cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>"}))
     });
     assert!(none.is_none());
+}
+
+struct CaptureLog;
+thread_local! {
+    /// Records logged on this thread while a capture is active (`None` = not capturing).
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl log::Log for CaptureLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record) {
+        CAPTURED.with(|c| {
+            if let Some(v) = c.borrow_mut().as_mut() {
+                v.push(format!("{}: {}", r.level(), r.args()));
+            }
+        });
+    }
+    fn flush(&self) {}
+}
+
+/// The warnings `f` logs that start with `"{LEVEL}: {prefix}"`, captured per thread so parallel tests don't mix their records.
+fn captured_warnings<R>(prefix: &str, f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = log::set_logger(&CaptureLog);
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let warnings = CAPTURED.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let ours = format!("WARN: {prefix}");
+    (r, warnings.into_iter().filter(|w| w.starts_with(&ours)).collect())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn markdown_head_read_failure_logs_no_path_and_falls_back() {
+    let path = std::env::temp_dir().join("wordcraft-secret-client-name/missing.md").to_string_lossy().into_owned();
+    let (text, logs) = captured_warnings("file.open:", || cmd::file::markdown_file_text(&path, &json!({})));
+    assert!(text.is_empty(), "falls back to no kept text");
+    assert_eq!(logs, ["WARN: file.open: cannot read the head of the Markdown file"]);
+    for l in &logs {
+        assert!(!l.contains("secret-client-name") && !l.contains("missing.md"), "{l}");
+    }
+}
+
+#[test]
+fn html_import_failure_logs_no_content_and_falls_back() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let (fragment, logs) = captured_warnings("paste:", || {
+        wordcraft_formats::with_shared_conversion_error_after(0, "html import failed for secret-clipboard-text", || {
+            cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>secret-clipboard-text</p>", "rtf": "{\\rtf1 from rtf}"}))
+        })
+    });
+    assert_eq!(fragment.map(|f| f.plain_text()), Some("from rtf".to_string()));
+    assert_eq!(logs, ["WARN: paste: html import failed"]);
+    for l in &logs {
+        assert!(!l.contains("secret-clipboard-text"), "{l}");
+    }
 }
 
 #[test]

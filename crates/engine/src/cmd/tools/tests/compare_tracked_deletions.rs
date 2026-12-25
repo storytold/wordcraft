@@ -241,6 +241,162 @@ fn combine_preserves_revised_pending_deletions_on_matched_paragraphs() {
 }
 
 #[test]
+fn combine_preserves_base_pending_deletions_on_matched_paragraphs() {
+    // 1. Whole-paragraph pending deletion in base on a matched paragraph.
+    let rev_whole = Document::from_text("North\nReview deletion\nSouth");
+    let mut base_whole = rev_whole.clone();
+    base_whole.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p1 = base_whole.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len = p1.len();
+    p1.format(0, len, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+
+    let (combined_whole, res_whole) = combine_docs(&base_whole, &rev_whole, "combine-base-matched-whole");
+    assert!(res_whole["changes"].as_u64().unwrap() >= 1, "carrying base deletion counts as a change: {res_whole}");
+    assert_all_revision_indices_valid(&combined_whole.doc);
+    assert_eq!(combined_whole.doc.body.len(), 3);
+    let out_p1 = combined_whole.doc.body[1].as_para().unwrap();
+    assert_eq!(out_p1.plain_text(), "Review deletion");
+    assert!(!out_p1.runs.is_empty());
+    for r in &out_p1.runs {
+        let del = r.props.del.expect("matched base deleted paragraph run must remain marked deleted under combine");
+        assert_eq!(combined_whole.doc.revisions[del as usize].kind, RevisionKind::Delete);
+        assert_eq!(combined_whole.doc.revisions[del as usize].author, "Prior Author");
+    }
+    let mark_del = out_p1.mark.del.expect("matched base deleted paragraph mark must remain marked deleted under combine");
+    assert_eq!(combined_whole.doc.revisions[mark_del as usize].kind, RevisionKind::Delete);
+    assert_eq!(combined_whole.doc.revisions[mark_del as usize].author, "Prior Author");
+    assert_eq!(accept_all_text(&combined_whole.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined_whole.doc, StoryRef::Body), "North\nReview deletion\nSouth");
+
+    // 2. Run-level pending deletion inside a matched paragraph in base.
+    let rev_run = Document::from_text("The draft audit timetable was agreed.");
+    let mut base_run = Document::from_text("The draft audit timetable was agreed.");
+    base_run.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p0 = base_run.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let d_start = p0.text.find("draft ").unwrap();
+    p0.format(d_start, d_start + "draft ".len(), &|c| c.del = Some(0)).unwrap();
+
+    let (combined_run, res_run) = combine_docs(&base_run, &rev_run, "combine-base-matched-run");
+    assert!(res_run["changes"].as_u64().unwrap() >= 1, "carrying base run deletion counts as a change: {res_run}");
+    assert_all_revision_indices_valid(&combined_run.doc);
+    let out_p0 = combined_run.doc.body[0].as_para().unwrap();
+    let draft_start = out_p0.text.find("draft ").unwrap();
+    let del_idx =
+        out_p0.props_of_char(draft_start).del.expect("pending deleted run in matched base paragraph must remain marked deleted under combine");
+    assert_eq!(combined_run.doc.revisions[del_idx as usize].kind, RevisionKind::Delete);
+    assert_eq!(combined_run.doc.revisions[del_idx as usize].author, "Prior Author");
+    assert!(out_p0.props_of_char(0).del.is_none(), "live prefix run must stay unmarked");
+    assert!(out_p0.props_of_char(draft_start + "draft ".len()).del.is_none(), "live suffix run must stay unmarked");
+    assert_eq!(accept_all_text(&combined_run.doc, StoryRef::Body), "The audit timetable was agreed.");
+    assert_eq!(reject_all_text(&combined_run.doc, StoryRef::Body), "The draft audit timetable was agreed.");
+
+    // 3. `word_diff` `Op::Same` token path when objects differ on a matched paragraph.
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let make_obj_doc = |png: Vec<u8>, with_base_del: bool| {
+        let mut d = Document::from_text("The draft audit ");
+        let k = d.add_media(png, "png");
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let end = p.len();
+        p.insert_object(
+            end,
+            InlineObject::Image {
+                media: k,
+                w: 24.0,
+                h: 24.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        if with_base_del {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+            let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            let s = p.text.find("draft ").unwrap();
+            p.format(s, s + "draft ".len(), &|c| c.del = Some(0)).unwrap();
+        }
+        d
+    };
+    let base_obj = make_obj_doc(solid_png([220, 20, 20, 255]), true);
+    let rev_obj = make_obj_doc(solid_png([20, 40, 220, 255]), false);
+    let (combined_obj, res_obj) = combine_docs(&base_obj, &rev_obj, "combine-base-matched-word-diff");
+    assert!(res_obj["changes"].as_u64().unwrap() >= 1);
+    assert_all_revision_indices_valid(&combined_obj.doc);
+    let out_obj_p = combined_obj.doc.body[0].as_para().unwrap();
+    let obj_draft_start = out_obj_p.text.find("draft ").unwrap();
+    let obj_del = out_obj_p.props_of_char(obj_draft_start).del.expect("word_diff Op::Same token must preserve base pending deletion under combine");
+    assert_eq!(combined_obj.doc.revisions[obj_del as usize].author, "Prior Author");
+    assert_eq!(accept_all_text(&combined_obj.doc, StoryRef::Body), "The audit ");
+    assert_eq!(reject_all_text(&combined_obj.doc, StoryRef::Body), "The draft audit ");
+}
+
+#[test]
+fn combine_preserves_base_pending_deletions_in_matched_table_cells() {
+    let build = |text: &str, del_word: Option<&str>| {
+        let mut d = Document::new();
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        if let Some(word) = del_word {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+            let s = p.text.find(word).unwrap();
+            p.format(s, s + word.len(), &|c| c.del = Some(0)).unwrap();
+        }
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.blocks = vec![para_block(p)];
+        let row = wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() };
+        let tbl = wordcraft_doc::table::Table { grid: vec![200.0], rows: vec![row], ..Default::default() };
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+    let base = build("The draft audit timetable", Some("draft "));
+    let rev = build("The draft audit timetable", None);
+
+    let (combined, res) = combine_docs(&base, &rev, "combine-base-table-cell-del");
+    assert!(res["changes"].as_u64().unwrap() >= 1, "carrying a base deletion inside a matched table counts as a change: {res}");
+    assert_all_revision_indices_valid(&combined.doc);
+    let cell_p = combined.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap();
+    let start = cell_p.text.find("draft ").unwrap();
+    let del = cell_p.props_of_char(start).del.expect("base pending deletion in a matched table cell must stay marked deleted under combine");
+    assert_eq!(combined.doc.revisions[del as usize].author, "Prior Author");
+    assert!(cell_p.props_of_char(0).del.is_none(), "live prefix must stay unmarked");
+    assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "The audit timetable\n");
+    assert_eq!(reject_all_text(&combined.doc, StoryRef::Body), "The draft audit timetable\n");
+}
+
+#[test]
+fn combine_preserves_base_pending_deletions_when_case_or_whitespace_ignored() {
+    for (opt, base_text, rev_text) in [("caseChanges", "The Draft audit", "The draft audit"), ("whiteSpace", "The  draft audit", "The draft audit")] {
+        let mut base = Document::from_text(base_text);
+        base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+        let p0 = base.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let s = p0.text.find("draft ").or_else(|| p0.text.find("Draft ")).unwrap();
+        p0.format(s, s + "draft ".len(), &|c| c.del = Some(0)).unwrap();
+        let rev = Document::from_text(rev_text);
+
+        let rev_path = save_temp_docx(&rev, opt);
+        let mut sess = Session::new(base.clone());
+        let res =
+            sess.run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new", opt: false})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+        assert!(res["changes"].as_u64().unwrap() >= 1, "{opt}: carrying the base deletion counts as a change: {res}");
+        assert_all_revision_indices_valid(&sess.doc);
+        let out_p = sess.doc.body[0].as_para().unwrap();
+        let start = out_p.text.find("draft ").unwrap();
+        let del = out_p.props_of_char(start).del.unwrap_or_else(|| panic!("{opt}: base run deletion must survive the matched paragraph"));
+        assert_eq!(sess.doc.revisions[del as usize].author, "Prior Author");
+        assert!(out_p.props_of_char(0).del.is_none(), "{opt}: live prefix must stay unmarked");
+        assert_eq!(accept_all_text(&sess.doc, StoryRef::Body), "The audit", "{opt}");
+        assert_eq!(reject_all_text(&sess.doc, StoryRef::Body), rev_text, "{opt}");
+    }
+}
+
+#[test]
 fn combine_preserves_revised_pending_deletions_on_inserted_blocks() {
     let base = Document::from_text("North\nSouth");
 
@@ -397,10 +553,13 @@ fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
     let (combined_field, _) = combine_docs(&orig_field, &rev_field.doc, "combine-rev-word-diff-field");
     assert_all_revision_indices_valid(&combined_field.doc);
     let fp = combined_field.doc.body[0].as_para().unwrap();
-    let pre_off = fp.text.find("predraft ").unwrap();
+    // The revised field stays one live object (#6268); the original's "predraft" text is the deletion.
+    let pre_off = fp.text.find("pre\u{FFFC} ").unwrap();
+    let field_off = pre_off + "pre".len();
     assert!(fp.props_of_char(pre_off).del.is_some(), "deleted prefix must stay deleted");
-    assert!(fp.props_of_char(pre_off + "pre".len()).del.is_none(), "live field result must not inherit prefix deletion");
-    assert!(fp.props_of_char(pre_off + "predraft".len()).del.is_none(), "live trailing space must not inherit prefix deletion");
+    assert!(matches!(fp.object_at(field_off), Some(InlineObject::Field { .. })), "the field stays a field");
+    assert!(fp.props_of_char(field_off).del.is_none(), "live field must not inherit prefix deletion");
+    assert!(fp.props_of_char(field_off + '\u{FFFC}'.len_utf8()).del.is_none(), "live trailing space must not inherit prefix deletion");
     assert_eq!(accept_all_text(&combined_field.doc, StoryRef::Body), "The draft audit.");
     assert_eq!(reject_all_text(&combined_field.doc, StoryRef::Body), "The predraft audit.");
 
@@ -449,10 +608,13 @@ fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
     let (combined_del_field, _) = combine_docs(&orig_field, &rev_del_field, "combine-rev-word-diff-del-field");
     assert_all_revision_indices_valid(&combined_del_field.doc);
     let dfp = combined_del_field.doc.body[0].as_para().unwrap();
-    let df_pre = dfp.text.find("predraft ").unwrap();
+    // The deleted field stays one object (#6268); the original's "predraft" text is deleted.
+    let df_pre = dfp.text.find("pre\u{FFFC} ").unwrap();
+    let df_field = df_pre + "pre".len();
     assert!(dfp.props_of_char(df_pre).del.is_none(), "live prefix before deleted field must stay live");
-    assert!(dfp.props_of_char(df_pre + "pre".len()).del.is_some(), "deleted field result must stay deleted");
-    assert!(dfp.props_of_char(df_pre + "predraft".len()).del.is_none(), "live trailing space after deleted field must stay live");
+    assert!(matches!(dfp.object_at(df_field), Some(InlineObject::Field { .. })), "the field stays a field");
+    assert!(dfp.props_of_char(df_field).del.is_some(), "deleted field must stay deleted");
+    assert!(dfp.props_of_char(df_field + '\u{FFFC}'.len_utf8()).del.is_none(), "live trailing space after deleted field must stay live");
     assert_eq!(accept_all_text(&combined_del_field.doc, StoryRef::Body), "The pre audit.");
     assert_eq!(reject_all_text(&combined_del_field.doc, StoryRef::Body), "The predraft audit.");
 }
@@ -1985,6 +2147,47 @@ fn compare_pruning_respects_text_box_chain_links() {
 }
 
 #[test]
+fn compare_deletion_prepass_keeps_surviving_mark_formatting() {
+    let mut doc = Document::new();
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior Author", "2026-10-15T09:31:00Z"));
+
+    let mut p1 = Paragraph::with_text("Title ", CharProps::default());
+    p1.mark = CharProps {
+        bold: Some(true),
+        size: Some(16.0),
+        del: Some(0),
+        fmt_change: wordcraft_doc::props::PropChange::boxed(1, CharProps { italic: Some(true), ..Default::default() }),
+        ..Default::default()
+    };
+
+    let mut p2 = Paragraph::with_text("Body", CharProps::default());
+    p2.mark = CharProps { size: Some(11.0), ..Default::default() };
+
+    doc.body = vec![para_block(p1), para_block(p2)];
+
+    let mut accepted = Session::new(doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let acc_p = accepted.doc.body[0].as_para().unwrap();
+    assert_eq!(acc_p.plain_text(), "Title Body");
+    assert_eq!(acc_p.mark.bold, None);
+    assert_eq!(acc_p.mark.size, Some(11.0));
+    assert!(acc_p.mark.fmt_change.is_none());
+
+    // Comparing the Accept-All-resolved copy against `doc` runs `accept_preexisting_deletions`
+    // on `doc` (the revised input): the merged paragraph must keep P2's surviving mark
+    // formatting and drop P1's deleted mark formatting + fmt_change, reporting 0 changes.
+    let (cmp, res) = compare_docs(&accepted.doc, &doc, "deleted-mark-fmt");
+    assert_eq!(res["changes"], 0, "pre-pass result must match Accept All with 0 changes: {res}");
+    assert_all_revision_indices_valid(&cmp.doc);
+    let out_p = cmp.doc.body[0].as_para().unwrap();
+    assert_eq!(out_p.plain_text(), "Title Body");
+    assert_eq!(out_p.mark.bold, None, "deleted mark bold must not survive");
+    assert_eq!(out_p.mark.size, Some(11.0), "surviving mark size must be kept");
+    assert!(out_p.mark.fmt_change.is_none(), "deleted mark fmt_change must not survive");
+}
+
+#[test]
 fn compare_deletion_prepass_matches_accept_all_for_sections_headers_footers_hyperlinks_and_fields() {
     let mut doc = Document::new();
     let del_rev = doc.revisions.len() as u32;
@@ -2615,6 +2818,186 @@ fn compare_diff_table_unchanged_cell_strips_foreign_formatting_and_preserves_bas
     let ch = c1_p.props_of_char(0).fmt_change.as_ref().expect("base cell 1 fmt_change preserved");
     assert_eq!(cmp2.doc.revisions[ch.rev as usize].author, "Prior Author");
     assert_eq!(ch.old.italic, None);
+}
+
+#[test]
+fn compare_diff_table_preserves_base_table_row_cell_and_equal_block_fmt_changes() {
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let red_png = solid_png([220, 20, 20, 255]);
+    let blue_png = solid_png([20, 40, 220, 255]);
+    let shade = wordcraft_doc::props::Rgb(0xDD, 0xEE, 0xFF);
+
+    let build_doc = |png: Vec<u8>, with_fmt_rev: bool, rev_author: &str| {
+        let mut d = Document::new();
+        let rev_id = if with_fmt_rev {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, rev_author, "2026-10-10T08:00:00Z"));
+            Some(0u32)
+        } else {
+            None
+        };
+        let k = d.add_media(png, "png");
+        let mut p0 = Paragraph::new();
+        p0.insert_object(
+            0,
+            InlineObject::Image {
+                media: k,
+                w: 32.0,
+                h: 32.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let mut c0 = wordcraft_doc::table::Cell::empty();
+        c0.blocks = vec![para_block(p0)];
+
+        let mut c1 = wordcraft_doc::table::Cell::empty();
+        c1.props.shading = Some(shade);
+        c1.props.fmt_change = rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::CellProps::default()));
+        c1.blocks = vec![para_block(Paragraph::with_text(
+            "keep",
+            CharProps {
+                bold: Some(true),
+                fmt_change: rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, CharProps::default())),
+                ..Default::default()
+            },
+        ))];
+
+        let mut row = wordcraft_doc::table::Row { cells: vec![c0, c1], ..Default::default() };
+        row.props.cant_split = true;
+        row.props.fmt_change = rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::RowProps::default()));
+        let ex = wordcraft_doc::props::TableProps {
+            align: Some(wordcraft_doc::props::Align::Right),
+            fmt_change: rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::TableProps::default())),
+            ..Default::default()
+        };
+        row.props.exceptions = Some(Box::new(ex));
+
+        let mut tbl = wordcraft_doc::table::Table { grid: vec![150.0, 150.0], rows: vec![row], ..Default::default() };
+        tbl.props.align = Some(wordcraft_doc::props::Align::Center);
+        tbl.props.fmt_change = rev_id.and_then(|r| wordcraft_doc::props::PropChange::boxed(r, wordcraft_doc::props::TableProps::default()));
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+
+    // Both cases enter `diff_table` (cell 0 image replaced):
+    // 1. Revised has no fmt_change; 2. Revised has identical fmt_change (so `ca.blocks == cb.blocks` hits the `else` branch).
+    let base = build_doc(red_png.clone(), true, "Prior Author");
+    for (label, rev) in
+        [("rev-plain", build_doc(blue_png.clone(), false, "Other")), ("rev-equal-blocks", build_doc(blue_png.clone(), true, "Foreign Author"))]
+    {
+        let (cmp, _) = compare_docs(&base, &rev, label);
+        assert_all_revision_indices_valid(&cmp.doc);
+
+        let t = cmp.doc.body[0].as_table().unwrap();
+        let t_ch = t.props.fmt_change.as_ref().unwrap_or_else(|| panic!("{label}: table fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[t_ch.rev as usize].author, "Prior Author", "{label}: table author");
+        let r_ch = t.rows[0].props.fmt_change.as_ref().unwrap_or_else(|| panic!("{label}: row fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[r_ch.rev as usize].author, "Prior Author", "{label}: row author");
+        let ex_ch = t.rows[0]
+            .props
+            .exceptions
+            .as_deref()
+            .and_then(|e| e.fmt_change.as_ref())
+            .unwrap_or_else(|| panic!("{label}: row exceptions fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[ex_ch.rev as usize].author, "Prior Author", "{label}: row exceptions author");
+        let c_ch = t.rows[0].cells[1].props.fmt_change.as_ref().unwrap_or_else(|| panic!("{label}: cell fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[c_ch.rev as usize].author, "Prior Author", "{label}: cell author");
+        let run_ch = t.rows[0].cells[1].blocks[0]
+            .as_para()
+            .unwrap()
+            .props_of_char(0)
+            .fmt_change
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: run fmt_change preserved"));
+        assert_eq!(cmp.doc.revisions[run_ch.rev as usize].author, "Prior Author", "{label}: run author");
+
+        let mut rej = Session::new(cmp.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        let rej_t = rej.doc.body[0].as_table().unwrap();
+        let p0 = rej_t.rows[0].cells[0].blocks[0].as_para().unwrap();
+        let InlineObject::Image { media, .. } = &p0.objects[0] else { panic!("expected image") };
+        assert_eq!(rej.doc.media.get(media).map(|b| &**b), Some(&red_png), "{label}: Reject All restores base image");
+        assert_eq!(rej_t.props.align, None, "{label}: Reject All reverts table align");
+        assert!(!rej_t.rows[0].props.cant_split, "{label}: Reject All reverts row cant_split");
+        assert_eq!(rej_t.rows[0].cells[1].props.shading, None, "{label}: Reject All reverts cell shading");
+        assert_eq!(rej_t.rows[0].cells[1].blocks[0].as_para().unwrap().props_of_char(0).bold, None, "{label}: Reject All reverts bold");
+    }
+}
+
+#[test]
+fn compare_matched_table_preserves_base_merge_and_num_changes() {
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let red_png = solid_png([220, 20, 20, 255]);
+    let blue_png = solid_png([20, 40, 220, 255]);
+
+    let make_doc = |png: Vec<u8>, with_changes: bool, author: &str| {
+        let mut d = Document::new();
+        let rev_id = if with_changes {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, author, "2026-10-10T08:00:00Z"));
+            Some(0u32)
+        } else {
+            None
+        };
+        let k = d.add_media(png, "png");
+        let mut p0 = Paragraph::new();
+        p0.insert_object(
+            0,
+            InlineObject::Image {
+                media: k,
+                w: 32.0,
+                h: 32.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let mut c0 = wordcraft_doc::table::Cell::empty();
+        c0.blocks = vec![para_block(p0)];
+
+        let mut p1 = Paragraph::with_text("item", CharProps::default());
+        p1.props.num_change = rev_id.map(|rev| Box::new(wordcraft_doc::props::NumChange { rev, original: "1.".into() }));
+        let mut c1 = wordcraft_doc::table::Cell::empty();
+        c1.props.merge_change = rev_id.map(|rev| wordcraft_doc::props::CellMergeChange {
+            rev,
+            v_merge: None,
+            v_merge_orig: Some(wordcraft_doc::props::MergeMark::Continue),
+        });
+        c1.blocks = vec![para_block(p1)];
+
+        let tbl = wordcraft_doc::table::Table {
+            grid: vec![150.0, 150.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![c0, c1], ..Default::default() }],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+
+    let base = make_doc(red_png.clone(), true, "Prior Author");
+    for (label, rev) in [("media-identical", make_doc(red_png, false, "Other")), ("media-different", make_doc(blue_png, false, "Other"))] {
+        let (cmp, _) = compare_docs(&base, &rev, label);
+        assert_all_revision_indices_valid(&cmp.doc);
+        let c1 = &cmp.doc.body[0].as_table().unwrap().rows[0].cells[1];
+        let mc = c1.props.merge_change.unwrap_or_else(|| panic!("{label}: cell merge_change preserved"));
+        assert_eq!(cmp.doc.revisions[mc.rev as usize].author, "Prior Author", "{label}: merge_change author");
+        let nc = c1.blocks[0].as_para().unwrap().props.num_change.as_deref().unwrap_or_else(|| panic!("{label}: para num_change preserved"));
+        assert_eq!(cmp.doc.revisions[nc.rev as usize].author, "Prior Author", "{label}: num_change author");
+    }
 }
 
 #[test]

@@ -242,8 +242,10 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
 /// Delete the selection (respecting track changes); returns the collapsed position. With a
 /// Drawing Canvas member picked (#2637) the selection is the whole canvas, which a command that
 /// replaces the selection (Insert › Table, Equation, Symbol, Field…) would take away: refused.
+/// A linked text box it removes leaves its chain (#11477); a cut, whose box may be pasted back
+/// linked, uses [`delete_selection_effect`].
 pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
-    delete_selection_effect(s).map(|e| e.at)
+    text::delete_text_selection_effect(s).map(|e| e.at)
 }
 
 /// A revision record for the current author.
@@ -523,7 +525,13 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
     let no_breaks = enter && controls::refuses_paragraph(s);
     for part in text.split(['\r', '\u{2029}']) {
         if !first && !no_breaks {
-            at = split_para_as(s, &at, enter)?;
+            let next = split_para_as(s, &at, enter)?;
+            // A pasted paragraph separator ends the link for the new text. Preserve the
+            // destination's other character formatting and the runs split from the old text.
+            if next.path != at.path && props.link.is_some() {
+                props = props.unlinked();
+            }
+            at = next;
             inserted = true;
         }
         first = false;
@@ -615,6 +623,11 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
     }
     let mark_revs = s.doc.para_at(at).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     let new = s.doc.split_paragraph(at)?;
+    // Pending formatting can have been set inside a hyperlink. An actual paragraph break
+    // ends that link for future typing, just as it does for the new paragraph's mark.
+    if let Some(pending) = s.pending.as_mut().filter(|p| p.link.is_some()) {
+        *pending = pending.unlinked();
+    }
     if at_end && let Some(st) = style.as_deref() {
         let next = s.doc.styles.get(st).and_then(|x| x.next.clone());
         if let Some(n) = next
