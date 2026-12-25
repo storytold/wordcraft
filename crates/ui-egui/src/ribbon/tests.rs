@@ -1199,8 +1199,9 @@ fn click_answering_paste(h: &mut Harness, name: &str) -> bool {
 }
 
 /// Home › Paste is a split button: the face is one button and the arrow another, named "Paste
-/// options". The face pastes the clipboard without opening the menu; the arrow opens the paste
-/// options, and opening them pastes nothing.
+/// options". The face pastes the clipboard directly without relying on `RequestPaste` (#8849,
+/// #10315) and without opening the menu; the arrow opens the paste options, and opening them
+/// pastes nothing.
 #[test]
 fn paste_button_face_and_arrow_are_separate_buttons() {
     use craft::platform::clipboard::{Clipboard, MemoryClipboard};
@@ -1219,7 +1220,7 @@ fn paste_button_face_and_arrow_are_separate_buttons() {
     h.state_mut().canvas.focus_page(&ctx);
     h.state_mut().run("caret.docEnd", json!({})).unwrap();
     crate::test_harness::frames(&mut h, 2);
-    assert!(click_answering_paste(&mut h, tl!("Paste")), "the face asks to paste");
+    assert!(!click_answering_paste(&mut h, tl!("Paste")), "the face pastes directly without RequestPaste");
     assert_eq!(body(&h), "Copy me pasted", "the face pastes the clipboard");
     assert!(h.query_by_label_contains("Keep Text Only").is_none(), "the face does not open the menu");
     assert!(!click_answering_paste(&mut h, &options), "the arrow does not ask to paste");
