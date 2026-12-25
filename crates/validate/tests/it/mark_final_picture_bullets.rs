@@ -1559,6 +1559,45 @@ fn n9_preceding_shadow_arm_namespaces_do_not_change_outcome() {
     }
 }
 
+/// Restored 12-prefix N9 shape from build head `6a005434a` (T:1399-1432): an empty second Choice
+/// requiring `w14 c0 .. c11` placed after an empty `w14` Choice before complementary `w14` siblings.
+#[test]
+fn n9_twelve_prefix_unreachable_choice_withholds_for_both_flag_values() {
+    use std::fmt::Write;
+    let (prefix, b0, b1, suffix) = s1_numbering_parts();
+    let mut ns_decls = String::new();
+    for i in 0..12 {
+        let _ = write!(ns_decls, r#" xmlns:c{i}="urn:example-cap-{i}""#);
+    }
+    let prefix_with_caps = prefix.replacen("mc:Ignorable=", &format!("{ns_decls} mc:Ignorable="), 1);
+    let shadow_block = concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"/>"#,
+        r#"<mc:Choice Requires="w14 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11"/>"#,
+        r#"<mc:Fallback/>"#,
+        r#"</mc:AlternateContent>"#,
+    );
+    let numbering = format!(
+        concat!(
+            r#"{prefix}{shadow}"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14">{b0}{b1}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback>{b0}{b1}</mc:Fallback></mc:AlternateContent>"#,
+            r#"{suffix}"#,
+        ),
+        prefix = prefix_with_caps,
+        shadow = shadow_block,
+        b0 = b0,
+        b1 = b1,
+        suffix = suffix,
+    );
+    for flag in [true, false] {
+        let mut doc = s1_fixture();
+        set_s1_flag(&mut doc, flag);
+        doc.set("word/numbering.xml", numbering.clone());
+        assert_clean_withheld(&validate_bytes(&doc.build()), "a possible <w:numPicBullet> under <mc:Choice> was not decided");
+    }
+}
+
 #[test]
 fn e2_whole_property_agreement_complementary_siblings_and_first_plus_other() {
     let bind_mc_w14 = |doc: &mut Doc| {
