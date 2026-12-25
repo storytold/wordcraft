@@ -6469,11 +6469,20 @@ struct CorePropsWalk {
     roots: usize,
     in_root: bool,
     foreign_root: bool,
+    alt_skipped_created: usize,
+    alt_skipped_modified: usize,
     active: Option<CoreTimestamp>,
     active_child_depth: usize,
 }
 
 impl CorePropsWalk {
+    fn record_alt_skipped(&mut self, kind: CoreTimestampKind) {
+        match kind {
+            CoreTimestampKind::Created => self.alt_skipped_created = self.alt_skipped_created.saturating_add(1),
+            CoreTimestampKind::Modified => self.alt_skipped_modified = self.alt_skipped_modified.saturating_add(1),
+        }
+    }
+
     fn on_start(&mut self, e: &BytesStart<'_>, res: &NamespaceResolver, guard: &mut ParseGuard, alt: &mut AltSuppress) -> Option<bool> {
         if self.depth == 0 {
             if self.roots >= 1 {
@@ -6495,6 +6504,10 @@ impl CorePropsWalk {
             AuxOpen::Skip => {
                 if self.depth == 1 {
                     self.foreign_root = true;
+                } else if self.in_root
+                    && let Some(kind) = skipped_alt_core_timestamp_kind(e, res)?
+                {
+                    self.record_alt_skipped(kind);
                 }
             }
             AuxOpen::Process(id, attrs) => {
@@ -6540,6 +6553,10 @@ impl CorePropsWalk {
             AuxOpen::Skip => {
                 if self.depth == 0 {
                     self.foreign_root = true;
+                } else if self.in_root
+                    && let Some(kind) = skipped_alt_core_timestamp_kind(e, res)?
+                {
+                    self.record_alt_skipped(kind);
                 }
             }
             AuxOpen::Process(id, attrs) => {
@@ -6588,6 +6605,8 @@ pub(crate) struct CorePropsLoss {
     pub(crate) ns_budget_exhausted: bool,
     pub(crate) doctype_unevaluated: bool,
     pub(crate) foreign_root: bool,
+    pub(crate) alt_skipped_created: usize,
+    pub(crate) alt_skipped_modified: usize,
 }
 
 /// Classification of a prolog `DOCTYPE` declaration in `core.xml`.
@@ -6615,6 +6634,8 @@ impl CorePropsParseState {
             ns_budget_exhausted: self.ns_budget_exhausted,
             doctype_unevaluated: self.doctype_unevaluated,
             foreign_root: self.walk.foreign_root,
+            alt_skipped_created: self.walk.alt_skipped_created,
+            alt_skipped_modified: self.walk.alt_skipped_modified,
         }
     }
 
@@ -6841,8 +6862,8 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         rules: "COREPROP-TIMESTAMP";
         collections: "parser.parse_coreprops_timestamps*1,type.Vec*4";
         scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
-        loss: "source unavailable or malformed; unexpected document element; XML event/depth/namespace budget; element count cap; per-value capture cap";
-        fallback: "retain completed prefix elements on budget loss; return per-value truncation and bounded overflow-shape facts so caller abstains/marks Incomplete on unresolved entities first, grades modified with a nested child as an observed nested-child error, grades truncated modified matching a measured overlong shape (G82 300 digits / G86 canonical UTC + 260 digits) as an observed overlong error, and abstains/marks Incomplete on any other truncated value";
+        loss: "source unavailable or malformed; unexpected document element; mc:AlternateContent-skipped timestamps; XML event/depth/namespace budget; element count cap; per-value capture cap";
+        fallback: "retain completed prefix elements on budget loss; record skipped timestamps under mc:AlternateContent; return per-value truncation and bounded overflow-shape facts so caller abstains/marks Incomplete on unresolved entities first, grades modified with a nested child as an observed nested-child error, grades truncated modified matching a measured overlong shape (G82 300 digits / G86 canonical UTC + 260 digits) as an observed overlong error, and abstains/marks Incomplete on any other truncated value";
         package_loss: "independent";
     }
 
@@ -6855,7 +6876,16 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
     let mut out: Vec<CoreTimestamp> = Vec::new();
     let mut capped = false;
     let mut state = CorePropsParseState {
-        walk: CorePropsWalk { depth: 0, roots: 0, in_root: false, foreign_root: false, active: None, active_child_depth: 0 },
+        walk: CorePropsWalk {
+            depth: 0,
+            roots: 0,
+            in_root: false,
+            foreign_root: false,
+            alt_skipped_created: 0,
+            alt_skipped_modified: 0,
+            active: None,
+            active_child_depth: 0,
+        },
         alt: AltSuppress::new(),
         at_start: true,
         doctype_seen: false,
@@ -6964,6 +6994,18 @@ fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: us
         Err(_) => return None,
     }
     Some(())
+}
+
+/// Identify a `dcterms:created` or `dcterms:modified` element skipped under `mc:AlternateContent`
+/// whose `xsi:type` resolves to `{NS_DCTERMS}W3CDTF`.
+/// Returns `None` if reading attributes fails (malformed XML).
+fn skipped_alt_core_timestamp_kind(e: &BytesStart<'_>, res: &NamespaceResolver) -> Option<Option<CoreTimestampKind>> {
+    let id = resolve_elem(res, e.name());
+    if id.ns != Some(NS_DCTERMS.as_bytes()) || !matches!(id.local.as_str(), "created" | "modified") {
+        return Some(None);
+    }
+    let attrs = attrs_of(e)?;
+    Some(core_timestamp_kind(&id, &attrs, res))
 }
 
 /// Match `dcterms:created` or `dcterms:modified` carrying `xsi:type` resolved to `{NS_DCTERMS}W3CDTF`.

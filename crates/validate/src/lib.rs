@@ -3589,8 +3589,8 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         rules: "COREPROP-TIMESTAMP";
         collections: "parser.parse_coreprops_timestamps*1";
         scope: "source-local bounded extraction from the relationship-selected core-properties part; raw text without trimming";
-        loss: "source unavailable or malformed; unexpected document element; XML event/depth/namespace budget; element count cap; per-value capture cap";
-        fallback: "retain findings produced from complete prefix values; abstain on unmeasured shapes; return false so checks_run never claims an incomplete, malformed, or skipped scan";
+        loss: "source unavailable or malformed; unexpected document element; mc:AlternateContent-skipped timestamps; XML event/depth/namespace budget; element count cap; per-value capture cap";
+        fallback: "retain findings produced from complete prefix values; record informational coverage notes for unprobed values outside the measured table; abstain and mark Incomplete on unmeasured structural shapes or timestamps skipped under mc:AlternateContent; return false so checks_run never claims an incomplete, malformed, or skipped scan";
         package_loss: "independent";
     }
 
@@ -3618,7 +3618,7 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
     } else {
         None
     };
-    let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, acc);
+    let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, loss, acc);
     if loss.foreign_root {
         acc.note(format!("{part} does not have a {{{}}}coreProperties root element; COREPROP-TIMESTAMP was not checked", scan::NS_CORE_PROPS));
         acc.set_incomplete();
@@ -3644,6 +3644,7 @@ enum CoreTimestampAbstain {
     UnresolvedEntity,
     CaptureBudget,
     NestedChild,
+    AlternateContent,
 }
 
 impl CoreTimestampAbstain {
@@ -3652,29 +3653,37 @@ impl CoreTimestampAbstain {
             Self::UnresolvedEntity => "contains an unresolved entity reference",
             Self::CaptureBudget => "exceeds the capture budget",
             Self::NestedChild => "contains a nested child element",
+            Self::AlternateContent => "appears inside mc:AlternateContent",
         }
     }
 }
 
 /// Bounded per-`(kind, reason)` abstention counts in first-seen document order.
-/// At most 2 × 3 = 6 distinct `(CoreTimestampKind, CoreTimestampAbstain)` keys exist,
+/// At most 2 × 4 = 8 distinct `(CoreTimestampKind, CoreTimestampAbstain)` keys exist,
 /// so every abstaining timestamp value is named without exhausting `acc.limits.notes`.
 #[derive(Default)]
 struct CoreTimestampAbstains {
-    buckets: [Option<(scan::CoreTimestampKind, CoreTimestampAbstain, usize)>; 6],
+    buckets: [Option<(scan::CoreTimestampKind, CoreTimestampAbstain, usize)>; 8],
     len: usize,
 }
 
 impl CoreTimestampAbstains {
     fn record(&mut self, kind: scan::CoreTimestampKind, reason: CoreTimestampAbstain) {
+        self.record_count(kind, reason, 1);
+    }
+
+    fn record_count(&mut self, kind: scan::CoreTimestampKind, reason: CoreTimestampAbstain, count: usize) {
+        if count == 0 {
+            return;
+        }
         for slot in self.buckets.iter_mut().take(self.len).flatten() {
             if slot.0 == kind && slot.1 == reason {
-                slot.2 = slot.2.saturating_add(1);
+                slot.2 = slot.2.saturating_add(count);
                 return;
             }
         }
         if let Some(slot) = self.buckets.get_mut(self.len) {
-            *slot = Some((kind, reason, 1));
+            *slot = Some((kind, reason, count));
             self.len += 1;
         }
     }
@@ -3687,7 +3696,7 @@ impl CoreTimestampAbstains {
         if self.is_empty() {
             return;
         }
-        let mut notes: [String; 6] = std::array::from_fn(|_| String::new());
+        let mut notes: [String; 8] = std::array::from_fn(|_| String::new());
         let mut summary = String::new();
         summary.push_str(part);
         summary.push_str(" contains ");
@@ -3721,6 +3730,39 @@ impl CoreTimestampAbstains {
             summary.push_str("; those values were not checked for COREPROP-TIMESTAMP");
         }
         acc.note_coreprop_abstains(&mut notes[..emitted], summary);
+    }
+}
+
+/// Bounded per-carrier count of complete `dcterms:W3CDTF` timestamp values that fell outside the
+/// measured `COREPROP-TIMESTAMP` table. Emits at most one informational coverage note per part
+/// (without marking the run `Incomplete`) so unprobed values are disclosed rather than silent.
+#[derive(Default)]
+struct CoreTimestampUnprobed {
+    created: usize,
+    modified: usize,
+}
+
+impl CoreTimestampUnprobed {
+    fn record(&mut self, kind: scan::CoreTimestampKind) {
+        match kind {
+            scan::CoreTimestampKind::Created => self.created = self.created.saturating_add(1),
+            scan::CoreTimestampKind::Modified => self.modified = self.modified.saturating_add(1),
+        }
+    }
+
+    fn emit(&self, part: &str, acc: &mut Acc) {
+        let clause = |kind: scan::CoreTimestampKind, count: usize| {
+            let elem = kind.elem_name();
+            if count == 1 { format!("a {elem} value") } else { format!("{count} {elem} values") }
+        };
+        let (subject, plural) = match (self.created, self.modified) {
+            (0, 0) => return,
+            (c, 0) => (clause(scan::CoreTimestampKind::Created, c), c > 1),
+            (0, m) => (clause(scan::CoreTimestampKind::Modified, m), m > 1),
+            (c, m) => (format!("{} and {}", clause(scan::CoreTimestampKind::Created, c), clause(scan::CoreTimestampKind::Modified, m)), true),
+        };
+        let target = if plural { "those values" } else { "that value" };
+        acc.note(format!("{part} contains {subject} outside the measured COREPROP-TIMESTAMP table; no finding was emitted for {target}"));
     }
 }
 
@@ -3761,17 +3803,18 @@ fn classify_coreprop_structure(ts: &scan::CoreTimestamp) -> Option<CoreTimestamp
     }
 }
 
-fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], acc: &mut Acc) -> bool {
+fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], loss: scan::CorePropsLoss, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "COREPROP-TIMESTAMP";
         collections: "-";
         scope: "per-element grading against each carrier's literal measured table";
-        loss: "per-rule finding cap; per-value capture cap; unresolvable entity or nested child";
-        fallback: "abstain and mark Incomplete on unresolved entity references before structural grading; emit Observed Error for measured refusal cells including modified nested-child and G82/G86 overlong shapes, stopping finding construction after the first per-rule overflow while continuing to detect independent coverage loss; abstain and mark Incomplete on any other truncated value or created nested child without claiming completion";
+        loss: "per-rule finding cap; per-value capture cap; unresolvable entity, nested child, or mc:AlternateContent skip";
+        fallback: "abstain and mark Incomplete on unresolved entity references before structural grading; emit Observed Error for measured refusal cells including modified nested-child and G82/G86 overlong shapes, stopping finding construction after the first per-rule overflow while continuing to detect independent coverage loss and unprobed values; emit a bounded informational coverage note for unprobed values outside the measured table; abstain and mark Incomplete on any other truncated value, created nested child, or timestamp skipped inside mc:AlternateContent without claiming completion";
         package_loss: "independent";
     }
 
     let mut abstains = CoreTimestampAbstains::default();
+    let mut unprobed = CoreTimestampUnprobed::default();
     let max_emits = acc.limits.findings_per_rule.saturating_add(1);
     let mut emit_attempts = 0usize;
     for ts in timestamps {
@@ -3797,23 +3840,32 @@ fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], ac
             }
             continue;
         }
-        if emit_attempts < max_emits
-            && let coreprops_timestamp::TimestampOutcome::Refuse(reason) = coreprops_timestamp::classify_timestamp(ts.kind, &ts.value)
-        {
-            emit_attempts += 1;
-            let message = format!(
-                "coreprops/{}/{}: {} value {:?} in {} ({})",
-                ts.kind.path_segment(),
-                reason.as_path_segment(),
-                ts.kind.elem_name(),
-                ts.value,
-                part,
-                reason.summary(),
-            );
-            acc.add(&COREPROP_TIMESTAMP, Some(part.to_string()), message);
+        match coreprops_timestamp::classify_timestamp(ts.kind, &ts.value) {
+            coreprops_timestamp::TimestampOutcome::Open => {}
+            coreprops_timestamp::TimestampOutcome::Refuse(reason) => {
+                if emit_attempts < max_emits {
+                    emit_attempts += 1;
+                    let message = format!(
+                        "coreprops/{}/{}: {} value {:?} in {} ({})",
+                        ts.kind.path_segment(),
+                        reason.as_path_segment(),
+                        ts.kind.elem_name(),
+                        ts.value,
+                        part,
+                        reason.summary(),
+                    );
+                    acc.add(&COREPROP_TIMESTAMP, Some(part.to_string()), message);
+                }
+            }
+            coreprops_timestamp::TimestampOutcome::Unprobed => {
+                unprobed.record(ts.kind);
+            }
         }
     }
+    abstains.record_count(scan::CoreTimestampKind::Created, CoreTimestampAbstain::AlternateContent, loss.alt_skipped_created);
+    abstains.record_count(scan::CoreTimestampKind::Modified, CoreTimestampAbstain::AlternateContent, loss.alt_skipped_modified);
     abstains.emit(part, acc);
+    unprobed.emit(part, acc);
     !abstains.is_empty()
 }
 

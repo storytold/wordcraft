@@ -750,6 +750,12 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         let report = validate(&doc_with_core_xml(&core_xml_with_modified(val)));
         assert_eq!(report.verdict, Verdict::Pass, "unmeasured modified {val:?}: {report:?}");
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "unmeasured modified {val:?}: {:?}", report.findings);
+        assert_eq!(
+            report.coverage_notes,
+            vec!["docProps/core.xml contains a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value".to_string()],
+            "unmeasured modified {val:?}: {:?}",
+            report.coverage_notes
+        );
     }
 
     let unmeasured_created = [
@@ -776,6 +782,12 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         let report = validate(&doc_with_core_xml(&core_xml_with_created(val)));
         assert_eq!(report.verdict, Verdict::Pass, "unmeasured created {val:?}: {report:?}");
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "unmeasured created {val:?}: {:?}", report.findings);
+        assert_eq!(
+            report.coverage_notes,
+            vec!["docProps/core.xml contains a dcterms:created value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value".to_string()],
+            "unmeasured created {val:?}: {:?}",
+            report.coverage_notes
+        );
     }
 }
 
@@ -1969,12 +1981,27 @@ fn coreprop_timestamp_single_abstain_controls_remain_named() {
         rep_d.coverage_notes
     );
 
-    // Negative control: ordinary unmeasured value passes cleanly with no coverage notes.
+    // Negative controls: measured-open timestamps pass cleanly with no coverage notes, whereas an
+    // ordinary unprobed value passes with an informational unprobed note (and no structural abstain).
+    let open_rep = validate(&doc_with_core_xml(&core_xml_with_elements(None, &format!("{clean_created}{clean_modified}"))));
+    assert_eq!(open_rep.verdict, Verdict::Pass, "measured open control: {open_rep:?}");
+    assert!(open_rep.findings.is_empty(), "{:?}", open_rep.findings);
+    assert!(open_rep.coverage_notes.is_empty(), "{:?}", open_rep.coverage_notes);
+    assert!(open_rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{open_rep:?}");
+
     let neg_body = format!(r#"{clean_created}<dcterms:modified xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:modified>"#);
     let rep_neg = validate(&doc_with_core_xml(&core_xml_with_elements(None, &neg_body)));
     assert_eq!(rep_neg.verdict, Verdict::Pass, "ordinary unmeasured control: {rep_neg:?}");
     assert!(rep_neg.findings.is_empty(), "{:?}", rep_neg.findings);
-    assert!(rep_neg.coverage_notes.is_empty(), "{:?}", rep_neg.coverage_notes);
+    assert_eq!(
+        rep_neg.coverage_notes,
+        vec![
+            "docProps/core.xml contains a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
+                .to_string()
+        ],
+        "{:?}",
+        rep_neg.coverage_notes
+    );
     assert!(rep_neg.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_neg:?}");
 }
 
@@ -2627,7 +2654,14 @@ fn coreprop_timestamp_crlf_straddling_capture_cap_follows_normalized_stream() {
             let report = validate(&doc_with_core_xml(&build(payload)));
             assert_eq!(report.verdict, Verdict::Pass, "{label} {kind} 255+'\\r\\n' must not truncate: {report:?}");
             assert!(report.findings.is_empty(), "{label} {kind}: {:?}", report.findings);
-            assert!(report.coverage_notes.is_empty(), "{label} {kind}: {:?}", report.coverage_notes);
+            assert_eq!(
+                report.coverage_notes,
+                vec![format!(
+                    "docProps/core.xml contains a {elem} value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
+                )],
+                "{label} {kind}: {:?}",
+                report.coverage_notes
+            );
             assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} {kind}");
         }
 
@@ -2909,4 +2943,194 @@ fn coreprop_double_bom_with_doctype_matches_plain_and_single_bom() {
     let bom3 = make_report([UTF8_BOM, UTF8_BOM, UTF8_BOM, bare_clean_decl.as_bytes()].concat());
     assert!(has(&bom3, "XML-MALFORMED"), "bom3 should be rejected by check_xml: {bom3:?}");
     assert!(!bom3.checks_run.contains(&"COREPROP-TIMESTAMP"), "bom3: {bom3:?}");
+}
+
+#[test]
+fn coreprop_timestamp_unprobed_values_emit_bounded_coverage_note() {
+    let unprobed_created = r#"<dcterms:created xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:created>"#;
+    let unprobed_modified = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:modified>"#;
+
+    // Both carriers together emit one combined, sibling-order-independent note naming both carriers.
+    let fwd = validate(&doc_with_core_xml(&core_xml_with_elements(None, &format!("{unprobed_created}{unprobed_modified}"))));
+    let rev = validate(&doc_with_core_xml(&core_xml_with_elements(None, &format!("{unprobed_modified}{unprobed_created}"))));
+    let expected_both = "docProps/core.xml contains a dcterms:created value and a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for those values";
+    for (label, rep) in [("created then modified", &fwd), ("modified then created", &rev)] {
+        assert_eq!(rep.verdict, Verdict::Pass, "{label}: {rep:?}");
+        assert!(rep.findings.is_empty(), "{label}: {:?}", rep.findings);
+        assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {rep:?}");
+        assert_eq!(rep.coverage_notes, vec![expected_both.to_string()], "{label}: {:?}", rep.coverage_notes);
+    }
+
+    // Custom core-properties target path is named in the unprobed note.
+    let custom = validate(&doc_with_core_xml_at("custom/meta.xml", &core_xml_with_elements(None, unprobed_modified)));
+    assert_eq!(custom.verdict, Verdict::Pass, "custom part: {custom:?}");
+    assert!(custom.checks_run.contains(&"COREPROP-TIMESTAMP"), "custom part: {custom:?}");
+    assert_eq!(
+        custom.coverage_notes,
+        vec![
+            "custom/meta.xml contains a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
+                .to_string()
+        ]
+    );
+
+    // 15,000 repeated unprobed elements collapse into one counted note without exhausting note budget.
+    let flood = validate(&doc_with_core_xml(&core_xml_with_elements(None, &unprobed_modified.repeat(15_000))));
+    assert_eq!(flood.verdict, Verdict::Pass, "15000 unprobed: {flood:?}");
+    assert!(flood.findings.is_empty(), "{:?}", flood.findings);
+    assert!(flood.checks_run.contains(&"COREPROP-TIMESTAMP"), "{flood:?}");
+    assert_eq!(
+        flood.coverage_notes,
+        vec![
+            "docProps/core.xml contains 15000 dcterms:modified values outside the measured COREPROP-TIMESTAMP table; no finding was emitted for those values"
+                .to_string()
+        ]
+    );
+
+    // Unprobed values appearing after the 5,000-finding cap are still recorded alongside overflow.
+    let overflow_plus_unprobed =
+        format!("{}{unprobed_modified}", r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#.repeat(5_003));
+    let over = validate(&doc_with_core_xml(&core_xml_with_elements(None, &overflow_plus_unprobed)));
+    assert_eq!(over.verdict, Verdict::Fail, "{over:?}");
+    assert_eq!(over.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 5_000);
+    assert!(over.coverage_notes.iter().any(|n| n.contains("more than 5000 COREPROP-TIMESTAMP findings")), "{:?}", over.coverage_notes);
+    assert!(
+        over.coverage_notes.iter().any(|n| {
+            n == "docProps/core.xml contains a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
+        }),
+        "{:?}",
+        over.coverage_notes
+    );
+}
+
+#[test]
+fn coreprop_timestamp_alternate_content_skipped_timestamps_are_recorded() {
+    let wrap_mc = |inner: &str| {
+        format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                "{inner}",
+                r#"</cp:coreProperties>"#,
+            ),
+            inner = inner,
+        )
+    };
+
+    // Timestamps wrapped under mc:AlternateContent (depth > 2) must not be silently skipped while
+    // claiming COREPROP-TIMESTAMP completed.
+    let alt_modified_both_branches = wrap_mc(concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></mc:Choice>"#,
+        r#"<mc:Fallback><dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    ));
+    let rep_mod = validate(&doc_with_core_xml(&alt_modified_both_branches));
+    assert_eq!(rep_mod.verdict, Verdict::Incomplete, "mc:AlternateContent modified: {rep_mod:?}");
+    assert!(!has(&rep_mod, "COREPROP-TIMESTAMP"), "{:?}", rep_mod.findings);
+    assert!(!rep_mod.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_mod:?}");
+    assert_abstain_note_count(
+        "mc:AlternateContent 2x modified",
+        &rep_mod,
+        "docProps/core.xml",
+        2,
+        "dcterms:modified",
+        "appears inside mc:AlternateContent",
+    );
+
+    // Self-closing timestamp inside mc:AlternateContent is also recorded (on_empty path).
+    let alt_created_empty = wrap_mc(concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Fallback><dcterms:created xsi:type="dcterms:W3CDTF"/></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    ));
+    let rep_cre = validate(&doc_with_core_xml(&alt_created_empty));
+    assert_eq!(rep_cre.verdict, Verdict::Incomplete, "mc:AlternateContent empty created: {rep_cre:?}");
+    assert!(!has(&rep_cre, "COREPROP-TIMESTAMP"), "{:?}", rep_cre.findings);
+    assert!(!rep_cre.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_cre:?}");
+    assert_abstain_note("mc:AlternateContent empty created", &rep_cre, "docProps/core.xml", "dcterms:created", "appears inside mc:AlternateContent");
+
+    // Direct refused sibling plus mc:AlternateContent skipped created/modified retains the Fail
+    // finding while recording both skipped timestamps and withholding check completion.
+    let mixed = wrap_mc(concat!(
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created></mc:Choice>"#,
+        r#"<mc:Fallback><dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+    ));
+    let rep_mixed = validate(&doc_with_core_xml(&mixed));
+    assert_eq!(rep_mixed.verdict, Verdict::Fail, "mixed direct + mc:AlternateContent: {rep_mixed:?}");
+    let f = assert_finding(&rep_mixed, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
+    assert!(!rep_mixed.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_mixed:?}");
+    assert_abstain_note("mixed created", &rep_mixed, "docProps/core.xml", "dcterms:created", "appears inside mc:AlternateContent");
+    assert_abstain_note("mixed modified", &rep_mixed, "docProps/core.xml", "dcterms:modified", "appears inside mc:AlternateContent");
+
+    // Out-of-scope untyped dcterms:modified inside mc:AlternateContent stays ignored for COREPROP-TIMESTAMP.
+    let untyped_in_alt = wrap_mc(concat!(
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice Requires="w14"><dcterms:modified>garbage</dcterms:modified></mc:Choice>"#,
+        r#"</mc:AlternateContent>"#,
+    ));
+    let rep_untyped = validate(&doc_with_core_xml(&untyped_in_alt));
+    assert_eq!(rep_untyped.verdict, Verdict::Pass, "untyped in mc:AlternateContent: {rep_untyped:?}");
+    assert!(rep_untyped.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_untyped:?}");
+    assert!(
+        !rep_untyped.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP")),
+        "untyped in mc:AlternateContent should not emit COREPROP-TIMESTAMP note: {:?}",
+        rep_untyped.coverage_notes
+    );
+
+    // Character-reference xsi:type and custom prefixes inside nested mc:AlternateContent are recorded.
+    let charref_nested_alt = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<p:coreProperties xmlns:p="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:x="http://www.w3.org/2001/XMLSchema-instance" "#,
+        r#"xmlns:m="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+        r#"<m:AlternateContent><m:Choice Requires="w14"><m:AlternateContent><m:Fallback>"#,
+        r#"<modified xmlns="http://purl.org/dc/terms/" x:type="&#x57;3CDTF">garbage</modified>"#,
+        r#"</m:Fallback></m:AlternateContent></m:Choice></m:AlternateContent>"#,
+        r#"</p:coreProperties>"#,
+    );
+    let rep_nested = validate(&doc_with_core_xml(charref_nested_alt));
+    assert_eq!(rep_nested.verdict, Verdict::Incomplete, "nested charref mc:AlternateContent: {rep_nested:?}");
+    assert!(!has(&rep_nested, "COREPROP-TIMESTAMP"), "{:?}", rep_nested.findings);
+    assert!(!rep_nested.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_nested:?}");
+    assert_abstain_note(
+        "nested charref in mc:AlternateContent",
+        &rep_nested,
+        "docProps/core.xml",
+        "dcterms:modified",
+        "appears inside mc:AlternateContent",
+    );
+
+    // Combined direct unprobed created + mc:AlternateContent skipped modified records both notes
+    // while marking Incomplete and withholding COREPROP-TIMESTAMP from checks_run.
+    let unprobed_plus_alt = wrap_mc(concat!(
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:created>"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="w14"><dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified></mc:Choice></mc:AlternateContent>"#,
+    ));
+    let rep_combo = validate(&doc_with_core_xml(&unprobed_plus_alt));
+    assert_eq!(rep_combo.verdict, Verdict::Incomplete, "unprobed + alt: {rep_combo:?}");
+    assert!(!rep_combo.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_combo:?}");
+    assert_abstain_note("combo alt modified", &rep_combo, "docProps/core.xml", "dcterms:modified", "appears inside mc:AlternateContent");
+    assert!(
+        rep_combo.coverage_notes.iter().any(|n| {
+            n == "docProps/core.xml contains a dcterms:created value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
+        }),
+        "combo unprobed created: {:?}",
+        rep_combo.coverage_notes
+    );
+
+    // Under note-budget pressure (9,999 early notes), mc:AlternateContent skipped timestamp
+    // survives by folding into the exhaustion marker via CorepropAbstainNotes.
+    let plain_body = r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+    let pressured = validate_bytes(&build_early_encoding_zip(9_999, &alt_created_empty, plain_body));
+    assert_eq!(pressured.verdict, Verdict::Incomplete, "pressured mc:AlternateContent");
+    assert!(!pressured.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(pressured.coverage_notes.len(), 10_000);
+    assert_abstain_note("pressured mc:AlternateContent", &pressured, "docProps/core.xml", "dcterms:created", "appears inside mc:AlternateContent");
 }
