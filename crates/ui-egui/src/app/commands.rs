@@ -1421,7 +1421,7 @@ impl WordApp {
                 let ext = pending.unwrap_or_else(|| "pdf".into());
                 (self.export_request(&ext), file_dialogs::AfterPick::Export { ext })
             }
-            _ => (PickRequest::open("document"), file_dialogs::AfterPick::OpenDocument { document }),
+            _ => (PickRequest::open_many("document"), file_dialogs::AfterPick::OpenDocument { document }),
         };
         let request = request.fallback(true);
         let inside_roots = |dir: &std::path::PathBuf| wordcraft_engine::file_access::check_read(&dir.to_string_lossy()).is_ok();

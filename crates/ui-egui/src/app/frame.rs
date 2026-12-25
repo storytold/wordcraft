@@ -30,6 +30,11 @@ impl WordApp {
         self.post_status(s.into(), STATUS_MS, Tone::Neutral);
     }
 
+    /// A status message about something that went wrong, shown as [`Self::report_open_failure`]'s is.
+    pub(crate) fn status_bad(&mut self, s: impl Into<String>) {
+        self.post_status(s.into(), STATUS_MS, Tone::Bad);
+    }
+
     /// A status message that stays [`STATUS_LONG_MS`] instead of the usual six seconds.
     pub fn status_long(&mut self, s: impl Into<String>) {
         self.post_status(s.into(), STATUS_LONG_MS, Tone::Neutral);

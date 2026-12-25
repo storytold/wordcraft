@@ -22,6 +22,11 @@ use crate::WordApp;
 /// Most font files one Add Font pick tries; the rest of a bigger selection is skipped.
 const MAX_FONTS_PER_PICK: usize = 2000;
 
+/// Most documents one File › Open pick opens; the rest of a bigger selection is skipped and the
+/// status line says so. Each opens as a document of its own, so a whole folder selected by
+/// mistake must not bury the desktop in windows.
+const MAX_DOCUMENTS_PER_PICK: usize = 50;
+
 /// Picture suffixes shared by native/web choosers, drop dispatch and copied-file paste.
 pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "wmf", "emf"];
 const DOCUMENTS: &[&str] =
@@ -57,7 +62,7 @@ fn with_open_filters(mut request: PickRequest, purpose: &str) -> PickRequest {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_default_folder(req: PickRequest, saved: Option<&str>, has_path: bool) -> PickRequest {
     let applies = match (req.kind, req.purpose.as_str()) {
-        (PickKind::Open, "document") => true,
+        (PickKind::Open | PickKind::OpenMany, "document") => true,
         (PickKind::Save, "document" | "export") => !has_path,
         _ => false,
     };
@@ -357,17 +362,20 @@ impl WordApp {
         }))
     }
 
-    /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font
-    /// takes more than one; the others use the first.
+    /// Do what the dialog was for with the picked paths (none: the user cancelled). Add Font and
+    /// File › Open take more than one; the others use the first.
     fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>) -> Result<Value, String> {
         match after {
             AfterPick::Font if !picked.is_empty() => self.add_fonts(picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect()),
+            AfterPick::OpenDocument { document } if picked.len() > 1 => {
+                self.open_documents(document, picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect())
+            }
             after => self.finish_pick(after, picked.into_iter().next()),
         }
     }
 
     /// Do what the dialog was for with files the host handed over as bytes (the browser's picker
-    /// reads them: a name and the data, no path). Only Add Font takes more than one.
+    /// reads them: a name and the data, no path). Add Font and File › Open take more than one.
     fn finish_contents(&mut self, after: AfterPick, mut files: Vec<(String, Vec<u8>)>) -> Result<Value, String> {
         use wordcraft_engine::cmd::insert::base64_encode;
         if files.is_empty() {
@@ -377,6 +385,10 @@ impl WordApp {
             AfterPick::Font => {
                 let fonts = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"name": name, "data": base64_encode(&bytes)}))).collect();
                 self.add_fonts(fonts)
+            }
+            AfterPick::OpenDocument { document } if files.len() > 1 => {
+                let documents = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"path": name, "data": base64_encode(&bytes)}))).collect();
+                self.open_documents(document, documents)
             }
             after => {
                 let (name, bytes) = files.swap_remove(0);
@@ -393,6 +405,65 @@ impl WordApp {
                 }
             }
         }
+    }
+
+    /// Open each of several files picked in File › Open as a document of its own (#2158), in the
+    /// order the dialog gave them and going on past the ones that fail. Each is its display name
+    /// and the `file.open` params that read it, so every file follows the rule one picked file
+    /// does: the first replaces an untouched blank document in the window that asked, and the
+    /// others open beside it (a file that is already open comes forward instead). One status line
+    /// says which files didn't open; an error when none did.
+    fn open_documents(&mut self, document: u64, mut files: Vec<(String, Value)>) -> Result<Value, String> {
+        let skipped = files.len().saturating_sub(MAX_DOCUMENTS_PER_PICK);
+        files.truncate(MAX_DOCUMENTS_PER_PICK);
+        // The answer arrives while any window draws: start from the document that asked.
+        if document != self.session.document_id() && self.session.is_open(document) {
+            self.show_document(document)?;
+        }
+        let total = files.len();
+        let (mut opened, mut failed) = (0usize, Vec::new());
+        for (path, params) in files {
+            match self.run("file.open", params) {
+                // A protected file asks for its password in a prompt of its own and opens from there.
+                Ok(result) if result.get("pending").is_some() => {}
+                Ok(_) => opened += 1,
+                Err(e) => failed.push((path, e)),
+            }
+        }
+        // Backstage hides the status bar and the documents: leave it, as one opened file does.
+        self.ui.backstage = false;
+        let file_name = |path: &str| std::path::Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
+        let names: Vec<String> = failed.iter().map(|(path, _)| file_name(path)).collect();
+        let mut msg = None;
+        if let [(path, error)] = failed.as_slice() {
+            // One failure keeps its cause; an open after it must not hide it.
+            msg = Some(self.report_open_failure(path, error));
+        } else if !failed.is_empty() {
+            let (n, count) = (opened.to_string(), total.to_string());
+            let mut shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            if names.len() > 3 {
+                let more = (names.len() - 3).to_string();
+                shown = crate::i18n::fmt(tl!("{names} and {n} more"), &[("names", &shown), ("n", &more)]);
+            }
+            msg = Some(crate::i18n::fmt(
+                tl!("Opened {n} of {count} files; couldn't open: {names}"),
+                &[("n", &n), ("count", &count), ("names", &shown)],
+            ));
+        }
+        if skipped > 0 {
+            let (n, max) = (skipped.to_string(), MAX_DOCUMENTS_PER_PICK.to_string());
+            let said = msg.unwrap_or_else(|| crate::i18n::fmt(tl!("Opened {n} files"), &[("n", &opened.to_string())]));
+            msg = Some(crate::i18n::fmt(tl!("{added}; {n} skipped (limit {max})"), &[("added", &said), ("n", &n), ("max", &max)]));
+        }
+        if let Some(msg) = &msg
+            && (failed.len() != 1 || skipped > 0)
+        {
+            self.status_bad(msg.clone());
+        }
+        if failed.len() == total {
+            return Err(msg.unwrap_or_default());
+        }
+        Ok(json!({"opened": opened, "failed": names, "skipped": skipped}))
     }
 
     /// Add each picked font file, going on past the ones that fail, and say how it went in one
@@ -846,8 +917,9 @@ impl WordApp {
         let _ = self.ask_file(req, AfterPick::PrintPdf { settings });
     }
 
+    /// File › Open: pick one or more documents; each opens as a document of its own (#2158).
     pub(crate) fn open_dialog(&mut self) {
-        let req = with_open_filters(PickRequest::open("document"), "document");
+        let req = with_open_filters(PickRequest::open_many("document"), "document");
         let _ = self.ask_file(req, AfterPick::OpenDocument { document: self.session.document_id() });
     }
 
