@@ -183,7 +183,7 @@ lexical_id!(RelId);
 lexical_id!(StyleId);
 
 /// A role is either established or explicitly conflicting; relationship order never chooses it.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PartRole {
     #[default]
     Unknown,

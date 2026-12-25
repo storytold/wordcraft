@@ -22,7 +22,7 @@
 //! slice, deferred entries hold only a `(start, end)` byte offset pair with no extra payload copy.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -60,6 +60,13 @@ pub(crate) struct BlobId {
     crc32: u32,
 }
 
+impl std::hash::Hash for BlobId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+        self.crc32.hash(state);
+    }
+}
+
 impl BlobId {
     /// Identify `raw` (the entry's compressed data exactly as the decompressor reads it).
     pub(crate) fn of(raw: &[u8], method: zip::CompressionMethod, crc32: u32) -> BlobId {
@@ -72,7 +79,7 @@ impl BlobId {
 }
 
 /// Everything besides the bytes that a part's scan depends on, compared exactly.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FragKey {
     role: PartRole,
     depth: usize,
@@ -453,23 +460,16 @@ fn hashmap_next_table_bytes<K, V>(len: usize, cap: usize) -> usize {
     hashmap_table_bytes::<K, V>(next_cap)
 }
 
-/// Spare-slot bytes of `in_flight` not already covered by per-element `Identity::weight()` in
-/// `reserved`.
+/// Hash-table overhead bytes of `in_flight` not already covered by per-element
+/// `Identity::weight()` in `reserved`.
 fn in_flight_spare_bytes(len: usize, cap: usize) -> usize {
-    cap.saturating_sub(len).saturating_mul(std::mem::size_of::<Identity>())
+    hashmap_table_bytes::<Identity, ()>(cap).saturating_sub(len.saturating_mul(std::mem::size_of::<Identity>()))
 }
 
-/// Spare-slot bytes of `in_flight` after pushing one more identity.
+/// Hash-table overhead bytes of `in_flight` after inserting one more identity.
 fn in_flight_next_spare_bytes(len: usize, cap: usize) -> usize {
     let next_len = len.saturating_add(1);
-    let next_cap = if len < cap {
-        cap
-    } else if cap == 0 {
-        4
-    } else {
-        cap.saturating_mul(2)
-    };
-    in_flight_spare_bytes(next_len, next_cap)
+    hashmap_next_table_bytes::<Identity, ()>(len, cap).saturating_sub(next_len.saturating_mul(std::mem::size_of::<Identity>()))
 }
 
 /// One cached entry identity: the exactly-compared header and name fields under a digest, the
@@ -559,7 +559,7 @@ impl Bucket {
 }
 
 /// The full identity of one cached fragment.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Identity {
     blob: BlobId,
     name: String,
@@ -580,7 +580,7 @@ struct State {
     records: HashMap<[u8; 32], Box<Bucket>>,
     /// Identities some validation has claimed and is scanning now; a concurrent validation that
     /// needs one waits for it rather than scanning the same part again.
-    in_flight: Vec<Identity>,
+    in_flight: HashSet<Identity>,
     /// Charged weight of all stored buckets, records, names, overflow slices, and fragments.
     entries_weight: usize,
     /// Charged weight of the `records` hash table's own allocation.
@@ -631,7 +631,7 @@ impl State {
             package_loss: "independent";
         }
 
-        self.in_flight.iter().any(|x| x == id)
+        self.in_flight.contains(id)
     }
 
     /// Count a hit.
@@ -853,7 +853,7 @@ impl PartCache {
     pub(crate) fn lookup_or_claim(&self, blob: &BlobId, name: &str, part_bytes: u64, key: &FragKey, reserve: usize) -> Option<Lookup<'_>> {
         observation_contract! {
             rules: "-";
-            collections: "field.in_flight*5";
+            collections: "field.in_flight*3";
             scope: "single-flight lookup/claim with upfront budget reservation in PartCache";
             loss: "none";
             fallback: "returns None on budget exhaustion so caller scans uncached";
@@ -872,14 +872,13 @@ impl PartCache {
         let in_flight = id.clone();
         let reserve = reserve.clamp(MIN_RESERVE, FRAGMENT_CAP).saturating_add(id.weight()).saturating_add(in_flight.weight());
         let next_spare = in_flight_next_spare_bytes(state.in_flight.len(), state.in_flight.capacity());
-        let current_spare = in_flight_spare_bytes(state.in_flight.len(), state.in_flight.capacity());
-        let spare_delta = next_spare.saturating_sub(current_spare);
-        if state.retained_weight().saturating_add(spare_delta).saturating_add(state.reserved).saturating_add(reserve) > self.budget {
+        let next_retained = state.entries_weight.saturating_add(state.table_weight).saturating_add(next_spare);
+        if next_retained.saturating_add(state.reserved).saturating_add(reserve) > self.budget {
             state.stats.bypassed = state.stats.bypassed.saturating_add(1);
             return None;
         }
         state.reserved = state.reserved.saturating_add(reserve);
-        state.in_flight.push(in_flight);
+        state.in_flight.insert(in_flight);
         Some(Lookup::Claimed(Claim { cache: self, id: Some(id), reserve }))
     }
 
@@ -908,7 +907,7 @@ impl PartCache {
     fn settle(&self, id: Identity, reserve: usize, store: Option<(u64, &Arc<Fragment>)>) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.in_flight*3,type.Vec*1";
+            collections: "field.in_flight*3,type.HashSet*1";
             scope: "atomic claim settlement and reservation release in PartCache";
             loss: "none";
             fallback: "releases claim and wakes waiters even if admission rejects or lock fails";
@@ -917,9 +916,9 @@ impl PartCache {
 
         let stored = match self.state.lock() {
             Ok(mut state) => {
-                state.in_flight.retain(|x| x != &id);
+                state.in_flight.remove(&id);
                 if state.in_flight.is_empty() {
-                    state.in_flight = Vec::new();
+                    state.in_flight = HashSet::new();
                 }
                 let remaining = id.weight();
                 state.reserved = state.reserved.saturating_sub(reserve.saturating_sub(remaining));
@@ -1086,8 +1085,15 @@ mod tests {
                 }
             }
         }
-        // 3. `in_flight` Vec backing allocation and every retained `Identity` name.
-        total += state.in_flight.capacity() * std::mem::size_of::<Identity>();
+        // 3. `in_flight` HashSet backing allocation and every retained `Identity` name.
+        let in_flight_cap = state.in_flight.capacity();
+        if in_flight_cap > 0 {
+            let buckets = if in_flight_cap < 4 { 4 } else { (in_flight_cap * 8).div_ceil(7).next_power_of_two() };
+            let entry_bytes = buckets * std::mem::size_of::<Identity>();
+            let align = std::mem::align_of::<Identity>().max(16);
+            let data_padded = entry_bytes.div_ceil(align) * align;
+            total += data_padded + buckets + align;
+        }
         for id in &state.in_flight {
             total += id.name.capacity();
         }
@@ -1227,8 +1233,7 @@ mod tests {
         assert!(none.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0).is_none());
         assert_eq!(none.stats().bypassed, 1);
 
-        let two =
-            PartCache::with_budget(2 * (MIN_RESERVE + 2 * (std::mem::size_of::<Identity>() + "a.xml".len())) + 3 * std::mem::size_of::<Identity>());
+        let two = PartCache::with_budget(2 * (MIN_RESERVE + 2 * (std::mem::size_of::<Identity>() + "a.xml".len())) + in_flight_spare_bytes(2, 3));
         let Some(Lookup::Claimed(a)) = two.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0) else { panic!("room for one") };
         let Some(Lookup::Claimed(b)) = two.lookup_or_claim(&blob(b"b"), "b.xml", 1, &key, 0) else { panic!("room for two") };
         assert!(two.lookup_or_claim(&blob(b"c"), "c.xml", 1, &key, 0).is_none());
@@ -1427,5 +1432,52 @@ mod tests {
         assert!(actual_retained <= budget, "actual {actual_retained} > budget {budget}");
         assert!(actual_retained <= state.retained_weight(), "actual {actual_retained} > charged {}", state.retained_weight());
         assert!(state.retained_weight() <= budget, "charged {} > budget {budget}", state.retained_weight());
+    }
+
+    #[test]
+    /// Holding and settling thousands of simultaneous claims in the `HashSet`-backed in-flight
+    /// table keeps actual retained heap strictly within charged weight and releases back to zero.
+    fn many_concurrent_claims_stay_budgeted_and_release_cleanly() {
+        let cache = PartCache::new();
+        let limits = Limits::default();
+        let key = FragKey::new(PartRole::default(), &limits, false);
+        let template = Arc::new(empty_fragment());
+        let count = 2_000usize;
+        let mut claims = Vec::with_capacity(count);
+        let mut blobs = Vec::with_capacity(count);
+        for i in 0..count {
+            let blob = BlobId::of(format!("part-{i}").as_bytes(), zip::CompressionMethod::Deflated, i as u32);
+            let name = format!("customXml/item{i}.xml");
+            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &name, limits.part_bytes, &key, 64) else {
+                panic!("claim {i} should fit in default budget");
+            };
+            blobs.push((blob, name));
+            claims.push(claim);
+        }
+        // Every outstanding claim reports InFlight without allocating extra entries.
+        for (blob, name) in &blobs {
+            assert!(matches!(cache.lookup_or_claim(blob, name, limits.part_bytes, &key, 64), Some(Lookup::InFlight)));
+        }
+        {
+            let state = cache.state.lock().unwrap();
+            let actual = measure_state_retained_bytes(&state);
+            let live_in_flight: usize = state.in_flight.iter().map(Identity::weight).sum();
+            assert_eq!(state.in_flight.len(), count);
+            assert!(
+                actual <= state.retained_weight().saturating_add(live_in_flight),
+                "actual {actual} > charged retained {} + live_in_flight {live_in_flight}",
+                state.retained_weight()
+            );
+            assert!(state.retained_weight().saturating_add(state.reserved) <= cache.budget);
+        }
+        for claim in claims {
+            assert!(claim.fulfil(64, &template));
+        }
+        let state = cache.state.lock().unwrap();
+        assert_eq!(state.reserved, 0);
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.in_flight.capacity(), 0);
+        assert_eq!(state.stats.inserts, count as u64);
+        assert!(measure_state_retained_bytes(&state) <= state.retained_weight());
     }
 }

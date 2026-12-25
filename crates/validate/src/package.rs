@@ -861,29 +861,62 @@ pub(crate) fn is_conventional_media_name(name: &str) -> bool {
     l.ends_with(".svg") || l.rsplit_once('/').is_some_and(|(dir, _)| dir.split('/').any(|seg| seg == "media"))
 }
 
-/// Whether `name` is a media part by conventional path, effective content type, or targeting
-/// relationship role. Media parts never enter or hit [`PartCache`].
-pub(crate) fn is_media_part(pkg: &Package, name: &str) -> bool {
+/// Normalized part-name keys targeted by any internal media relationship in `rels`.
+pub(crate) fn media_rel_targets(rels: &[RelsPart]) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.rels*2";
-        scope: "semantic media exclusion for PartCache by conventional path, effective content type, and relationship role";
+        collections: "field.rels*1,type.HashSet*2";
+        scope: "once-per-package index of media relationship targets for PartCache exclusion";
         loss: "none";
-        fallback: "returns true for any part matching a media path, media content type, or media relationship role so it bypasses the cache";
+        fallback: "every internal media relationship target is indexed by normalized part name";
         package_loss: "independent";
     }
 
-    if is_conventional_media_name(name) || pkg.content_types.of(name).is_some_and(is_media_content_type) {
-        return true;
-    }
-    for rp in &pkg.rels {
+    let mut targets = HashSet::new();
+    for rp in rels {
         for r in &rp.rels {
-            if is_media_relationship(r) && r.target_abs.as_deref().is_some_and(|t| same_part_name(t, name)) {
-                return true;
+            if is_media_relationship(r)
+                && let Some(t) = r.target_abs.as_deref()
+            {
+                targets.insert(part_name_key(t));
             }
         }
     }
-    false
+    targets
+}
+
+/// Whether `name` is a media part by conventional path, effective content type, or a pre-built
+/// [`media_rel_targets`] index. Media parts never enter or hit [`PartCache`].
+pub(crate) fn is_media_part_indexed(pkg: &Package, name: &str, media_targets: &HashSet<String>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,type.HashSet*1";
+        scope: "O(1) semantic media exclusion for PartCache using pre-indexed relationship targets";
+        loss: "none";
+        fallback: "returns true for any part matching a media path, media content type, or indexed media relationship target";
+        package_loss: "independent";
+    }
+
+    is_conventional_media_name(name)
+        || pkg.content_types.of(name).is_some_and(is_media_content_type)
+        || (!media_targets.is_empty() && media_targets.contains(&part_name_key(name)))
+}
+
+/// Whether `name` is a media part by conventional path, effective content type, or targeting
+/// relationship role. Media parts never enter or hit [`PartCache`].
+#[cfg(test)]
+pub(crate) fn is_media_part(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1";
+        scope: "semantic media exclusion test wrapper over indexed media relationship targets";
+        loss: "none";
+        fallback: "delegates to media_rel_targets and is_media_part_indexed";
+        package_loss: "independent";
+    }
+
+    let media_targets = media_rel_targets(&pkg.rels);
+    is_media_part_indexed(pkg, name, &media_targets)
 }
 
 /// Names eligible for the part cache's pre-classification hash/defer path: `*.xml` parts other
@@ -1078,22 +1111,30 @@ fn materialize_altchunk_deferred(
 ) {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.Vec*2";
+        collections: "field.rels*1,type.HashSet*2,type.Vec*2";
         scope: "pre-classification decompression of deferred entries targeted by aFChunk relationships";
         loss: "reopen failure or verify-span violation";
         fallback: "decompresses from verified span so classified_xml_parts sees exact entry bytes";
         package_loss: "independent";
     }
 
-    let is_altchunk = |name: &str| {
-        rels.iter()
-            .flat_map(|rp| &rp.rels)
-            .any(|r| r.role.kind() == Some("aFChunk") && r.target_abs.as_deref().is_some_and(|t| same_part_name(t, name)))
-    };
+    let mut altchunk_targets: HashSet<String> = HashSet::new();
+    for rp in rels {
+        for r in &rp.rels {
+            if r.role.kind() == Some("aFChunk")
+                && let Some(t) = r.target_abs.as_deref()
+            {
+                altchunk_targets.insert(part_name_key(t));
+            }
+        }
+    }
+    if altchunk_targets.is_empty() {
+        return;
+    }
     let mut keep = Vec::with_capacity(deferred.len());
     for d in deferred.drain(..) {
         let Some(name) = entries.get(d.pos).map(|e| e.name.clone()) else { continue };
-        if is_altchunk(&name) {
+        if altchunk_targets.contains(&part_name_key(&name)) {
             inflate_deferred(zip, tap, entries, &d, name, &limits, acc);
         } else {
             keep.push(d);
@@ -1115,7 +1156,7 @@ fn resolve_deferred(
 ) {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*3,type.Vec*1";
+        collections: "field.entries*3,field.rels*1,type.Vec*1";
         scope: "post-classification deferred cache resolution; scan-only hits skip inflate, others decompress verbatim";
         loss: "role mismatch or non-scan-only target";
         fallback: "decompresses the entry from its verified span into Package::entries";
@@ -1124,9 +1165,13 @@ fn resolve_deferred(
 
     let limits = acc.limits;
     let roles = crate::story_roles(pkg);
+    let (media_targets, non_scan_only_targets) = crate::deferred_rel_exclusions(&pkg.rels);
     for d in deferred {
         let Some(name) = pkg.entries.get(d.pos).map(|e| e.name.clone()) else { continue };
-        if is_xml_part(pkg, &name) && !is_media_part(pkg, &name) && crate::scan_only_part(pkg, &name) {
+        if is_xml_part(pkg, &name)
+            && crate::is_scan_only_part_indexed(pkg, &name, &non_scan_only_targets)
+            && !is_media_part_indexed(pkg, &name, &media_targets)
+        {
             let role = roles.get(&part_name_key(&name)).copied().unwrap_or_default();
             let key = FragKey::new(role, &limits, acc.unknown_unreadable_seed());
             if let Some(fragment) = cache.lookup(&d.blob, &name, limits.part_bytes, &key, true)

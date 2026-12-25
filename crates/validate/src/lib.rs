@@ -1282,30 +1282,77 @@ fn is_scan_only_kind(kind: &str) -> bool {
     matches!(kind, "officeDocument" | "header" | "footer" | "footnotes" | "endnotes" | "glossaryDocument" | "theme" | "chart")
 }
 
-/// Whether `name`'s decoded text is read by nothing outside [`Fragment`]'s observations, so a
-/// cached fragment may stand in for decompressing it at all.
-pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
+/// Build once-per-package normalized target indexes for deferred cache resolution in a single pass
+/// over `rels`: `(media_targets, non_scan_only_targets)`.
+pub(crate) fn deferred_rel_exclusions(rels: &[package::RelsPart]) -> (HashSet<String>, HashSet<String>) {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.rels*2";
-        scope: "conservative whitelist for skipping decompression on a PartCache hit";
+        collections: "field.rels*1,type.HashSet*4";
+        scope: "once-per-package relationship target index for media and scan-only cache guards";
         loss: "none";
-        fallback: "returns false for any unrecognised content type or relationship kind so the part is decompressed";
+        fallback: "every internal media or non-scan-only relationship target is recorded by normalized part name";
+        package_loss: "independent";
+    }
+
+    let mut media_targets = HashSet::new();
+    let mut non_scan_only_targets = HashSet::new();
+    for rp in rels {
+        for r in &rp.rels {
+            let Some(t) = r.target_abs.as_deref() else { continue };
+            let is_media = package::is_media_relationship(r);
+            let allowed = r.role.kind().is_some_and(is_scan_only_kind);
+            if is_media || !allowed {
+                let key = package::part_name_key(t);
+                if is_media && !allowed {
+                    media_targets.insert(key.clone());
+                    non_scan_only_targets.insert(key);
+                } else if is_media {
+                    media_targets.insert(key);
+                } else {
+                    non_scan_only_targets.insert(key);
+                }
+            }
+        }
+    }
+    (media_targets, non_scan_only_targets)
+}
+
+/// Whether `name`'s decoded text is read by nothing outside [`Fragment`]'s observations, using a
+/// pre-built `non_scan_only_targets` index from [`deferred_rel_exclusions`].
+pub(crate) fn is_scan_only_part_indexed(pkg: &Package, name: &str, non_scan_only_targets: &HashSet<String>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,type.HashSet*1";
+        scope: "O(1) conservative whitelist for skipping decompression on a PartCache hit";
+        loss: "none";
+        fallback: "returns false for any unrecognised content type or non-scan-only relationship target so the part is decompressed";
         package_loss: "independent";
     }
 
     if !pkg.content_types.of(name).is_some_and(is_scan_only_type) {
         return false;
     }
-    for rp in &pkg.rels {
-        for r in &rp.rels {
-            let allowed = r.role.kind().is_some_and(is_scan_only_kind);
-            if !allowed && r.target_abs.as_deref().is_some_and(|t| package::same_part_name(t, name)) {
-                return false;
-            }
-        }
+    if !non_scan_only_targets.is_empty() && non_scan_only_targets.contains(&package::part_name_key(name)) {
+        return false;
     }
     true
+}
+
+/// Whether `name`'s decoded text is read by nothing outside [`Fragment`]'s observations, so a
+/// cached fragment may stand in for decompressing it at all.
+#[cfg(test)]
+pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1";
+        scope: "conservative scan-only whitelist test wrapper over indexed relationship targets";
+        loss: "none";
+        fallback: "delegates to deferred_rel_exclusions and is_scan_only_part_indexed";
+        package_loss: "independent";
+    }
+
+    let (_, non_scan_only_targets) = deferred_rel_exclusions(&pkg.rels);
+    is_scan_only_part_indexed(pkg, name, &non_scan_only_targets)
 }
 
 /// Prepare cached/claimed fragments for `check_xml` before the in-order merge.
@@ -1321,7 +1368,7 @@ fn prepare_scans<'c>(
 ) -> Vec<Option<std::sync::Arc<Fragment>>> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*4,type.HashMap*1,type.Vec*5";
+        collections: "field.entries*4,field.rels*1,type.HashMap*1,type.HashSet*1,type.Vec*5";
         scope: "deadlock-free single-flight fragment preparation for PartCache";
         loss: "cache budget rejection or abandoned peer claim";
         fallback: "leaves slot None so check_xml scans the part uncached at merge time";
@@ -1331,11 +1378,12 @@ fn prepare_scans<'c>(
     let Some(cache) = cache else {
         return Vec::new();
     };
+    let mut media_targets: Option<HashSet<String>> = None;
     let mut plans: Vec<Option<Lookup<'c>>> = pkg
         .entries
         .iter()
         .map(|e| {
-            if e.is_dir || !package::is_xml_part(pkg, &e.name) || package::is_media_part(pkg, &e.name) || e.decode_error.is_some() {
+            if e.is_dir || e.decode_error.is_some() || !package::is_xml_part(pkg, &e.name) {
                 return None;
             }
             if let Some(fragment) = &e.cached {
@@ -1343,6 +1391,10 @@ fn prepare_scans<'c>(
             }
             let (blob, _) = e.blob.as_ref()?;
             let text = e.decoded.as_ref()?;
+            let targets = media_targets.get_or_insert_with(|| package::media_rel_targets(&pkg.rels));
+            if package::is_media_part_indexed(pkg, &e.name, targets) {
+                return None;
+            }
             let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
             cache.lookup_or_claim(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed), text.len())
         })
@@ -14008,5 +14060,31 @@ mod cache_tests {
 
         let cache = assert_equivalent(&[pkg1, pkg2.clone(), pkg2], Limits::default());
         assert!(cache.stats().hits > 0, "{:?}", cache.stats());
+    }
+
+    /// A package with many distinct `customXml` parts and many external hyperlink relationships
+    /// exercises indexed relationship exclusion and `HashSet`-backed claim tracking, producing
+    /// byte-identical reports across cold and warm cached runs with cache hits and inflate skips.
+    #[test]
+    fn many_parts_and_external_relationships_cache_equivalently() {
+        let mut entries = package("<w:p/>", &header("h"), package::HEADER_CONTENT_TYPE, "");
+        let extra_rels: String = (0..500)
+            .map(|i| format!(r#"<Relationship Id="rExt{i}" Type="{NS_R}/hyperlink" Target="https://example.invalid/{i}" TargetMode="External"/>"#))
+            .collect();
+        for (name, bytes) in &mut entries {
+            if name == "word/_rels/document.xml.rels" {
+                let s = String::from_utf8(bytes.clone()).unwrap().replace("</Relationships>", &format!("{extra_rels}</Relationships>"));
+                *bytes = s.into_bytes();
+            }
+        }
+        for i in 0..500 {
+            entries.push((format!("customXml/item{i}.xml"), format!(r#"<?xml version="1.0"?><item id="{i}"/>"#).into_bytes()));
+        }
+        let zip = zip_of(&entries, true);
+        let cache = assert_equivalent(&[zip.clone(), zip], Limits::default());
+        let stats = cache.stats();
+        assert!(stats.inserts >= 500, "{stats:?}");
+        assert!(stats.hits >= 500, "{stats:?}");
+        assert!(stats.inflate_skips > 0, "{stats:?}");
     }
 }
