@@ -953,6 +953,7 @@ fn main() -> eframe::Result {
         if windowless_in_app.load(std::sync::atomic::Ordering::Relaxed) {
             spec = spec.windowless_root();
         }
+        wordcraft_ui_egui::install_modal_accesskit_guard(&ctx);
         // PLAN: assumed `wordcraft_ui_egui::ui_fonts` re-exports sh.A10's `app::fonts::ui_fonts` (`mod app` is private; app-hub/shell-w11).
         embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| format!("the runtime could not be installed: {e}"))?;
         // The system region picks the new document's paper, the units and the decimal
@@ -1306,6 +1307,7 @@ mod smoke {
             let spec = InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows))
                 .app_id("ai.storyteller.wordcraft")
                 .placement(Arc::new(Mutex::new(Store::in_memory())));
+            wordcraft_ui_egui::install_modal_accesskit_guard(&ctx);
             embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| e.to_string()).unwrap();
             let mut frames = Frames::over(ctx.clone());
             frames.screen(egui::vec2(1440.0, 920.0));
