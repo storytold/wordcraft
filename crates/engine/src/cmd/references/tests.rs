@@ -452,31 +452,57 @@ fn toc_skips_a_heading_deleted_as_a_whole() {
     }
 }
 
-/// #4535: a numbered heading whose text and paragraph mark are deleted but whose picture is left
-/// keeps its number, as Accept All keeps the paragraph and joins the next one into it.
+/// #4535: a numbered heading whose text and paragraph mark are deleted but whose picture, or only
+/// the TOC's bookmark, is left takes the next paragraph in, as Accept All joins it into what is
+/// left: that one gets the heading's number and entry, and the next heading is second.
 #[test]
-fn a_deleted_heading_that_keeps_a_picture_keeps_its_number() {
-    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nGone\nBody\nLast\nEnd"));
-    let num = numbered_headings(&mut s, &["Gone", "Last"]);
-    s.sel = Selection::caret(Pos::body(1, 0));
-    s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
-    s.run("caret.docEnd", &json!({})).unwrap();
-    s.run("references.toc", &json!({})).unwrap();
-    s.run("review.trackChanges", &json!({"value": true})).unwrap();
-    // From after the TOC's bookmark and the picture to the start of "Body".
+fn a_deleted_heading_with_something_left_takes_the_next_paragraph_in() {
     let obj = wordcraft_doc::para::OBJ.len_utf8();
-    s.run("select.range", &json!({"anchor": {"block": 1, "off": 2 * obj}, "focus": {"block": 2, "off": 0}})).unwrap();
+    for picture in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nGone\nBody\nLast\nEnd"));
+        let num = numbered_headings(&mut s, &["Gone", "Last"]);
+        if picture {
+            s.sel = Selection::caret(Pos::body(1, 0));
+            s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.toc", &json!({})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        // From after the TOC's bookmark (and the picture) to the start of "Body".
+        let start = if picture { 2 * obj } else { obj };
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": start}, "focus": {"block": 2, "off": 0}})).unwrap();
+        s.run("text.delete", &json!({})).unwrap();
+        let gone = s.doc.body[1].as_para().unwrap();
+        assert!(gone.mark.del.is_some() && gone.final_text().is_empty(), "text and mark are tracked-deleted");
+        assert_eq!(gone.live_objects().iter().any(|o| matches!(o, InlineObject::Image { .. })), picture);
+        s.run("references.updateToc", &json!({})).unwrap();
+        let entries = toc1(&s);
+        assert_eq!(entries.len(), 2, "picture {picture}: {entries:?}");
+        assert!(entries[0].starts_with("1.\tBody\t") && entries[1].starts_with("2.\tLast\t"), "picture {picture}: {entries:?}");
+        // Accepted, "Body" joins what is left and takes its number, and "Last" is second.
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(numbered(&s, num), ["Body", "Last"], "picture {picture}");
+    }
+}
+
+/// #4535: the TOC's own paragraph takes nothing in when its mark is tracked-deleted: the update
+/// replaces its entries, so the first heading after it keeps its entry and number.
+#[test]
+fn a_deleted_mark_on_the_tocs_own_paragraph_takes_no_heading_in() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("One\nTwo\nEnd"));
+    numbered_headings(&mut s, &["One", "Two"]);
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("references.toc", &json!({})).unwrap();
+    let (start, _) = super::toc::toc_range(&s).unwrap();
+    let len = s.doc.body[start].as_para().unwrap().len();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": start, "off": len}, "focus": {"block": start + 1, "off": 0}})).unwrap();
     s.run("text.delete", &json!({})).unwrap();
-    let gone = s.doc.body[1].as_para().unwrap();
-    assert!(gone.mark.del.is_some() && gone.final_text().is_empty(), "text and mark are tracked-deleted");
-    assert!(gone.live_objects().iter().any(|o| matches!(o, InlineObject::Image { .. })), "the picture is left");
+    assert!(s.doc.body[start].as_para().unwrap().mark.del.is_some(), "the TOC paragraph's mark is tracked-deleted");
     s.run("references.updateToc", &json!({})).unwrap();
     let entries = toc1(&s);
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    assert!(entries[0].starts_with("2.\tLast\t"), "{entries:?}");
-    // Accepted, "Body" joins the picture's paragraph and takes its number, and "Last" is second.
-    s.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(numbered(&s, num), ["Body", "Last"]);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(entries[0].starts_with("1.\tOne\t") && entries[1].starts_with("2.\tTwo\t"), "{entries:?}");
 }
 
 /// #4535: a heading deleted as a whole that ends a section takes its section break with it once
