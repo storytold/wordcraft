@@ -976,7 +976,7 @@ fn record_malformed_version(slot: &mut Option<(usize, &'static str, u16)>, index
 fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY,PKG-ZIP-VERSION-NEEDED";
-        collections: "field.decoded_names*4,field.entries*1,type.HashMap*2,type.HashSet*3,type.Observed*1,type.Vec*1";
+        collections: "field.decoded_names*4,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -997,10 +997,8 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
     if let Some((index, header, version)) = dir.malformed_version {
         let part = dir.decoded_names.get(index).cloned();
         if version == OBSERVED_BAD_ZIP_VERSION_NEEDED {
-            acc.add_graded(
-                "PKG-ZIP-VERSION-NEEDED",
-                crate::Severity::Error,
-                crate::Evidence::Observed,
+            acc.add(
+                &crate::PKG_ZIP_VERSION_NEEDED,
                 part,
                 format!("the {header} ZIP header's version needed to extract is {version:#06x} (nonzero high byte)"),
             );
@@ -1008,9 +1006,7 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
             // EXPEDIENT INTERIM: raw values > 0x003f other than the measured 0x0314 are
             // graded Warning / MsDocumented pending consumer measurement (corpus/EVIDENCE.md).
             acc.add_graded(
-                "PKG-ZIP-VERSION-NEEDED",
-                crate::Severity::Warning,
-                crate::Evidence::MsDocumented,
+                &crate::PKG_ZIP_VERSION_NEEDED_UNMEASURED,
                 part,
                 format!(
                     "the {header} ZIP header's version needed to extract is {version:#06x}, above the {MAX_SPEC_ZIP_VERSION_NEEDED:#06x} ZIP specification maximum"
