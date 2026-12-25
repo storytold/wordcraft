@@ -385,6 +385,28 @@ fn toc1(s: &Session) -> Vec<String> {
     s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some("TOC1")).map(|p| p.plain_text()).collect()
 }
 
+/// Applies Heading 1 to the paragraphs with these texts and numbers every Heading 1 in a new list.
+fn numbered_headings(s: &mut Session, texts: &[&str]) -> u32 {
+    for t in texts {
+        s.run("select.text", &json!({"text": t})).unwrap();
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    }
+    let num = std::sync::Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for b in s.doc.body.iter_mut() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b)
+            && p.props.style.as_deref() == Some("Heading1")
+        {
+            p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        }
+    }
+    num
+}
+
+/// The text of each paragraph in list `num`.
+fn numbered(s: &Session, num: u32) -> Vec<String> {
+    s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.numbering.is_some_and(|n| n.num == num)).map(|p| p.plain_text()).collect()
+}
+
 /// #4535: a heading edited under Track Changes gets the entry it reads with the change accepted,
 /// not its deleted text as well ("Defined terms and interpretationDefined terms").
 #[test]
@@ -406,55 +428,55 @@ fn toc_entries_leave_out_tracked_deletions() {
 
 /// #4535: a numbered heading deleted as a whole (text and paragraph mark) under Track Changes gets
 /// no entry and takes no number, so the next heading's entry is numbered as it is once accepted.
-/// That holds too when the deletion starts after the bookmark the TOC put at the heading's start,
-/// or leaves a picture: accepting joins the next heading into what is left, so they take one number.
+/// That holds too when the deletion starts after the bookmark the TOC put at the heading's start.
 #[test]
 fn toc_skips_a_heading_deleted_as_a_whole() {
-    let obj = wordcraft_doc::para::OBJ.len_utf8();
-    // From the start, from after the TOC's bookmark, and from after a picture after it.
-    for (start, picture) in [(0, false), (obj, false), (2 * obj, true)] {
+    for start in [0, wordcraft_doc::para::OBJ.len_utf8()] {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nGone\nNext\nBody"));
-        for t in ["Gone", "Next"] {
-            s.run("select.text", &json!({"text": t})).unwrap();
-            s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
-        }
-        if picture {
-            s.sel = Selection::caret(Pos::body(1, 0));
-            s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
-        }
-        let num = std::sync::Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
-        for b in s.doc.body.iter_mut() {
-            if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b)
-                && p.props.style.as_deref() == Some("Heading1")
-            {
-                p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
-            }
-        }
+        let num = numbered_headings(&mut s, &["Gone", "Next"]);
         s.run("caret.docEnd", &json!({})).unwrap();
         s.run("references.toc", &json!({})).unwrap();
         assert!(matches!(s.doc.body[1].as_para().unwrap().object_at(0), Some(InlineObject::BookmarkStart { .. })), "the TOC bookmarked the heading");
         s.run("review.trackChanges", &json!({"value": true})).unwrap();
         s.run("select.range", &json!({"anchor": {"block": 1, "off": start}, "focus": {"block": 2, "off": 0}})).unwrap();
         s.run("text.delete", &json!({})).unwrap();
-        assert_eq!(s.doc.body[1].as_para().unwrap().live_objects().iter().any(|o| matches!(o, InlineObject::Image { .. })), picture);
         let gone = s.doc.body[1].as_para().unwrap();
         assert!(gone.mark.del.is_some() && gone.final_text().is_empty(), "the heading is tracked-deleted as a whole");
         s.run("references.updateToc", &json!({})).unwrap();
         let entries = toc1(&s);
-        assert_eq!(entries.len(), 1, "start {start}, picture {picture}: {entries:?}");
-        assert!(entries[0].starts_with("1.\tNext\t"), "start {start}, picture {picture}: {entries:?}");
+        assert_eq!(entries.len(), 1, "start {start}: {entries:?}");
+        assert!(entries[0].starts_with("1.\tNext\t"), "start {start}: {entries:?}");
         // Accepted, one numbered heading is left, and it reads "Next".
         s.run("review.acceptAll", &json!({})).unwrap();
-        let headings: Vec<String> = s
-            .doc
-            .body
-            .iter()
-            .filter_map(|b| b.as_para())
-            .filter(|p| p.props.numbering.is_some_and(|n| n.num == num))
-            .map(|p| p.plain_text())
-            .collect();
-        assert_eq!(headings, ["Next"], "start {start}, picture {picture}");
+        assert_eq!(numbered(&s, num), ["Next"], "start {start}");
     }
+}
+
+/// #4535: a numbered heading whose text and paragraph mark are deleted but whose picture is left
+/// keeps its number, as Accept All keeps the paragraph and joins the next one into it.
+#[test]
+fn a_deleted_heading_that_keeps_a_picture_keeps_its_number() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nGone\nBody\nLast\nEnd"));
+    let num = numbered_headings(&mut s, &["Gone", "Last"]);
+    s.sel = Selection::caret(Pos::body(1, 0));
+    s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    // From after the TOC's bookmark and the picture to the start of "Body".
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    s.run("select.range", &json!({"anchor": {"block": 1, "off": 2 * obj}, "focus": {"block": 2, "off": 0}})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    let gone = s.doc.body[1].as_para().unwrap();
+    assert!(gone.mark.del.is_some() && gone.final_text().is_empty(), "text and mark are tracked-deleted");
+    assert!(gone.live_objects().iter().any(|o| matches!(o, InlineObject::Image { .. })), "the picture is left");
+    s.run("references.updateToc", &json!({})).unwrap();
+    let entries = toc1(&s);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].starts_with("2.\tLast\t"), "{entries:?}");
+    // Accepted, "Body" joins the picture's paragraph and takes its number, and "Last" is second.
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(numbered(&s, num), ["Body", "Last"]);
 }
 
 /// #4535: a heading deleted as a whole that ends a section takes its section break with it once
@@ -462,24 +484,12 @@ fn toc_skips_a_heading_deleted_as_a_whole() {
 #[test]
 fn toc_numbers_past_a_deleted_heading_that_ends_a_section() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("One\nGone\nNext\nBody"));
-    for t in ["One", "Gone", "Next"] {
-        s.run("select.text", &json!({"text": t})).unwrap();
-        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
-    }
-    let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
-    let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
-    for a in &mut numbering.abstracts {
+    numbered_headings(&mut s, &["One", "Gone", "Next"]);
+    for a in &mut std::sync::Arc::make_mut(&mut s.doc.numbering).abstracts {
         a.restart_after_section_break = true;
     }
-    for (i, b) in s.doc.body.iter_mut().enumerate() {
-        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b)
-            && p.props.style.as_deref() == Some("Heading1")
-        {
-            p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
-            if i == 1 {
-                p.section = Some(Box::default());
-            }
-        }
+    if let Some(wordcraft_doc::Block::Para(p)) = s.doc.body.get_mut(1).map(std::sync::Arc::make_mut) {
+        p.section = Some(Box::default());
     }
     s.run("caret.docEnd", &json!({})).unwrap();
     s.run("references.toc", &json!({})).unwrap();
