@@ -8,6 +8,7 @@ use super::{
     Spin, StoryRef, TextColor, Underline,
 };
 use crate::display::Paint;
+use std::collections::HashMap;
 use wordcraft_doc::Paragraph;
 use wordcraft_doc::graphic::PathSeg;
 use wordcraft_doc::para::ShapeKind;
@@ -428,20 +429,55 @@ fn word_spans(pl: &ParaLayout, line: &crate::para::Line, (k0, k1): (usize, usize
     words
 }
 
-fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
-    let Some(para) = ctx.para.filter(|_| ctx.opts.markup && ctx.opts.revisions.comments) else { return };
-    let mut open: Option<usize> = None;
-    let mut ranges = Vec::new();
+/// The byte ranges of `para` that comments are on, in order and merged where they touch or overlap.
+///
+/// Each start marker is paired with the end marker of the same comment (#11673): ranges nest when a
+/// phrase inside a commented sentence has a comment of its own, and a reply can carry a range over
+/// its parent's words. A range that began in an earlier paragraph runs from this one's start, and
+/// one that ends in a later paragraph runs to this one's end. An end marker ahead of its own start
+/// marker is a broken pair, which shades nothing.
+fn comment_ranges(para: &Paragraph) -> Vec<(usize, usize)> {
+    let mut open: HashMap<u32, usize> = HashMap::new();
+    // Ends with no start before them, by comment, as their place in `ranges`.
+    let mut lone_ends: HashMap<u32, usize> = HashMap::new();
+    let mut ranges: Vec<Option<(usize, usize)>> = Vec::new();
     for off in para.object_offsets() {
         match para.object_at(off) {
-            Some(InlineObject::CommentStart { .. }) => open = open.or(Some(off)),
-            Some(InlineObject::CommentEnd { .. }) => ranges.push((open.take().unwrap_or(0), off)),
+            Some(InlineObject::CommentStart { id }) => {
+                if let Some(broken) = lone_ends.get(id) {
+                    if let Some(range) = ranges.get_mut(*broken) {
+                        *range = None;
+                    }
+                } else {
+                    open.entry(*id).or_insert(off);
+                }
+            }
+            Some(InlineObject::CommentEnd { id }) => match open.remove(id) {
+                Some(start) => ranges.push(Some((start, off))),
+                None => {
+                    lone_ends.entry(*id).or_insert(ranges.len());
+                    ranges.push(Some((0, off)));
+                }
+            },
             _ => {}
         }
     }
-    if let Some(start) = open {
-        ranges.push((start, para.len()));
+    ranges.extend(open.into_values().map(|start| Some((start, para.len()))));
+    let mut ranges: Vec<(usize, usize)> = ranges.into_iter().flatten().collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
     }
+    merged
+}
+
+fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+    let Some(para) = ctx.para.filter(|_| ctx.opts.markup && ctx.opts.revisions.comments) else { return };
+    let ranges = comment_ranges(para);
     for (start, end) in ranges {
         if end <= ctx.line.start || start >= ctx.line.stop {
             continue;
