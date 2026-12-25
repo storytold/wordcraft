@@ -558,3 +558,1123 @@ fn a_woff2_collection_font_listing_a_table_twice_is_refused() {
     let file = woff2_collection(3, &[vec![0, 1, 2], vec![0, 1, 2]]);
     assert_ne!(decode_font_file(&file), Err(UserFontError::BadWebFont(BAD_COLLECTION.into())));
 }
+
+/// A bundled font file with its family `from` renamed `to` (as long as `from`).
+fn renamed_from(file: &str, from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(utf16(from), utf16(to)), (from.as_bytes().to_vec(), to.as_bytes().to_vec())] {
+        let mut i = 0;
+        while let Some(at) = data[i..].windows(from.len()).position(|w| w == from) {
+            data[i + at..i + at + to.len()].copy_from_slice(&to);
+            i += at + to.len();
+        }
+    }
+    data
+}
+
+/// A small added font of its own family, `Userfont NNNNN` (Source Serif 4 Italic renamed).
+fn numbered(n: usize) -> Vec<u8> {
+    renamed_from("SourceSerif4-It.ttf", "Source Serif 4", &format!("Userfont {n:05}"))
+}
+
+/// Font files `db` read, whole or in part, so far.
+fn reads(db: &FontDb) -> usize {
+    db.files.reads.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A database started afresh over the font folder `dir`, as the next start of the app makes one.
+fn restart(dir: &Path) -> (FontDb, Vec<UserFont>, Vec<(String, String)>) {
+    let db = db();
+    let (loaded, skipped) = db.load_user_fonts(dir);
+    (db, loaded, skipped)
+}
+
+#[test]
+fn a_start_reads_none_of_the_fonts_its_catalogue_describes() {
+    // What a start costs doesn't grow with the added fonts it doesn't use: with 1 font or 8, the
+    // catalogue lists them all and no font file is read, nor any byte of one kept.
+    for n in [1, 8] {
+        let dir = temp_dir(&format!("unused-{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..n {
+            std::fs::write(dir.join(format!("u{i}.ttf")), numbered(i)).unwrap();
+        }
+        let (first, _, _) = restart(&dir);
+        assert_eq!(reads(&first), n, "the first start reads each font once, to catalogue it");
+        let (db, loaded, skipped) = restart(&dir);
+        assert_eq!(reads(&db), 0, "{n} fonts");
+        assert_eq!((loaded.len(), skipped.len()), (n, 0));
+        assert!((0..n).all(|i| db.has_family(&format!("Userfont {i:05}"))));
+        assert_eq!(db.loaded_font_bytes(), 0, "no added font is held until it is used");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn an_added_font_is_read_when_a_document_first_uses_it() {
+    let dir = temp_dir("first-use");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    std::fs::write(dir.join("b.ttf"), numbered(2)).unwrap();
+    restart(&dir);
+    let (db, _, _) = restart(&dir);
+    assert_eq!(reads(&db), 0);
+    // Resolving the family reads that one file, once: its faces are checked against it before
+    // anything uses their metrics.
+    let face = db.face("Userfont 00001", "Italic");
+    assert_eq!(face.family, "Userfont 00001");
+    assert!(face.ascent > 0.0);
+    assert_eq!(reads(&db), 1);
+    // Shaping text in it, or resolving it again, reads nothing more.
+    assert!(crate::shape(&face, "office", &[], |c| c).iter().all(|g| g.gid != 0 && g.x_advance > 0));
+    crate::shape(&face, "affine", &[], |c| c);
+    db.face("Userfont 00001", "Italic");
+    assert_eq!(reads(&db), 1);
+    assert_eq!(db.loaded_font_bytes(), std::fs::metadata(dir.join("a.ttf")).unwrap().len() as usize);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_catalogue_follows_files_replaced_or_removed_since() {
+    let dir = temp_dir("refresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..3 {
+        std::fs::write(dir.join(format!("u{i}.ttf")), numbered(i)).unwrap();
+    }
+    restart(&dir);
+    // Replaced by another font (another size, so the change shows on any file system's clock).
+    std::fs::write(dir.join("u1.ttf"), renamed("SourceSans3-Bold.ttf", "Replaced Sans")).unwrap();
+    std::fs::remove_file(dir.join("u2.ttf")).unwrap();
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!(reads(&db), 1, "only the replaced file is read again");
+    assert_eq!(loaded.len(), 2);
+    assert!(db.has_family("Replaced Sans") && db.has_family("Userfont 00000"));
+    assert!(!db.has_family("Userfont 00001") && !db.has_family("Userfont 00002"));
+    // The catalogue no longer describes them: the next start reads nothing.
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!((reads(&db), loaded.len()), (0, 2));
+    assert!(db.has_family("Replaced Sans"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_damaged_file_is_skipped_with_its_reason_at_every_start() {
+    let dir = temp_dir("damaged");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("good.ttf"), numbered(1)).unwrap();
+    std::fs::write(dir.join("cut.ttf"), &numbered(2)[..100]).unwrap();
+    std::fs::write(dir.join("empty.ttf"), b"").unwrap();
+    let (_, loaded, first) = restart(&dir);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(first.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["cut.ttf", "empty.ttf"]);
+    let (db, loaded, again) = restart(&dir);
+    assert_eq!(again, first, "skipped for the same reasons");
+    // Read again (a file repaired since would be used), the catalogued one isn't.
+    assert_eq!((reads(&db), loaded.len()), (2, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `font` (TrueType) with `name` replaced by a table naming family `family` with `instances`
+/// (style, weight) named instances on a `wght` axis from 100 to 900: a variable font whose
+/// instances share its outlines.
+fn with_named_instances(font: &[u8], family: &str, instances: &[(&str, u16)]) -> Vec<u8> {
+    let mut names: Vec<(u16, String)> = vec![(1, family.into()), (2, "Regular".into())];
+    names.extend(instances.iter().enumerate().map(|(i, (style, _))| (256 + i as u16, style.to_string())));
+    let mut name = vec![0, 0];
+    name.extend_from_slice(&(names.len() as u16).to_be_bytes());
+    name.extend_from_slice(&(6 + 12 * names.len() as u16).to_be_bytes());
+    let mut strings = Vec::new();
+    for (id, text) in &names {
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for v in [3, 1, 0x409, *id, utf16.len() as u16, strings.len() as u16] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        strings.extend(utf16);
+    }
+    name.extend(strings);
+    let mut fvar = Vec::new();
+    for v in [1u16, 0, 16, 2, 1, 20, instances.len() as u16, 8] {
+        fvar.extend_from_slice(&v.to_be_bytes());
+    }
+    fvar.extend_from_slice(b"wght");
+    for v in [100u32 << 16, 400 << 16, 900 << 16] {
+        fvar.extend_from_slice(&v.to_be_bytes());
+    }
+    fvar.extend_from_slice(&[0, 0, 0, 2]);
+    for (i, (_, weight)) in instances.iter().enumerate() {
+        fvar.extend_from_slice(&(256 + i as u16).to_be_bytes());
+        fvar.extend_from_slice(&[0, 0]);
+        fvar.extend_from_slice(&(u32::from(*weight) << 16).to_be_bytes());
+    }
+    let mut t: Vec<([u8; 4], Vec<u8>)> = tables(font).into_iter().filter(|(tag, _)| tag != b"name").collect();
+    t.push((*b"name", name));
+    t.push((*b"fvar", fvar));
+    t.sort_by_key(|(tag, _)| *tag);
+    super::super::mini_font(&t)
+}
+
+/// What layout, fallback and the font lists read of a face, and what drawing it gives.
+fn described(face: &super::super::FontFace) -> String {
+    let sample = "aAgé€ß–—…ΩЖ中😀\u{0E01}";
+    let covers: String = sample.chars().map(|c| if face.covers(c) { '1' } else { '0' }).collect();
+    let shaped: Vec<(u32, i32)> = crate::shape(face, "office Wave", &[], |c| c).iter().map(|g| (g.gid, g.x_advance)).collect();
+    let location: Vec<f32> = face.location().coords().iter().map(|c| c.to_f32()).collect();
+    format!(
+        "{} | {} | {} | {:?} {:?} {:?} | w{} i{} | {} {} {} {} {} {} | ea{} se{} lt{} | {:?} {:?} | {covers} | {shaped:?} | {:?}",
+        face.family,
+        face.style,
+        face.legacy_family,
+        face.full_name,
+        face.postscript,
+        face.local_names,
+        face.weight,
+        face.italic,
+        face.upem,
+        face.ascent,
+        face.descent,
+        face.cap_height,
+        face.x_height,
+        face.avg_char_width,
+        face.is_east_asian(),
+        face.is_serif(),
+        face.has_layout_tables(),
+        face.coords,
+        location,
+        face.hb().map(|hb| hb.normalized_coords().to_vec()),
+    )
+}
+
+#[test]
+fn catalogued_faces_answer_and_draw_as_loaded_faces_do() {
+    // Each face listed from the catalogue (and read when used) gives what the same face made from
+    // the whole file gives: names, weight, metrics, the answers fallback asks, and its glyphs.
+    let regular = renamed("SourceSans3-Regular.ttf", "Userfont Coll");
+    let bold = renamed("SourceSans3-Bold.ttf", "Userfont Coll");
+    let fonts: Vec<(&str, Vec<u8>)> = vec![
+        ("it.ttf", renamed("SourceSans3-It.ttf", FAMILY)),
+        ("serif.ttf", renamed_from("SourceSerif4-BoldIt.ttf", "Source Serif 4", "Userfont Serif")),
+        ("mono.ttf", renamed_from("JetBrainsMono-Regular.ttf", "JetBrains Mono", "Userfont Monos")),
+        ("medium.ttf", renamed_from("Inter-Medium.ttf", "Inter", "Ufont")),
+        ("coll.ttc", super::super::tests::sysfonts::collection(&[regular, bold])),
+        ("vars.ttf", with_named_instances(&renamed("SourceSans3-Regular.ttf", "Userfont Vars"), "Userfont Vars", &[("Light", 300), ("Black", 900)])),
+    ];
+    let dir = temp_dir("described");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, bytes) in &fonts {
+        std::fs::write(dir.join(file), bytes).unwrap();
+    }
+    restart(&dir);
+    let (db, loaded, skipped) = restart(&dir);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(reads(&db), 0);
+    let mut faces = 0;
+    for (file, bytes) in &fonts {
+        let font = loaded.iter().find(|f| f.file == *file).unwrap();
+        let whole = check_faces(FontBytes::Owned(Arc::new(bytes.clone()))).unwrap();
+        assert_eq!(font.faces.len(), whole.len(), "{file}");
+        for made in &whole {
+            let listed = db.face(&made.family, &made.style);
+            assert_eq!(described(&listed), described(made), "{file}");
+            faces += 1;
+        }
+    }
+    assert_eq!(faces, 8, "one face per file, two in the collection, two named instances");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_added_font_whose_file_is_gone_when_first_used_falls_back() {
+    let dir = temp_dir("gone");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    // The first start reads the file itself (there is no catalogue yet); the others list it.
+    let (read_it, _, _) = restart(&dir);
+    let (db, _, _) = restart(&dir);
+    let (previewing, _, _) = restart(&dir);
+    std::fs::remove_file(dir.join("a.ttf")).unwrap();
+    let generation = db.generation();
+    // Checked against its file before it is handed out: there is nothing to draw it with, so its
+    // text is drawn in the fallback, it is no longer listed, and lookups made with it are made again.
+    assert_eq!(db.face("Userfont 00001", "Italic").family, super::super::FALLBACK_FAMILY);
+    assert!(!db.is_loaded("Userfont 00001") && db.user_fonts().is_empty());
+    assert!(db.generation() > generation);
+    // A font list preview finds the same: no face to draw its name in, and it is no longer listed.
+    assert!(previewing.preview_face("Userfont 00001").is_none());
+    assert!(previewing.user_fonts().is_empty());
+    // So does a start that read the file itself, rather than handing out what it read then.
+    assert_eq!(read_it.face("Userfont 00001", "Italic").family, super::super::FALLBACK_FAMILY);
+    assert!(read_it.user_fonts().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn previewing_an_added_font_it_does_not_use_keeps_none_of_it() {
+    // As with installed fonts (#848): a font list draws each family's name in its own face.
+    let dir = temp_dir("preview");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let (db, _, _) = restart(&dir);
+    let preview = db.preview_face("Userfont 00001").unwrap();
+    assert!(preview.glyph_for('W') != 0);
+    assert_eq!(db.loaded_font_bytes(), 0);
+    // Once a document uses the font, the preview shares its face.
+    let used = db.face("Userfont 00001", "Italic");
+    used.glyph_for('W');
+    assert_eq!(db.preview_face("Userfont 00001").unwrap().id(), used.id());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_damaged_or_impossible_catalogue_is_made_again_from_the_fonts() {
+    let dir = temp_dir("bad-catalogue");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let path = dir.join(catalog::CATALOG_FILE);
+    let good = std::fs::read_to_string(&path).unwrap();
+    let upem = number_after(&good, "\"upem\":");
+    let zero_upem = good.replacen(&format!("\"upem\":{upem}"), "\"upem\":0.0", 1);
+    assert_ne!(zero_upem, good);
+    for bad in [good[..good.len() / 2].to_string(), zero_upem, "[1, 2".to_string()] {
+        std::fs::write(&path, &bad).unwrap();
+        let (db, loaded, skipped) = restart(&dir);
+        assert_eq!((loaded.len(), skipped.len()), (1, 0));
+        assert_eq!(reads(&db), 1, "the font is read again");
+        assert_eq!(db.face("Userfont 00001", "Italic").upem, upem.parse::<f64>().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The number written after the first `key` in `json`, as written.
+fn number_after(json: &str, key: &str) -> String {
+    let at = json.find(key).unwrap() + key.len();
+    json[at..].chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+')).collect()
+}
+
+#[test]
+fn fonts_added_or_removed_in_a_session_are_catalogued_for_the_next_start() {
+    let dir = temp_dir("session");
+    let db = db();
+    db.load_user_fonts(&dir);
+    db.install_font("one.ttf", &numbered(1)).unwrap();
+    db.install_font("two.ttf", &numbered(2)).unwrap();
+    let (next, loaded, _) = restart(&dir);
+    assert_eq!((reads(&next), loaded.len()), (0, 2), "listed without reading them");
+    next.remove_user_font("Userfont 00001").unwrap();
+    let (last, loaded, _) = restart(&dir);
+    assert_eq!((reads(&last), loaded.len()), (0, 1));
+    assert!(last.has_family("Userfont 00002") && !last.has_family("Userfont 00001"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The catalogue's identity, staleness, integrity and writes: each test fails without the
+// protection it guards.
+
+/// Two files whose names aren't valid Unicode but read the same once made text
+/// (`font-\u{FFFD}.ttf`), with equal sizes and times, as legacy-encoded names restored from an
+/// archive can be. Each keeps its own fonts, and removing one removes its own file.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn files_whose_names_read_alike_keep_their_own_fonts() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = temp_dir("alike");
+    std::fs::create_dir_all(&dir).unwrap();
+    let named = |b: u8| dir.join(std::ffi::OsStr::from_bytes(&[b"font-".as_slice(), &[b], b".ttf"].concat()));
+    let (one, two) = (named(0xFE), named(0xFF));
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for (path, n) in [(&one, 1), (&two, 2)] {
+        std::fs::write(path, numbered(n)).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+    assert_eq!(restart(&dir).1.len(), 2);
+    let (db, loaded, skipped) = restart(&dir);
+    assert_eq!((loaded.len(), skipped.len()), (2, 0), "{skipped:?}");
+    assert!(db.has_family("Userfont 00001") && db.has_family("Userfont 00002"));
+    assert_eq!(reads(&db), 0, "each listed from its own entry");
+    db.remove_user_font("Userfont 00002").unwrap();
+    assert!(one.exists() && !two.exists(), "the removed font's own file is deleted");
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!(loaded.len(), 1);
+    assert!(db.has_family("Userfont 00001") && !db.has_family("Userfont 00002"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The catalogue's text with `edit` applied to its JSON (what comes before it kept as it was), as
+/// a hand edit or a damaged disk could leave it: still a catalogue to read.
+fn edit_catalogue(dir: &Path, edit: impl FnOnce(&str) -> String) {
+    let path = dir.join(catalog::CATALOG_FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = text.find('{').unwrap();
+    let edited = format!("{}{}", &text[..at], edit(&text[at..]));
+    assert_ne!(edited, text);
+    std::fs::write(&path, edited).unwrap();
+}
+
+/// Where the words of a line set in `face` at 12 pt begin and end, in points, as layout places
+/// them: shaped advances over the face's em.
+fn word_positions(face: &super::super::FontFace) -> Vec<f64> {
+    let width = |text: &str| crate::shape(face, text, &[], |c| c).iter().map(|g| f64::from(g.x_advance)).sum::<f64>() * 12.0 / face.upem;
+    let mut x = 0.0;
+    let mut at = Vec::new();
+    for word in "Quiet fields and silver leaves".split(' ') {
+        at.push(x);
+        x += width(word);
+        at.push(x);
+        x += width(" ");
+    }
+    at
+}
+
+#[test]
+fn a_cached_metric_unlike_the_font_never_reaches_layout() {
+    // A catalogue that still reads as one but gives the font a tenth of its em: words set in the
+    // font stand where the font itself puts them, at the first start after and at the next.
+    let dir = temp_dir("metric");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    let eager = db();
+    eager.install_font("a.ttf", &numbered(1)).unwrap();
+    let reference = eager.face("Userfont 00001", "Italic");
+    restart(&dir);
+    edit_catalogue(&dir, |json| {
+        let upem = number_after(json, "\"upem\":");
+        json.replacen(&format!("\"upem\":{upem}"), &format!("\"upem\":{:?}", upem.parse::<f64>().unwrap() / 10.0), 1)
+    });
+    for _ in 0..2 {
+        let (db, loaded, _) = restart(&dir);
+        assert_eq!(loaded.len(), 1);
+        let face = db.face("Userfont 00001", "Italic");
+        assert_eq!((face.upem, face.ascent, face.descent), (reference.upem, reference.ascent, reference.descent));
+        assert_eq!(word_positions(&face), word_positions(&reference));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wait until the file system's clock is past when `path` last changed (file times can be coarse,
+/// a few milliseconds), so a rewrite now comes later than the catalogue, as any restore does.
+#[cfg(unix)]
+fn after_last_change(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let changed = |p: &Path| std::fs::metadata(p).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
+    let before = changed(path);
+    let probe = path.with_extension("clock");
+    for _ in 0..2000 {
+        std::fs::write(&probe, b"").unwrap();
+        if changed(&probe) > before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let _ = std::fs::remove_file(&probe);
+}
+
+/// Write `bytes` over the font file at `path` in place keeping its size and modification time, as
+/// a restore can.
+#[cfg(unix)]
+fn rewrite_keeping_size_and_time(path: &Path, bytes: &[u8]) {
+    let meta = std::fs::metadata(path).unwrap();
+    assert_eq!(meta.len(), bytes.len() as u64);
+    after_last_change(path);
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_font_replaced_keeping_size_and_time_is_read_again() {
+    let dir = temp_dir("same-stamp");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    rewrite_keeping_size_and_time(&dir.join("a.ttf"), &numbered(2));
+    let (db, loaded, skipped) = restart(&dir);
+    assert_eq!((loaded.len(), skipped.len()), (1, 0));
+    assert!(db.has_family("Userfont 00002") && !db.has_family("Userfont 00001"));
+    assert_eq!(db.face("Userfont 00002", "Italic").family, "Userfont 00002");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_font_damaged_keeping_size_and_time_is_skipped() {
+    let dir = temp_dir("same-stamp-damaged");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    // The signature kept, nothing else.
+    let mut damaged = numbered(1);
+    damaged[4..].fill(0);
+    rewrite_keeping_size_and_time(&dir.join("a.ttf"), &damaged);
+    let (db, loaded, skipped) = restart(&dir);
+    assert_eq!(loaded.len(), 0);
+    assert_eq!(skipped.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["a.ttf"]);
+    assert_eq!(db.face("Userfont 00001", "Italic").family, super::super::FALLBACK_FAMILY);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_damaged_font_repaired_keeping_size_and_time_is_used() {
+    let dir = temp_dir("repaired");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.ttf");
+    let mut damaged = numbered(1);
+    damaged[4..].fill(0);
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for bytes in [damaged, numbered(1)] {
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        restart(&dir);
+    }
+    let (db, loaded, skipped) = restart(&dir);
+    assert_eq!((loaded.len(), skipped.len()), (1, 0), "{skipped:?}");
+    assert_eq!(db.face("Userfont 00001", "Italic").family, "Userfont 00001");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `font` (TrueType) with its `head` table's units per em set to `upem`: the same size, other
+/// metrics.
+#[cfg(windows)]
+fn with_upem(font: &[u8], upem: u16) -> Vec<u8> {
+    let n = u16::from_be_bytes([font[4], font[5]]) as usize;
+    let head = (0..n).map(|i| &font[12 + i * 16..28 + i * 16]).find(|r| &r[..4] == b"head").unwrap();
+    let at = u32::from_be_bytes(head[8..12].try_into().unwrap()) as usize + 18;
+    let mut out = font.to_vec();
+    out[at..at + 2].copy_from_slice(&upem.to_be_bytes());
+    out
+}
+
+/// Windows keeps no status-change time: a font this start read itself (new since the catalogue)
+/// and then rewritten in place, keeping its size and times, is checked when first used, so its
+/// metrics come from the file as it is now.
+#[cfg(windows)]
+#[test]
+fn a_font_read_at_start_then_rewritten_keeping_its_stamp_is_checked_when_first_used() {
+    let dir = temp_dir("rewritten-after-scan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.ttf");
+    std::fs::write(&path, numbered(1)).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!(loaded.len(), 1);
+    let rewritten = with_upem(&numbered(1), 2000);
+    assert_eq!(rewritten.len() as u64, std::fs::metadata(&path).unwrap().len());
+    std::fs::write(&path, &rewritten).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    assert_eq!(db.face("Userfont 00001", "Italic").upem, 2000.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_catalogue_write_leaves_another_writers_unfinished_file_alone() {
+    // Another instance of the app is part-way through writing the catalogue (a shell holding the
+    // temporary file open, half written) when this one writes it: each publishes only its own
+    // whole file, and a reader finds a whole catalogue, old or new, throughout.
+    use std::io::{BufRead, Write};
+    let dir = temp_dir("two-writers");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let catalogue = dir.join(catalog::CATALOG_FILE);
+    // What the other writer publishes: a whole catalogue (describing a.ttf only).
+    let whole = dir.with_extension("whole");
+    std::fs::copy(&catalogue, &whole).unwrap();
+    let half = std::fs::metadata(&whole).unwrap().len() / 2;
+    let theirs = dir.join(format!("{}.part", catalog::CATALOG_FILE));
+    let script = r#"exec 3>"$1" && head -c "$2" "$3" >&3 && echo ready && read go && tail -c +"$(($2 + 1))" "$3" >&3 && exec 3>&- && mv "$1" "$4" && echo done"#;
+    let mut other = std::process::Command::new("sh")
+        .args(["-c", script, "other-writer"])
+        .arg(&theirs)
+        .arg(half.to_string())
+        .arg(&whole)
+        .arg(&catalogue)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = std::io::BufReader::new(other.stdout.take().unwrap());
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    // This instance writes the catalogue meanwhile: a font was added.
+    std::fs::write(dir.join("b.ttf"), numbered(2)).unwrap();
+    assert_eq!(restart(&dir).1.len(), 2);
+    assert_eq!(std::fs::metadata(&theirs).map(|m| m.len()).ok(), Some(half), "the other writer's file is left alone");
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!((reads(&db), loaded.len()), (0, 2), "the whole of what this instance wrote");
+    writeln!(other.stdin.take().unwrap(), "go").unwrap();
+    line.clear();
+    said.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "done");
+    assert!(other.wait().unwrap().success());
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!((reads(&db), loaded.len()), (1, 2), "the whole of what it wrote: b.ttf, which it didn't describe, is read");
+    let _ = std::fs::remove_file(&whole);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Give the first face the catalogue in `dir` describes twice its ascent, in a catalogue that is
+/// still whole (its digest made again), as a build describing faces another way could leave it.
+fn double_first_ascent(dir: &Path) {
+    edit_catalogue(dir, |json| {
+        let ascent = number_after(json, "\"ascent\":");
+        json.replacen(&format!("\"ascent\":{ascent}"), &format!("\"ascent\":{:?}", ascent.parse::<f64>().unwrap() * 2.0), 1)
+    });
+    catalog::reseal(dir);
+}
+
+/// Give the first font the catalogue in `dir` describes, [`numbered`] 1, the names of the Regular of
+/// [`FAMILY`], in a catalogue that is still whole.
+fn misname_first(dir: &Path) {
+    edit_catalogue(dir, |json| json.replace("Userfont 00001", FAMILY).replacen("\"Italic\"", "\"Regular\"", 1));
+    catalog::reseal(dir);
+}
+
+#[test]
+fn a_whole_catalogue_unlike_a_file_is_corrected_when_the_font_is_first_used() {
+    // A catalogue whose digest matches but whose entry doesn't fit its file: believed at start,
+    // then the face is checked against the file before it is handed out, made again from it, and
+    // the catalogue corrected.
+    let dir = temp_dir("unfit");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    let eager = db();
+    eager.install_font("a.ttf", &numbered(1)).unwrap();
+    let reference = eager.face("Userfont 00001", "Italic");
+    restart(&dir);
+    double_first_ascent(&dir);
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!((reads(&db), loaded.len()), (0, 1), "a whole catalogue is believed at start");
+    let generation = db.generation();
+    let face = db.face("Userfont 00001", "Italic");
+    assert_eq!(described(&face), described(&reference));
+    assert_eq!(reads(&db), 1);
+    assert!(db.generation() > generation, "lookups made with the faces it replaced are made again");
+    assert_eq!(db.user_fonts()[0].faces, [("Userfont 00001".to_string(), "Italic".to_string())]);
+    // Corrected for the next start: listed without reading the file, then found fitting when
+    // first handed out.
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!((reads(&db), loaded.len()), (0, 1));
+    let generation = db.generation();
+    assert_eq!(db.face("Userfont 00001", "Italic").ascent, reference.ascent);
+    assert_eq!((reads(&db), db.generation()), (1, generation));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_fallback_search_checks_a_catalogued_face() {
+    // With only the added font loaded, each fallback search has to choose it: from a whole
+    // catalogue that doubles its ascent, each hands out the face as the file has it.
+    let dir = temp_dir("fallbacks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    let eager = db();
+    eager.install_font("a.ttf", &numbered(1)).unwrap();
+    let reference = eager.face("Userfont 00001", "Italic");
+    restart(&dir);
+    double_first_ascent(&dir);
+    let unlike = std::fs::read(dir.join(catalog::CATALOG_FILE)).unwrap();
+    type Search = fn(&FontDb) -> Option<Arc<super::super::FontFace>>;
+    let searches: [(&str, Search); 3] = [
+        ("fallback_for", |db| db.fallback_for('a', u32::MAX)),
+        ("fallback_for_run", |db| db.fallback_for_run(&['a', 'b'], u32::MAX, false, false)),
+        ("fallback_for_diagram", |db| db.fallback_for_diagram(&['a', 'b'], u32::MAX, true)),
+    ];
+    for (search, pick) in searches {
+        // Each search from the same catalogue: the one before it corrected the catalogue.
+        std::fs::write(dir.join(catalog::CATALOG_FILE), &unlike).unwrap();
+        let (db, loaded, _) = restart(&dir);
+        assert_eq!(loaded.len(), 1);
+        db.faces.write().unwrap().retain(|f| matches!(f.bytes, FontBytes::File(_)));
+        let face = pick(&db).unwrap();
+        assert_eq!((face.family.as_str(), face.ascent), ("Userfont 00001", reference.ascent), "{search}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_axis_style_is_made_from_a_checked_face() {
+    // A whole catalogue that gives a variable font's Black instance another weight: a style at
+    // other axis values made from it (`Black {opsz:12}`) has the weight and location the file
+    // gives that instance.
+    let dir = temp_dir("axis-style");
+    std::fs::create_dir_all(&dir).unwrap();
+    let font = with_named_instances(&renamed("SourceSans3-Regular.ttf", "Userfont Vars"), "Userfont Vars", &[("Light", 300), ("Black", 900)]);
+    std::fs::write(dir.join("vars.ttf"), &font).unwrap();
+    let eager = db();
+    eager.install_font("vars.ttf", &font).unwrap();
+    let reference = eager.face("Userfont Vars", "Black {opsz:12}");
+    restart(&dir);
+    // The Black instance's `wght` coordinate, 900, made 100, and the digest made again.
+    edit_catalogue(&dir, |json| json.replacen("[[119,103,104,116],900.0]", "[[119,103,104,116],100.0]", 1));
+    catalog::reseal(&dir);
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!(loaded.len(), 1);
+    let face = db.face("Userfont Vars", "Black {opsz:12}");
+    assert_eq!((face.weight, &face.coords), (reference.weight, &reference.coords));
+    // Made after the check, so no later correction takes it out of the face list.
+    db.face("Userfont Vars", "Black");
+    assert!(db.read_faces().iter().any(|f| f.id == face.id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_catalogue_write_that_never_finished_is_cleared_away_later() {
+    let dir = temp_dir("abandoned");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    let old = dir.join(format!("{}.1-0.part", catalog::CATALOG_FILE));
+    let young = dir.join(format!("{}.2-0.part", catalog::CATALOG_FILE));
+    let others = ["-notes.part", ".part", ".1-b.part", ".a-0.part", ".+1-0.part", ".1-00.part", ".4294967296-0.part"]
+        .map(|end| dir.join(format!("{}{end}", catalog::CATALOG_FILE)));
+    for path in [&old, &young].into_iter().chain(&others) {
+        std::fs::write(path, b"{\"format\"").unwrap();
+    }
+    let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    for path in [&old].into_iter().chain(&others) {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(hours_ago).unwrap();
+    }
+    assert_eq!(restart(&dir).1.len(), 1);
+    assert!(!old.exists(), "left by a writer that stopped long ago");
+    assert!(young.exists(), "another writer may still be writing it");
+    for path in others {
+        assert!(path.exists(), "{} isn't a name a catalogue write uses", path.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `font` (TrueType) mapping `n` characters no other font maps, each apart from the next: every
+/// second one from U+50000.
+fn mapping_apart(font: &[u8], n: u32) -> Vec<u8> {
+    let mut cmap = Vec::new();
+    // One subtable (Windows, full Unicode) in format 12, with a group for each character.
+    for v in [0u16, 1, 3, 10, 0, 12, 12, 0] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [16 + 12 * n, 0, n] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    for c in (0..n).map(|i| 0x5_0000 + 2 * i) {
+        for v in [c, c, 1] {
+            cmap.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let t: Vec<([u8; 4], Vec<u8>)> = tables(font).into_iter().map(|(tag, data)| (tag, if tag == *b"cmap" { cmap.clone() } else { data })).collect();
+    super::super::mini_font(&t)
+}
+
+#[test]
+fn a_font_mapping_more_separate_characters_than_are_indexed_is_a_fallback_for_them_all() {
+    let dir = temp_dir("apart");
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = u32::try_from(super::super::Coverage::MAX_RANGES).unwrap() + 2;
+    std::fs::write(dir.join("a.ttf"), mapping_apart(&numbered(1), n)).unwrap();
+    restart(&dir);
+    let (db, loaded, _) = restart(&dir);
+    assert_eq!(loaded.len(), 1);
+    let fallback = |i: u32| db.fallback_for(char::from_u32(0x5_0000 + i).unwrap(), u32::MAX).map(|f| f.family.clone());
+    for i in [0, 2 * (n - 1)] {
+        assert_eq!(fallback(i).as_deref(), Some("Userfont 00001"), "the character {i} after the first");
+        assert_eq!(fallback(i + 1), None);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_web_font_named_as_a_plain_one_is_a_fallback_before_it_is_first_used() {
+    // A WOFF or WOFF2 file put in the folder by hand as `a.ttf`: a fallback search has to unpack
+    // it to see what it maps, and keeps none of it until it is the font chosen.
+    let regular = renamed("SourceSans3-Regular.ttf", FAMILY);
+    // Read as a plain font's, the directory of this one would give a `cmap` that isn't there.
+    let mut opentype = renamed_from("Inter-Regular.ttf", "Inter", "Ufont");
+    opentype[..4].copy_from_slice(b"OTTO");
+    for (kind, family, packed) in [("woff", FAMILY, woff1(&regular)), ("woff2", FAMILY, woff2(&regular)), ("otto", "Ufont", woff1(&opentype))] {
+        let dir = temp_dir(&format!("web-{kind}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), packed).unwrap();
+        restart(&dir);
+        let (db, loaded, _) = restart(&dir);
+        assert_eq!(loaded.len(), 1);
+        db.faces.write().unwrap().retain(|f| matches!(f.bytes, FontBytes::File(_)));
+        assert!(db.fallback_for('中', u32::MAX).is_none());
+        assert_eq!(db.loaded_font_bytes(), 0, "{kind}");
+        assert_eq!(db.fallback_for('a', u32::MAX).map(|f| f.family.clone()).as_deref(), Some(family), "{kind}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_preview_has_the_coordinates_its_file_gives() {
+    // A whole catalogue that puts a variable font's Light instance elsewhere on its axis: the
+    // preview is the instance as the file has it, and the catalogue is corrected.
+    let dir = temp_dir("preview-unfit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let font = with_named_instances(&renamed("SourceSans3-Regular.ttf", "Userfont Vars"), "Userfont Vars", &[("Black", 900), ("Light", 300)]);
+    std::fs::write(dir.join("vars.ttf"), &font).unwrap();
+    restart(&dir);
+    edit_catalogue(&dir, |json| json.replacen("[[119,103,104,116],300.0]", "[[119,103,104,116],100.0]", 1));
+    catalog::reseal(&dir);
+    let light = [(*b"wght", 300.0_f32)];
+    assert_eq!(restart(&dir).0.preview_face("Userfont Vars").unwrap().coords, light);
+    assert_eq!(restart(&dir).0.find("Userfont Vars", "Light").unwrap().coords, light, "as the next start lists it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_font_removed_while_its_file_is_checked_stays_removed() {
+    let dir = temp_dir("removed-meanwhile");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let (db, _, _) = restart(&dir);
+    // A lookup has chosen the face and read its file. Before it has compared the two, the file is
+    // deleted and the font removed (with the file there, the removal would wait for that).
+    let face = db.find("Userfont 00001", "Italic").unwrap();
+    assert!(!face.data().is_empty());
+    std::fs::remove_file(dir.join("a.ttf")).unwrap();
+    db.remove_user_font("Userfont 00001").unwrap();
+    assert!(!db.checked(&face));
+    assert!(!db.is_loaded("Userfont 00001"));
+    assert!(catalog::read(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_catalogue_too_large_to_be_read_back_is_not_kept() {
+    // A font with more faces than the catalogue has room for (its limit is lower in tests) joins
+    // one it describes: that description stays, so later starts read only the font that joined.
+    let dir = temp_dir("too-large");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let styles: Vec<String> = (0..200).map(|i| format!("Style {i}")).collect();
+    let instances: Vec<(&str, u16)> = styles.iter().map(|s| (s.as_str(), 400)).collect();
+    let vars = with_named_instances(&renamed("SourceSans3-Regular.ttf", "Userfont Vars"), "Userfont Vars", &instances);
+    std::fs::write(dir.join("vars.ttf"), vars).unwrap();
+    for start in 1..=2 {
+        let (db, loaded, _) = restart(&dir);
+        assert_eq!((reads(&db), loaded.len()), (1, 2), "start {start}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Have the font file at `path` rewritten with `bytes` as `db` next reads a font file.
+fn rewrite_as_it_reads(db: &FontDb, path: &Path, bytes: Vec<u8>) {
+    let path = path.to_path_buf();
+    *db.files.read_hook.lock().unwrap() = Some(Box::new(move || std::fs::write(&path, &bytes).unwrap()));
+}
+
+#[test]
+fn a_font_rewritten_before_or_as_it_is_first_read_waits_for_the_next_start() {
+    // Another font is written over the file since the start, or just as the file, found to be the
+    // one listed, is read: it isn't used for the font listed, nor listed itself until then.
+    for as_read in [false, true] {
+        let dir = temp_dir(&format!("rewritten-{as_read}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        restart(&dir);
+        let (db, _, _) = restart(&dir);
+        let other = renamed("SourceSans3-Bold.ttf", "Replaced Sans");
+        if as_read {
+            rewrite_as_it_reads(&db, &dir.join("a.ttf"), other);
+        } else {
+            std::fs::write(dir.join("a.ttf"), other).unwrap();
+        }
+        assert_eq!(db.face("Userfont 00001", "Italic").family, super::super::FALLBACK_FAMILY);
+        assert!(db.user_fonts().is_empty(), "as it is read: {as_read}");
+        assert_eq!(restart(&dir).0.face("Replaced Sans", "Bold").family, "Replaced Sans");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_font_rewritten_before_a_start_reads_it_is_listed_as_it_was_read() {
+    // The start has looked at both files' sizes and times when, as it reads the first, another font
+    // is written over the second: the description it makes of that one goes with the file it read,
+    // so the font can be used at once.
+    let dir = temp_dir("rewritten-at-start");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    std::fs::write(dir.join("b.ttf"), numbered(2)).unwrap();
+    let db = db();
+    rewrite_as_it_reads(&db, &dir.join("b.ttf"), renamed("SourceSans3-Bold.ttf", "Replaced Sans"));
+    assert_eq!(db.load_user_fonts(&dir).0.len(), 2);
+    assert_eq!(db.face("Replaced Sans", "Bold").family, "Replaced Sans");
+    assert_eq!(reads(&restart(&dir).0), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removing_a_family_deletes_no_file_that_holds_another() {
+    // A whole catalogue that gives the fonts of two files the names of a third font, as files
+    // rewritten in place can leave it on Windows: asked to remove that font, the database finds
+    // what the files hold and deletes neither.
+    let dir = temp_dir("removed-unfit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = [1, 2].map(|n| dir.join(format!("u{n}.ttf")));
+    for (path, n) in paths.iter().zip([1, 2]) {
+        std::fs::write(path, numbered(n)).unwrap();
+    }
+    restart(&dir);
+    edit_catalogue(&dir, |json| json.replace("Userfont 00001", "Userfont 00003").replace("Userfont 00002", "Userfont 00003"));
+    catalog::reseal(&dir);
+    let (db, _, _) = restart(&dir);
+    assert!(db.has_family("Userfont 00003"), "a whole catalogue is believed at start");
+    let removed = db.remove_user_font("Userfont 00003");
+    assert!(paths.iter().all(|p| p.exists()), "{removed:?}");
+    assert_eq!(removed, Err(UserFontError::NotUserFont("Userfont 00003".into())));
+    // A file goes with the font it holds.
+    db.remove_user_font("Userfont 00001").unwrap();
+    assert!(!paths[0].exists() && paths[1].exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exchange the folders `a` and `b`. The files in them keep their stamps.
+fn exchange(a: &Path, b: &Path) {
+    let aside = a.with_extension("aside");
+    for (from, to) in [(a, aside.as_path()), (b, a), (aside.as_path(), b)] {
+        std::fs::rename(from, to).unwrap();
+    }
+}
+
+/// The font folder `name` and another, each with a Regular and a Bold in one file: they differ in
+/// that the other's Bold maps U+50002 too.
+fn with_another_map(name: &str) -> (PathBuf, PathBuf) {
+    let (dir, other) = (temp_dir(name), temp_dir(&format!("{name}-other")));
+    for (folder, n) in [(&dir, 1), (&other, 2)] {
+        std::fs::create_dir_all(folder).unwrap();
+        let faces = [("SourceSans3-Regular.ttf", 1), ("SourceSans3-Bold.ttf", n)].map(|(f, n)| mapping_apart(&renamed(f, FAMILY), n));
+        std::fs::write(folder.join("a.ttc"), super::super::tests::sysfonts::collection(&faces)).unwrap();
+    }
+    restart(&dir);
+    (dir, other)
+}
+
+#[test]
+fn a_font_read_whole_is_a_fallback_for_what_it_maps() {
+    // A fallback search reads a face's character map before the font's file is read whole, and
+    // finds other contents there under the same stamp, as before a rewrite in place that Windows
+    // can't tell (here another folder is in the font folder's place meanwhile). Once a face of the
+    // file is used, each is a fallback for the characters that it maps in the file as read.
+    let (dir, before) = with_another_map("map");
+    for changed in [false, true] {
+        let (db, _, _) = restart(&dir);
+        let bold = db.find(FAMILY, "Bold").unwrap();
+        if changed {
+            let (dir, before) = (dir.clone(), before.clone());
+            *db.files.read_hook.lock().unwrap() = Some(Box::new(move || exchange(&dir, &before)));
+        }
+        assert_eq!(bold.covers('\u{50002}'), changed);
+        if changed {
+            exchange(&dir, &before);
+        }
+        db.face(FAMILY, "Regular");
+        assert!(db.fallback_for('\u{50002}', u32::MAX).is_none(), "the file read maps no such character");
+        assert_eq!(db.find(FAMILY, "Bold").unwrap().id() == bold.id(), !changed, "faces that fit stay");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&before);
+}
+
+#[test]
+fn a_font_read_whole_during_a_search_is_a_fallback_for_what_it_maps() {
+    // As above, but the font's file is read whole and checked while the search, which has found the
+    // stamp to be the one listed, has yet to read the map. The search goes on 200 ms after the file
+    // was read, or once the check has ended: one that waits for the search is still at it then.
+    let (dir, before) = with_another_map("map-meanwhile");
+    let (db, _, _) = restart(&dir);
+    let bold = db.find(FAMILY, "Bold").unwrap();
+    let (searching, begun) = std::sync::mpsc::channel();
+    let (checked, ended) = std::sync::mpsc::channel();
+    let (face, from, to) = (bold.clone(), dir.clone(), before.clone());
+    *db.files.read_hook.lock().unwrap() = Some(Box::new(move || {
+        searching.send(()).unwrap();
+        let ended_in = |ms| ended.recv_timeout(std::time::Duration::from_millis(ms)).is_ok();
+        while !matches!(&face.bytes, FontBytes::File(file) if file.loaded()) && !ended_in(1) {}
+        ended_in(200);
+        exchange(&from, &to);
+    }));
+    let search = std::thread::spawn(move || bold.covers('\u{50002}'));
+    begun.recv().unwrap();
+    db.face(FAMILY, "Regular");
+    let _ = checked.send(());
+    assert!(search.join().unwrap(), "it has read the other map");
+    exchange(&dir, &before);
+    let fallback = ['\u{50000}', '\u{50002}'].map(|c| db.fallback_for(c, u32::MAX).is_some());
+    assert_eq!(fallback, [true, false], "as the file that was read maps them");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&before);
+}
+
+#[test]
+fn a_collection_face_is_a_fallback_for_its_own_characters_after_one_that_cannot_be_read() {
+    // The collection puts its first face past the end of the file: the font added has the other
+    // two, whose character maps differ.
+    let dir = temp_dir("cut-collection");
+    std::fs::create_dir_all(&dir).unwrap();
+    let faces = [("SourceSans3-It.ttf", 1), ("SourceSans3-Regular.ttf", 2), ("SourceSans3-Bold.ttf", 1)];
+    let mut collection = super::super::tests::sysfonts::collection(&faces.map(|(f, n)| mapping_apart(&renamed(f, FAMILY), n)));
+    collection[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+    std::fs::write(dir.join("a.ttc"), collection).unwrap();
+    restart(&dir);
+    let (db, _, _) = restart(&dir);
+    assert_eq!(db.styles(FAMILY), ["Regular", "Bold"]);
+    let fallback = db.fallback_for('\u{50002}', u32::MAX);
+    assert_eq!(fallback.map(|f| f.style.clone()).as_deref(), Some("Regular"), "the one face that maps it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn faces_left_out_for_one_described_wrongly_are_listed_once_that_is_corrected() {
+    // A whole catalogue gives a.ttf's font the names of a face in another file, alone there or
+    // beside a Bold, which is left out as a duplicate. Once a.ttf is found to hold another font,
+    // those names find the face left out, and its file is one font with all its faces.
+    let [regular, bold] = ["SourceSans3-Regular.ttf", "SourceSans3-Bold.ttf"].map(|f| renamed(f, FAMILY));
+    for (file, bytes, faces) in [("b.ttf", regular.clone(), 1), ("b.ttc", super::super::tests::sysfonts::collection(&[regular, bold]), 2)] {
+        let dir = temp_dir(&format!("left-out-{faces}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        std::fs::write(dir.join(file), bytes).unwrap();
+        // Two files of one font: removing it takes the first, and the second stays left out.
+        for twin in ["c.ttf", "d.ttf"] {
+            std::fs::write(dir.join(twin), numbered(2)).unwrap();
+        }
+        restart(&dir);
+        misname_first(&dir);
+        let (db, _, _) = restart(&dir);
+        db.remove_user_font("Userfont 00002").unwrap();
+        let face = db.face(FAMILY, "Regular");
+        assert_eq!((face.family.as_str(), face.style.as_str()), (FAMILY, "Regular"), "{file}");
+        let listed: Vec<(String, usize)> = db.user_fonts().into_iter().map(|u| (u.file, u.faces.len())).collect();
+        assert_eq!(listed, [("a.ttf".to_string(), 1), (file.to_string(), faces)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_font_in_use_keeps_what_was_read_when_a_face_left_out_joins_it() {
+    // As above, but the Bold beside the face left out is in use, so that b.ttc has been read and
+    // checked, and since then it was deleted: both are drawn from what was read. Also when b.ttc's
+    // own entry was wrong, so that its faces were made again from the file.
+    let faces = ["SourceSans3-Regular.ttf", "SourceSans3-Bold.ttf"].map(|f| renamed(f, FAMILY));
+    let both = super::super::tests::sysfonts::collection(&faces);
+    let whole = check_faces(FontBytes::Owned(Arc::new(both.clone()))).unwrap();
+    for made_again in [false, true] {
+        let dir = temp_dir(&format!("in-use-{made_again}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        std::fs::write(dir.join("b.ttc"), &both).unwrap();
+        restart(&dir);
+        misname_first(&dir);
+        if made_again {
+            edit_catalogue(&dir, |json| json.replacen("\"weight\":700.0", "\"weight\":600.0", 1));
+            catalog::reseal(&dir);
+        }
+        let (db, _, _) = restart(&dir);
+        assert_eq!(db.face(FAMILY, "Bold").weight, 700.0);
+        std::fs::remove_file(dir.join("b.ttc")).unwrap();
+        for made in &whole {
+            assert_eq!(described(&db.face(FAMILY, &made.style)), described(made), "made again: {made_again}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_font_is_refused_only_for_one_that_is_there() {
+    // A whole catalogue gives a.ttf's font the names of one that the user adds, or that a document
+    // embeds. It is added, as a.ttf is found to hold another font, and refused once it is there.
+    let regular = renamed("SourceSans3-Regular.ttf", FAMILY);
+    type Add = fn(&FontDb, &[u8]) -> bool;
+    let ways: [(&str, Add); 2] = [
+        ("added", |db, font| db.install_font("b.ttf", font).is_ok()),
+        ("embedded", |db, font| db.add_document_fonts(vec![(font.to_vec(), FAMILY.to_string())]) == 1),
+    ];
+    for (way, add) in ways {
+        let dir = temp_dir(&format!("refused-{way}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+        restart(&dir);
+        misname_first(&dir);
+        let (db, _, _) = restart(&dir);
+        assert_eq!([add(&db, &regular), add(&db, &regular)], [true, false], "{way}");
+        assert_eq!(db.face(FAMILY, "Regular").family, FAMILY);
+        assert_eq!(db.user_fonts()[0].families(), ["Userfont 00001"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_font_removed_while_another_is_corrected_is_not_listed_again() {
+    // A whole catalogue gives a.ttf's font the names of one of the two in b.ttc, which is left out.
+    // The other is removed, and b.ttc with it. As the file is deleted, a lookup on another thread
+    // finds that a.ttf holds another font, so that the names it had are free.
+    let dir = temp_dir("removed-corrected");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    let both = [FAMILY, "Userfont Coll"].map(|family| renamed("SourceSans3-Regular.ttf", family));
+    std::fs::write(dir.join("b.ttc"), super::super::tests::sysfonts::collection(&both)).unwrap();
+    restart(&dir);
+    misname_first(&dir);
+    let db = Arc::new(restart(&dir).0);
+    let mut lookup = None;
+    db.remove_user_font_with("Userfont Coll", |path| {
+        let (meanwhile, before) = (db.clone(), reads(&db));
+        let looking = std::thread::spawn(move || meanwhile.face(FAMILY, "Regular"));
+        // It has a.ttf read, and then it needs the list that the removal holds.
+        while reads(&db) == before && !looking.is_finished() {
+            std::thread::yield_now();
+        }
+        lookup = Some(looking);
+        std::fs::remove_file(path)
+    })
+    .unwrap();
+    assert_eq!(lookup.unwrap().join().unwrap().family, super::super::FALLBACK_FAMILY);
+    let listed: Vec<(String, Vec<String>)> = db.user_fonts().into_iter().map(|u| (u.file.clone(), u.families())).collect();
+    assert_eq!(listed, [("a.ttf".to_string(), vec!["Userfont 00001".to_string()])]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_in_a_files_place_is_not_waited_on() {
+    // Opening a named pipe waits until something opens it for writing. Here that comes after 10 s,
+    // so that a fallback search, a font lookup or a start that waits for it fails the test and
+    // doesn't hang it.
+    let dir = temp_dir("pipe");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    restart(&dir);
+    let [(searching, ..), (db, ..)] = [restart(&dir), restart(&dir)];
+    let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (at, writing) = (dir.clone(), written.clone());
+    let pipe_at = move |file: &str| {
+        let (path, written) = (at.join(file), writing.clone());
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::process::Command::new("mkfifo").arg(&path).status();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            written.store(true, Ordering::Release);
+            let _ = std::fs::OpenOptions::new().write(true).open(path);
+        });
+    };
+    // It comes when a search has just found the file's stamp to be the one listed.
+    let meanwhile = pipe_at.clone();
+    *searching.files.read_hook.lock().unwrap() = Some(Box::new(move || meanwhile("a.ttf")));
+    assert!(searching.fallback_for('\u{50000}', u32::MAX).is_none());
+    if !dir.join("a.ttf").exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("mkfifo unavailable; skipping");
+        return;
+    }
+    assert!(!written.load(Ordering::Acquire), "the search waited");
+    assert_eq!(db.face("Userfont 00001", "Italic").family, super::super::FALLBACK_FAMILY);
+    assert!(!written.load(Ordering::Acquire), "the lookup waited");
+    pipe_at(catalog::CATALOG_FILE);
+    restart(&dir);
+    assert!(!written.load(Ordering::Acquire), "the start waited");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -177,6 +177,8 @@ impl FontDb {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_duplicates(new.iter().map(Arc::as_ref));
         let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Indexed: a document's fonts may add hundreds of faces to thousands (#3716).
         let key = |f: &FontFace| (f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase());
