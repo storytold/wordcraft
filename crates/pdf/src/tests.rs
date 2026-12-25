@@ -1124,7 +1124,8 @@ fn compound_borders_export_distinct_bands() {
     let flat = |style: BorderStyle| -> Vec<(kurbo::Point, kurbo::Point, f64)> {
         let mut segs: Vec<_> =
             stroked_segments(&pdf(style)).into_iter().filter(|(a, b, _)| (a.y - b.y).abs() < 1e-3 && (a.x - b.x).abs() > 1.0).collect();
-        segs.sort_by(|l, r| l.0.y.total_cmp(&r.0.y));
+        // PDF Y increases upward, so sort descending to order top to bottom.
+        segs.sort_by(|l, r| r.0.y.total_cmp(&l.0.y));
         segs
     };
     let single = paths(BorderStyle::Single);
@@ -1153,7 +1154,7 @@ fn compound_borders_export_distinct_bands() {
 
     let span = |style: BorderStyle| {
         let s = flat(style);
-        s.last().unwrap().0.y - s.first().unwrap().0.y
+        s.first().unwrap().0.y - s.last().unwrap().0.y
     };
     assert!(span(BorderStyle::ThickThinSmallGap) < span(BorderStyle::ThickThinMediumGap));
     assert!(span(BorderStyle::ThickThinMediumGap) < span(BorderStyle::ThickThinLargeGap));
