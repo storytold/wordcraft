@@ -478,9 +478,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Err(CmdError::Params(format!("`format` is \"{FORMAT_WORD_2003}\" or \"{FORMAT_FLAT_OPC}\", and only for an .xml file")));
         }
     }
-    // Undone below if the write fails: a failed save (no permission, disk full, a bad path)
-    // must not leave the document's own save stamps — zoom, modified/created, author, revision —
-    // changed, or a later save would persist them for a write that never actually happened.
+    // Keep the new save stamps only when the write succeeds and saves the active document.
     let before_stamp =
         (s.doc.settings.zoom, s.doc.core.last_modified_by.clone(), s.doc.core.created.clone(), s.doc.core.modified.clone(), s.doc.core.revision);
     s.stamp_save();
@@ -538,7 +536,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
         None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, allow_in_place),
     };
-    if written.is_err() || as_copy {
+    if written.is_err() || as_copy || !saves_document {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
     let stamp = written.map_err(CmdError::Failed)?;
