@@ -289,6 +289,13 @@ impl HideDeleted {
     pub fn any(self) -> bool {
         self.plain || self.moved_from
     }
+    /// A deleted list item stops counting only when the mark and every
+    /// nonempty run are deletions omitted from this view. A hidden font
+    /// still counts (#3982), as does a deleted mark with live text (#4828).
+    fn skips_list_item(self, doc: &Document, p: &Paragraph) -> bool {
+        self.hides(doc, p.mark.del) && p.runs.iter().all(|r| r.len == 0 || self.hides(doc, r.props.del))
+    }
+
     /// Whether text deleted by revision `del` (`None`: not deleted) is left out.
     pub fn hides(self, doc: &Document, del: Option<u32>) -> bool {
         del.is_some() && if doc.move_name(del).is_some() { self.moved_from } else { self.plain }

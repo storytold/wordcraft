@@ -3517,6 +3517,42 @@ fn a_deleted_list_items_number_is_drawn_as_deleted_text() {
     }
 }
 
+/// #4861: a hidden deletion must not advance the counter for the next visible
+/// item. A mark deleted on its own still leaves the numbered text in place.
+#[test]
+fn no_markup_skips_wholly_deleted_list_items_when_numbering() {
+    let labels = |doc: &Document, cache: &mut LayoutCache, opts: LayoutOptions| {
+        layout(doc, cache, &opts)
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                Placed::Lines { para, .. } => para.label.as_ref().map(|label| label.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let final_text = || LayoutOptions { hide_deleted: true, ..Default::default() };
+    for in_cell in [false, true] {
+        let mut d = Document::from_text("One\nTwo\nThree");
+        d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", "2026-10-29T12:00:00Z"));
+        let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 5), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 })).unwrap();
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.del = Some(0);
+        let mut cache = LayoutCache::new();
+        assert_eq!(labels(&d, &mut cache, final_text()), ["1.", "2.", "3."]);
+        d.format_range(&Pos::body(1, 0), &Pos::body(1, 3), &|c| c.del = Some(0)).unwrap();
+        if in_cell {
+            let mut table = Table::new(1, 1, 400.0);
+            table.rows[0].cells[0].blocks = std::mem::take(&mut d.body);
+            d.body = vec![Arc::new(Block::Table(table))];
+        }
+        assert_eq!(labels(&d, &mut cache, LayoutOptions::default()), ["1.", "2.", "3."]);
+        assert_eq!(labels(&d, &mut cache, final_text()), ["1.", "2."], "in_cell={in_cell}");
+        assert_eq!(labels(&d, &mut cache, LayoutOptions::default()), ["1.", "2.", "3."]);
+    }
+}
+
 #[test]
 fn empty_list_paragraph_with_a_hidden_mark_counts_but_shows_nothing() {
     // Word (#3982): a list item whose paragraph mark is hidden, and whose text is empty or hidden

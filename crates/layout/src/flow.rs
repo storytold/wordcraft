@@ -1649,8 +1649,7 @@ fn chain_room(
                 // Placed at its page position, as `place_page_text_frame` does, and it takes its
                 // list number there: the paragraphs either side of it settle their spacing as if
                 // it weren't there (#6593 review).
-                let numbering = p.props.numbering.or(ctx.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
-                if let Some(n) = numbering {
+                if let Some(n) = ctx.list_numbering(p) {
                     counters.next_label_indexed(&ctx.numbering, n.num, n.level);
                 }
                 block += 1;
@@ -1665,7 +1664,7 @@ fn chain_room(
                     .props
                     .numbering
                     .or(rp.numbering)
-                    .filter(|n| n.num != 0)
+                    .filter(|n| n.num != 0 && !ctx.hide_deleted.skips_list_item(ctx.doc, p))
                     .and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
                 let listed = label.is_some();
                 let pl = para_ahead_or_lay(ctx, p, width, label);
