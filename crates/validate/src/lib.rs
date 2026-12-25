@@ -1004,9 +1004,18 @@ enum Compat {
     Unknown,
 }
 
+/// Per-concrete-entry XML scan flags keyed by [`package::Entry::index`], preventing case-colliding
+/// twins from overwriting each other's DOCTYPE or readability observation.
+#[derive(Clone, Copy)]
+struct EntryScan {
+    syntax_complete: bool,
+    has_doctype: bool,
+}
+
 struct XmlScan {
     graph: PartGraph,
     parts: std::collections::BTreeMap<PartId, PartFacts>,
+    entry_scans: std::collections::BTreeMap<usize, EntryScan>,
     compat: Compat,
 }
 
@@ -1014,7 +1023,6 @@ struct XmlScan {
 struct PartFacts {
     name: String,
     syntax: Completeness,
-    has_doctype: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -1029,7 +1037,6 @@ impl PartFacts {
         name: &str,
         facts: scan::StoryFacts,
         syntax_complete: bool,
-        has_doctype: bool,
         note_role_known: bool,
         references_complete: bool,
         drawing_refs_complete: bool,
@@ -1048,7 +1055,6 @@ impl PartFacts {
         Self {
             name: name.to_string(),
             syntax,
-            has_doctype,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1194,25 +1200,40 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
-/// Whether the main XML scan observed a DOCTYPE declaration in this part.
+/// Whether the main XML scan observed a prolog DOCTYPE declaration on this exact ZIP entry.
 fn xml_part_has_doctype(xml: &XmlScan, entry: &package::Entry) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.parts*1";
-        scope: "source-local bounded extraction; no implicit document owner";
+        collections: "field.entry_scans*1";
+        scope: "source-local bounded extraction bound to concrete ZIP entry identity; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "presence-only signal from the part scan; no declaration parsing or DTD modelling";
+        fallback: "presence-only lexical DOCTYPE signal from the exact entry's part scan; no declaration parsing or DTD modelling";
         package_loss: "independent";
     }
 
-    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.has_doctype)
+    xml.entry_scans.get(&entry.index).is_some_and(|s| s.has_doctype)
+}
+
+/// Whether this exact ZIP entry finished main XML scanning within event/depth budgets without
+/// malformation or unexamined replacement, independent of any case-colliding twin.
+fn xml_entry_readable(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entry_scans*1";
+        scope: "source-local bounded extraction bound to concrete ZIP entry identity; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "concrete-entry readability check for counterpart withdrawal; unavailable or malformed entries are not withdrawn as readable pairs";
+        package_loss: "independent";
+    }
+
+    !entry.content_unavailable && xml.entry_scans.get(&entry.index).is_some_and(|s| s.syntax_complete)
 }
 
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*2,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1236,6 +1257,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         acc.set_incomplete();
     }
     let mut parts = std::collections::BTreeMap::new();
+    let mut entry_scans = std::collections::BTreeMap::new();
     let mut fact_budget = [0usize; 14];
 
     let mut refs: Vec<(String, Vec<RefFact>)> = Vec::new();
@@ -1288,6 +1310,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let Some(text) = &e.decoded else { continue };
         let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        entry_scans.insert(e.index, EntryScan { syntax_complete: scanned.syntax_complete, has_doctype: scanned.has_doctype });
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -1326,15 +1349,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(
-                &e.name,
-                scanned.facts,
-                scanned.syntax_complete,
-                scanned.has_doctype,
-                !role.conflicting(),
-                references_complete,
-                drawing_refs_complete,
-            ),
+            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -1423,7 +1438,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     }
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
-    XmlScan { graph, parts, compat }
+    XmlScan { graph, parts, entry_scans, compat }
 }
 
 type DeferredDmlWarning = (String, scan::DmlWarnEvidence, String);
@@ -3818,9 +3833,17 @@ fn report_dups_values(acc: &mut Acc, values: &[DecimalId], part: &str, what: &st
 }
 
 /// Withdraw `COMMENTEX-LINK` counterpart checks for a readable `(commentsExtended, commentsIds)`
-/// pair when either part contains a DOCTYPE declaration, emitting one pair withdrawal notice
-/// asserting only DOCTYPE presence in the named part(s) and marking the report incomplete.
-fn withdraw_doctype_counterpart_pair(xml: &XmlScan, ext_entry: &package::Entry, cid_entry: &package::Entry, acc: &mut Acc) -> bool {
+/// pair when either part contains a prolog DOCTYPE declaration, emitting one pair withdrawal
+/// disclosure asserting only DOCTYPE presence in the named part(s) (and naming the owner scope
+/// when multiple owners share the same target pair) in dedicated bounded storage, and marking the
+/// report incomplete.
+fn withdraw_doctype_counterpart_pair(
+    xml: &XmlScan,
+    ext_entry: &package::Entry,
+    cid_entry: &package::Entry,
+    owner_scope: Option<&str>,
+    acc: &mut Acc,
+) -> bool {
     let ext_has_doctype = xml_part_has_doctype(xml, ext_entry);
     let cid_has_doctype = xml_part_has_doctype(xml, cid_entry);
     if !ext_has_doctype && !cid_has_doctype {
@@ -3828,15 +3851,18 @@ fn withdraw_doctype_counterpart_pair(xml: &XmlScan, ext_entry: &package::Entry, 
     }
     let ext_name = &ext_entry.name;
     let cid_name = &cid_entry.name;
+    let scope = owner_scope.map(|owner| format!(" for {owner}")).unwrap_or_default();
     let notice = if ext_has_doctype && cid_has_doctype && !ext_name.eq_ignore_ascii_case(cid_name) {
         format!(
-            "{ext_name} and {cid_name} contain DOCTYPE declarations; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name} were not run"
+            "{ext_name} and {cid_name} contain DOCTYPE declarations; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name}{scope} were not run"
         )
     } else {
         let doctype_part = if ext_has_doctype { ext_name.as_str() } else { cid_name.as_str() };
-        format!("{doctype_part} contains a DOCTYPE declaration; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name} were not run")
+        format!(
+            "{doctype_part} contains a DOCTYPE declaration; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name}{scope} were not run"
+        )
     };
-    acc.note_once(notice);
+    acc.withdraw_disclosure(notice);
     acc.set_incomplete();
     true
 }
@@ -3845,10 +3871,10 @@ fn withdraw_doctype_counterpart_pair(xml: &XmlScan, ext_entry: &package::Entry, 
 fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*4,type.HashSet*3,type.Observed*3";
+        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*4,type.HashMap*2,type.HashSet*3,type.Observed*3";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss; DOCTYPE declaration in either counterpart part";
-        fallback: "suppress only dependent absence directions and report Incomplete; withdraw counterpart checks in both directions with one pair notice when either counterpart part has a DOCTYPE; independent owner, parent, paragraph, and prefix findings survive";
+        fallback: "suppress only dependent absence directions and report Incomplete; withdraw counterpart checks in both directions with one per-owner disclosure in dedicated bounded storage when either counterpart part has a DOCTYPE; independent owner, parent, paragraph, and prefix findings survive";
         package_loss: "COMMENTEX-LINK";
     }
 
@@ -3863,6 +3889,17 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     };
     if !owners.iter().any(active) {
         return;
+    }
+    let mut pair_owner_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    if owners.len() > 1 {
+        for owner in &owners {
+            if let (Resolution::One(ext_entry), Resolution::One(cid_entry)) = (
+                owner_rel_selection(pkg, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE),
+                owner_rel_selection(pkg, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE),
+            ) {
+                *pair_owner_counts.entry((ext_entry.index, cid_entry.index)).or_default() += 1;
+            }
+        }
     }
     acc.ran("COMMENTEX-LINK");
     for (i, owner) in owners.iter().enumerate() {
@@ -3964,10 +4001,13 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         };
         let Some(cid_entry) = cid_entry else { continue };
         if let Some((ext_entry, _)) = &ext
-            && xml_source_complete(xml, cid_entry)
-            && withdraw_doctype_counterpart_pair(xml, ext_entry, cid_entry, acc)
+            && xml_entry_readable(xml, cid_entry)
         {
-            continue;
+            let shared_pair = pair_owner_counts.get(&(ext_entry.index, cid_entry.index)).copied().unwrap_or(0) > 1;
+            let owner_scope = shared_pair.then(|| owner.root().unwrap_or("the package"));
+            if withdraw_doctype_counterpart_pair(xml, ext_entry, cid_entry, owner_scope, acc) {
+                continue;
+            }
         }
         let cid = read_comments_ids(cid_entry, xml, cap, acc);
         let Some((cid_name, cid_ids, cid_complete)) = &cid else { continue };

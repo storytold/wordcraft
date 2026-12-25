@@ -11,6 +11,7 @@ const NS_W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main
 const NS_W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
 const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
 const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
+const NS_DS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NS_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const CT_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
@@ -18,6 +19,7 @@ const CT_COMMENTS: &str = "application/vnd.openxmlformats-officedocument.wordpro
 const CT_COMMENTS_EXT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml";
 const CT_COMMENTS_IDS: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml";
 const CT_GLOSSARY: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml";
+const CT_CUSTOM_XML_PROPS: &str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
 const REL_COMMENTS_EXT: &str = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended";
 const REL_COMMENTS_IDS: &str = "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds";
 
@@ -402,4 +404,432 @@ fn inv_supplementary_parent_paragraph_and_clean_glossary_pair_preserved() {
     );
     // Exactly one withdrawal notice for the main pair only.
     assert_eq!(withdrawal_notices(&report).len(), 1, "{report:?}");
+}
+
+/// Build `commentex_package` with extra trailing ZIP entries appended in exact order.
+fn commentex_package_with_extras(comments_ext: Option<&str>, comments_ids: Option<&str>, extras: &[(&str, String)]) -> Vec<u8> {
+    let comments_xml = format!(
+        r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+    );
+    let mut overrides = format!(
+        r#"<Override PartName="/word/document.xml" ContentType="{CT_MAIN}"/><Override PartName="/word/comments.xml" ContentType="{CT_COMMENTS}"/>"#,
+    );
+    let mut rel_entries = format!(r#"<Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/>"#);
+    let mut parts: Vec<(&str, String)> = vec![
+        (
+            "_rels/.rels",
+            format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+        ("word/comments.xml", comments_xml),
+    ];
+    if let Some(ext) = comments_ext {
+        overrides.push_str(&format!(r#"<Override PartName="/word/commentsExtended.xml" ContentType="{CT_COMMENTS_EXT}"/>"#));
+        rel_entries.push_str(&format!(r#"<Relationship Id="rCE" Type="{REL_COMMENTS_EXT}" Target="commentsExtended.xml"/>"#));
+        parts.push(("word/commentsExtended.xml", ext.to_string()));
+    }
+    if let Some(cids) = comments_ids {
+        overrides.push_str(&format!(r#"<Override PartName="/word/commentsIds.xml" ContentType="{CT_COMMENTS_IDS}"/>"#));
+        rel_entries.push_str(&format!(r#"<Relationship Id="rCID" Type="{REL_COMMENTS_IDS}" Target="commentsIds.xml"/>"#));
+        parts.push(("word/commentsIds.xml", cids.to_string()));
+    }
+    parts.push(("word/_rels/document.xml.rels", format!(r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}">{rel_entries}</Relationships>"#)));
+    parts.push((
+        "[Content_Types].xml",
+        format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
+        ),
+    ));
+    for (name, body) in extras {
+        parts.push((*name, body.clone()));
+    }
+    zip_entries(&parts)
+}
+
+/// B1 (Blocker) — E selected has DOCTYPE, later case-colliding twin is clean: both counterpart
+/// warnings must be withdrawn and 1 notice naming the selected E entry emitted, preserving
+/// `PKG-CASE-COLLISION` and `XML-DOCTYPE`.
+#[test]
+fn b1_case_collision_selected_e_doctype_withholds_counterparts() {
+    let e_1 = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+    let e_2 = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000002"/></e:commentsEx>"#);
+    let c_2 = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let dt_e = "<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY>]>";
+
+    let bytes = commentex_package_with_extras(Some(&format!("{dt_e}{e_1}")), Some(&c_2), &[("WORD/COMMENTSEXTENDED.XML", e_2)]);
+    let rep = validate_bytes(&bytes);
+    assert_eq!(rep.verdict, Verdict::Fail, "PKG-CASE-COLLISION must keep Fail: {rep:?}");
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION" && f.severity == Severity::Error),
+        "PKG-CASE-COLLISION must be preserved: {rep:?}"
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/commentsExtended.xml")),
+        "XML-DOCTYPE on selected E must be preserved: {rep:?}"
+    );
+    assert!(counterpart_findings(&rep).is_empty(), "selected DOCTYPE E must withdraw both counterpart warnings: {rep:?}");
+    let notices = withdrawal_notices(&rep);
+    assert_eq!(notices.len(), 1, "expected 1 withdrawal notice for selected DOCTYPE E: {rep:?}");
+    assert!(notices[0].starts_with("word/commentsExtended.xml contains a DOCTYPE declaration;"), "notice must name selected E: {:?}", notices[0]);
+}
+
+/// B1 (Blocker) — Mirrored E: clean selected E, later case-colliding twin carries DOCTYPE.
+/// Clean selected pair must NOT be withdrawn and zero withdrawal notices may name the selected entry.
+#[test]
+fn b1_case_collision_mirrored_e_twin_doctype_keeps_clean_pair() {
+    let e_1 = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+    let e_2 = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000002"/></e:commentsEx>"#);
+    let c_2 = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let dt_e = "<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY>]>";
+
+    let bytes = commentex_package_with_extras(Some(&e_1), Some(&c_2), &[("WORD/COMMENTSEXTENDED.XML", format!("{dt_e}{e_2}"))]);
+    let rep = validate_bytes(&bytes);
+    assert_eq!(rep.verdict, Verdict::Fail, "PKG-CASE-COLLISION must keep Fail: {rep:?}");
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION" && f.severity == Severity::Error),
+        "PKG-CASE-COLLISION must be preserved: {rep:?}"
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("WORD/COMMENTSEXTENDED.XML")),
+        "XML-DOCTYPE on later twin E must be preserved: {rep:?}"
+    );
+    let cp = counterpart_findings(&rep);
+    assert_eq!(cp.len(), 2, "clean selected E pair must NOT be withdrawn by later DOCTYPE twin: {rep:?}");
+    assert!(cp.iter().any(|m| m.contains("00000001")), "E->C warning must survive: {rep:?}");
+    assert!(cp.iter().any(|m| m.contains("00000002")), "C->E warning must survive: {rep:?}");
+    assert!(withdrawal_notices(&rep).is_empty(), "clean selected pair must emit zero withdrawal notices: {rep:?}");
+}
+
+/// B1 (Blocker) — C selected has DOCTYPE, later case-colliding twin is clean.
+#[test]
+fn b1_case_collision_selected_c_doctype_withholds_counterparts() {
+    let e_1 = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+    let c_1 = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001"/></c:commentsIds>"#);
+    let c_2 = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let dt_c = "<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY>]>";
+
+    let bytes = commentex_package_with_extras(Some(&e_1), Some(&format!("{dt_c}{c_2}")), &[("WORD/COMMENTSIDS.XML", c_1)]);
+    let rep = validate_bytes(&bytes);
+    assert_eq!(rep.verdict, Verdict::Fail, "PKG-CASE-COLLISION must keep Fail: {rep:?}");
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION" && f.severity == Severity::Error),
+        "PKG-CASE-COLLISION must be preserved: {rep:?}"
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/commentsIds.xml")),
+        "XML-DOCTYPE on selected C must be preserved: {rep:?}"
+    );
+    assert!(counterpart_findings(&rep).is_empty(), "selected DOCTYPE C must withdraw both counterpart warnings: {rep:?}");
+    let notices = withdrawal_notices(&rep);
+    assert_eq!(notices.len(), 1, "expected 1 withdrawal notice for selected DOCTYPE C: {rep:?}");
+    assert!(notices[0].starts_with("word/commentsIds.xml contains a DOCTYPE declaration;"), "notice must name selected C: {:?}", notices[0]);
+}
+
+/// B1 (Blocker) — Mirrored C: clean selected C, later case-colliding twin carries DOCTYPE.
+#[test]
+fn b1_case_collision_mirrored_c_twin_doctype_keeps_clean_pair() {
+    let e_1 = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+    let c_1 = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001"/></c:commentsIds>"#);
+    let c_2 = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let dt_c = "<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY>]>";
+
+    let bytes = commentex_package_with_extras(Some(&e_1), Some(&c_2), &[("WORD/COMMENTSIDS.XML", format!("{dt_c}{c_1}"))]);
+    let rep = validate_bytes(&bytes);
+    assert_eq!(rep.verdict, Verdict::Fail, "PKG-CASE-COLLISION must keep Fail: {rep:?}");
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION" && f.severity == Severity::Error),
+        "PKG-CASE-COLLISION must be preserved: {rep:?}"
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("WORD/COMMENTSIDS.XML")),
+        "XML-DOCTYPE on later twin C must be preserved: {rep:?}"
+    );
+    let cp = counterpart_findings(&rep);
+    assert_eq!(cp.len(), 2, "clean selected C pair must NOT be withdrawn by later DOCTYPE twin: {rep:?}");
+    assert!(cp.iter().any(|m| m.contains("00000001")), "E->C warning must survive: {rep:?}");
+    assert!(cp.iter().any(|m| m.contains("00000002")), "C->E warning must survive: {rep:?}");
+    assert!(withdrawal_notices(&rep).is_empty(), "clean selected pair must emit zero withdrawal notices: {rep:?}");
+}
+
+/// M1 (Major) — Malformed case variants (`<!doctype`, `<!DocType`) must NOT assert a DOCTYPE;
+/// reports must match base byte-for-byte (Pass with both counterpart warnings, zero notices).
+#[test]
+fn m1_malformed_doctype_case_variants_match_base() {
+    let e_body = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+    let c_body = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let clean_expected = serialize_report(&validate_bytes(&commentex_package(Some(&e_body), Some(&c_body))));
+
+    for (label, ext, cids) in [
+        ("e-lowercase", format!("<!doctype e:commentsEx [<!ELEMENT e:commentsEx ANY>]>{e_body}"), c_body.clone()),
+        ("e-mixed-case", format!("<!DocType e:commentsEx [<!ELEMENT e:commentsEx ANY>]>{e_body}"), c_body.clone()),
+        (
+            "e-after-decl-lowercase",
+            format!("<?xml version=\"1.0\"?>\n  <!doctype e:commentsEx [<!ELEMENT e:commentsEx ANY>]>{e_body}"),
+            c_body.clone(),
+        ),
+        ("c-lowercase", e_body.clone(), format!("<!doctype c:commentsIds [<!ELEMENT c:commentsIds ANY>]>{c_body}")),
+        ("c-mixed-case", e_body.clone(), format!("<!DocType c:commentsIds [<!ELEMENT c:commentsIds ANY>]>{c_body}")),
+    ] {
+        let rep = validate_bytes(&commentex_package(Some(&ext), Some(&cids)));
+        assert_eq!(rep.verdict, Verdict::Pass, "{label}: malformed keyword must stay Pass: {rep:?}");
+        assert_eq!(counterpart_findings(&rep).len(), 2, "{label}: both counterpart warnings must survive: {rep:?}");
+        assert!(withdrawal_notices(&rep).is_empty(), "{label}: must emit zero withdrawal notices: {rep:?}");
+        assert!(!rep.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{label}: XML-DOCTYPE must stay absent: {rep:?}");
+        assert_eq!(serialize_report(&rep), clean_expected, "{label}: report must match base byte-for-byte");
+    }
+}
+
+/// M1 (Major) — Missing whitespace after `<!DOCTYPE` (`<!DOCTYPEe:commentsEx ...>`) must NOT
+/// assert a DOCTYPE, while genuine `<!DOCTYPE` + XML whitespace (`\t`, `\r\n`) must withdraw.
+#[test]
+fn m1_malformed_doctype_missing_space_matches_base_and_whitespace_withdraws() {
+    let e_body = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+    let c_body = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let clean_expected = serialize_report(&validate_bytes(&commentex_package(Some(&e_body), Some(&c_body))));
+
+    for (label, ext, cids) in [
+        ("e-missing-space", format!("<!DOCTYPEe:commentsEx [<!ELEMENT e:commentsEx ANY>]>{e_body}"), c_body.clone()),
+        ("c-missing-space", e_body.clone(), format!("<!DOCTYPEc:commentsIds [<!ELEMENT c:commentsIds ANY>]>{c_body}")),
+    ] {
+        let rep = validate_bytes(&commentex_package(Some(&ext), Some(&cids)));
+        assert_eq!(rep.verdict, Verdict::Pass, "{label}: missing space must stay Pass: {rep:?}");
+        assert_eq!(counterpart_findings(&rep).len(), 2, "{label}: both counterpart warnings must survive: {rep:?}");
+        assert!(withdrawal_notices(&rep).is_empty(), "{label}: must emit zero withdrawal notices: {rep:?}");
+        assert!(!rep.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{label}: XML-DOCTYPE must stay absent: {rep:?}");
+        assert_eq!(serialize_report(&rep), clean_expected, "{label}: report must match base byte-for-byte");
+    }
+
+    for (label, prefix) in [
+        ("valid-tab", "<?xml version=\"1.0\"?>\n<!-- prolog -->\n<!DOCTYPE\te:commentsEx [<!ELEMENT e:commentsEx ANY>]>"),
+        ("valid-crlf", "<?xml version=\"1.0\"?><?pi x?><!DOCTYPE\r\ne:commentsEx [<!ELEMENT e:commentsEx ANY>]>"),
+    ] {
+        let rep = validate_bytes(&commentex_package(Some(&format!("{prefix}{e_body}")), Some(&c_body)));
+        assert_eq!(rep.verdict, Verdict::Incomplete, "{label}: genuine DOCTYPE must withdraw: {rep:?}");
+        assert!(counterpart_findings(&rep).is_empty(), "{label}: counterpart warnings must be withheld: {rep:?}");
+        assert_eq!(withdrawal_notices(&rep).len(), 1, "{label}: expected 1 withdrawal notice: {rep:?}");
+    }
+}
+
+/// M2 (Major): When two owners share the same E and C targets, each owner pair receives its own
+/// withdrawal notice naming that owner; collapsing both owners into one notice is a defect.
+#[test]
+fn m2_shared_targets_across_owners_emit_per_owner_withdrawal_notices() {
+    let shared_ext = format!(
+        r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+    );
+    let shared_cids = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let comments = format!(
+        r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+    );
+
+    let content_types = format!(
+        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{CT_MAIN}"/><Override PartName="/word/comments.xml" ContentType="{CT_COMMENTS}"/><Override PartName="/word/commentsExtended.xml" ContentType="{CT_COMMENTS_EXT}"/><Override PartName="/word/commentsIds.xml" ContentType="{CT_COMMENTS_IDS}"/><Override PartName="/word/glossary/document.xml" ContentType="{CT_GLOSSARY}"/><Override PartName="/word/glossary/comments.xml" ContentType="{CT_COMMENTS}"/></Types>"#,
+    );
+    let doc_rels = format!(
+        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="{REL_COMMENTS_EXT}" Target="commentsExtended.xml"/><Relationship Id="rCID" Type="{REL_COMMENTS_IDS}" Target="commentsIds.xml"/><Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="glossary/document.xml"/></Relationships>"#,
+    );
+    let gloss_rels = format!(
+        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="{REL_COMMENTS_EXT}" Target="../commentsExtended.xml"/><Relationship Id="rCID" Type="{REL_COMMENTS_IDS}" Target="../commentsIds.xml"/></Relationships>"#,
+    );
+
+    let bytes = zip_entries(&[
+        ("[Content_Types].xml", content_types),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/comments.xml", comments.clone()),
+        ("word/commentsExtended.xml", shared_ext),
+        ("word/commentsIds.xml", shared_cids),
+        ("word/glossary/document.xml", format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts/></w:glossaryDocument>"#)),
+        ("word/glossary/_rels/document.xml.rels", gloss_rels),
+        ("word/glossary/comments.xml", comments),
+    ]);
+
+    let report = validate_bytes(&bytes);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(counterpart_findings(&report).is_empty(), "all four counterpart warnings must be withheld: {report:?}");
+    let notices = withdrawal_notices(&report);
+    assert_eq!(notices.len(), 2, "two owners sharing E and C must emit TWO withdrawal notices: {report:?}");
+    assert!(
+        notices.iter().any(|n| n.contains("for word/document.xml")),
+        "expected a withdrawal notice naming main owner word/document.xml: {notices:?}"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("for word/glossary/document.xml")),
+        "expected a withdrawal notice naming glossary owner word/glossary/document.xml: {notices:?}"
+    );
+}
+
+fn build_note_budget_pkg(unreferenced_comments: usize, include_unowned_props: bool) -> Vec<u8> {
+    let mut comments_xml = format!(
+        r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment>"#
+    );
+    for id in 2..=unreferenced_comments {
+        comments_xml.push_str(&format!(r#"<w:comment w:id="{id}"><w:p/></w:comment>"#));
+    }
+    comments_xml.push_str("</w:comments>");
+
+    let ext = format!(
+        r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+    );
+    let cids = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+    let mut overrides = format!(
+        r#"<Override PartName="/word/document.xml" ContentType="{CT_MAIN}"/><Override PartName="/word/comments.xml" ContentType="{CT_COMMENTS}"/><Override PartName="/word/commentsExtended.xml" ContentType="{CT_COMMENTS_EXT}"/><Override PartName="/word/commentsIds.xml" ContentType="{CT_COMMENTS_IDS}"/>"#,
+    );
+    let mut parts: Vec<(&str, String)> = vec![
+        (
+            "_rels/.rels",
+            format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+        ("word/comments.xml", comments_xml),
+        ("word/commentsExtended.xml", ext),
+        ("word/commentsIds.xml", cids),
+        (
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="{REL_COMMENTS_EXT}" Target="commentsExtended.xml"/><Relationship Id="rCID" Type="{REL_COMMENTS_IDS}" Target="commentsIds.xml"/></Relationships>"#
+            ),
+        ),
+    ];
+    if include_unowned_props {
+        overrides.push_str(&format!(r#"<Override PartName="/word/props.xml" ContentType="{CT_CUSTOM_XML_PROPS}"/>"#));
+        parts.push((
+            "word/props.xml",
+            format!(
+                r#"<?xml version="1.0"?><ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{{00000000-0000-0000-0000-000000000001}}"><ds:schemaRefs><ds:schemaRef ds:uri="urn:Missing"/></ds:schemaRefs></ds:datastoreItem>"#
+            ),
+        ));
+    }
+    parts.push((
+        "[Content_Types].xml",
+        format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
+        ),
+    ));
+    zip_entries(&parts)
+}
+
+/// M3(a) (Major): Withdrawal disclosure survives 10,000+ unreferenced comments exhausting the
+/// shared ordinary coverage-note budget.
+#[test]
+fn m3_a_withdrawal_disclosure_survives_10000_unreferenced_comments() {
+    let rep_a = validate_bytes(&build_note_budget_pkg(10_000, false));
+    assert_eq!(rep_a.verdict, Verdict::Incomplete, "M3(a) verdict");
+    assert!(counterpart_findings(&rep_a).is_empty(), "M3(a) counterpart findings must be withheld");
+    let notices_a = withdrawal_notices(&rep_a);
+    assert_eq!(notices_a.len(), 1, "M3(a) withdrawal notice must survive 10,000 unreferenced comments");
+    assert!(notices_a[0].starts_with("word/commentsExtended.xml contains a DOCTYPE declaration;"), "M3(a) notice text: {:?}", notices_a[0]);
+
+    let rep_over = validate_bytes(&build_note_budget_pkg(10_001, false));
+    assert_eq!(rep_over.verdict, Verdict::Incomplete, "M3(a-overflow) verdict");
+    assert_eq!(withdrawal_notices(&rep_over).len(), 1, "M3(a-overflow) withdrawal notice must survive ordinary note overflow");
+    assert!(
+        rep_over.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")),
+        "M3(a-overflow) ordinary note budget overflow must still emit its truncation marker"
+    );
+}
+
+/// M3(b) (Major): At 9,999 unreferenced comments plus an unowned `word/props.xml` custom XML
+/// schema ref, BOTH the withdrawal disclosure AND the schema-ref coverage note survive.
+#[test]
+fn m3_b_withdrawal_disclosure_and_schema_note_both_survive_at_9999_comments() {
+    let rep_b = validate_bytes(&build_note_budget_pkg(9_999, true));
+    assert_eq!(rep_b.verdict, Verdict::Incomplete, "M3(b) verdict");
+    assert!(counterpart_findings(&rep_b).is_empty(), "M3(b) counterpart findings must be withheld");
+    let notices_b = withdrawal_notices(&rep_b);
+    assert_eq!(notices_b.len(), 1, "M3(b) withdrawal notice must survive at 9,999 comments + schema note");
+    assert!(
+        rep_b.coverage_notes.iter().any(|n| n.contains("word/props.xml") && n.contains("urn:Missing")),
+        "M3(b) unattached schema-ref coverage note must not be displaced by withdrawal notice"
+    );
+    assert!(
+        !rep_b.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")),
+        "M3(b) withdrawal notice must not consume an ordinary note slot and trigger spurious truncation"
+    );
+}
+
+/// N1 (Minor — boundary pinned, behaviour kept): In a mixed package, withdrawing a noisy DOCTYPE
+/// pair can free per-rule finding slots (`findings_per_rule = 5,000`) so valid clean warnings from
+/// another owner that were truncated on base become visible.
+#[test]
+fn n1_mixed_package_withdrawal_frees_per_rule_slots_for_clean_owner() {
+    let main_ext = format!(
+        r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+    );
+    let mut main_cids = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}">"#);
+    for _ in 0..5_001 {
+        main_cids.push_str(r#"<c:commentId c:paraId="00000002"/>"#);
+    }
+    main_cids.push_str("</c:commentsIds>");
+
+    let comments = format!(
+        r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+    );
+    let gloss_ext = format!(r#"<e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+    let gloss_cids = format!(r#"<c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000002"/></c:commentsIds>"#);
+
+    let content_types = format!(
+        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{CT_MAIN}"/><Override PartName="/word/comments.xml" ContentType="{CT_COMMENTS}"/><Override PartName="/word/commentsExtended.xml" ContentType="{CT_COMMENTS_EXT}"/><Override PartName="/word/commentsIds.xml" ContentType="{CT_COMMENTS_IDS}"/><Override PartName="/word/glossary/document.xml" ContentType="{CT_GLOSSARY}"/><Override PartName="/word/glossary/comments.xml" ContentType="{CT_COMMENTS}"/><Override PartName="/word/glossary/commentsExtended.xml" ContentType="{CT_COMMENTS_EXT}"/><Override PartName="/word/glossary/commentsIds.xml" ContentType="{CT_COMMENTS_IDS}"/></Types>"#,
+    );
+    let doc_rels = format!(
+        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="{REL_COMMENTS_EXT}" Target="commentsExtended.xml"/><Relationship Id="rCID" Type="{REL_COMMENTS_IDS}" Target="commentsIds.xml"/><Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="glossary/document.xml"/></Relationships>"#,
+    );
+    let gloss_rels = format!(
+        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="{REL_COMMENTS_EXT}" Target="commentsExtended.xml"/><Relationship Id="rCID" Type="{REL_COMMENTS_IDS}" Target="commentsIds.xml"/></Relationships>"#,
+    );
+
+    let bytes = zip_entries(&[
+        ("[Content_Types].xml", content_types),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/comments.xml", comments.clone()),
+        ("word/commentsExtended.xml", main_ext),
+        ("word/commentsIds.xml", main_cids),
+        ("word/glossary/document.xml", format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts/></w:glossaryDocument>"#)),
+        ("word/glossary/_rels/document.xml.rels", gloss_rels),
+        ("word/glossary/comments.xml", comments),
+        ("word/glossary/commentsExtended.xml", gloss_ext),
+        ("word/glossary/commentsIds.xml", gloss_cids),
+    ]);
+
+    let report = validate_bytes(&bytes);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert_eq!(withdrawal_notices(&report).len(), 1, "main DOCTYPE pair must emit 1 withdrawal notice: {report:?}");
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule == "COMMENTEX-LINK" && matches!(f.part.as_deref(), Some("word/commentsExtended.xml" | "word/commentsIds.xml"))),
+        "main DOCTYPE pair counterpart warnings must be withheld: {report:?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"
+            && f.part.as_deref() == Some("word/glossary/commentsExtended.xml")
+            && f.message.contains("00000001")
+            && f.message.contains("counterpart")),
+        "glossary E->C clean warning must become visible once main DOCTYPE pair is withdrawn: {report:?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"
+            && f.part.as_deref() == Some("word/glossary/commentsIds.xml")
+            && f.message.contains("00000002")
+            && f.message.contains("counterpart")),
+        "glossary C->E clean warning must become visible once main DOCTYPE pair is withdrawn: {report:?}"
+    );
 }

@@ -1031,6 +1031,13 @@ fn reader_counted_bytes(text: &str) -> &[u8] {
     text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
 }
 
+/// XML 1.0 §2.8 requires the exact uppercase keyword `<!DOCTYPE` followed by XML whitespace.
+/// `quick_xml` accepts case-insensitive spellings and missing whitespace, so callers checking
+/// for a genuine DOCTYPE declaration must verify the raw bytes at the event's starting offset.
+fn starts_with_doctype_keyword(bytes: &[u8]) -> bool {
+    matches!(bytes.strip_prefix(b"<!DOCTYPE"), Some([b' ' | b'\t' | b'\r' | b'\n', ..]))
+}
+
 /// Look for a declaration at its XML prolog position and identify its form for grading.
 pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
     let counted = reader_counted_bytes(text);
@@ -1042,7 +1049,7 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
             Ok(Event::DocType(decl)) => {
                 // The reader accepts a case-insensitive keyword. XML requires the exact keyword
                 // followed by XML whitespace.
-                if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                if !counted.get(offset..).is_some_and(starts_with_doctype_keyword) {
                     return None;
                 }
                 let form = std::str::from_utf8(&decl).map_or(DoctypeForm::Other, doctype_form);
@@ -1304,6 +1311,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
 
     let mut reader = XmlReader::new(text);
+    let counted = reader_counted_bytes(text);
     let mut buf = Vec::new();
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
@@ -1336,6 +1344,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut events = 0usize;
     let mut budget_stopped = false;
     let mut doctype_seen = false;
+    let mut has_doctype = false;
     let mut complete_entities = Observed::complete(HashSet::new()).into_complete_set();
     let mut entity_decls = BTreeMap::new();
     let mut plain_entities: Option<BTreeMap<String, String>> = None;
@@ -1353,6 +1362,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             break;
         }
         events += 1;
+        let event_offset = reader.buffer_position();
         match reader.read_event_into(&mut buf) {
             // The per-element declaration cap is our reader's limit, not a property of the document.
             Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(cap))) => {
@@ -1531,6 +1541,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
                 doctype_seen = true;
+                has_doctype |= counted.get(event_offset..).is_some_and(starts_with_doctype_keyword);
                 let (declared, decl_texts) = parse_doctype_entities(e.as_ref(), acc.limits.facts);
                 complete_entities = declared.into_complete_set();
                 entity_decls = decl_texts;
@@ -1590,7 +1601,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
     out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_refs.unchecked_replacement;
-    out.has_doctype = doctype_seen;
+    out.has_doctype = has_doctype;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {

@@ -7,7 +7,7 @@
 //! `package.rs`, `scan.rs`, tests, or external callers) can construct a grade value, append a
 //! finding, or mutate finalized findings after [`Acc::finish`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
 
@@ -824,6 +824,11 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
 pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
+    /// Dedicated bounded storage for scope-withdrawal disclosures, independent of ordinary
+    /// `coverage` note slots (`limits.notes`) so ordinary note-budget exhaustion cannot erase
+    /// withdrawal disclosures and withdrawal disclosures cannot displace other checks' notes.
+    disclosures: Vec<String>,
+    disclosure_seen: HashSet<String>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
     /// Whether the reachability incomplete-source list summary has already been noted.
@@ -1078,6 +1083,30 @@ impl Acc {
         }
     }
 
+    /// Record a scope-withdrawal disclosure in dedicated bounded storage independent of ordinary
+    /// coverage-note slots (`limits.notes`), deduplicating identical messages in O(1) while
+    /// bounding total disclosures by the archive entry budget (`limits.entries + 1`, covering
+    /// every possible owner scope).
+    pub(crate) fn withdraw_disclosure(&mut self, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.disclosure_seen*1,field.disclosures*2,field.entries*1,field.incomplete*1";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        let cap = self.limits.entries.saturating_add(1);
+        if self.disclosures.len() >= cap {
+            self.incomplete = true;
+            return;
+        }
+        if self.disclosure_seen.insert(message.clone()) {
+            self.disclosures.push(message);
+        }
+    }
+
     /// Mark the validation outcome as incomplete due to an unreadable part or resource exhaustion.
     pub(crate) fn set_incomplete(&mut self) {
         observation_contract! {
@@ -1096,7 +1125,7 @@ impl Acc {
     pub(crate) fn finish(mut self) -> Report {
         observation_contract! {
             rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.incomplete*1";
+            collections: "field.checks*1,field.coverage*2,field.disclosures*1,field.findings*3,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1108,6 +1137,7 @@ impl Acc {
             let kb = (b.part.as_deref().unwrap_or(""), b.rule, b.message.as_str());
             ka.cmp(&kb)
         });
+        self.coverage.extend(self.disclosures);
         let failed = self.findings.iter().any(|f| matches!(f.severity, Severity::Corrupt | Severity::Error));
         let verdict = if failed {
             Verdict::Fail
