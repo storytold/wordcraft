@@ -662,6 +662,19 @@ mod tests {
         assert_eq!(messages(pt_pt), messages(ProofLang::Pt), "Portugal text gets the Portuguese grammar checks");
     }
 
+    /// Nepali and Hindi have no hyphenation data: their words (whose viramas and nuktas aren't
+    /// letters to Unicode) are never broken, so no hyphen lands inside a conjunct or before a vowel sign.
+    #[test]
+    fn devanagari_words_are_not_hyphenated() {
+        use wordcraft_proof::ProofLang;
+        for word in ["क्षेत्रहरूमा", "विश्वविद्यालयको", "प्रतिनिधिसभा", "ज़िम्मेदारी", "राष्ट्रपति"]
+        {
+            for lang in [ProofLang::Other, ProofLang::En, ProofLang::Pl, ProofLang::from_tag(Some("ne-NP"))] {
+                assert!(wordcraft_proof::hyphen::word_breaks_in(word, lang).0.is_empty(), "{word} in {lang:?}");
+            }
+        }
+    }
+
     /// The one region test and region-dropping step the engine and the UI share: two letters or
     /// three digits after the language; hostile text never panics.
     #[test]
