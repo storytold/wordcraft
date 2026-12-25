@@ -66,7 +66,7 @@ impl Session {
             && !self.md_source.as_ref().is_some_and(|src| src.is_pending())
     }
 
-    /// A navigated style change is for the Accept or Reject that follows: a command that edits
+    /// A navigated change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
     fn forget_review_target(&mut self, id: &str, mutates: bool) {
         if (mutates && !matches!(id, "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"))
@@ -405,9 +405,15 @@ impl Session {
     /// Puts Repeat and the macro being recorded back as they were before a command that was
     /// refused as not available noted itself (and any command it ran) in them: a refused command
     /// is neither repeated nor replayed. The macro keeps its steps when it was stopped meanwhile.
-    /// Other failures keep their record, so Repeat can try the command again.
+    /// So is an edit refused until the caller accepts that it can't be tracked: only the accepted
+    /// one counts. Other failures keep their record, so Repeat can try the command again.
     fn forget_note(&mut self, mutates: bool, why: &CmdError, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
-        if !mutates || !matches!(why, CmdError::Disabled(_)) {
+        let refused = match why {
+            CmdError::Disabled(_) => true,
+            CmdError::Failed(why) => why == crate::cmd::table::UNTRACKED_EDIT,
+            _ => false,
+        };
+        if !mutates || !refused {
             return;
         }
         self.last_command = last_command;
@@ -427,11 +433,13 @@ impl Session {
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
-        // A password never lands in a recorded macro or Repeat.
+        // A password never lands in a recorded macro or Repeat, nor does the acceptance of an
+        // untracked edit: the next one is asked about again.
         let kept = || {
             let mut p = params.clone();
             if let Some(m) = p.as_object_mut() {
                 m.remove("password");
+                m.remove("allowUntracked");
             }
             p
         };

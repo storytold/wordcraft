@@ -26,10 +26,10 @@ const MIN_LINE: f32 = 6.0;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("table.draw", "Draw Table", "Insert › Tables", draw).params(
-            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on.)"#,
+            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on. A split needs "allowUntracked"?: true while Track Changes is on: it can't be tracked, so Reject All won't undo it.)"#,
         ),
         CommandSpec::new("table.eraser", "Eraser", "Table Layout › Draw", eraser).params(
-            r#"{"page": n, "x": pt, "y": pt} (removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
+            r#"{"page": n, "x": pt, "y": pt} (removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on. A merge needs "allowUntracked"?: true while Track Changes is on: it can't be tracked, so Reject All won't undo it.)"#,
         ),
     ]
 }
@@ -110,8 +110,16 @@ fn draw(s: &mut Session, v: &Value) -> CmdResult {
     }
     match stroke(&l, page, x0, y0, x1, y1) {
         Some(Stroke::Rect(r)) => draw_table(s, v, &l, page, (x0, y0), r),
-        Some(Stroke::Vertical { x, y0, y1 }) => split_columns(s, &l, page, x, (y0, y1)),
-        Some(Stroke::Horizontal { y, x0, x1 }) => split_rows(s, &l, page, y, (x0, x1)),
+        Some(Stroke::Vertical { x, y0, y1 }) => {
+            let out = split_columns(s, &l, page, x, (y0, y1))?;
+            super::table::refuse_untracked(s, v)?;
+            Ok(out)
+        }
+        Some(Stroke::Horizontal { y, x0, x1 }) => {
+            let out = split_rows(s, &l, page, y, (x0, x1))?;
+            super::table::refuse_untracked(s, v)?;
+            Ok(out)
+        }
         None => Err(CmdError::Failed(
             "draw a rectangle (at least 12 pt each way) outside a table, or a straight horizontal or vertical line across table cells".into(),
         )),
@@ -147,6 +155,61 @@ fn draw_table(s: &mut Session, v: &Value, l: &DocLayout, page: usize, start: (f3
     first.extend([0, 0, 0]);
     s.sel = Selection::caret(Pos { story: pos.story, path: Path(first), off: 0 });
     sel_result(s)
+}
+
+/// Whether a vertical line at `x` from `ya` to `yb` splits a cell with this area.
+fn splits_across(r: &Rect, x: f32, (ya, yb): (f32, f32)) -> bool {
+    let overlap = yb.min(r.bottom()) - ya.max(r.y);
+    x > r.x + SNAP && x < r.right() - SNAP && overlap >= r.h * 0.5
+}
+
+/// Whether a horizontal line at `y` from `xa` to `xb` splits a cell with this area.
+fn splits_down(r: &Rect, y: f32, (xa, xb): (f32, f32)) -> bool {
+    let overlap = xb.min(r.right()) - xa.max(r.x);
+    y > r.y + SNAP && y < r.bottom() - SNAP && overlap >= r.w * 0.5
+}
+
+/// What an eraser click or a drawn line would merge or split in the layout as it is now. The same
+/// page point can land on another cell after a change of view, which edits nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GestureTarget {
+    story: StoryRef,
+    table: Path,
+    /// A border or line between columns, not rows.
+    vertical: bool,
+    /// The (row, cell) of each cell merged or split.
+    cells: Vec<(usize, usize)>,
+    /// How far a drawn line is from the two sides of each cell it splits.
+    line: Vec<(f32, f32)>,
+}
+
+/// The [`GestureTarget`] of command `id` with `params`: `table.eraser`, a line of `table.draw`, or
+/// `edit.repeat` of either. `None` for other commands, and when there is nothing at the point.
+pub fn gesture_target(s: &mut Session, id: &str, params: &Value) -> Option<GestureTarget> {
+    if id == "edit.repeat" {
+        let (id, params) = s.last_command.clone().filter(|(id, _)| id != "edit.repeat")?;
+        return gesture_target(s, &id, &params);
+    }
+    if !matches!(id, "table.eraser" | "table.draw") {
+        return None;
+    }
+    let page = page_param(params).ok()?;
+    let at = |key| p::req_f32(params, key).ok();
+    let l = s.layout();
+    if id == "table.eraser" {
+        let e = erase_target(&l, page, at("x")?, at("y")?)?;
+        return Some(GestureTarget { story: e.story, table: e.table, vertical: e.across, cells: vec![e.first, e.second], line: Vec::new() });
+    }
+    let boxes = cell_boxes(&l, page);
+    let (vertical, (story, table, found)) = match stroke(&l, page, at("x0")?, at("y0")?, at("x1")?, at("y1")?)? {
+        Stroke::Rect(_) => return None,
+        Stroke::Vertical { x, y0, y1 } => (true, crossed(&boxes, (x, (y0 + y1) / 2.0), |r| splits_across(r, x, (y0, y1)))?),
+        Stroke::Horizontal { y, x0, x1 } => (false, crossed(&boxes, ((x0 + x1) / 2.0, y), |r| splits_down(r, y, (x0, x1)))?),
+    };
+    // The stroke's middle is on the line.
+    let (x, y) = ((at("x0")? + at("x1")?) / 2.0, (at("y0")? + at("y1")?) / 2.0);
+    let line = found.iter().map(|(_, _, r)| if vertical { (x - r.x, r.right() - x) } else { (y - r.y, r.bottom() - y) }).collect();
+    Some(GestureTarget { story, table, vertical, cells: found.iter().map(|c| (c.0, c.1)).collect(), line })
 }
 
 /// The cells of one table a stroke crosses, as (row, cell) with their areas, and that table.
@@ -278,11 +341,7 @@ fn hide_edge(t: &mut Table, vertical: bool, line: usize, (lo, hi): (usize, usize
 /// A vertical line at page `x`: split each crossed cell into two columns there.
 fn split_columns(s: &mut Session, l: &DocLayout, page: usize, x: f32, (ya, yb): (f32, f32)) -> CmdResult {
     let boxes = cell_boxes(l, page);
-    let hit = |r: &Rect| {
-        let overlap = yb.min(r.bottom()) - ya.max(r.y);
-        x > r.x + SNAP && x < r.right() - SNAP && overlap >= r.h * 0.5
-    };
-    let Some((story, tp, cells)) = crossed(&boxes, (x, (ya + yb) / 2.0), hit) else {
+    let Some((story, tp, cells)) = crossed(&boxes, (x, (ya + yb) / 2.0), |r| splits_across(r, x, (ya, yb))) else {
         return Err(CmdError::Failed("the line doesn't cross a table cell".into()));
     };
     let Some(&(r0, c0, rect0)) = cells.first() else { return Err(CmdError::Failed("the line doesn't cross a table cell".into())) };
@@ -374,11 +433,7 @@ fn split_columns(s: &mut Session, l: &DocLayout, page: usize, x: f32, (ya, yb): 
 /// the row's other cells span both rows (a vertical merge).
 fn split_rows(s: &mut Session, l: &DocLayout, page: usize, y: f32, (xa, xb): (f32, f32)) -> CmdResult {
     let boxes = cell_boxes(l, page);
-    let hit = |r: &Rect| {
-        let overlap = xb.min(r.right()) - xa.max(r.x);
-        y > r.y + SNAP && y < r.bottom() - SNAP && overlap >= r.w * 0.5
-    };
-    let Some((story, tp, cells)) = crossed(&boxes, ((xa + xb) / 2.0, y), hit) else {
+    let Some((story, tp, cells)) = crossed(&boxes, ((xa + xb) / 2.0, y), |r| splits_down(r, y, (xa, xb))) else {
         return Err(CmdError::Failed("the line doesn't cross a table cell".into()));
     };
     let Some(&(r, c0, _)) = cells.first() else { return Err(CmdError::Failed("the line doesn't cross a table cell".into())) };
@@ -536,7 +591,9 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
                     t.merge_right(row, ci, ci + 1);
                 }
             }
+            t.settle_merged_insert(rows.0, rows.1, la.g0);
             super::table::sync_cell_widths(t);
+            super::table::refuse_untracked(s, v)?;
             return finish(s, story, &tp, rows.0, ci0);
         }
         // Two sides that can't make one rectangle: the border is only hidden.
@@ -574,6 +631,8 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
         }
         dst.blocks.extend(moved);
     }
+    t.settle_merged_insert(top, lb.bot, ga);
+    super::table::refuse_untracked(s, v)?;
     finish(s, story, &tp, top, tc)
 }
 

@@ -22,8 +22,14 @@ const FIRST_SECTION_HAS_NO_PREVIOUS: &str = "the first section has no section be
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, _| {
-            let Some((id, params)) = s.last_command.clone() else { return Err(CmdError::Failed("nothing to repeat".into())) };
+        CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, v| {
+            let Some((id, mut params)) = s.last_command.clone() else { return Err(CmdError::Failed("nothing to repeat".into())) };
+            if p::bool(v, "allowUntracked") == Some(true) {
+                if !params.is_object() {
+                    params = json!({});
+                }
+                params["allowUntracked"] = json!(true);
+            }
             s.run(&id, &params)
         })
         .key("F4")
@@ -70,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("review.combine", "Combine", "Review › Compare", combine).params(COMBINE_PARAMS),
         CommandSpec::new("file.accessibility", "Check Accessibility", "Review › Accessibility", accessibility).pure(),
         CommandSpec::new("file.inspect", "Inspect Document", "File › Info", inspect_doc)
-            .params(r#"{"remove"?: ["comments", "revisions", "properties", "hidden", "headers"]} → {found: {comments, revisions, properties, hiddenText, hiddenCount, hidden: [{story: "body|header|footer|footnote|endnote|comment|textBox", part?, text}] (at most 1000), truncated, unsupported: [{story, object: "table|opaque", ..}] (hidden text not inspected: table styles, verbatim objects), headers}, removed, residual: [..] (hidden text a removal couldn't reach), removedNotes: [{kind, part, text}] (notes whose hidden reference was removed)}; whole hidden paragraphs go with their marks; the removals are refused while the document tracks changes"#),
+            .params(r#"{"remove"?: ["comments", "revisions", "properties", "hidden", "headers"]} → {found: {comments, revisions, properties, hiddenText, hiddenCount, hidden: [{story: "body|header|footer|footnote|endnote|comment|textBox", part?, text}] (at most 1000), truncated, unsupported: [{story, object: "table|opaque", ..}] (hidden text not inspected: table styles, verbatim objects), headers}, removed, residual: [..] (hidden text a removal couldn't reach), removedNotes: [{kind, part, text}] (notes whose hidden reference was removed)}; `revisions` counts the paragraphs with tracked text or in inserted cells, in every story; whole hidden paragraphs go with their marks; the removals are refused while the document tracks changes"#),
         CommandSpec::new("file.protect", "Protect Document", "File › Info", |s, v| {
             let mode = p::str(v, "mode").unwrap_or("readOnly");
             s.run("review.restrict", &json!({"mode": mode}))

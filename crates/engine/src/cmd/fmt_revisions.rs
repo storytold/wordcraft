@@ -222,7 +222,7 @@ fn strip_row(r: &RowProps) -> RowProps {
     RowProps { fmt_change: None, ..r.clone() }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
-    CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
+    CellProps { fmt_change: None, merge_change: None, ins: None, span: 0, vmerge: VMerge::None, ..c.clone() }
 }
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
@@ -516,6 +516,58 @@ pub fn resolve_containers(blocks: &mut Blocks, accept: bool, depth: usize) {
     }
 }
 
+/// Accept or reject the tracked cell insertions `pick` matches (by revision) in `blocks`: rejected
+/// cells go with the grid columns they added, and a table left without rows goes too.
+pub fn resolve_cell_inserts(blocks: &mut Blocks, accept: bool, pick: &dyn Fn(u32) -> bool, depth: usize) {
+    if depth > wordcraft_doc::PARA_WALK_DEPTH {
+        return;
+    }
+    let picked = |c: &Cell| c.props.ins.is_some_and(pick);
+    let mut gone = Vec::new();
+    for (i, b) in blocks.iter_mut().enumerate() {
+        if !has_cell_inserts(b, pick, depth) {
+            continue;
+        }
+        let Block::Table(t) = Arc::make_mut(b) else { continue };
+        for c in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
+            resolve_cell_inserts(&mut c.blocks, accept, pick, depth + 1);
+        }
+        if accept {
+            for c in t.rows.iter_mut().flat_map(|r| &mut r.cells).filter(|c| picked(c)) {
+                c.props.ins = None;
+            }
+        } else if t.rows.iter().any(|r| r.cells.iter().any(picked)) {
+            let width = t.total_width();
+            if t.remove_inserted_cells(picked) {
+                crate::cmd::table::keep_width(t, width);
+            }
+            if t.rows.iter().all(|r| r.cells.is_empty()) {
+                gone.push(i);
+            }
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    for i in gone.into_iter().rev() {
+        blocks.remove(i);
+    }
+    // A story or cell still ends with a paragraph.
+    if blocks.last().is_none_or(|b| matches!(**b, Block::Table(_))) {
+        blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::new()));
+    }
+}
+
+/// Whether `b` is a table with a tracked cell insertion `pick` matches, in it or a table inside it.
+pub(in crate::cmd) fn has_cell_inserts(b: &Block, pick: &dyn Fn(u32) -> bool, depth: usize) -> bool {
+    let Block::Table(t) = b else { return false };
+    depth <= wordcraft_doc::PARA_WALK_DEPTH
+        && t.rows
+            .iter()
+            .flat_map(|r| &r.cells)
+            .any(|c| c.props.ins.is_some_and(pick) || c.blocks.iter().any(|b| has_cell_inserts(b, pick, depth + 1)))
+}
+
 /// Accept or reject a table's own change (not its rows' or cells').
 pub fn resolve_table(t: &mut Table, accept: bool) {
     if let Some(ch) = t.props.fmt_change.take().filter(|_| !accept) {
@@ -536,7 +588,7 @@ pub fn resolve_row(r: &mut Row, accept: bool) {
 pub fn resolve_cell(c: &mut Cell, accept: bool) {
     c.props.merge_change = None;
     if let Some(ch) = c.props.fmt_change.take().filter(|_| !accept) {
-        c.props = CellProps { fmt_change: None, merge_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
+        c.props = CellProps { fmt_change: None, merge_change: None, ins: c.props.ins, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
     }
 }
 
@@ -588,8 +640,8 @@ pub fn cell_diff(c: &CellProps) -> Vec<Value> {
         .as_ref()
         .map(|ch| {
             diff(
-                &CellProps { fmt_change: None, merge_change: None, ..ch.old.clone() },
-                &CellProps { fmt_change: None, merge_change: None, ..c.clone() },
+                &CellProps { fmt_change: None, merge_change: None, ins: None, ..ch.old.clone() },
+                &CellProps { fmt_change: None, merge_change: None, ins: None, ..c.clone() },
             )
         })
         .unwrap_or_default()

@@ -612,3 +612,584 @@ fn new_tracked_change_does_not_alias_separator_revision() {
         assert!(p.run_ranges().all(|(_, c)| c.ins.is_none() && c.del.is_none()), "{slot:?}");
     }
 }
+
+/// What Reject All has to bring back: each cell's span, vertical merge, width, text and insertion
+/// mark, row by row, and the grid (widths in tenths of a point, to leave out rounding noise).
+fn table_shape(t: &Table) -> Value {
+    let tenths = |w: f32| (w * 10.0).round() as i64;
+    let cell = |c: &wordcraft_doc::Cell| {
+        let text: Vec<String> = c.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect();
+        json!([c.props.span, format!("{:?}", c.props.vmerge), c.props.width.map(tenths), text, c.props.ins.is_some()])
+    };
+    json!({
+        "grid": t.grid.iter().map(|w| tenths(*w)).collect::<Vec<_>>(),
+        "rows": t.rows.iter().map(|r| json!([r.props.grid_before, r.props.grid_after, r.cells.iter().map(cell).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+    })
+}
+
+fn shape_of(s: &Session) -> Value {
+    table_shape(table(s).unwrap())
+}
+
+/// A 3×3 table with the first row's left two cells merged and the last column's lower two merged.
+fn merged_grid() -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows": 3, "cols": 3}));
+    let at = |r, c| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, r, c, 0]), off: 0 };
+    for (anchor, focus) in [(at(0, 0), at(0, 1)), (at(1, 2), at(2, 2))] {
+        s.sel = Selection { anchor, focus };
+        run(&mut s, "table.merge", json!({}));
+    }
+    // A merge keeps the first cell's preferred width; a column insert syncs widths to the grid, as
+    // files from Word already have them.
+    let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    t.rows[0].cells[0].props.width = Some(t.grid[0] + t.grid[1]);
+    for (r, c) in [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1)] {
+        caret_in(&mut s, r, c, 0);
+        run(&mut s, "text.insert", json!({"text": format!("r{r}c{c}")}));
+    }
+    s
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap())
+}
+
+/// #11732: an inserted column is a tracked change; Reject All takes it out, leaving the table as it
+/// was, and Accept All keeps it, before and after a DOCX round trip.
+#[test]
+fn tracked_column_insert_accepts_and_rejects() {
+    let (left, right) = ("table.insertColumnLeft", "table.insertColumnRight");
+    // Both edges, inside a merged cell, beside a vertical merge, and twice.
+    let cases: [(&[&str], (u32, u32)); 6] =
+        [(&[left], (1, 0)), (&[right], (1, 2)), (&[right], (1, 0)), (&[left], (0, 1)), (&[right, right], (1, 1)), (&[left, right], (2, 0))];
+    for (commands, (r, c)) in cases {
+        let what = format!("{commands:?} at {r},{c}");
+        let mut s = merged_grid();
+        let before = shape_of(&s);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        caret_in(&mut s, r, c, 0);
+        for id in commands {
+            run(&mut s, id, json!({}));
+            run(&mut s, "text.insert", json!({"text": "new"}));
+        }
+        let inserted = shape_of(&s);
+        assert_ne!(inserted, before, "{what}");
+
+        for mut doc in [reopened(&s), s] {
+            assert_eq!(shape_of(&doc), inserted, "{what}: the marks survive saving");
+            let mut kept = Session::new(doc.doc.clone());
+            run(&mut kept, "review.acceptAll", json!({}));
+            assert!(table(&kept).unwrap().rows.iter().flat_map(|r| &r.cells).all(|c| c.props.ins.is_none()), "{what}");
+            assert_eq!(table(&kept).unwrap().grid.len(), 3 + commands.len(), "{what}");
+            assert!(kept.doc.revisions.is_empty(), "{what}");
+
+            run(&mut doc, "review.rejectAll", json!({}));
+            assert_eq!(shape_of(&doc), before, "{what}");
+            assert!(doc.doc.revisions.is_empty(), "{what}");
+            assert!(doc.doc.para(StoryRef::Body, &doc.sel.focus.path).is_some(), "{what}: the caret is in a paragraph");
+        }
+    }
+}
+
+/// An inserted column lists as one change, and resolving it at any one of its cells, whether by
+/// Next Change, the caret or a selection, resolves the whole column.
+#[test]
+fn one_cell_resolves_the_whole_inserted_column() {
+    for (command, accept) in [("review.accept", true), ("review.reject", false)] {
+        for how in ["navigate", "caret", "selection"] {
+            let mut s = table_session();
+            let before = shape_of(&s);
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "table.insertColumnRight", json!({}));
+            let list = run(&mut s, "review.changes", json!({}));
+            let kinds: Vec<&str> = list.as_array().unwrap().iter().filter_map(|c| c["kind"].as_str()).collect();
+            assert_eq!(kinds, ["cellInsert"]);
+            assert_eq!(run(&mut s, "file.inspect", json!({}))["found"]["revisions"], 2);
+            match how {
+                "navigate" => {
+                    caret_in(&mut s, 0, 0, 0);
+                    run(&mut s, "review.nextChange", json!({}));
+                }
+                "caret" => caret_in(&mut s, 1, 1, 0),
+                _ => {
+                    crate::cmd::table::select_range(&mut s, StoryRef::Body, &wordcraft_doc::Path(vec![0]), (1, 1), (0, 1)).unwrap();
+                }
+            }
+            run(&mut s, command, json!({}));
+            let t = table(&s).unwrap();
+            assert!(t.rows.iter().flat_map(|r| &r.cells).all(|c| c.props.ins.is_none()), "{how} {command}");
+            if accept {
+                assert_eq!(t.grid.len(), 3, "{how}");
+            } else {
+                assert_eq!(table_shape(t), before, "{how}");
+            }
+        }
+    }
+}
+
+/// A range that stops at the start of an inserted cell has none of it: the column stays pending.
+/// One that takes in some of the cell's text resolves the column.
+#[test]
+fn a_range_ending_at_the_start_of_an_inserted_cell_leaves_the_column() {
+    for command in ["review.accept", "review.reject"] {
+        for (text, off, resolved) in [("", 0, false), ("new", 0, false), ("new", 1, true)] {
+            let mut s = table_session();
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "table.insertColumnRight", json!({}));
+            run(&mut s, "review.trackChanges", json!({"value": false}));
+            caret_in(&mut s, 1, 1, 0);
+            if !text.is_empty() {
+                run(&mut s, "text.insert", json!({"text": text}));
+            }
+            let before = shape_of(&s);
+            let at = |c, off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 1, c, 0]), off };
+            s.sel = Selection { anchor: at(0, 0), focus: at(1, off) };
+            run(&mut s, command, json!({}));
+            assert_eq!(shape_of(&s) != before, resolved, "{command} {text:?} {off}");
+        }
+    }
+}
+
+/// Rejecting text typed into an inserted cell, as Next Change selects it, keeps the column; a row
+/// added under it goes with the column when that is rejected.
+#[test]
+fn text_and_rows_in_an_inserted_column() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.insertColumnRight", json!({}));
+    run(&mut s, "text.insert", json!({"text": "new"}));
+    caret_in(&mut s, 0, 0, 0);
+    run(&mut s, "review.nextChange", json!({}));
+    run(&mut s, "review.nextChange", json!({}));
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(cells(&s), [["A1", "", "B1"], ["A2", "", "B2"]]);
+    run(&mut s, "table.insertRowBelow", json!({}));
+    run(&mut s, "review.rejectAll", json!({}));
+    let t = table(&s).unwrap();
+    assert_eq!(t.grid.len(), 2);
+    assert!(t.rows.len() == 3 && t.rows.iter().all(|r| r.cells.len() == 2), "{:?}", cells(&s));
+}
+
+/// Rejecting the navigated last column answers with a selection that is still in the document.
+#[test]
+fn rejecting_a_navigated_last_column_returns_a_live_selection() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    caret_in(&mut s, 0, 1, 0);
+    run(&mut s, "table.insertColumnRight", json!({}));
+    run(&mut s, "review.nextChange", json!({}));
+    let answer = run(&mut s, "review.reject", json!({}));
+    assert!(s.doc.para(StoryRef::Body, &s.sel.focus.path).is_some());
+    assert_eq!(answer, crate::cmd::sel_result(&s).unwrap());
+}
+
+/// A merged cell is a tracked insertion only when one revision inserted all of it, whichever of
+/// its cells differs.
+#[test]
+fn a_merged_cell_keeps_only_an_insertion_all_its_cells_share() {
+    for (marks, kept) in [([Some(0), Some(0)], true), ([None, Some(0)], false), ([Some(0), None], false), ([Some(0), Some(1)], false)] {
+        for down in [true, false] {
+            let mut s = table_session();
+            let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+            t.rows[0].cells[0].props.ins = marks[0];
+            let (r, c) = if down { (1, 0) } else { (0, 1) };
+            t.rows[r].cells[c].props.ins = marks[1];
+            t.merge(0, r, 0, c);
+            let marked = t.rows.iter().flat_map(|r| &r.cells).any(|c| c.props.ins.is_some());
+            assert_eq!(marked, kept, "{marks:?} down={down}");
+        }
+    }
+}
+
+/// Two pending columns merged in the first row stay there on Reject All; the other rows' original
+/// cells stay under the same columns, wherever the pending ones are.
+#[test]
+fn rejecting_columns_kept_by_a_merge_leaves_original_cells_in_place() {
+    // The pending columns left of, between and right of the original ones.
+    for (command, c) in [("table.insertColumnLeft", 0), ("table.insertColumnRight", 0), ("table.insertColumnRight", 1)] {
+        let mut s = table_session();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        caret_in(&mut s, 0, c, 0);
+        run(&mut s, command, json!({}));
+        run(&mut s, command, json!({}));
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        // Two insertions, whatever the clock says.
+        let new: Vec<usize> = (0..4).filter(|&i| t.rows[0].cells[i].props.ins.is_some()).collect();
+        assert_eq!(new.len(), 2);
+        for row in &mut t.rows {
+            row.cells[new[0]].props.ins = Some(0);
+        }
+        let other = crate::cmd::new_revision(&mut s, wordcraft_doc::RevisionKind::Insert);
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        for row in &mut t.rows {
+            row.cells[new[1]].props.ins = Some(other + 1);
+        }
+        t.merge(0, 0, new[0], new[1]);
+        assert!(t.rows[0].cells.iter().all(|c| c.props.ins.is_none()), "{command} {c}");
+        let columns = |s: &Session| {
+            let t = table(s).unwrap();
+            let at = |r: usize, text: &str| {
+                let cell = t.rows[r].cells.iter().position(|c| c.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.plain_text() == text));
+                t.grid_col(r, cell.unwrap())
+            };
+            [at(0, "A1"), at(0, "B1"), at(1, "A2"), at(1, "B2")]
+        };
+        let before = columns(&s);
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(columns(&s), before, "{command} {c}");
+        assert_eq!(columns(&reopened(&s)), before, "{command} {c}: saved");
+        let t = table(&s).unwrap();
+        assert!(t.rows.iter().flat_map(|r| &r.cells).all(|c| c.props.ins.is_none()), "{command} {c}");
+    }
+}
+
+/// Inspect Document counts an inserted column in a header, which Accept All and Reject All resolve.
+#[test]
+fn inspect_counts_a_column_inserted_in_a_header() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.editHeader", json!({"page": 0}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    assert_eq!(run(&mut s, "file.inspect", json!({}))["found"]["revisions"], 0);
+    run(&mut s, "table.insertColumnRight", json!({}));
+    assert_ne!(s.sel.focus.story, StoryRef::Body);
+    assert_eq!(run(&mut s, "file.inspect", json!({}))["found"]["revisions"], 2);
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(run(&mut s, "file.inspect", json!({}))["found"]["revisions"], 0);
+}
+
+/// Comparing with formatting left out keeps the base's pending column, in a nested table too, so
+/// Reject All still takes it out.
+#[test]
+fn compare_without_formatting_keeps_a_pending_column() {
+    for nested in [false, true] {
+        let mut s = table_session();
+        if nested {
+            caret_in(&mut s, 0, 0, 0);
+            run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        }
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "table.insertColumnRight", json!({}));
+        // Each cell's mark in the outer table and in the ones inside it, in order.
+        fn marks(t: &Table) -> Vec<bool> {
+            let inner = |c: &wordcraft_doc::Cell| c.blocks.iter().filter_map(|b| b.as_table()).flat_map(marks).collect::<Vec<_>>();
+            t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| std::iter::once(c.props.ins.is_some()).chain(inner(c))).collect()
+        }
+        let marked = |s: &Session| marks(table(s).unwrap());
+        let before = marked(&s);
+        assert!(before.contains(&true));
+        let mut revised = Session::new(s.doc.clone());
+        run(&mut revised, "review.acceptAll", json!({}));
+        let path = std::env::temp_dir().join(format!("wc-compare-pending-column-{nested}-{}.docx", std::process::id()));
+        crate::io::save_path(&path, &revised.doc).unwrap();
+        let compared = s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": false}));
+        let _ = std::fs::remove_file(&path);
+        compared.unwrap();
+        assert_eq!(marked(&s), before, "nested={nested}");
+    }
+}
+
+/// Track Changes off, a column insert records nothing.
+#[test]
+fn untracked_column_insert_is_not_marked() {
+    let mut s = table_session();
+    run(&mut s, "table.insertColumnRight", json!({}));
+    assert!(s.doc.revisions.is_empty());
+    assert!(table(&s).unwrap().rows.iter().flat_map(|r| &r.cells).all(|c| c.props.ins.is_none()));
+}
+
+/// A file may mark any cell as inserted: rejecting them leaves a sound table, or none.
+#[test]
+fn rejecting_cell_insertions_on_arbitrary_cells_is_safe() {
+    let all = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1)];
+    let mut sets: Vec<Vec<(usize, usize)>> = all.iter().map(|&c| vec![c]).collect();
+    sets.extend([all.to_vec(), vec![(0, 0), (0, 1)], vec![(1, 0), (1, 1), (1, 2)], vec![(1, 1), (2, 0)]]);
+    for marked in sets {
+        for command in ["review.rejectAll", "review.acceptAll"] {
+            let mut s = merged_grid();
+            let id = crate::cmd::new_revision(&mut s, wordcraft_doc::RevisionKind::Insert);
+            let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+            for &(r, c) in &marked {
+                t.rows[r].cells[c].props.ins = Some(id);
+            }
+            caret_in(&mut s, 2, 1, 0);
+            run(&mut s, command, json!({}));
+            assert!(s.doc.para(StoryRef::Body, &s.sel.focus.path).is_some(), "{command} {marked:?}");
+            if let Some(t) = table(&s) {
+                assert!(!t.rows.is_empty() && t.rows.iter().all(|r| !r.cells.is_empty()), "{command} {marked:?}");
+                assert!(t.rows.iter().flat_map(|r| &r.cells).all(|c| c.props.ins.is_none()), "{command} {marked:?}");
+                assert_ne!(t.rows[0].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Continue, "{command} {marked:?}");
+            } else {
+                assert!(command == "review.rejectAll" && marked.len() == all.len(), "{command} {marked:?}");
+                assert!(!s.doc.body.is_empty());
+            }
+        }
+    }
+}
+
+/// #11732: merging, splitting cells and splitting a table can't be tracked. While Track Changes is
+/// on they are refused, changing nothing, unless the caller accepts that; then Accept All and
+/// Reject All both keep the result.
+#[test]
+fn untrackable_table_edits_are_refused_until_accepted() {
+    let across = |s: &mut Session| {
+        let at = |c| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, c, 0]), off: 0 };
+        s.sel = Selection { anchor: at(0), focus: at(1) };
+    };
+    let below = |s: &mut Session| caret_in(s, 1, 0, 0);
+    let edits: [(&str, Value, &dyn Fn(&mut Session)); 4] = [
+        ("table.merge", json!({}), &across),
+        ("table.split", json!({"columns": 2}), &below),
+        ("table.split", json!({"columns": 1}), &across),
+        ("table.splitTable", json!({}), &below),
+    ];
+    for (id, mut params, select) in edits {
+        let mut s = table_session();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        select(&mut s);
+        let (before, depth) = (s.doc.clone(), s.undo_depth());
+        let error = s.run(id, &params).unwrap_err().to_string();
+        assert!(error.contains("allowUntracked"), "{id}: {error}");
+        assert_eq!(s.doc, before, "{id}");
+        assert_eq!(s.undo_depth(), depth, "{id}");
+
+        params["allowUntracked"] = json!(true);
+        run(&mut s, id, params);
+        let edited = s.doc.body.clone();
+        assert_ne!(edited, before.body, "{id}");
+        for resolve in ["review.acceptAll", "review.rejectAll"] {
+            let mut r = Session::new(s.doc.clone());
+            run(&mut r, resolve, json!({}));
+            assert_eq!(r.doc.body, edited, "{id} {resolve}");
+        }
+    }
+    // A split that changes nothing has nothing to record.
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let before = s.doc.clone();
+    run(&mut s, "table.split", json!({"columns": 1, "rows": 1}));
+    assert_eq!(s.doc, before);
+    // An edit that can't be made says why, not that it can't be tracked.
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let error = s.run("table.merge", &json!({})).unwrap_err().to_string();
+    assert!(!error.contains("allowUntracked"), "{error}");
+}
+
+/// Repeat doesn't carry the acceptance over to another merge or split.
+#[test]
+fn repeat_asks_again_before_an_untracked_split() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.split", json!({"columns": 2, "allowUntracked": true}));
+    let before = s.doc.clone();
+    assert!(s.run("edit.repeat", &json!({})).is_err());
+    assert_eq!(s.doc, before);
+    run(&mut s, "edit.repeat", json!({"allowUntracked": true}));
+    assert_ne!(s.doc.body, before.body);
+}
+
+/// A refused edit wasn't made: a macro being recorded and Repeat get only the accepted one.
+#[test]
+fn a_refused_untracked_edit_is_not_recorded_or_repeated() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "para.alignCenter", json!({}));
+    let repeat = s.last_command.clone();
+    s.recording = Some(("m".into(), Vec::new()));
+    assert!(s.run("table.split", &json!({"columns": 2})).is_err());
+    assert_eq!(s.last_command, repeat);
+    assert!(s.recording.as_ref().unwrap().1.is_empty());
+    run(&mut s, "table.split", json!({"columns": 2, "allowUntracked": true}));
+    assert_eq!(s.last_command.as_ref().unwrap().0, "table.split");
+    assert_eq!(s.recording.as_ref().unwrap().1.len(), 1);
+}
+
+/// The eraser merges and Draw Table's lines split cells: refused the same way.
+#[test]
+fn eraser_and_drawn_lines_are_refused_while_tracking() {
+    let mut s = table_session();
+    let cell = |s: &mut Session| {
+        s.layout().pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let a = cell(&mut s);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let strokes = [
+        ("table.eraser", json!({"page": 0, "x": a.right() + 0.5, "y": a.y + a.h / 2.0})),
+        ("table.eraser", json!({"page": 0, "x": a.x + a.w / 2.0, "y": a.bottom() + 0.5})),
+        ("table.draw", json!({"page": 0, "x0": a.x + a.w / 2.0, "y0": a.y + 1.0, "x1": a.x + a.w / 2.0, "y1": a.bottom() - 1.0})),
+        ("table.draw", json!({"page": 0, "x0": a.x + 1.0, "y0": a.y + a.h / 2.0, "x1": a.right() - 1.0, "y1": a.y + a.h / 2.0})),
+    ];
+    for (id, mut params) in strokes {
+        let before = s.doc.clone();
+        let error = s.run(id, &params).unwrap_err().to_string();
+        assert!(error.contains("allowUntracked"), "{id}: {error}");
+        assert_eq!(s.doc, before, "{id}");
+        params["allowUntracked"] = json!(true);
+        let mut accepted = Session::new(s.doc.clone());
+        run(&mut accepted, id, params);
+        assert_ne!(accepted.doc.body, before.body, "{id}");
+    }
+}
+
+/// Whether each cell of the table is a tracked insertion, row by row.
+fn inserted_cells(s: &Session) -> Vec<Vec<bool>> {
+    table(s).unwrap().rows.iter().map(|r| r.cells.iter().map(|c| c.props.ins.is_some()).collect()).collect()
+}
+
+/// #11732: tracked paragraph formatting of text in an inserted cell, as Next Change selects it or
+/// selected by hand, is resolved by itself; the column stays pending.
+#[test]
+fn paragraph_formatting_in_an_inserted_column_resolves_alone() {
+    for command in ["review.accept", "review.reject"] {
+        for navigate in [true, false] {
+            let mut s = table_session();
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "table.insertColumnRight", json!({}));
+            run(&mut s, "review.trackChanges", json!({"value": false}));
+            caret_in(&mut s, 1, 1, 0);
+            run(&mut s, "text.insert", json!({"text": "new"}));
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "para.alignCenter", json!({}));
+            let pending = |s: &Session| table(s).unwrap().rows[1].cells[1].blocks[0].as_para().unwrap().props.fmt_change.is_some();
+            assert!(pending(&s));
+            let marks = inserted_cells(&s);
+            if navigate {
+                caret_in(&mut s, 1, 0, 0);
+                run(&mut s, "review.nextChange", json!({}));
+            } else {
+                let at = |off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 1, 1, 0]), off };
+                s.sel = Selection { anchor: at(0), focus: at(3) };
+            }
+            run(&mut s, command, json!({}));
+            assert_eq!(inserted_cells(&s), marks, "{command} navigate={navigate}");
+            assert!(!pending(&s), "{command} navigate={navigate}");
+        }
+    }
+}
+
+/// #11732: a selected inserted cell resolves its column, even with tracked text in it.
+#[test]
+fn a_selected_inserted_cell_with_tracked_text_resolves_the_column() {
+    for command in ["review.accept", "review.reject"] {
+        let mut s = table_session();
+        let before = shape_of(&s);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "table.insertColumnRight", json!({}));
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "text.insert", json!({"text": "new"}));
+        run(&mut s, "table.selectCell", json!({}));
+        run(&mut s, command, json!({}));
+        assert!(inserted_cells(&s).iter().flatten().all(|x| !x), "{command}");
+        assert_eq!(shape_of(&s) == before, command == "review.reject", "{command}");
+    }
+}
+
+/// #11732: Accept and Reject over part of several columns take every selected cell, and nothing in
+/// the cells between the corners.
+#[test]
+fn a_cell_rectangle_resolves_every_selected_insertion() {
+    for command in ["review.accept", "review.reject"] {
+        let mut s = table_session();
+        run(&mut s, "table.insertRowBelow", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        // Two authors, so two revisions.
+        for (author, c) in [("Ann", 0), ("Bo", 1)] {
+            s.author = author.into();
+            caret_in(&mut s, 0, c, 0);
+            run(&mut s, "table.insertColumnRight", json!({}));
+        }
+        caret_in(&mut s, 1, 0, 0);
+        run(&mut s, "text.insert", json!({"text": "x"}));
+        let tracked = |s: &Session| table(s).unwrap().rows[1].cells[0].blocks[0].as_para().unwrap().runs.iter().any(|r| r.props.ins.is_some());
+        crate::cmd::table::select_range(&mut s, StoryRef::Body, &wordcraft_doc::Path(vec![0]), (0, 1), (1, 2)).unwrap();
+        run(&mut s, command, json!({}));
+        assert!(inserted_cells(&s).iter().flatten().all(|x| !x), "{command}");
+        assert_eq!(table(&s).unwrap().grid.len(), if command == "review.accept" { 4 } else { 2 }, "{command}");
+        assert!(tracked(&s), "{command}");
+    }
+}
+
+/// [`table_session`] with a tracked column between its two, holding a content control in the lower
+/// cell, around the cell (`wrap`) or around text in it, locked against deletion or not.
+fn pending_column(locked: bool, wrap: bool) -> Session {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.insertColumnRight", json!({}));
+    let lock = wordcraft_doc::ControlLock::from_flags(locked, false);
+    if wrap {
+        let control = wordcraft_doc::ContentControl { lock, ..Default::default() };
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        t.rows[1].cells[1].controls = wordcraft_doc::ControlWrap { open: vec![control], close: 1 };
+    } else {
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "text.insert", json!({"text": "X"}));
+        let at = |off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 1, 1, 0]), off };
+        s.sel = Selection { anchor: at(0), focus: at(1) };
+        run(&mut s, "developer.richText", json!({"tag": "ctl"}));
+        run(&mut s, "developer.properties", json!({"control": "ctl", "lockDelete": locked}));
+    }
+    caret_in(&mut s, 0, 1, 0);
+    s
+}
+
+fn refused(s: &mut Session, command: &str, how: &str) {
+    let before = s.doc.clone();
+    assert!(s.run(command, &json!({})).is_err(), "{how}: {command} deleted a locked control");
+    assert_eq!(s.doc, before, "{how}: {command} changed the document");
+    assert!(s.status.contains("can't be deleted"), "{how}: {}", s.status);
+}
+
+/// #11732: rejecting a tracked column refuses, like deleting a table, to take a control locked
+/// against deletion with it, from any cell of the column; accepting it does not.
+#[test]
+fn rejecting_a_column_refuses_a_control_locked_against_deletion() {
+    for wrap in [false, true] {
+        for how in ["caret", "navigate", "cell", "all"] {
+            let mut s = pending_column(true, wrap);
+            let command = if how == "all" { "review.rejectAll" } else { "review.reject" };
+            if how == "navigate" {
+                // Tracked text where the column's change sits: only the kept target tells a
+                // second Reject which of the two is meant.
+                run(&mut s, "text.insert", json!({"text": "t"}));
+                caret_in(&mut s, 0, 0, 0);
+                run(&mut s, "review.nextChange", json!({}));
+                refused(&mut s, "review.rejectAndNext", how);
+                refused(&mut s, command, how);
+            } else if how == "cell" {
+                crate::cmd::table::select_range(&mut s, StoryRef::Body, &wordcraft_doc::Path(vec![0]), (0, 1), (0, 1)).unwrap();
+            }
+            refused(&mut s, command, how);
+            run(&mut s, "review.acceptAll", json!({}));
+            assert_eq!(table(&s).unwrap().grid.len(), 3, "{how}");
+
+            let mut s = pending_column(false, wrap);
+            run(&mut s, "review.rejectAll", json!({}));
+            assert_eq!(table(&s).unwrap().grid.len(), 2, "{how}");
+        }
+    }
+}
+
+/// #11732: Reject All checks the headers' tables too.
+#[test]
+fn reject_all_refuses_a_locked_control_in_a_header_column() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.editHeader", json!({"page": 0}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.insertColumnRight", json!({}));
+    let (tp, r, c) = s.sel.focus.path.cell().unwrap();
+    let lock = wordcraft_doc::ControlLock::from_flags(true, false);
+    let control = wordcraft_doc::ContentControl { lock, ..Default::default() };
+    let t = s.doc.table_mut(s.sel.focus.story, &tp).unwrap();
+    t.rows[r].cells[c].controls = wordcraft_doc::ControlWrap { open: vec![control], close: 1 };
+    refused(&mut s, "review.rejectAll", "header");
+}

@@ -313,6 +313,9 @@ pub struct CellProps {
     /// none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture: Option<Box<CellPicture>>,
+    /// Tracked cell insertion (`w:cellIns`), an index into `Document::revisions`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ins: Option<u32>,
 }
 
 /// A tracked vertical merge or split of a table cell (ECMA-376 §17.13.5.3, `w:cellMerge`): the

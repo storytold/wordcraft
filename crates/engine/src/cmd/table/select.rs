@@ -103,6 +103,8 @@ pub(crate) fn select_range(s: &mut Session, story: StoryRef, tp: &Path, rows: (u
     s.widened = None;
     s.goal_x = None;
     s.pending = None;
+    // A new choice, even when the ends are those of the change navigated to.
+    s.review_target = None;
     sel_result(s)
 }
 

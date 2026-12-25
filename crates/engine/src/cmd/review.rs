@@ -60,8 +60,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("review.rejectAndNext", "Reject and Move to Next", "Review › Changes", |s, _| {
             resolve_sel_then(s, &json!({"next": true}), false)
         }),
-        CommandSpec::new("review.nextChange", "Next Change", "Review › Changes", |s, _| nav_change(s, 1)).pure(),
-        CommandSpec::new("review.previousChange", "Previous Change", "Review › Changes", |s, _| nav_change(s, -1)).pure(),
+        CommandSpec::new("review.nextChange", "Next Change", "Review › Changes", |s, _| nav_change(s, 1)).params(r#"{} (body only, as `review.changes`)"#).pure(),
+        CommandSpec::new("review.previousChange", "Previous Change", "Review › Changes", |s, _| nav_change(s, -1)).params(r#"{} (body only, as `review.changes`)"#).pure(),
         CommandSpec::new("review.markup", "Display for Review", "Review › Tracking", |s, v| {
             s.view.show_markup = p::str(v, "value").map(|m| m != "noMarkup" && m != "original").unwrap_or(!s.view.show_markup);
             // Without markup, deletions leave the layout.
@@ -79,7 +79,9 @@ pub fn specs() -> Vec<CommandSpec> {
             // ⌘⇧G is Find Previous on macOS.
             .key(super::non_mac("Mod+Shift+G"))
             .pure(),
-        CommandSpec::new("review.changes", "Reviewing Pane", "Review › Tracking", list_changes).pure(),
+        CommandSpec::new("review.changes", "Reviewing Pane", "Review › Tracking", list_changes)
+            .params(r#"{} → [{kind, start, end, text, author, date, ..}] (the body's changes only: those in headers, footers, notes, comments and text boxes aren't listed, but Accept All and Reject All resolve them. In every story `file.inspect` counts the paragraphs with inserted or deleted text or in an inserted cell, not formatting or paragraph-mark changes, so a count of 0 doesn't mean there are none)"#)
+            .pure(),
         CommandSpec::new("review.spelling", "Spelling & Grammar", "Review › Proofing", next_issue)
             .key(super::mac_or("F7 / Alt+F7 / Mod+Alt+L", "F7 / Alt+F7"))
             .params(r#"{"wrap"?: bool (default true; false stops at the end of the current story)}"#)

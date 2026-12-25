@@ -148,6 +148,68 @@ fn resolve_cell(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, ac
     Ok(true)
 }
 
+/// Stands for the revision of tracked cell insertions about to be resolved; no revision has it.
+const PICKED: u32 = u32::MAX;
+
+/// A tracked cell insertion resolves whole: mark every cell of the table `path` is in that was
+/// inserted with the cell there, for [`resolve_picked`]. Returns whether that cell was inserted.
+/// The table keeps its shape until then, so paths still hold.
+fn pick_inserted(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
+    let Some((tp, r, c)) = path.cell() else { return Ok(false) };
+    let Some(rev) = s.doc.table(story, &tp).and_then(|t| t.rows.get(r)?.cells.get(c)?.props.ins) else { return Ok(false) };
+    if rev != PICKED {
+        let t = s.doc.table_mut(story, &tp)?;
+        for cell in t.rows.iter_mut().flat_map(|x| &mut x.cells).filter(|x| x.props.ins == Some(rev)) {
+            cell.props.ins = Some(PICKED);
+        }
+    }
+    Ok(true)
+}
+
+/// Accept or reject the cell insertions [`pick_inserted`] marked in `story`.
+fn resolve_picked(s: &mut Session, story: StoryRef, accept: bool) {
+    let blocks = match story {
+        StoryRef::Body => Some(&mut s.doc.body),
+        StoryRef::Part(k) => s.doc.parts.get_mut(&k).map(|p| &mut p.blocks),
+    };
+    if let Some(blocks) = blocks {
+        fmt_revisions::resolve_cell_inserts(blocks, accept, &|rev| rev == PICKED, 0);
+    }
+}
+
+/// Whether rejecting the cell insertions `pick` matches in `blocks` would delete a content control
+/// locked against deletion, wherever in the columns that go it is. Tried on a copy.
+fn loses_locked_control(blocks: &wordcraft_doc::Blocks, pick: &dyn Fn(u32) -> bool) -> bool {
+    let locked = |blocks: &wordcraft_doc::Blocks| {
+        let mut n = 0usize;
+        wordcraft_doc::control::walk_controls(blocks, &mut |c| n += usize::from(!c.lock.can_delete()));
+        n
+    };
+    if !blocks.iter().any(|b| fmt_revisions::has_cell_inserts(b, pick, 0)) {
+        return false;
+    }
+    let before = locked(blocks);
+    if before == 0 {
+        return false;
+    }
+    let mut after = blocks.clone();
+    fmt_revisions::resolve_cell_inserts(&mut after, false, pick, 0);
+    locked(&after) < before
+}
+
+/// Refuse, as deleting a table does, to reject the cell insertions [`pick_inserted`] marked in
+/// `story` when a locked control would go with them.
+fn check_reject_picked(s: &mut Session, story: StoryRef) -> Result<(), CmdError> {
+    let blocks = match story {
+        StoryRef::Body => Some(&s.doc.body),
+        StoryRef::Part(k) => s.doc.parts.get(&k).map(|p| &p.blocks),
+    };
+    if blocks.is_some_and(|b| loses_locked_control(b, &|rev| rev == PICKED)) {
+        return Err(crate::cmd::controls::cant_delete(s));
+    }
+    Ok(())
+}
+
 /// Accept or reject every style-definition change when the whole body is selected. A text range
 /// that merely begins at the document start must not resolve unrelated style revisions.
 fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result<bool, CmdError> {
@@ -163,11 +225,13 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     Ok(true)
 }
 
-/// The change Next / Previous Change selected when the selection alone can't say which one it is,
-/// for the Accept or Reject that follows, while the selection stays where the navigation left it:
-/// a style-definition change (`style`; every one sits at the same collapsed anchor at the start
-/// of the document, #2697), or a table's, row's or cell's change (`style` `None`: formatting, or
+/// The change Next / Previous Change selected, for the Accept or Reject that follows, while the
+/// selection stays where the navigation left it. The selection alone can't say which one it is
+/// for a style-definition change (`style`; every one sits at the same collapsed anchor at the
+/// start of the document, #2697) or a table's, row's or cell's change (`scope`: formatting, or
 /// a cell's tracked merge or split, at the start of the cell, where tracked text may start too).
+/// With neither, it is text or paragraph formatting: the selection is resolved, never the column
+/// an inserted cell around it belongs to.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReviewTarget {
     document: u64,
@@ -180,16 +244,18 @@ pub(crate) struct ReviewTarget {
 }
 
 /// Which of the changes at the start of a table cell a change is: the table's formatting, its
-/// row's, the cell's, or the cell's tracked merge or split.
+/// row's, the cell's, the cell's tracked merge or split, or a tracked cell insertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Table,
     Row,
     Cell,
     Merge,
+    /// The cells inserted by this revision, the whole column.
+    Insert(u32),
 }
 
-/// The navigated style change, when the selection is still the one navigation made.
+/// The navigated change, when the selection is still the one navigation made.
 fn navigated_target(s: &Session) -> Option<ReviewTarget> {
     s.review_target.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
 }
@@ -207,16 +273,12 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     true
 }
 
-/// Select change `c` and remember which style or table change it is, if it is one.
+/// Select change `c` and remember it.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
-        document: s.document_id(),
-        sel: s.sel.clone(),
-        style: c.style.clone(),
-        rev,
-        scope: c.scope,
-    });
+    // Cells selected earlier with the same ends aren't what is selected now.
+    s.column = None;
+    s.review_target = c.rev.map(|rev| ReviewTarget { document: s.document_id(), sel: s.sel.clone(), style: c.style.clone(), rev, scope: c.scope });
 }
 
 /// Whether `c` is the change target `t` names.
@@ -235,12 +297,24 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
         Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
+        Scope::Insert(rev) => cell.is_some_and(|x| x.props.ins == Some(rev)),
     };
     if !there {
         return Ok(false);
     }
+    if matches!(scope, Scope::Insert(_)) {
+        pick_inserted(s, story, path)?;
+        if !accept {
+            check_reject_picked(s, story)?;
+        }
+        resolve_picked(s, story, accept);
+        // The selected cell may have gone.
+        s.clamp_selection();
+        return Ok(true);
+    }
     let t = s.doc.table_mut(story, &tp)?;
     match scope {
+        Scope::Insert(_) => {}
         Scope::Table => fmt_revisions::resolve_table(t, accept),
         Scope::Row => {
             if let Some(row) = t.rows.get_mut(r) {
@@ -266,7 +340,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
 }
 
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
-/// `delete`, `format`, `cellMerge`, `cellSplit`), revision, and for a formatting change the
+/// `delete`, `format`, `cellInsert`, `cellMerge`, `cellSplit`), revision, and for a formatting change the
 /// properties it set; for a style-definition change, the style's id; whether it is a table's,
 /// row's or cell's (resolved with the cell, [`resolve_cell`]).
 struct Change {
@@ -355,6 +429,7 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, resolution: Resoluti
         p.touch();
     }
     fmt_revisions::resolve_containers(blocks, accept, 0);
+    fmt_revisions::resolve_cell_inserts(blocks, accept, &|_| true, 0);
     Ok(())
 }
 
@@ -400,6 +475,18 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let resolution = if accept { Resolution::AcceptAll } else { Resolution::Reject };
+    // Checked before anything is resolved: tracked text may hold the control.
+    if !accept {
+        let separators = [&s.doc.footnote_separators, &s.doc.endnote_separators]
+            .into_iter()
+            .flat_map(|x| [&x.separator, &x.continuation_separator, &x.continuation_notice])
+            .flatten();
+        let lists = std::iter::once(&s.doc.body).chain(s.doc.parts.values().map(|p| &p.blocks));
+        let loses = lists.chain(separators).any(|blocks| loses_locked_control(blocks, &|_| true));
+        if loses {
+            return Err(crate::cmd::controls::cant_delete(s));
+        }
+    }
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, resolution));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
@@ -430,8 +517,10 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     }
     // Tables, rows, cells, sections and style definitions.
     fmt_revisions::resolve_containers(&mut s.doc.body, accept, 0);
+    fmt_revisions::resolve_cell_inserts(&mut s.doc.body, accept, &|_| true, 0);
     for part in s.doc.parts.values_mut() {
         fmt_revisions::resolve_containers(&mut part.blocks, accept, 0);
+        fmt_revisions::resolve_cell_inserts(&mut part.blocks, accept, &|_| true, 0);
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
@@ -619,6 +708,9 @@ fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMu
         if let Some(m) = c.merge_change {
             f(m.rev);
         }
+        if let Some(i) = c.ins {
+            f(i);
+        }
         let Some(ch) = c.fmt_change.as_deref() else { break };
         if !f(ch.rev) {
             break;
@@ -637,6 +729,7 @@ fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option
                 changed = true;
             }
         }
+        changed |= remap_opt_rev(&mut c.ins, remap);
         let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) else { break };
         c = old;
     }
@@ -1029,7 +1122,9 @@ pub(super) fn resolve_all_then(s: &mut Session, v: &Value, accept: bool) -> CmdR
 
 /// Accept or Reject at the selection; with `next`, the next change is selected afterwards.
 pub(super) fn resolve_sel_then(s: &mut Session, v: &Value, accept: bool) -> CmdResult {
-    resolve_sel(s, accept, p::bool(v, "next") == Some(true))
+    // A refused command keeps the navigated change, so that asking again means the same one.
+    let target = s.review_target.clone();
+    resolve_sel(s, accept, p::bool(v, "next") == Some(true)).inspect_err(|_| s.review_target = target)
 }
 
 /// The span of the tracked change around `off` in `p`: its run, joined across the comment anchors
@@ -1075,6 +1170,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // document start any other way resolves no style change.
     let navigated = navigated_target(s);
     s.review_target = None;
+    let plain = navigated.as_ref().is_some_and(|t| t.style.is_none() && t.scope.is_none());
     if let Some(t) = navigated {
         let done = match &t.style {
             Some(style) => resolve_style_change(s, style, t.rev, accept),
@@ -1115,7 +1211,16 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
                 (a.clone(), a)
             }
             None => {
-                if resolve_cell(s, a.story, &a.path, accept)? {
+                let changed = resolve_cell(s, a.story, &a.path, accept)?;
+                if pick_inserted(s, a.story, &a.path)? {
+                    if !accept {
+                        check_reject_picked(s, a.story)?;
+                    }
+                    resolve_picked(s, a.story, accept);
+                    s.clamp_selection();
+                    return if next { select_next_unresolved(s) } else { sel_result(s) };
+                }
+                if changed {
                     return if next { select_next_unresolved(s) } else { sel_result(s) };
                 }
                 return nav_change(s, 1);
@@ -1124,10 +1229,46 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     } else {
         (a, b)
     };
+    let mut paths = s.doc.paths_between(&a, &b);
+    // Cells that aren't one run of the text: not those between the corners.
+    let cells = s.cell_range().is_some();
+    if cells && let Some(segments) = s.column_segments() {
+        let picked: std::collections::BTreeSet<_> = segments.iter().map(|(x, _)| &x.path).collect();
+        paths.retain(|path| picked.contains(path));
+    }
     // Moves with an end in the range: their other ends go with them.
-    let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, caret_mark.as_ref());
+    let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, &paths, caret_mark.as_ref());
     let resolution = if accept { Resolution::AcceptSelection(&move_revisions) } else { Resolution::Reject };
-    for path in s.doc.paths_between(&a, &b).into_iter().rev() {
+    // Tracked text or paragraph formatting selected inside one cell is resolved by itself:
+    // rejecting a word typed into an inserted column must not take the column out.
+    let in_one_cell = a.path.cell().is_some_and(|x| b.path.cell() == Some(x));
+    let own_text = in_one_cell
+        && paths.iter().any(|path| {
+            let from = if *path == a.path { a.off } else { 0 };
+            let to = if *path == b.path { b.off } else { usize::MAX };
+            s.doc.para(a.story, path).is_some_and(|p| {
+                p.run_ranges().any(|(r, c)| r.end > from && r.start < to && (c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some()))
+                    || ((*path != b.path || to > from) && (p.props.fmt_change.is_some() || p.props.num_change.is_some()))
+                    || (*path != b.path
+                        && (p.mark.ins.is_some()
+                            || p.mark.del.is_some()
+                            || p.mark.fmt_change.is_some()
+                            || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())))
+            })
+        });
+    // Whole cells take their insertion with them, whatever else they hold.
+    if !plain && (cells || (ranged && !own_text)) {
+        // A range that only reaches the start of its last paragraph has nothing of that cell in
+        // it, unless whole cells are selected (an empty cell ends where it starts).
+        let reaches_end = b.off > 0 || a.path == b.path || cells;
+        for path in paths.iter().filter(|path| reaches_end || **path != b.path) {
+            pick_inserted(s, a.story, path)?;
+        }
+    }
+    if !accept {
+        check_reject_picked(s, a.story)?;
+    }
+    for path in paths.into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
         let to = if path == b.path { b.off } else { len };
@@ -1140,6 +1281,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
+    resolve_picked(s, a.story, accept);
     resolve_styles_sel(s, whole_body, accept)?;
     s.sel = Selection::caret(a);
     s.clamp_selection();
@@ -1156,6 +1298,8 @@ fn changes(s: &Session) -> Vec<Change> {
             out.push(Change { style: Some(st.id.clone()), ..Change::format(start.clone(), start.clone(), rev, props) });
         }
     }
+    // The tracked cell insertions already listed, one per table and revision.
+    let mut inserted = std::collections::BTreeSet::new();
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         // A table's, row's and cell's changes sit at the start of the cell's first paragraph.
@@ -1178,6 +1322,20 @@ fn changes(s: &Session) -> Vec<Change> {
             ];
             for (scope, rev, props) in found.into_iter().flatten() {
                 out.push(Change { scope: Some(scope), ..Change::format(mk(&path, 0), mk(&path, 0), rev, props) });
+            }
+            // An inserted column is one change, at its first cell.
+            if let Some(rev) = cell.and_then(|x| x.props.ins)
+                && inserted.insert((tp.clone(), rev))
+            {
+                out.push(Change {
+                    a: mk(&path, 0),
+                    b: mk(&path, 0),
+                    kind: "cellInsert",
+                    rev: Some(rev),
+                    props: Vec::new(),
+                    style: None,
+                    scope: Some(Scope::Insert(rev)),
+                });
             }
             // A tracked merge or split of the cell: merged cells when the cell is in a merge after
             // it, else split cells (Word for Windows).
@@ -1362,8 +1520,9 @@ pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
 pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
     let list = changes(s);
     let caret = s.sel.ordered();
-    // From a navigated style change, the one next to it in the list (they share their anchor).
-    let at = navigated_target(s).and_then(|t| list.iter().position(|c| is_target(c, &t)));
+    // From a navigated style or table change, the one next to it in the list (they share their
+    // anchor). Not from a plain one: several share anchor and revision, and it would loop.
+    let at = navigated_target(s).filter(|t| t.style.is_some() || t.scope.is_some()).and_then(|t| list.iter().position(|c| is_target(c, &t)));
     let t = match at {
         Some(i) if dir > 0 && i + 1 < list.len() => list.get(i + 1),
         Some(i) if dir < 0 && i > 0 => list.get(i - 1),
@@ -1407,6 +1566,7 @@ pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
                 match c.kind {
                     "cellMerge" => v["description"] = json!("Merged cells"),
                     "cellSplit" => v["description"] = json!("Split cells"),
+                    "cellInsert" => v["description"] = json!("Inserted cells"),
                     _ => {}
                 }
                 // One end of a move: its name links it with the other end.

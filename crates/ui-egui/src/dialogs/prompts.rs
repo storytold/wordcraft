@@ -1,12 +1,13 @@
 //! The small questions: a protected file's password, the password a document is saved with,
-//! discarding a recovery copy, reclaiming temporary save backups, and what to do with an
-//! embedded object's file.
+//! discarding a recovery copy, reclaiming temporary save backups, making an edit Track Changes
+//! can't record, and what to do with an embedded object's file.
 
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::objects::EmbeddedFile;
+use wordcraft_engine::cmd::table_draw::{GestureTarget, gesture_target};
 
 use super::host::{DialogHooks, Keyed, Settle, open_with};
 use crate::WordApp;
@@ -206,6 +207,70 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
         && let Err(e) = app.execute("file.recover", json!({"discard": recovery}))
     {
         app.status(e);
+    }
+    Settle::Done
+}
+
+/// Asks before an edit Track Changes can't record: command `id` runs with `params` once accepted,
+/// if what it would change is still what the user was asked about.
+pub(crate) fn open_untracked_edit(app: &mut WordApp, id: String, params: Value) -> DialogId {
+    let asked = (UntrackedTarget::of(app, &id, &params), id, params);
+    let prompt = StandardPrompt::custom(tl!("Make this change without tracking it?"))
+        .title(tl!("Change can't be tracked"))
+        .paragraph(tl!("Track Changes can't record this change, so Reject All won't undo it."))
+        .button(PromptChoice::Proceed, tl!("Change anyway"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .tag(asked);
+    open_with(app, None, Keyed::new("untrackedEdit", prompt), DialogHooks { prepare: None, settle: settle_untracked_edit })
+}
+
+/// What an untracked edit acts on: the document as it is, the selection, for Repeat the command it
+/// runs, and for the pen and eraser the cells under the gesture, which a change of view can move.
+/// The control channel can change any of them while the question is open.
+#[derive(PartialEq)]
+struct UntrackedTarget {
+    document: u64,
+    revision: u64,
+    selection: wordcraft_engine::Selection,
+    column: Option<wordcraft_engine::ColumnBlock>,
+    repeats: Option<(String, Value)>,
+    gesture: Option<GestureTarget>,
+}
+
+impl UntrackedTarget {
+    fn of(app: &mut WordApp, id: &str, params: &Value) -> Self {
+        let gesture = gesture_target(&mut app.session, id, params);
+        let s = &app.session;
+        Self {
+            document: s.document_id(),
+            revision: s.rev(),
+            selection: s.sel.clone(),
+            column: s.column.clone(),
+            repeats: s.last_command.clone().filter(|_| id == "edit.repeat"),
+            gesture,
+        }
+    }
+}
+
+fn settle_untracked_edit(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(mut answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Some((target, command, mut params)) = answer.take_tag::<(UntrackedTarget, String, Value)>()
+    {
+        if target != UntrackedTarget::of(app, &command, &params) {
+            app.status(tl!("The document, the selection or the view changed, so the change wasn't made."));
+            return Settle::Done;
+        }
+        if !params.is_object() {
+            params = json!({});
+        }
+        params["allowUntracked"] = json!(true);
+        if let Err(e) = app.run(&command, params) {
+            app.status(e);
+        }
     }
     Settle::Done
 }
