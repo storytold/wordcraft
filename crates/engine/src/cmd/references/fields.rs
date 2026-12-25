@@ -641,6 +641,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if !in_body {
         return Ok(());
     }
+    // The contents table first, so the generated lists read their pages with it at its new
+    // length, and again after them, for the headings that new citations and lists move.
+    update_toc(s)?;
     crate::cmd::citations::update_citations(s)?;
     update_toc(s)
 }

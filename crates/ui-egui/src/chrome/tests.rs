@@ -188,6 +188,17 @@ fn undo_list_matches_the_session_and_undoes_up_to_the_clicked_row() {
     assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "the list closes");
 }
 
+/// The Undo History arrow belongs to Undo: it stands nearer to Undo than to Redo, on a button as high as Undo.
+#[test]
+fn the_undo_arrow_stands_by_undo() {
+    use egui::accesskit::Role;
+    let h = harness(new_app());
+    let rect = |name: &str| h.get_by_role_and_label(Role::Button, name).rect();
+    let (undo, arrow, redo) = (rect("Undo"), rect("Undo History"), rect("Redo"));
+    assert!(arrow.center().x - undo.center().x < redo.center().x - arrow.center().x, "Undo at {undo}, its arrow at {arrow}, Redo at {redo}");
+    assert!((arrow.top() - undo.top()).abs() < 1.0 && (arrow.bottom() - undo.bottom()).abs() < 1.0, "Undo at {undo}, its arrow at {arrow}");
+}
+
 /// #3040: clicking a row in the Undo History popover undoes the step and returns keyboard focus
 /// to the document so typing continues immediately.
 #[test]
@@ -695,6 +706,9 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
     let host = Host::builder(crate::APP).i18n(crate::i18n::catalogs()).lang(craft::i18n::Lang::EN).jobs(jobs).build();
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default())
         .with_host(Arc::new(host));
+    // A font catalog that is scanned already, for the same reason: at 1200 pt the ribbon has room for its font box,
+    // which would scan the system's fonts on a thread, and the end of that scan asks for a frame at once.
+    a.font_catalog = Some(crate::test_harness::fixed_catalog());
 
     let win1 = a.windows.shown();
     a.new_window();

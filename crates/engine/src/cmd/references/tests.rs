@@ -1737,3 +1737,31 @@ fn a_field_refused_in_a_header_leaves_no_layout_with_it() {
     let page = format!("{:?}", s.layout().pages[0]);
     assert!(page.contains("Head") && !page.contains("Refused"), "{page}");
 }
+
+#[test]
+fn one_update_gives_a_list_below_a_growing_contents_table_its_final_pages() {
+    let text = (1..=40).map(|i| format!("Part {i}")).collect::<Vec<_>>().join("\n");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("{text}\nKiln")));
+    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    // New headings: the next update makes the contents table much longer.
+    for path in s.doc.para_paths(StoryRef::Body) {
+        if s.doc.para(StoryRef::Body, &path).is_some_and(|p| p.plain_text().starts_with("Part ")) {
+            s.doc.para_mut(StoryRef::Body, &path).unwrap().props.style = Some("Heading1".into());
+        }
+    }
+    s.touch();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let text = |s: &Session, path: &Path| s.doc.para(StoryRef::Body, path).unwrap().plain_text();
+    let caption = paths.iter().find(|p| text(&s, p) == "Figure 1: Kiln").unwrap().clone();
+    let entry = paths.iter().map(|p| text(&s, p)).find(|t| t.starts_with("Figure 1: Kiln\t")).unwrap();
+    let page = page_label(&mut s, &Pos { story: StoryRef::Body, path: caption, off: 0 });
+    assert_eq!(entry, format!("Figure 1: Kiln\t{page}"));
+}
