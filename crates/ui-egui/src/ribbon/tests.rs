@@ -2616,6 +2616,28 @@ fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
     assert_eq!(label(&mut h).as_deref(), Some("A."), "another preset changes the list");
 }
 
+#[test]
+fn multilevel_menu_applies_padded_and_statute_headings() {
+    use egui_kittest::kittest::{By, Queryable};
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::from_text("Clause")), crate::Services::default());
+    a.run("para.style", json!({"style": "Heading2"})).unwrap();
+    let mut h = app_harness(a, vec2(2560.0, 900.0));
+    for (example, expected) in
+        [("1 Heading 1 / 1.01 Heading 2 / 1.01.01 Heading 3", "1.01"), ("1 Heading 1 / 1(a) Heading 2 / 1(a)(1) Heading 3", "1(a)")]
+    {
+        h.get(By::new().role(egui::accesskit::Role::Button).label("Multilevel List options")).click();
+        crate::test_harness::frames(&mut h, 3);
+        h.get(By::new().label(example)).click();
+        crate::test_harness::frames(&mut h, 3);
+        let l = h.state_mut().session.layout();
+        let label = l.pages.iter().flat_map(|p| &p.items).find_map(|i| match i {
+            wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|lb| lb.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(label, Some(expected));
+    }
+}
+
 /// #8921: a size typed in the Font Size box and committed with Enter formats the selection.
 #[test]
 fn a_size_typed_in_the_font_size_box_formats_the_selection() {
