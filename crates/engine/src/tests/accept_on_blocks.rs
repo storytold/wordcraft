@@ -196,3 +196,77 @@ fn a_block_from_the_first_to_the_last_letter_is_not_the_whole_document() {
         assert_eq!((written(&s).as_str(), changed(&s)), ("a+b|a+b", stays));
     }
 }
+
+/// Reject on a block: its pieces in the paragraph at `path`, what it has to leave there (the letters that aren't both
+/// inserted and in a piece of the block), and what it leaves.
+fn rejected(mut s: Session, story: StoryRef, path: &Path) -> (Vec<std::ops::Range<usize>>, String, String) {
+    let pieces: Vec<_> = s.column_segments().unwrap().iter().filter(|(a, _)| a.path == *path).map(|(a, b)| a.off..b.off).collect();
+    let before = s.doc.para(story, path).unwrap();
+    let inserted: Vec<_> = before.run_ranges().filter(|(_, props)| props.ins.is_some()).map(|(run, _)| run).collect();
+    let within = |ranges: &[std::ops::Range<usize>], at| ranges.iter().any(|range| range.contains(&at));
+    let left = before.text.char_indices().filter(|&(at, _)| !(within(&pieces, at) && within(&inserted, at))).map(|(_, c)| c).collect();
+    run(&mut s, "review.reject", json!({}));
+    let text = s.doc.para(story, path).unwrap().text.clone();
+    (pieces, left, text)
+}
+
+/// A table over several pages whose heading row repeats, with the caret in its first cell.
+fn repeated_heading(margins: &str) -> Session {
+    let mut s = super::s();
+    run(&mut s, "layout.margins", json!({"preset": margins}));
+    run(&mut s, "insert.table", json!({"rows": 100, "cols": 2}));
+    run(&mut s, "caret.set", json!({"pos": cell(0, 0)}));
+    run(&mut s, "table.repeatHeader", json!({"value": true}));
+    assert!(s.layout().pages.len() > 1);
+    s
+}
+
+/// The heading is on every page, and the block has its piece once for each of them. The first pass
+/// moves the text that stands behind it to the place of the piece.
+#[test]
+fn a_change_in_a_repeated_heading_row_is_resolved_once() {
+    for (command, result) in [("review.accept", "x{+}y"), ("review.reject", "x-{+}y")] {
+        let mut s = repeated_heading("normal");
+        run(&mut s, "text.insert", json!({"text": "x-y", "raw": true}));
+        track(&mut s);
+        run(&mut s, "select.column", json!({"anchor": Pos { off: 1, ..cell(0, 0) }, "focus": Pos { off: 2, ..cell(0, 0) }}));
+        assert!(s.column_segments().unwrap().len() > 1, "one piece for each page");
+        run(&mut s, command, json!({}));
+        assert_eq!(written(&s).split('|').next(), Some(result), "{command}");
+    }
+}
+
+/// With mirrored margins the heading stands at another x on every second page, so its pieces overlap.
+#[test]
+fn overlapping_pieces_of_a_repeated_heading_row_are_resolved_once() {
+    let mut s = repeated_heading("mirrored");
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "text.insert", json!({"text": "abcdefghijklmnopqrstuvwxyz", "raw": true}));
+    run(&mut s, "select.column", json!({"anchor": Pos { off: 6, ..cell(0, 0) }, "focus": Pos { off: 18, ..cell(0, 0) }}));
+    let (pieces, left, text) = rejected(s, StoryRef::Body, &cell(0, 0).path);
+    assert!(pieces.iter().any(|p| *p != pieces[0] && p.start < pieces[0].end && pieces[0].start < p.end), "they overlap: {pieces:?}");
+    assert_eq!(text, left);
+}
+
+/// With the end of the block on the second page, the lines there come before those of the first page.
+#[test]
+fn the_lines_of_a_note_over_two_pages_are_resolved_from_the_last_to_the_first() {
+    let mut s = super::s();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "references.footnote", json!({}));
+    let words: Vec<String> = (0..1500).map(|i| format!("w{i}")).collect();
+    run(&mut s, "text.insert", json!({"text": words.join(" "), "raw": true}));
+    let end = s.sel.focus.clone();
+    let layout = s.layout();
+    // The first letters of every line, from the first line of the note to the last.
+    let [(first, x, top), (last, _, bottom)] = [(0, 0), (end.off, 1)].map(|(off, page)| {
+        let caret = layout.caret_on(&Pos { off, ..end.clone() }, page).unwrap();
+        (caret.page, caret.x, caret.top + caret.height / 2.0)
+    });
+    assert_eq!((first, last), (0, 1));
+    let (from, to) = (json!({"page": first, "x": x, "y": top}), json!({"page": last, "x": x + 60.0, "y": bottom}));
+    run(&mut s, "select.column", json!({"from": from, "to": to}));
+    let (pieces, left, text) = rejected(s, end.story, &end.path);
+    assert!(pieces.windows(2).any(|two| two[0].start > two[1].start), "not in the order of the text");
+    assert_eq!(text, left);
+}

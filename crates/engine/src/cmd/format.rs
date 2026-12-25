@@ -241,17 +241,28 @@ fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
     s.doc.parts.get(id).filter(|p| p.kind == PartKind::TextBox).map(|_| (s.doc.start_of(story), s.doc.end_of(story)))
 }
 
-/// The non-empty rows of a column selection, if one is active. Of whole cells, every paragraph:
-/// an empty one's mark takes the formatting.
+/// The non-empty rows of a column selection, if one is active, in document order and each part of the
+/// text once. Of whole cells, every paragraph: an empty one's mark takes the formatting.
 pub(super) fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     let segs = s.column_segments()?;
     let cells = s.cell_range().is_some();
-    let rows: Vec<(Pos, Pos)> = segs
+    let mut rows: Vec<(Pos, Pos)> = segs
         .iter()
         .map(|(a, b)| (s.doc.clamp(a), s.doc.clamp(b)))
         .filter(|(a, b)| (a != b || cells) && a.path == b.path && a.story == b.story)
         .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
         .collect();
+    // The block has a piece for every line on the page. A heading row that repeats is there once for
+    // each page, at another x where the margins are mirrored, and a note that goes on over pages
+    // starts with the page in view.
+    rows.sort();
+    rows.dedup_by(|next, row| {
+        let again = *next == *row || (next.0.path == row.0.path && next.0.story == row.0.story && next.0.off < row.1.off);
+        if again && next.1.off > row.1.off {
+            row.1.off = next.1.off;
+        }
+        again
+    });
     // An empty block (column mode just started) formats like a caret.
     (!rows.is_empty()).then_some(rows)
 }
