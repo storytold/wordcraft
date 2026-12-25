@@ -6,6 +6,7 @@ mod ambiguous_sources;
 mod coreprop_timestamp;
 mod doctype_ownership;
 mod entry_point_profiles;
+mod fld_cross_scope;
 mod owner_roles;
 mod partial_glossary_discovery;
 mod partial_root_discovery;
