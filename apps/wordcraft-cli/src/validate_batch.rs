@@ -1,7 +1,7 @@
 //! Batch validation for `wordcraft-cli validate` (#8120, RFC-0018).
 //!
 //! Multiple operands, directory operands, `--jobs`, or `--quiet` run in batch mode with one shared
-//! [`wordcraft_validate::PartCache`], a memory-bounded worker pool, deterministic path-sorted
+//! [`wordcraft_validate::PartCache`], a bounded-concurrency worker pool, deterministic path-sorted
 //! streaming output, and RFC-0018 rule 1.2 exit codes (0 iff every file PASSes; 1 if any file is
 //! FAIL, INCOMPLETE, or unreadable; 2 for usage errors detected during argument parsing).
 
@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
-use serde_json::{Value, json};
+use serde::Serialize;
 
 use crate::Io;
 use crate::args::ValidateArgs;
@@ -20,15 +20,17 @@ use crate::error::CliError;
 
 type Result<T> = std::result::Result<T, CliError>;
 
-/// Worst-case per-file safety memory budget in MiB (`input_bytes` 512 MiB + `total_bytes` 512 MiB).
+/// Heuristic per-worker sizing baseline in MiB (`input_bytes` 512 MiB + `total_bytes` 512 MiB —
+/// the validator's two raw byte limits, not a hard ceiling on total live heap across input bytes,
+/// inflated buffers, decoded UTF-8 strings, scan facts, and queued output).
 pub(crate) const VALIDATE_PER_FILE_BUDGET_MIB: usize = 1024;
 
-/// Default worker memory envelope in MiB (excluding the 256 MiB shared `PartCache` budget):
-/// bounds the default worker pool by `4096 / 1024 = 4` workers so total worst-case memory stays
-/// bounded by memory arithmetic rather than scaling unboundedly with core count (#8120).
+/// Nominal worker-pool sizing target in MiB (excluding the 256 MiB shared `PartCache` budget):
+/// yields a default concurrency heuristic of `4096 / 1024 = 4` workers so default parallelism
+/// stays modest instead of scaling unboundedly with core count (#8120).
 pub(crate) const VALIDATE_DEFAULT_MEMORY_MIB: usize = 4096;
 
-/// Upper bound on default batch worker count derived from the memory arithmetic above.
+/// Upper bound on default batch worker count derived from the concurrency heuristic above.
 pub(crate) const VALIDATE_MAX_DEFAULT_JOBS: usize = VALIDATE_DEFAULT_MEMORY_MIB / VALIDATE_PER_FILE_BUDGET_MIB;
 
 /// Whether `validate` arguments enter batch mode rather than the unchanged single-file path.
@@ -39,7 +41,8 @@ pub(crate) fn is_batch_invocation(a: &ValidateArgs) -> bool {
         || a.files.iter().any(|p| matches!(classify_path(p), Ok(PathKind::RealDir | PathKind::DirSymlink)))
 }
 
-/// Default batch worker count bounded by memory arithmetic (`min(cores, 4)`), not core count alone.
+/// Default batch worker count bounded by the concurrency heuristic (`min(cores, 4)`), not core
+/// count alone.
 pub(crate) fn default_jobs_for(cores: usize) -> usize {
     cores.clamp(1, VALIDATE_MAX_DEFAULT_JOBS)
 }
@@ -61,6 +64,53 @@ pub(crate) fn part_cache_enabled(setting: Option<&OsStr>) -> bool {
     !matches!(setting.and_then(|v| v.to_str()), Some("off" | "0"))
 }
 
+/// Buffered writer wrapper that never flushes implicitly on drop.
+///
+/// [`BatchSink::finish`] performs the only intended flush on the healthy path. Discarding any
+/// remaining buffered bytes with [`std::io::BufWriter::into_parts`] in `Drop` guarantees that:
+/// - after a `BrokenPipe` or other write error, drop never retries writing to the underlying sink;
+/// - if the underlying `Write` panics, unwinding never triggers a second write.
+struct ExplicitFlushBufWriter<W: Write> {
+    inner: Option<std::io::BufWriter<W>>,
+}
+
+impl<W: Write> ExplicitFlushBufWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner: Some(std::io::BufWriter::new(inner)) }
+    }
+}
+
+impl<W: Write> Write for ExplicitFlushBufWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.inner.as_mut() {
+            Some(writer) => writer.write(buf),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self.inner.as_mut() {
+            Some(writer) => writer.write_all(buf),
+            None => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.inner.as_mut() {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<W: Write> Drop for ExplicitFlushBufWriter<W> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.inner.take() {
+            let _ = writer.into_parts();
+        }
+    }
+}
+
 /// Entry point from `commands::validate` for batch mode.
 pub(crate) fn run(a: ValidateArgs, io: &mut Io) -> Result<u8> {
     let jobs = resolve_batch_jobs(a.jobs, available_cores);
@@ -72,7 +122,7 @@ pub(crate) fn run(a: ValidateArgs, io: &mut Io) -> Result<u8> {
         #[cfg(test)]
         spawn_error_at: None,
     };
-    let mut writer = std::io::BufWriter::new(&mut *io.out);
+    let mut writer = ExplicitFlushBufWriter::new(&mut *io.out);
     run_batch_to(&a.files, config, &mut writer)
 }
 
@@ -89,7 +139,10 @@ pub(crate) struct BatchConfig {
 
 /// Classification of a filesystem operand or walked entry under one shared link policy:
 /// - Real directories are traversed recursively.
-/// - Directory symlinks are never traversed (skipped at both explicit operand and walk sites).
+/// - Directory symlinks are skipped when they are an operand's final component (after stripping
+///   trailing separators and `.`) or when discovered during recursive walks; explicitly supplied
+///   ancestor path components (for example `/tmp/...` or `link/nested`) undergo normal OS
+///   resolution.
 /// - Regular files and symlinks to regular files are validated.
 /// - Broken symlinks and metadata failures yield per-path IO errors.
 enum PathKind {
@@ -100,16 +153,17 @@ enum PathKind {
 }
 
 /// Strip trailing path separators and trailing `.` components without altering parent segments, so
-/// `symlink_metadata` inspects the link itself for spellings like `link/`, `link///`, `link/.`,
-/// and `link/./.` rather than following the symlink via POSIX trailing-slash resolution.
+/// `symlink_metadata` inspects the final component itself for spellings like `link/`, `link///`,
+/// `link/.`, and `link/./.` rather than following the symlink via POSIX trailing-slash resolution.
 fn strip_trailing_dot_and_sep(path: &Path) -> PathBuf {
     let normalized: PathBuf = path.components().collect();
     if normalized.as_os_str().is_empty() { path.to_path_buf() } else { normalized }
 }
 
-/// Classify `path` without following directory symlinks regardless of trailing `/` or `/.`
-/// spelling (using `symlink_metadata` on the normalized final component, and only resolving
-/// symlink targets to distinguish regular-file links from directory links).
+/// Classify `path`'s final component without following a final directory symlink regardless of
+/// trailing `/` or `/.` spelling (using `symlink_metadata` on the normalized final component, and
+/// only resolving symlink targets to distinguish regular-file links from directory links).
+/// Explicitly supplied ancestor components undergo normal OS path resolution.
 fn classify_path(path: &Path) -> std::io::Result<PathKind> {
     let probe = strip_trailing_dot_and_sep(path);
     let lmd = std::fs::symlink_metadata(&probe)?;
@@ -205,8 +259,9 @@ pub(crate) type BatchError = (PathBuf, String);
 
 /// Expand batch operands into the sorted work list plus per-operand errors under the single
 /// directory-link policy ([`classify_path`]): real directories contribute every `*.docx` under
-/// them recursively (case-insensitive extension); directory symlinks are skipped without
-/// traversal; regular files and symlinks to regular files contribute themselves; unreadable,
+/// them recursively (case-insensitive extension); directory symlinks are skipped as an operand's
+/// final target and during walks (explicitly supplied ancestor components undergo normal OS
+/// resolution); regular files and symlinks to regular files contribute themselves; unreadable,
 /// broken-symlink, or missing operands become error entries that never abort the batch.
 pub(crate) fn collect_batch_files(operands: &[PathBuf]) -> (Vec<PathBuf>, Vec<BatchError>) {
     let mut files = Vec::new();
@@ -300,6 +355,40 @@ fn merge_batch_items(files: Vec<PathBuf>, errors: Vec<BatchError>) -> Vec<BatchI
     items
 }
 
+/// Typed JSONL row for one validated file. Flattening [`wordcraft_validate::Report`] directly
+/// preserves its exact recursive field order (`verdict`, `findings`, `coverage_notes`,
+/// `checks_run`, and each finding's `rule`, `severity`, `evidence`, `part`, `message`) without
+/// passing through a key-sorting `serde_json::Value` map.
+#[derive(Serialize)]
+struct BatchReportRow<'a> {
+    path: &'a str,
+    #[serde(flatten)]
+    report: &'a wordcraft_validate::Report,
+}
+
+/// Typed JSONL row for one unreadable or per-path error operand.
+#[derive(Serialize)]
+struct BatchErrorRow<'a> {
+    path: &'a str,
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct BatchSummaryFields {
+    files: usize,
+    passed: usize,
+    failed: usize,
+    incomplete: usize,
+    errors: usize,
+    seconds: f64,
+    files_per_second: f64,
+}
+
+#[derive(Serialize)]
+struct BatchSummaryRow {
+    summary: BatchSummaryFields,
+}
+
 /// Incremental summary counts and RFC-0018 exit code for a batch run.
 #[derive(Default)]
 struct BatchSummary {
@@ -333,17 +422,18 @@ impl BatchSummary {
         let total = self.total();
         let rate = if elapsed > 0.0 { total as f64 / elapsed } else { 0.0 };
         if json {
-            let summary = json!({
-                "summary": {
-                    "files": total,
-                    "passed": self.passed,
-                    "failed": self.failed,
-                    "incomplete": self.incomplete,
-                    "errors": self.errors,
-                    "seconds": (elapsed * 100.0).round() / 100.0,
-                    "files_per_second": (rate * 10.0).round() / 10.0,
-                }
-            });
+            let row = BatchSummaryRow {
+                summary: BatchSummaryFields {
+                    files: total,
+                    passed: self.passed,
+                    failed: self.failed,
+                    incomplete: self.incomplete,
+                    errors: self.errors,
+                    seconds: (elapsed * 100.0).round() / 100.0,
+                    files_per_second: (rate * 10.0).round() / 10.0,
+                },
+            };
+            let summary = serde_json::to_string(&row).unwrap_or_default();
             writeln!(out, "{summary}")
         } else {
             writeln!(
@@ -380,11 +470,9 @@ fn format_batch_outcome(path: &Path, outcome: &std::result::Result<wordcraft_val
                 return PreparedOutcome { status: BatchStatus::Verdict(verdict), line: None };
             }
             let line = if json {
-                let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
-                if let Value::Object(map) = &mut value {
-                    map.insert("path".to_string(), Value::String(path_id));
-                }
-                format!("{value}\n")
+                let mut row = serde_json::to_string(&BatchReportRow { path: &path_id, report }).unwrap_or_default();
+                row.push('\n');
+                row
             } else {
                 let shown = escape_report_text(&path_id);
                 let word = verdict_label(verdict);
@@ -402,7 +490,9 @@ fn format_batch_outcome(path: &Path, outcome: &std::result::Result<wordcraft_val
 fn format_batch_error(path: &Path, err: &str, json: bool) -> PreparedOutcome {
     let path_id = format_native_path(path);
     let line = if json {
-        format!("{}\n", json!({"path": path_id, "error": err}))
+        let mut row = serde_json::to_string(&BatchErrorRow { path: &path_id, error: err }).unwrap_or_default();
+        row.push('\n');
+        row
     } else {
         format!("{}: ERROR {}\n", escape_report_text(&path_id), escape_report_text(err))
     };
@@ -590,8 +680,10 @@ pub(crate) fn run_batch_to<W: Write>(operands: &[PathBuf], config: BatchConfig, 
         }
     } else {
         std::thread::scope(|scope| -> std::io::Result<()> {
-            // If startup fails, wake already-started workers before the scope joins them.
-            let mut startup = AbortGuard { sync: &sync, armed: true };
+            // Keep armed across both startup and the ordered emission loop: if worker spawning
+            // fails or the output sink panics while emitting, drop marks the pool aborted and
+            // wakes blocked workers before `thread::scope` joins them.
+            let mut abort = AbortGuard { sync: &sync, armed: true };
             for _index in 0..workers {
                 #[cfg(test)]
                 if config.spawn_error_at == Some(_index) {
@@ -601,11 +693,11 @@ pub(crate) fn run_batch_to<W: Write>(operands: &[PathBuf], config: BatchConfig, 
                     worker_loop(&sync, &items, cache.as_ref(), config.quiet, config.json);
                 })?;
             }
-            startup.armed = false;
 
             while let Some(prepared) = sync.take_next_emit(&items, config.json) {
                 sink.emit(prepared);
             }
+            abort.armed = false;
             Ok(())
         })
         .map_err(|error| CliError::Failed(format!("could not start a batch validation worker: {error}")))?;
