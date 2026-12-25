@@ -8,6 +8,8 @@ pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xls", "ods"];
 /// Most rows of a sheet under its header row.
 pub const MAX_ROWS: usize = 100_000;
 pub const MAX_COLS: usize = 1_000;
+/// Most cells of a sheet under its header row, counting the empty ones before a row's last filled cell.
+pub const MAX_CELLS: usize = 4_000_000;
 pub const MAX_CELL_CHARS: usize = 32_767;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,7 +374,22 @@ impl Grid {
     }
 
     fn into_rows(self) -> Result<Vec<Vec<String>>, String> {
-        self.over.map_or_else(|| Ok(grid_to_rows(&self.cells)), Err)
+        if let Some(over) = self.over {
+            return Err(over);
+        }
+        // Counted before the rows are filled up with empty cells: a value in the last column of each of 100,000 rows would
+        // become 100 million cells. The cells are in order, so the last of a row's gives its length.
+        let mut cells = self.cells.keys().peekable();
+        let mut total = 0usize;
+        while let Some((row, col)) = cells.next() {
+            if cells.peek().is_none_or(|(next, _)| next != row) {
+                total = total.saturating_add(*col as usize + 1);
+            }
+        }
+        if total > MAX_CELLS + MAX_COLS {
+            return Err(format!("the sheet can't have more than {MAX_CELLS} cells"));
+        }
+        Ok(grid_to_rows(&self.cells))
     }
 }
 
@@ -420,6 +437,10 @@ mod tests {
         assert_eq!(rows(&[(0, 999, "Last")]).unwrap()[0].len(), 1000);
         assert!(rows(&[(0, 0, "Name"), (100_001, 0, "Lost")]).unwrap_err().contains("100000 rows"));
         assert!(rows(&[(0, 0, "Name"), (0, 1000, "Lost")]).unwrap_err().contains("1000 columns"));
+        // One value in each row, but as many cells as its column says: a header and 4,000 rows of 1,000 fit.
+        let sparse = |records: u32| rows(&(0..=records).map(|row| (row, 999, "v")).collect::<Vec<_>>());
+        assert_eq!(sparse(4_000).unwrap().len(), 4_001);
+        assert!(sparse(4_001).unwrap_err().contains("4000000 cells"));
     }
 
     /// An `.ods` package whose body is `tables` (`table:table` elements).

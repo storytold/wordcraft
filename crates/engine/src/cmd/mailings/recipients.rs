@@ -125,7 +125,7 @@ pub const MAX_FIELDS: usize = 1_000;
 /// Most cells a recipient list keeps: its records times its fields. A recipient list pads every
 /// record to the header's width, so this is what a list costs, not how many values it says.
 /// Room for a full list of 40 fields.
-pub const MAX_CELLS: usize = 4_000_000;
+pub const MAX_CELLS: usize = wordcraft_formats::sheet::MAX_CELLS;
 
 /// Most bytes of cell text a recipient list keeps. The table path keeps the same budget.
 pub const MAX_TEXT_BYTES: usize = 64 << 20;
