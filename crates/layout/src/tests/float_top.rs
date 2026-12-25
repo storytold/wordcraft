@@ -117,3 +117,37 @@ fn web_view_and_a_floating_table_on_a_later_page_keep_the_space_before() {
     };
     assert!(later(12.0) > later(0.0) + KEPT, "later page: after it with 12 pt before at {}, with none at {}", later(12.0), later(0.0));
 }
+
+/// #5669: the reader represents an omitted w:vertAnchor as Paragraph. Bottom
+/// alignment needs the text area's height, unlike an offset from the paragraph.
+#[test]
+fn a_bottom_aligned_body_table_uses_the_bottom_margin_by_default() {
+    use wordcraft_doc::para::FloatAlign;
+    let place = |v_rel, v_align, y| {
+        let mut d = Document::from_text("Title");
+        d.last_section.page_h = 720.0;
+        d.last_section.margin_top = 54.0;
+        d.last_section.margin_bottom = 90.0;
+        let mut table = Table::new(2, 1, 200.0);
+        table.props.float =
+            Some(TableFloat { h_rel: Anchor::Margin, v_rel, v_align, y, dist: [0.0, 14.2, 0.0, 0.0], overlap: false, ..Default::default() });
+        d.body.push(Arc::new(Block::Table(table)));
+        let l = lay(&d);
+        assert_eq!(l.pages.len(), 1);
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, row: 1, .. } => Some(rect.bottom()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let bottom = Some(FloatAlign::End);
+    assert!((place(Anchor::Margin, bottom, 0.0) - 630.0).abs() < EPS);
+    assert!((place(Anchor::Page, bottom, 0.0) - 720.0).abs() < EPS);
+    let offset = place(Anchor::Paragraph, None, 18.0) - place(Anchor::Paragraph, None, 0.0);
+    assert!((offset - 18.0).abs() < EPS);
+    let actual = place(Anchor::Paragraph, bottom, 0.0);
+    assert!((actual - 630.0).abs() < EPS, "last cell ends at {actual}");
+}

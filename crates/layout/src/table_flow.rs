@@ -692,11 +692,18 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
     let h: f32 = tl.rows.iter().map(|r| r.height).sum::<f32>().clamp(0.0, 100_000.0);
     let w = tl.width.clamp(1.0, 100_000.0);
     let [dl, dt, dr, db] = f.dist_from_text();
+    // A missing w:vertAnchor comes through as Paragraph. Bottom alignment
+    // uses the bottom of the text area, not the zero-height insertion point
+    // (which would put the entire table above its anchor, #5669).
+    let vertical = match (f.v_rel, f.v_align) {
+        (Anchor::Paragraph, Some(super::FloatAlign::End)) => Anchor::Margin,
+        (anchor, _) => anchor,
+    };
     for attempt in 0..2 {
         let s = pb.sect;
         let h_area = float_table_h_area(pb, f, ctx.mirror);
         // The text a table anchored to it stands in: where the next paragraph starts.
-        let v_area = match f.v_rel {
+        let v_area = match vertical {
             Anchor::Page => (0.0, s.page_h),
             Anchor::Margin => (s.margin_top.abs(), s.text_height()),
             _ => (pb.y, 0.0),
@@ -715,7 +722,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         // Like Word, a table that doesn't fit below the text before it moves to the next page with
         // its anchor: one placed relative to the paragraph when it would run off the page, one
         // placed on the page or margin when it would also cover the text already on the page.
-        let moves = if f.v_rel == Anchor::Paragraph {
+        let moves = if vertical == Anchor::Paragraph {
             r.bottom() > pb.bottom + 0.01
         } else {
             let covers_text = pb.page().is_some_and(|page| page.items.iter().any(|item| placed_intersects(item, &r)));
