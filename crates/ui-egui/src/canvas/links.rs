@@ -52,7 +52,7 @@ pub(crate) fn follow_link(app: &mut WordApp, link: String) {
             let _ = app.run("select.collapse", serde_json::json!({}));
         }
     } else if let Some(url) = followable_link(&link) {
-        app.canvas.open_url = Some(url);
+        app.canvas.open_url = Some(for_launcher(&url));
     } else if wordcraft_doc::link::has_followable_scheme(&link) {
         app.status(tl!("This link is not a valid web or email address"));
     } else {
@@ -64,4 +64,21 @@ pub(crate) fn follow_link(app: &mut WordApp, link: String) {
 /// can't launch `file:` paths, programs or custom-scheme handlers.
 pub(super) fn followable_link(url: &str) -> Option<String> {
     wordcraft_doc::link::followable_url(url)
+}
+
+/// `url` as it is handed to the system to open: the characters a Windows command line acts on
+/// (`|`, `<`, `>`, `(`, `)`, `^`, `"`, spaces and control characters) percent-encoded, which
+/// a browser reads the same. Under WSL the browser crate starts the link through `cmd.exe /c start`, escaping only
+/// `^` and `&`, so `https://x/a|calc` would run `calc`. `&` is left alone: it separates a query's
+/// fields, and that launcher escapes it. `!` is left alone too: `cmd /c` only expands it with
+/// delayed expansion on, and a hashbang route (`#!/inbox`) needs it literal.
+pub(super) fn for_launcher(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for c in url.chars() {
+        match c {
+            '|' | '<' | '>' | '(' | ')' | '^' | '"' | ' ' | '\0'..='\x1f' | '\x7f' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
