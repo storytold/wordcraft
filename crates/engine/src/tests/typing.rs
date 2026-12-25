@@ -467,6 +467,32 @@ fn border_and_table_lines_stay_text_in_a_style_numbered_heading() {
     }
 }
 
+/// #7043: the marker names the level to return to, even after both Backspaces.
+#[test]
+fn typing_the_next_marker_after_exiting_a_nested_item() {
+    let keys = "1. One\nTwo\nThree\nFour\nFive\nSix\nSeven\n\tSub\n\tDeep\n\u{8}\u{8}";
+    for (marker, parent) in [("b.", 7), ("8.", 6)] {
+        let mut s = typed(keys);
+        let expected = s.doc.para_at(&Pos::body(parent, 0)).unwrap().props.numbering.unwrap();
+        typ(&mut s, &format!("{marker} "));
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.props.numbering, Some(expected));
+        assert!(p.is_empty());
+        assert_eq!(numbers(&mut s).last(), Some(&num(Some(marker), "ListParagraph")));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(paras(&s).last(), Some(&para(&format!("{marker} "), None)));
+    }
+    for text in ["c. next", "b) next", "Gap\nb. next"] {
+        let mut s = typed(keys);
+        typ(&mut s, text);
+        assert_eq!(paras(&s).last(), Some(&para(text.lines().last().unwrap(), None)));
+    }
+    let mut s = typed(keys);
+    s.prefs.autocorrect.numbering = false;
+    typ(&mut s, "b. next");
+    assert_eq!(paras(&s).last(), Some(&para("b. next", None)));
+}
+
 #[test]
 fn list_autoformat_triggers() {
     let s = typed("- Item\nNext");

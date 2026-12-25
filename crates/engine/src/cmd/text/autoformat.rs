@@ -215,6 +215,47 @@ fn autocorrect_finished_word(s: &mut Session, text: &str) -> Result<(), CmdError
     autocorrect(s)
 }
 
+/// After leaving a nested item, a typed marker can name an enclosing level (#7043).
+/// Only consider the list immediately above, in the same story or table cell. Use its
+/// counter rules so a marker that would display differently stays literal.
+fn enclosing_list_marker(s: &Session, f: &Pos, prefix: &str) -> Option<NumRef> {
+    use wordcraft_doc::numbering::{Counters, NumberingIndex};
+    let label = prefix.strip_suffix(' ')?;
+    let value = label.strip_suffix(['.', ')'])?;
+    if value.is_empty() || value.len() > 10 || !value.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let before = s.doc.container(f.story, &f.path)?.get(..f.path.last())?;
+    let last = before.last()?.as_para()?.props.numbering?;
+    if last.num == 0 || !(1..=8).contains(&last.level) {
+        return None;
+    }
+    let numbering = NumberingIndex::new(&s.doc.numbering);
+    let list = numbering.abstract_of(last.num)?;
+    let mut counters = Counters::default();
+    // Different numbering instances can share the same counters.
+    for p in before.iter().filter_map(|block| block.as_para()) {
+        if let Some(n) = p.props.numbering
+            && n.num != 0
+            && numbering.num(n.num).is_some_and(|num| num.abstract_id == list.id)
+        {
+            counters.next_label_indexed(&numbering, n.num, n.level)?;
+        }
+        if p.section.is_some() && list.restart_after_section_break {
+            counters = Counters::default();
+        }
+    }
+    let started = counters.started(&s.doc.numbering, last.num)?;
+    // Probe each ancestor independently, starting with the closest one.
+    (0..last.level).rev().find_map(|level| {
+        if !started.get(usize::from(level)).copied()? {
+            return None;
+        }
+        let (next, _) = counters.clone().next_label_indexed(&numbering, last.num, level)?;
+        (next == label).then_some(NumRef { level, ..last })
+    })
+}
+
 /// "* " / "- " / "> " → bullets, "1. " / "a) " → numbering, typed at the start of a paragraph
 /// (Word triggers on the paragraph's first characters, whatever text already follows the caret,
 /// not only when the trigger is the paragraph's entire content — #3352).
@@ -242,7 +283,15 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         "A. " => ListKind::UpperLetter,
         "i. " => ListKind::LowerRoman,
         "I. " => ListKind::Outline,
-        _ => return Ok(false),
+        _ => {
+            if s.prefs.autocorrect.numbering
+                && para.props.style.as_deref().is_none_or(|style| style == "Normal")
+                && let Some(n) = enclosing_list_marker(s, &f, prefix)
+            {
+                return apply_list_marker(s, f, n);
+            }
+            return Ok(false);
+        }
     };
     let ac = &s.prefs.autocorrect;
     if !(if kind.is_bullet() { ac.bullets } else { ac.numbering }) {
@@ -255,9 +304,13 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         Some(n) => n,
         None => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
     };
+    apply_list_marker(s, f, NumRef { num, level: 0 })
+}
+
+fn apply_list_marker(s: &mut Session, f: Pos, numbering: NumRef) -> Result<bool, CmdError> {
     let para = s.doc.para_mut(f.story, &f.path)?;
     para.delete(0, f.off)?;
-    para.props.numbering = Some(NumRef { num, level: 0 });
+    para.props.numbering = Some(numbering);
     // A heading stays a heading (Word: "1. " in a Heading 1 gives a numbered Heading 1).
     if para.props.style.as_deref().is_none_or(|st| st == "Normal") {
         para.props.style = Some("ListParagraph".into());
