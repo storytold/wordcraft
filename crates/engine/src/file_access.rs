@@ -79,7 +79,10 @@ fn settings_folders(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     } else {
         folder("XDG_CONFIG_HOME").filter(|dir| dir.is_absolute()).or_else(|| folder("HOME").map(|h| h.join(".config")))
     };
-    [wordcraft_control_key::settings_dir(), suite.map(|s| s.join("ArtCraft")), folder("CRAFT_MCP_DIR")].into_iter().flatten().collect()
+    let suite = suite.map(|s| s.join("ArtCraft"));
+    // The launcher's folder by itself as well: where it is a link, the folder it leads to is closed under its own name too.
+    let launcher = folder("CRAFT_MCP_DIR").or_else(|| suite.as_ref().map(|s| s.join("mcp")));
+    [wordcraft_control_key::settings_dir(), suite, launcher].into_iter().flatten().collect()
 }
 
 impl AutomationRoots {
@@ -140,9 +143,11 @@ impl AutomationRoots {
         };
         let target = resolve(path)?;
         if inside(&target, folder) && entry_inside()? {
-            // The entry too: a link in the settings folder is part of the settings, wherever it leads.
-            let places = [Some(target), resolve_entry(path).ok()];
-            if !own_store && places.iter().flatten().any(|place| self.is_closed(place, folder)) {
+            // The entry too, and each folder on the way: a link in the settings folder is part of the settings, wherever it
+            // leads, and so is what is reached through it.
+            let absolute = std::path::absolute(path).unwrap_or_default();
+            let mut places = absolute.ancestors().filter_map(|at| resolve_entry(&at.to_string_lossy()).ok()).chain([target]);
+            if !own_store && places.any(|place| self.is_closed(&place, folder)) {
                 return Err(format!("automation path rejected: WordCraft's settings are not open to agents: {path}"));
             }
             return Ok(());
@@ -503,6 +508,18 @@ mod tests {
             std::os::unix::fs::symlink(base.join("in/a.docx"), settings.join("linked.toml")).unwrap();
             assert!(home.check(&s(base.join("in/way/config.toml")), Access::Write).is_err());
             assert!(home.check(&s(settings.join("linked.toml")), Access::Write).is_err());
+            // A folder in the settings that is a link: neither through it, nor, for the launcher's, where it leads.
+            std::fs::create_dir_all(base.join("launcher")).unwrap();
+            std::fs::create_dir_all(&suite).unwrap();
+            for link in [suite.join("mcp"), settings.join("more")] {
+                std::os::unix::fs::symlink(base.join("launcher"), &link).unwrap();
+                for access in [Access::Read, Access::Write] {
+                    assert!(home.check(&s(link.join("apps.json")), access).is_err(), "{access:?} {link:?}");
+                }
+            }
+            let named = AutomationRoots::with_closed(Some(&base), Some(&base), vec![suite.clone(), suite.join("mcp")]).unwrap().unwrap();
+            assert!(named.check(&s(base.join("launcher/apps.json")), Access::Write).is_err());
+            assert_eq!(roots(&base.join("launcher")).check(&s(base.join("launcher/a.docx")), Access::Write), Ok(()), "a root of its own is open");
         }
         let _ = std::fs::remove_dir_all(base);
     }
@@ -546,6 +563,8 @@ mod tests {
         let found = settings_folders(env);
         assert!(found.contains(&PathBuf::from("/launcher")), "{found:?}");
         assert!(found.iter().any(|f| f.starts_with("/home/a") && f.ends_with("ArtCraft")), "{found:?}");
+        let found_default = settings_folders(|name| if name == "CRAFT_MCP_DIR" { None } else { env(name) });
+        assert!(found_default.iter().any(|f| f.starts_with("/home/a") && f.ends_with("ArtCraft/mcp")), "{found_default:?}");
         // A relative folder there is ignored, as the launcher ignores it.
         let relative = |name: &str| if name == "XDG_CONFIG_HOME" { Some("cfg".into()) } else { env(name) };
         assert_eq!(settings_folders(relative), found);
