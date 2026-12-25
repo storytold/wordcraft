@@ -450,6 +450,8 @@ pub(crate) struct PartScan {
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
     pub syntax_complete: bool,
+    /// A DOCTYPE declaration was encountered in the part's prolog during the XML scan.
+    pub has_doctype: bool,
 }
 
 struct ElemId<'a> {
@@ -1328,6 +1330,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
+        has_doctype: false,
     };
     let mut root_count = 0usize;
     let mut events = 0usize;
@@ -1587,6 +1590,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
     out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_refs.unchecked_replacement;
+    out.has_doctype = doctype_seen;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {

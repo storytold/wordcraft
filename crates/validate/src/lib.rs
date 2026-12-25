@@ -1014,6 +1014,7 @@ struct XmlScan {
 struct PartFacts {
     name: String,
     syntax: Completeness,
+    has_doctype: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -1028,6 +1029,7 @@ impl PartFacts {
         name: &str,
         facts: scan::StoryFacts,
         syntax_complete: bool,
+        has_doctype: bool,
         note_role_known: bool,
         references_complete: bool,
         drawing_refs_complete: bool,
@@ -1046,6 +1048,7 @@ impl PartFacts {
         Self {
             name: name.to_string(),
             syntax,
+            has_doctype,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1191,6 +1194,20 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// Whether the main XML scan observed a DOCTYPE declaration in this part.
+fn xml_part_has_doctype(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "presence-only signal from the part scan; no declaration parsing or DTD modelling";
+        package_loss: "independent";
+    }
+
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.has_doctype)
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
@@ -1309,7 +1326,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                scanned.syntax_complete,
+                scanned.has_doctype,
+                !role.conflicting(),
+                references_complete,
+                drawing_refs_complete,
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -3792,14 +3817,38 @@ fn report_dups_values(acc: &mut Acc, values: &[DecimalId], part: &str, what: &st
     }
 }
 
+/// Withdraw `COMMENTEX-LINK` counterpart checks for a readable `(commentsExtended, commentsIds)`
+/// pair when either part contains a DOCTYPE declaration, emitting one pair withdrawal notice
+/// asserting only DOCTYPE presence in the named part(s) and marking the report incomplete.
+fn withdraw_doctype_counterpart_pair(xml: &XmlScan, ext_entry: &package::Entry, cid_entry: &package::Entry, acc: &mut Acc) -> bool {
+    let ext_has_doctype = xml_part_has_doctype(xml, ext_entry);
+    let cid_has_doctype = xml_part_has_doctype(xml, cid_entry);
+    if !ext_has_doctype && !cid_has_doctype {
+        return false;
+    }
+    let ext_name = &ext_entry.name;
+    let cid_name = &cid_entry.name;
+    let notice = if ext_has_doctype && cid_has_doctype && !ext_name.eq_ignore_ascii_case(cid_name) {
+        format!(
+            "{ext_name} and {cid_name} contain DOCTYPE declarations; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name} were not run"
+        )
+    } else {
+        let doctype_part = if ext_has_doctype { ext_name.as_str() } else { cid_name.as_str() };
+        format!("{doctype_part} contains a DOCTYPE declaration; COMMENTEX-LINK counterpart checks between {ext_name} and {cid_name} were not run")
+    };
+    acc.note_once(notice);
+    acc.set_incomplete();
+    true
+}
+
 /// Verify comment-threading relationships between comments, commentsExtended, and commentsIds parts.
 fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*4,type.HashSet*3,type.Observed*3";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
-        fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss; DOCTYPE declaration in either counterpart part";
+        fallback: "suppress only dependent absence directions and report Incomplete; withdraw counterpart checks in both directions with one pair notice when either counterpart part has a DOCTYPE; independent owner, parent, paragraph, and prefix findings survive";
         package_loss: "COMMENTEX-LINK";
     }
 
@@ -3877,7 +3926,7 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         .into_complete_set();
         let ext_source = supporting_part(pkg, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, acc);
         let ext = match ext_source {
-            Resolution::One(entry) => read_comments_ext(entry, xml, cap, acc).map(|e| (entry.name.clone(), e)),
+            Resolution::One(entry) => read_comments_ext(entry, xml, cap, acc).map(|e| (entry, e)),
             Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
         };
         let ex_para = ext.as_ref().and_then(|(_, e)| {
@@ -3887,12 +3936,12 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             )
             .into_complete_set()
         });
-        if let Some((name, e)) = &ext {
+        if let Some((entry, e)) = &ext {
             for (para, parent) in &e.entries {
                 if comment_para.as_ref().is_some_and(|set| set.missing(para)) {
                     acc.add(
                         &COMMENTEX_LINK,
-                        Some(name.clone()),
+                        Some(entry.name.clone()),
                         format!("w15:commentEx paraId {para} has no paragraph with that w14:paraId in comments.xml"),
                     );
                 }
@@ -3901,7 +3950,7 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 {
                     acc.add(
                         &COMMENTEX_LINK,
-                        Some(name.clone()),
+                        Some(entry.name.clone()),
                         format!("w15:commentEx paraId {para} has paraIdParent {p}, which matches no commentEx paraId"),
                     );
                 }
@@ -3909,10 +3958,18 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         }
         // commentsIds ids keep their own part name, so an unmatched id is reported at the part it
         // came from, never at another owner's (H9).
-        let cid = match supporting_part(pkg, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE, acc) {
-            Resolution::One(entry) => read_comments_ids(entry, xml, cap, acc),
+        let cid_entry = match supporting_part(pkg, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE, acc) {
+            Resolution::One(entry) => Some(entry),
             Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
         };
+        let Some(cid_entry) = cid_entry else { continue };
+        if let Some((ext_entry, _)) = &ext
+            && xml_source_complete(xml, cid_entry)
+            && withdraw_doctype_counterpart_pair(xml, ext_entry, cid_entry, acc)
+        {
+            continue;
+        }
+        let cid = read_comments_ids(cid_entry, xml, cap, acc);
         let Some((cid_name, cid_ids, cid_complete)) = &cid else { continue };
         let cid_set = Observed::with_status(
             cid_ids.iter().cloned().collect::<HashSet<_>>(),
@@ -3929,10 +3986,10 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 acc.add(&COMMENTEX_LINK, Some(cid_name.clone()), format!("commentsIds paraId {id} has no commentEx counterpart"));
             }
         }
-        if let Some((name, e)) = &ext {
+        if let Some((entry, e)) = &ext {
             for (para, _) in &e.entries {
                 if cid_set.as_ref().is_some_and(|set| set.missing(para)) {
-                    acc.add(&COMMENTEX_LINK, Some(name.clone()), format!("commentEx paraId {para} has no commentsIds paraId counterpart"));
+                    acc.add(&COMMENTEX_LINK, Some(entry.name.clone()), format!("commentEx paraId {para} has no commentsIds paraId counterpart"));
                 }
             }
         }
