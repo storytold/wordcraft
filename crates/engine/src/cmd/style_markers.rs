@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use wordcraft_doc::props::{CharProps, ParaProps};
-use wordcraft_doc::{Paragraph, StoryRef, StyleKind, StyleSheet};
+use wordcraft_doc::{Document, Paragraph, StoryRef, StyleKind, StyleSheet};
 
 use crate::{CmdResult, CommandSpec, Session, p};
 
@@ -25,13 +25,20 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"value"?: bool}"#)
         .pure(),
+        // The markers' badges show the styles' names where they fit, or only the numbers.
+        CommandSpec::new("styles.markerNames", "Style Names", "Home › Styles", |s, v| {
+            s.view.style_marker_names = p::bool(v, "value").unwrap_or(!s.view.style_marker_names);
+            Ok(json!({"value": s.view.style_marker_names}))
+        })
+        .params(r#"{"value"?: bool}"#)
+        .pure(),
         CommandSpec::new("styles.directMarkers", "Direct Formatting Markers", "Home › Styles", |s, v| {
             s.view.direct_markers = p::bool(v, "value").unwrap_or(!s.view.direct_markers);
             Ok(json!({"value": s.view.direct_markers}))
         })
         .params(r#"{"value"?: bool}"#)
         .pure(),
-        // What the markers show, for the whole body: the styles in use and how much is formatted by hand.
+        // What the markers show, for the whole document: the styles in use and how much is formatted by hand.
         CommandSpec::new("styles.markerList", "List Style Markers", "Home › Styles", report).pure(),
     ]
 }
@@ -89,21 +96,36 @@ pub fn ranges<K: PartialEq>(para: &Paragraph, key: impl Fn(&CharProps) -> Option
     out
 }
 
-fn report(s: &mut Session, _: &Value) -> CmdResult {
-    let styles = &s.doc.styles;
-    let numbers = numbers(styles);
+/// Every paragraph of the document: the body, headers, footers, notes and text boxes.
+fn paragraphs(doc: &Document) -> impl Iterator<Item = &Paragraph> {
+    std::iter::once(StoryRef::Body)
+        .chain(doc.parts.keys().map(|id| StoryRef::Part(*id)))
+        .flat_map(move |story| doc.para_paths(story).into_iter().filter_map(move |path| doc.para(story, &path)))
+}
+
+/// The ids of the paragraph and character styles the document's text has, with how many paragraphs
+/// or pieces of text have each.
+pub fn in_use(doc: &Document) -> HashMap<String, usize> {
     let mut used: HashMap<String, usize> = HashMap::new();
-    let (mut paragraphs, mut pieces) = (0, 0);
-    for path in s.doc.para_paths(StoryRef::Body) {
-        let Some(para) = s.doc.para(StoryRef::Body, &path) else { continue };
-        let style = para_style(&para.props);
-        *used.entry(style.to_string()).or_default() += 1;
+    for para in paragraphs(doc) {
+        *used.entry(para_style(&para.props).to_string()).or_default() += 1;
         for (_, id) in ranges(para, |c| c.style.clone()) {
             *used.entry(id).or_default() += 1;
         }
-        paragraphs += usize::from(para_is_direct(styles, &para.props));
+    }
+    used
+}
+
+fn report(s: &mut Session, _: &Value) -> CmdResult {
+    let styles = &s.doc.styles;
+    let numbers = numbers(styles);
+    let (mut direct, mut pieces) = (0, 0);
+    for para in paragraphs(&s.doc) {
+        let style = para_style(&para.props);
+        direct += usize::from(para_is_direct(styles, &para.props));
         pieces += ranges(para, |c| chars_are_direct(styles, style, c).then_some(())).len();
     }
+    let used = in_use(&s.doc);
     let mut list: Vec<(Option<usize>, String, usize)> = used.into_iter().map(|(id, uses)| (numbers.get(id.as_str()).copied(), id, uses)).collect();
     list.sort();
     let list: Vec<Value> = list
@@ -113,5 +135,5 @@ fn report(s: &mut Session, _: &Value) -> CmdResult {
             json!({"number": number, "style": id, "name": st.map_or(id.as_str(), |st| st.name.as_str()), "kind": st.map(|st| st.kind), "uses": uses})
         })
         .collect();
-    Ok(json!({"styles": list, "direct": {"paragraphs": paragraphs, "textRanges": pieces}}))
+    Ok(json!({"styles": list, "direct": {"paragraphs": direct, "textRanges": pieces}}))
 }

@@ -69,7 +69,8 @@ fn outlines_cover_only_the_formatted_text() {
     assert!(m.paras.is_empty() && m.chars.is_empty() && m.direct.len() == 1);
 }
 
-/// The Styles pane's check boxes turn the markers on by keyboard, and the page then names the styles it shows.
+/// The Styles pane's check boxes turn the markers on by keyboard, the page then names the styles it
+/// shows, and the pane lists only the styles in use.
 #[test]
 fn the_pane_turns_markers_on_and_the_page_names_the_styles() {
     use egui_kittest::kittest::Queryable;
@@ -87,10 +88,13 @@ fn the_pane_turns_markers_on_and_the_page_names_the_styles() {
     );
     steps(&mut h, 6);
     assert!(h.query_by_label_contains("Style Markers: ").is_none());
+    let listed = |h: &H, name| h.query_all_by_role_and_label(egui::accesskit::Role::ListItem, name).count();
+    assert_eq!((listed(&h, "Heading 1"), listed(&h, "Caption")), (1, 1));
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Style Markers").focus();
     steps(&mut h, 2);
     h.key_press(egui::Key::Space);
     steps(&mut h, 4);
     assert!(h.state().session.view.style_markers);
     assert!(h.query_by_label_contains("Style Markers: Heading 1").is_some());
+    assert_eq!((listed(&h, "Heading 1"), listed(&h, "Caption")), (1, 0), "only the styles in use are listed");
 }

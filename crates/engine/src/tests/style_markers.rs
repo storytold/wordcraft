@@ -32,6 +32,22 @@ fn numbers_are_stable_unique_and_shared_by_linked_styles() {
     }
 }
 
+/// A style used only in a header or only by a piece of text is in use; one nobody uses isn't.
+#[test]
+fn styles_in_use_cover_headers_and_text() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "plain word"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 6), "focus": Pos::body(0, 10)}));
+    run(&mut s, "format.charStyle", json!({"style": "Emphasis"}));
+    let mut header = s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().clone();
+    header.props.style = Some("Header".into());
+    let id = s.doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::Block::Para(header).into()]);
+    assert!(s.doc.parts.contains_key(&id));
+    let used = crate::cmd::style_markers::in_use(&s.doc);
+    assert!(["Normal", "Emphasis", "Header"].iter().all(|id| used.contains_key(*id)), "{used:?}");
+    assert!(!used.contains_key("Heading1"), "{used:?}");
+}
+
 /// Only formatting that departs from the style counts as direct, neighbouring runs count once, and
 /// reading the report changes nothing.
 #[test]

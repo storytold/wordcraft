@@ -32,6 +32,9 @@ pub struct ViewState {
     /// Home › Styles › Style Markers: each paragraph's style beside it, character styles outlined (on screen only).
     #[serde(default)]
     pub style_markers: bool,
+    /// Home › Styles › Style Names: the style markers show names, not only numbers.
+    #[serde(default = "on")]
+    pub style_marker_names: bool,
     /// Home › Styles › Direct Formatting Markers: outlines formatting applied over the styles (on screen only).
     #[serde(default)]
     pub direct_markers: bool,
@@ -195,6 +198,7 @@ impl Default for ViewState {
             styles_pane_dock: StylesPaneDock::Right,
             style_inspector: false,
             style_markers: false,
+            style_marker_names: true,
             direct_markers: false,
             comments_pane: false,
             clipboard_pane: false,

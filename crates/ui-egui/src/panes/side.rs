@@ -8,11 +8,14 @@ use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::menu::Menu;
-use craft::ui::primitives::IconSpec;
-use egui::Ui;
+use craft::ui::primitives::{IconSpec, StrokeWidth};
+use craft::ui::runtime::env::Env;
+use craft::ui::style::DataColor;
+use egui::{Color32, Ui};
 use serde_json::{Value, json};
 
 use super::WordApp;
+use crate::canvas::style_markers;
 
 /// Items collected by Copy and Cut, newest first; clicking one pastes it at the caret.
 pub(super) fn clipboard(app: &mut WordApp, ui: &mut Ui) {
@@ -99,14 +102,20 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         let _ = app.run("styles.inspector", json!({}));
     }
     let view = &app.session.view;
-    for (label, id, on) in
-        [("Style Markers", "styles.markers", view.style_markers), ("Direct Formatting Markers", "styles.directMarkers", view.direct_markers)]
-    {
+    let markers = [
+        Some(("Style Markers", "styles.markers", view.style_markers)),
+        view.style_markers.then_some(("Style Names", "styles.markerNames", view.style_marker_names)),
+        Some(("Direct Formatting Markers", "styles.directMarkers", view.direct_markers)),
+    ];
+    for (label, id, on) in markers.into_iter().flatten() {
         if let Some(&value) = Checkbox::new(Bind::given(on)).label(tl!(label).to_owned()).show(ui).events.committed() {
             let _ = app.run(id, json!({"value": value}));
         }
     }
-    // While the markers show, the list is their key: each style with its number.
+    // While the markers show, the list is their key: only the styles in use (hidden ones too), each with its number
+    // and colour.
+    let used = app.session.view.style_markers.then(|| style_markers::styles_in_use(app));
+    let series = Env::of(ui).tokens.color.data.series.map(|c| DataColor::new(Color32::from_rgb(c.0[0], c.0[1], c.0[2])));
     let numbers = app.session.view.style_markers.then(|| wordcraft_engine::cmd::style_markers::numbers(&app.session.doc.styles));
     let mut list: Vec<(String, String, bool, bool)> = app
         .session
@@ -114,7 +123,7 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .styles
         .styles
         .iter()
-        .filter(|s| !s.hidden && s.kind != wordcraft_doc::StyleKind::Table)
+        .filter(|s| s.kind != wordcraft_doc::StyleKind::Table && used.as_ref().map_or(!s.hidden, |used| used.contains_key(&s.id)))
         .map(|s| (s.id.clone(), crate::i18n::style_name(s), s.kind == wordcraft_doc::StyleKind::Character, s.builtin))
         .collect();
     list.sort_by_key(|s| s.1.to_lowercase());
@@ -134,8 +143,14 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
             let (id, name, is_char, _) = &list[*key];
             // The marker tells a character style from a paragraph style.
             let kind = if *is_char { "a" } else { "¶" };
-            let number = numbers.as_ref().and_then(|n| n.get(id.as_str()));
-            ListRow::new(name.clone()).trailing(number.map_or_else(|| kind.to_owned(), |n| format!("{n} {kind}")))
+            let row = ListRow::new(name.clone());
+            match numbers.as_ref().and_then(|n| n.get(id.as_str())) {
+                Some(&n) => {
+                    let color = style_markers::series(&series, n);
+                    row.trailing(format!("{n} {kind}")).stripe(color, StrokeWidth::Heavy)
+                }
+                None => row.trailing(kind),
+            }
         });
     let mut asked = None;
     let mut picked_style = None;

@@ -151,6 +151,25 @@ fn cached(app: &mut WordApp, layout: &Arc<DocLayout>, shown: Shown, at: usize) -
     Some(marks)
 }
 
+/// The styles the document uses, found once per document revision: it walks every paragraph.
+pub(crate) fn styles_in_use(app: &mut WordApp) -> Rc<HashMap<String, usize>> {
+    let key = (app.session.document_id(), app.session.rev());
+    if let Some((at, used)) = &app.canvas.styles_used
+        && *at == key
+    {
+        return Rc::clone(used);
+    }
+    let used = Rc::new(engine::in_use(&app.session.doc));
+    app.canvas.styles_used = Some((key, Rc::clone(&used)));
+    used
+}
+
+/// The colour of the style numbered `number`, on the page and in the Styles pane. Styles past the
+/// eighth share a colour; their numbers still differ.
+pub(crate) fn series<C: Copy>(colors: &[C; 8], number: usize) -> C {
+    colors[number.saturating_sub(1) % 8]
+}
+
 /// A style's name in the interface language; its id when the document doesn't define it.
 fn name_of(doc: &Document, id: &str) -> String {
     doc.styles.get(id).map_or_else(|| id.to_string(), crate::i18n::style_name)
@@ -261,8 +280,7 @@ impl Component for StyleMarkers<'_> {
         let draw = ui.draw();
         let style = cx.style;
         let corner = CornerRadius::from(style.radius);
-        // Styles past the eighth share a colour; their numbers still differ.
-        let color = |number: Option<usize>| number.and_then(|n| style.series.get((n.max(1) - 1) % style.series.len())).copied().unwrap_or(style.ink);
+        let color = |number: Option<usize>| number.map_or(style.ink, |n| series(&style.series, n));
         for r in self.direct {
             let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
             draw.dashed(&corners, draw.dashes(), StrokeWidth::Thin, style.direct);
@@ -305,6 +323,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, body
     let Some(shown) = Shown::of(app) else { return };
     let (mut paras, mut chars, mut direct) = (Vec::new(), Vec::new(), Vec::new());
     let mut names: Vec<String> = Vec::new();
+    let show_names = app.session.view.style_marker_names;
     for placed in body.pages {
         let Some(marks) = cached(app, layout, shown, placed.page) else { continue };
         let doc = page_doc(app);
@@ -316,7 +335,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, body
                 names.push(name.clone());
             }
             let edge = Rect::from_min_max(at(m.left, m.top), at(m.left, m.bottom));
-            paras.push(ScreenPara { edge, room: at(0.0, 0.0).x, number: m.number, name: m.in_margin.then_some(name) });
+            paras.push(ScreenPara { edge, room: at(0.0, 0.0).x, number: m.number, name: (show_names && m.in_margin).then_some(name) });
         }
         chars.extend(marks.chars.iter().map(|(r, n)| (rect(r), *n)));
         direct.extend(marks.direct.iter().map(rect));

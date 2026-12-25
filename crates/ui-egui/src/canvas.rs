@@ -53,7 +53,7 @@ mod revision_tip;
 pub(crate) mod rulers;
 mod source;
 mod story;
-mod style_markers;
+pub(crate) mod style_markers;
 
 pub use balloons::{deselect_balloon, select_balloon};
 use context_menu::ContextAsk;
@@ -167,6 +167,8 @@ pub struct CanvasState {
     pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The style markers of the pages shown, kept until the layout changes (`style_markers`).
     style_marks: Option<style_markers::Cache>,
+    /// The styles the document uses, by document and revision (`style_markers::styles_in_use`).
+    styles_used: Option<((u64, u64), std::rc::Rc<std::collections::HashMap<String, usize>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
     /// page's draw list every frame (`cursor::caret_color_at`).
     pub(crate) caret_bg: Option<(u64, Color32)>,
@@ -504,6 +506,7 @@ impl Default for CanvasState {
             page_keys: PageKeys::default(),
             page_bodies: None,
             style_marks: None,
+            styles_used: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
             scroll_to_caret: true,

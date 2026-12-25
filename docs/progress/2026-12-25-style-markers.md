@@ -1,1 +1,1 @@
-- 2026-12-25 · Style markers: two check boxes in the Styles pane mark each paragraph's style beside it, outline character styles, and outline formatting applied by hand. On screen only; `styles.markerList` reports the same without a window.
+- 2026-12-25 · Style markers: check boxes in the Styles pane mark each paragraph's style beside it, outline character styles, and outline formatting applied by hand; the pane then lists only the styles in use, with their numbers and colours. On screen only; `styles.markerList` reports the same without a window.
