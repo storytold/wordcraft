@@ -1,0 +1,1 @@
+- 2026-12-25 · Bullets and numbers survive a move to a level the list leaves out: many files define only a list's first level, and Tab, Increase Indent, Change List Level and Demote dropped such an item's bullet and indent. The level is now defined from the one above, in the same undo step, and Bullets and Numbering no longer reuse a list with undefined levels.

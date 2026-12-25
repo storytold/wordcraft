@@ -157,6 +157,7 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
             (Some(n), _) => {
                 let level = if promote { n.level.saturating_sub(1) } else { n.level.saturating_add(1).min(8) };
                 if level != n.level {
+                    crate::cmd::lists::define_missing_level(s, n.num, level)?;
                     let para = s.doc.para_mut(a.story, &path)?;
                     para.props.numbering = Some(NumRef { num: n.num, level });
                     // As Tab / Shift+Tab: the item takes the new level's indents (#8905).

@@ -6280,3 +6280,54 @@ fn undo_right_after_enter_undoes_only_the_autocorrect() {
     assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
+
+/// A list whose file defines only the first level: an item moved down a level, by any of the ways
+/// there are, keeps a bullet and steps in instead of losing both, in one undo step, and still does
+/// after a save. Bullets elsewhere in the document start a list that has all its levels.
+#[test]
+fn moving_an_item_to_a_level_the_list_leaves_out_keeps_its_bullet() {
+    use wordcraft_doc::Path;
+    use wordcraft_doc::numbering::{Level, ListKind, levels_for};
+    use wordcraft_doc::props::NumRef;
+    let first_only = || {
+        let mut s = s();
+        typ(&mut s, "Item");
+        let blank = Level { text: String::new(), indent: 0.0, hanging: 0.0, ..Level::default() };
+        let mut levels = vec![blank; 9];
+        levels[0] = levels_for(ListKind::Bullet).swap_remove(0);
+        let num = std::sync::Arc::make_mut(&mut s.doc.numbering).try_add_levels(None, levels).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        p.touch();
+        s.relayout();
+        run(&mut s, "caret.set", json!({"pos": serde_json::to_value(Pos::body(0, 0)).unwrap()}));
+        (s, num)
+    };
+    let (mut s, _) = first_only();
+    let top = label_and_text_x(&mut s);
+    for (command, params) in
+        [("para.indent", json!({})), ("para.listLevel", json!({"level": 1})), ("para.demote", json!({})), ("text.tab", json!({}))]
+    {
+        let (mut s, num) = first_only();
+        run(&mut s, command, params);
+        assert_eq!(s.doc.numbering.level(num, 1).map(|l| l.text.as_str()), Some("○"), "{command}");
+        let moved = label_and_text_x(&mut s);
+        assert_eq!((moved.0 - top.0, moved.1 - top.1), (36.0, 36.0), "{command}");
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let n = back.para_at(&Pos::body(0, 0)).unwrap().props.numbering.unwrap();
+        assert_eq!((n.level, back.numbering.level(n.num, 1).map(|l| (l.text.as_str(), l.indent))), (1, Some(("○", 72.0))), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.numbering.lacks_level(num, 1), "{command}: undo takes the level back too");
+        assert_eq!(label_and_text_x(&mut s), top, "{command}: undone");
+    }
+    // The Bullets button leaves that list alone.
+    let (mut s, num) = first_only();
+    run(&mut s, "caret.set", json!({"pos": serde_json::to_value(Pos::body(0, 4)).unwrap()}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "para.bullets", json!({"off": true}));
+    typ(&mut s, "Plain");
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "para.bullets", json!({}));
+    let new = s.doc.para_at(&s.sel.focus).unwrap().props.numbering.unwrap().num;
+    assert!(new != num && !s.doc.numbering.lacks_level(new, 8), "a list with all its levels");
+}
