@@ -10992,6 +10992,17 @@ fn reading_layout_shows_the_printed_pages() {
     assert!(!s.view.read_pages, "Immersive Reader opens in columns too");
     assert_eq!(s.doc, original);
     assert!(!s.dirty, "a view setting leaves the document unchanged");
+    // Nor does one make unsaved changes look saved.
+    s.dirty = true;
+    for (id, params) in [
+        ("view.readMode", json!({})),
+        ("view.readLayout", json!({"value": "pages"})),
+        ("view.readLayout", json!({"value": "columns"})),
+        ("view.immersive", json!({})),
+    ] {
+        run(&mut s, id, params);
+        assert!(s.dirty, "{id}");
+    }
 }
 
 #[test]

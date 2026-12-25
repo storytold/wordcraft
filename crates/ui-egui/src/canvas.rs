@@ -863,7 +863,10 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     app.canvas.reading = state;
     app.canvas.shown = ShownPages { rect: columns, pages: Vec::new(), laid: Vec::new(), view: columns, canvas: Some(out.response.id) };
     app.canvas.viewed_page = None;
-    app.canvas.read_first_visible = reading_page_start(layout, app.canvas.reading.column);
+    // A measuring run leaves the place a switch of layout goes back to, as `update_viewport` leaves the rest.
+    if !ui.is_sizing_pass() {
+        app.canvas.read_first_visible = reading_page_start(layout, app.canvas.reading.column);
+    }
     app.canvas.scroll_to_caret = false;
     // The text menu stays available in Reading Mode (copying and looking things up): opened by
     // `ui.contextMenu`, or by a right click on the columns. The bar over it is off (`context_menu_visible`).
