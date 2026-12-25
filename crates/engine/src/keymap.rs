@@ -7,11 +7,57 @@
 //! keymap reads that spelling. The overrides are saved with the front end's preferences.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use craft_keymap::{Binding, Chord, CommandDef, CommandRef, Keymap, Overrides, Platform, Scope, Scopes};
 use serde_json::Value;
 
 use crate::{CommandSpec, Registry};
+
+/// Spanish interface defaults for desktop Ctrl keyboards. Keep the existing function keys
+/// and give each command displaced by a mnemonic another route from the page.
+fn spanish_shortcut(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "file.open" => "Mod+A / Mod+O / Mod+F12 / Mod+Alt+F2",
+        "file.save" => "Mod+G / Shift+F12 / Alt+Shift+F2",
+        "file.new" => "Mod+U",
+        "format.bold" => "Mod+N / Mod+B",
+        "format.underline" => "Mod+S",
+        "format.italic" => "Mod+K / Mod+I",
+        "para.alignLeft" => "Mod+E / Mod+L",
+        "para.alignRight" => "Mod+D / Mod+R",
+        "para.alignCenter" => "Mod+T",
+        "edit.findNext" => "F3 / Shift+F4 / Mod+PageDown",
+        "select.all" => "Mod+Alt+A",
+        "insert.link" => "Mod+Alt+K",
+        "format.fontDialog" => "Mod+Alt+U",
+        "para.hangingIndent" => "Mod+Alt+B",
+        _ => return None,
+    })
+}
+
+impl Registry {
+    /// Keep a window's command board, command search and Customize Keyboard on the same
+    /// defaults. Sharing the original registry lets a language switch restore even a custom
+    /// command set without rebuilding it from the standard commands or changing saved overrides.
+    pub fn for_desktop_shortcuts(self: &Arc<Self>, language: &str, mac: bool) -> Arc<Self> {
+        if language != "es" || mac {
+            return self.shortcut_base.as_ref().unwrap_or(self).clone();
+        }
+        if self.shortcut_base.is_some() {
+            return self.clone();
+        }
+        let mut specs = self.specs.clone();
+        for spec in &mut specs {
+            if let Some(shortcut) = spanish_shortcut(spec.id) {
+                spec.shortcut = shortcut;
+            }
+        }
+        let mut localized = Self::new(specs);
+        localized.shortcut_base = Some(self.clone());
+        Arc::new(localized)
+    }
+}
 
 /// At most this many entries of an old saved map are read (a hand-edited settings file can't
 /// balloon memory).
