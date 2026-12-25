@@ -721,9 +721,13 @@ remain explicitly marked **unrecorded** below rather than invented.
 
 **Grading:**
 
-- **Error / Observed**: raw version-needed-to-extract value equal to `0x0314`,
-  in either the local or the central header copy, on any entry. Nothing else is
-  graded `Error`.
+- **Error / ByConstruction (pending attestation)**: raw version-needed-to-extract
+  value equal to `0x0314`, in either the local or the central header copy, on any
+  entry. Nothing else is graded `Error`. The `#8233` desktop Word refusal
+  measurements recorded above ran on an uncommittable private census document
+  without `run_id` or `harness_version`, so the grade is `ByConstruction` under
+  `Basis::PendingAttestation` (probes: `[]`) until a future clean-room anchored
+  fixture upgrades the stamp back to `Observed`.
 - **Warning / MsDocumented (EXPEDIENT INTERIM — measurement owed)**: any other
   raw version-needed-to-extract value above `0x003f` in either header copy
   (PKWARE `APPNOTE.TXT` §4.4.3 defines the version-needed-to-extract values,
