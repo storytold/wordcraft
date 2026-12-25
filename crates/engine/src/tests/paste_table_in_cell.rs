@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use wordcraft_doc::edit::Fragment;
+use wordcraft_doc::props::CellPicture;
 use wordcraft_doc::{Block, Cell, Document, InlineObject, Paragraph, Path, Pos, StoryRef, Table, para_block};
 
 use crate::cmd::table::cell_text;
@@ -846,4 +847,22 @@ fn inserted_rows_clear_template_fmt_and_merge_changes() {
     assert_eq!(t.rows[1].cells.len(), 3);
     assert!(t.rows[1].cells.iter().all(|c| c.props.fmt_change.is_none() && c.props.merge_change.is_none()));
     assert!(t.rows[2].cells.iter().all(|c| c.props.fmt_change.is_some() && c.props.merge_change.is_some()));
+}
+
+#[test]
+fn copied_cell_background_reaches_another_document() {
+    for select in ["table.selectTable", "table.selectCell"] {
+        let mut s = dest(0, 0);
+        s.doc.media.insert("image1.png".into(), Arc::new(b"original".to_vec()));
+        let picture = CellPicture { media: "image1.png".into(), ..Default::default() };
+        s.doc.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells[0].props.picture = Some(Box::new(picture));
+        s.run(select, &json!({})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("file.new", &json!({})).unwrap();
+        s.doc.media.insert("image1.png".into(), Arc::new(b"another".to_vec()));
+        paste(&mut s);
+        let pasted = s.doc.body.iter().find_map(|b| b.as_table()).expect("the pasted table");
+        let key = &pasted.rows[0].cells[0].props.picture.as_ref().expect("its background").media;
+        assert_eq!(s.doc.media[key].as_slice(), b"original", "{select}");
+    }
 }

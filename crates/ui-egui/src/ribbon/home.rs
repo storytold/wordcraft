@@ -224,6 +224,15 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
+/// Whether applying Numbering or Bullets leaves blank paragraphs without a list label.
+fn skip_blank_list_paragraphs_option(ui: &mut Ui, app: &mut WordApp) {
+    let checked = app.session.prefs.skip_blank_list_paragraphs;
+    MenuItem::command(CommandRef::with_params("file.options", json!({"skipBlankListParagraphs": !checked})))
+        .label(tl!("Skip blank paragraphs").to_string())
+        .check(checked)
+        .show(ui);
+}
+
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
 fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
@@ -248,6 +257,8 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
     bullet_list_items(ui, app);
+    Divider::horizontal().show(ui);
+    skip_blank_list_paragraphs_option(ui, app);
 }
 
 /// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
@@ -459,6 +470,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true})))
                                 .label(tl!("None").to_string())
                                 .show(ui);
+                            Divider::horizontal().show(ui);
+                            skip_blank_list_paragraphs_option(ui, app);
                         })),
                     )
                     .icon(crate::icons::spec("numbering"))
