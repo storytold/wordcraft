@@ -2187,6 +2187,35 @@ fn composing_harness(app: WordApp) -> H {
     h
 }
 
+#[test]
+fn a_page_click_commits_preedit_before_moving_the_caret() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("First\nSecond")), Default::default());
+    app.run("caret.set", json!({"pos": Pos::body(0, 5)})).unwrap();
+    let mut h = composing_harness(app);
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "にほん".into(), active_range_chars: Some(0..2) }));
+    h.app_frame();
+    assert_eq!(h.state().canvas.ime_preedit, "にほん");
+    let c = h.state_mut().session.layout().caret(&Pos::body(1, 3)).expect("second paragraph");
+    let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen");
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.app_frame();
+    }
+    let app = h.state();
+    assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Firstにほん\nSecond");
+    assert_eq!(app.session.sel.focus, Pos::body(1, 3));
+    assert!(app.canvas.ime_preedit.is_empty() && app.canvas.ime_preedit_range.is_none());
+    assert!(app.canvas.focused(&h.ctx));
+    assert!(h.query_all_by_role(Role::TextRun).any(|n| n.value().is_some_and(|text| text.contains("にほん"))));
+    h.event(egui::Event::Ime(egui::ImeEvent::Commit("にほん".into())));
+    h.app_frame();
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "Firstにほん\nSecond", "no second insert from a late commit");
+}
+
 /// The composition `text` as this frame drew it.
 fn drawn_composition(h: &H, text: &str) -> Option<egui::epaint::TextShape> {
     h.output().shapes.iter().find_map(|c| match &c.shape {

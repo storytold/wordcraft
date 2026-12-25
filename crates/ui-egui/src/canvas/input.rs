@@ -5,7 +5,7 @@ use craft::behavior::cursor::{Cursor, PaintedCursor};
 use craft::behavior::value::CancelReason;
 use craft::host::target::{Os, Runtime, ShellInfo};
 use craft::pages::ui::{PageBody, PlacedPage};
-use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPath, ToolPointer};
+use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPass, ToolPath, ToolPointer};
 use craft::ui::primitives::{Draw, IconMark};
 use craft::ui::style::DataColor;
 
@@ -96,6 +96,8 @@ pub(crate) struct PageTextTool<'a> {
     app: &'a mut WordApp,
     layout: Arc<DocLayout>,
     body: &'a PageBody<'a>,
+    pass: &'a ToolPass,
+    ctx: &'a egui::Context,
     /// The cursor over page text for the active shell.
     text_cursor: Cursor,
     /// The modifier a link tip names for following the link.
@@ -128,11 +130,17 @@ pub(super) fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)
 impl<'a> PageTextTool<'a> {
     /// The tool for this pass over `app`'s document. The shell facts say whether the I-beam is
     /// drawn (Windows, native: on the web the host OS is the browser's) and which key follows a link.
-    // PLAN: the sheet's `pass` and `ctx` parameters are not taken: the page's keys run from `run_page_tool` (S-L240) and the tip goes through `ToolContext::tip`; canvas-w9 drops both from its call.
-    pub(crate) fn new(app: &'a mut WordApp, layout: Arc<DocLayout>, body: &'a PageBody<'a>, shell: &ShellInfo) -> Self {
+    pub(crate) fn new(
+        app: &'a mut WordApp,
+        layout: Arc<DocLayout>,
+        body: &'a PageBody<'a>,
+        shell: &ShellInfo,
+        pass: &'a ToolPass,
+        ctx: &'a egui::Context,
+    ) -> Self {
         let text_cursor = text_cursor(shell);
         let link_key = if shell.os == Os::Mac { "⌘" } else { "Ctrl" };
-        PageTextTool { app, layout, body, text_cursor, link_key }
+        PageTextTool { app, layout, body, pass, ctx, text_cursor, link_key }
     }
 
     fn pointer_at(&self, pos: Pos2, clicks: u32) -> Option<(usize, f32, f32, u8)> {
@@ -262,8 +270,7 @@ fn paint_highlighter_pen(draw: &Draw<'_>, p: Pos2, name: &str) {
 
 impl CanvasTool for PageTextTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
-        let layout = self.layout.clone();
-        let object = ObjectGesture::press(self.app, &layout, self.body, pointer, cx);
+        let object = ObjectGesture::press(self.app, &self.layout, self.body, pointer, cx);
         // A press on a Behind Text object is also a press on the text under it until it becomes a drag.
         // PLAN: assumed `ObjectGesture::pending_behind(&self) -> bool` (canvas-w11).
         let over_text = object.as_ref().is_some_and(ObjectGesture::pending_behind);
@@ -277,6 +284,12 @@ impl CanvasTool for PageTextTool<'_> {
         let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) else {
             return if over_text { ToolAction::Claimed } else { ToolAction::Ignored };
         };
+        if !self.app.canvas.ime_preedit.is_empty() && self.app.session.math.is_none() && !self.app.session.view.read_mode {
+            crate::keys::commit_preedit_on_click(self.app, self.pass, self.ctx);
+            // The inserted text can shift the clicked word or wrap it onto another line.
+            self.layout = self.app.session.layout();
+        }
+        let layout = self.layout.clone();
         let story = self.app.session.sel.focus.story;
         let pp = PagePointer { layout: &layout, page, x, y, story, clicks };
         let m = pointer.mods;

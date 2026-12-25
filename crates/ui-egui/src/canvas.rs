@@ -838,7 +838,7 @@ fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &Pag
     if let Some(mut tool) = crate::table_pen::active_tool(app, body) {
         return host.run(ui, pass, &mut tool);
     }
-    let mut tool = input::PageTextTool::new(app, layout.clone(), body, Env::of(ui).view().shell());
+    let mut tool = input::PageTextTool::new(app, layout.clone(), body, Env::of(ui).view().shell(), pass, ui.ctx());
     host.run(ui, pass, &mut tool)
 }
 
