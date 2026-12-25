@@ -4,7 +4,9 @@ use super::{
     Align, Block, CharProps, CmdError, CmdResult, InlineObject, Paragraph, Rgb, Selection, Session, StoryRef, TabAlign, TabStop, TextColor, Value,
     delete_selection, json, p, para_block, sel_result, type_text, type_text_with_lang,
 };
+use craft_i18n::{CalendarDate, DateFormat, NameLength};
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 fn story_has_page_field(doc: &wordcraft_doc::Document, story: StoryRef, except: Option<usize>) -> bool {
     let Some(blocks) = doc.story(story) else { return false };
@@ -280,6 +282,38 @@ fn date_names(lang: Option<&str>) -> &'static DateNames {
     }
 }
 
+/// For languages without a Word-specific table, use the shared locale's Gregorian names.
+/// The formatter builds all its names on first use. Reuse it across consecutive fields
+/// without retaining an unbounded set of language tags from a document.
+fn locale_names(tag: &str, month: usize, days_since: i64) -> Option<[String; 4]> {
+    static LAST: Mutex<Option<(String, DateFormat)>> = Mutex::new(None);
+    let tag = tag.trim();
+    let primary = tag.split(['-', '_']).next()?;
+    if tag.len() > 128 || primary.is_empty() || ["en", "pt", "de"].iter().any(|lang| primary.eq_ignore_ascii_case(lang)) {
+        return None;
+    }
+    let dates = {
+        let mut last = LAST.lock().ok()?;
+        if let Some((_, dates)) = last.as_ref().filter(|(key, _)| key == tag) {
+            dates.clone()
+        } else {
+            let dates = DateFormat::from_tag(tag);
+            *last = Some((tag.to_owned(), dates.clone()));
+            dates
+        }
+    };
+    let month = u8::try_from(month).ok().filter(|m| (1..=12).contains(m)).unwrap_or(1);
+    let day = CalendarDate::from_days(days_since).weekday();
+    let names = [
+        dates.month_name(month, NameLength::Wide),
+        dates.month_name(month, NameLength::Abbreviated),
+        dates.weekday_name(day, NameLength::Wide),
+        dates.weekday_name(day, NameLength::Abbreviated),
+    ];
+    // Missing locale data can give a bare number instead of a name.
+    names.iter().all(|name| !name.is_empty() && !name.bytes().all(|b| b.is_ascii_digit())).then_some(names)
+}
+
 /// The picture Word gives a `DATE` field that has no `\@` switch, in the field's language.
 pub fn default_date_picture(lang: Option<&str>) -> &'static str {
     date_names(lang).default
@@ -303,10 +337,15 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
     let names = date_names(lang);
     let mi = m.saturating_sub(1);
     let di = days_since.rem_euclid(7) as usize;
-    let month = names.months.get(mi).copied().unwrap_or(names.months[0]);
-    let month_short = names.months_short.get(mi).copied().unwrap_or(names.months_short[0]);
-    let day = names.days.get(di).copied().unwrap_or(names.days[0]);
-    let day_short = names.days_short.get(di).copied().unwrap_or(names.days_short[0]);
+    let local = lang.filter(|_| fmt.contains("MMM") || fmt.contains("ddd") || fmt.contains("DDD")).and_then(|tag| locale_names(tag, m, days_since));
+    let [month, month_short, day, day_short] = local.as_ref().map(|names| names.each_ref().map(String::as_str)).unwrap_or_else(|| {
+        [
+            names.months.get(mi).copied().unwrap_or(names.months[0]),
+            names.months_short.get(mi).copied().unwrap_or(names.months_short[0]),
+            names.days.get(di).copied().unwrap_or(names.days[0]),
+            names.days_short.get(di).copied().unwrap_or(names.days_short[0]),
+        ]
+    });
     let mut out = String::new();
     let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0;
