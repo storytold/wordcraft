@@ -7,11 +7,13 @@ const CONTAINER: &str = r#"<?xml version="1.0"?>
 </container>"#;
 
 /// A package of `pages` (file name and body markup) in reading order, and `files` beside them. The
-/// spine lists every page a second time, which a reader of hostile files ignores.
+/// spine lists every page a second time, which a reader of hostile files ignores. The package has no file for a page
+/// without a name.
 fn epub(pages: &[(&str, &str)], files: &[(&str, &[u8])]) -> Vec<u8> {
     let items: String = pages
         .iter()
         .enumerate()
+        .filter(|(_, (n, _))| !n.is_empty())
         .map(|(k, (n, _))| {
             let kind = if n.ends_with(".png") { "image/png" } else { "application/xhtml+xml" };
             format!(r#"<item id="p{k}" href="{n}" media-type="{kind}"/>"#)
@@ -28,7 +30,7 @@ fn epub(pages: &[(&str, &str)], files: &[(&str, &[u8])]) -> Vec<u8> {
     add("mimetype", b"application/epub+zip");
     add("META-INF/container.xml", CONTAINER.as_bytes());
     add("Book/book.opf", opf.as_bytes());
-    for (name, body) in pages.iter().filter(|(n, _)| !n.ends_with(".png")) {
+    for (name, body) in pages.iter().filter(|(n, _)| !n.is_empty() && !n.ends_with(".png")) {
         let page = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
 <head><title>Not text</title><link rel="stylesheet" type="text/css" href="style.css"/></head><body>{body}</body></html>"#
@@ -89,10 +91,11 @@ fn a_linked_style_sheet_applies() {
 #[test]
 fn links_lead_across_files() {
     let one = r##"<h1 id="top">One</h1><p>file: <a href="two.xhtml">x</a></p><p>id: <a href="two.xhtml#sp%20ot">x</a></p>
-<p>same: <a href="#top">x</a></p><p>out: <a href="https://example.com/">x</a></p><p>gone: <a href="notes.docx">x</a></p>"##;
-    let two = r#"<h1 id="top">Two</h1><p>Between</p><ul id="sp ot"><li>Spot</li></ul>"#;
+<p>same: <a href="#top">x</a></p><p>out: <a href="https://example.com/">x</a></p><p>gone: <a href="notes.docx">x</a></p>
+<p>path: <a href="two.xhtml#a%2F..%2Fb">x</a></p>"##;
+    let two = r#"<h1 id="top">Two</h1><p>Between</p><ul id="sp ot"><li>Spot</li></ul><p id="b">Wrong</p><p id="a/../b">Path</p>"#;
     let d = open(&epub(&[("one.xhtml", one), ("two.xhtml", two)], &[]));
-    assert_eq!([follow(&d, "file:"), follow(&d, "id:"), follow(&d, "same:")], ["Two", "Spot", "One"]);
+    assert_eq!([follow(&d, "file:"), follow(&d, "id:"), follow(&d, "same:"), follow(&d, "path:")], ["Two", "Spot", "One", "Path"]);
     assert_eq!(para(&d, "out:").runs.iter().find_map(|r| r.props.link.as_deref().map(str::to_string)).as_deref(), Some("https://example.com/"));
     assert!(para(&d, "gone:").runs.iter().all(|r| r.props.link.is_none()));
 }
@@ -125,13 +128,31 @@ more<a role="doc-noteref" href="notes.xhtml#e1">2</a>.</p>
     assert!(!body.contains("proof") && !body.contains('1') && body.contains("Stray") && body.contains("Notes"), "{body}");
 }
 
+/// No note's text is lost: one that only another note refers to, or a reference the HTML reader leaves out, stays
+/// where it is, and later links to a note lead to its reference.
+#[test]
+fn notes_the_document_cannot_hold_stay_in_the_text() {
+    let one = r##"<p>Claim<a epub:type="noteref" href="#n1">1</a></p><p>again: <a epub:type="noteref" href="#n1">1</a></p>
+<template><a epub:type="noteref" href="#n3">3</a></template><svg><a epub:type="noteref" href="#n4">4</a></svg>
+<aside epub:type="footnote" id="n1"><p>Outer <a epub:type="noteref" href="#n2">2</a></p></aside><aside epub:type="footnote" id="n2"><p>Inner</p></aside>
+<aside epub:type="footnote" id="n3"><p>Hidden</p></aside><aside epub:type="footnote" id="n4"><p>Drawn</p></aside>"##;
+    let d = open(&epub(&[("one.xhtml", one)], &[]));
+    let texts: Vec<&str> = paras(&d).iter().map(|p| p.text.as_str()).collect();
+    for kept in ["Inner", "Hidden", "Drawn"] {
+        assert_eq!(texts.iter().filter(|t| t.contains(kept)).count(), 1, "{kept} in {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t.contains("Outer")), "{texts:?}");
+    assert_eq!(para(&d, "Claim").objects.iter().filter(|o| matches!(o, InlineObject::NoteRef { .. })).count(), 1);
+    assert_eq!(follow(&d, "again:"), "Claim");
+}
+
 /// A cover drawn in SVG, as most books have it, is a picture, and so is a page that is an image file.
 #[test]
 fn an_svg_cover_is_a_picture() {
     let red = craft_flow::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap();
     let cover = r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink"><image width="9" height="9" xlink:href="img/cover.png"/></svg>"#;
-    let pages = [("cover.xhtml", cover), ("one.xhtml", "<p>Text</p>"), ("plate 1.png", "")];
-    let d = open(&epub(&pages, &[("Book/img/cover.png", &red), ("Book/plate 1.png", &red)]));
+    let pages = [("cover.xhtml", cover), ("one.xhtml", "<p>Text</p>"), ("plate%231%3f.png", "")];
+    let d = open(&epub(&pages, &[("Book/img/cover.png", &red), ("Book/plate#1?.png", &red)]));
     let pictures = paras(&d).iter().flat_map(|p| &p.objects).filter(|o| matches!(o, InlineObject::Image { .. })).count();
     assert_eq!(pictures, 2);
     assert_eq!(paras(&d).iter().map(|p| p.text.replace('\u{FFFC}', "")).collect::<String>().trim(), "Text");
@@ -148,6 +169,15 @@ fn what_cannot_be_read_is_not_silent() {
     let d = open(&bytes);
     let text: Vec<&str> = paras(&d).iter().map(|p| p.text.as_str()).collect();
     assert!(text.len() == 3 && text[0].contains("First") && text[1].contains("Book/two.xhtml") && text[2].contains("Third"), "{text:?}");
+
+    // A picture that can't be read, and a part the package lists no file for.
+    let mut bytes = epub(&[("one.xhtml", "<p>First</p>"), ("plate.png", "")], &[("Book/plate.png", b"picture bytes")]);
+    let at = bytes.windows(7).position(|w| w == b"picture").unwrap();
+    bytes[at] = b'X';
+    let d = open(&bytes);
+    assert!(para(&d, "Book/plate.png").text.contains("missing"));
+    assert!(para(&open(&epub(&[("one.xhtml", "<p>First</p>"), ("", "")], &[])), "“p1”").text.contains("missing"));
+    assert!(crate::import("epub", &epub(&[("plate.png", "")], &[])).unwrap().is_err());
 
     let locked = br#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
 <enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes256-cbc"/>

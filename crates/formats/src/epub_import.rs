@@ -14,6 +14,7 @@
 //! Encrypted books are refused. A fixed-layout book opens as flowing text.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -44,19 +45,22 @@ pub fn import(bytes: &[u8]) -> Result<Document, String> {
     flow.meta.title = package.title.clone();
     flow.meta.author = package.creators.join("; ");
 
-    let mut book = Book::read(epub, package.spine_paths());
-    if book.pages.iter().all(|p| p.source.is_none()) {
-        return Err("EPUB: none of the book's text can be read.".into());
-    }
+    let mut book = Book::read(epub, package.spine.iter().map(|s| (s.path.as_deref(), s.idref.as_str())));
     book.index();
+    let mut any = false;
     for k in 0..book.pages.len() {
-        let mut blocks = book.page(k);
+        let read = book.page(k);
+        any |= read.is_some();
+        let mut blocks = read.unwrap_or_else(|| vec![book.missing(k)]);
         if !flow.blocks.is_empty()
             && let Some(FBlock::Para(p)) = blocks.first_mut()
         {
             p.page_break = true;
         }
         flow.blocks.append(&mut blocks);
+    }
+    if !any {
+        return Err("EPUB: none of the book's text can be read.".into());
     }
 
     craft_flow::begin_import();
@@ -69,9 +73,12 @@ pub fn import(bytes: &[u8]) -> Result<Document, String> {
 
 /// A content document.
 struct Page {
+    /// Its archive path, or its id in the reading order when the package lists no file for it.
     path: String,
     /// `None` when the archive has no such file or it is damaged.
     source: Option<String>,
+    /// The file is a picture: `source` only shows it.
+    picture: bool,
     /// The page's own bookmark, for links to the file.
     name: String,
     /// Bookmarks of the ids something links to.
@@ -87,6 +94,8 @@ struct Note {
     whole: Range<usize>,
     content: Range<usize>,
     endnote: bool,
+    /// Its bookmark, when more than its reference links to it: they lead to where the reference is.
+    bookmark: Option<String>,
 }
 
 struct Book<'a> {
@@ -109,24 +118,33 @@ struct Markup {
 }
 
 impl<'a> Book<'a> {
-    fn read<'p>(mut epub: Epub<'a>, spine: impl Iterator<Item = &'p str>) -> Self {
+    /// `spine` gives each part's path, `None` when the package lists no file for it, and id.
+    fn read<'p>(mut epub: Epub<'a>, spine: impl Iterator<Item = (Option<&'p str>, &'p str)>) -> Self {
         let mut pages: Vec<Page> = Vec::new();
         let mut by_path = HashMap::new();
-        for path in spine {
+        let mut unlisted = HashSet::new();
+        for (path, id) in spine {
+            let name = format!("page{}", pages.len() + 1);
+            let Some(path) = path else {
+                if unlisted.insert(id) {
+                    pages.push(Page { path: id.into(), source: None, picture: false, name, ids: HashMap::new(), notes: Vec::new() });
+                }
+                continue;
+            };
             // A file the spine lists again is read once: a small file could otherwise make a huge book.
             if by_path.contains_key(path) {
                 continue;
             }
             by_path.insert(path.to_string(), pages.len());
             let media_type = epub.package.manifest.iter().find(|i| i.path == path).map_or("", |i| i.media_type.as_str());
-            let source = if media_type.starts_with("image/") && media_type != "image/svg+xml" {
-                // A page that is only a picture.
-                let name = path.rsplit('/').next().unwrap_or(path).replace('%', "%25");
-                epub.contains(path).then(|| format!("<img src=\"{}\">", craft_html::escape_dq(&name)))
+            let picture = media_type.starts_with("image/") && media_type != "image/svg+xml";
+            let source = if picture {
+                let file = path.rsplit('/').next().unwrap_or(path).replace('%', "%25").replace('#', "%23").replace('?', "%3F");
+                Some(format!("<img src=\"{}\">", craft_html::escape_dq(&file)))
             } else {
                 epub.read(path).ok().flatten().map(|b| craft_html::doc::decode(&b).to_string())
             };
-            pages.push(Page { path: path.into(), source, name: format!("page{}", pages.len() + 1), ids: HashMap::new(), notes: Vec::new() });
+            pages.push(Page { path: path.into(), source, picture, name, ids: HashMap::new(), notes: Vec::new() });
         }
         Book { epub: RefCell::new(epub), pages, by_path, notes: HashMap::new(), sheets: HashMap::new(), css_left: MAX_CSS, lists: 0 }
     }
@@ -140,22 +158,28 @@ impl<'a> Book<'a> {
             let Some(source) = &page.source else { continue };
             // The note being read, its element's name and how many of that name are open in it.
             let mut open: Option<(String, String, usize, Note)> = None;
+            let mut svg = 0usize;
             let mut lexer = Lexer::with(source, options());
             loop {
                 let from = lexer.pos();
                 let Some(token) = lexer.next() else { break };
                 match token {
+                    // Only its pictures are kept.
+                    Token::Start(tag) if tag.name == "svg" => svg += usize::from(!tag.self_close),
+                    Token::End(name) if name == "svg" => svg = svg.saturating_sub(1),
+                    _ if svg > 0 => {}
                     Token::Start(tag) => {
                         if let Some((_, name, depth, _)) = &mut open {
                             *depth += usize::from(*name == tag.name && !tag.self_close);
                         } else if let (Some(endnote), Some(id), false) = (note_kind(&tag), tag.attr("id"), tag.self_close) {
                             let at = lexer.pos();
-                            open = Some((id, tag.name.clone(), 1, Note { page: k, whole: from..at, content: at..at, endnote }));
+                            open = Some((id, tag.name.clone(), 1, Note { page: k, whole: from..at, content: at..at, endnote, bookmark: None }));
                         }
                         if tag.name == "a"
                             && let Some((page, Some(id))) = tag.attr("href").and_then(|h| self.target(k, &h))
                         {
-                            if is_reference(&tag) {
+                            // A note can't hold a note: one that only a note refers to stays where it is.
+                            if is_reference(&tag) && open.is_none() {
                                 references.insert((page, id.clone()));
                             }
                             links.push((page, id));
@@ -184,9 +208,16 @@ impl<'a> Book<'a> {
             }
         }
         for (k, id) in links {
-            if let Some(page) = self.pages.get_mut(k) {
-                let name = format!("{}_{}", page.name, page.ids.len() + 1);
-                page.ids.entry(id).or_insert(name);
+            let Some(page) = self.pages.get_mut(k) else { continue };
+            let name = format!("{}_{}", page.name, page.ids.len() + 1);
+            match page.ids.entry(id) {
+                Entry::Vacant(entry) => drop(entry.insert(name)),
+                // A second link to it.
+                Entry::Occupied(entry) => {
+                    if let Some(note) = notes.get_mut(&(k, entry.key().clone())) {
+                        note.bookmark = Some(entry.get().clone());
+                    }
+                }
             }
         }
         self.notes = notes;
@@ -204,25 +235,34 @@ impl<'a> Book<'a> {
             let dir = craft_epub::dir_of(&self.pages.get(from)?.path);
             *self.by_path.get(&craft_epub::resolve(dir, file))?
         };
-        // Resolved as a file name, an id has its percent escapes decoded too.
-        Some((page, id.filter(|id| !id.is_empty()).map(|id| if id.contains('%') { craft_epub::resolve("", id) } else { id.to_string() })))
+        Some((page, id.filter(|id| !id.is_empty()).map(percent_decode)))
     }
 
-    /// Page `k`'s blocks, its notes in them.
-    fn page(&mut self, k: usize) -> Vec<FBlock> {
-        let Some(page) = self.pages.get_mut(k) else { return Vec::new() };
-        let path = page.path.clone();
-        let Some(source) = page.source.take() else {
-            let warning = Fmt { italic: true, background: Some(Rgb(255, 255, 0)), ..Fmt::default() };
-            let text = format!("[Part of this book is missing: “{path}” could not be read from the EPUB file.]");
-            return vec![FBlock::Para(Para { inlines: vec![Inline::Text(text, warning)], ..Para::default() })];
-        };
+    /// A line that says page `k` is missing.
+    fn missing(&self, k: usize) -> FBlock {
+        let path = self.pages.get(k).map_or("", |p| p.path.as_str());
+        let warning = Fmt { italic: true, background: Some(Rgb(255, 255, 0)), ..Fmt::default() };
+        let text = format!("[Part of this book is missing: “{path}” could not be read from the EPUB file.]");
+        FBlock::Para(Para { inlines: vec![Inline::Text(text, warning)], ..Para::default() })
+    }
+
+    /// Page `k`'s blocks, its notes in them; `None` when it can't be read.
+    fn page(&mut self, k: usize) -> Option<Vec<FBlock>> {
+        let page = self.pages.get_mut(k)?;
+        let source = page.source.take()?;
+        let picture = page.picture;
         let lifted = !page.notes.is_empty();
         let markup = self.markup(k, &source, 0..source.len());
         let sheet = self.style(k, &source);
         let mut blocks = self.blocks(k, &sheet, &markup.html);
         let notes = markup.notes.into_iter().map(|(note, mark)| Some(self.note(k, &source, &sheet, note, &mark))).collect::<Vec<_>>();
         put_notes(&mut blocks, &mut { notes });
+        // A picture that couldn't be read leaves nothing.
+        let mut shown = !picture;
+        each_para(&mut blocks, &mut |p| shown |= p.inlines.iter().any(|i| matches!(i, Inline::Image(..))));
+        if !shown {
+            return None;
+        }
         // The line that set the notes off, now that they are gone.
         while lifted && matches!(blocks.last(), Some(FBlock::Para(p)) if p.kind == Kind::Rule) {
             blocks.pop();
@@ -231,7 +271,7 @@ impl<'a> Book<'a> {
         if let Some(page) = self.pages.get_mut(k) {
             page.source = Some(source);
         }
-        blocks
+        Some(blocks)
     }
 
     /// `note` as the flow holds one, without the mark it starts with (its number is Word's).
@@ -272,7 +312,13 @@ impl<'a> Book<'a> {
             let Token::Start(tag) = token else { continue };
             match tag.name.as_str() {
                 "body" => break,
-                "style" if !tag.self_close => css.push_str(lexer.raw_content("style")),
+                "style" if !tag.self_close => {
+                    let own = lexer.raw_content("style");
+                    if let Some(left) = self.css_left.checked_sub(own.len()) {
+                        self.css_left = left;
+                        css.push_str(own);
+                    }
+                }
                 "link" if tag.attr("rel").is_some_and(|r| r.trim().eq_ignore_ascii_case("stylesheet")) => {
                     let Some(sheet) = tag.attr("href").and_then(|href| self.sheet(k, &href)) else { continue };
                     if let Some(left) = self.css_left.checked_sub(sheet.len()) {
@@ -353,6 +399,7 @@ impl<'a> Book<'a> {
                                 && let Some(((page, Some(id)), _)) = &target
                                 && let Some(note) = self.notes.remove(&(*page, id.clone()))
                             {
+                                pending.extend(note.bookmark.clone());
                                 anchors(&mut pending, &mut out.html);
                                 let _ = write!(out.html, "<a id=\"{NOTE}{}\"></a>", out.notes.len());
                                 // The reference's own mark goes: the note has its number.
@@ -394,8 +441,9 @@ impl<'a> Book<'a> {
     }
 }
 
+/// What the HTML reader leaves out is left out here too, or a reference in it would take its note along.
 fn options() -> Options<'static> {
-    Options { drop: &["script", "title"], ..Options::default() }
+    Options { drop: &["script", "title", "noscript", "template", "textarea"], ..Options::default() }
 }
 
 /// Is one of `tag`'s `epub:type` or `role` values in `names`?
@@ -411,6 +459,21 @@ fn note_kind(tag: &Tag<'_>) -> Option<bool> {
 
 fn is_reference(tag: &Tag<'_>) -> bool {
     has_type(tag, &["noteref", "doc-noteref"])
+}
+
+/// `id` with its `%XX` escapes decoded; as written when that isn't text.
+fn percent_decode(id: &str) -> String {
+    let mut out = Vec::with_capacity(id.len());
+    let mut rest = id.as_bytes();
+    while let Some((&c, after)) = rest.split_first() {
+        let byte = after
+            .get(..2)
+            .filter(|h| c == b'%' && h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        out.push(byte.unwrap_or(c));
+        rest = after.get(if byte.is_some() { 2 } else { 0 }..).unwrap_or_default();
+    }
+    String::from_utf8(out).unwrap_or_else(|_| id.to_string())
 }
 
 /// Does `href` start with a scheme (`https:`, `mailto:`)?
