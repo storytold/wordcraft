@@ -168,7 +168,7 @@ pub struct CanvasState {
     /// The style markers of the pages shown, kept until the layout changes (`style_markers`).
     style_marks: Option<style_markers::Cache>,
     /// The styles the document uses, by document and revision (`style_markers::styles_in_use`).
-    styles_used: Option<((u64, u64), std::rc::Rc<std::collections::HashMap<String, usize>>)>,
+    styles_used: Option<((u64, u64), std::rc::Rc<style_markers::UsedStyles>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
     /// page's draw list every frame (`cursor::caret_color_at`).
     pub(crate) caret_bg: Option<(u64, Color32)>,

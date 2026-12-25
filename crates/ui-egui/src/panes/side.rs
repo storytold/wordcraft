@@ -10,8 +10,7 @@ use craft::ui::list::{List, ListRow};
 use craft::ui::menu::Menu;
 use craft::ui::primitives::{IconSpec, StrokeWidth};
 use craft::ui::runtime::env::Env;
-use craft::ui::style::DataColor;
-use egui::{Color32, Ui};
+use egui::Ui;
 use serde_json::{Value, json};
 
 use super::WordApp;
@@ -82,7 +81,10 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .get(&cur)
         .map(crate::i18n::style_name)
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
-    Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current_name)])).show(ui);
+    // "Subtitle + East Asian font: Times New Roman": the style, then what was formatted by hand on top of it.
+    let direct = super::inspector::direct_at_caret(app);
+    let current = if direct.is_empty() { current_name } else { format!("{current_name} + {}", direct.join(", ")) };
+    Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current)])).show(ui);
     Row::new().wrap(true).show(ui, |ui, _| {
         if Button::new(tl!("New Style…").to_owned()).show(ui).clicked() {
             // PLAN: assumed `dialogs::open(app, name, &Value) -> Option<DialogId>` (dg.A2, dialogs-w13)
@@ -115,7 +117,8 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     // While the markers show, the list is their key: only the styles in use (hidden ones too), each with its number
     // and colour.
     let used = app.session.view.style_markers.then(|| style_markers::styles_in_use(app));
-    let series = Env::of(ui).tokens.color.data.series.map(|c| DataColor::new(Color32::from_rgb(c.0[0], c.0[1], c.0[2])));
+    let colors = Env::of(ui).tokens.color;
+    let palette = style_markers::palette(&colors.data.series, colors.surface.panel);
     let numbers = app.session.view.style_markers.then(|| wordcraft_engine::cmd::style_markers::numbers(&app.session.doc.styles));
     let mut list: Vec<(String, String, bool, bool)> = app
         .session
@@ -123,7 +126,7 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .styles
         .styles
         .iter()
-        .filter(|s| s.kind != wordcraft_doc::StyleKind::Table && used.as_ref().map_or(!s.hidden, |used| used.contains_key(&s.id)))
+        .filter(|s| s.kind != wordcraft_doc::StyleKind::Table && used.as_ref().map_or(!s.hidden, |used| used.ids.contains_key(&s.id)))
         .map(|s| (s.id.clone(), crate::i18n::style_name(s), s.kind == wordcraft_doc::StyleKind::Character, s.builtin))
         .collect();
     list.sort_by_key(|s| s.1.to_lowercase());
@@ -144,9 +147,9 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
             // The marker tells a character style from a paragraph style.
             let kind = if *is_char { "a" } else { "¶" };
             let row = ListRow::new(name.clone());
-            match numbers.as_ref().and_then(|n| n.get(id.as_str())) {
-                Some(&n) => {
-                    let color = style_markers::series(&series, n);
+            match used.as_ref().zip(numbers.as_ref().and_then(|n| n.get(id.as_str()))) {
+                Some((used, &n)) => {
+                    let color = palette[used.place(n)];
                     row.trailing(format!("{n} {kind}")).stripe(color, StrokeWidth::Heavy)
                 }
                 None => row.trailing(kind),

@@ -10,11 +10,12 @@ use std::sync::{Arc, Weak};
 use craft::behavior::kurbo::Point;
 use craft::behavior::{Input, Metrics};
 use craft::pages::ui::PageBody;
+use craft::theme::{Contrast, Oklch, Rgba, contrast_ratio, ensure_contrast, non_text_contrast_min};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _};
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
-use craft::ui::runtime::env::Label;
-use craft::ui::style::{ComponentStyle, StyleColor, StyleCx, TypeRole};
-use egui::{CornerRadius, Rect, Response, Ui, pos2, vec2};
+use craft::ui::runtime::env::{Env, Label};
+use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole};
+use egui::{Color32, CornerRadius, Rect, Response, Ui, pos2, vec2};
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{Document, Path};
 use wordcraft_engine::cmd::{inspector, style_markers as engine};
@@ -151,23 +152,88 @@ fn cached(app: &mut WordApp, layout: &Arc<DocLayout>, shown: Shown, at: usize) -
     Some(marks)
 }
 
+/// The styles a document uses.
+pub(crate) struct UsedStyles {
+    /// Each style's id, with the paragraphs and runs that have it.
+    pub ids: HashMap<String, usize>,
+    /// The place in [`palette`] of each marker number in use.
+    places: HashMap<usize, usize>,
+}
+
+impl UsedStyles {
+    fn of(doc: &Document) -> UsedStyles {
+        let ids = engine::in_use(doc);
+        let numbers = engine::numbers(&doc.styles);
+        let places = places(ids.keys().filter_map(|id| numbers.get(id.as_str()).copied()).collect());
+        UsedStyles { ids, places }
+    }
+
+    /// The place in [`palette`] of the style numbered `number`, on the page and in the Styles pane.
+    pub fn place(&self, number: usize) -> usize {
+        self.places.get(&number).copied().unwrap_or_else(|| own_place(number))
+    }
+}
+
 /// The styles the document uses, found once per document revision: it walks every paragraph.
-pub(crate) fn styles_in_use(app: &mut WordApp) -> Rc<HashMap<String, usize>> {
+pub(crate) fn styles_in_use(app: &mut WordApp) -> Rc<UsedStyles> {
     let key = (app.session.document_id(), app.session.rev());
     if let Some((at, used)) = &app.canvas.styles_used
         && *at == key
     {
         return Rc::clone(used);
     }
-    let used = Rc::new(engine::in_use(&app.session.doc));
+    let used = Rc::new(UsedStyles::of(&app.session.doc));
     app.canvas.styles_used = Some((key, Rc::clone(&used)));
     used
 }
 
-/// The colour of the style numbered `number`, on the page and in the Styles pane. Styles past the
-/// eighth share a colour; their numbers still differ.
-pub(crate) fn series<C: Copy>(colors: &[C; 8], number: usize) -> C {
-    colors[number.saturating_sub(1) % 8]
+/// How many colours styles have.
+pub(in crate::canvas) const COLORS: usize = 32;
+
+/// The colours of styles on `ground` (the paper, or the pane): the theme's eight data colours, then each
+/// of them a step further from the ground's lightness, then the hues halfway between them, then those a
+/// step further. Each stands out from the ground, so on a dark pane a colour may be a lighter shade of
+/// the one on white paper; its hue is the same.
+pub(crate) fn palette(series: &[Rgba; 8], ground: Rgba) -> [DataColor; COLORS] {
+    shades(series, ground).map(|c| DataColor::new(Color32::from_rgb(c.0[0], c.0[1], c.0[2])))
+}
+
+pub(in crate::canvas) fn shades(series: &[Rgba; 8], ground: Rgba) -> [Rgba; COLORS] {
+    const HALF_STEP: f64 = 360.0 / 8.0 / 2.0;
+    const STEP: f64 = 0.14;
+    let least = non_text_contrast_min(Contrast::Standard);
+    // The side of the ground with more room: darker on white, lighter on a dark pane.
+    let away = if contrast_ratio(Rgba::BLACK, ground) > contrast_ratio(Rgba::WHITE, ground) { -STEP } else { STEP };
+    std::array::from_fn(|at| {
+        let base = series[at % 8].to_oklch();
+        let hue = if at / 16 == 1 { base.h + HALF_STEP } else { base.h };
+        let near = ensure_contrast(Oklch { h: hue, ..base }.to_rgba(), ground, least);
+        if at / 8 % 2 == 0 {
+            return near;
+        }
+        let near = near.to_oklch();
+        Oklch { l: near.l + away, c: base.c, h: hue }.to_rgba()
+    })
+}
+
+fn own_place(number: usize) -> usize {
+    number.saturating_sub(1) % COLORS
+}
+
+/// A place in the palette for each marker number: its own, or the next free one when a lower number
+/// has that. Only past [`COLORS`] styles do two share a colour; their numbers still differ.
+pub(in crate::canvas) fn places(mut numbers: Vec<usize>) -> HashMap<usize, usize> {
+    numbers.sort_unstable();
+    numbers.dedup();
+    let mut taken = [false; COLORS];
+    let mut out = HashMap::new();
+    for n in numbers {
+        let own = own_place(n);
+        let place = (0..COLORS).map(|step| (own + step) % COLORS).find(|at| !taken[*at]).unwrap_or(own);
+        taken[place] = true;
+        out.insert(n, place);
+    }
+    out
 }
 
 /// A style's name in the interface language; its id when the document doesn't define it.
@@ -214,6 +280,7 @@ struct ScreenPara {
     /// The left edge of the room the badge has.
     room: f32,
     number: Option<usize>,
+    color: Option<DataColor>,
     name: Option<String>,
 }
 
@@ -225,7 +292,6 @@ pub(in crate::canvas) struct StyleMarkersStyle {
     gap: f32,
     pad: f32,
     radius: f32,
-    series: [StyleColor; 8],
     badge: StyleColor,
     ink: StyleColor,
     direct: StyleColor,
@@ -238,12 +304,12 @@ struct StyleMarkers<'a> {
     #[common]
     common: Common,
     paras: &'a [ScreenPara],
-    chars: &'a [(Rect, Option<usize>)],
+    chars: &'a [(Rect, Option<DataColor>)],
     direct: &'a [Rect],
 }
 
 impl<'a> StyleMarkers<'a> {
-    fn new(label: impl Into<Label>, paras: &'a [ScreenPara], chars: &'a [(Rect, Option<usize>)], direct: &'a [Rect]) -> Self {
+    fn new(label: impl Into<Label>, paras: &'a [ScreenPara], chars: &'a [(Rect, Option<DataColor>)], direct: &'a [Rect]) -> Self {
         StyleMarkers { common: Common::new(), paras, chars, direct }.label(label)
     }
 }
@@ -265,7 +331,6 @@ impl Component for StyleMarkers<'_> {
             gap: t.space.gap.tight,
             pad: t.space.pad.chip,
             radius: t.shape.radius.sm,
-            series: t.color.data.series.map(|c| cx.color(c)),
             badge: cx.color(t.color.surface.raised),
             ink: cx.color(t.color.text.normal),
             direct: cx.color(t.color.accent.solid),
@@ -280,19 +345,19 @@ impl Component for StyleMarkers<'_> {
         let draw = ui.draw();
         let style = cx.style;
         let corner = CornerRadius::from(style.radius);
-        let color = |number: Option<usize>| number.map_or(style.ink, |n| series(&style.series, n));
+        let color = |own: Option<DataColor>| own.unwrap_or(DataColor::new(style.ink.egui()));
         for r in self.direct {
             let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
             draw.dashed(&corners, draw.dashes(), StrokeWidth::Thin, style.direct);
         }
-        for (r, number) in self.chars {
-            draw.stroke(&PaintShape::Rect(*r, corner), StrokeWidth::Medium, color(*number));
+        for (r, own) in self.chars {
+            draw.stroke(&PaintShape::Rect(*r, corner), StrokeWidth::Medium, color(*own));
         }
         for p in self.paras {
-            let color = color(p.number);
+            let color = color(p.color);
             let right = p.edge.left() - style.gap;
             let bar = Rect::from_min_max(pos2(right - style.gap, p.edge.top()), pos2(right, p.edge.bottom()));
-            draw.fill(&PaintShape::Rect(bar, CornerRadius::ZERO), color);
+            draw.data_fill(&PaintShape::Rect(bar, CornerRadius::ZERO), color);
             // The number with the name, else the number alone, else only the bar: whatever fits beside
             // the paragraph without covering the ones above and below it.
             let number = p.number.map(|n| n.to_string());
@@ -324,6 +389,9 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, body
     let (mut paras, mut chars, mut direct) = (Vec::new(), Vec::new(), Vec::new());
     let mut names: Vec<String> = Vec::new();
     let show_names = app.session.view.style_marker_names;
+    let used = shown.styles.then(|| styles_in_use(app));
+    let palette = palette(&Env::of(ui).tokens.color.data.series, Rgba::from(super::paper_color(app)));
+    let color = |number: Option<usize>| Some(palette[used.as_ref()?.place(number?)]);
     for placed in body.pages {
         let Some(marks) = cached(app, layout, shown, placed.page) else { continue };
         let doc = page_doc(app);
@@ -335,9 +403,15 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, body
                 names.push(name.clone());
             }
             let edge = Rect::from_min_max(at(m.left, m.top), at(m.left, m.bottom));
-            paras.push(ScreenPara { edge, room: at(0.0, 0.0).x, number: m.number, name: (show_names && m.in_margin).then_some(name) });
+            paras.push(ScreenPara {
+                edge,
+                room: at(0.0, 0.0).x,
+                number: m.number,
+                color: color(m.number),
+                name: (show_names && m.in_margin).then_some(name),
+            });
         }
-        chars.extend(marks.chars.iter().map(|(r, n)| (rect(r), *n)));
+        chars.extend(marks.chars.iter().map(|(r, n)| (rect(r), color(*n))));
         direct.extend(marks.direct.iter().map(rect));
     }
     if paras.is_empty() && chars.is_empty() && direct.is_empty() {

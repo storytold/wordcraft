@@ -1,6 +1,6 @@
 //! Style markers: where they stand and what they mark.
 
-use super::super::style_markers::{Shown, page_marks};
+use super::super::style_markers::{COLORS, Shown, page_marks, places, shades};
 use super::*;
 
 const BOTH: Shown = Shown { styles: true, direct: true };
@@ -97,4 +97,66 @@ fn the_pane_turns_markers_on_and_the_page_names_the_styles() {
     assert!(h.state().session.view.style_markers);
     assert!(h.query_by_label_contains("Style Markers: Heading 1").is_some());
     assert_eq!((listed(&h, "Heading 1"), listed(&h, "Caption")), (1, 0), "only the styles in use are listed");
+}
+
+/// The pane names the caret's style, then what was formatted by hand on top of it, and only that.
+#[test]
+fn the_current_style_lists_the_formatting_applied_by_hand() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Report"})).unwrap();
+    a.run("para.style", json!({"style": "Subtitle"})).unwrap();
+    a.run("view.stylesPane", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    assert!(h.query_by_label("Current style: Subtitle").is_some());
+    h.state_mut().run("select.all", json!({})).unwrap();
+    h.state_mut().run("format.bold", json!({"value": true})).unwrap();
+    h.state_mut().run("para.alignCenter", json!({})).unwrap();
+    steps(&mut h, 4);
+    for applied in ["Centered", "Bold"] {
+        assert!(h.query_all_by_label_contains("Current style: Subtitle + ").any(|n| format!("{n:?}").contains(applied)), "{applied}");
+    }
+}
+
+/// Up to as many styles as there are colours, no two share one; past that every style still has one.
+#[test]
+fn styles_in_use_have_their_own_colours() {
+    let distinct = |numbers: Vec<usize>| places(numbers).into_values().collect::<std::collections::HashSet<_>>().len();
+    assert_eq!(distinct(vec![1, 1 + COLORS, 2, 2 + COLORS]), 4);
+    assert_eq!(distinct((5..5 + COLORS).collect()), COLORS);
+    assert_eq!(places((1..=COLORS + 3).collect()).len(), COLORS + 3);
+}
+
+/// In light and dark mode, on the paper and on the pane, every colour shows and no two look the same.
+#[test]
+fn colours_show_on_paper_and_pane_and_differ() {
+    use craft::theme::{Appearance, Contrast, Mode, Rgba, Size, TextSize, contrast_ratio, non_text_contrast_min, resolve};
+    let themes = craft::theme::builtins();
+    let theme = themes.iter().find(|theme| theme.id.as_str() == craft::theme::SUITE_DEFAULT).unwrap();
+    for mode in [Mode::Light, Mode::Dark] {
+        let appearance =
+            Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::default(), reduced_motion: false };
+        let colors = resolve(theme, appearance, None).tokens.color;
+        for ground in [Rgba::WHITE, colors.surface.panel] {
+            let all = shades(&colors.data.series, ground);
+            for (at, a) in all.iter().enumerate() {
+                let ratio = contrast_ratio(*a, ground);
+                assert!(ratio >= non_text_contrast_min(Contrast::Standard), "{mode:?} {ground:?} {at}: {ratio}");
+                for (other, b) in all.iter().enumerate().skip(at + 1) {
+                    let (p, q) = (a.to_oklab(), b.to_oklab());
+                    let apart = ((p.l - q.l).powi(2) + (p.a - q.a).powi(2) + (p.b - q.b).powi(2)).sqrt();
+                    // About 0.02 is the least difference the eye sees in OKLab.
+                    assert!(apart > 0.02, "{mode:?} {ground:?} {at} {other}: {apart}");
+                }
+            }
+        }
+    }
 }
