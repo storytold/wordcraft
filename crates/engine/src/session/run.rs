@@ -153,10 +153,10 @@ impl Session {
         self.doc.settings.track_changes |= forced_tracking;
         // What Repeat and the macro being recorded held before this command noted itself: a
         // command that fails and is rolled back leaves no trace in either.
-        // Only a mutating command is ever put back (`forget_note`), so the Repeat record, which
-        // holds the last command's whole parameters, is copied for those alone.
-        let noted_before = (self.last_command.as_ref().filter(|_| spec.mutates).cloned(), self.recording.as_ref().map(|(_, steps)| steps.len()));
-        self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // Only mutating commands replace Repeat. Caret and selection commands can still add a
+        // macro step, while a macro runner may leave its successful prefix in the document.
+        let last_command = self.last_command.as_ref().filter(|_| spec.mutates).cloned();
+        let noted_before = (last_command, self.note_for_macro_and_repeat(id, spec.mutates, params));
         // Capture the math state and caret before `leave_math_for_command` runs, so a failed
         // command that leaves an equation puts both (and `math_left`) back as they were.
         let math_before = self.math.clone();
@@ -294,8 +294,8 @@ impl Session {
             // No Set As Default switches documents: whatever it queued is dropped.
             self.edit_after = edit_after_before;
             self.pending_template = template_before;
-            if let Err(e) = &result {
-                self.forget_note(spec.mutates, e, noted_before);
+            if result.is_err() {
+                self.forget_note(spec.mutates, noted_before);
             }
             return self.finish_elsewhere(
                 ElsewhereContext {
@@ -339,7 +339,7 @@ impl Session {
                 results_selection_before,
             }),
             Err(e) => {
-                self.forget_note(spec.mutates, e, noted_before);
+                self.forget_note(spec.mutates, noted_before);
                 self.edit_after = edit_after_before;
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
@@ -402,15 +402,12 @@ impl Session {
         result
     }
 
-    /// Puts Repeat and the macro being recorded back as they were before a command that was
-    /// refused as not available noted itself (and any command it ran) in them: a refused command
-    /// is neither repeated nor replayed. The macro keeps its steps when it was stopped meanwhile.
-    /// Other failures keep their record, so Repeat can try the command again.
-    fn forget_note(&mut self, mutates: bool, why: &CmdError, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
-        if !mutates || !matches!(why, CmdError::Disabled(_)) {
-            return;
+    /// Restore the previous Repeat target and discard macro steps for an edit that rolled back.
+    /// A failed caret or selection command only needs to discard its macro step.
+    fn forget_note(&mut self, mutates: bool, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
+        if mutates {
+            self.last_command = last_command;
         }
-        self.last_command = last_command;
         if let (Some(len), Some((_, recorded))) = (steps, self.recording.as_mut())
             && recorded.len() >= len
         {
@@ -418,9 +415,8 @@ impl Session {
         }
     }
 
-    /// Macro recording and Repeat: notes the command for both, with no password.
-    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) {
-        // Macro recording and Repeat.
+    /// Record the command without its password. Return the macro length to restore on failure.
+    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) -> Option<usize> {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
@@ -435,12 +431,14 @@ impl Session {
             }
             p
         };
+        let previous_steps = self.recording.as_ref().filter(|_| record || mutates).map(|(_, steps)| steps.len());
         if record && let Some((_, steps)) = self.recording.as_mut() {
             steps.push((id.to_string(), kept()));
         }
         if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
             self.last_command = Some((id.to_string(), kept()));
         }
+        previous_steps
     }
 
     /// After a command: restores the queue it started with (`before`), then, if it succeeded,
