@@ -116,11 +116,11 @@ fn run_request(app: &mut WordApp, request: FindRequest) -> String {
             }
         }
         FindRequest::Replace { query, with, options, .. } => match app.run("edit.replace", params(&query, &with, &options)) {
-            Ok(_) => String::new(),
+            Ok(r) => left_alone(&r),
             Err(e) => e,
         },
         FindRequest::ReplaceAll { query, with, options, .. } => match app.run("edit.replaceAll", params(&query, &with, &options)) {
-            Ok(r) => format!("All done. We made {} replacements.", r["replaced"]),
+            Ok(r) => format!("All done. We made {} replacements. {}", r["replaced"], left_alone(&r)).trim_end().to_string(),
             Err(e) => e,
         },
         FindRequest::Highlight { query, options, on, .. } => {
@@ -138,6 +138,19 @@ fn run_request(app: &mut WordApp, request: FindRequest) -> String {
         },
         FindRequest::GoTo { kind: 1, target, .. } if !target.is_empty() => go(app, json!({"bookmark": target})),
         FindRequest::GoToStep { kind: 0, forward, .. } => go(app, json!({"pageBy": if forward { 1 } else { -1 }})),
+        _ => String::new(),
+    }
+}
+
+/// What to say about the matches a replace left alone (`skipped` in its result); empty without any.
+fn left_alone(result: &Value) -> String {
+    match result["skipped"].as_u64() {
+        Some(n) if n > 0 => crate::i18n::fmt(
+            tl!(
+                "{count} left as found: replacing would take apart a field, content control, bookmark, comment, editable range or linked text boxes."
+            ),
+            &[("count", &n.to_string())],
+        ),
         _ => String::new(),
     }
 }
