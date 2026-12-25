@@ -35,6 +35,10 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) notes: Vec<NoteBox>,
     /// The parts of footnotes that didn't fit on their page, continued on the next one.
     pub(crate) carry: Vec<NoteBox>,
+    /// The bottom of the text above an empty mark closing the section that stayed on this full
+    /// page without room for it: the footnotes are placed as if the mark weren't there, as in
+    /// Word (#3974).
+    pub(crate) mark_floor: Option<f32>,
     /// Page bottom before footnotes took space.
     pub(crate) orig_bottom: f32,
     /// The paragraph above: its style, contextual spacing, space after, whether that is automatic
@@ -43,6 +47,9 @@ pub(crate) struct PageBuilder<'a> {
     /// The previous paragraph ended with a page break (its mark stayed with the break): the next
     /// paragraph, first on the new page, gets no space before (Word).
     pub(crate) after_break_mark: bool,
+    /// A continuous section started on this page right under the paragraph above (`prev`): not
+    /// under a taller column of the section before.
+    pub(crate) prev_at_top: bool,
     /// Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     pub(crate) joint: Option<Joint>,
     /// The next section starts on a new page: this section's closing mark, when empty, needs no
@@ -170,26 +177,29 @@ impl PageBuilder<'_> {
             .map(|it| v_span(it).1)
             .fold(self.top, f32::max)
     }
-    /// Where the note area starts at the highest, below the text (a page of continued notes alone:
-    /// at its top), and whether the notes fit from there: else they continue on the next page.
-    fn note_area(&self) -> (f32, bool) {
-        let area = self.bottom.max(self.body_floor());
-        (area, self.notes_h() <= self.orig_bottom - area + 0.01)
+    /// Where the page's text ends (an empty section mark kept without room doesn't count, #3974),
+    /// where the note area starts at the highest, below it (a page of continued notes alone: at
+    /// its top), and whether the notes fit from there: else they continue on the next page.
+    fn note_area(&self) -> (f32, f32, bool) {
+        let floor = self.mark_floor.unwrap_or_else(|| self.body_floor());
+        let area = self.bottom.max(floor);
+        (floor, area, self.notes_h() <= self.orig_bottom - area + 0.01)
     }
     /// Place the collected footnotes at the bottom of the current page. When they don't all fit
     /// below the body (`bottom`), the note that doesn't is split at a line and its rest, with
     /// the notes after it, continues on the next page.
     pub(crate) fn flush_notes(&mut self) {
+        let (floor, area, fits) = self.note_area();
+        self.mark_floor = None;
         if self.notes.is_empty() {
             return;
         }
         let total = self.notes_h();
         let x = self.sect.margin_left + self.sect.gutter;
-        let (area, fits) = self.note_area();
         let mut top = match (fits, self.beneath) {
             (false, _) => area,
             // Below the page's last line of text.
-            (true, true) => self.body_floor().min(self.orig_bottom - total),
+            (true, true) => floor.min(self.orig_bottom - total),
             (true, false) => self.orig_bottom - total,
         };
         let notes = std::mem::take(&mut self.notes);
@@ -433,6 +443,8 @@ impl PageBuilder<'_> {
         self.cols = s.column_boxes();
         self.top = body_top;
         self.page_top = body_top;
+        // The paragraph above stayed on the page before.
+        self.prev_at_top = false;
         self.bottom = if self.web { f32::MAX / 8.0 } else { bottom };
         self.orig_bottom = self.bottom;
         self.y = self.top;
@@ -543,7 +555,7 @@ impl PageBuilder<'_> {
             return if self.notes.is_empty() { self.hang_room() } else { 0.0 };
         }
         let bottom = self.body_bottom(body_top);
-        if !self.carry.is_empty() || bottom < self.leading_floor() - 0.01 || !(self.notes.is_empty() || self.note_area().1) {
+        if !self.carry.is_empty() || bottom < self.leading_floor() - 0.01 || !(self.notes.is_empty() || self.note_area().2) {
             return 0.0;
         }
         (self.sect.page_h - bottom).max(0.0)
@@ -746,7 +758,7 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
             }
             _ => None,
         })
-        .fold(top, f32::min)
+        .fold(top - laid.reach_above, f32::min)
 }
 
 /// Where a box of laid-out items sits on its page, for floating objects positioned relative to

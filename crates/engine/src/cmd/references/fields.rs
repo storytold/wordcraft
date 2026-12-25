@@ -472,6 +472,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if in_body {
         update_seq(s)?;
     }
+    // The pages below are laid out with what changed so far (the new numbers, the field just
+    // inserted), and as a revision of their own: a refused command must not leave them cached.
+    s.touch();
     let mut pages: std::collections::HashMap<String, (u32, NumFormat)> = Default::default();
     let formats = page_formats(s);
     let marks = s.doc.bookmarks();
@@ -638,6 +641,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if !in_body {
         return Ok(());
     }
+    // The contents table first, so the generated lists read their pages with it at its new
+    // length, and again after them, for the headings that new citations and lists move.
+    update_toc(s)?;
     crate::cmd::citations::update_citations(s)?;
     update_toc(s)
 }
