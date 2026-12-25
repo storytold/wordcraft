@@ -1120,17 +1120,24 @@ fn projector_ignorable_scope_accessor_reports_uncertainty_without_discarding_ele
         if attr.key.as_namespace_binding().is_some() {
             continue;
         }
+        let (ns, local) = proj.resolver().resolve_attribute(attr.key);
         match attr.key.as_ref() {
             b"z:val" => {
                 saw_z = true;
+                assert_eq!(local.as_ref(), b"val");
+                assert!(matches!(ns, ResolveResult::Bound(Namespace(b"urn:other"))));
                 assert!(proj.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Unresolved);
             }
             b"u:val" => {
                 saw_u = true;
+                assert_eq!(local.as_ref(), b"val");
+                assert!(matches!(ns, ResolveResult::Unknown(_)));
                 assert!(proj.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Unresolved);
             }
             b"plain" => {
                 saw_plain = true;
+                assert_eq!(local.as_ref(), b"plain");
+                assert!(matches!(ns, ResolveResult::Unbound));
                 assert!(proj.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Kept);
             }
             _ => {}
@@ -3887,10 +3894,8 @@ fn run_f7_churn_seed(xml: &str, siblings: usize, long_len: usize, seed_run: usiz
         match proj.next_event().expect("f7 event") {
             ProjectedEvent::Event(Event::Empty(_)) => {
                 emitted_x += 1;
-                if emitted_x == 1 || emitted_x == siblings {
-                    assert_eq!(proj.retention_stats().live_pc_local_entries, 28, "peak active local entries must be 28");
-                    assert!(proj.verify_scope_invariants().is_ok());
-                }
+                assert_eq!(proj.retention_stats().live_pc_local_entries, 28, "peak active local entries must be 28 at sibling {emitted_x}");
+                assert!(proj.verify_scope_invariants().is_ok(), "scope invariants failed at sibling {emitted_x}");
             }
             ProjectedEvent::Event(Event::End(_)) => {
                 let r = proj.retention_stats();
@@ -3942,6 +3947,26 @@ fn projector_f7_27_rules_per_sibling_eliminates_survivor_rehash() {
     for seed_run in 0..3 {
         run_f7_churn_seed(&xml, siblings, long_local.len(), seed_run);
     }
+}
+
+fn assert_forced_collision_work(work: &crate::mce::ScopeMatchWork, long_len: usize, buffered: bool) {
+    // Wildcard set was non-empty inside <wrap>, proving real wildcard HashSet hashing occurred.
+    assert!(work.wildcard_set_hash.finish_calls >= 3, "buffered={buffered}: real wildcard hashes expected");
+    // Forced-collision chain visits must match exact bucket chains (never linear over the whole log):
+    // z:aa (2), z:ab (1), y:aa (2), z:ac miss (2), z:s len-1 miss (0), q:aa (1), q:ab (1),
+    // inside wrap: z:ad & z:any hit wildcard (0 local), q:any len-3 miss (0),
+    // after pop: z:ad miss (2), z:any len-3 miss (0), z:long_name len-4096 hit (1) => 12 visits total.
+    assert_eq!(work.pc_match.local_index_probes, 11, "buffered={buffered}: expected 11 local index probes");
+    assert_eq!(work.pc_match.local_index_hits, 8, "buffered={buffered}: expected 8 local index bucket hits");
+    assert_eq!(work.pc_match.log_entries_visited, 12, "buffered={buffered}: forced-collision chain visits must be exact");
+    assert_eq!(work.pc_match.local_index_key_eqs, 12, "buffered={buffered}: key checks must match chain visits");
+    assert_eq!(work.pc_match.local_eq_calls, 12, "buffered={buffered}: byte checks must match chain visits");
+    // Long payload was only compared ONCE during match (for <z:{long_name}>), never by short probes!
+    assert_eq!(work.pc_match.long_local_eq_bytes, long_len, "buffered={buffered}: short probes must never read long payload");
+    assert_eq!(work.pc_match.local_eq_bytes, 11 * 2 + long_len, "buffered={buffered}: exact local comparison bytes");
+    assert_eq!(work.pc_match.long_local_byte_hash_calls, 1);
+    assert_eq!(work.pc_restore.local_byte_hashes, 0);
+    assert_eq!(work.pc_restore.local_eq_bytes, 0);
 }
 
 #[test]
@@ -3998,13 +4023,7 @@ fn projector_f7_forced_collisions_rollback_and_broken_link_fallback() {
         let steps = project_with_ref(&mut proj).expect("forced collisions");
         assert_eq!(steps, expected_collision_steps, "buffered={buffered}");
         let work = proj.scope_match_work();
-        // Wildcard set was non-empty inside <wrap>, proving real wildcard HashSet hashing occurred.
-        assert!(work.wildcard_set_hash.finish_calls >= 3, "buffered={buffered}: real wildcard hashes expected");
-        // Long payload was only compared ONCE during match (for <z:{long_name}>), never by short probes!
-        assert_eq!(work.pc_match.long_local_eq_bytes, long_name.len(), "buffered={buffered}: short probes must never read long payload");
-        assert_eq!(work.pc_match.long_local_byte_hash_calls, 1);
-        assert_eq!(work.pc_restore.local_byte_hashes, 0);
-        assert_eq!(work.pc_restore.local_eq_bytes, 0);
+        assert_forced_collision_work(&work, long_name.len(), buffered);
         assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
         assert!(proj.verify_scope_invariants().is_ok());
     }
@@ -4053,6 +4072,62 @@ fn projector_f7_forced_collisions_rollback_and_broken_link_fallback() {
     assert!(
         matches!(p_cyc.next_event().expect("cycle withhold"), ProjectedEvent::Unresolved(UnresolvedReason::ProcessContentScope)),
         "non-decreasing prev link must withhold with ProcessContentScope"
+    );
+}
+
+fn assert_duplicate_pc_capacity_limits(token: &str) {
+    let rep_4095 = std::iter::repeat_n(token, 4_095).collect::<Vec<_>>().join(" ");
+    let rep_4096 = std::iter::repeat_n(token, 4_096).collect::<Vec<_>>().join(" ");
+    let expected_locals = if token == "z:*" { 0 } else { 1 };
+    let xml_ok = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="{rep_4095}"><c mc:ProcessContent="{token}"><z:dup><ok/></z:dup></c></r>"#
+    );
+    let xml_dup_only_over = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="{rep_4096}"><c mc:ProcessContent="{token}"><z:dup><never/></z:dup></c></r>"#
+    );
+    let xml_partial_then_dup_over = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="{rep_4095}"><c mc:ProcessContent="z:partial {token}"><z:dup><never/></z:dup></c></r>"#
+    );
+    assert_eq!(
+        project(&xml_ok).expect("4095+1 duplicate must succeed"),
+        vec![
+            Step::Start(String::new(), "r".to_string()),
+            Step::Start(String::new(), "c".to_string()),
+            Step::Empty(String::new(), "ok".to_string()),
+            Step::End(String::new(), "c".to_string()),
+            Step::End(String::new(), "r".to_string()),
+        ],
+        "token {token}: 4,095 + 1 duplicate must succeed"
+    );
+
+    // 2a. Duplicate alone after 4,096 must stop with Budget(Scope).
+    let mut p_dup_only = MceProjector::new(&xml_dup_only_over);
+    let steps_dup_only = project_with_ref(&mut p_dup_only).expect("4096+dup alone must stop");
+    assert_eq!(
+        steps_dup_only,
+        vec![Step::Start(String::new(), "r".to_string()), Step::Budget("Scope")],
+        "token {token}: duplicate alone at cap must stop"
+    );
+    assert!(p_dup_only.budget_exceeded() == Some(BudgetLimit::Scope));
+    assert!(p_dup_only.verify_scope_invariants().is_ok());
+    assert_eq!(p_dup_only.retention_stats().live_pc_local_entries, expected_locals);
+    assert_eq!(p_dup_only.scope_match_work().pc_restore.local_payload_drops, 0);
+
+    // 2b. Partial install (4,095 -> 4,096) followed by duplicate (4,097th) must stop and roll back `z:partial`.
+    let mut p_partial_dup = MceProjector::new(&xml_partial_then_dup_over);
+    let steps_partial = project_with_ref(&mut p_partial_dup).expect("4095+partial+dup must stop");
+    assert_eq!(
+        steps_partial,
+        vec![Step::Start(String::new(), "r".to_string()), Step::Budget("Scope")],
+        "token {token}: partial then duplicate over cap must stop"
+    );
+    assert!(p_partial_dup.budget_exceeded() == Some(BudgetLimit::Scope));
+    assert!(p_partial_dup.verify_scope_invariants().is_ok());
+    assert_eq!(p_partial_dup.retention_stats().live_pc_local_entries, expected_locals, "token {token}: z:partial must be rolled back");
+    assert_eq!(
+        p_partial_dup.scope_match_work().pc_restore.local_payload_drops,
+        1,
+        "token {token}: z:partial must actually install and then drop on rollback"
     );
 }
 
@@ -4116,34 +4191,13 @@ fn projector_capacity_limits_duplicates_and_partial_rollback() {
     assert!(p_over.verify_scope_invariants().is_ok());
     assert!(matches!(p_over.next_event().expect("latched eof"), ProjectedEvent::Event(Event::Eof)));
 
-    // 2. Duplicate ProcessContent occurrences consume capacity: 4,095 + 1 child succeeds, 4,096 + 1 stops.
+    // 2. Duplicate ProcessContent occurrences consume capacity:
+    //    - 4,095 + 1 duplicate on child succeeds;
+    //    - 4,096 + duplicate ALONE on child stops (proves already-active duplicates are rejected at cap);
+    //    - 4,095 + `z:partial <dup>` on child installs `z:partial` (taking count to 4,096), then
+    //      `<dup>` stops and rolls back `z:partial`.
     for token in ["z:dup", "z:*"] {
-        let rep_4095 = std::iter::repeat_n(token, 4_095).collect::<Vec<_>>().join(" ");
-        let rep_4096 = std::iter::repeat_n(token, 4_096).collect::<Vec<_>>().join(" ");
-        let xml_ok = format!(
-            r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="{rep_4095}"><c mc:ProcessContent="{token}"><z:dup><ok/></z:dup></c></r>"#
-        );
-        let xml_over = format!(
-            r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="{rep_4096}"><c mc:ProcessContent="z:partial {token}"><z:dup><never/></z:dup></c></r>"#
-        );
-        assert_eq!(
-            project(&xml_ok).expect("4095+1 duplicate must succeed"),
-            vec![
-                Step::Start(String::new(), "r".to_string()),
-                Step::Start(String::new(), "c".to_string()),
-                Step::Empty(String::new(), "ok".to_string()),
-                Step::End(String::new(), "c".to_string()),
-                Step::End(String::new(), "r".to_string()),
-            ],
-            "token {token}: 4,095 + 1 duplicate must succeed"
-        );
-        let mut p_dup = MceProjector::new(&xml_over);
-        let steps_over = project_with_ref(&mut p_dup).expect("4096+1 duplicate must stop");
-        assert_eq!(steps_over, vec![Step::Start(String::new(), "r".to_string()), Step::Budget("Scope")]);
-        assert!(p_dup.verify_scope_invariants().is_ok());
-        // Partial local rule installed before cap on <c> must be rolled back.
-        let expected_locals = if token == "z:*" { 0 } else { 1 };
-        assert_eq!(p_dup.retention_stats().live_pc_local_entries, expected_locals);
+        assert_duplicate_pc_capacity_limits(token);
     }
 
     // 3. A local rule is never elided even when a wildcard for the same URI is already active.
@@ -4239,17 +4293,19 @@ fn projector_f3_real_mc_empty_prefix_both_orders_and_replay() {
 
 #[test]
 fn projector_f9_recycled_uri_slot_reclassifies_for_new_bytes() {
-    // DESIGN §3 F8/F9: recycle a freed dynamic URI slot across 5 distinct MCE policy classes
-    // (Strip -> NS_W -> NS_MC -> chartex 2016/5/11 -> Strip) and verify each slot reuse carries
-    // only the fresh URI's classification bits, never stale state.
+    // DESIGN §3 F8/F9: recycle freed dynamic URI slots across 5 distinct MCE policy classes
+    // (Strip -> NS_W -> NS_MC -> chartex 2016/5/11 -> Strip) without keeping root NS_MC alive,
+    // asserting actual slot release, constant slot-table capacity (true free-list reuse across
+    // 9 allocations in <= 2 concurrent slots), and fresh classification for every class
+    // including NS_MC in c3.
     let xml = format!(
         concat!(
-            r#"<r xmlns:mc="{NS_MC}">"#,
-            r#"<c1 xmlns:a="urn:strip-1" mc:Ignorable="a"><a:gone/></c1>"#,
-            r#"<c2 xmlns:a="{NS_W}" mc:Ignorable="a"><a:kept/><mc:AlternateContent><mc:Choice Requires="a"><a:fromW/></mc:Choice><mc:Fallback><a:no/></mc:Fallback></mc:AlternateContent></c2>"#,
-            r#"<c3 xmlns:a="{NS_MC}"><a:AlternateContent><a:Fallback><okMc/></a:Fallback></a:AlternateContent></c3>"#,
-            r#"<c4 xmlns:a="{CHARTEX_2016_5_11}" mc:Ignorable="a"><a:keptCx/><mc:AlternateContent><mc:Choice Requires="a"><a:no/></mc:Choice><mc:Fallback><fbCx/></mc:Fallback></mc:AlternateContent></c4>"#,
-            r#"<c5 xmlns:a="urn:strip-2" mc:Ignorable="a"><a:gone2/></c5>"#,
+            r#"<r>"#,
+            r#"<c1 xmlns:mc="{NS_MC}" xmlns:a="urn:strip-1" mc:Ignorable="a"><a:gone/></c1><sep/>"#,
+            r#"<c2 xmlns:mc="{NS_MC}" xmlns:a="{NS_W}" mc:Ignorable="a"><a:kept/><mc:AlternateContent><mc:Choice Requires="a"><a:fromW/></mc:Choice><mc:Fallback><a:no/></mc:Fallback></mc:AlternateContent></c2><sep/>"#,
+            r#"<c3 xmlns:a="{NS_MC}"><a:AlternateContent><a:Fallback><okMc/></a:Fallback></a:AlternateContent></c3><sep/>"#,
+            r#"<c4 xmlns:mc="{NS_MC}" xmlns:a="{CHARTEX_2016_5_11}" mc:Ignorable="a"><a:keptCx/><mc:AlternateContent><mc:Choice Requires="a"><a:no/></mc:Choice><mc:Fallback><fbCx/></mc:Fallback></mc:AlternateContent></c4><sep/>"#,
+            r#"<c5 xmlns:mc="{NS_MC}" xmlns:a="urn:strip-2" mc:Ignorable="a"><a:gone2/></c5><sep/>"#,
             r#"</r>"#,
         ),
         NS_MC = NS_MC,
@@ -4258,39 +4314,76 @@ fn projector_f9_recycled_uri_slot_reclassifies_for_new_bytes() {
     );
     let mut proj = MceProjector::new(&xml);
     let mut steps = Vec::new();
-    let mut saw_slot_recycled = 0usize;
+    let mut idle_checks = 0usize;
+    let mut active_checks = 0usize;
+    let mut steady_uri_meta_cap: Option<usize> = None;
     loop {
         match proj.next_event().expect("recycled slot") {
             ProjectedEvent::Event(Event::Eof) => break,
             ProjectedEvent::Event(Event::Start(e)) => {
                 let (ns, local) = resolve_element(proj.resolver(), e.name());
-                steps.push(Step::Start(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                let local_str = String::from_utf8_lossy(local.as_ref()).into_owned();
+                let ret = proj.retention_stats();
+                match local_str.as_str() {
+                    "r" => assert_eq!(ret.table.live_uri_slot_count, 0),
+                    "c1" | "c2" | "c4" | "c5" => {
+                        active_checks += 1;
+                        assert_eq!(ret.table.live_uri_slot_count, 2, "{local_str}: expected 2 live dynamic URI slots");
+                        if let Some(cap) = steady_uri_meta_cap {
+                            assert_eq!(
+                                ret.table.uri_metadata_capacity_bytes, cap,
+                                "{local_str}: freed URI slots must be reused without growing uri_slots"
+                            );
+                        }
+                    }
+                    "c3" => {
+                        active_checks += 1;
+                        assert_eq!(ret.table.live_uri_slot_count, 1, "c3: NS_MC must occupy one freshly acquired recycled slot");
+                        let cap = steady_uri_meta_cap.expect("steady capacity established after first sep");
+                        assert_eq!(ret.table.uri_metadata_capacity_bytes, cap, "c3: NS_MC must reuse freed slot");
+                    }
+                    _ => {}
+                }
+                steps.push(Step::Start(ns_label(ns), local_str));
             }
             ProjectedEvent::Event(Event::Empty(e)) => {
                 let (ns, local) = resolve_element(proj.resolver(), e.name());
-                steps.push(Step::Empty(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                let local_str = String::from_utf8_lossy(local.as_ref()).into_owned();
+                if local_str == "sep" {
+                    // Deferred pop from closing c1..c5 has already run before reading <sep/>.
+                    idle_checks += 1;
+                    let ret = proj.retention_stats();
+                    assert_eq!(ret.table.live_uri_slot_count, 0, "sep #{idle_checks}: all child URI slots must be freed");
+                    assert_eq!(ret.table.live_uri_payload_bytes, 0, "sep #{idle_checks}: zero live URI payload bytes");
+                    assert_eq!(ret.table.uri_payload_alloc.alloc_count, ret.table.uri_payload_alloc.drop_count);
+                    match steady_uri_meta_cap {
+                        None => steady_uri_meta_cap = Some(ret.table.uri_metadata_capacity_bytes),
+                        Some(cap) => assert_eq!(
+                            ret.table.uri_metadata_capacity_bytes, cap,
+                            "sep #{idle_checks}: URI table capacity must stay flat as slots recycle"
+                        ),
+                    }
+                }
+                steps.push(Step::Empty(ns_label(ns), local_str));
             }
             ProjectedEvent::Event(Event::End(e)) => {
                 let (ns, local) = resolve_element(proj.resolver(), e.name());
-                let local_str = String::from_utf8_lossy(local.as_ref()).into_owned();
-                if matches!(local_str.as_str(), "c1" | "c2" | "c3" | "c4" | "c5") {
-                    // On End of each child, `a`'s deferred pop fires on next_event; we verify
-                    // live_uri_slot_count returns to 1 (only NS_MC) when opening the next child or closing r.
-                    saw_slot_recycled += 1;
-                }
-                steps.push(Step::End(ns_label(ns), local_str));
+                steps.push(Step::End(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
             }
             ProjectedEvent::Unresolved(r) => steps.push(Step::Unresolved(reason_label(r))),
             ProjectedEvent::BudgetExceeded(b) => steps.push(Step::Budget(budget_label(b))),
             ProjectedEvent::Event(_) => {}
         }
     }
-    assert_eq!(saw_slot_recycled, 5);
+    assert_eq!(active_checks, 5);
+    assert_eq!(idle_checks, 5);
     assert!(!proj.saw_unresolved());
     let ret = proj.retention_stats();
-    // 5 dynamic URI allocations: NS_MC (root, reused by c3), urn:strip-1, NS_W, chartex, urn:strip-2.
-    assert_eq!(ret.table.uri_payload_alloc.alloc_count, 5);
-    assert_eq!(ret.table.uri_payload_alloc.drop_count, 5);
+    // 9 dynamic URI acquisitions across 5 children (c1: 2, c2: 2, c3: 1 fresh NS_MC, c4: 2, c5: 2),
+    // all served within <= 2 concurrent slots via free-list reuse, each freshly classified.
+    assert_eq!(ret.table.uri_payload_alloc.alloc_count, 9);
+    assert_eq!(ret.table.uri_payload_alloc.drop_count, 9);
+    assert_eq!(proj.scope_match_work().uri_class.classify_calls, 9);
     assert_eq!(ret.total_live_payload_bytes(), 0);
     assert_eq!(
         steps,
@@ -4298,20 +4391,135 @@ fn projector_f9_recycled_uri_slot_reclassifies_for_new_bytes() {
             Step::Start(String::new(), "r".to_string()),
             Step::Start(String::new(), "c1".to_string()),
             Step::End(String::new(), "c1".to_string()),
+            Step::Empty(String::new(), "sep".to_string()),
             Step::Start(String::new(), "c2".to_string()),
             Step::Empty(NS_W.to_string(), "kept".to_string()),
             Step::Empty(NS_W.to_string(), "fromW".to_string()),
             Step::End(String::new(), "c2".to_string()),
+            Step::Empty(String::new(), "sep".to_string()),
             Step::Start(String::new(), "c3".to_string()),
             Step::Empty(String::new(), "okMc".to_string()),
             Step::End(String::new(), "c3".to_string()),
+            Step::Empty(String::new(), "sep".to_string()),
             Step::Start(String::new(), "c4".to_string()),
             Step::Empty(CHARTEX_2016_5_11.to_string(), "keptCx".to_string()),
             Step::Empty(String::new(), "fbCx".to_string()),
             Step::End(String::new(), "c4".to_string()),
+            Step::Empty(String::new(), "sep".to_string()),
             Step::Start(String::new(), "c5".to_string()),
             Step::End(String::new(), "c5".to_string()),
+            Step::Empty(String::new(), "sep".to_string()),
             Step::End(String::new(), "r".to_string()),
         ]
     );
+}
+
+#[test]
+fn projector_f7_forced_collision_chain_visits_exact_per_probe() {
+    // Minor 4: pin exact forced-collision chain visits for head hit, tail hit, equal-length miss,
+    // different-length absent-key bypass, distinct-URI chain isolation, and long-local isolation.
+    let long_name = "l".repeat(4 * 1024);
+    let xml = format!(
+        concat!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" xmlns:q="urn:q" mc:Ignorable="z q" "#,
+            r#"mc:ProcessContent="z:aa z:ab z:ac z:{long_name} q:aa">"#,
+            r#"<z:ac><m1/></z:ac>"#,
+            r#"<z:aa><m2/></z:aa>"#,
+            r#"<z:zz/>"#,
+            r#"<z:xxx/>"#,
+            r#"<q:aa><m3/></q:aa>"#,
+            r#"<z:{long_name}><m4/></z:{long_name}>"#,
+            r#"</r>"#,
+        ),
+        NS_MC = NS_MC,
+        long_name = long_name,
+    );
+    let mut proj = MceProjector::with_forced_hash_collisions(&xml, 1_000, 64);
+    assert!(matches!(proj.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+    let mut prev = proj.scope_match_work().pc_match;
+    let delta = |cur: &crate::mce::PcPhaseCounters, old: &crate::mce::PcPhaseCounters| {
+        (
+            cur.local_index_probes - old.local_index_probes,
+            cur.local_index_hits - old.local_index_hits,
+            cur.log_entries_visited - old.log_entries_visited,
+            cur.local_index_key_eqs - old.local_index_key_eqs,
+            cur.local_eq_calls - old.local_eq_calls,
+            cur.local_eq_bytes - old.local_eq_bytes,
+            cur.long_local_eq_bytes - old.long_local_eq_bytes,
+        )
+    };
+
+    // 1. Head hit on 3-entry chain [z:ac -> z:ab -> z:aa]
+    assert!(matches!(proj.next_event().expect("m1"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m1"));
+    let cur = proj.scope_match_work().pc_match;
+    assert_eq!(delta(&cur, &prev), (1, 1, 1, 1, 1, 2, 0), "head hit must visit 1 entry");
+    prev = cur;
+
+    // 2. Tail hit on 3-entry chain [z:ac -> z:ab -> z:aa]
+    assert!(matches!(proj.next_event().expect("m2"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m2"));
+    let cur = proj.scope_match_work().pc_match;
+    assert_eq!(delta(&cur, &prev), (1, 1, 3, 3, 3, 6, 0), "tail hit must visit all 3 chain entries");
+    prev = cur;
+
+    // 3. Equal-length miss (<z:zz/>: 3 visits) + different-length miss (<z:xxx/>: 0 visits) + q:aa (1 visit on q's isolated chain)
+    assert!(matches!(proj.next_event().expect("m3"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m3"));
+    let cur = proj.scope_match_work().pc_match;
+    assert_eq!(delta(&cur, &prev), (3, 2, 4, 4, 4, 8, 0), "miss(3) + diff-len miss(0) + q:aa(1) = 4 visits, 0 long reads");
+    prev = cur;
+
+    // 4. Long hit (<z:long_name>: 1 visit on its length-4096 chain, never touching the 3 short entries)
+    assert!(matches!(proj.next_event().expect("m4"), ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"m4"));
+    let cur = proj.scope_match_work().pc_match;
+    assert_eq!(delta(&cur, &prev), (1, 1, 1, 1, 1, long_name.len(), long_name.len()), "long hit visits only its own 1-entry chain");
+
+    assert!(matches!(proj.next_event().expect("end r"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
+    assert!(proj.verify_scope_invariants().is_ok());
+}
+
+#[test]
+fn projector_live_binding_cap_reaches_depth_plus_one_times_256() {
+    // Low 8: the reader pushes namespace declarations before handle_open checks open_depth >= max_depth,
+    // and an Event::Empty can sit beneath `max_depth` open elements, so live bindings reach
+    // `(max_depth + 1) * 256` (131,328 at default depth 512, not 131,072).
+    let depth = 4usize;
+    let per_elem = 256usize;
+    let mut xml = String::new();
+    let mut id = 0usize;
+    for _ in 0..depth {
+        xml.push_str("<e");
+        for _ in 0..per_elem {
+            xml.push_str(&format!(r#" xmlns:p{id}="urn:u:{id}""#));
+            id += 1;
+        }
+        xml.push('>');
+    }
+    // Empty element sitting beneath `depth` open elements adds a (depth + 1)-th active declaration level.
+    xml.push_str("<leaf");
+    for _ in 0..per_elem {
+        xml.push_str(&format!(r#" xmlns:p{id}="urn:u:{id}""#));
+        id += 1;
+    }
+    xml.push_str("/>");
+    for _ in 0..depth {
+        xml.push_str("</e>");
+    }
+
+    let mut proj = MceProjector::with_limits(&xml, 10_000, depth);
+    for _ in 0..depth {
+        assert!(matches!(proj.next_event().expect("open e"), ProjectedEvent::Event(Event::Start(_))));
+    }
+    assert!(matches!(proj.next_event().expect("leaf"), ProjectedEvent::Event(Event::Empty(_))));
+    let peak = proj.retention_stats().table;
+    let expected_live = (depth + 1) * per_elem;
+    assert_eq!(peak.live_uri_slot_count, expected_live);
+    assert_eq!(peak.live_prefix_slot_count, expected_live);
+    assert_eq!((crate::Limits::default().depth + 1) * per_elem, 131_328);
+
+    for _ in 0..depth {
+        assert!(matches!(proj.next_event().expect("close e"), ProjectedEvent::Event(Event::End(_))));
+    }
+    assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    assert_eof_retention_clean(&proj);
 }

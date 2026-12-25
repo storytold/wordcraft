@@ -761,11 +761,23 @@ enum ElementOutcome {
 /// event's own declarations, attributes, tokens, names, and supplied query keys (counting a
 /// re-applied declaration again on replay), `P` counts fixed-size table operations, moved or
 /// undone records, and scalar candidate probes (stream-wide expected
-/// `P = O(events + applied declarations + attributes + tokens)` because every undo is charged
-/// to one install and hash-table rebuilds are amortized), and for each byte probe `i`, `b_i` is
-/// the incoming slice length and `c_i` is its collision-chain candidate count (capped at 4,096
-/// for local rules and by live bindings—up to 131,072 at default depth 512 and 256
-/// declarations/element—for reader prefix/URI tables).
+/// `P = O(events + applied declarations + attributes + tokens + queries)` because every undo
+/// is charged to one install and hash-table rebuilds are amortized; repeated caller queries
+/// beyond one per attribute add to `queries`), and for each byte probe `i`, `b_i` is the
+/// incoming slice length and `c_i` is its collision-chain candidate count (capped at 4,096
+/// for local rules and by live bindings—`(depth + 1) * max_declarations_per_element`, up to
+/// 131,328 at default depth 512 and 256 declarations/element because the reader pushes
+/// declarations before the depth check and an `Event::Empty` can sit below 512 opens—for
+/// reader prefix/URI tables).
+///
+/// Pre-existing per-tag skipped-attribute validation (`check_element_attributes` /
+/// `record_obscured_local`) stores current-tag local-name slices in a default-initialized
+/// `HashMap<(u64, &[u8]), usize>` (`seen_bound`) and `HashSet<&[u8]>` (`seen_obscured_locals`).
+/// Growing those per-tag maps from default capacity across `n` distinct bound or obscured
+/// attributes on a single skipped tag can re-hash current-tag local slices outside a single
+/// `B` charge, adding `Theta(L log n)` current-tag bytes (plus any hash-collision comparisons
+/// among current-tag locals) for local length `L`; this per-tag work reads no inherited URI
+/// or rule local.
 pub(crate) struct MceProjector<'a> {
     reader: XmlReader<'a>,
     max_events: usize,
@@ -898,7 +910,7 @@ impl<'a> MceProjector<'a> {
         observation_contract! {
             rules: "-";
             collections: "type.HashMap*1,type.HashSet*2,type.Vec*4";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits (local chains capped at 4,096; stream-wide expected P = O(events + applied declarations + attributes + tokens))";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits (local chains capped at 4,096; live bindings up to 131,328 = (depth + 1) * 256 at default depth 512; stream-wide expected P = O(events + applied declarations + attributes + tokens + queries); pre-existing skipped-tag slice maps can rehash current-tag locals up to Theta(L log n) bytes per skipped tag without reading inherited locals)";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
@@ -992,16 +1004,17 @@ impl<'a> MceProjector<'a> {
         self.reader.retained_uri_bytes()
     }
 
-    /// Exhaustive retention measurement over every owning field of the projector and its
-    /// namespace table, separating live payload bytes from container metadata capacities.
+    /// Test retention measurement over owning fields of the projector and its namespace table,
+    /// separating live payload bytes from approximate container metadata capacities (excludes
+    /// `quick-xml`'s `NamespaceResolver` and allocator rounding).
     #[cfg(test)]
     pub(crate) fn retention_stats(&self) -> ProjectorRetention {
         observation_contract! {
             rules: "-";
             collections: "field.alt_stack*1,field.buffered*1,field.frames*1,field.ignorable_strip_log*1,field.ignorable_strip_set*1,field.process_content_local_index*1,field.process_content_log*2,field.process_content_wildcards*1";
-            scope: "exhaustive test retention accounting across every owning field of MceProjector";
+            scope: "test retention accounting across owning fields of MceProjector (excludes quick-xml resolver and allocator rounding)";
             loss: "none";
-            fallback: "report exact live payload lengths and container capacities separately";
+            fallback: "report exact live payload lengths and approximate container metadata capacities separately";
             package_loss: "independent";
         }
 
@@ -1013,8 +1026,8 @@ impl<'a> MceProjector<'a> {
                 ProcessContentEntry::Wildcard(_) => {
                     live_pc_wildcard_entries += 1;
                 }
-                ProcessContentEntry::Local(_, payload, _) => {
-                    live_pc_local_payload_bytes += payload.len();
+                ProcessContentEntry::Local(_, LocalPayload(bytes), _) => {
+                    live_pc_local_payload_bytes += bytes.len();
                     live_pc_local_entries += 1;
                 }
             }
@@ -2076,7 +2089,7 @@ impl<'a> MceProjector<'a> {
             collections: "field.process_content_local_index*1,field.process_content_wildcards*1";
             scope: "active mc:ProcessContent rule match for one stripped element (capped at 4,096 active rule occurrences; local collision chain capped at 4,096)";
             loss: "broken log link or unresolved mc:ProcessContent scope";
-            fallback: "withhold with ProcessContentScope on broken log link or unresolved ProcessContent depth; otherwise skip";
+            fallback: "unwrap on a known wildcard or local match even at positive unresolved ProcessContent depth; on a miss withhold with ProcessContentScope if unresolved ProcessContent depth is positive and otherwise skip; independently withhold with ProcessContentScope on a broken log link";
             package_loss: "independent";
         }
 
@@ -2335,7 +2348,7 @@ fn record_obscured_local<'a>(local: &'a [u8], first_obscured: &mut Option<&'a [u
     observation_contract! {
         rules: "-";
         collections: "type.HashSet*2";
-        scope: "local-name set for obscured-prefix attributes on one element in a skipped MCE subtree";
+        scope: "local-name set for obscured-prefix attributes on one element in a skipped MCE subtree (grows from default capacity per tag; rehashes current-tag local slices only, up to Theta(L log n) bytes, reading no inherited local)";
         loss: "namespace declaration that failed normalization";
         fallback: "report Unresolved when two prefixed attributes share a local name and cannot be compared";
         package_loss: "independent";
@@ -2376,7 +2389,7 @@ fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) ->
     observation_contract! {
         rules: "-";
         collections: "type.HashMap*2,type.HashSet*1";
-        scope: "expanded-name duplicate attribute check for one element in a skipped MCE subtree";
+        scope: "expanded-name duplicate attribute check for one element in a skipped MCE subtree (per-tag slice-keyed seen_bound/seen_obscured_locals grow from default capacity; rehashes re-hash current-tag local slices up to Theta(L log n) bytes per skipped tag and read no inherited URI or rule local)";
         loss: "malformed or duplicate XML attribute, or namespace declaration that failed normalization";
         fallback: "return read error and abort streaming; report Unresolved when a failed namespace binding prevents an expanded-name comparison";
         package_loss: "independent";

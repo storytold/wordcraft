@@ -775,7 +775,7 @@ impl SlotBucket {
         observation_contract! {
             rules: "-";
             collections: "type.Vec*1";
-            scope: "collision bucket in scoped binding-time canonical URI/prefix table bounded by element depth and per-element declaration cap (up to 131,072 live bindings at default depth 512 and 256 declarations/element)";
+            scope: "collision bucket in scoped binding-time canonical URI/prefix table bounded by element depth and per-element declaration cap (up to 131,328 = (depth + 1) * 256 live bindings at default depth 512 and 256 declarations/element, since the reader pushes before the depth check and an Empty can sit below 512 opens)";
             loss: "reader failure, namespace binding error, or declaration/depth limit";
             fallback: "chain colliding slot indices and verify full byte equality on lookup";
             package_loss: "independent";
@@ -842,8 +842,9 @@ struct ScopedPrefixPush {
 /// maps key solely on fixed-size `u64` hashes, so map growth, rebuild-after-deletion, and
 /// scope-pop eviction never re-hash or read stored URI or prefix bytes; stored bytes are
 /// compared only on length-matched candidate bucket hits (aliases and genuine hash collisions).
-/// Prefix and URI collision chains are bounded by live bindings (`depth * max_declarations_per_element`,
-/// up to 131,072 entries at default depth 512 and 256 declarations/element). Element, attribute,
+/// Prefix and URI collision chains are bounded by live bindings (`(depth + 1) * max_declarations_per_element`,
+/// up to 131,328 entries at default depth 512 and 256 declarations/element because the reader
+/// pushes before the depth check and an `Event::Empty` can sit below 512 opens). Element, attribute,
 /// and prefix resolution returns a copyable [`UriHandle`] carrying the canonical `u64` ID and
 /// immutable policy bits without touching stored URI bytes.
 #[cfg(test)]
@@ -904,7 +905,7 @@ impl AttributeNamespaceTable {
         observation_contract! {
             rules: "-";
             collections: "type.HashMap*2,type.Vec*6";
-            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap (prefix/URI chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap (prefix/URI chains capped by live bindings, up to 131,328 = (depth + 1) * 256 entries at default depth 512 and 256 declarations/element)";
             loss: "reader failure, namespace binding error, URI ID exhaustion, or declaration/depth limit";
             fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
             package_loss: "independent";
@@ -956,7 +957,7 @@ impl AttributeNamespaceTable {
         observation_contract! {
             rules: "-";
             collections: "field.uri_buckets*1,field.uri_slots*1";
-            scope: "one exact normalized URI probe against reserved descriptors and live dynamic URI slots (chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            scope: "one exact normalized URI probe against reserved descriptors and live dynamic URI slots (chains capped by live bindings, up to 131,328 = (depth + 1) * 256 entries at default depth 512 and 256 declarations/element)";
             loss: "URI not currently bound in active scope";
             fallback: "return Miss with computed keyed hash so binding acquisition allocates a slot or read-only literal probe falls back to static policy";
             package_loss: "independent";
@@ -991,7 +992,7 @@ impl AttributeNamespaceTable {
         observation_contract! {
             rules: "-";
             collections: "field.free_uri_slots*1,field.uri_buckets*1,field.uri_slots*4";
-            scope: "binding-time canonical URI acquisition bounded by live declarations (chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            scope: "binding-time canonical URI acquisition bounded by live declarations (chains capped by live bindings, up to 131,328 = (depth + 1) * 256 entries at default depth 512 and 256 declarations/element)";
             loss: "reader failure, namespace binding error, URI ID exhaustion, or declaration/depth limit";
             fallback: "return permanent reserved handle with no slot on reserved hit, increment refcount on live dynamic hit, or error before insertion on u64 ID exhaustion";
             package_loss: "independent";
@@ -1084,7 +1085,7 @@ impl AttributeNamespaceTable {
         observation_contract! {
             rules: "-";
             collections: "field.bindings*1,field.free_prefix_slots*1,field.prefix_buckets*2,field.prefix_slots*5,field.scope_pushes*1,type.Vec*1";
-            scope: "scoped named prefix binding bounded by element depth and per-element declaration cap (prefix chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            scope: "scoped named prefix binding bounded by element depth and per-element declaration cap (prefix chains capped by live bindings, up to 131,328 = (depth + 1) * 256 entries at default depth 512 and 256 declarations/element)";
             loss: "reader failure, namespace binding error, URI ID exhaustion, or declaration/depth limit";
             fallback: "return read error or mark failed named prefix as obscured until its scope pops";
             package_loss: "independent";
@@ -1185,7 +1186,7 @@ impl AttributeNamespaceTable {
         observation_contract! {
             rules: "-";
             collections: "field.bindings*1,field.prefix_buckets*1,field.prefix_slots*1";
-            scope: "one prefix lookup against the active canonical URI and failed-normalization bindings (chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            scope: "one prefix lookup against the active canonical URI and failed-normalization bindings (chains capped by live bindings, up to 131,328 = (depth + 1) * 256 entries at default depth 512 and 256 declarations/element)";
             loss: "a namespace declaration that failed normalization";
             fallback: "report the prefix's namespace as Obscured rather than Undeclared";
             package_loss: "independent";
@@ -1278,9 +1279,9 @@ impl AttributeNamespaceTable {
         observation_contract! {
             rules: "-";
             collections: "field.bindings*1,field.default_bindings*1,field.free_prefix_slots*1,field.free_uri_slots*1,field.prefix_buckets*2,field.prefix_slots*2,field.scope_pushes*1,field.uri_buckets*2,field.uri_slots*2";
-            scope: "exhaustive test retention accounting across every owning field of AttributeNamespaceTable";
+            scope: "test retention accounting across owning fields of AttributeNamespaceTable (excludes quick-xml resolver and allocator rounding)";
             loss: "none";
-            fallback: "report exact live payload lengths and container capacities separately";
+            fallback: "report exact live payload lengths and approximate container metadata capacities separately";
             package_loss: "independent";
         }
 
