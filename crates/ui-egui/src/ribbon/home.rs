@@ -189,6 +189,20 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
 
 /// The Format Painter button. A click arms it for one use (outlined); a double-click keeps
 /// it on across several uses (selected look), like Word. Esc or another click turns it off.
+/// The line spacing multiple every selected paragraph shares (the caret's paragraph when nothing is
+/// selected): `None` when they differ, or when the spacing is a height in points (At least, Exactly).
+fn shared_line_multiple(s: &wordcraft_engine::Session) -> Option<f32> {
+    use wordcraft_doc::props::LineSpacing;
+    let story = s.sel.focus.story;
+    let of = |p: &wordcraft_doc::Paragraph| s.doc.styles.resolve_para(&p.props).line_spacing;
+    let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| s.doc.para(story, &path)).map(of);
+    let first = each.next().or_else(|| s.doc.para_at(&s.sel.focus).map(of))?;
+    match first {
+        LineSpacing::Multiple(m) if each.all(|other| other == first) => Some(m),
+        _ => None,
+    }
+}
+
 fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     let sticky = matches!(app.session.painter, Some((_, _, true)));
     let armed = app.session.painter.is_some();
@@ -554,8 +568,15 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .icon(IconId::new("lineSpacing"))
                         .tooltip(tl!("Line and Paragraph Spacing").to_string());
                     menu_button(ui, face, tl!("Line and Paragraph Spacing").to_string(), Some("para.lineSpacing"), |ui, _| {
+                        // Read when the menu is open, not on every ribbon pass: it visits each selected paragraph.
+                        let current = shared_line_multiple(&app.session);
                         for v in [1.0, 1.15, 1.5, 2.0, 2.5, 3.0] {
-                            MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v}))).label(format!("{v}")).show(ui);
+                            // Half the last digit a preset shows: 1.16 is not 1.15.
+                            let on = current.is_some_and(|c| (f64::from(c) - v).abs() < 0.005);
+                            MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v})))
+                                .label(format!("{v}"))
+                                .check(on)
+                                .show(ui);
                         }
                         Divider::horizontal().show(ui);
                         for (label, id) in [

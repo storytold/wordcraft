@@ -2988,3 +2988,92 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+/// Open Home › Line and Paragraph Spacing, read its preset rows as (label, checked state) and close it again.
+fn line_spacing_rows(h: &mut Harness) -> Vec<(String, Option<egui::accesskit::Toggled>)> {
+    use egui::accesskit::Role;
+    click_button(h, "Line and Paragraph Spacing");
+    let rows: Vec<_> = h
+        .query_all(By::new().predicate(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemRadio | Role::MenuItemCheckBox)))
+        .filter_map(|n| Some((n.accesskit_node().label()?.trim_start_matches('✓').trim().to_owned(), n.accesskit_node().toggled())))
+        .filter(|(label, _)| label.parse::<f32>().is_ok())
+        .collect();
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(h, 3);
+    assert!(rows.len() > 1, "the menu lists its presets: {rows:?}");
+    rows
+}
+
+/// The presets the menu marks as current, by label.
+fn marked_line_spacing(h: &mut Harness) -> Vec<String> {
+    line_spacing_rows(h).into_iter().filter(|(_, on)| *on == Some(egui::accesskit::Toggled::True)).map(|(label, _)| label).collect()
+}
+
+/// A menu that marks no preset still reports each one as a check row that is off, so "none is current"
+/// is told to assistive technology rather than left out.
+fn assert_no_line_spacing_marked(h: &mut Harness, why: &str) {
+    let rows = line_spacing_rows(h);
+    assert!(rows.iter().all(|(_, on)| *on == Some(egui::accesskit::Toggled::False)), "{why}: {rows:?}");
+}
+
+/// #9995: Home › Line and Paragraph Spacing marks the paragraph's current spacing when it is opened
+/// again after a preset is chosen from it.
+#[test]
+fn line_spacing_menu_marks_the_preset_just_chosen() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One\nTwo")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    click_button(&mut h, "Line and Paragraph Spacing");
+    click_row(&mut h, "2.5");
+    assert_eq!(marked_line_spacing(&mut h), ["2.5"]);
+    click_button(&mut h, "Line and Paragraph Spacing");
+    click_row(&mut h, "1.15");
+    assert_eq!(marked_line_spacing(&mut h), ["1.15"], "the mark moves with the next choice");
+}
+
+/// #9995: the mark is the caret paragraph's spacing, so it changes as the caret moves between paragraphs.
+#[test]
+fn line_spacing_menu_follows_the_caret_paragraph() {
+    use wordcraft_doc::Pos;
+    use wordcraft_engine::Selection;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One\nTwo")), crate::Services::default());
+    app.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    app.run("para.lineSpacing", json!({"value": 1.5})).unwrap();
+    app.session.set_selection(Selection::caret(Pos::body(1, 0)));
+    app.run("para.lineSpacing", json!({"value": 2.5})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    assert_eq!(marked_line_spacing(&mut h), ["2.5"]);
+    h.state_mut().session.set_selection(Selection::caret(Pos::body(0, 0)));
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(marked_line_spacing(&mut h), ["1.5"]);
+}
+
+/// #9995: a spacing that is no preset marks none, not the nearest one: 1.16 is not 1.15. Neither is a
+/// spacing given as a height in points.
+#[test]
+fn line_spacing_menu_marks_no_preset_for_a_custom_spacing() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.run("para.lineSpacing", json!({"value": 1.16})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    assert_no_line_spacing_marked(&mut h, "1.16 is a custom multiple");
+    h.state_mut().run("para.lineSpacing", json!({"exactly": 1.5})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_no_line_spacing_marked(&mut h, "exactly 1.5 pt is not 1.5 lines");
+}
+
+/// #9995: a selection over paragraphs with different spacings marks none; once they share one, it is marked.
+#[test]
+fn line_spacing_menu_marks_nothing_for_mixed_paragraphs() {
+    use wordcraft_doc::Pos;
+    use wordcraft_engine::Selection;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One\nTwo")), crate::Services::default());
+    app.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    app.run("para.lineSpacing", json!({"value": 1.5})).unwrap();
+    app.session.set_selection(Selection::caret(Pos::body(1, 0)));
+    app.run("para.lineSpacing", json!({"value": 2.5})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    assert_no_line_spacing_marked(&mut h, "the selected paragraphs differ");
+    h.state_mut().run("para.lineSpacing", json!({"value": 2.5})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(marked_line_spacing(&mut h), ["2.5"], "both paragraphs now share it");
+}
