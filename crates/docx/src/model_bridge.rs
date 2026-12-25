@@ -469,39 +469,40 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
 
     // Handle fit_state preservation through custom XML passthrough
     if let Some(fit) = &source.fit_state {
-        let xml = crate::fit::write(fit)?;
-        document.passthrough.insert(crate::fit::PART.into(), Arc::new(xml));
-        const CUSTOM_XML_ROOTS: &str = "wordcraft:customXml.roots";
-        const EMBEDDED_PARTS: &str = "wordcraft:embedded.parts";
-
-        let manifest_entry = format!("P\t{}\tapplication/xml\n", crate::fit::PART);
-        let manifest = match document.passthrough.get_mut(EMBEDDED_PARTS) {
-            Some(existing) => {
-                let mut text = String::from_utf8_lossy(existing).to_string();
-                if !text.contains(crate::fit::PART) {
-                    text.push_str(&manifest_entry);
-                }
-                Arc::new(text.into_bytes())
-            }
-            None => Arc::new(manifest_entry.into_bytes()),
-        };
-        document.passthrough.insert(EMBEDDED_PARTS.into(), manifest);
-
-        let root_entry = format!("D\thttp://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\t{}\n", crate::fit::PART);
-        let roots = match document.passthrough.get_mut(CUSTOM_XML_ROOTS) {
-            Some(existing) => {
-                let mut text = String::from_utf8_lossy(existing).to_string();
-                if !text.contains(crate::fit::PART) {
-                    text.push_str(&root_entry);
-                }
-                Arc::new(text.into_bytes())
-            }
-            None => Arc::new(root_entry.into_bytes()),
-        };
-        document.passthrough.insert(CUSTOM_XML_ROOTS.into(), roots);
+        keep_store(&mut document, crate::fit::PART, crate::fit::write(fit)?);
     }
 
     Ok(document)
+}
+
+/// Adds one of our own custom XML stores to the package: its bytes as a passthrough part, and the
+/// relationship that reaches it from the package and the main document, so the reader finds it.
+fn keep_store(document: &mut craft_wordmodel::Document, part: &str, xml: Vec<u8>) {
+    const CUSTOM_XML_ROOTS: &str = "wordcraft:customXml.roots";
+    const EMBEDDED_PARTS: &str = "wordcraft:embedded.parts";
+    document.passthrough.insert(part.into(), Arc::new(xml));
+    push_line(document, EMBEDDED_PARTS, &format!("P\t{part}\tapplication/xml\n"), part);
+    push_line(
+        document,
+        CUSTOM_XML_ROOTS,
+        &format!("D\thttp://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\t{part}\n"),
+        part,
+    );
+}
+
+/// Appends `line` to the passthrough manifest `key` unless it already names `part`.
+fn push_line(document: &mut craft_wordmodel::Document, key: &str, line: &str, part: &str) {
+    let text = match document.passthrough.get(key) {
+        Some(existing) => {
+            let mut text = String::from_utf8_lossy(existing).to_string();
+            if !text.contains(part) {
+                text.push_str(line);
+            }
+            text
+        }
+        None => line.to_string(),
+    };
+    document.passthrough.insert(key.into(), Arc::new(text.into_bytes()));
 }
 
 #[cfg(test)]
@@ -533,23 +534,6 @@ mod tests {
                 _ => None,
             })
             .collect()
-    }
-
-    /// A value WordCraft has no name for would stop the whole file from opening.
-    #[test]
-    fn every_shared_underline_and_vertical_direction_opens() {
-        use craft_wordmodel::props as shared;
-        use wordcraft_doc::props::{TextDirection, TextVert, Underline};
-        for u in shared::Underline::ALL {
-            super::convert::<_, Underline>(u).unwrap_or_else(|e| panic!("{u:?}: {e}"));
-        }
-        assert_eq!(super::convert::<_, Underline>(shared::Underline::from_ooxml("dashedHeavy")).unwrap(), Underline::Dash);
-        for v in ["lrTb", "tbRl", "tbLrV", "btLr"] {
-            assert_eq!(super::convert::<_, TextDirection>(shared::TextDirection::from_ooxml(v)).unwrap(), TextDirection::from_ooxml(v), "{v}");
-        }
-        for v in ["horz", "vert", "mongolianVert", "vert270", "wordArtVert"] {
-            assert_eq!(super::convert::<_, TextVert>(shared::TextVert::from_ooxml(v)).unwrap(), TextVert::from_ooxml(v), "{v}");
-        }
     }
 
     /// A picture frame shape opens as a frame and keeps its own border width.

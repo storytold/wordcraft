@@ -102,6 +102,80 @@ fn finishing_a_merge_to_a_file_is_not_an_edit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A scratch directory made for one test: its name is new (process id, clock and a
+/// counter), it is created exclusively so a leftover directory is never reused, and it is
+/// removed when the guard drops, also when an assertion panics.
+#[cfg(not(target_arch = "wasm32"))]
+struct ScratchDir(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wordcraft-{label}-{}-{nanos}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn join(&self, file: &str) -> std::path::PathBuf {
+        self.0.join(file)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// #11786: every way of writing a protected document to a .docx keeps its password.
+/// `file.saveTemplate` is left out: PR #10120 fixes it separately.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn every_writer_keeps_the_password() {
+    let dir = ScratchDir::new("password-writers");
+    let mut s = Session::new(Document::from_text("Secret"));
+    s.run("mailings.recipients", &json!({"rows": [{"Name": "Ada"}]})).unwrap();
+    s.run("file.encrypt", &json!({"password": "fixture-pw"})).unwrap();
+    for (command, file, copy) in [
+        ("file.save", "save.docx", false),
+        ("file.saveAs", "save-as.docx", false),
+        ("file.save", "copy.docx", true),
+        ("mailings.finish", "merge.docx", false),
+    ] {
+        let path = dir.join(file);
+        s.run(command, &json!({"path": path.to_string_lossy(), "copy": copy})).unwrap();
+        assert!(wordcraft_docx::is_encrypted(&std::fs::read(&path).unwrap()), "{file} is in the clear");
+        let (doc, _) = crate::io::open_path_with(&path, Some("fixture-pw")).unwrap();
+        assert_eq!(doc.plain_text(StoryRef::Body), "Secret", "{file}");
+    }
+}
+
+/// #11786: a merge of a protected document to a format that can't be encrypted is refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finishing_a_protected_merge_to_an_unencryptable_format_is_refused() {
+    let dir = ScratchDir::new("merge-refused");
+    let mut s = Session::new(Document::from_text("Secret"));
+    s.run("mailings.recipients", &json!({"rows": [{"Name": "Ada"}]})).unwrap();
+    s.run("file.encrypt", &json!({"password": "fixture-pw"})).unwrap();
+    for file in ["merge.rtf", "merge.txt"] {
+        let path = dir.join(file);
+        let r = s.run("mailings.finish", &json!({"path": path.to_string_lossy()}));
+        assert!(matches!(r, Err(CmdError::Params(_))), "{file}: {r:?}");
+        assert!(!path.exists(), "{file} was written");
+    }
+    // Without a password, a text file is still a fine place for the merge.
+    s.password = None;
+    let path = dir.join("plain.txt");
+    s.run("mailings.finish", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(path.exists());
+}
+
 #[test]
 fn csv_delimiter_reads_complete_header_record() {
     for sep in [',', ';', '\t'] {
@@ -242,6 +316,65 @@ fn merge_fields_apply_their_capitalization_switch() {
 }
 
 #[test]
+fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "Cost,Precise,Label,Empty,O'Néil\n12.346,12.3467,Item-7,,Mixed\n"})).unwrap();
+    for instr in [
+        "MERGEFIELD Cost",
+        r#"MERGEFIELD Cost \# "0.00""#,
+        r"MERGEFIELD Precise \#.###",
+        r#"MERGEFIELD Cost \# "0.00 'net'" \* Upper"#,
+        r"MERGEFIELD Cost \#0.00\*Upper",
+        r"MERGEFIELD Cost \*Upper\#0.00",
+        r"MERGEFIELD Cost \* MERGEFORMAT\#0.00",
+        r"MERGEFIELD Cost \# 0.00'net'\*Upper",
+        r"MERGEFIELD Cost \#0.00'net'\*Upper\*Lower",
+        r"MERGEFIELD Cost \#0.00'\*tag'\*Upper",
+        r"MERGEFIELD Cost \#0.00\\*tag\*Upper",
+        r#"MERGEFIELD Cost \#"0.00'\\*Upper'""#,
+        r"MERGEFIELD Cost \#0.00net\\*Upper",
+        r"MERGEFIELD Cost \#0.00net\\*Upper \* Lower",
+        r"MERGEFIELD Cost \#0.00net\\\*Upper",
+        r"MERGEFIELD Cost \#0.00'net\*Upper\*tag'",
+        r"MERGEFIELD Cost \# 0.00'Net\*Upper\*Tag'\*Lower",
+        r"MERGEFIELD Cost \* Lower \#0.00'Net\*Upper\*Tag'",
+        r"MERGEFIELD Cost \#0.00'Net\*Lower\*Tag' \*Upper",
+        r"MERGEFIELD Label \#0.00'net\*Upper\*tag'",
+        r"MERGEFIELD O'Néil \* Upper \#0.00'Net\*Lower\*Tag'",
+        r"MERGEFIELD Cost \# \* MERGEFORMAT",
+        r#"MERGEFIELD Cost \* "literal \# 0.00""#,
+        r#"MERGEFIELD Label \# "0.00""#,
+        r#"MERGEFIELD Empty \# "0.00""#,
+    ] {
+        s.run("insert.field", &json!({"instr": instr, "result": "stale"})).unwrap();
+        s.run("text.insert", &json!({"text": "|"})).unwrap();
+    }
+    let expected = concat!(
+        r"12.346|12.35|12.347|12.35 NET|12.35|12.35|12.35|12.35NET|12.35net|12.35\*TAG|12.35\\*TAG|12.35\*Upper|",
+        r"12.35net\\*Upper|12.35net\\*upper|12.35NET\\|",
+        r"12.35net\*Upper\*tag|12.35net\*upper\*tag|12.35net\*upper\*tag|12.35NET\*LOWER\*TAG|Item-7|MIXED|",
+        r"12.346|12.346|Item-7||",
+    );
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+}
+
+/// A picture reads an amount written with grouping or a currency sign; a `%` value stays as it is.
+#[test]
+fn numeric_pictures_read_formatted_amounts() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": [{"Grouped": "1,234.5", "Currency": "$1234.5", "Percent": "12%"}]})).unwrap();
+    for instr in [r#"MERGEFIELD Grouped \# "$#,##0.00""#, r#"MERGEFIELD Currency \# "0.00""#, r#"MERGEFIELD Percent \# "0.00""#] {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+        s.run("text.insert", &json!({"text": "|"})).unwrap();
+    }
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "$1,234.50|1234.50|12%|");
+}
+
+#[test]
 fn merge_fields_match_spaces_and_underscores_in_recipient_headers() {
     let mut s = Session::new(Document::new());
     s.run("mailings.recipients", &json!({"csv": "First Name,last_name\nAda,Lovelace"})).unwrap();
@@ -285,6 +418,21 @@ fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
         s.run("mailings.finish", &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(StoryRef::Body), "");
     }
+}
+
+/// A rule compares what the tested field's numeric picture shows, still as a number when the
+/// picture adds a currency sign and grouping.
+#[test]
+fn rule_conditions_apply_the_tested_fields_numeric_picture() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": "12.346", "Total": "1234.5"}]})).unwrap();
+    for instr in
+        [r#"IF { MERGEFIELD Cost \# "0.00" } = "12.35" "rounded" "raw""#, r#"IF { MERGEFIELD Total \# "$#,##0.00" } > "999" " more" " less""#]
+    {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+    }
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "rounded more");
 }
 
 #[test]
@@ -478,6 +626,24 @@ fn skipif_drops_matching_records() {
     assert_eq!(merged_text(None, rows), "Alpha\nBeta");
     let all = json!([{"Name": "Alpha", "Skip": "yes"}, {"Name": "Beta", "Skip": "yes"}]);
     assert_eq!(merged_text(skip("yes"), all), "");
+}
+
+/// #10877: a SKIPIF or NEXTIF with no merge field (its nested field flattened to the cached
+/// result, `SKIPIF 21 = 21`) never fires; the intact rule still skips only the matching record.
+#[test]
+fn skipif_and_nextif_without_a_merge_field_do_not_fire() {
+    let merge = |instr: &str| {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"rows": [{"Name": "Alpha", "Age": "21"}, {"Name": "Beta", "Age": "30"}]})).unwrap();
+        s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+        s.run("insert.field", &json!({"instr": instr})).unwrap();
+        s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+        s.run("mailings.finish", &json!({})).unwrap();
+        s.doc.plain_text(StoryRef::Body)
+    };
+    assert_eq!(merge("SKIPIF 21 = 21"), "Alpha\nBeta");
+    assert_eq!(merge("NEXTIF 21 = 21"), "Alpha\nBeta");
+    assert_eq!(merge("SKIPIF { MERGEFIELD Age } = 21"), "Beta");
 }
 
 /// #428: NEXT moves the following merge fields to the next recipient, and the next merged

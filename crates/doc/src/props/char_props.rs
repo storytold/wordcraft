@@ -12,7 +12,7 @@ pub enum Underline {
     Double,
     Thick,
     Dotted,
-    /// The shared model's heavy dashes (`dashedHeavy`) are drawn this way too.
+    /// `dashHeavy` is the name the shared model uses for a heavy dashed underline; it is drawn as a plain dash.
     #[serde(alias = "dashHeavy")]
     Dash,
     DotDash,

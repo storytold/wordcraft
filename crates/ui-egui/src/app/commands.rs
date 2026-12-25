@@ -58,6 +58,22 @@ impl WordApp {
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             crate::dialogs_smart_art::close_typing_run(self);
         }
+        // A refused Word conversion must also leave a pending edit in the comment pane untouched.
+        if matches!(id, "file.save" | "file.saveAs") && self.session.doc.has_radio_controls() {
+            let target = params.get("path").and_then(Value::as_str).map(str::to_owned).or_else(|| {
+                if self.browser_saves() {
+                    Some(self.web_save_name(id))
+                } else {
+                    self.session.path.as_ref().filter(|_| id == "file.save").map(|path| path.to_string_lossy().into_owned())
+                }
+            });
+            if let Some(target) = target
+                && let Err(error) = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &target, &params)
+            {
+                self.status(error.clone());
+                return Err(error);
+            }
+        }
         // Comment text still being typed is written first, so a save or export has it and a
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
@@ -292,6 +308,7 @@ impl WordApp {
             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
+            let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -395,8 +412,13 @@ impl WordApp {
                 after_failed: false,
                 written_rev: None,
                 undo_stamp,
+                embedded_file: false,
             });
-            return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
+            let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
+            if let Some(warning) = radio_warning {
+                result["warning"] = json!(warning);
+            }
+            return Ok(result);
         }
         let document = self.session.document_id();
         let body_epoch = self.session.ime_body_epoch();
@@ -460,6 +482,7 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
+            self.refresh_user_fonts(id, v);
         }
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
@@ -475,6 +498,19 @@ impl WordApp {
             "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
             "edit.redo" => self.session.stroke_redo_keeps_selection(),
             _ => false,
+        }
+    }
+
+    pub(crate) fn refresh_user_fonts(&self, id: &str, result: &Value) {
+        let Some(refresh) = &self.services.refresh_user_fonts else { return };
+        let has_file = |font: &Value| font["path"].is_string();
+        let changed = match id {
+            "font.add" => has_file(result),
+            "font.remove" => result["removed"].as_array().is_some_and(|fonts| fonts.iter().any(has_file)),
+            _ => false,
+        };
+        if changed {
+            refresh();
         }
     }
 
@@ -583,9 +619,10 @@ impl WordApp {
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
         // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
-        // the view follows it. Saving, exporting, printing, the document's properties and File ›
-        // Options move neither the caret nor the text, so the view stays where the user is
-        // reading (#3864); AutoSave runs its save on the session and never gets here.
+        // the view follows it. Saving, exporting, printing, the document's properties, File ›
+        // Options and saving an embedded object's file (#8823) move neither the caret nor the
+        // text, so the view stays where the user is reading (#3864); AutoSave runs its save on
+        // the session and never gets here.
         let file_keeps_view = matches!(
             id,
             "file.save"
@@ -606,6 +643,7 @@ impl WordApp {
                 | "file.encrypt"
                 | "file.share"
                 | "file.options"
+                | "object.saveEmbedded"
         );
         if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
             || id == "select.all"
@@ -626,10 +664,12 @@ impl WordApp {
             self.handle_request(&req);
         }
         self.user_origin = origin;
-        // The open document goes to the front of the recent list after every command. The recent
+        // A browser document has a display name but no path we can open again (#7338).
+        // On desktop the open document goes to the front of the list after every command. The recent
         // commands (`ui.recentRemove`, `ui.recentClear`) return from `ui_command` before this
         // runs, so taking a document off the list is never undone by the re-add (#2716).
-        if let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
+        if !self.browser_saves()
+            && let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
             && self.ui.recent.first() != Some(&p)
         {
             self.ui.recent.retain(|r| *r != p);
@@ -684,12 +724,15 @@ impl WordApp {
                 }
                 "exportPdf" => self.export_dialog("pdf"),
                 "exportPng" => self.export_dialog("png"),
+                "saveEmbedded" => self.save_embedded_dialog(req.get("part").and_then(Value::as_str)),
                 "insertPicture" => self.pick_picture(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
                 "print" => {
+                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;
                     self.ui.backstage_page = "print".into();
+                    self.enter_print_draft(was_shown, &was_page);
                 }
                 "options" => {
                     self.ui.backstage = true;
@@ -744,6 +787,65 @@ impl WordApp {
         log::warn!("dropped a request for document {document}, which no window shows: {req}");
     }
 
+    /// `ui.highlighter {"color"?, "value"?}` (#6461).
+    fn highlighter_command(&mut self, p: &Value) -> Result<Value, String> {
+        let value = match p.get("value") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or("`value` must be a boolean")?),
+        };
+        // `value: false` needs no colour, so an unknown one doesn't keep the mode on.
+        if value == Some(false) {
+            self.canvas.highlighter = None;
+            return Ok(json!({"active": false}));
+        }
+        let name = match p.get("color") {
+            None => self.canvas.last_highlight.clone(),
+            Some(v) => v.as_str().ok_or("`color` must be a string")?.to_string(),
+        };
+        let h = colors::highlight_named(&name).ok_or_else(|| format!("unknown highlight colour `{name}`"))?;
+        if value.is_none() && self.canvas.highlighter.is_some() {
+            self.canvas.highlighter = None;
+        } else if !command_enabled(self, "format.highlight") {
+            // Highlighting is refused here (a protected document, say): the mode would only draw
+            // a pen that highlights nothing.
+            return Err("Text Highlight Color is not available here".into());
+        } else if value.is_none() && !self.session.sel.is_collapsed() {
+            self.run("format.highlight", json!({"color": h.ooxml()}))?;
+        } else {
+            self.canvas.highlighter = Some(h.ooxml().to_string());
+        }
+        Ok(json!({"active": self.canvas.highlighter.is_some()}))
+    }
+
+    /// `ui.recoveryReclaim`: no `answer` opens the reclaim confirmation; `answer`
+    /// (`reclaim` or `cancel`) answers it.
+    fn recovery_reclaim_command(&mut self, answer: Option<&str>) -> Result<Value, String> {
+        let Some(answer) = answer else {
+            let count = self.session.recovery_retained_backup_count();
+            dialogs::prompts::open_reclaim_backups(self, count as u64);
+            return Ok(json!({"pending": "reclaimBackups"}));
+        };
+        let Some(id) = dialogs::prompts::pending_reclaim_backups(self) else {
+            return Err("no backup reclaim is pending".into());
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            return Err("no window to answer in".into());
+        };
+        match answer {
+            "cancel" => {
+                self.dialog_host.cancel_by_id(&ctx, id);
+            }
+            "reclaim" => {
+                if let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) {
+                    prompt.inner_mut().set_choice(craft::ui::dialog::PromptChoice::Proceed);
+                }
+                self.dialog_host.confirm_by_id(&ctx, id);
+            }
+            _ => return Err("`answer` must be reclaim or cancel".into()),
+        }
+        Ok(json!({"answered": answer}))
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -752,10 +854,16 @@ impl WordApp {
                 crate::updates_ui::check(self);
                 Value::Null
             }
+            // The ribbon's Text Highlight Color button (#6461): with text selected it highlights
+            // it; with a caret it turns highlighter mode on, and a second click (or Esc) turns it
+            // off, as in Word. `value` turns the mode on or off whatever is selected.
+            "ui.highlighter" => return Some(self.highlighter_command(p)),
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
+                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;
+                    self.enter_print_draft(was_shown, &was_page);
                 } else {
                     self.ui.tab = tab;
                     self.ui.backstage = false;
@@ -767,10 +875,14 @@ impl WordApp {
                 if pg == Some("close") && p.get("value").and_then(Value::as_bool) != Some(false) {
                     return Some(self.close_document(p));
                 }
+                let was_shown = self.ui.backstage;
+                let was_page = self.ui.backstage_page.clone();
                 self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
                 if let Some(pg) = pg.filter(|p| *p != "close") {
                     crate::backstage::go_to_page(self, pg);
                 }
+                // Entering Print (opening the Backstage on it, or moving to it) starts a new print draft.
+                self.enter_print_draft(was_shown, &was_page);
                 if let Some(pane) = s("pane") {
                     self.ui.options_pane = pane.into();
                 }
@@ -949,6 +1061,67 @@ impl WordApp {
                 let lang = i18n::Lang::from_pref(&self.ui.language);
                 json!({"language": self.ui.language, "effective": lang.code(), "available": i18n::Lang::all().map(|l| json!({"code": l.code(), "name": l.name()})).collect::<Vec<_>>()})
             }
+            // #8823: what a double-click on an embedded object asks. No `answer` opens the question
+            // for the selected object; `answer` (`openWith`, `saveAs` or `cancel`) answers it.
+            "ui.embeddedFile" => {
+                let Some(answer) = s("answer") else {
+                    return Some(match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                        Ok(file) => {
+                            let name = file.name.clone();
+                            let open_with = crate::open_with::open_with_refusal(&file).is_none();
+                            dialogs::prompts::open_embedded_file(self, file);
+                            Ok(json!({"pending": "embeddedFile", "name": name, "openWith": open_with}))
+                        }
+                        Err(why) => Err(why.into()),
+                    });
+                };
+                let choice = match answer {
+                    "openWith" => craft::ui::dialog::PromptChoice::Proceed,
+                    "saveAs" => craft::ui::dialog::PromptChoice::Alternate,
+                    "cancel" => craft::ui::dialog::PromptChoice::Cancel,
+                    _ => return Some(Err("`answer` must be openWith, saveAs or cancel".into())),
+                };
+                let Some(id) = dialogs::prompts::pending_embedded_file(self) else {
+                    return Some(Err("no embedded file question is open".into()));
+                };
+                let Some(ctx) = self.ctx.clone() else {
+                    return Some(Err("no window to answer in".into()));
+                };
+                if choice == craft::ui::dialog::PromptChoice::Cancel {
+                    self.dialog_host.cancel_by_id(&ctx, id);
+                } else {
+                    let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) else {
+                        return Some(Err("no embedded file question is open".into()));
+                    };
+                    let prompt = prompt.inner_mut();
+                    // Open With is refused here, in this request's result, rather than later in the
+                    // status bar: the checks (including an agent's write folders) run while the
+                    // request is still confined to them. The question stays open for saveAs or cancel.
+                    if choice == craft::ui::dialog::PromptChoice::Proceed {
+                        let Some(file) = prompt.tag_as::<wordcraft_engine::cmd::objects::EmbeddedFile>() else {
+                            return Some(Err("no embedded file question is open".into()));
+                        };
+                        if let Some(why) = crate::open_with::open_with_refusal(file) {
+                            return Some(Err(why));
+                        }
+                    }
+                    prompt.set_choice(choice);
+                    self.dialog_host.confirm_by_id(&ctx, id);
+                }
+                json!({"answered": answer})
+            }
+            // #8823: Open With… for the selected embedded object's file, in the system's app chooser.
+            "ui.openEmbeddedWith" => {
+                let file = match wordcraft_engine::cmd::objects::embedded_file(&self.session) {
+                    Ok(file) => file,
+                    Err(why) => return Some(Err(why.into())),
+                };
+                let name = file.name.clone();
+                if let Err(e) = self.open_embedded_with(file) {
+                    return Some(Err(e));
+                }
+                json!({"choosing": true, "name": name})
+            }
             "ui.recoveryDiscard" => {
                 if let Some(answer) = s("answer") {
                     let Some(id) = dialogs::prompts::pending_discard_recovery(self) else {
@@ -982,6 +1155,7 @@ impl WordApp {
                     json!({"pending": "discardRecovery"})
                 }
             }
+            "ui.recoveryReclaim" => return Some(self.recovery_reclaim_command(s("answer"))),
             "ui.saveChanges" => {
                 let answer = match s("answer") {
                     Some("save") => CloseAnswer::Save,
@@ -1029,7 +1203,16 @@ impl WordApp {
             // Native printing submits the selected queue on a worker; the browser owns its dialog.
             "ui.printSettings" => {
                 let discover = self.services.print.as_ref().map(craft::print::spool::Spool::discoverer);
-                return Some(printing::settings(&mut self.printing, p, discover.as_ref()));
+                let result = printing::settings(&mut self.printing, p, discover.as_ref()).map(|mut status| {
+                    self.print.driver_properties.select_queue(printing::printer_name(&self.printing.settings));
+                    printing::update_papers(self, p.get("refresh").and_then(Value::as_bool) == Some(true), None);
+                    if let Some(error) = self.properties_error() {
+                        status["ready"] = json!(false);
+                        status["detail"] = json!(error);
+                    }
+                    status
+                });
+                return Some(result);
             }
             "ui.printPage" => return Some(printing::print_page(self, p)),
             "ui.print" | "ui.printSubmit" => return Some(self.print_to_system(p)),
@@ -1110,9 +1293,16 @@ impl WordApp {
             }
             "ui.recentClear" => {
                 // Clear the whole list, as Word's registry clear does for recent documents (#2716).
-                let removed = self.ui.recent.len();
-                self.ui.recent.clear();
-                let saved = self.flush_prefs();
+                let cleared = std::mem::take(&mut self.ui.recent);
+                let mut removed = cleared.len();
+                let mut saved = self.flush_prefs();
+                // The save takes in what another WordCraft process opened meanwhile; that comes off
+                // too, with one more save. Whatever that one takes in was saved after the clear.
+                if !self.ui.recent.is_empty() {
+                    removed += self.ui.recent.iter().filter(|p| !cleared.contains(p)).count();
+                    self.ui.recent.clear();
+                    saved = self.flush_prefs();
+                }
                 if !matches!(saved, Some(Err(_))) {
                     self.status(i18n::fmt(tl!("Removed {count} documents from the recent list"), &[("count", &removed.to_string())]));
                 }

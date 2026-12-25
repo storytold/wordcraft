@@ -31,6 +31,7 @@ struct ElsewhereContext {
     before_doc: Option<RunSnapshot>,
     blocks_before: Option<std::collections::BTreeMap<String, Fragment>>,
     default_language_before: Option<String>,
+    detect_language_before: bool,
     pending_application_change_before: bool,
     /// The tracked move the command would have dropped, put back when it fails.
     move_before: Option<crate::cmd::moves::PendingMove>,
@@ -150,6 +151,11 @@ impl Session {
         let blocks_before = guard.then(|| self.building_blocks.clone());
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
+        // What Repeat and the macro being recorded held before this command noted itself: a
+        // command that fails and is rolled back leaves no trace in either.
+        // Only a mutating command is ever put back (`forget_note`), so the Repeat record, which
+        // holds the last command's whole parameters, is copied for those alone.
+        let noted_before = (self.last_command.as_ref().filter(|_| spec.mutates).cloned(), self.recording.as_ref().map(|(_, steps)| steps.len()));
         self.note_for_macro_and_repeat(id, spec.mutates, params);
         // Capture the math state and caret before `leave_math_for_command` runs, so a failed
         // command that leaves an equation puts both (and `math_left`) back as they were.
@@ -239,9 +245,11 @@ impl Session {
         let sel_before = self.sel.clone();
         let edit_after_before = self.edit_after.take();
         let results_selection_before = spec.mutates.then(|| self.find.results_selection.clone()).flatten();
-        // A rejected command must not persist a new proofing default, including a rejection
-        // by the protected-region check after its handler has succeeded. Undo stays document-only.
+        // A rejected command must not persist a new proofing default or auto-detect preference,
+        // including a rejection by the protected-region check after its handler has succeeded.
+        // Undo stays document-only.
         let default_language_before = self.prefs.default_language.clone();
+        let detect_language_before = self.prefs.detect_language;
         // Set As Default queues its template change; the outermost command writes the queue below,
         // only if it succeeds. A nested command that succeeds hands its queue up to the command
         // that ran it, so a macro failing after a Set As Default leaves the template alone.
@@ -251,6 +259,7 @@ impl Session {
         let ime_caret_before = self.current_ime_caret_state();
         let rev_before = self.rev;
         self.run_depth = self.run_depth.saturating_add(1);
+        let _anchor_command = mutates.then(|| self.suspend_text_box_anchor_reuse_for_command());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::cmd::canvas::member_command(self, id, params) {
             Some(r) => r,
             None => crate::cmd::column::dispatch(self, id, mutates, run, params),
@@ -285,8 +294,20 @@ impl Session {
             // No Set As Default switches documents: whatever it queued is dropped.
             self.edit_after = edit_after_before;
             self.pending_template = template_before;
+            if let Err(e) = &result {
+                self.forget_note(spec.mutates, e, noted_before);
+            }
             return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
+                ElsewhereContext {
+                    home,
+                    mark,
+                    before_doc,
+                    blocks_before,
+                    default_language_before,
+                    detect_language_before,
+                    pending_application_change_before,
+                    move_before,
+                },
                 result,
             );
         }
@@ -318,11 +339,13 @@ impl Session {
                 results_selection_before,
             }),
             Err(e) => {
+                self.forget_note(spec.mutates, e, noted_before);
                 self.edit_after = edit_after_before;
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
                 self.prefs.default_language = default_language_before;
+                self.prefs.detect_language = detect_language_before;
                 if let Some(epoch) = ime_epoch_before {
                     self.ime_body_epoch = epoch;
                 }
@@ -377,6 +400,22 @@ impl Session {
             }
         }
         result
+    }
+
+    /// Puts Repeat and the macro being recorded back as they were before a command that was
+    /// refused as not available noted itself (and any command it ran) in them: a refused command
+    /// is neither repeated nor replayed. The macro keeps its steps when it was stopped meanwhile.
+    /// Other failures keep their record, so Repeat can try the command again.
+    fn forget_note(&mut self, mutates: bool, why: &CmdError, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
+        if !mutates || !matches!(why, CmdError::Disabled(_)) {
+            return;
+        }
+        self.last_command = last_command;
+        if let (Some(len), Some((_, recorded))) = (steps, self.recording.as_mut())
+            && recorded.len() >= len
+        {
+            recorded.truncate(len);
+        }
     }
 
     /// Macro recording and Repeat: notes the command for both, with no password.
@@ -620,8 +659,16 @@ impl Session {
     /// as it was (opening a document is no edit to undo there). Failed: the documents the command opened close again and the first document is
     /// active and as it was.
     fn finish_elsewhere(&mut self, context: ElsewhereContext, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
-        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before } =
-            context;
+        let ElsewhereContext {
+            home,
+            mark,
+            before_doc,
+            blocks_before,
+            default_language_before,
+            detect_language_before,
+            pending_application_change_before,
+            move_before,
+        } = context;
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
         match &result {
@@ -638,6 +685,7 @@ impl Session {
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
                 self.prefs.default_language = default_language_before;
+                self.prefs.detect_language = detect_language_before;
                 if self.is_open(home) {
                     let _ = self.switch_to(home);
                     let opened: Vec<u64> = self.order.iter().copied().filter(|d| *d >= mark && *d != home).collect();

@@ -45,6 +45,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
+        // While the mode is on the button stays live, so it can always turn the mode off.
+        None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
         None => (id.starts_with("ui."), None),
     }
 }
@@ -59,6 +61,7 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
+    ("ui.highlighter", "Text Highlight Color"),
     ("ui.citations.provider", "Zotero"),
     ("ui.zotero.addEditCitation", "Add/Edit Citation"),
     ("ui.zotero.addNote", "Add Note"),
@@ -95,8 +98,15 @@ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
 /// spacing, typing and Clear Formatting (`format.resetChar`) chords; the page zooms with Ctrl+wheel
 /// and the View tab, as the old app did, so the canvas's defaults are dropped and the app's
 /// bindings take the keys.
+///
+/// The steps of the find bar (Ctrl+G, F3, Ctrl+Shift+G, Shift+F3) and the blend modes
+/// (Alt+Shift+letter) come with the framework's libraries, and the app has neither: the keys are its
+/// own Find Next, Change Case, Word Count, Insert Date Field and others, and on macOS
+/// Option+Shift+letter types a character. Their defaults are dropped too (#11908).
 fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
+    use craft::text::ui::find::FindStep;
     use craft::ui::canvas::{MomentaryCommands, ViewCommands};
+    use craft::ui::patterns::blend_keys::BlendShortcut;
     use craft::ui::runtime::commands::CommandSet as _;
     [
         ViewCommands::ZoomIn.id(),
@@ -107,8 +117,11 @@ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
         MomentaryCommands::ZoomIn.id(),
         MomentaryCommands::ZoomOut.id(),
         MomentaryCommands::RotateView.id(),
+        FindStep::Next.id(),
+        FindStep::Previous.id(),
     ]
     .into_iter()
+    .chain(BlendShortcut::ALL.map(BlendShortcut::id))
     .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
 }
 
@@ -446,7 +459,7 @@ impl WordApp {
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
+            if !from_key && (!id.starts_with("ui.") || id == "ui.highlighter") && !took_comment_focus {
                 self.canvas.focus_page(ctx);
             }
             if painter_release.is_some()
@@ -478,11 +491,11 @@ impl WordApp {
         let eff = fired_mods.effective(platform);
         let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
         let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-        let chord = std::mem::take(&mut self.canvas.mod_shift_v_pressed)
-            && mod_shift
+        let chord = mod_shift
             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
                 .iter()
-                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default)
+            && std::mem::take(&mut self.canvas.mod_shift_v_pressed);
         if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
             self.canvas.ignore_next_paste = true;
             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
