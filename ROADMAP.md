@@ -128,7 +128,7 @@ Weights and evidence per area: [docs/target-app-parity.md](docs/target-app-parit
 | English | en | full | 100% |
 | Simplified Chinese | zh-hans | partial | ~95% |
 | Spanish | es | partial | ~95% |
-| Hindi | hi | partial (interface catalog, native-speaker reviewed; no proofing) | ~75% (2,962 entries plus 889 shared; at 217f413 `cargo xtask i18n-report` listed 801 strings without Hindi) |
+| Hindi | hi | partial (interface catalog, native-speaker reviewed; no proofing) | ~75% (2,962 entries plus 915 shared; at 217f413 `cargo xtask i18n-report` listed 801 strings without Hindi) |
 | Arabic | ar | partial (catalog + mirrored UI; no kashida; no proofing; native review open) | ~95% |
 | French | fr | partial (interface complete, native-speaker reviewed; spelling from the French Language pack, no grammar marks) | 100% (2,615 entries) |
 | Portuguese | pt-br (pt-PT none) | partial | ~95% |
@@ -138,7 +138,7 @@ Weights and evidence per area: [docs/target-app-parity.md](docs/target-app-parit
 | Korean | ko | partial (interface catalog; proofing unavailable) | 100% (2,463 entries) |
 | Vietnamese | vi | partial (#1434) | ~95% |
 
-Also shipped in `crates/ui-egui/src/i18n.rs` (`LANGUAGES`, 30 offered UI languages incl. English; 38 locales with `wordcraft.tsv` at `craft-i18n.rev` `02f5956`): Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian (`sr`, `sr-latn`, #250), Russian (`ru`), Polish (`pl`), Bulgarian (`bg`), Swedish (`sv`), Slovenian (`sl`), Estonian (`et`), Italian (`it`, #594), Czech (`cs`), Turkish (`tr`), Hungarian (`hu`), Croatian (`hr`, #1271), Dutch (`nl`), Danish (`da`), Romanian (`ro`), and Bosnian (`bs`).
+Also shipped in `crates/ui-egui/src/i18n.rs` (`LANGUAGES`, 31 offered UI languages incl. English; 39 locales with `wordcraft.tsv` at `craft-i18n.rev` `4116440`): Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian (`sr`, `sr-latn`, #250), Russian (`ru`), Polish (`pl`), Bulgarian (`bg`), Swedish (`sv`), Slovenian (`sl`), Estonian (`et`), Italian (`it`, #594), Czech (`cs`), Turkish (`tr`), Hungarian (`hu`), Croatian (`hr`, #1271), Dutch (`nl`), Danish (`da`), Romanian (`ro`), Bosnian (`bs`), and Gujarati (`gu`).
 Proofing: English, Polish, Portuguese, Italian, Croatian, Turkish, Russian, Czech, Indonesian and Spanish (built-in / installed system dictionaries, chosen per run from its language), plus Bulgarian and German hyphenation only, and downloadable Language packs for other languages. Word ships
 30 interface languages and proofing for ~50. Detail: [docs/localization-parity.md](docs/localization-parity.md).
 
@@ -154,6 +154,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-12-25: Gujarati interface language (`gu`): File › Options › Interface language offers ગુજરાતી, and `gu`, `gu-IN` and `gu_IN.UTF-8` system locales pick it. The catalog is craft-i18n's `locales/gu/wordcraft.tsv` (`craft-i18n.rev` at 4116440); interface text is drawn by the embedded Noto Sans Gujarati face. The Gujarati interface doesn't set the language of new documents. The web build embeds no Gujarati, Devanagari, Arabic or Korean face, so there a Gujarati, Hindi, Arabic or Korean browser language doesn't pick the interface by itself; each stays a choice in Options. Readiness estimates unchanged.
 - 2026-12-25 · AutoFit replaces the grid by one of two paths (#9142). When the table's own point width differs from the grid total by more than 0.5 pt, complete point-width rows whose boundaries agree within 0.01 pt and add up to the table width within 0.5 pt replace it. When that does not apply (a difference of 0.5 pt or less, or a row total more than 0.5 pt from the table width), rows with consistent boundaries (agreeing within 0.01 pt) replace it only when their total also equals the grid total within 0.01 pt; otherwise the grid is kept, as it is when the rows' boundaries disagree.
 - 2026-12-25: The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 - 2026-12-25: CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
