@@ -84,8 +84,22 @@ type Reset = (fn(&CharProps) -> bool, fn(&mut CharProps));
 /// Word keeps highlight, superscript and subscript, scale, shading, borders, the underline's
 /// colour, language, no-proof and the character style whatever they cover, so they are not here.
 const RESETS: [Reset; 24] = [
-    (|c| c.font.is_some(), |c| c.font = None),
-    (|c| c.font_cs.is_some(), |c| c.font_cs = None),
+    // A font's theme slots go with it, or Word would keep showing the theme's font.
+    (
+        |c| c.font.is_some() || c.font_ascii_theme.is_some() || c.font_hansi_theme.is_some(),
+        |c| {
+            c.font = None;
+            c.font_ascii_theme = None;
+            c.font_hansi_theme = None;
+        },
+    ),
+    (
+        |c| c.font_cs.is_some() || c.font_cs_theme.is_some(),
+        |c| {
+            c.font_cs = None;
+            c.font_cs_theme = None;
+        },
+    ),
     (
         |c| c.font_ea.is_some() || c.font_ea_theme.is_some(),
         |c| {

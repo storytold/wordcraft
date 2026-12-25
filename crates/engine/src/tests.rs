@@ -18318,6 +18318,72 @@ fn a_picture_put_in_in_web_layout_fits_the_page_not_the_window() {
     assert!((room - text_w).abs() < 0.5, "Read Mode: {room} is the page's text width ({text_w})");
 }
 
+/// A run whose fonts came from theme slots (`w:asciiTheme`, `w:hAnsiTheme`, `w:eastAsiaTheme`,
+/// `w:cstheme`). The East Asian and complex-script slots are imported from the file; the test
+/// package has no theme, so the reader keeps no Latin slot, and those two are set on the model.
+fn themed_session(styles: &str) -> Session {
+    use wordcraft_doc::props::ThemeFont;
+    let run = r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Aptos" w:hAnsi="Aptos" w:eastAsia="SimSun" w:cs="Arial" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/></w:rPr><w:t>Themed text</w:t></w:r></w:p>"#;
+    let mut doc = wordcraft_docx::read(&docx_with_styles(run, styles)).unwrap();
+    let Some(wordcraft_doc::Block::Para(p)) = doc.body.get_mut(0).map(std::sync::Arc::make_mut) else { panic!("a paragraph") };
+    let c = &mut p.runs[0].props;
+    (c.font_ascii_theme, c.font_hansi_theme) = (Some(ThemeFont::MinorHAnsi), Some(ThemeFont::MinorHAnsi));
+    Session::new(doc)
+}
+
+/// The East Asian and complex-script theme slots the saved `document.xml` still names:
+/// (`w:eastAsiaTheme`, `w:cstheme`).
+fn saved_theme_slots(s: &Session) -> [bool; 2] {
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    [xml.contains("w:eastAsiaTheme="), xml.contains("w:cstheme=")]
+}
+
+/// The theme slots set on any run of the first paragraph: (ascii, hAnsi, eastAsia, cs).
+fn theme_slots(s: &Session) -> [bool; 4] {
+    let runs = &s.doc.body[0].as_para().unwrap().runs;
+    let any = |f: &dyn Fn(&wordcraft_doc::props::CharProps) -> bool| runs.iter().any(|r| f(&r.props));
+    [
+        any(&|c| c.font_ascii_theme.is_some()),
+        any(&|c| c.font_hansi_theme.is_some()),
+        any(&|c| c.font_ea_theme.is_some()),
+        any(&|c| c.font_cs_theme.is_some()),
+    ]
+}
+
+/// Choosing a font drops the theme slot it replaces: Word reads the slot over the named font, so
+/// a slot saved beside the new font would show the theme's font instead of the one chosen. A font
+/// left alone keeps its slot.
+#[test]
+fn a_chosen_font_drops_its_theme_slot() {
+    assert_eq!(theme_slots(&themed_session("")), [true; 4]);
+    assert_eq!(saved_theme_slots(&themed_session("")), [true; 2], "an untouched run saves its slots");
+    // (params, the slots left: ascii, hAnsi, eastAsia, cs)
+    let cases = [(json!({"name": "Georgia"}), [false, false, true, false]), (json!({"eastAsia": "MS Mincho"}), [true, true, false, true])];
+    for (params, left) in cases {
+        let mut s = themed_session("");
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "format.font", params.clone());
+        assert_eq!(theme_slots(&s), left, "{params}");
+        assert_eq!(saved_theme_slots(&s), [left[2], left[3]], "{params}: the saved file names only the slots left");
+    }
+}
+
+/// Applying a paragraph style clears the runs' direct fonts and their theme slots with them, so
+/// the style's own East Asian font shows in Word.
+#[test]
+fn applying_a_style_drops_the_runs_theme_slots() {
+    let styles = style_xml("Gothic", "Gothic", "", r#"<w:rFonts w:eastAsia="MS Gothic"/>"#);
+    let mut s = themed_session(&styles);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.style", json!({"style": "Gothic"}));
+    assert_eq!(theme_slots(&s), [false; 4]);
+    assert_eq!(saved_theme_slots(&s), [false; 2], "the saved file names no slot over the style's font");
+    let runs = &s.doc.body[0].as_para().unwrap().runs;
+    assert!(runs.iter().all(|r| r.props.font_ea.is_none()), "the run's direct East Asian font is cleared too");
+}
+
 /// A picture an OpenDocument file gives no size is shown at its own, fitted to the text as other
 /// formats' are; one with a stated size keeps it, in line too.
 #[test]
