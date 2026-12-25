@@ -1919,10 +1919,11 @@ fn cr8303_item3_doctype_three_way_grading_and_contract_row() {
     let f_warn = r_empty.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!((f_warn.severity, f_warn.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-    // Rendered contract row documents the matrix grading and the UNMEASURED fallback.
+    // Rendered contract row documents the establishment gate, matrix grading, and UNMEASURED fallback.
     let md = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/observation-contracts.md")).unwrap();
     let row = md.lines().find(|l| l.starts_with("| lib.rs::check_doctypes |")).expect("check_doctypes row");
-    assert!(row.contains("grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table"), "{row}");
+    assert!(row.contains("measured-adverse grading is gated on part establishment"), "{row}");
+    assert!(row.contains("grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table"), "{row}");
     assert!(row.contains("All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence"), "{row}");
 }
 
@@ -3622,20 +3623,21 @@ fn cr8303_fix2_spurious_footnotes_role_does_not_displace_custom_xml_grade() {
     }
 }
 
-/// Astra fix-round-2 review (Medium): XML discovery admitted a part solely through an
-/// effectively external link. With an uppercase `+XML` content-type suffix the case-sensitive
-/// inventory check misses the part, but the case-insensitive Settings classifier matches it —
-/// so a DTD-defaulted (or internal) officeDocument link pulled the part into the XML scan and
-/// its internal-ENTITY DOCTYPE graded Error, while explicit External produced no finding.
-/// `classified_xml_parts` must build `role_targets` from effectively internal edges only.
-/// The lowercase `+xml` control reaches the Settings cell in every mode independently of the
-/// link, through the content type alone.
+/// Astra fix-round-2 review (Medium): XML discovery must build `role_targets` from effectively
+/// internal edges only so an effectively external (explicit or DTD-defaulted External) link
+/// cannot admit a non-XML-typed part to the XML scan.
+///
+/// With #8182 manifest normalization, both uppercase (`+XML`) and lowercase (`+xml`) Settings
+/// content types classify the part as XML directly regardless of link mode; under #8244 part
+/// establishment, an unreached Settings part with complete discovery grades Warning/ByConstruction
+/// while reached or incomplete-discovery cases keep Error/ByConstruction.
 #[test]
 fn cr8303_fix2_xml_discovery_skips_dtd_defaulted_external_role_targets() {
+    const NON_XML_CT: &str = "application/octet-stream";
     const SETTINGS_UPPER: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+XML";
     const SETTINGS_LOWER: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
     let item = format!(r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY greeting "hello">]><w:settings {NS}/>"#).into_bytes();
-    let rel = |mode: &str| format!(r#"<Relationship Id="m" Type="{R_NS}/officeDocument" Target="item.xml"{mode}/>"#);
+    let rel = |kind: &str, mode: &str| format!(r#"<Relationship Id="m" Type="{R_NS}/{kind}" Target="item.xml"{mode}/>"#);
     let run = |ct_value: &str, doc_rels: Vec<u8>| {
         let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/item.xml", ct_value)]);
         validate_bytes(&stored_zip(&[
@@ -3649,24 +3651,26 @@ fn cr8303_fix2_xml_discovery_skips_dtd_defaulted_external_role_targets() {
     let doctype_finding = |report: &wordcraft_validate::Report| {
         report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml")).map(|f| (f.severity, f.evidence))
     };
-    let modes: [(&str, Vec<u8>); 3] = [
-        ("explicit-internal", common::rels_xml(&rel(r#" TargetMode="Internal""#))),
-        ("explicit-external", common::rels_xml(&rel(r#" TargetMode="External""#))),
-        (
-            "dtd-defaulted-external",
-            format!(
-                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
-                rel("")
-            )
-            .into_bytes(),
-        ),
-    ];
-    // Uppercase suffix: only an effectively internal link admits the part to the scan, so only
-    // explicit Internal produces a finding. The defaulted run's verdict is Incomplete because
-    // its own ATTLIST-bearing rels part is incomplete — the same property every DTD-default
-    // fixture in this suite carries — not because the part was admitted.
-    for (label, doc_rels) in &modes {
-        let report = run(SETTINGS_UPPER, doc_rels.clone());
+    let make_modes = |kind: &str| -> [(&str, Vec<u8>); 3] {
+        [
+            ("explicit-internal", common::rels_xml(&rel(kind, r#" TargetMode="Internal""#))),
+            ("explicit-external", common::rels_xml(&rel(kind, r#" TargetMode="External""#))),
+            (
+                "dtd-defaulted-external",
+                format!(
+                    r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+                    rel(kind, "")
+                )
+                .into_bytes(),
+            ),
+        ]
+    };
+    // Non-XML content type: only an effectively internal XML-role link admits the part to the
+    // XML scan, so only explicit Internal produces a finding. The defaulted run's verdict is
+    // Incomplete because its own ATTLIST-bearing rels part is incomplete — not because the part
+    // was admitted.
+    for (label, doc_rels) in &make_modes("customXml") {
+        let report = run(NON_XML_CT, doc_rels.clone());
         if *label == "explicit-internal" {
             assert_eq!(doctype_finding(&report), Some((Severity::Error, Evidence::ByConstruction)), "{label}: {report:?}");
             assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
@@ -3677,11 +3681,21 @@ fn cr8303_fix2_xml_discovery_skips_dtd_defaulted_external_role_targets() {
             assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
         }
     }
-    // Lowercase control: the content type alone classifies the part in every mode.
-    for (label, doc_rels) in &modes {
-        let report = run(SETTINGS_LOWER, doc_rels.clone());
-        assert_eq!(doctype_finding(&report), Some((Severity::Error, Evidence::ByConstruction)), "lowercase control {label}: {report:?}");
-        assert_eq!(report.verdict, Verdict::Fail, "lowercase control {label}: {report:?}");
+    // Normalized Settings controls (#8182): both `+XML` and `+xml` classify the part as XML by
+    // content type alone in every mode; under #8244, an unreached part under complete discovery
+    // (`explicit-external`) downgrades to Warning/ByConstruction, while established or
+    // incomplete-discovery modes retain Error/ByConstruction.
+    let modes = make_modes("officeDocument");
+    for (ct_label, ct_value) in [("upper", SETTINGS_UPPER), ("lower", SETTINGS_LOWER)] {
+        for (label, doc_rels) in &modes {
+            let report = run(ct_value, doc_rels.clone());
+            if *label == "explicit-external" {
+                assert_eq!(doctype_finding(&report), Some((Severity::Warning, Evidence::ByConstruction)), "{ct_label} control {label}: {report:?}");
+            } else {
+                assert_eq!(doctype_finding(&report), Some((Severity::Error, Evidence::ByConstruction)), "{ct_label} control {label}: {report:?}");
+                assert_eq!(report.verdict, Verdict::Fail, "{ct_label} control {label}: {report:?}");
+            }
+        }
     }
 }
 

@@ -3638,7 +3638,7 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
         return true;
     }
     match owner {
-        Some(owner) => package::relationships_incomplete(pkg, owner),
+        Some(owner) => package::relationships_incomplete(pkg, owner) || pkg.has_unexamined_duplicate(&package::rels_part_name(owner)),
         None => {
             (match package::content_unavailable(pkg, "[Content_Types].xml") {
                 Resolution::One(unavailable) => unavailable,
@@ -3646,6 +3646,7 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
                 Resolution::Unknown(_) => true,
                 Resolution::Ambiguous(_) => true,
             }) || pkg.content_types.incomplete
+                || pkg.has_unexamined_duplicate("[Content_Types].xml")
         }
     }
 }
@@ -3660,13 +3661,16 @@ fn owner_index_map(pkg: &Package) -> PartGraph {
 fn ownership_discovery_complete(pkg: &Package) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.incomplete*2,field.rels*1,lookup.content_unavailable*1";
+        collections: "field.content_types*1,field.incomplete*2,field.rels*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    if pkg.has_unexamined_duplicate("[Content_Types].xml") || pkg.rels.iter().any(|rp| pkg.has_unexamined_duplicate(&rp.name)) {
+        return false;
+    }
     !pkg.entries_truncated
         && !pkg.identity_incomplete
         && !pkg.content_types.incomplete
@@ -10705,13 +10709,33 @@ mod budget_tests {
             let pkg = package::load(&zip, &mut acc).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
             assert!(discovery_unavailable(&pkg, Some("word/document.xml")), "swap={swap}");
-            assert!(discovery_unavailable(&pkg, None), "swap={swap}");
+            // Under PR #8303's per-source duplicate inventory, duplicating only an owner's `.rels`
+            // does not taint the no-owner `[Content_Types].xml` discovery scope.
+            assert!(!discovery_unavailable(&pkg, None), "swap={swap}");
             assert!(!matches!(owner_rel_part(&pkg, "word/document.xml", "footnotes"), Resolution::Absent), "swap={swap}");
 
             let report = validate_bytes_limited(&zip, limits);
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
             assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "swap={swap}: {report:?}");
         }
+
+        // No-owner fallback scope (`owner = None`): duplicating `[Content_Types].xml` past the raw
+        // directory cap marks no-owner discovery unavailable.
+        let dup_ct = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct_main.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc_ref.clone()),
+                ("word/footnotes.xml", footnotes.clone()),
+                ("[Content_Xypes].xml", content_types()),
+            ]),
+            b"[Content_Xypes].xml",
+            b"[Content_Types].xml",
+        );
+        let mut ct_acc = Acc::with_limits(Limits { entries: 4, ..Limits::default() });
+        let ct_pkg = package::load(&dup_ct, &mut ct_acc).unwrap();
+        assert!(ct_pkg.directory_truncated && !ct_pkg.entries_truncated && !ct_pkg.identity_incomplete);
+        assert!(discovery_unavailable(&ct_pkg, None));
 
         // Glossary-owner conflicting `.rels` twins (no `_rels/.rels`, so story checks remain active even
         // when main/profile are unknown) must also withhold `REF-NOTE` in both orders.
@@ -10743,7 +10767,7 @@ mod budget_tests {
             let pkg = package::load(&zip, &mut acc).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "gloss swap={swap}");
             assert!(discovery_unavailable(&pkg, Some("word/glossary/document.xml")), "gloss swap={swap}");
-            assert!(discovery_unavailable(&pkg, None), "gloss swap={swap}");
+            assert!(!discovery_unavailable(&pkg, None), "gloss swap={swap}");
 
             let report = validate_bytes_limited(&zip, limits);
             assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "gloss swap={swap}: {report:?}");
@@ -10866,41 +10890,29 @@ mod budget_tests {
             let mut acc = Acc::with_limits(limits);
             let pkg = package::load(&zip, &mut acc).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            // Under PR #8303's finer duplicate-inventory rule, an unexamined duplicate `_rels/.rels`
+            // marks `roots_ambiguous = true`, so `check_document` skips the `entry_point_profile`
+            // block and story checks while reporting the duplicate `_rels/.rels` coverage note;
+            // direct `entry_point_profile(&pkg)` retains its per-order classification.
+            assert!(pkg.roots_ambiguous, "swap={swap}");
             let report = validate_bytes_limited(&zip, limits);
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("the package main is unproven because _rels/.rels is duplicated")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
+            assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+            assert!(report.checks_run.contains(&"XML-MALFORMED"), "swap={swap}: {:?}", report.checks_run);
             if !swap {
-                // A lone visible Strict entry point stops document checks whichever way the unseen
-                // records complete (all Strict, or mixed), so the Strict stop is kept.
+                // A lone visible Strict entry point still reports One(Strict) when queried directly.
                 assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Strict)), "swap={swap}");
-                assert!(
-                    report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                assert!(
-                    !report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
             } else {
                 assert!(
                     matches!(package::entry_point_profile(&pkg), Resolution::Unknown(reason) if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN),
                     "swap={swap}: expected the uncertain-profile reason"
                 );
-                assert!(
-                    report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                assert!(
-                    !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                // Story checks are skipped, yet the scan-emitted rules stay registered.
-                assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
-                assert!(report.checks_run.contains(&"BOOKMARK-UNPAIRED"), "swap={swap}: {:?}", report.checks_run);
             }
         }
 
