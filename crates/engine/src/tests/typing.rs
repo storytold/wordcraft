@@ -6320,6 +6320,17 @@ fn moving_an_item_to_a_level_the_list_leaves_out_keeps_its_bullet() {
         assert!(s.doc.numbering.lacks_level(num, 1), "{command}: undo takes the level back too");
         assert_eq!(label_and_text_x(&mut s), top, "{command}: undone");
     }
+    // A protected document keeps its list definitions; the move inside an exception still goes through.
+    let (mut s, num) = first_only();
+    run(&mut s, "caret.set", json!({"pos": serde_json::to_value(Pos::body(0, 4)).unwrap()}));
+    typ(&mut s, "\nNext");
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 4) };
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    s.sel = crate::Selection::caret(Pos::body(0, 2));
+    run(&mut s, "para.listLevel", json!({"level": 1}));
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.unwrap().level, 1);
+    assert!(s.doc.numbering.lacks_level(num, 1));
     // The Bullets button leaves that list alone.
     let (mut s, num) = first_only();
     run(&mut s, "caret.set", json!({"pos": serde_json::to_value(Pos::body(0, 4)).unwrap()}));

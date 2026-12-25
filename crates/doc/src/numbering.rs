@@ -209,7 +209,6 @@ impl ListKind {
     }
 }
 
-/// The bullet a level of a plain bulleted list shows: • ○ ▪ repeating (`level` is zero-based).
 impl Level {
     /// Whether the level gives its items neither a label nor a place: what a file leaves behind for a level it
     /// doesn't define (a list with only its first level). A level linked to a style, or numbered "None" on
@@ -219,6 +218,7 @@ impl Level {
     }
 }
 
+/// The bullet a level of a plain bulleted list shows: • ○ ▪ repeating (`level` is zero-based).
 pub fn default_bullet(level: usize) -> char {
     ['•', '○', '▪'][level % 3]
 }
@@ -359,7 +359,8 @@ impl Numbering {
 
     /// Define `level` of list `num` when the list leaves it out, so an item moved there keeps a label
     /// and steps in from the level above. It carries on the nearest defined level above: bullets
-    /// under a bullet, numbers under a number. `false` when there was nothing to define.
+    /// under a bullet, numbers under a number. Other lists sharing the definition stay as they are:
+    /// this list then gets the level as its own. `false` when there was nothing to define.
     pub fn define_missing_level(&mut self, num: u32, level: u8) -> bool {
         if !self.lacks_level(num, level) {
             return false;
@@ -372,14 +373,17 @@ impl Numbering {
         let Some(mut new) = levels_for(kind).into_iter().nth(usize::from(level)) else { return false };
         if let Some((i, l)) = &above {
             new.indent = l.indent + 36.0 * f32::from(level - i);
-            if l.hanging > 0.0 {
-                new.hanging = l.hanging;
-            }
+            new.hanging = l.hanging;
         }
+        let shared = self.num(num).is_some_and(|n| self.nums.iter().any(|x| x.id != num && x.abstract_id == n.abstract_id));
         let Some(n) = self.nums.iter_mut().find(|n| n.id == num) else { return false };
         // The list's own definition of the level wins over the shared one, so that is the one to fill.
         if let Some((_, l)) = n.level_overrides.iter_mut().find(|(i, _)| *i == level) {
             *l = new;
+            return true;
+        }
+        if shared {
+            n.level_overrides.push((level, new));
             return true;
         }
         let aid = n.abstract_id;
@@ -1079,6 +1083,25 @@ mod tests {
         n.nums[0].level_overrides.push((2, Level { text: String::new(), indent: 0.0, hanging: 0.0, ..Level::default() }));
         assert!(n.define_missing_level(num, 2));
         assert_eq!(n.nums[0].level_overrides[0].1.text, "▪");
+
+        // No hanging indent above, none below.
+        let mut n = first_level_only(ListKind::Bullet);
+        n.abstracts[0].levels[0].hanging = 0.0;
+        let num = n.nums[0].id;
+        assert!(n.define_missing_level(num, 1));
+        assert_eq!(n.level(num, 1).unwrap().hanging, 0.0);
+
+        // Two lists on one definition: each carries on its own first level.
+        let mut n = first_level_only(ListKind::Numbered);
+        let (first, abstract_id) = (n.nums[0].id, n.nums[0].abstract_id);
+        let second = first + 1;
+        let bullet = levels_for(ListKind::Bullet).swap_remove(0);
+        n.nums.push(Num { id: second, abstract_id, level_overrides: vec![(0, bullet)], ..Default::default() });
+        assert!(n.define_missing_level(second, 1));
+        assert_eq!(n.level(second, 1).unwrap().text, "○");
+        assert!(n.lacks_level(first, 1), "the other list is left alone");
+        assert!(n.define_missing_level(first, 1));
+        assert_eq!((n.level(first, 1).unwrap().text.as_str(), n.level(second, 1).unwrap().text.as_str()), ("%2.", "○"));
 
         // "None" numbering and a level linked to a style are the author's choice.
         let mut n = first_level_only(ListKind::Numbered);
