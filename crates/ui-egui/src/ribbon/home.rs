@@ -14,7 +14,7 @@ use craft::ui::primitives::{HAlign, TextRun};
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
-use super::common::{centred_two_rows, icon_only, menu_button, painted_ibeam_over, two_rows};
+use super::common::{centred_two_rows, icon_only, menu_button, two_rows};
 use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
@@ -58,7 +58,6 @@ fn wheel_run_box<R>(
     let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
     let mut value = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
     let (edit, extra) = show(ui, &mut value);
-    painted_ibeam_over(ui, &edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
     let (wheeled, enter) = ui.input(|i| {
         let mut wheeled = false;
@@ -225,6 +224,15 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
+/// Whether applying Numbering or Bullets leaves blank paragraphs without a list label.
+fn skip_blank_list_paragraphs_option(ui: &mut Ui, app: &mut WordApp) {
+    let checked = app.session.prefs.skip_blank_list_paragraphs;
+    MenuItem::command(CommandRef::with_params("file.options", json!({"skipBlankListParagraphs": !checked})))
+        .label(tl!("Skip blank paragraphs").to_string())
+        .check(checked)
+        .show(ui);
+}
+
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
 fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
@@ -249,6 +257,8 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
     bullet_list_items(ui, app);
+    Divider::horizontal().show(ui);
+    skip_blank_list_paragraphs_option(ui, app);
 }
 
 /// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
@@ -418,7 +428,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .icon(crate::icons::spec("effects"))
                         .tooltip(tl!("Text Effects and Typography").to_string());
                     menu_button(ui, face, tl!("Text Effects and Typography").to_string(), None, |ui, cx| text_effects_menu(ui, cx, app));
-                    crate::colors::highlight_split(ui, app, tl!("Text Highlight Color"));
+                    crate::colors::highlighter_split(ui, app, tl!("Text Highlight Color"));
                     crate::colors::font_color_split(ui, app, tl!("Font Color"), Target::cmd("format.color").remember(Remember::FontColor));
                 }
             });
@@ -460,6 +470,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true})))
                                 .label(tl!("None").to_string())
                                 .show(ui);
+                            Divider::horizontal().show(ui);
+                            skip_blank_list_paragraphs_option(ui, app);
                         })),
                     )
                     .icon(crate::icons::spec("numbering"))
