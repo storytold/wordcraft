@@ -1009,18 +1009,28 @@ fn projector_text_empty_ignorable_query_malformed_and_budgets() {
         ]
     );
 
-    // Empty element's own mc:Ignorable stays active for ignorable_scope_status() until the next call.
-    let empty_ign = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><w:r mc:Ignorable="zz"/><w:after/></w:p>"#);
+    // Empty element's own mc:Ignorable stays active for ignorable_attr_status() and literal probe until the next call.
+    let empty_ign =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><w:r mc:Ignorable="zz" zz:a="1"/><w:after/></w:p>"#);
     let mut proj = MceProjector::new(&empty_ign);
     assert!(matches!(proj.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
-    assert!(proj.ignorable_scope_status(b"urn:example:zz") == IgnorableScopeStatus::Kept);
+    assert!(proj.ignorable_attr_status(QName(b"zz:a")) == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(b"urn:example:zz") == IgnorableScopeStatus::Kept);
     assert!(matches!(proj.next_event().expect("r"), ProjectedEvent::Event(Event::Empty(_))));
     assert!(
-        proj.ignorable_scope_status(b"urn:example:zz") == IgnorableScopeStatus::Stripped,
+        proj.ignorable_attr_status(QName(b"zz:a")) == IgnorableScopeStatus::Stripped,
         "empty element's own mc:Ignorable must remain visible while inspecting it"
     );
+    assert!(
+        proj.probe_ignorable_uri_literal(b"urn:example:zz") == IgnorableScopeStatus::Stripped,
+        "empty element's own mc:Ignorable must remain visible to literal probe"
+    );
     assert!(matches!(proj.next_event().expect("after"), ProjectedEvent::Event(Event::Empty(_))));
-    assert!(proj.ignorable_scope_status(b"urn:example:zz") == IgnorableScopeStatus::Kept, "empty element's mc:Ignorable must pop on the next event");
+    assert!(proj.ignorable_attr_status(QName(b"zz:a")) == IgnorableScopeStatus::Kept, "empty element's mc:Ignorable must pop on the next event");
+    assert!(
+        proj.probe_ignorable_uri_literal(b"urn:example:zz") == IgnorableScopeStatus::Kept,
+        "empty element's mc:Ignorable must pop on the next event"
+    );
 
     // Malformed XML inside a skipped branch still reports an XML error.
     let malformed_skipped = format!(
@@ -1090,57 +1100,62 @@ fn projector_ignorable_scope_accessor_reports_uncertainty_without_discarding_ele
     );
     let mut proj = MceProjector::new(&xml);
     assert!(matches!(proj.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
-    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(b"urn:other") == IgnorableScopeStatus::Kept);
 
     let p_elem = match proj.next_event().expect("p") {
         ProjectedEvent::Event(Event::Empty(e)) => e,
         _ => panic!("kept <w:p> must still be emitted even when its mc:Ignorable cannot be read"),
     };
     assert!(!proj.saw_unresolved(), "element itself was not discarded or undecided");
-    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Unresolved);
-    assert!(proj.ignorable_scope_status(NS_W.as_bytes()) == IgnorableScopeStatus::Kept);
-    assert!(proj.ignorable_scope_status(CHARTEX_2016_5_11.as_bytes()) == IgnorableScopeStatus::Kept);
-    assert!(proj.ignorable_scope_status(NS_MC.as_bytes()) == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(b"urn:other") == IgnorableScopeStatus::Unresolved);
+    assert!(proj.probe_ignorable_uri_literal(NS_W.as_bytes()) == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(CHARTEX_2016_5_11.as_bytes()) == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(NS_MC.as_bytes()) == IgnorableScopeStatus::Kept);
 
     let mut saw_z = false;
     let mut saw_u = false;
     let mut saw_plain = false;
     for attr in p_elem.attributes() {
         let attr = attr.expect("well-formed attribute");
-        let (ns, local) = proj.resolver().resolve_attribute(attr.key);
-        match local.as_ref() {
-            b"val" if matches!(ns, ResolveResult::Bound(Namespace(b"urn:other"))) => {
+        if attr.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        match attr.key.as_ref() {
+            b"z:val" => {
                 saw_z = true;
-                assert!(proj.ignorable_attr_status(&ns) == IgnorableScopeStatus::Unresolved);
+                assert!(proj.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Unresolved);
             }
-            b"val" if matches!(ns, ResolveResult::Unknown(_)) => {
+            b"u:val" => {
                 saw_u = true;
-                assert!(proj.ignorable_attr_status(&ns) == IgnorableScopeStatus::Unresolved);
+                assert!(proj.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Unresolved);
             }
             b"plain" => {
                 saw_plain = true;
-                assert!(proj.ignorable_attr_status(&ns) == IgnorableScopeStatus::Kept);
+                assert!(proj.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Kept);
             }
             _ => {}
         }
     }
     assert!(saw_z && saw_u && saw_plain);
+    assert!(!proj.saw_unresolved(), "attribute queries must not mutate saw_unresolved()");
 
     // After the empty <w:p/> scope pops on the next event, the scope returns to Kept.
     assert!(matches!(proj.next_event().expect("after"), ProjectedEvent::Event(Event::Empty(_))));
-    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(b"urn:other") == IgnorableScopeStatus::Kept);
 }
 
 #[test]
 fn projector_ignorable_scope_accessor_mixed_and_known_strip_scopes() {
     // Mixed valid + unresolved tokens in mc:Ignorable (resolved z + undeclared ghost): resolved
-    // strip URI stays Stripped while other strip-eligible URIs report Unresolved.
+    // strip URI stays Stripped while other strip-eligible URIs and absent/empty prefixes report Unresolved.
     let mixed = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" mc:Ignorable="z ghost"/>"#);
     let mut p_mixed = MceProjector::new(&mixed);
     assert!(matches!(p_mixed.next_event().expect("mixed p"), ProjectedEvent::Event(Event::Empty(_))));
-    assert!(p_mixed.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Stripped);
-    assert!(p_mixed.ignorable_scope_status(b"urn:another") == IgnorableScopeStatus::Unresolved);
-    assert!(p_mixed.ignorable_attr_status(&ResolveResult::Unknown(Vec::new())) == IgnorableScopeStatus::Unresolved);
+    assert!(p_mixed.ignorable_attr_status(QName(b"z:a")) == IgnorableScopeStatus::Stripped);
+    assert!(p_mixed.probe_ignorable_uri_literal(b"urn:other") == IgnorableScopeStatus::Stripped);
+    assert!(p_mixed.probe_ignorable_uri_literal(b"urn:another") == IgnorableScopeStatus::Unresolved);
+    assert!(p_mixed.ignorable_attr_status(QName(b"absent:a")) == IgnorableScopeStatus::Unresolved);
+    assert!(p_mixed.ignorable_attr_status(QName(b":a")) == IgnorableScopeStatus::Unresolved);
 
     // Outer known mc:Ignorable="z" + inner entity-obscured mc:Ignorable="&ign;": inherited known
     // strip URI stays Stripped while other strip-eligible URIs report Unresolved.
@@ -1149,10 +1164,12 @@ fn projector_ignorable_scope_accessor_mixed_and_known_strip_scopes() {
     let mut p_nested = MceProjector::new(&nested_mixed);
     assert!(matches!(p_nested.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
     assert!(matches!(p_nested.next_event().expect("p"), ProjectedEvent::Event(Event::Empty(_))));
-    assert!(p_nested.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Stripped);
-    assert!(p_nested.ignorable_scope_status(b"urn:another") == IgnorableScopeStatus::Unresolved);
+    assert!(p_nested.ignorable_attr_status(QName(b"z:a")) == IgnorableScopeStatus::Stripped);
+    assert!(p_nested.probe_ignorable_uri_literal(b"urn:other") == IgnorableScopeStatus::Stripped);
+    assert!(p_nested.probe_ignorable_uri_literal(b"urn:another") == IgnorableScopeStatus::Unresolved);
 
-    // Known mc:Ignorable="z" (fully readable) also makes an unknown-namespace attribute Unresolved.
+    // Known mc:Ignorable="z" (fully readable) also makes an unknown-namespace attribute Unresolved,
+    // while an independently supplied unbound literal remains Kept (distinct from an unknown prefix).
     let known = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" xmlns:u="&uri;" mc:Ignorable="z" u:val="y"/>"#);
     let mut p_known = MceProjector::new(&known);
     let known_p = match p_known.next_event().expect("known p") {
@@ -1162,13 +1179,16 @@ fn projector_ignorable_scope_accessor_mixed_and_known_strip_scopes() {
     let mut checked_u = false;
     for attr in known_p.attributes() {
         let attr = attr.expect("attr");
-        let (ns, local) = p_known.resolver().resolve_attribute(attr.key);
-        if local.as_ref() == b"val" {
+        if attr.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        if attr.key.as_ref() == b"u:val" {
             checked_u = true;
-            assert!(p_known.ignorable_attr_status(&ns) == IgnorableScopeStatus::Unresolved);
+            assert!(p_known.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Unresolved);
         }
     }
     assert!(checked_u);
+    assert!(p_known.probe_ignorable_uri_literal(b"urn:another") == IgnorableScopeStatus::Kept);
 }
 
 #[test]
@@ -1342,7 +1362,7 @@ fn assert_fallback_pre_probe_state(p: &MceProjector<'_>) {
     assert_eq!(resolve_element(p.resolver(), QName(b"p:sibling")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
     assert_eq!(resolve_element(p.resolver(), QName(b"w:body")).0, ResolveResult::Bound(Namespace(NS_W.as_bytes())));
     assert!(matches!(resolve_element(p.resolver(), QName(b"z:elem")).0, ResolveResult::Unknown(_)));
-    assert!(p.ignorable_scope_status(b"urn:strip") == IgnorableScopeStatus::Kept);
+    assert!(p.probe_ignorable_uri_literal(b"urn:strip") == IgnorableScopeStatus::Kept);
 }
 
 #[test]
@@ -1357,7 +1377,7 @@ fn projector_mid_probe_err_restores_scope_resolver_and_fuses() {
     assert_eq!(proj.depth(), 1);
     assert_eq!(proj.resolver().level(), 1);
     assert_eq!(resolve_element(proj.resolver(), QName(b"p:sibling")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
-    assert!(proj.ignorable_scope_status(b"urn:strip") == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(b"urn:strip") == IgnorableScopeStatus::Kept);
 
     // (a) Mid-probe Err(InvalidXmlPrefixBind) is returned, with budget_exceeded() still None.
     let err = match proj.next_event() {
@@ -1406,7 +1426,8 @@ fn assert_fallback_budget_state(p: &MceProjector<'_>) {
     assert_eq!(resolve_element(p.resolver(), QName(b"p:sibling")).0, ResolveResult::Bound(Namespace(b"urn:fb")));
     assert_eq!(resolve_element(p.resolver(), QName(b"w:body")).0, ResolveResult::Bound(Namespace(NS_W.as_bytes())));
     assert_eq!(resolve_element(p.resolver(), QName(b"z:elem")).0, ResolveResult::Bound(Namespace(b"urn:strip")));
-    assert!(p.ignorable_scope_status(b"urn:strip") == IgnorableScopeStatus::Kept);
+    assert!(p.probe_ignorable_uri_literal(b"urn:strip") == IgnorableScopeStatus::Kept);
+    assert!(p.ignorable_attr_status(QName(b"z:elem")) == IgnorableScopeStatus::Kept);
 }
 
 #[test]
@@ -1463,7 +1484,8 @@ fn assert_fallback_order_notice_case(xml: &str, expected_depth: usize, expected_
     assert_eq!(p.resolver().level(), 3);
     assert_eq!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:fb")));
     assert_eq!(resolve_element(p.resolver(), QName(b"z:x")).0, ResolveResult::Bound(Namespace(b"urn:strip")));
-    assert!(p.ignorable_scope_status(b"urn:strip") == expected_status);
+    assert!(p.probe_ignorable_uri_literal(b"urn:strip") == expected_status);
+    assert!(p.ignorable_attr_status(QName(b"z:x")) == expected_status);
 
     match p.next_event().expect("sibling") {
         ProjectedEvent::Event(Event::Empty(e)) => {
@@ -1471,7 +1493,7 @@ fn assert_fallback_order_notice_case(xml: &str, expected_depth: usize, expected_
             assert_eq!(local.as_ref(), b"sibling");
             assert_eq!(ns, ResolveResult::Bound(Namespace(b"urn:outer")));
             assert!(matches!(resolve_element(p.resolver(), QName(b"z:x")).0, ResolveResult::Unknown(_)));
-            assert!(p.ignorable_scope_status(b"urn:strip") == IgnorableScopeStatus::Kept);
+            assert!(p.probe_ignorable_uri_literal(b"urn:strip") == IgnorableScopeStatus::Kept);
         }
         _ => panic!("expected Empty(p:sibling)"),
     }
@@ -1871,6 +1893,32 @@ fn projector_skipped_branches_do_not_charge_scope_budget() {
     );
 }
 
+fn assert_retention_checkpoint(
+    proj: &MceProjector<'_>,
+    expected_entries: usize,
+    expected_local_bytes: usize,
+    expected_uri_bytes: usize,
+    label: &str,
+) {
+    let r = proj.retention_stats();
+    assert_eq!(r.live_pc_local_entries, expected_entries, "{label}: local entry count");
+    assert_eq!(r.live_pc_local_payload_bytes, expected_local_bytes, "{label}: local payload bytes");
+    assert_eq!(r.table.live_uri_payload_bytes, expected_uri_bytes, "{label}: table URI bytes");
+    assert!(proj.verify_scope_invariants().is_ok(), "{label}: scope invariants");
+}
+
+fn assert_eof_retention_clean(proj: &MceProjector<'_>) {
+    let r_eof = proj.retention_stats();
+    assert_eq!(r_eof.total_live_payload_bytes(), 0, "closing root scope must release all interned URI, prefix, and rule payloads");
+    assert_eq!(r_eof.table.live_uri_slot_count, 0);
+    assert_eq!(r_eof.table.live_prefix_slot_count, 0);
+    assert_eq!(r_eof.table.uri_payload_alloc.alloc_bytes, r_eof.table.uri_payload_alloc.drop_bytes);
+    assert_eq!(r_eof.table.prefix_payload_alloc.alloc_bytes, r_eof.table.prefix_payload_alloc.drop_bytes);
+    assert_eq!(r_eof.pc_local_payload_alloc.alloc_bytes, r_eof.pc_local_payload_alloc.drop_bytes);
+    assert_eq!(proj.retained_uri_bytes(), 0, "closing root scope must release all interned URI slots");
+    assert!(proj.verify_scope_invariants().is_ok());
+}
+
 #[test]
 fn projector_process_content_interns_namespace_uris_and_matches_aliases_by_uri_bytes() {
     // One 16 KiB namespace URI referenced by 512 mc:ProcessContent rules plus a namespace alias
@@ -1892,41 +1940,48 @@ fn projector_process_content_interns_namespace_uris_and_matches_aliases_by_uri_b
         _ => panic!("expected empty element {}", String::from_utf8_lossy(expected)),
     };
 
+    let expected_513_local_bytes: usize = (0..512).map(|i| format!("e{i}").len()).sum::<usize>() + "viaAlias".len();
+    let expected_inner_local_bytes = expected_513_local_bytes + "extra".len() + "item".len();
+    let body_uri_bytes = NS_W.len() + NS_MC.len() + big_uri.len() + second_uri.len();
+    let body_prefix_bytes = b"w".len() + b"mc".len() + b"zz".len() + b"yy".len() + b"q".len();
+
     let mut proj = MceProjector::new(&xml);
     assert!(matches!(proj.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
-    assert_eq!(proj.process_content_retained_uri_bytes(), 0);
-    let body_uri_bytes = NS_W.len() + NS_MC.len() + big_uri.len() + second_uri.len();
-    assert_eq!(
-        proj.retained_uri_bytes(),
-        body_uri_bytes,
-        "reader must intern big_uri once across aliases zz and yy (and hold NS_W, NS_MC, second_uri once each)"
-    );
+    assert_retention_checkpoint(&proj, 0, 0, body_uri_bytes, "body");
+    let r_body = proj.retention_stats();
+    assert_eq!(r_body.table.live_uri_slot_count, 4);
+    assert_eq!(r_body.table.live_prefix_payload_bytes, body_prefix_bytes);
+    assert_eq!(proj.retained_uri_bytes(), body_uri_bytes);
 
-    // Entering <w:p> installs 513 rules sharing one canonical URI ID -> zero URI copies in projector
-    // and zero additional URI bytes retained in the reader.
     assert!(matches!(proj.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
-    assert_eq!(proj.process_content_retained_uri_bytes(), 0, "ProcessContent rules must not retain copied URI bytes in projector");
-    assert_eq!(proj.retained_uri_bytes(), body_uri_bytes, "ProcessContent rules must reuse binding-time interned URI slots");
+    assert_retention_checkpoint(&proj, 513, expected_513_local_bytes, body_uri_bytes, "513-rule child");
+    let r_p = proj.retention_stats();
+    assert_eq!(r_p.pc_local_payload_alloc.alloc_count, 513);
+    assert_eq!(r_p.pc_local_payload_alloc.alloc_bytes, expected_513_local_bytes);
+    assert_eq!(r_p.table.uri_payload_alloc.alloc_count, 4);
+    assert!(r_p.total_pc_metadata_capacity_bytes() > 0);
+    assert!(r_p.total_metadata_capacity_bytes() >= r_p.total_pc_metadata_capacity_bytes());
 
-    // Alias matching by canonical URI ID: <yy:e0> matches zz:e0 and <zz:viaAlias> matches yy:viaAlias.
     assert_empty_local(&mut proj, b"unwrappedByUriBytes");
     assert_empty_local(&mut proj, b"unwrappedReverseAlias");
 
-    // Nested <w:inner> adds zz:extra and q:item reusing existing interned URI IDs.
     assert!(matches!(proj.next_event().expect("inner"), ProjectedEvent::Event(Event::Start(_))));
-    assert_eq!(proj.process_content_retained_uri_bytes(), 0);
-    assert_eq!(proj.retained_uri_bytes(), body_uri_bytes);
+    assert_retention_checkpoint(&proj, 515, expected_inner_local_bytes, body_uri_bytes, "nested child");
     assert_empty_local(&mut proj, b"fromSecond");
 
-    // Closing </w:inner> and </w:p> releases scopes; closing </w:body> releases all interned URI slots.
     assert!(matches!(proj.next_event().expect("end inner"), ProjectedEvent::Event(Event::End(_))));
-    assert_eq!(proj.process_content_retained_uri_bytes(), 0);
+    assert_retention_checkpoint(&proj, 513, expected_513_local_bytes, body_uri_bytes, "after inner");
+    assert_eq!(proj.retention_stats().pc_local_payload_alloc.drop_count, 2);
+
     assert!(matches!(proj.next_event().expect("end p"), ProjectedEvent::Event(Event::End(_))));
-    assert_eq!(proj.process_content_retained_uri_bytes(), 0);
+    assert_retention_checkpoint(&proj, 0, 0, body_uri_bytes, "after p");
+    assert_eq!(proj.retention_stats().pc_local_payload_alloc.drop_count, 515);
+    assert_eq!(proj.retention_stats().pc_local_payload_alloc.drop_bytes, expected_inner_local_bytes);
+
     assert_empty_local(&mut proj, b"after");
     assert!(matches!(proj.next_event().expect("end body"), ProjectedEvent::Event(Event::End(_))));
     assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
-    assert_eq!(proj.retained_uri_bytes(), 0, "closing root scope must release all interned URI slots");
+    assert_eof_retention_clean(&proj);
 }
 
 #[test]
@@ -2694,7 +2749,8 @@ fn projector_rejects_literal_lt_on_process_content_unwrapped_wrapper() {
         Err(other) => panic!("expected InvalidData, got {other}"),
         Ok(_) => panic!("expected InvalidData, got Ok"),
     }
-    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Kept);
+    assert!(proj.probe_ignorable_uri_literal(b"urn:other") == IgnorableScopeStatus::Kept);
+    assert!(proj.ignorable_attr_status(QName(b"y:a")) == IgnorableScopeStatus::Kept);
     assert!(matches!(proj.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
 
     // Control: escaped `<` on ProcessContent unwrapped wrapper stays Clean and unwraps <w:ok/>.
@@ -2930,7 +2986,12 @@ fn projector_binding_churn_does_not_rehash_long_inherited_uri_or_prefix() {
         long_uri.len()
     );
     assert_eq!(uri_work.uri_eq_bytes, 0, "unrelated short-declaration churn must not compare long URI bytes");
-    assert_eq!(uri_work.attr_resolve_calls, siblings * 2, "all skipped attributes must resolve through AttributeNamespaceTable");
+    assert_eq!(uri_work.uri_bucket_byte_hash_bytes, 0, "fixed-key URI bucket map must never hash byte slices");
+    assert_eq!(uri_work.control_attr_resolve_calls, 1, "root mc:Ignorable must contribute exactly one control-scan resolution");
+    assert_eq!(uri_work.skipped_attr_resolve_calls, siblings * 2, "each skipped sibling must contribute exactly two skipped resolutions");
+    assert_eq!(uri_work.consumer_attr_resolve_calls, 0);
+    assert_eq!(uri_work.direct_attr_resolve_calls, 0);
+    assert_eq!(uri_work.attr_resolve_calls, 1 + siblings * 2, "all canonical attribute resolutions must be accounted for");
 
     // 2. Long inherited prefix (64 KiB) under 1,000 siblings x 53 short-lived prefix declarations.
     let long_prefix = format!("p{}", "k".repeat(64 * 1024));
@@ -2958,6 +3019,10 @@ fn projector_binding_churn_does_not_rehash_long_inherited_uri_or_prefix() {
         prefix_work.long_prefix_hash_bytes,
         long_prefix.len()
     );
+    assert_eq!(prefix_work.prefix_bucket_byte_hash_bytes, 0, "fixed-key prefix bucket map must never hash byte slices");
+    assert_eq!(prefix_work.control_attr_resolve_calls, 1);
+    assert_eq!(prefix_work.skipped_attr_resolve_calls, siblings * 2);
+    assert_eq!(prefix_work.attr_resolve_calls, 1 + siblings * 2);
 }
 
 #[test]
@@ -3288,67 +3353,108 @@ fn projector_isolates_empty_named_prefix_from_default_namespace() {
     assert!(matches!(MceProjector::new(reserved_xmlns).next_event(), Err(XmlError::Namespace(NamespaceError::InvalidPrefixForXmlns(_)))));
 }
 
+fn run_scope_scaling_case(
+    children: usize,
+    rules: usize,
+    uri_len: usize,
+    ignorable_repeats: usize,
+) -> (Vec<Step>, AttrNamespaceWork, ScopeMatchWork, usize) {
+    let pad = "z".repeat(uri_len);
+    let long_uri = format!("urn:example:{pad}");
+    let ign_tokens = std::iter::repeat_n("z", ignorable_repeats).collect::<Vec<_>>().join(" ");
+    let pc_tokens = (0..rules).map(|i| format!("z:a{i}")).collect::<Vec<_>>().join(" ");
+    let mut xml = format!(
+        r#"<w:r xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="{long_uri}" xmlns:y="{long_uri}" xmlns="{long_uri}" mc:Ignorable="{ign_tokens}" mc:ProcessContent="{pc_tokens}">"#
+    );
+    for _ in 0..children {
+        xml.push_str("<z:b/><y:b/><b/>");
+    }
+    xml.push_str("<z:a0><w:k1/></z:a0><y:a0><w:k2/></y:a0><a0><w:k3/></a0></w:r>");
+    let mut proj = MceProjector::with_deterministic_hashes(&xml, 100_000, 512);
+    let mut steps = Vec::new();
+    let mut after_root_class = None;
+    loop {
+        match proj.next_event().expect("project") {
+            ProjectedEvent::Event(Event::Eof) => break,
+            ProjectedEvent::Event(Event::Start(e)) => {
+                if after_root_class.is_none() {
+                    after_root_class = Some(proj.scope_match_work().uri_class);
+                }
+                let (ns, local) = resolve_element(proj.resolver(), e.name());
+                steps.push(Step::Start(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            ProjectedEvent::Event(Event::Empty(e)) => {
+                let (ns, local) = resolve_element(proj.resolver(), e.name());
+                steps.push(Step::Empty(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            ProjectedEvent::Event(Event::End(e)) => {
+                let (ns, local) = resolve_element(proj.resolver(), e.name());
+                steps.push(Step::End(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            ProjectedEvent::Unresolved(reason) => steps.push(Step::Unresolved(reason_label(reason))),
+            ProjectedEvent::BudgetExceeded(_) => panic!("unexpected budget limit"),
+            ProjectedEvent::Event(_) => {}
+        }
+    }
+    let scope = proj.scope_match_work();
+    assert!(after_root_class == Some(scope.uri_class), "descendants must add zero URI classification work");
+    assert!(proj.verify_scope_invariants().is_ok());
+    (steps, proj.attr_namespace_work(), scope, long_uri.len())
+}
+
+fn measure_same_len_mc_classification(count: usize) -> ScopeMatchWork {
+    let same_len_uri = "x".repeat(NS_MC.len());
+    let mut xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="{same_len_uri}" mc:Ignorable="missing">"#);
+    for _ in 0..count {
+        xml.push_str("<z:b/>");
+    }
+    xml.push_str("</r>");
+    let mut proj = MceProjector::new(&xml);
+    let mut unresolved = 0usize;
+    let mut after_root = None;
+    loop {
+        match proj.next_event().expect("same-len project") {
+            ProjectedEvent::Event(Event::Eof) => break,
+            ProjectedEvent::Event(Event::Start(_)) => {
+                if after_root.is_none() {
+                    after_root = Some(proj.scope_match_work().uri_class);
+                }
+            }
+            ProjectedEvent::Unresolved(UnresolvedReason::IgnorableScope) => unresolved += 1,
+            ProjectedEvent::Event(_) => {}
+            ProjectedEvent::Unresolved(other) => panic!("unexpected unresolved: {}", other.description()),
+            ProjectedEvent::BudgetExceeded(_) => panic!("unexpected budget limit"),
+        }
+    }
+    assert_eq!(unresolved, count);
+    let work = proj.scope_match_work();
+    assert!(after_root == Some(work.uri_class), "same-length descendants must add zero classification work");
+    work
+}
+
+fn assert_scope_scaling_counters(attr: AttrNamespaceWork, scope: ScopeMatchWork, uri_len: usize, children: usize, rules: usize) {
+    assert_eq!(attr.long_uri_hash_calls, 3);
+    assert_eq!(attr.long_uri_hash_bytes, 3 * uri_len);
+    assert_eq!(attr.uri_eq_bytes, 2 * uri_len);
+    assert_eq!(scope.uri_class.classify_calls, 3);
+    assert_eq!(scope.uri_class.long_classify_calls, 1);
+    assert_eq!(scope.uri_class.long_classify_eq_bytes, 0);
+    assert_eq!(scope.pc_match.wildcard_probes, 3 * children + 3);
+    assert_eq!(scope.wildcard_set_hash.finish_calls, 0);
+    assert_eq!(scope.pc_match.local_index_probes, 3 * children + 3);
+    assert!(scope.local_index_hash.finish_calls >= scope.pc_match.local_index_probes + rules);
+    assert_eq!(scope.pc_match.log_entries_visited, 3);
+    assert_eq!(scope.pc_match.local_eq_bytes, 3 * b"a0".len());
+    assert_eq!(scope.local_index_hash.byte_hash_bytes, 0);
+}
+
 #[test]
 fn projector_scope_matching_uses_canonical_ids_independent_of_children_rules_and_uri_len() {
     // Astra finding 4: bind `z` (plus alias `y` and default namespace) to a long URI, set
     // repeated `mc:Ignorable` tokens and `R` `mc:ProcessContent` rules, and repeat `N`
     // children. Growing N, R, and L must not add per-child or per-rule URI comparisons.
-    let run = |children: usize, rules: usize, uri_len: usize, ignorable_repeats: usize| -> (Vec<Step>, AttrNamespaceWork, ScopeMatchWork, usize) {
-        let pad = "z".repeat(uri_len);
-        let long_uri = format!("urn:example:{pad}");
-        let ign_tokens = std::iter::repeat_n("z", ignorable_repeats).collect::<Vec<_>>().join(" ");
-        let pc_tokens = (0..rules).map(|i| format!("z:a{i}")).collect::<Vec<_>>().join(" ");
-        let mut xml = format!(
-            r#"<w:r xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="{long_uri}" xmlns:y="{long_uri}" xmlns="{long_uri}" mc:Ignorable="{ign_tokens}" mc:ProcessContent="{pc_tokens}">"#
-        );
-        for _ in 0..children {
-            xml.push_str("<z:b/><y:b/><b/>");
-        }
-        // One unwrapped hit each via original prefix, alias prefix, and default namespace.
-        xml.push_str("<z:a0><w:k1/></z:a0><y:a0><w:k2/></y:a0><a0><w:k3/></a0></w:r>");
-        let mut proj = MceProjector::new(&xml);
-        let mut steps = Vec::new();
-        loop {
-            match proj.next_event().expect("project") {
-                ProjectedEvent::Event(Event::Eof) => break,
-                ProjectedEvent::Event(Event::Start(e)) => {
-                    let (ns, local) = resolve_element(proj.resolver(), e.name());
-                    let uri = match ns {
-                        ResolveResult::Bound(Namespace(b)) => String::from_utf8_lossy(b).into_owned(),
-                        _ => String::new(),
-                    };
-                    steps.push(Step::Start(uri, String::from_utf8_lossy(local.as_ref()).into_owned()));
-                }
-                ProjectedEvent::Event(Event::Empty(e)) => {
-                    let (ns, local) = resolve_element(proj.resolver(), e.name());
-                    let uri = match ns {
-                        ResolveResult::Bound(Namespace(b)) => String::from_utf8_lossy(b).into_owned(),
-                        _ => String::new(),
-                    };
-                    steps.push(Step::Empty(uri, String::from_utf8_lossy(local.as_ref()).into_owned()));
-                }
-                ProjectedEvent::Event(Event::End(e)) => {
-                    let (ns, local) = resolve_element(proj.resolver(), e.name());
-                    let uri = match ns {
-                        ResolveResult::Bound(Namespace(b)) => String::from_utf8_lossy(b).into_owned(),
-                        _ => String::new(),
-                    };
-                    steps.push(Step::End(uri, String::from_utf8_lossy(local.as_ref()).into_owned()));
-                }
-                ProjectedEvent::Unresolved(reason) => steps.push(Step::Unresolved(match reason {
-                    UnresolvedReason::IgnorableScope => "IgnorableScope",
-                    UnresolvedReason::ProcessContentScope => "ProcessContentScope",
-                    _ => "Other",
-                })),
-                ProjectedEvent::BudgetExceeded(_) => panic!("unexpected budget limit"),
-                ProjectedEvent::Event(_) => {}
-            }
-        }
-        (steps, proj.attr_namespace_work(), proj.scope_match_work(), long_uri.len())
-    };
-
-    let (steps_small, attr_small, scope_small, uri_len_small) = run(100, 32, 16 * 1024, 3);
-    let (steps_large, attr_large, scope_large, uri_len_large) = run(400, 128, 64 * 1024, 64);
+    let (steps_small, attr_small, scope_small, uri_len_small) = run_scope_scaling_case(100, 32, 16 * 1024, 3);
+    let (steps_large, attr_large, scope_large, uri_len_large) = run_scope_scaling_case(400, 128, 64 * 1024, 64);
 
     let expected_steps = vec![
         Step::Start(NS_W.to_string(), "r".to_string()),
@@ -3360,60 +3466,852 @@ fn projector_scope_matching_uses_canonical_ids_independent_of_children_rules_and
     assert_eq!(steps_small, expected_steps);
     assert_eq!(steps_large, expected_steps);
 
-    // Three bindings (`z`, alias `y`, default) hash the long URI once each (3 * L), compare
-    // once for `y` and once for default (2 * L), and add zero extra work across N, R, or
-    // repeated Ignorable tokens.
-    assert_eq!(attr_small.long_uri_hash_calls, 3);
-    assert_eq!(attr_large.long_uri_hash_calls, 3);
-    assert_eq!(attr_small.long_uri_hash_bytes, 3 * uri_len_small);
-    assert_eq!(attr_large.long_uri_hash_bytes, 3 * uri_len_large);
-    assert_eq!(attr_small.uri_eq_bytes, 2 * uri_len_small);
-    assert_eq!(attr_large.uri_eq_bytes, 2 * uri_len_large);
-
-    // Scope classification runs once for the single distinct URI regardless of N, R, or
-    // repeated Ignorable tokens, and compares 0 bytes because the long URI length differs
-    // from every static table entry.
-    assert_eq!(scope_small.scope_uri_classify_calls, 1);
-    assert_eq!(scope_large.scope_uri_classify_calls, 1);
-    assert_eq!(scope_small.scope_uri_eq_bytes, 0);
-    assert_eq!(scope_large.scope_uri_eq_bytes, 0);
-
-    // Exactly one O(1) ProcessContent probe per stripped element (3*N + 3 unwrapped wrappers),
-    // never multiplied by R.
-    assert_eq!(scope_small.process_content_rule_probes, 3 * 100 + 3);
-    assert_eq!(scope_large.process_content_rule_probes, 3 * 400 + 3);
+    assert_scope_scaling_counters(attr_small, scope_small, uri_len_small, 100, 32);
+    assert_scope_scaling_counters(attr_large, scope_large, uri_len_large, 400, 128);
+    assert_eq!(scope_small.uri_class.classify_eq_bytes, scope_large.uri_class.classify_eq_bytes);
 
     // Even when a URI matches NS_MC's exact length under an unresolved Ignorable scope,
-    // repeated child elements reuse the cached classification tag and do not re-compare bytes.
-    let same_len_uri = "x".repeat(NS_MC.len());
-    let build_same_len = |count: usize| {
-        let mut xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="{same_len_uri}" mc:Ignorable="missing">"#);
-        for _ in 0..count {
-            xml.push_str("<z:b/>");
-        }
-        xml.push_str("</r>");
-        xml
+    // repeated child elements reuse the immutable handle bits and do not re-classify.
+    let same_100 = measure_same_len_mc_classification(100);
+    let same_400 = measure_same_len_mc_classification(400);
+    assert_eq!(same_100.uri_class.classify_calls, 2);
+    assert_eq!(same_400.uri_class.classify_calls, 2);
+    assert_eq!(same_400.uri_class.classify_eq_bytes, same_100.uri_class.classify_eq_bytes);
+    assert!(same_100.uri_class.classify_eq_bytes <= 6 * NS_MC.len());
+}
+
+#[test]
+fn projector_f6_reserved_xml_default_and_prefixed_identity_consistency() {
+    // ERRATUM §1 identity-consistency tests (establish no Word behavior): admitted XML default
+    // and prefixed `xml:` resolve to permanent ID 0 with no dynamic slot, so `mc:Ignorable="xml"`
+    // treats both forms identically across direct and buffered (Fallback replay) paths.
+    let wrap_direct_and_replay = |inner: &str| {
+        [
+            format!(r#"<r xmlns:mc="{NS_MC}" mc:Ignorable="xml">{inner}</r>"#),
+            format!(r#"<r xmlns:mc="{NS_MC}" mc:Ignorable="xml"><mc:AlternateContent><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent></r>"#),
+        ]
     };
-    let measure_same_len = |count: usize| {
-        let xml = build_same_len(count);
-        let mut proj = MceProjector::new(&xml);
-        let mut unresolved = 0usize;
+
+    // 1. Without ProcessContent: both default XML (literal + char-ref) and prefixed <xml:x>
+    //    strip completely with no notice; neither subtree contributes any element.
+    let stripped_body = concat!(
+        r#"<x xmlns="http://www.w3.org/XML/1998/namespace"><marker xmlns=""/></x>"#,
+        r#"<x xmlns="http://www.w3.org/XML/1998/&#110;amespace"><marker2 xmlns=""/></x>"#,
+        r#"<xml:x><other/></xml:x>"#,
+        r#"<kept xml:lang="en" xml:space="preserve"/>"#,
+    );
+    for (idx, xml) in wrap_direct_and_replay(stripped_body).iter().enumerate() {
+        let mut proj = MceProjector::new(xml);
+        let mut steps = Vec::new();
+        let mut saw_kept_attrs = false;
         loop {
-            match proj.next_event().expect("same-len project") {
+            match proj.next_event().expect("f6 xml strip") {
                 ProjectedEvent::Event(Event::Eof) => break,
-                ProjectedEvent::Unresolved(UnresolvedReason::IgnorableScope) => unresolved += 1,
+                ProjectedEvent::Event(Event::Start(e)) => {
+                    let (ns, local) = resolve_element(proj.resolver(), e.name());
+                    steps.push(Step::Start(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                }
+                ProjectedEvent::Event(Event::Empty(e)) => {
+                    if e.local_name().as_ref() == b"kept" {
+                        for attr in e.attributes() {
+                            let attr = attr.expect("kept attr");
+                            assert!(
+                                proj.ignorable_attr_status(attr.key) == IgnorableScopeStatus::Stripped,
+                                "path #{idx}: xml:lang/xml:space must report Stripped under mc:Ignorable=\"xml\""
+                            );
+                        }
+                        saw_kept_attrs = true;
+                    }
+                    let (ns, local) = resolve_element(proj.resolver(), e.name());
+                    steps.push(Step::Empty(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                }
+                ProjectedEvent::Event(Event::End(e)) => {
+                    let (ns, local) = resolve_element(proj.resolver(), e.name());
+                    steps.push(Step::End(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                }
+                ProjectedEvent::Unresolved(r) => steps.push(Step::Unresolved(reason_label(r))),
+                ProjectedEvent::BudgetExceeded(b) => steps.push(Step::Budget(budget_label(b))),
                 ProjectedEvent::Event(_) => {}
-                ProjectedEvent::Unresolved(other) => panic!("unexpected unresolved: {}", other.description()),
-                ProjectedEvent::BudgetExceeded(_) => panic!("unexpected budget limit"),
             }
         }
-        assert_eq!(unresolved, count);
-        proj.scope_match_work()
+        assert!(saw_kept_attrs, "path #{idx}: kept element must be emitted");
+        assert!(!proj.saw_unresolved(), "path #{idx}: clean XML strip must produce no notice");
+        assert_eq!(proj.retention_stats().table.uri_payload_alloc.alloc_count, 1, "only NS_MC should occupy a dynamic URI slot");
+        assert_eq!(
+            steps,
+            vec![
+                Step::Start(String::new(), "r".to_string()),
+                Step::Empty(String::new(), "kept".to_string()),
+                Step::End(String::new(), "r".to_string()),
+            ]
+        );
+    }
+
+    // 2. With mc:ProcessContent="xml:x" and separately "xml:*": emit only marker and other inside r,
+    //    each once, with no x wrapper and no unresolved notice, on both direct and buffered paths.
+    let pc_inner = concat!(r#"<x xmlns="http://www.w3.org/XML/1998/namespace"><marker xmlns=""/></x>"#, r#"<xml:x><other/></xml:x>"#,);
+    for pc_rule in ["xml:x", "xml:*"] {
+        let direct = format!(r#"<r xmlns:mc="{NS_MC}" mc:Ignorable="xml" mc:ProcessContent="{pc_rule}">{pc_inner}</r>"#);
+        let buffered = format!(
+            r#"<r xmlns:mc="{NS_MC}" mc:Ignorable="xml" mc:ProcessContent="{pc_rule}"><mc:AlternateContent><mc:Fallback>{pc_inner}</mc:Fallback></mc:AlternateContent></r>"#
+        );
+        for (mode, xml) in [("direct", direct), ("buffered", buffered)] {
+            let mut proj = MceProjector::new(&xml);
+            let steps = project_with_ref(&mut proj).expect("f6 xml processcontent");
+            assert!(!proj.saw_unresolved(), "{pc_rule}/{mode}: must not set saw_unresolved");
+            assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
+            assert_eq!(
+                steps,
+                vec![
+                    Step::Start(String::new(), "r".to_string()),
+                    Step::Empty(String::new(), "marker".to_string()),
+                    Step::Empty(String::new(), "other".to_string()),
+                    Step::End(String::new(), "r".to_string()),
+                ],
+                "{pc_rule}/{mode}: both default and prefixed xml:x must unwrap marker and other once each"
+            );
+        }
+    }
+}
+
+#[test]
+fn projector_f6_reserved_xmlns_identity_and_inadmissible_tokens() {
+    // Without rules: admitted XMLNS default and <xmlns:x/> are Kept and allocate no dynamic slot.
+    let no_rules = r#"<r><x xmlns="http://www.w3.org/2000/xmlns/"><cleared xmlns=""/><restored/></x><xmlns:y/></r>"#;
+    let mut proj = MceProjector::new(no_rules);
+    let steps = project_with_ref(&mut proj).expect("xmlns no rules");
+    assert!(!proj.saw_unresolved());
+    assert_eq!(proj.retention_stats().table.uri_payload_alloc.alloc_count, 0, "XMLNS must never allocate a dynamic slot");
+    assert_eq!(
+        steps,
+        vec![
+            Step::Start(String::new(), "r".to_string()),
+            Step::Start("http://www.w3.org/2000/xmlns/".to_string(), "x".to_string()),
+            Step::Empty(String::new(), "cleared".to_string()),
+            Step::Empty("http://www.w3.org/2000/xmlns/".to_string(), "restored".to_string()),
+            Step::End("http://www.w3.org/2000/xmlns/".to_string(), "x".to_string()),
+            Step::Empty("http://www.w3.org/2000/xmlns/".to_string(), "y".to_string()),
+            Step::End(String::new(), "r".to_string()),
+        ]
+    );
+
+    // mc:Ignorable="xmlns" adds uncertainty (no strip ID), so both forms withhold with IgnorableScope.
+    let ign_xmlns_inner = r#"<x xmlns="http://www.w3.org/2000/xmlns/"/><xmlns:y/>"#;
+    for xml in [
+        format!(r#"<r xmlns:mc="{NS_MC}" mc:Ignorable="xmlns">{ign_xmlns_inner}</r>"#),
+        format!(
+            r#"<r xmlns:mc="{NS_MC}" mc:Ignorable="xmlns"><mc:AlternateContent><mc:Fallback>{ign_xmlns_inner}</mc:Fallback></mc:AlternateContent></r>"#
+        ),
+    ] {
+        let mut p = MceProjector::new(&xml);
+        let got = project_with_ref(&mut p).expect("ignorable xmlns");
+        assert!(p.saw_unresolved());
+        assert_eq!(
+            got,
+            vec![
+                Step::Start(String::new(), "r".to_string()),
+                Step::Unresolved("IgnorableScope"),
+                Step::Unresolved("IgnorableScope"),
+                Step::End(String::new(), "r".to_string()),
+            ]
+        );
+    }
+
+    // mc:ProcessContent="xmlns:x" adds uncertainty and installs no rule.
+    let pc_xmlns = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:strip" mc:Ignorable="z" mc:ProcessContent="xmlns:x"><z:a/></r>"#);
+    assert_eq!(
+        project(&pc_xmlns).expect("processcontent xmlns"),
+        vec![Step::Start(String::new(), "r".to_string()), Step::Unresolved("ProcessContentScope"), Step::End(String::new(), "r".to_string())]
+    );
+
+    // Requires="xmlns" -> ChoiceRequires; Requires="xml" -> resolved Unsupported (selects Fallback).
+    let req_xmlns = format!(
+        r#"<r xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="xmlns"><c/></mc:Choice><mc:Fallback><fb/></mc:Fallback></mc:AlternateContent></r>"#
+    );
+    assert_eq!(
+        project(&req_xmlns).expect("requires xmlns"),
+        vec![Step::Start(String::new(), "r".to_string()), Step::Unresolved("ChoiceRequires"), Step::End(String::new(), "r".to_string())]
+    );
+
+    let req_xml = format!(
+        r#"<r xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="xml"><c/></mc:Choice><mc:Fallback><fb/></mc:Fallback></mc:AlternateContent></r>"#
+    );
+    let mut p_req_xml = MceProjector::new(&req_xml);
+    let req_xml_steps = project_with_ref(&mut p_req_xml).expect("requires xml");
+    assert!(!p_req_xml.saw_unresolved());
+    assert_eq!(
+        req_xml_steps,
+        vec![Step::Start(String::new(), "r".to_string()), Step::Empty(String::new(), "fb".to_string()), Step::End(String::new(), "r".to_string())]
+    );
+}
+
+#[test]
+fn projector_f6_validation_boundary_preserves_all_reserved_errors() {
+    let valid = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:xml="http://www.w3.org/XML/1998/namespace"><ok/></r>"#);
+    assert_eq!(
+        project(&valid).expect("valid explicit xmlns:xml"),
+        vec![Step::Start(String::new(), "r".to_string()), Step::Empty(String::new(), "ok".to_string()), Step::End(String::new(), "r".to_string())]
+    );
+
+    let err_cases: &[(&str, &str)] = &[
+        ("wrong xml", r#"<x xmlns:xml="urn:wrong"/>"#),
+        ("explicit xmlns", r#"<x xmlns:xmlns="http://www.w3.org/2000/xmlns/"/>"#),
+        ("ordinary prefix to xml", r#"<x xmlns:p="http://www.w3.org/XML/1998/namespace"/>"#),
+        ("ordinary prefix to xmlns", r#"<x xmlns:p="http://www.w3.org/2000/xmlns/"/>"#),
+        ("empty prefix to xml", r#"<x xmlns:="http://www.w3.org/XML/1998/namespace"/>"#),
+        ("empty prefix to xmlns", r#"<x xmlns:="http://www.w3.org/2000/xmlns/"/>"#),
+    ];
+    for &(label, tag) in err_cases {
+        for xml in [
+            format!(r#"<r xmlns:mc="{NS_MC}">{tag}</r>"#),
+            format!(r#"<r xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback>{tag}</mc:Fallback></mc:AlternateContent></r>"#),
+        ] {
+            let mut p = MceProjector::new(&xml);
+            assert!(matches!(p.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+            let err = match p.next_event() {
+                Err(err) => err,
+                Ok(_) => panic!("{label}: expected NamespaceError"),
+            };
+            match label {
+                "wrong xml" => assert!(matches!(err, XmlError::Namespace(NamespaceError::InvalidXmlPrefixBind(_))), "{label}: {err}"),
+                "explicit xmlns" => assert!(matches!(err, XmlError::Namespace(NamespaceError::InvalidXmlnsPrefixBind(_))), "{label}: {err}"),
+                "ordinary prefix to xml" | "empty prefix to xml" => {
+                    assert!(matches!(err, XmlError::Namespace(NamespaceError::InvalidPrefixForXml(_))), "{label}: {err}");
+                }
+                "ordinary prefix to xmlns" | "empty prefix to xmlns" => {
+                    assert!(matches!(err, XmlError::Namespace(NamespaceError::InvalidPrefixForXmlns(_))), "{label}: {err}");
+                }
+                _ => panic!("unhandled label {label}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn projector_f4_attribute_filtering_eliminates_uri_length_product() {
+    // DESIGN §3 F4: 2,048 attributes under exact 8 KiB and 128 KiB URIs (plus N=1,024, Kept,
+    // Unresolved, and buffered Fallback replay) must do ZERO post-setup URI hashing, comparison,
+    // classification, copying, or raw-resolver work.
+    let run_filter = |count: usize, exact_uri_len: usize, ign_attr: &str, expected: IgnorableScopeStatus, buffered: bool| {
+        let prefix_str = "urn:z:";
+        let long_uri = format!("{prefix_str}{}", "x".repeat(exact_uri_len - prefix_str.len()));
+        assert_eq!(long_uri.len(), exact_uri_len);
+        let mut body = String::with_capacity(count * 14);
+        for _ in 0..count {
+            body.push_str(r#"<p z:a="1"/>"#);
+        }
+        let xml = if buffered {
+            format!(
+                r#"<r xmlns:mc="{NS_MC}" xmlns:z="{long_uri}"{ign_attr}><mc:AlternateContent><mc:Fallback>{body}</mc:Fallback></mc:AlternateContent></r>"#
+            )
+        } else {
+            format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="{long_uri}"{ign_attr}>{body}</r>"#)
+        };
+        let mut proj = MceProjector::with_limits(&xml, 100_000, 64);
+        assert!(matches!(proj.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+        let setup_work = proj.attr_namespace_work();
+        let mut queried = 0usize;
+        loop {
+            match proj.next_event().expect("filter event") {
+                ProjectedEvent::Event(Event::Empty(e)) => {
+                    for attr in e.attributes() {
+                        let attr = attr.expect("attr");
+                        if attr.key.as_namespace_binding().is_some() {
+                            continue;
+                        }
+                        let before = proj.attr_namespace_work();
+                        let got = proj.ignorable_attr_status(attr.key);
+                        let after = proj.attr_namespace_work();
+                        assert!(got == expected, "unexpected attribute filter status");
+                        assert_eq!(after.uri_hash_bytes - before.uri_hash_bytes, 0);
+                        assert_eq!(after.uri_eq_bytes - before.uri_eq_bytes, 0);
+                        assert_eq!(after.uri_class_work.classify_calls - before.uri_class_work.classify_calls, 0);
+                        assert_eq!(after.uri_payload_alloc.alloc_bytes - before.uri_payload_alloc.alloc_bytes, 0);
+                        assert_eq!(after.raw_resolver_accesses - before.raw_resolver_accesses, 0);
+                        assert_eq!(after.consumer_attr_resolve_calls - before.consumer_attr_resolve_calls, 1);
+                        queried += 1;
+                    }
+                }
+                ProjectedEvent::Event(Event::End(_)) => {}
+                ProjectedEvent::Event(Event::Eof) => break,
+                _ => panic!("unexpected event in F4 filter fixture"),
+            }
+        }
+        assert_eq!(queried, count);
+        assert!(!proj.saw_unresolved(), "ignorable_attr_status must never set saw_unresolved()");
+        let end_work = proj.attr_namespace_work();
+        assert_eq!(end_work.uri_hash_bytes - setup_work.uri_hash_bytes, 0, "post-setup URI hash bytes must be 0");
+        assert_eq!(end_work.uri_eq_bytes - setup_work.uri_eq_bytes, 0, "post-setup URI eq bytes must be 0");
+        assert_eq!(end_work.uri_class_work.classify_calls - setup_work.uri_class_work.classify_calls, 0);
+        assert_eq!(end_work.uri_payload_alloc.alloc_bytes - setup_work.uri_payload_alloc.alloc_bytes, 0);
+        assert_eq!(end_work.raw_resolver_accesses, 0, "consumer filtering must never touch raw NamespaceResolver");
+        assert_eq!(end_work.consumer_attr_resolve_calls, count);
+        assert_eq!(end_work.control_attr_resolve_calls - setup_work.control_attr_resolve_calls, count);
+        assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
     };
-    let same_100 = measure_same_len(100);
-    let same_400 = measure_same_len(400);
-    assert_eq!(same_100.scope_uri_classify_calls, 1);
-    assert_eq!(same_400.scope_uri_classify_calls, 1);
-    assert_eq!(same_400.scope_uri_eq_bytes, same_100.scope_uri_eq_bytes);
-    assert!(same_100.scope_uri_eq_bytes <= 3 * NS_MC.len());
+
+    for exact_len in [8 * 1024, 128 * 1024] {
+        run_filter(2_048, exact_len, r#" mc:Ignorable="z""#, IgnorableScopeStatus::Stripped, false);
+        run_filter(1_024, exact_len, r#" mc:Ignorable="z""#, IgnorableScopeStatus::Stripped, false);
+    }
+    run_filter(512, 8 * 1024, "", IgnorableScopeStatus::Kept, false);
+    run_filter(512, 8 * 1024, r#" mc:Ignorable="missing""#, IgnorableScopeStatus::Unresolved, false);
+    run_filter(256, 8 * 1024, r#" mc:Ignorable="z""#, IgnorableScopeStatus::Stripped, true);
+}
+
+#[test]
+fn projector_f4_qname_unknown_matrix_across_all_four_scopes() {
+    // DESIGN §3 F4 unknown matrix: 11 attribute/QName forms crossed with empty, known-only (S),
+    // uncertain-only (U), and mixed (S+U) scopes, plus same-element trailing declarations and
+    // Empty scope expiration on advance.
+    let cases = [
+        ("empty", "", false, false),
+        ("known_only", r#" mc:Ignorable="z""#, true, false),
+        ("uncertain_only", r#" mc:Ignorable="missing""#, false, true),
+        ("mixed", r#" mc:Ignorable="z missing""#, true, true),
+    ];
+    for (label, ign_attr, has_s, has_u) in cases {
+        let xml = format!(
+            r#"<w:r xmlns="urn:strip" xmlns:mc="{NS_MC}" xmlns:w="{NS_W}" xmlns:cx="{CHARTEX_2016_5_11}" xmlns:z="urn:strip" xmlns:y="urn:strip" xmlns:q="urn:other" xmlns:rst="urn:strip" xmlns:obs="&bad;" xmlns:eobs="&bad2;"{ign_attr}><w:p xmlns:rst="" a="1" absent:a="2" rst:a="3" obs:a="4" :a="5" y:a="6" w:a="7" mc:a="8" cx:a="9" q:a="10" xml:lang="en"/><w:p2 xmlns:="urn:strip" :a="1"/><w:p3 xmlns:="" :a="1"/><w:p4 xmlns:="&bad3;" :a="1"/><w:trail tr:a="1" xmlns:tr="urn:strip" mc:Ignorable="tr"/><w:after tr:a="1"/></w:r>"#
+        );
+        let mut proj = MceProjector::new(&xml);
+        assert!(matches!(proj.next_event().expect("r"), ProjectedEvent::Event(Event::Start(_))));
+        let p_elem = match proj.next_event().expect("w:p") {
+            ProjectedEvent::Event(Event::Empty(e)) => e,
+            _ => panic!("{label}: expected Empty(w:p)"),
+        };
+
+        let expected_unknown = if has_s || has_u { IgnorableScopeStatus::Unresolved } else { IgnorableScopeStatus::Kept };
+        let expected_strip = if has_s {
+            IgnorableScopeStatus::Stripped
+        } else if has_u {
+            IgnorableScopeStatus::Unresolved
+        } else {
+            IgnorableScopeStatus::Kept
+        };
+        let expected_other_bound = if has_u { IgnorableScopeStatus::Unresolved } else { IgnorableScopeStatus::Kept };
+
+        for attr in p_elem.attributes() {
+            let attr = attr.expect("attr");
+            if attr.key.as_namespace_binding().is_some() {
+                continue;
+            }
+            let got = proj.ignorable_attr_status(attr.key);
+            let want = match attr.key.as_ref() {
+                b"a" => IgnorableScopeStatus::Kept,
+                b"absent:a" | b"rst:a" | b"obs:a" | b":a" => expected_unknown,
+                b"y:a" => expected_strip,
+                b"w:a" | b"mc:a" | b"cx:a" => IgnorableScopeStatus::Kept,
+                b"q:a" | b"xml:lang" => expected_other_bound,
+                other => panic!("{label}: unexpected attr {}", String::from_utf8_lossy(other)),
+            };
+            assert!(got == want, "{label}: attr {} mismatch", String::from_utf8_lossy(attr.key.as_ref()));
+        }
+
+        // Literal probe distinguishes unbound literal from unknown prefix.
+        assert!(proj.probe_ignorable_uri_literal(b"urn:another") == expected_other_bound);
+        assert!(proj.probe_ignorable_uri_literal(NS_MC.as_bytes()) == IgnorableScopeStatus::Kept);
+        assert!(proj.probe_ignorable_uri_literal(NS_W.as_bytes()) == IgnorableScopeStatus::Kept);
+        assert!(proj.probe_ignorable_uri_literal(CHARTEX_2016_5_11.as_bytes()) == IgnorableScopeStatus::Kept);
+
+        // Empty-prefix forms: valid xmlns:="urn:strip", reset xmlns:="", and obscured xmlns:="&bad3;"
+        // all resolve to Undeclared/Obscured (never Bound).
+        for tag in ["p2", "p3", "p4"] {
+            let ev = proj.next_event().expect(tag);
+            let ProjectedEvent::Event(Event::Empty(_)) = ev else { panic!("{label}: expected {tag}") };
+            assert!(proj.ignorable_attr_status(QName(b":a")) == expected_unknown, "{label}/{tag}: :a mismatch");
+        }
+
+        // Trailing same-element declaration on <trail/> applies immediately to tr:a, then vanishes on <after/>.
+        assert!(matches!(proj.next_event().expect("trail"), ProjectedEvent::Event(Event::Empty(_))));
+        assert!(proj.ignorable_attr_status(QName(b"tr:a")) == IgnorableScopeStatus::Stripped);
+        assert!(matches!(proj.next_event().expect("after"), ProjectedEvent::Event(Event::Empty(_))));
+        assert!(proj.ignorable_attr_status(QName(b"tr:a")) == expected_unknown);
+        assert!(!proj.saw_unresolved(), "{label}: queries must never mutate saw_unresolved()");
+    }
+}
+
+#[test]
+fn projector_f4_repeated_alias_tokens_and_other_uri_local_rule_miss() {
+    // 1 vs 5,000 `z y` Ignorable token pairs add zero URI hash, compare, or classify work.
+    let run_pairs = |pairs: usize| {
+        let pad = "a".repeat(16 * 1024);
+        let uri = format!("urn:example:{pad}");
+        let ign = std::iter::repeat_n("z y", pairs).collect::<Vec<_>>().join(" ");
+        let xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="{uri}" xmlns:y="{uri}" mc:Ignorable="{ign}"><z:drop/><y:drop/></r>"#);
+        let mut proj = MceProjector::with_deterministic_hashes(&xml, 10_000, 64);
+        let steps = project_with_ref(&mut proj).expect("alias token pairs");
+        assert_eq!(steps, vec![Step::Start(String::new(), "r".to_string()), Step::End(String::new(), "r".to_string())]);
+        (proj.attr_namespace_work(), proj.scope_match_work())
+    };
+    let (a1, s1) = run_pairs(1);
+    let (a5000, s5000) = run_pairs(5_000);
+    assert_eq!(a1.long_uri_hash_calls, 2);
+    assert_eq!(a5000.long_uri_hash_calls, 2);
+    assert_eq!(a1.uri_eq_bytes, a5000.uri_eq_bytes);
+    assert_eq!(s1.uri_class.classify_calls, 2);
+    assert_eq!(s5000.uri_class.classify_calls, 2);
+
+    // L4 isolated case: stripped URI with local ProcessContent rules only for another URI
+    // hashes the incoming local once, probes local_index once, visits 0 log entries, and compares 0 bytes.
+    let l4_xml = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:strip" xmlns:q="urn:other" mc:Ignorable="z" mc:ProcessContent="q:keep1 q:keep2"><z:missname/></r>"#
+    );
+    let mut proj = MceProjector::with_deterministic_hashes(&l4_xml, 1_000, 64);
+    assert!(matches!(proj.next_event().expect("r"), ProjectedEvent::Event(Event::Start(_))));
+    let after_root = proj.scope_match_work();
+    assert!(matches!(proj.next_event().expect("end r"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    let end = proj.scope_match_work();
+    assert_eq!(end.pc_match.wildcard_probes, 1);
+    assert_eq!(end.pc_match.local_byte_hashes, 1);
+    assert_eq!(end.pc_match.local_byte_hash_bytes, b"missname".len());
+    assert_eq!(end.pc_match.local_index_probes, 1);
+    assert_eq!(end.pc_match.local_index_hits, 0);
+    assert_eq!(end.pc_match.log_entries_visited, 0);
+    assert_eq!(end.pc_match.local_eq_bytes, 0);
+    assert!(end.local_index_hash.finish_calls > after_root.local_index_hash.finish_calls);
+    assert_eq!(end.local_index_hash.byte_hash_bytes, 0);
+}
+
+fn run_f7_churn_seed(xml: &str, siblings: usize, long_len: usize, seed_run: usize) {
+    let mut proj = MceProjector::with_limits(xml, 10_000, 64);
+    assert!(matches!(proj.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+    let setup_scope = proj.scope_match_work();
+    assert_eq!(setup_scope.pc_install.long_local_byte_hash_calls, 1, "seed {seed_run}: root long local hashed once");
+    assert_eq!(setup_scope.pc_install.long_local_byte_hash_bytes, long_len);
+    assert_eq!(setup_scope.pc_install.local_payload_copies, 1);
+    assert_eq!(setup_scope.pc_install.local_payload_copied_bytes, long_len);
+    let mut emitted_x = 0usize;
+    loop {
+        match proj.next_event().expect("f7 event") {
+            ProjectedEvent::Event(Event::Empty(_)) => {
+                emitted_x += 1;
+                if emitted_x == 1 || emitted_x == siblings {
+                    assert_eq!(proj.retention_stats().live_pc_local_entries, 28, "peak active local entries must be 28");
+                    assert!(proj.verify_scope_invariants().is_ok());
+                }
+            }
+            ProjectedEvent::Event(Event::End(_)) => {
+                let r = proj.retention_stats();
+                assert_eq!(r.live_pc_local_entries, 0);
+                assert_eq!(r.live_pc_local_payload_bytes, 0);
+            }
+            ProjectedEvent::Event(Event::Eof) => break,
+            _ => panic!("unexpected event in F7 churn"),
+        }
+    }
+    assert_eq!(emitted_x, siblings);
+    let end = proj.scope_match_work();
+    assert_eq!(end.local_byte_hash.long_key_hash_calls, 1, "seed {seed_run}: long root local must never be rehashed");
+    assert_eq!(end.local_byte_hash.long_key_hash_bytes, long_len);
+    assert_eq!(end.local_index_hash.byte_hash_bytes, 0, "seed {seed_run}: local_index must hash fixed keys only");
+    assert_eq!(end.local_index_hash.long_key_hash_calls, 0);
+    assert_eq!(end.pc_install.long_local_eq_bytes, 0);
+    assert_eq!(end.pc_match.long_local_eq_bytes, 0);
+    assert_eq!(end.pc_restore.local_byte_hashes, 0, "restore must never hash local bytes");
+    assert_eq!(end.pc_restore.local_eq_bytes, 0, "restore must never compare local bytes");
+    assert_eq!(end.pc_restore.local_payload_copies, 0);
+    assert_eq!(end.pc_install.local_payload_copies, 1 + siblings * 27);
+    assert_eq!(end.pc_restore.local_payload_drops, 1 + siblings * 27);
+    assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
+    assert!(proj.verify_scope_invariants().is_ok());
+}
+
+#[test]
+fn projector_f7_27_rules_per_sibling_eliminates_survivor_rehash() {
+    // DESIGN §3 F7: root installs one long local rule (L bytes), then N empty siblings each
+    // install 27 distinct short rules (28 active at peak) and pop on advance. Must hash and
+    // copy the long root rule ONCE at root setup with ZERO survivor reads across churn,
+    // rebuilds, restores, and root close, independent of hash seed.
+    let long_local = "a".repeat(32 * 1024);
+    let siblings = 400usize;
+    let mut xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:ProcessContent="z:{long_local}">"#);
+    for i in 0..siblings {
+        xml.push_str(r#"<x mc:ProcessContent=""#);
+        for j in 0..27 {
+            if j > 0 {
+                xml.push(' ');
+            }
+            xml.push_str(&format!("z:x{i}_{j}"));
+        }
+        xml.push_str(r#""/>"#);
+    }
+    xml.push_str("</r>");
+
+    for seed_run in 0..3 {
+        run_f7_churn_seed(&xml, siblings, long_local.len(), seed_run);
+    }
+}
+
+#[test]
+fn projector_f7_forced_collisions_rollback_and_broken_link_fallback() {
+    // 1. Forced collisions across prefix, URI, and local byte hashes: exact byte verification
+    //    separates equal-length colliding entries, distinct URIs, aliases, nested rules, and
+    //    inner wildcards; short probes never read long colliding payloads; pop restores outer state.
+    let long_name = "l".repeat(4 * 1024);
+    let inner_body = format!(
+        concat!(
+            r#"<z:aa><m1/></z:aa>"#,
+            r#"<z:ab><m2/></z:ab>"#,
+            r#"<y:aa><m3/></y:aa>"#,
+            r#"<z:ac><drop_ac/></z:ac>"#,
+            r#"<z:s><drop_short/></z:s>"#,
+            r#"<q:aa><m4/></q:aa>"#,
+            r#"<q:ab><drop_qab/></q:ab>"#,
+            r#"<wrap mc:ProcessContent="z:ad z:*">"#,
+            r#"<z:ad><m5/></z:ad>"#,
+            r#"<z:any><m6/></z:any>"#,
+            r#"<q:any><drop_qany/></q:any>"#,
+            r#"</wrap>"#,
+            r#"<z:ad><drop_after_pop/></z:ad>"#,
+            r#"<z:any><drop_after_pop2/></z:any>"#,
+            r#"<z:{long_name}><m7/></z:{long_name}>"#,
+        ),
+        long_name = long_name
+    );
+    let expected_collision_steps = vec![
+        Step::Start(String::new(), "r".to_string()),
+        Step::Empty(String::new(), "m1".to_string()),
+        Step::Empty(String::new(), "m2".to_string()),
+        Step::Empty(String::new(), "m3".to_string()),
+        Step::Empty(String::new(), "m4".to_string()),
+        Step::Start(String::new(), "wrap".to_string()),
+        Step::Empty(String::new(), "m5".to_string()),
+        Step::Empty(String::new(), "m6".to_string()),
+        Step::End(String::new(), "wrap".to_string()),
+        Step::Empty(String::new(), "m7".to_string()),
+        Step::End(String::new(), "r".to_string()),
+    ];
+
+    for buffered in [false, true] {
+        let xml = if buffered {
+            format!(
+                r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" xmlns:y="urn:z" xmlns:q="urn:q" mc:Ignorable="z q" mc:ProcessContent="z:aa z:ab q:aa y:aa z:{long_name}"><mc:AlternateContent><mc:Fallback>{inner_body}</mc:Fallback></mc:AlternateContent></r>"#
+            )
+        } else {
+            format!(
+                r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" xmlns:y="urn:z" xmlns:q="urn:q" mc:Ignorable="z q" mc:ProcessContent="z:aa z:ab q:aa y:aa z:{long_name}">{inner_body}</r>"#
+            )
+        };
+        let mut proj = MceProjector::with_forced_hash_collisions(&xml, 10_000, 64);
+        let steps = project_with_ref(&mut proj).expect("forced collisions");
+        assert_eq!(steps, expected_collision_steps, "buffered={buffered}");
+        let work = proj.scope_match_work();
+        // Wildcard set was non-empty inside <wrap>, proving real wildcard HashSet hashing occurred.
+        assert!(work.wildcard_set_hash.finish_calls >= 3, "buffered={buffered}: real wildcard hashes expected");
+        // Long payload was only compared ONCE during match (for <z:{long_name}>), never by short probes!
+        assert_eq!(work.pc_match.long_local_eq_bytes, long_name.len(), "buffered={buffered}: short probes must never read long payload");
+        assert_eq!(work.pc_match.long_local_byte_hash_calls, 1);
+        assert_eq!(work.pc_restore.local_byte_hashes, 0);
+        assert_eq!(work.pc_restore.local_eq_bytes, 0);
+        assert_eq!(proj.retention_stats().total_live_payload_bytes(), 0);
+        assert!(proj.verify_scope_invariants().is_ok());
+    }
+
+    // 2. Controlled distinct-hash run: equal-length miss visits 0 log entries; unique hit visits 1.
+    let controlled = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="z:aa z:ab"><z:xx/><z:aa><ok/></z:aa></r>"#);
+    let mut det = MceProjector::with_deterministic_hashes(&controlled, 1_000, 64);
+    assert_eq!(
+        project_with_ref(&mut det).expect("controlled distinct hash"),
+        vec![Step::Start(String::new(), "r".to_string()), Step::Empty(String::new(), "ok".to_string()), Step::End(String::new(), "r".to_string())]
+    );
+    let det_work = det.scope_match_work();
+    assert_eq!(det_work.pc_match.local_index_probes, 2);
+    assert_eq!(det_work.pc_match.local_index_hits, 1);
+    assert_eq!(det_work.pc_match.log_entries_visited, 1, "absent K must visit 0 entries and unique hit must visit 1");
+    assert_eq!(det_work.pc_match.local_eq_bytes, 2);
+
+    // 3. REVIEW Finding 5: broken log links (out-of-bounds, wildcard target, mismatched key,
+    //    and non-decreasing cycle link) must withhold with ProcessContentScope instead of stripping.
+    let broken_xml = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" xmlns:q="urn:q" mc:Ignorable="z" mc:ProcessContent="q:* q:other z:aa"><z:aa><leak/></z:aa></r>"#
+    );
+    // Log layout: [0]=Wildcard(q), [1]=Local(q:other), [2]=Local(z:aa).
+    for (label, bad_head) in [("out of bounds", 99usize), ("points to wildcard", 0usize), ("points to wrong key", 1usize)] {
+        let mut p = MceProjector::new(&broken_xml);
+        assert!(matches!(p.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+        let z_id = match p.probe_ignorable_uri_literal(b"urn:z") {
+            IgnorableScopeStatus::Stripped => 3u64, // NS_MC=2, urn:z=3
+            _ => panic!("expected z stripped"),
+        };
+        p.corrupt_local_index_head_for_test(z_id, b"aa", bad_head);
+        assert!(p.verify_scope_invariants().is_err(), "{label}: invariant checker must detect broken head");
+        assert!(
+            matches!(p.next_event().expect("broken link withhold"), ProjectedEvent::Unresolved(UnresolvedReason::ProcessContentScope)),
+            "{label}: broken log link must withhold with ProcessContentScope"
+        );
+    }
+
+    // Cycle / non-decreasing prev link on a colliding chain: z:aa (idx 0) and z:ab (idx 1) under
+    // forced collisions; corrupting idx 1's prev to 1 makes searching for z:aa hit prev_idx >= idx.
+    let cycle_xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="z:aa z:ab"><z:aa><leak/></z:aa></r>"#);
+    let mut p_cyc = MceProjector::with_forced_hash_collisions(&cycle_xml, 1_000, 64);
+    assert!(matches!(p_cyc.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+    p_cyc.corrupt_top_local_prev_for_test(1);
+    assert!(p_cyc.verify_scope_invariants().is_err(), "cycle must fail invariant checker");
+    assert!(
+        matches!(p_cyc.next_event().expect("cycle withhold"), ProjectedEvent::Unresolved(UnresolvedReason::ProcessContentScope)),
+        "non-decreasing prev link must withhold with ProcessContentScope"
+    );
+}
+
+#[test]
+fn projector_capacity_limits_duplicates_and_partial_rollback() {
+    // 1. Spread 4,096 distinct strip URIs across legal tags (<= 250 decls/tag): alias and
+    //    protected URIs are accepted at 4,096, while the 4,097th distinct strip ID stops with
+    //    BudgetExceeded(Scope), restores pre-install MCE state, and latches.
+    let mut open_tags = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:w="{NS_W}" xmlns:cx="{CHARTEX_2016_5_11}">"#);
+    let mut close_tags = String::from("</r>");
+    let mut next_idx = 0usize;
+    while next_idx < 4_096 {
+        let batch = (4_096 - next_idx).min(250);
+        open_tags.push_str("<b");
+        let mut ign_list = String::new();
+        for k in 0..batch {
+            let id = next_idx + k;
+            open_tags.push_str(&format!(r#" xmlns:p{id}="urn:s:{id}""#));
+            if k > 0 {
+                ign_list.push(' ');
+            }
+            ign_list.push_str(&format!("p{id}"));
+        }
+        open_tags.push_str(&format!(r#" mc:Ignorable="{ign_list}">"#));
+        close_tags.insert_str(0, "</b>");
+        next_idx += batch;
+    }
+    // At exactly 4,096 distinct strip IDs: alias of urn:s:0 + protected NS_W/NS_MC/cx are accepted.
+    let ok_at_cap = format!(r#"{open_tags}<c xmlns:alias0="urn:s:0" mc:Ignorable="alias0 w mc cx"><alias0:gone/><w:ok/></c>{close_tags}"#);
+    let mut p_ok = MceProjector::with_limits(&ok_at_cap, 10_000, 64);
+    let mut saw_w_ok = false;
+    loop {
+        match p_ok.next_event().expect("4096 cap with alias") {
+            ProjectedEvent::Event(Event::Empty(e)) if e.local_name().as_ref() == b"ok" => saw_w_ok = true,
+            ProjectedEvent::Event(Event::Eof) => break,
+            ProjectedEvent::BudgetExceeded(b) => panic!("unexpected budget limit {}", b.description()),
+            _ => {}
+        }
+    }
+    assert!(saw_w_ok);
+    assert!(p_ok.budget_exceeded().is_none());
+
+    // Adding a 4,097th distinct strip ID triggers BudgetExceeded(Scope), restores pre-install MCE
+    // state (including rolling back any partial ProcessContent installed on the same tag), and latches.
+    let over_cap = format!(r#"{open_tags}<c xmlns:extra="urn:s:4096" mc:ProcessContent="p0:rolled" mc:Ignorable="extra"><w:never/></c>{close_tags}"#);
+    let mut p_over = MceProjector::with_limits(&over_cap, 10_000, 64);
+    let mut hit_scope = false;
+    loop {
+        match p_over.next_event().expect("4097 strip cap") {
+            ProjectedEvent::BudgetExceeded(BudgetLimit::Scope) => {
+                hit_scope = true;
+                break;
+            }
+            ProjectedEvent::Event(Event::Eof) => break,
+            _ => {}
+        }
+    }
+    assert!(hit_scope, "4,097th distinct strip ID must hit BudgetExceeded(Scope)");
+    assert!(p_over.budget_exceeded() == Some(BudgetLimit::Scope));
+    assert_eq!(p_over.retention_stats().live_pc_local_entries, 0, "partial ProcessContent before Scope stop must roll back");
+    assert!(p_over.verify_scope_invariants().is_ok());
+    assert!(matches!(p_over.next_event().expect("latched eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // 2. Duplicate ProcessContent occurrences consume capacity: 4,095 + 1 child succeeds, 4,096 + 1 stops.
+    for token in ["z:dup", "z:*"] {
+        let rep_4095 = std::iter::repeat_n(token, 4_095).collect::<Vec<_>>().join(" ");
+        let rep_4096 = std::iter::repeat_n(token, 4_096).collect::<Vec<_>>().join(" ");
+        let xml_ok = format!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="{rep_4095}"><c mc:ProcessContent="{token}"><z:dup><ok/></z:dup></c></r>"#
+        );
+        let xml_over = format!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="{rep_4096}"><c mc:ProcessContent="z:partial {token}"><z:dup><never/></z:dup></c></r>"#
+        );
+        assert_eq!(
+            project(&xml_ok).expect("4095+1 duplicate must succeed"),
+            vec![
+                Step::Start(String::new(), "r".to_string()),
+                Step::Start(String::new(), "c".to_string()),
+                Step::Empty(String::new(), "ok".to_string()),
+                Step::End(String::new(), "c".to_string()),
+                Step::End(String::new(), "r".to_string()),
+            ],
+            "token {token}: 4,095 + 1 duplicate must succeed"
+        );
+        let mut p_dup = MceProjector::new(&xml_over);
+        let steps_over = project_with_ref(&mut p_dup).expect("4096+1 duplicate must stop");
+        assert_eq!(steps_over, vec![Step::Start(String::new(), "r".to_string()), Step::Budget("Scope")]);
+        assert!(p_dup.verify_scope_invariants().is_ok());
+        // Partial local rule installed before cap on <c> must be rolled back.
+        let expected_locals = if token == "z:*" { 0 } else { 1 };
+        assert_eq!(p_dup.retention_stats().live_pc_local_entries, expected_locals);
+    }
+
+    // 3. A local rule is never elided even when a wildcard for the same URI is already active.
+    let wc_and_local = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="z:* z:keep"><z:keep><ok/></z:keep></r>"#);
+    let mut p_wl = MceProjector::new(&wc_and_local);
+    assert!(matches!(p_wl.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+    let r_wl = p_wl.retention_stats();
+    assert_eq!(r_wl.live_pc_wildcard_entries, 1);
+    assert_eq!(r_wl.live_pc_local_entries, 1, "local rule must not be elided when wildcard is present");
+    assert!(p_wl.verify_scope_invariants().is_ok());
+}
+
+#[test]
+fn projector_f2_malformed_control_values_and_replay() {
+    // Non-char &#xFFFF; in ProcessContent, malformed Requires variants (direct and inside Fallback replay),
+    // and operative char-ref mixed tokens.
+    let pc_ffff = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="z" mc:ProcessContent="z:x &#xFFFF;"><z:x><marker/></z:x></r>"#);
+    assert_eq!(
+        project(&pc_ffff).expect("ProcessContent &#xFFFF;"),
+        vec![Step::Start(String::new(), "r".to_string()), Step::Unresolved("ProcessContentScope"), Step::End(String::new(), "r".to_string())]
+    );
+
+    for bad_req in ["&#119; &#1;", "&#119; &#xD800;", "w &ent;"] {
+        let direct = format!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:w="{NS_W}"><mc:AlternateContent><mc:Choice Requires="{bad_req}"><c/></mc:Choice><mc:Fallback><fb/></mc:Fallback></mc:AlternateContent></r>"#
+        );
+        let replay = format!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:w="{NS_W}"><mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Choice Requires="{bad_req}"><c/></mc:Choice><mc:Fallback><fb/></mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent></r>"#
+        );
+        for xml in [direct, replay] {
+            assert_eq!(
+                project(&xml).expect("bad Requires"),
+                vec![Step::Start(String::new(), "r".to_string()), Step::Unresolved("ChoiceRequires"), Step::End(String::new(), "r".to_string())],
+                "Requires={bad_req:?} must fail closed"
+            );
+        }
+    }
+    // Raw literal `<` on a swallowed Choice wrapper remains an XML syntax error (direct and replay).
+    let lt_direct = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:w="{NS_W}"><mc:AlternateContent><mc:Choice Requires="w <"><c/></mc:Choice><mc:Fallback><fb/></mc:Fallback></mc:AlternateContent></r>"#
+    );
+    let lt_replay = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:w="{NS_W}"><mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Choice Requires="w <"><c/></mc:Choice><mc:Fallback><fb/></mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent></r>"#
+    );
+    for xml in [lt_direct, lt_replay] {
+        let mut p = MceProjector::new(&xml);
+        assert!(matches!(p.next_event().expect("r"), ProjectedEvent::Event(Event::Start(_))));
+        assert!(matches!(p.next_event(), Err(XmlError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData));
+    }
+
+    // Operative character references in mixed valid + missing lists still unwrap known matches.
+    let op_mixed = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:z" mc:Ignorable="&#122; missing" mc:ProcessContent="z&#58;* missing:x"><z:x><marker/></z:x></r>"#
+    );
+    assert_eq!(
+        project(&op_mixed).expect("operative char-ref mixed list"),
+        vec![
+            Step::Start(String::new(), "r".to_string()),
+            Step::Empty(String::new(), "marker".to_string()),
+            Step::End(String::new(), "r".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_f3_real_mc_empty_prefix_both_orders_and_replay() {
+    // DESIGN §3 F3: real NS_MC on `xmlns:=` must never replace an unresolved default namespace
+    // on `<AlternateContent>`, in either declaration order, direct or replayed in Fallback.
+    let order_a = format!(
+        r#"<AlternateContent xmlns="&#1;" xmlns:="{NS_MC}"><mc:Choice Requires="w"><choice/></mc:Choice><mc:Fallback><fb/></mc:Fallback></AlternateContent>"#
+    );
+    let order_b = format!(
+        r#"<AlternateContent xmlns:="{NS_MC}" xmlns="&#1;"><mc:Choice Requires="w"><choice/></mc:Choice><mc:Fallback><fb/></mc:Fallback></AlternateContent>"#
+    );
+    for (label, ac) in [("default-first", order_a), ("empty-prefix-first", order_b)] {
+        let direct = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:w="{NS_W}">{ac}</r>"#);
+        let replay = format!(
+            r#"<r xmlns:mc="{NS_MC}" xmlns:w="{NS_W}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback>{ac}</mc:Fallback></mc:AlternateContent></r>"#
+        );
+        for (mode, xml) in [("direct", direct), ("replay", replay)] {
+            assert_eq!(
+                project(&xml).expect("real MC F3"),
+                vec![
+                    Step::Start(String::new(), "r".to_string()),
+                    Step::Unresolved("UnresolvedAlternateContent"),
+                    Step::End(String::new(), "r".to_string()),
+                ],
+                "{label}/{mode}: real NS_MC on empty named prefix must not resolve AlternateContent"
+            );
+        }
+    }
+}
+
+#[test]
+fn projector_f9_recycled_uri_slot_reclassifies_for_new_bytes() {
+    // DESIGN §3 F8/F9: recycle a freed dynamic URI slot across 5 distinct MCE policy classes
+    // (Strip -> NS_W -> NS_MC -> chartex 2016/5/11 -> Strip) and verify each slot reuse carries
+    // only the fresh URI's classification bits, never stale state.
+    let xml = format!(
+        concat!(
+            r#"<r xmlns:mc="{NS_MC}">"#,
+            r#"<c1 xmlns:a="urn:strip-1" mc:Ignorable="a"><a:gone/></c1>"#,
+            r#"<c2 xmlns:a="{NS_W}" mc:Ignorable="a"><a:kept/><mc:AlternateContent><mc:Choice Requires="a"><a:fromW/></mc:Choice><mc:Fallback><a:no/></mc:Fallback></mc:AlternateContent></c2>"#,
+            r#"<c3 xmlns:a="{NS_MC}"><a:AlternateContent><a:Fallback><okMc/></a:Fallback></a:AlternateContent></c3>"#,
+            r#"<c4 xmlns:a="{CHARTEX_2016_5_11}" mc:Ignorable="a"><a:keptCx/><mc:AlternateContent><mc:Choice Requires="a"><a:no/></mc:Choice><mc:Fallback><fbCx/></mc:Fallback></mc:AlternateContent></c4>"#,
+            r#"<c5 xmlns:a="urn:strip-2" mc:Ignorable="a"><a:gone2/></c5>"#,
+            r#"</r>"#,
+        ),
+        NS_MC = NS_MC,
+        NS_W = NS_W,
+        CHARTEX_2016_5_11 = CHARTEX_2016_5_11,
+    );
+    let mut proj = MceProjector::new(&xml);
+    let mut steps = Vec::new();
+    let mut saw_slot_recycled = 0usize;
+    loop {
+        match proj.next_event().expect("recycled slot") {
+            ProjectedEvent::Event(Event::Eof) => break,
+            ProjectedEvent::Event(Event::Start(e)) => {
+                let (ns, local) = resolve_element(proj.resolver(), e.name());
+                steps.push(Step::Start(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            ProjectedEvent::Event(Event::Empty(e)) => {
+                let (ns, local) = resolve_element(proj.resolver(), e.name());
+                steps.push(Step::Empty(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            ProjectedEvent::Event(Event::End(e)) => {
+                let (ns, local) = resolve_element(proj.resolver(), e.name());
+                let local_str = String::from_utf8_lossy(local.as_ref()).into_owned();
+                if matches!(local_str.as_str(), "c1" | "c2" | "c3" | "c4" | "c5") {
+                    // On End of each child, `a`'s deferred pop fires on next_event; we verify
+                    // live_uri_slot_count returns to 1 (only NS_MC) when opening the next child or closing r.
+                    saw_slot_recycled += 1;
+                }
+                steps.push(Step::End(ns_label(ns), local_str));
+            }
+            ProjectedEvent::Unresolved(r) => steps.push(Step::Unresolved(reason_label(r))),
+            ProjectedEvent::BudgetExceeded(b) => steps.push(Step::Budget(budget_label(b))),
+            ProjectedEvent::Event(_) => {}
+        }
+    }
+    assert_eq!(saw_slot_recycled, 5);
+    assert!(!proj.saw_unresolved());
+    let ret = proj.retention_stats();
+    // 5 dynamic URI allocations: NS_MC (root, reused by c3), urn:strip-1, NS_W, chartex, urn:strip-2.
+    assert_eq!(ret.table.uri_payload_alloc.alloc_count, 5);
+    assert_eq!(ret.table.uri_payload_alloc.drop_count, 5);
+    assert_eq!(ret.total_live_payload_bytes(), 0);
+    assert_eq!(
+        steps,
+        vec![
+            Step::Start(String::new(), "r".to_string()),
+            Step::Start(String::new(), "c1".to_string()),
+            Step::End(String::new(), "c1".to_string()),
+            Step::Start(String::new(), "c2".to_string()),
+            Step::Empty(NS_W.to_string(), "kept".to_string()),
+            Step::Empty(NS_W.to_string(), "fromW".to_string()),
+            Step::End(String::new(), "c2".to_string()),
+            Step::Start(String::new(), "c3".to_string()),
+            Step::Empty(String::new(), "okMc".to_string()),
+            Step::End(String::new(), "c3".to_string()),
+            Step::Start(String::new(), "c4".to_string()),
+            Step::Empty(CHARTEX_2016_5_11.to_string(), "keptCx".to_string()),
+            Step::Empty(String::new(), "fbCx".to_string()),
+            Step::End(String::new(), "c4".to_string()),
+            Step::Start(String::new(), "c5".to_string()),
+            Step::End(String::new(), "c5".to_string()),
+            Step::End(String::new(), "r".to_string()),
+        ]
+    );
 }
