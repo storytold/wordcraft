@@ -1,5 +1,7 @@
 use super::{CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, delete_selection, json, p};
-use crate::cmd::references::page_label;
+use crate::cmd::references::{CHAPTER_SEPARATORS, page_label};
+
+const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
 
 pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     let to = p::str(v, "to").unwrap_or("heading");
@@ -15,6 +17,10 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
         // shows it.
         "page" => page_label(s, &Pos { off: leading_breaks(&s.doc, &pos), ..pos.clone() }),
         "number" => text.split(':').next().unwrap_or(&text).trim().to_string(),
+        "numberOnly" => {
+            let (start, end) = caption_number(&s.doc, &pos)?;
+            s.doc.copy_range(&Pos { off: start, ..pos.clone() }, &Pos { off: end, ..pos.clone() }).plain_text()
+        }
         "aboveBelow" => {
             if pos < s.sel.focus {
                 "above".into()
@@ -34,7 +40,7 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         // Deleting the selection can move paragraphs: look the target up again.
         let (_, pos) = find(ref_targets(s, to)).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
-        ref_bookmark(s, &pos, show == "number", at)?
+        ref_bookmark(s, &pos, show, at)?
     };
     let instr = format!("{} {name} \\h", if show == "page" { "PAGEREF" } else { "REF" });
     let end = s.doc.insert_object(
@@ -170,31 +176,62 @@ pub(crate) fn leading_breaks(doc: &Document, pos: &Pos) -> usize {
     after
 }
 
-/// The hidden `_Ref` bookmark around the target paragraph at `pos` (its label and number only
-/// when `number_only`), reusing one already there. Returns its name and `at` moved past the
-/// bookmark marks inserted before it.
-fn ref_bookmark(s: &mut Session, pos: &Pos, number_only: bool, mut at: Pos) -> Result<(String, Pos), CmdError> {
-    const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
-    let para = s.doc.para(pos.story, &pos.path).ok_or_else(|| CmdError::Params("cross-reference target is gone".into()))?;
-    let end = if number_only { para.text.find(':').unwrap_or(para.len()) } else { para.len() };
-    // The bookmark starts after the leading page breaks, so `PAGEREF` reads the page the text is on.
-    let start = leading_breaks(&s.doc, pos).min(end);
-    // Reuse one that starts there or at the paragraph's start (before the breaks): the field's
-    // result still reads the page the text is on.
-    for from in [start, 0] {
-        if let Some(InlineObject::BookmarkStart { name }) = para.object_at(from)
-            && name.starts_with("_Ref")
-        {
-            // Reuse it when it covers the same extent: up to the colon, or the whole paragraph.
-            let same = para.object_offsets().into_iter().any(|o| {
-                matches!(para.object_at(o), Some(InlineObject::BookmarkEnd { name: n }) if n == name)
-                    && para.text.get(o.saturating_add(MARK)..).is_some_and(|rest| if number_only { rest.starts_with(':') } else { rest.is_empty() })
-            });
-            if same {
-                return Ok((name.clone(), at));
+/// The byte range of the caption number. The displayed value can be a letter or a Roman
+/// numeral. A chapter prefix belongs to the number when only a separator joins its field
+/// to the sequence. Use the field boundaries so updating the number keeps the same target.
+fn caption_number(doc: &Document, pos: &Pos) -> Result<(usize, usize), CmdError> {
+    let mut chapter = None;
+    if let Some(para) = doc.para(pos.story, &pos.path).filter(|p| is_caption(doc, p)) {
+        for (off, object) in para.objects_with_offsets() {
+            let InlineObject::Field { instr, .. } = object else { continue };
+            match wordcraft_layout::fields::field_name(instr).as_str() {
+                "STYLEREF" => chapter = Some(off),
+                "SEQ" => {
+                    let start = chapter
+                        .filter(|start| {
+                            let between = para.text.get(start + MARK..off).unwrap_or_default();
+                            CHAPTER_SEPARATORS.contains(&between.trim())
+                        })
+                        .unwrap_or(off);
+                    return Ok((start, off + MARK));
+                }
+                _ => chapter = None,
             }
         }
     }
+    Err(CmdError::Params("a number-only reference needs a caption with a SEQ field".into()))
+}
+
+/// Reuse an existing number-only bookmark, including one imported from a DOCX. Do not
+/// reuse a bookmark that includes the label or the caption text.
+fn number_bookmark(para: &Paragraph, start: usize, end: usize) -> Option<&str> {
+    let InlineObject::BookmarkStart { name } = para.object_at(start.checked_sub(MARK)?)? else { return None };
+    match para.object_at(end) {
+        Some(InlineObject::BookmarkEnd { name: last }) if name == last && name.starts_with("_Ref") => Some(name),
+        _ => None,
+    }
+}
+
+/// The hidden `_Ref` bookmark around the target paragraph or the requested part of a caption,
+/// reusing one already there. Returns its name and `at` moved past the
+/// bookmark marks inserted before it.
+fn ref_bookmark(s: &mut Session, pos: &Pos, show: &str, mut at: Pos) -> Result<(String, Pos), CmdError> {
+    let para = s.doc.para(pos.story, &pos.path).ok_or_else(|| CmdError::Params("cross-reference target is gone".into()))?;
+    let (start, end) = if show == "numberOnly" {
+        let (start, end) = caption_number(&s.doc, pos)?;
+        if let Some(name) = number_bookmark(para, start, end) {
+            return Ok((name.to_owned(), at));
+        }
+        (start, end)
+    } else {
+        let end = if show == "number" { para.text.find(':').unwrap_or(para.len()) } else { para.len() };
+        // The bookmark starts after leading page breaks so PAGEREF reads the page the text is on.
+        let start = leading_breaks(&s.doc, pos).min(end);
+        if let Some(name) = paragraph_bookmark(para, start, show == "number") {
+            return Ok((name.to_owned(), at));
+        }
+        (start, end)
+    };
     let next =
         s.doc.bookmarks().iter().filter_map(|(n, _)| n.strip_prefix("_Ref").and_then(|d| d.parse::<u64>().ok())).max().unwrap_or(0).saturating_add(1);
     let name = format!("_Ref{next:09}");
@@ -209,4 +246,27 @@ fn ref_bookmark(s: &mut Session, pos: &Pos, number_only: bool, mut at: Pos) -> R
         }
     }
     Ok((name, at))
+}
+
+fn paragraph_bookmark(para: &Paragraph, start: usize, label_and_number: bool) -> Option<&str> {
+    // Reuse one that starts there or at the paragraph's start (before the breaks): the field's
+    // result still reads the page the text is on.
+    for from in [start, 0] {
+        if let Some(InlineObject::BookmarkStart { name }) = para.object_at(from)
+            && name.starts_with("_Ref")
+        {
+            // Reuse it when it covers the same extent: up to the colon, or the whole paragraph.
+            let same = para.objects_with_offsets().any(|(o, object)| {
+                matches!(object, InlineObject::BookmarkEnd { name: n } if n == name)
+                    && para
+                        .text
+                        .get(o.saturating_add(MARK)..)
+                        .is_some_and(|rest| if label_and_number { rest.starts_with(':') } else { rest.is_empty() })
+            });
+            if same {
+                return Some(name);
+            }
+        }
+    }
+    None
 }

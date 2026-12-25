@@ -59,7 +59,7 @@ pub struct CrossRefForm {
     /// `heading`, `bookmark`, `equation`, `figure`, `table`, or `label:<Name>` for a caption label
     /// of the person's own.
     pub to: String,
-    /// `text`, `page`, `number` or `aboveBelow`.
+    /// `text`, `page`, `number`, `numberOnly` or `aboveBelow`.
     pub show: String,
     /// The document's targets of this type.
     pub targets: Vec<String>,
@@ -96,7 +96,13 @@ impl CrossRefForm {
         match self.to.as_str() {
             "heading" => &[("text", "Heading text"), ("page", "Page number"), ("aboveBelow", "Above/below")],
             "bookmark" => &[("text", "Bookmark text"), ("page", "Page number"), ("aboveBelow", "Above/below")],
-            _ => &[("text", "Entire caption"), ("number", "Only label and number"), ("page", "Page number"), ("aboveBelow", "Above/below")],
+            _ => &[
+                ("text", "Entire caption"),
+                ("number", "Only label and number"),
+                ("numberOnly", "Only number"),
+                ("page", "Page number"),
+                ("aboveBelow", "Above/below"),
+            ],
         }
     }
 
@@ -141,6 +147,9 @@ impl WordForm for CrossRefForm {
         {
             // The pass before the next one lists the new type's targets (`refresh`).
             self.to = to;
+            if !self.shows().iter().any(|(show, _)| *show == self.show) {
+                self.show = "text".into();
+            }
             self.targets.clear();
             self.selected = None;
         }
