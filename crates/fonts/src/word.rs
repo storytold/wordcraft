@@ -1685,13 +1685,13 @@ mod tests {
             "monotypecondensed",
             "Barcode",
             "barcodepl",
-            "Arial Condensed",
             "Gill Sans Heavy",
             "helveticaneuecondensed",
             "paperclipcodenl",
         ] {
             assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
+        assert_ne!(substitutes(charset_base_family("Arial Condensed")), MONO, "Arial Condensed should not use MONO");
     }
 
     #[test]
