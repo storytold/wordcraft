@@ -313,7 +313,7 @@ fn render_validate_report(report: &wordcraft_validate::Report) -> String {
 /// terminal, which is the threat this guards against. Backslash is not escaped, so a name that
 /// literally contains the text `\u{1b}` prints exactly like an escaped ESC and the output is not
 /// injective.
-fn escape_report_text(s: &str) -> String {
+pub(crate) fn escape_report_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_control() || is_invisible_format(c) {
@@ -335,7 +335,7 @@ fn is_invisible_format(c: char) -> bool {
 }
 
 /// Map a validation verdict enum to its human-readable uppercase display label.
-fn verdict_label(v: wordcraft_validate::Verdict) -> &'static str {
+pub(crate) fn verdict_label(v: wordcraft_validate::Verdict) -> &'static str {
     match v {
         wordcraft_validate::Verdict::Pass => "PASS",
         wordcraft_validate::Verdict::Fail => "FAIL",
@@ -932,12 +932,22 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     Ok(())
 }
 
-/// `validate`: 0 for PASS, 1 for any other verdict or a file that can't be read (RFC-0018 rule 1.2 has no other code;
-/// the verdict is in the report).
+/// `validate`: a single plain file operand without batch flags runs the original single-file path
+/// unchanged; multiple operands, a folder, `--jobs`, or `--quiet` run batch mode with a shared
+/// part cache, deterministic sorted output, and RFC-0018 exit codes (0 iff every file PASSes; 1
+/// for FAIL, INCOMPLETE or unreadable).
 fn validate(a: ValidateArgs, io: &mut Io) -> Result<u8> {
-    let report =
-        wordcraft_validate::validate_path(&a.file).map_err(|e| CliError::Failed(escape_text(&format!("{}: {e}", a.file.display()), false)))?;
-    let written = if a.json {
+    if !crate::validate_batch::is_batch_invocation(&a) {
+        return validate_single(&a.files[0], a.json, io);
+    }
+    crate::validate_batch::run(a, io)
+}
+
+/// The single-file `validate` path: 0 for PASS, 1 for any other verdict or a file that can't be
+/// read (RFC-0018 rule 1.2 has no other code; the verdict is in the report).
+fn validate_single(file: &Path, json: bool, io: &mut Io) -> Result<u8> {
+    let report = wordcraft_validate::validate_path(file).map_err(|e| CliError::Failed(escape_text(&format!("{}: {e}", file.display()), false)))?;
+    let written = if json {
         let json = serde_json::to_string_pretty(&report).unwrap_or_default();
         write_stdout(io, |o| writeln!(o, "{json}"))
     } else {
