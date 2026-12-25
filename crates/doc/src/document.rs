@@ -545,6 +545,15 @@ impl Document {
     /// stories in discovery order. A visible member of a linked chain reaches the head's
     /// whole story. Inherited roots and shared box stories are returned once.
     pub fn header_footer_stories_with_visible_text_boxes(&self) -> Vec<(StoryRef, Vec<StoryRef>)> {
+        self.stories_with_visible_text_boxes(self.active_header_footer_roots())
+    }
+
+    /// Visible text box stories reachable from the body, once per linked chain.
+    pub fn body_text_boxes(&self) -> Vec<StoryRef> {
+        self.stories_with_visible_text_boxes([StoryRef::Body]).pop().map(|(_, boxes)| boxes).unwrap_or_default()
+    }
+
+    fn stories_with_visible_text_boxes(&self, roots: impl IntoIterator<Item = StoryRef>) -> Vec<(StoryRef, Vec<StoryRef>)> {
         let mut heads = BTreeMap::new();
         for chain in self.text_box_chains() {
             let mut members = chain.into_iter();
@@ -553,7 +562,7 @@ impl Document {
             }
         }
         let mut seen = BTreeSet::new();
-        self.active_header_footer_roots()
+        roots
             .into_iter()
             .map(|root| {
                 let mut stories = vec![root];

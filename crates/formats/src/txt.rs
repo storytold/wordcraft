@@ -2,7 +2,8 @@
 //! encoding the bytes look like (GBK/GB18030, Big5, Shift_JIS, EUC-KR, Windows code pages…;
 //! #778), Windows-1252 when nothing fits better.
 //! Export writes UTF-8 with CRLF line ends; list paragraphs get their label and a tab, table
-//! cells are separated by tabs; footnotes and endnotes follow the text as `[mark] note`.
+//! cells are separated by tabs. Visible body text boxes follow the body, then footnotes
+//! and endnotes as `[mark] note`.
 
 use wordcraft_doc::{Document, Paragraph, para_block};
 
@@ -225,6 +226,18 @@ pub fn export(doc: &Document) -> Vec<u8> {
     mark_notes(&mut flow.blocks, &mut notes);
     let mut lines = Vec::new();
     blocks_text(&flow.blocks, &starts, &mut lines, &mut ListCounter::default(), 0);
+    // A floating box can sit in the middle of a word. Keep the body intact and put
+    // each visible story on its own lines, without continuing the body's lists.
+    for story in doc.body_text_boxes() {
+        let wordcraft_doc::StoryRef::Part(id) = story else { continue };
+        let Some(part) = shared.parts.get(&id) else { continue };
+        let blocks = part_flow(&shared, &part.blocks, FlowOpts::default());
+        let mut text = Vec::new();
+        blocks_text(&blocks, &[], &mut text, &mut ListCounter::default(), 0);
+        if text.iter().any(|line| !line.is_empty()) {
+            lines.extend(text);
+        }
+    }
     if !notes.is_empty() {
         lines.push(String::new());
         lines.extend(notes);
