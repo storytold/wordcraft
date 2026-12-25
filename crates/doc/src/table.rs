@@ -233,6 +233,7 @@ impl Table {
             nc.props = c.props.clone();
             // A tracked merge or split is the source cell's own: the new one has none.
             nc.props.merge_change = None;
+            nc.props.del = None;
             if nc.props.vmerge == VMerge::Restart {
                 nc.props.vmerge = VMerge::None;
             }
@@ -413,6 +414,43 @@ impl Table {
             if g < x + after {
                 resize_span(&mut row.props.grid_after, &mut row.props.w_after, &self.grid, x, after - 1);
             }
+        }
+        self.rows.retain(|r| !r.cells.is_empty());
+    }
+
+    /// Accept the selected cell deletions. A complete grid column can go through
+    /// the ordinary delete path, which narrows spanning cells and skipped columns.
+    /// A file may also mark just one cell. Never remove an unmarked neighbour.
+    pub fn accept_deleted_cells(&mut self, revision: Option<u32>) {
+        let deleted = |c: &Cell| c.props.del.is_some_and(|id| revision.is_none_or(|rev| id == rev));
+        let mut cols = std::collections::BTreeSet::new();
+        for row in &self.rows {
+            let mut start = row.first_grid();
+            for cell in &row.cells {
+                let end = start.saturating_add(cell.span());
+                if deleted(cell) {
+                    cols.extend(start..end.min(MAX_COLS));
+                }
+                start = end;
+            }
+        }
+        for row in &self.rows {
+            let mut start = row.first_grid();
+            for cell in &row.cells {
+                let end = start.saturating_add(cell.span());
+                if !deleted(cell) && (start..end).all(|g| cols.contains(&g)) {
+                    for g in start..end {
+                        cols.remove(&g);
+                    }
+                }
+                start = end;
+            }
+        }
+        for g in cols.into_iter().rev() {
+            self.delete_col(g);
+        }
+        for row in &mut self.rows {
+            row.cells.retain(|c| !deleted(c));
         }
         self.rows.retain(|r| !r.cells.is_empty());
     }
@@ -633,6 +671,7 @@ impl Table {
                 let mut nc = Cell::empty();
                 nc.props = cell.props.clone();
                 nc.props.merge_change = None;
+                nc.props.del = None;
                 if i == ci {
                     cell.props.vmerge = VMerge::None;
                     nc.props.vmerge = VMerge::None;

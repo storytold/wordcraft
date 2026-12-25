@@ -142,11 +142,17 @@ pub(super) fn text_spans(s: &Session, story: StoryRef, prefixes: &[Vec<u32>]) ->
 /// Before a table deletion removes the text `spans`: refuse when that deletes a content control
 /// locked against deletion or edits content locked against editing (#1329). With Track Changes
 /// on, text not yet deleted is marked deleted instead and the structure stays (like Word deleting
-/// a table with tracking on; the model has no tracked row or column deletion), returning the
+/// a table with tracking on; the model has no tracked row deletion), returning the
 /// result. With no text at all (an empty table, or one whose deletion was accepted) there is
 /// nothing for Reject All to restore and the structure goes as without tracking; with only text
 /// already marked deleted, nothing changes (removing it would lose what Reject All restores).
 pub(super) fn guard_delete(s: &mut Session, spans: &[(Pos, Pos)]) -> Result<Option<Value>, CmdError> {
+    if deletion_revision(s, spans, false)?.is_some() { sel_result(s).map(Some) } else { Ok(None) }
+}
+
+/// Return the revision that struck the text. A column has a structural change
+/// to record even when all of its cells are empty.
+pub(super) fn deletion_revision(s: &mut Session, spans: &[(Pos, Pos)], column: bool) -> Result<Option<u32>, CmdError> {
     for (a, b) in spans {
         crate::cmd::controls::check_delete(s, a, b)?;
     }
@@ -159,16 +165,25 @@ pub(super) fn guard_delete(s: &mut Session, spans: &[(Pos, Pos)]) -> Result<Opti
             s.status = msg.to_string();
             return Err(CmdError::Failed(msg.to_string()));
         }
-        return Ok(None);
+        if !column {
+            return Ok(None);
+        }
     }
-    let rid = crate::cmd::new_revision(s, RevisionKind::Delete);
+    // Reviewing one structural edit must not resolve another made in the same second.
+    let rid = if column {
+        let id = u32::try_from(s.doc.revisions.len()).map_err(|_| CmdError::Failed("Too many revisions".into()))?;
+        s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, s.author.clone(), crate::cmd::now_iso()));
+        id
+    } else {
+        crate::cmd::new_revision(s, RevisionKind::Delete)
+    };
     for (a, b) in spans.iter().rev() {
         crate::cmd::track_delete_as(s, a, b, rid)?;
     }
     if let Some((a, _)) = spans.first() {
         s.sel = Selection::caret(s.doc.clamp(a));
     }
-    sel_result(s).map(Some)
+    Ok(Some(rid))
 }
 
 /// Whether `a..b` holds text: any text, or (`live`) text that isn't a tracked deletion.

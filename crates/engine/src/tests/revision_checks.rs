@@ -612,3 +612,94 @@ fn new_tracked_change_does_not_alias_separator_revision() {
         assert!(p.run_ranges().all(|(_, c)| c.ins.is_none() && c.del.is_none()), "{slot:?}");
     }
 }
+
+#[test]
+fn tracked_column_deletion_resolves_the_grid_before_and_after_docx_save() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    let bytes = crate::io::save_bytes("column.docx", &s.doc).unwrap();
+    for doc in [s.doc.clone(), crate::io::open_bytes("column.docx", &bytes).unwrap()] {
+        let mut s = Session::new(doc);
+        assert_eq!(table(&s).unwrap().cols(), 2);
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(cells(&s), [["B1"], ["B2"]]);
+        assert_eq!(table(&s).unwrap().cols(), 1);
+        assert!(s.doc.revisions.is_empty());
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(cells(&s), [["A1", "B1"], ["A2", "B2"]]);
+        assert!(s.doc.revisions.is_empty());
+    }
+}
+
+#[test]
+fn deleted_cells_are_one_review_target_even_in_an_empty_column() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert_eq!(table(&s).unwrap().cols(), 2);
+    let list = run(&mut s, "review.changes", json!({}));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["kind"], "cellDelete");
+    run(&mut s, "review.nextChange", json!({}));
+    run(&mut s, "review.accept", json!({}));
+    assert_eq!(table(&s).unwrap().cols(), 1);
+
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    caret_in(&mut s, 1, 0, 0);
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(run(&mut s, "review.changes", json!({})), json!([]));
+    assert_eq!(cells(&s), [["A1", "B1"], ["A2", "B2"]]);
+}
+
+#[test]
+fn accepting_a_column_narrows_a_merged_title_without_losing_its_text() {
+    let mut s = merged_title_table(None);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(cells(&s), [["Title"], ["B"]]);
+    assert_eq!(table(&s).unwrap().rows[0].cells[0].span(), 1);
+}
+
+#[test]
+fn accepting_a_lone_imported_cell_mark_keeps_unmarked_cells_in_the_same_column() {
+    let mut s = table_session();
+    let rev = crate::cmd::new_revision(&mut s, wordcraft_doc::RevisionKind::Delete);
+    s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[1].props.del = Some(rev);
+    let bytes = crate::io::save_bytes("cells.docx", &s.doc).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("cells.docx", &bytes).unwrap());
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(cells(&s), [vec!["A1"], vec!["A2", "B2"]]);
+    assert_eq!(table(&s).unwrap().cols(), 2);
+}
+
+#[test]
+fn separate_column_deletes_can_be_reviewed_independently() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 3}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    for c in [0, 2] {
+        caret_in(&mut s, 0, c, 0);
+        run(&mut s, "table.deleteColumn", json!({}));
+    }
+    run(&mut s, "review.reject", json!({}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(table(&s).unwrap().cols(), 2);
+}
+
+#[test]
+fn accepting_the_only_column_removes_the_table() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert!(table(&s).is_some());
+    run(&mut s, "review.acceptAll", json!({}));
+    assert!(table(&s).is_none());
+    assert!(s.doc.para_at(&s.sel.focus).is_some());
+}
