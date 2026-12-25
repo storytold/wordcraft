@@ -59,7 +59,7 @@ fn fixture(a: Option<&str>, b: Option<&str>, reverse: bool, second: bool) -> Doc
 }
 
 fn loaded(d: &Doc) -> Package {
-    package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap()
+    package::load(&d.build(), &mut Acc::with_limits(Limits::default()), None).unwrap()
 }
 
 fn no_false_joins(report: &Report) {

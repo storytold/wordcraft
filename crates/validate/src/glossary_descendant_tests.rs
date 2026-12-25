@@ -64,7 +64,7 @@ fn fixture(nested: Option<&str>, main_to_b: bool, direct_header: bool) -> Doc {
 }
 
 fn loaded(d: &Doc) -> Package {
-    package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap()
+    package::load(&d.build(), &mut Acc::with_limits(Limits::default()), None).unwrap()
 }
 
 fn assert_pass(d: &Doc) {
