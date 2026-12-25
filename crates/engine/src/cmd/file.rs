@@ -315,11 +315,11 @@ pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::Fil
 }
 
 /// The document the file at `path` holds (or its bytes, base64 in `data`, with `path` only
-/// naming it), read with `password`, and whether it was encrypted: what `file.open` and
-/// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
-/// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
-/// in the editing language.
-fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
+/// naming it), read with `password`, and whether it was encrypted: what `file.open`,
+/// `file.newFromTemplate` and `insert.textFromFile` (and `insert.object`) read. An empty file
+/// (File Explorer's New › Microsoft Word Document makes one) is a new blank document (#1384).
+/// Plain text and Markdown carry no language, so they are in the editing language.
+pub(crate) fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
