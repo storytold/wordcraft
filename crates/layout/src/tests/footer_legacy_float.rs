@@ -181,3 +181,24 @@ fn mode_14_footer_text_ignores_a_logo_with_square_tight_or_through_wrap() {
         assert!(footer_lines(&modern).iter().all(|(x, _)| *x > footer_lines(&l)[0].0 + 59.5), "{wrap:?}: mode 15 lines {:?}", footer_lines(&modern));
     }
 }
+
+#[test]
+fn legacy_footer_page_or_margin_object_set_above_the_text_takes_room() {
+    let plain = line(14, None);
+    let text_top = footer_lines(&plain)[0].1;
+    // Default `margin_top` is 72 pt, so `Margin` at 708 pt lands at 780 pt down the page, and
+    // `BottomMargin` with `margin_bottom = 20 pt` at -50 pt lands at 771.89 pt.
+    for (what, float, above) in [
+        ("page, 780 pt", Float { v_rel: Anchor::Page, ..tb(780.0) }, 0.0),
+        ("page, 780 pt, 14.4 pt distance", Float { v_rel: Anchor::Page, dist_top: 14.4, ..tb(780.0) }, 14.4),
+        ("margin, 708 pt", Float { v_rel: Anchor::Margin, ..tb(708.0) }, 0.0),
+        ("bottom margin, -50 pt", Float { v_rel: Anchor::BottomMargin, ..tb(-50.0) }, 0.0),
+    ] {
+        let l = line(14, Some(float));
+        assert_same_lines(&l, &plain, what);
+        let r = footer_shape(&l);
+        assert!(r.y < text_top, "{what}: object at {}", r.y);
+        assert!(body_bottom(&l) <= r.y - above + 0.5, "{what}: body ends at {}, object at {}", body_bottom(&l), r.y);
+        assert!(body_bottom(&l) < body_bottom(&plain) - 0.5, "{what}: body ends at {}", body_bottom(&l));
+    }
+}
