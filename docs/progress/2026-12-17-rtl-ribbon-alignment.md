@@ -1,0 +1,1 @@
+- 2026-12-17 In an RTL interface, the Home ribbon's alignment buttons keep their physical left-to-right meaning (Align Left, Center, Align Right) with Justify at the reading end beside the direction controls; LTR order is unchanged (#10907).

@@ -29,8 +29,14 @@ pub struct Prefs {
     pub default_language: Option<String>,
     /// Typing over a selection replaces it; off, the typed text goes in front of it.
     pub typing_replaces_selection: bool,
+    /// Paste adds the space missing between a sentence's punctuation and the words pasted after
+    /// it (`word3.` + `word4` → `word3. word4`, #6931), as Word does with its paste spacing option
+    /// on. Off, pasted text goes in exactly as copied, which suits code, addresses and data.
+    pub paste_adjusts_spacing: bool,
     /// The Insert key switches overtype on and off.
     pub insert_key_overtype: bool,
+    /// Home › Paragraph › Numbering and Bullets leave blank paragraphs unnumbered when applying a list.
+    pub skip_blank_list_paragraphs: bool,
     /// Overtype: typed characters replace the ones after the caret.
     pub overtype: bool,
     /// The unit rulers and dialogs show lengths in, when the user chose one (File › Options ›
@@ -84,7 +90,9 @@ impl Default for Prefs {
             markup: Default::default(),
             print_markup: false,
             typing_replaces_selection: true,
+            paste_adjusts_spacing: true,
             insert_key_overtype: false,
+            skip_blank_list_paragraphs: true,
             overtype: false,
             units: Default::default(),
             region: None,

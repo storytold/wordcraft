@@ -12,8 +12,9 @@ use craft::ui::buttons::button::ButtonStyleKey;
 use craft::ui::buttons::icon_button::IconButtonStyleKey;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Switch;
-use craft::ui::contract::{AfterInk, Bind, BodyCx, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{AfterInk, Bind, BodyCx, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::display::{Divider, Text};
+use craft::ui::layout_components::Row;
 use craft::ui::list::{UndoList, UndoMark, UndoRows, UndoWords, footer_text, undo_count};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
@@ -155,28 +156,25 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui, arrows: bool) -> Option<egui::Re
     inspect::record(ui, crate::keytips::qat_region(), |ui| {
         for id in &ids {
             let enabled = qat_enabled(&ctx, app, id);
-            // Tool glyphs: the old toolbar drew its icons at the standard icon side, not a small glyph.
-            let mut button =
-                IconButton::command(crate::icons::for_command(id), CommandRef::new(id.as_str())).glyphs(GlyphRole::Tool).enabled(enabled);
-            if id == "edit.undo" {
-                button = button.tooltip(TooltipSpec::new(crate::i18n::prefixed("Undo", app.session.undo_label().unwrap_or(""))));
-            }
-            let out = button.show(ui);
-            rects.push(out.response.rect);
-            // The ribbon's command menu: on or off the toolbar, and the customize rows.
-            let request = RibbonMenuRequest::new(Some(CommandRef::new(id.as_str())), out.response.rect.left_bottom());
-            Menu::context(tl!("Quick Access Toolbar").to_string(), &out.response).show(ui, |ui, _| crate::ribbon::command_menu(ui, app, &request));
-            // The lists are the document's steps, not the Markdown Source pane's typing.
             let history = match id.as_str() {
                 "edit.undo" => Some(History::Undo),
                 "edit.redo" => Some(History::Redo),
                 _ => None,
             };
+            // The lists are the document's steps, not the Markdown Source pane's typing.
             let list_enabled = enabled && app.session.md_source.is_none();
             match history {
-                Some(history) if arrows => rects.push(history_arrow(app, ui, history, list_enabled)),
-                Some(history) => in_menu.push((history, list_enabled)),
-                None => {}
+                // Undo or Redo and its arrow stand together, without the bar's gap between them.
+                Some(history) if arrows => {
+                    let _ = Row::new().gap(Gap::None).show(ui, |ui, _| {
+                        let button = qat_button(app, ui, id, enabled);
+                        rects.extend([button, history_arrow(app, ui, history, button.height(), list_enabled)]);
+                    });
+                }
+                history => {
+                    rects.push(qat_button(app, ui, id, enabled));
+                    in_menu.extend(history.map(|history| (history, list_enabled)));
+                }
             }
         }
     });
@@ -193,6 +191,20 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui, arrows: bool) -> Option<egui::Re
         history_list(app, ui, history, &menu, false);
     }
     super::union(rects)
+}
+
+/// The toolbar's button for the command `id`, with the ribbon's command menu; returns its rect.
+fn qat_button(app: &mut WordApp, ui: &mut Ui, id: &str, enabled: bool) -> egui::Rect {
+    // Tool glyphs: the old toolbar drew its icons at the standard icon side, not a small glyph.
+    let mut button = IconButton::command(crate::icons::for_command(id), CommandRef::new(id)).glyphs(GlyphRole::Tool).enabled(enabled);
+    if id == "edit.undo" {
+        button = button.tooltip(TooltipSpec::new(crate::i18n::prefixed("Undo", app.session.undo_label().unwrap_or(""))));
+    }
+    let out = button.show(ui);
+    // The ribbon's command menu: on or off the toolbar, and the customize rows.
+    let request = RibbonMenuRequest::new(Some(CommandRef::new(id)), out.response.rect.left_bottom());
+    Menu::context(tl!("Quick Access Toolbar").to_string(), &out.response).show(ui, |ui, _| crate::ribbon::command_menu(ui, app, &request));
+    out.response.rect
 }
 
 /// How many steps the undo and redo lists show before they scroll.
@@ -274,10 +286,17 @@ impl History {
 }
 
 /// The small arrow beside Undo or Redo: a list of steps to undo or redo several at once, with a footer that names
-/// how many a pick takes, or Cancel while none is marked (#1903, #7847). Returns the arrow's rect.
-fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool) -> egui::Rect {
-    // The small filled triangle of the old toolbar.
-    let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW)).label(history.name()).enabled(enabled).show(ui);
+/// how many a pick takes, or Cancel while none is marked (#1903, #7847). `height` is the button's beside it. Returns
+/// the arrow's rect.
+fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, height: f32, enabled: bool) -> egui::Rect {
+    // The small filled triangle of the old toolbar, on a button only as wide as the triangle and as high as Undo or
+    // Redo, so that it reads as part of it.
+    let (_, place) = ui.allocate_space(egui::vec2(Env::of(ui).tokens.size.icon.glyph_sm, height));
+    let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW))
+        .label(history.name())
+        .glyphs(GlyphRole::Lead)
+        .enabled(enabled)
+        .show_at(ui, place);
     history_list(app, ui, history, &out.response, out.response.clicked());
     out.response.rect
 }
