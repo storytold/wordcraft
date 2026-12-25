@@ -338,11 +338,12 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
 
 /// Whether the part `name` (any case, any leading `/`) is in `pkg.reachable`. The loader keeps a
 /// reachable spelling as resolved, so a target such as `/%2Fword/header1.xml` is stored with a
-/// leading slash; the part is the same part, so the comparison ignores leading slashes.
+/// leading slash; the part is the same part, so the comparison uses `pkg.reachable_trimmed`,
+/// which strips leading slashes once at load time.
 fn part_reached(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.reachable*2";
+        collections: "field.reachable_trimmed*1";
         scope: "membership of a part in the relationship-reachable set, however its target was spelled";
         loss: "archive entry cap or incomplete relationship discovery";
         fallback: "positive membership only; absence from an incomplete set is not negative membership";
@@ -350,7 +351,7 @@ fn part_reached(pkg: &Package, name: &str) -> bool {
     }
 
     let lower = name.trim_start_matches('/').to_ascii_lowercase();
-    pkg.reachable.contains(&lower) || pkg.reachable.iter().any(|reached| reached.trim_start_matches('/') == lower)
+    pkg.reachable_trimmed.contains(&lower)
 }
 
 /// Whether `name` is the resolved main document part.
@@ -8660,6 +8661,58 @@ mod budget_tests {
             "{report:?}"
         );
         assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/blob.xml")), "{report:?}");
+    }
+
+    #[test]
+    fn part_reached_matches_leading_slash_and_case_insensitively() {
+        let bytes = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            (
+                "_rels/.rels",
+                rels(&format!(
+                    r#"<Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{NS_R}/header" Target="/%2Fword/header1.xml"/>"#
+                )),
+            ),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mut acc = Acc::default();
+        let pkg = package::load(&bytes, &mut acc).unwrap();
+        assert!(pkg.reachable.contains("/word/header1.xml"), "{:?}", pkg.reachable);
+        assert!(part_reached(&pkg, "word/header1.xml"));
+        assert!(part_reached(&pkg, "/word/header1.xml"));
+        assert!(part_reached(&pkg, "/WORD/Header1.xml"));
+        assert!(!part_reached(&pkg, "word/orphan.xml"));
+    }
+
+    #[test]
+    fn orphan_rels_with_large_reachable_set_completes_without_quadratic_scan() {
+        // Regression test for #11434: many orphan relationships parts with long shared-prefix
+        // names must not trigger a linear scan of `pkg.reachable` per miss in `part_reached`.
+        let count = 3_000;
+        let prefix = "a".repeat(500);
+        let mut pkg_rels_body = format!(r#"<Relationship Id="r0" Type="{NS_R}/officeDocument" Target="word/document.xml"/>"#);
+        for i in 0..count {
+            pkg_rels_body.push_str(&format!(r#"<Relationship Id="rt{i}" Type="{NS_R}/customXml" Target="word/{prefix}/t{i}.xml"/>"#));
+        }
+        let empty_rels = doc_rels();
+        let orphan_names: Vec<String> = (0..count).map(|i| format!("word/_rels/{prefix}/o{i}.xml.rels")).collect();
+        let mut entries: Vec<(&str, Vec<u8>)> = Vec::with_capacity(count + 4);
+        entries.push(("[Content_Types].xml", content_types()));
+        entries.push(("_rels/.rels", rels(&pkg_rels_body)));
+        entries.push(("word/document.xml", document()));
+        entries.push(("word/_rels/document.xml.rels", empty_rels.clone()));
+        for name in &orphan_names {
+            entries.push((name.as_str(), empty_rels.clone()));
+        }
+        let bytes = tiny_zip(&entries);
+        let report = validate_bytes(&bytes);
+        assert!(report.coverage_notes.is_empty(), "{report:?}");
+
+        let mut acc = Acc::default();
+        let pkg = package::load(&bytes, &mut acc).unwrap();
+        assert!(pkg.reachable_trimmed.len() >= count);
+        assert!(relationship_targets(&pkg, "image").is_empty());
     }
 
     #[test]
