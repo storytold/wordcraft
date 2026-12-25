@@ -112,3 +112,49 @@ fn conversion_font_notes_follow_the_output_format_and_pages() {
     assert!(run.stdout.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cli_uses_profile_fonts_without_changing_the_store() {
+    // Give the bundled test face a unique family, so no installed substitute can satisfy the test.
+    let mut font = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+    let family = "Cli Face Test";
+    let name = "Source Sans 3";
+    for (from, to) in [(utf16(name), utf16(family)), (name.as_bytes().to_vec(), family.as_bytes().to_vec())] {
+        while let Some(at) = font.windows(from.len()).position(|w| w == from) {
+            font[at..at + from.len()].copy_from_slice(&to);
+        }
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path().join("fonts");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("added.ttf");
+    std::fs::write(&file, &font).unwrap();
+    let input = profile.path().join("input.json");
+    let mut doc = Document::new();
+    doc.body = vec![para_block(Paragraph::with_text("Sample", wordcraft_doc::CharProps { font: Some(family.into()), ..Default::default() }))];
+    std::fs::write(&input, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let missing = |prefs: bool, remove: bool| {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"));
+        cli.env("WORDCRAFT_PROFILE_DIR", profile.path()).env_remove("WORDCRAFT_NO_PREFS");
+        if !prefs {
+            cli.env("WORDCRAFT_NO_PREFS", "1");
+        }
+        cli.args(["run", "--file"]).arg(&input).args(["--print", "--cmd", "font.missing"]);
+        if remove {
+            cli.args(["--cmd", r#"font.remove={"family":"Cli Face Test"}"#, "--cmd", "font.missing"]);
+        }
+        let report = cli.output().unwrap();
+        assert!(report.status.success(), "{}", String::from_utf8_lossy(&report.stderr));
+        String::from_utf8(report.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("font.missing: "))
+            .map(|line| line.contains(family))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(missing(false, false), [true]);
+    assert_eq!(missing(true, false), [false]);
+    assert_eq!(missing(true, true), [false, true]);
+    assert_eq!(std::fs::read(file).unwrap(), font);
+}

@@ -1,5 +1,7 @@
 # Layout and pagination parity with Microsoft Word
 
+> **Last updated:** 2026-12-25 · CLI layout loads the profile’s added fonts at startup. Set `WORDCRAFT_NO_PREFS` to skip them. CLI additions and removals last only for the process (#11785).
+
 > **Drop caps** · 2026-12-17 · Text in the following paragraphs now wraps beside a dropped initial that extends below its own paragraph (#7934).
 
 > **Last updated:** 2026-12-15 · Justified Balinese, Javanese and Kawi paragraphs share space between syllables (#7869).
@@ -351,6 +353,7 @@ The front-of-text opt-out is retained from the earlier implementation; this patc
 
 ## Revision history
 
+> 2026-12-25 · The CLI reads fonts added in the desktop app without changing their files (#11785).
 > 2026-12-20 · AutoFit ignores the indents of empty unnumbered cell paragraphs (part of #11535).
 
 > 2026-12-17 · A short opening paragraph leaves room for text beside its initial. The next lines use the full width once below the letter, including when paragraph spacing takes up some of its height (#7934).
