@@ -750,6 +750,174 @@ fn forbidden_authority_names_are_rejected_in_const_static_mod_use_and_extern_cra
     fs::write(&authority_path, &orig).unwrap();
 }
 
+#[test]
+fn grouped_use_tree_terminal_self_reproductions_and_controls() {
+    let tmp = TempCrateCopy::from_current_crate();
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let authority_dir = tmp.root.join("src/package/authority");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+    fs::create_dir_all(&authority_dir).unwrap();
+
+    // Reviewer acceptance case 1: terminal `self` in a group re-exporting forbidden `open`.
+    let exports_child = authority_dir.join("exports.rs");
+    fs::write(&exports_child, "pub use std::io as open;\n").unwrap();
+    fs::write(&authority_path, format!("{orig}\nmod exports;\npub(crate) use exports::{{open::self}};\n")).unwrap();
+    let res_missed = audit_crate_boundary(&tmp.root);
+
+    // Control: `exports::open::{self}` must remain rejected.
+    fs::write(&authority_path, format!("{orig}\nmod exports;\npub(crate) use exports::open::{{self}};\n")).unwrap();
+    let res_control = audit_crate_boundary(&tmp.root);
+    fs::remove_file(&exports_child).unwrap();
+
+    // Reviewer acceptance case 2: terminal `self` in a group re-exporting permitted `safe` under
+    // a private module named `open`.
+    let open_child = authority_dir.join("open.rs");
+    fs::write(&open_child, "pub use std::io as safe;\n").unwrap();
+    fs::write(&authority_path, format!("{orig}\nmod open;\npub(crate) use open::{{safe::self}};\n")).unwrap();
+    let res_fp = audit_crate_boundary(&tmp.root);
+    fs::remove_file(&open_child).unwrap();
+
+    fs::remove_dir(&authority_dir).unwrap();
+    fs::write(&authority_path, &orig).unwrap();
+
+    assert_eq!(res_missed, Err("use open must remain private to package::authority".to_string()), "exports::{{open::self}} must fail naming open");
+    assert_eq!(
+        res_control,
+        Err("use open must remain private to package::authority".to_string()),
+        "exports::open::{{self}} control must still fail naming open"
+    );
+    assert_eq!(res_fp, Ok(()), "open::{{safe::self}} must pass without false-positiving on open");
+}
+
+#[test]
+fn use_tree_segment_selection_resolves_effective_leaf_across_all_shapes() {
+    let tmp = TempCrateCopy::from_current_crate();
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+
+    let expected_rejections: &[(&str, &str)] = &[
+        // Top-level and root-grouped terminal `self`.
+        ("pub(crate) use exports::open::self;", "use open must remain private to package::authority"),
+        ("pub(crate) use {exports::open::self};", "use open must remain private to package::authority"),
+        // Nested and empty-prefix groups with terminal `self`.
+        ("pub(crate) use a::{b::{open::self}};", "use open must remain private to package::authority"),
+        ("pub(crate) use a::{b::{c::{open::self}}};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::{{open::self}};", "use open must remain private to package::authority"),
+        // Mixed sibling entries with terminal `self`.
+        ("pub(crate) use exports::{open::self, safe};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::{safe, open::self};", "use open must remain private to package::authority"),
+        // Non-terminal `self` and path roots (`::`, `self::`, `super::`, `crate::`).
+        ("pub(crate) use ::exports::{open::self};", "use open must remain private to package::authority"),
+        ("pub(crate) use ::exports::open::self;", "use open must remain private to package::authority"),
+        ("pub(crate) use self::exports::open::self;", "use open must remain private to package::authority"),
+        ("pub(crate) use self::{open::self};", "use open must remain private to package::authority"),
+        ("pub(crate) use self::{exports::{open::self}};", "use open must remain private to package::authority"),
+        ("pub(crate) use {self::exports::open::self};", "use open must remain private to package::authority"),
+        ("pub(crate) use {self::{exports::open::self}};", "use open must remain private to package::authority"),
+        ("pub(crate) use super::open::self;", "use open must remain private to package::authority"),
+        ("pub(crate) use super::{open::self};", "use open must remain private to package::authority"),
+        ("pub(crate) use crate::package::open::self;", "use open must remain private to package::authority"),
+        ("pub(crate) use crate::package::{open::self};", "use open must remain private to package::authority"),
+        // Raw-identifier segment before terminal `self`.
+        ("pub(crate) use exports::{r#open::self};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::r#open::self;", "use open must remain private to package::authority"),
+        // Glob mixed with explicit terminal `self` in the same group.
+        ("pub(crate) use exports::{*, open::self};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::{open::self, *};", "use open must remain private to package::authority"),
+        // Renamed terminal `self` (forbidden alias after permitted leaf under forbidden parent, and forbidden source under benign alias).
+        ("pub(crate) use open::{safe::self as RawZip};", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use open::{safe::self as r#RawZip};", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use a::{open::{safe::self as r#RawZip}};", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use exports::{open::self as PublicAlias};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::{open::self as _};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::open::self as PublicAlias;", "use open must remain private to package::authority"),
+        ("pub(crate) use a::{b::{open::self as PublicAlias}};", "use open must remain private to package::authority"),
+        // Multi-segment terminal `self` inside a group.
+        ("pub(crate) use exports::{a::open::self};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::{a::b::open::self};", "use open must remain private to package::authority"),
+        // Visibility variants on terminal `self`.
+        ("pub use exports::{open::self};", "use open must remain private to package::authority"),
+        ("pub(super) use exports::{open::self};", "use open must remain private to package::authority"),
+        ("pub(in crate::package) use exports::{open::self};", "use open must remain private to package::authority"),
+        // Regression controls (already rejected at base; must remain rejected).
+        ("pub(crate) use exports::{open::{self}};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::open::{{self}};", "use open must remain private to package::authority"),
+        ("pub(crate) use open::{safe::other, self};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::r#open::{self};", "use open must remain private to package::authority"),
+        ("pub(crate) use self::{self as open};", "use open must remain private to package::authority"),
+        ("pub(crate) use super::{self as open};", "use open must remain private to package::authority"),
+        ("pub(crate) use super::self as open;", "use open must remain private to package::authority"),
+        ("pub(crate) use super as open;", "use open must remain private to package::authority"),
+        ("pub(crate) use crate::{self as open};", "use open must remain private to package::authority"),
+        ("pub(crate) use crate::self as open;", "use open must remain private to package::authority"),
+        ("pub(crate) use crate as open;", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::{*, open};", "use open must remain private to package::authority"),
+        ("pub(crate) use exports::{open::*, part_bytes};", "use part_bytes must remain private to package::authority"),
+        ("pub(crate) use exports::{safe::self as r#open};", "use open must remain private to package::authority"),
+        ("pub(crate) use open::{self as PublicAlias};", "use open must remain private to package::authority"),
+        ("pub(crate) use open::{safe as r#RawZip};", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use open::{a::safe as r#RawZip};", "use RawZip must remain private to package::authority"),
+        ("pub(crate) use a::{b::open};", "use open must remain private to package::authority"),
+        ("pub(crate) use a::{b::{c::open}};", "use open must remain private to package::authority"),
+    ];
+
+    let expected_accepts: &[&str] = &[
+        // False-positive reversals at head (rejected at base with `use open ...`).
+        "pub(crate) use a::{open::{safe::self}};",
+        "pub(crate) use a::{b::{open::{safe::self}}};",
+        "pub(crate) use open::{{safe::self}};",
+        "pub(crate) use open::{safe::self, other};",
+        "pub(crate) use ::open::{safe::self};",
+        "pub(crate) use self::open::{safe::self};",
+        "pub(crate) use super::open::{safe::self};",
+        "pub(crate) use crate::package::open::{safe::self};",
+        "pub(crate) use r#open::{r#safe::self};",
+        "pub(crate) use open::{*, safe::self};",
+        "pub(crate) use open::{safe::self, *};",
+        "pub(crate) use open::{safe::self as SafeAlias};",
+        "pub(crate) use open::{safe::self as r#SafeAlias};",
+        "pub(crate) use open::{safe::self as _};",
+        "pub(crate) use a::{open::{safe::self as SafeAlias}};",
+        "pub(crate) use open::{a::safe::self};",
+        "pub(crate) use open::{a::b::safe::self};",
+        // Positive controls (must remain accepted).
+        "pub(crate) use open::safe::self;",
+        "pub(crate) use {open::safe::self};",
+        "pub(crate) use {self::open::safe::self};",
+        "pub(crate) use a::{b::{c::self}};",
+        "pub(crate) use open::{safe::{self}};",
+        "pub(crate) use open::safe::self as SafeAlias;",
+        "pub(crate) use self::open::SafeHelper as SafeAlias;",
+        "pub(crate) use open::{safe as SafeAlias};",
+        "pub(crate) use open::{a::safe as SafeAlias};",
+        "pub(crate) use open::{b::safe};",
+        "pub(crate) use a::{open::safe};",
+        "pub(crate) use open::{b::{c::safe}};",
+        "pub(crate) use exports::open::{};",
+    ];
+
+    let mut mismatches = Vec::new();
+    for &(decl, expected_err) in expected_rejections {
+        let mutated = format!("{orig}\n{decl}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        let actual = audit_crate_boundary(&tmp.root);
+        if actual != Err(expected_err.to_string()) {
+            mismatches.push(format!("REJECT `{decl}`: expected Err({expected_err:?}), got {actual:?}"));
+        }
+    }
+    for &decl in expected_accepts {
+        let mutated = format!("{orig}\n{decl}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        let actual = audit_crate_boundary(&tmp.root);
+        if actual != Ok(()) {
+            mismatches.push(format!("ACCEPT `{decl}`: expected Ok(()), got {actual:?}"));
+        }
+    }
+
+    fs::write(&authority_path, &orig).unwrap();
+    assert!(mismatches.is_empty(), "use-tree segment selection mismatches:\n{}", mismatches.join("\n"));
+}
+
 struct TempCrateCopy {
     root: PathBuf,
 }
@@ -1529,11 +1697,19 @@ fn check_pub_use_entry(entry: &[TokenTree], parent_leaf: Option<&str>, forbidden
             TokenTree::Ident(id) => {
                 let raw = id.to_string();
                 if is_path_colon_colon(entry, i + 1) {
-                    last_segment = Some(normalize_ident_name(&raw).to_string());
+                    if !matches!(raw.as_str(), "self" | "super" | "crate") {
+                        last_segment = Some(normalize_ident_name(&raw).to_string());
+                    }
                     i += 3;
                     continue;
                 }
-                let source_name = if raw == "self" { parent_leaf } else { Some(normalize_ident_name(&raw)) };
+                let source_name = if raw == "self" {
+                    last_segment.as_deref().or(parent_leaf)
+                } else if matches!(raw.as_str(), "super" | "crate") {
+                    None
+                } else {
+                    Some(normalize_ident_name(&raw))
+                };
                 if let Some(src) = source_name
                     && is_forbidden_name(src, forbidden_types, forbidden_fns)
                 {
