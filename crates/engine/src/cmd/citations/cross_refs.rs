@@ -1,5 +1,8 @@
 use super::{CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, delete_selection, json, p};
-use crate::cmd::references::page_label;
+use crate::cmd::references::{
+    numbers::{body_bookmark_paths, para_numbers, ref_number},
+    page_label,
+};
 
 pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     let to = p::str(v, "to").unwrap_or("heading");
@@ -7,13 +10,23 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     let Some(target) = p::str(v, "target") else {
         return Ok(Value::Array(targets.iter().map(|(t, _)| json!(t)).collect()));
     };
-    let find = |ts: Vec<(String, Pos)>| ts.into_iter().find(|(t, _)| t == target || t.starts_with(target));
-    let (text, pos) = find(targets).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
     let show = p::str(v, "show").unwrap_or("text");
+    let number = match show {
+        "paragraphNumber" => Some('r'),
+        "paragraphNumberFull" => Some('w'),
+        "number" if matches!(to, "listItem" | "numberedParagraph") => Some('n'),
+        _ => None,
+    };
+    let find = |ts: Vec<(String, Pos)>| {
+        let matches = |t: &str| t == target || (number.is_none() && t.starts_with(target));
+        ts.into_iter().find(|(t, _)| matches(t))
+    };
+    let (text, pos) = find(targets).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
     let result = match show {
         // The page the target's text starts on (after its leading page breaks), as its footer
         // shows it.
         "page" => page_label(s, &Pos { off: leading_breaks(&s.doc, &pos), ..pos.clone() }),
+        _ if number.is_some() => String::new(),
         "number" => text.split(':').next().unwrap_or(&text).trim().to_string(),
         "aboveBelow" => {
             if pos < s.sel.focus {
@@ -34,9 +47,25 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         // Deleting the selection can move paragraphs: look the target up again.
         let (_, pos) = find(ref_targets(s, to)).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
-        ref_bookmark(s, &pos, show == "number", at)?
+        ref_bookmark(s, &pos, show == "number" && number.is_none(), at)?
     };
-    let instr = format!("{} {name} \\h", if show == "page" { "PAGEREF" } else { "REF" });
+    let mut instr = format!("{} {name}", if show == "page" { "PAGEREF" } else { "REF" });
+    let result = if let Some(switch) = number {
+        // The selection can remove or renumber paragraphs. Use the same counters as Update Field
+        // on the document that will actually hold the reference.
+        let from = (at.story == StoryRef::Body).then_some(&at.path);
+        instr.push_str(&format!(" \\{switch}"));
+        body_bookmark_paths(&s.doc)
+            .get(&name)
+            .and_then(|path| ref_number(&para_numbers(&s.doc), path, from, switch))
+            .ok_or_else(|| CmdError::Params("cross-reference target has no paragraph number".into()))?
+    } else {
+        result
+    };
+    instr.push_str(" \\h");
+    if p::bool(v, "mergeFormat") == Some(true) {
+        instr.push_str(" \\* MERGEFORMAT");
+    }
     let end = s.doc.insert_object(
         &at,
         InlineObject::Field { instr, result: result.clone(), locked: false, dirty: false, code: false, form: String::new() },
@@ -115,6 +144,19 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
     let mut targets: Vec<(String, Pos)> = Vec::new();
     match to {
         "bookmark" => targets = s.doc.bookmarks(),
+        "listItem" | "numberedParagraph" => {
+            let numbers = para_numbers(&s.doc);
+            for path in s.doc.para_paths(StoryRef::Body) {
+                if numbers.contains_key(&path)
+                    && let Some(p) = s.doc.para(StoryRef::Body, &path)
+                {
+                    let text = p.plain_text();
+                    if !text.trim().is_empty() {
+                        targets.push((text.trim().to_owned(), Pos { story: StoryRef::Body, path, off: 0 }));
+                    }
+                }
+            }
+        }
         // A caption label of the person's own: the captions that use exactly that label.
         t if t.starts_with("label:") => {
             let want = t.get("label:".len()..).unwrap_or_default();

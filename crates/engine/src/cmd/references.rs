@@ -12,7 +12,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod fields;
 mod notes;
-mod numbers;
+pub(super) mod numbers;
 mod properties;
 mod toc;
 
