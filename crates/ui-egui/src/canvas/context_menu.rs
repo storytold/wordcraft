@@ -223,10 +223,13 @@ fn show_rows(app: &mut WordApp, ui: &mut Ui) {
     craft::ui::runtime::env::with_env(ui, |env| env.id_salt = Some(ids), |ui| rows(app, ui));
 }
 
-/// A menu row for `edit.paste` that runs `WordApp::run("edit.paste", ...)` directly instead of
-/// `MenuItem::command`: `edit.paste` is linked to the framework's `EditCommands::Paste`, which
-/// routes through `ViewportCommand::RequestPaste` when the page canvas has focus and silently does
-/// nothing if the platform paste event never arrives or carries no text (#8849).
+/// A menu row for `edit.paste` that runs `WordApp::run("edit.paste", ...)` directly when the page
+/// canvas has focus instead of `MenuItem::command`: `edit.paste` is linked to the framework's
+/// `EditCommands::Paste`, which routes through `ViewportCommand::RequestPaste` when the page canvas
+/// has focus and silently does nothing if the platform paste event never arrives or carries no text
+/// (#8849). When focus returned to another control (such as a comment box), fire
+/// `EditCommands::Paste` so the framework routes it to the focused text field instead of pasting
+/// into the main document (#12051).
 pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
     let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
     let mut row = MenuItem::new(tl!("Paste").to_string()).enabled(resolved.enabled);
@@ -239,8 +242,12 @@ pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
         row = row.tooltip(craft::ui::contract::TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
     }
     if row.show(ui).ran {
-        let _ = app.run("edit.paste", json!({}));
-        refocus_canvas(app, ui);
+        if app.canvas.focused(ui.ctx()) {
+            let _ = app.run("edit.paste", json!({}));
+            refocus_canvas(app, ui);
+        } else {
+            let _ = craft::ui::runtime::commands::fire(ui.ctx(), CommandRef::new("edit.paste"), craft::ui::runtime::commands::FireSource::Menu);
+        }
     }
 }
 

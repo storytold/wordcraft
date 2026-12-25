@@ -1227,6 +1227,55 @@ fn paste_button_face_and_arrow_are_separate_buttons() {
     assert_eq!(body(&h), "Copy me pasted", "opening the menu pastes nothing");
 }
 
+/// #12051: choosing Paste in the Home › Paste dropdown while a comment box holds focus routes
+/// through `EditCommands::Paste` into the comment box instead of inserting into the main text and
+/// stealing focus back to the page.
+#[test]
+fn paste_dropdown_item_inserts_into_focused_comment_box() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Body text")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = app_harness_with(app, vec2(2560.0, 900.0), spec);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text(std::sync::Arc::from(" pasted"))]).unwrap();
+    let id = u32::try_from(h.state_mut().run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap()).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    let field = h
+        .query_by_role_and_label(Role::MultilineTextInput, "Edit")
+        .or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
+        .expect("the new comment balloon shows its Edit field");
+    assert!(field.is_focused(), "the comment box has focus before opening Paste options");
+    let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]);
+    assert!(!click_answering_paste(&mut h, &options), "opening Paste options does not paste");
+    let paste_item = h.query_all(By::new().role(Role::MenuItem).label(tl!("Paste"))).next().expect("the Paste menu item is open");
+    paste_item.click();
+    let mut asked = false;
+    for _ in 0..3 {
+        crate::test_harness::frame(&mut h);
+        if h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            asked = true;
+            let text = ClipboardHandle::of(&h.ctx).read_text().ok().flatten().unwrap_or_default();
+            h.event(egui::Event::Paste(text));
+        }
+    }
+    crate::test_harness::frames(&mut h, 3);
+    assert!(asked, "Paste menu item routes through RequestPaste to the focused comment box");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Body text", "main text is untouched");
+    let draft = h.state().canvas.comments.editing.as_ref().map_or("", |(_, _, text)| text.as_str());
+    let part = h.state().session.doc.comments[&id].part;
+    let saved = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(part));
+    assert!(draft.contains("pasted") || saved.contains("pasted"), "comment got pasted text: draft={draft:?} saved={saved:?}");
+    let field = h
+        .query_by_role_and_label(Role::MultilineTextInput, "Edit")
+        .or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
+        .expect("the comment Edit field stays open");
+    assert!(field.is_focused(), "focus stays in the comment box");
+}
+
 #[test]
 fn table_styles_gallery_uses_large_landscape_thumbnails() {
     use egui::accesskit::Role;
