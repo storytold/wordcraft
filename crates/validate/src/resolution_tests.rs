@@ -8,7 +8,7 @@ use common::{CT_STYLES, Doc, NS};
 
 #[test]
 fn empty_incomplete_discovery_is_unknown() {
-    let mut pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    let mut pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
     assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Absent));
     pkg.entries_truncated = true;
     assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Unknown(_)));
@@ -29,7 +29,7 @@ fn content_type_singletons_never_choose_by_zip_order() {
         if reverse {
             d.entries.reverse();
         }
-        let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
         assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Ambiguous(_)));
     }
 }
@@ -38,7 +38,7 @@ fn content_type_singletons_never_choose_by_zip_order() {
 fn unreadable_root_discovery_never_establishes_absence() {
     let mut d = Doc::minimal();
     d.set("_rels/.rels", vec![0xff]);
-    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
     assert!(matches!(pkg.main, Resolution::Unknown(_)));
     assert!(matches!(package::entry_point_profile(&pkg), Resolution::Unknown(_)));
 }
@@ -56,7 +56,7 @@ fn round18_entry_lookup_truth_table() {
             d.entries.reverse();
         }
         for (truncated, identity) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+            let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
             pkg.entries_truncated = truncated;
             pkg.identity_incomplete = identity;
             assert!(matches!(canonical_entry(&pkg, "/WORD/header.xml"), Resolution::One(n) if n == "word/Header.XML"));
@@ -90,7 +90,7 @@ fn round18_entry_lookup_truth_table() {
 #[test]
 fn round18_discovery_loss_polarity() {
     for (truncated, identity) in [(false, false), (true, false), (false, true)] {
-        let mut pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
         pkg.entries_truncated = truncated;
         pkg.identity_incomplete = identity;
         assert_eq!(discovery_unavailable(&pkg, None), truncated || identity);
@@ -111,7 +111,7 @@ fn round18_content_availability_sites() {
             if reverse {
                 d.entries.reverse();
             }
-            let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+            let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
             match state {
                 "unavailable" => {
                     let e = pkg.entries.iter_mut().find(|e| e.name == "[Content_Types].xml").unwrap();
@@ -183,7 +183,7 @@ fn round18_archive_prefix_permutations() {
         assert_eq!(serde_json::to_vec(&validate_bytes(&d.build())).unwrap(), complete);
         for cap in 0..=entries.len() {
             let mut acc = Acc::with_limits(Limits { entries: cap, ..Limits::default() });
-            let pkg = package::load(&d.build(), &mut acc).unwrap();
+            let pkg = package::load(&d.build(), &mut acc).unwrap().unwrap();
             let examined = d.entries.iter().take(cap).any(|(name, _)| name == "word/header.xml");
             assert_eq!(matches!(canonical_entry(&pkg, "word/header.xml"), Resolution::One(_)), examined);
             if !examined {
@@ -204,7 +204,7 @@ fn round18_typed_finding_display_polarity() {
         d.set_doc_rels(
             r#"<Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="mixed.xml"/>"#,
         );
-        let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
         if state != "found" {
             pkg.entries.retain(|e| e.name != "word/Mixed.XML");
         }
@@ -249,7 +249,7 @@ fn rel_typed_preserves_proven_mismatches_under_unknown_unreadable() {
   <Relationship Id="rImgNoCt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="img_missing.undeclared"/>
 "#,
     );
-    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
     let mut scan_acc = Acc::with_limits(Limits::default());
     let xml = check_xml(&pkg, &mut scan_acc);
 
@@ -350,7 +350,7 @@ fn conflicted_singleton_declaration_establishes_no_source() {
         d.set("[Content_Types].xml", common::content_types_xml(&[], &overrides));
         d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
         d.set("word/b.xml", format!(r#"<w:styles {NS}/>"#));
-        let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
         assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)), "{overrides:?}");
     }
 }
@@ -362,7 +362,7 @@ fn established_singleton_alone_resolves_one() {
     let mut d = Doc::minimal();
     d.set("[Content_Types].xml", common::content_types_xml(&[], &[("/word/a.xml", CT_STYLES)]));
     d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
-    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
     assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::One(e) if e.name == "word/a.xml"));
 }
 
@@ -381,7 +381,7 @@ fn established_singleton_is_not_unique_against_a_conflicted_competitor() {
     );
     d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
     d.set("word/b.xml", format!(r#"<w:styles {NS}/>"#));
-    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap().unwrap();
     assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)));
 }
 

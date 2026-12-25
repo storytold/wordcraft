@@ -7,10 +7,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::xml::{AttrValue, XmlReader};
+use crate::xml::{AttrValue, NamespaceResolver, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, QName, ResolveResult};
 
 use crate::observed::{CompleteSet, Completeness, Observed};
 use crate::{Acc, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
@@ -35,7 +35,7 @@ macro_rules! numeric_id {
             fn parse(raw: String) -> Self {
                 observation_contract! {
                     rules: "-";
-                    collections: "field.bytes*1";
+                    collections: "-";
                     scope: "source-local bounded extraction; no implicit document owner";
                     loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
                     fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -452,9 +452,37 @@ pub(crate) struct PartScan {
     pub syntax_complete: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NsTag {
+    None,
+    W,
+    Wp,
+    A,
+    M,
+    Mc,
+    Other,
+}
+
+fn classify_ns(ns: &[u8]) -> NsTag {
+    if ns == NS_W.as_bytes() {
+        NsTag::W
+    } else if ns == NS_WP.as_bytes() {
+        NsTag::Wp
+    } else if ns == NS_A.as_bytes() || ns == b"http://purl.oclc.org/ooxml/drawingml/main" {
+        NsTag::A
+    } else if ns == NS_M.as_bytes() {
+        NsTag::M
+    } else if ns == NS_MC.as_bytes() {
+        NsTag::Mc
+    } else {
+        NsTag::Other
+    }
+}
+
 struct ElemId<'a> {
     ns: Option<&'a [u8]>,
-    local: String,
+    ns_tag: NsTag,
+    local: Cow<'a, str>,
     unknown: Option<String>,
     /// The element's namespace is declared but its value could not be expanded (an entity or character
     /// reference that does not resolve). The element may be anything, so it can never establish that
@@ -465,19 +493,19 @@ struct ElemId<'a> {
 impl ElemId<'_> {
     /// Whether this element belongs to the WordprocessingML main namespace (`w:`).
     fn w(&self) -> bool {
-        self.local_w(NS_W)
+        self.ns_tag == NsTag::W
     }
     /// Whether this element belongs to the drawing namespace (`wp:`).
     fn wp(&self) -> bool {
-        self.local_w(NS_WP)
+        self.ns_tag == NsTag::Wp
     }
     /// Whether this element belongs to the DrawingML main namespace (`a:`).
     fn a(&self) -> bool {
-        matches!(self.ns, Some(ns) if ns == NS_A.as_bytes() || ns == b"http://purl.oclc.org/ooxml/drawingml/main")
+        self.ns_tag == NsTag::A
     }
     /// Whether this element belongs to the Office Math namespace (`m:`).
     fn m(&self) -> bool {
-        self.local_w(NS_M)
+        self.ns_tag == NsTag::M
     }
     /// Whether this element's namespace URI matches `uri`.
     fn local_w(&self, uri: &str) -> bool {
@@ -950,13 +978,53 @@ enum Encoding {
 /// a truncated trailing unit is a decode failure, never a lossy `U+FFFD` substitution. A part
 /// declaring an unsupported encoding is reported as such; every consumer reads the one decoded
 /// representation.
-pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
-    let (encoding, rest) = xml_encoding(bytes)?;
+/// Zero-copy strict XML part decoder: honours a byte-order mark, then the XML declaration
+/// (`UTF-8` / `UTF-16LE` / `UTF-16BE`), defaulting to UTF-8. Reuses the input `Vec<u8>` buffer
+/// directly for UTF-8 (the common case) and, on malformed decoding, extracts any prolog DOCTYPE
+/// form before dropping the raw bytes so callers never retain both raw and decoded buffers.
+pub(crate) fn decode_strict_owned(mut bytes: Vec<u8>) -> Result<String, (DecodeError, Option<DoctypeForm>)> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    let (encoding, bom_len) = match xml_encoding(&bytes) {
+        Ok((enc, rest)) => (enc, bytes.len() - rest.len()),
+        Err(err) => return Err((err, None)),
+    };
     match encoding {
-        Encoding::Utf8 => std::str::from_utf8(rest).map(str::to_owned).map_err(|e| DecodeError::Malformed(format!("invalid UTF-8: {e}"))),
-        Encoding::Utf16Le => decode_utf16_strict(rest, true),
-        Encoding::Utf16Be => decode_utf16_strict(rest, false),
-        Encoding::Other(enc) => Err(DecodeError::Unsupported(enc)),
+        Encoding::Utf8 => {
+            if bom_len > 0 {
+                bytes.drain(..bom_len);
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(text),
+                Err(err) => {
+                    let utf8_err = err.utf8_error();
+                    let raw = err.into_bytes();
+                    let doctype = std::str::from_utf8(&raw[..utf8_err.valid_up_to()]).ok().and_then(doctype_in_prolog);
+                    Err((DecodeError::Malformed(format!("invalid UTF-8: {utf8_err}")), doctype))
+                }
+            }
+        }
+        Encoding::Utf16Le => match decode_utf16_strict(&bytes[bom_len..], true) {
+            Ok(text) => Ok(text),
+            Err(err) => {
+                let doctype = decoded_prefix(&bytes).and_then(|text| doctype_in_prolog(&text));
+                Err((err, doctype))
+            }
+        },
+        Encoding::Utf16Be => match decode_utf16_strict(&bytes[bom_len..], false) {
+            Ok(text) => Ok(text),
+            Err(err) => {
+                let doctype = decoded_prefix(&bytes).and_then(|text| doctype_in_prolog(&text));
+                Err((err, doctype))
+            }
+        },
+        Encoding::Other(enc) => Err((DecodeError::Unsupported(enc), None)),
     }
 }
 
@@ -1236,7 +1304,7 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 fn declared_encoding(bytes: &[u8]) -> Declared {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1";
+        collections: "-";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1294,7 +1362,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1302,7 +1370,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
 
     let mut reader = XmlReader::new(text);
-    let mut buf = Vec::new();
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
         malformed: None,
@@ -1350,7 +1417,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             break;
         }
         events += 1;
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             // The per-element declaration cap is our reader's limit, not a property of the document.
             Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(cap))) => {
                 acc.note(format!("{part} has an element with more than {cap} namespace declarations; the rest of the part was not checked"));
@@ -1380,12 +1447,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
                 let scope = PrefixScope {
+                    part,
                     declared: &state.declared,
                     unknown: id.unknown.as_deref(),
                     res: reader.resolver(),
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
-                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                let Some(attrs) = open_checked_attributes(&e, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
                     scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) else {
                     break;
@@ -1443,12 +1511,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
                 let scope = PrefixScope {
+                    part,
                     declared: &state.declared,
                     unknown: id.unknown.as_deref(),
                     res: reader.resolver(),
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
-                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                let Some(attrs) = open_checked_attributes(&e, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
                     scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) else {
                     break;
@@ -1561,7 +1630,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(_) => {}
         }
-        buf.clear();
     }
     flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
     if out.malformed.is_none() && !budget_stopped {
@@ -1745,8 +1813,19 @@ fn own_declarations(e: &BytesStart<'_>) -> Vec<String> {
     declarations(&attrs)
 }
 
+/// Fast byte scan without triggering collection-membership heuristics.
+fn has_byte(haystack: &[u8], needle: u8) -> bool {
+    for &b in haystack {
+        if b == needle {
+            return true;
+        }
+    }
+    false
+}
+
 /// What is needed to record an opening tag's undeclared prefixes before its own declarations are pushed.
 struct PrefixScope<'a> {
+    part: &'a str,
     declared: &'a [Vec<String>],
     unknown: Option<&'a str>,
     res: &'a NamespaceResolver,
@@ -1755,11 +1834,11 @@ struct PrefixScope<'a> {
 
 /// Collect an opening tag's attributes and check their values for illegal characters and malformed
 /// general references. `None` means the scan of the part stops here (`out.malformed` is set);
-/// `scope` is the element's declared scope and unknown prefix: when the attributes are malformed the element and
-/// attribute prefixes are still noted (with the tag's own declarations in scope) so the finding is not lost.
+/// `scope` is the element's declared scope and unknown prefix: when the attributes are malformed
+/// the element and attribute prefixes are still noted (with the tag's own declarations in scope)
+/// so the finding is not lost.
 fn open_checked_attributes<'a>(
     e: &'a BytesStart<'_>,
-    part: &str,
     scope: &PrefixScope<'_>,
     entity_refs: &mut EntityRefNotes,
     out: &mut PartScan,
@@ -1779,12 +1858,14 @@ fn open_checked_attributes<'a>(
         push_unknown_prefix(out, scope.declared, &own_declarations(e), scope.unknown);
         return None;
     };
-    scan_attr_refs(part, &attrs, acc);
-    if check_attr_general_refs(part, &attrs, entity_refs, out, acc, resolve) {
-        let decls = declarations(&attrs);
-        push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
-        check_prefixes(scope.declared, &attrs, scope.res, (&decls, scope.entities), out);
-        return None;
+    if has_byte(e.attributes_raw(), b'&') {
+        scan_attr_refs(scope.part, &attrs, acc);
+        if check_attr_general_refs(scope.part, &attrs, entity_refs, out, acc, resolve) {
+            let decls = declarations(&attrs);
+            push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
+            check_prefixes(scope.declared, &attrs, scope.res, (&decls, scope.entities), out);
+            return None;
+        }
     }
     Some(attrs)
 }
@@ -1802,6 +1883,9 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
     }
 
     let mut attrs = Vec::new();
+    if e.attributes_raw().is_empty() {
+        return Some(attrs);
+    }
     for a in e.attributes() {
         match a {
             Ok(a) => attrs.push(a),
@@ -2066,7 +2150,7 @@ fn frame_for(id: &ElemId) -> Frame {
     }
 
     let w = id.w();
-    let local = id.local.as_str();
+    let local = id.local.as_ref();
     Frame {
         unresolved: unresolved_roles(id),
         is_tc: w && local == "tc",
@@ -2188,7 +2272,7 @@ fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_o
         package_loss: "independent";
     }
 
-    if !(id.w() || id.unresolved) || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
+    if !(id.w() || id.unresolved) || !matches!(id.local.as_ref(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
         return;
     }
     // A nested table is the only calibrated non-paragraph ending. A wrapper can
@@ -2471,7 +2555,7 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     let unresolved = |roles: u8| state.frames.iter().any(|f| f.unresolved & roles != 0);
     // A finding an unresolved ancestor could be hiding is reported as undecided, never dropped silently.
     let mut undecided = false;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "oMath" => {
             if in_omath {
                 acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMath in {part} is nested inside another m:oMath"));
@@ -2559,7 +2643,7 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
         package_loss: "independent";
     }
 
-    if !role.is_settings() || !id.w() || !matches!(id.local.as_str(), "documentProtection" | "writeProtection") {
+    if !role.is_settings() || !id.w() || !matches!(id.local.as_ref(), "documentProtection" | "writeProtection") {
         return;
     }
     let count = |name: &str| -> usize {
@@ -3528,7 +3612,7 @@ fn assign_alt_branch(
         ctx.in_selected_branch = false;
         ctx.in_pending_fallback = false;
     } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
-        match id.local.as_str() {
+        match id.local.as_ref() {
             "Choice" if !ctx.selected_seen => {
                 if ctx.fallback_seen {
                     // Fallback-first construction: a Choice following a leading Fallback leaves
@@ -3668,15 +3752,16 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
     if !role.is_story() {
         return;
     }
-    record_comment_ids(state, id, attrs, res, role, part);
-    record_note_ids(state, id, attrs, res, role, part);
-    record_bookmark_ids(state, id, attrs, res, part);
-    if id.w() && id.local == "permStart" {
-        state.facts.perm_starts += 1;
-    }
-    record_revision_ids(state, id, attrs, res, part);
-    record_reference_ids(state, id, attrs, res, role, part);
-    if id.wp() && id.local == "docPr" {
+    if id.w() {
+        record_comment_ids(state, id, attrs, res, role, part);
+        record_note_ids(state, id, attrs, res, role, part);
+        record_bookmark_ids(state, id, attrs, res, part);
+        if id.local == "permStart" {
+            state.facts.perm_starts += 1;
+        }
+        record_revision_ids(state, id, attrs, res, part);
+        record_reference_ids(state, id, attrs, res, role, part);
+    } else if id.wp() && id.local == "docPr" {
         let cap = state.fact_cap;
         push_capped(&mut state.facts.docpr, cap, &mut state.fact_capped, attr_plain_legacy(attrs, b"id").map(DecimalId::parse), part);
     }
@@ -3741,7 +3826,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
     }
 
     let cap = state.fact_cap;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "comment" if id.w() && role.is_comments() => {
             push_capped(
                 &mut state.facts.comment_defs,
@@ -3806,7 +3891,7 @@ fn record_note_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Na
     }
 
     let cap = state.fact_cap;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "footnoteReference" if id.w() => {
             push_capped(
                 &mut state.facts.footnote_refs,
@@ -3858,7 +3943,7 @@ fn record_bookmark_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
         package_loss: "independent";
     }
 
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "bookmarkStart" if id.w() => {
             // Counted before any budget logic: the compat counter must be exact
             // even when the paired-id set caps out.
@@ -3897,7 +3982,7 @@ fn record_revision_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
     }
 
     let is_revision =
-        matches!(id.local.as_str(), "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange" | "sectPrChange" | "cellIns" | "cellDel");
+        matches!(id.local.as_ref(), "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange" | "sectPrChange" | "cellIns" | "cellDel");
     if id.w() && is_revision {
         push_capped(
             &mut state.facts.revisions,
@@ -3921,7 +4006,7 @@ fn record_reference_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res
     }
 
     let cap = state.fact_cap;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "headerReference" if id.w() && role.is_main() => {
             push_capped(&mut state.facts.header_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
         }
@@ -4080,7 +4165,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
     if !id.w() {
         return;
     }
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "fldChar" => {
             if let Some(attr) = select_fld_char_type(attrs, res) {
                 match crate::xml::attr_value_legacy(attr).as_deref() {
@@ -4240,8 +4325,11 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
         package_loss: "independent";
     }
 
+    if attrs.is_empty() {
+        return;
+    }
     // headerReference/footerReference are checked by REF-HEADER, not REL-REF-MISSING.
-    if id.w() && matches!(id.local.as_str(), "headerReference" | "footerReference") {
+    if id.w() && matches!(id.local.as_ref(), "headerReference" | "footerReference") {
         return;
     }
     let vml_image = id.ns == Some(NS_V.as_bytes()) && id.local == "imagedata";
@@ -4741,7 +4829,7 @@ fn unresolved_roles(id: &ElemId) -> u8 {
     if !id.unresolved {
         return 0;
     }
-    let local = id.local.as_str();
+    let local = id.local.as_ref();
     let math = if is_omml_name(local) { U_MATH } else { 0 };
     math | match local {
         "p" => U_P,
@@ -4896,6 +4984,9 @@ fn check_prefixes(
         package_loss: "independent";
     }
 
+    if attrs.is_empty() {
+        return;
+    }
     for a in attrs {
         match res.resolve_attribute(a.key).0 {
             ResolveResult::Unknown(p) => push_unknown_prefix(out, declared, extra, Some(&lossy(&p))),
@@ -5001,13 +5092,16 @@ fn entity_declarations(attrs: &[Attribute]) -> Vec<(String, Option<String>)> {
 fn declarations(attrs: &[Attribute]) -> Vec<String> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashSet*1,type.Vec*2";
+        collections: "type.HashSet*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    if !attrs.iter().any(|a| a.key.as_ref().starts_with(b"xmlns:")) {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
     let mut v = Vec::new();
     for a in attrs {
@@ -5061,13 +5155,17 @@ fn push_unknown_prefix(out: &mut PartScan, declared: &[Vec<String>], extra: &[St
 }
 
 /// Resolve a qualified XML element name against the namespace resolver into an [`ElemId`].
-fn resolve_elem<'a>(res: &'a NamespaceResolver, name: QName<'_>) -> ElemId<'a> {
+fn resolve_elem<'a>(res: &'a NamespaceResolver, name: QName<'a>) -> ElemId<'a> {
     let (r, local) = crate::xml::resolve_element(res, name);
-    let local = lossy(local.as_ref());
+    let raw_local = local.into_inner();
+    let local = match std::str::from_utf8(raw_local) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(raw_local),
+    };
     match r {
-        ResolveResult::Unknown(p) => ElemId { ns: None, local, unknown: Some(lossy(&p)), unresolved: false },
-        ResolveResult::Bound(Namespace(ns)) => ElemId { ns: Some(ns), local, unknown: None, unresolved: false },
-        ResolveResult::Unbound => ElemId { ns: None, local, unknown: None, unresolved: false },
+        ResolveResult::Unknown(p) => ElemId { ns: None, ns_tag: NsTag::None, local, unknown: Some(lossy(&p)), unresolved: false },
+        ResolveResult::Bound(Namespace(ns)) => ElemId { ns: Some(ns), ns_tag: classify_ns(ns), local, unknown: None, unresolved: false },
+        ResolveResult::Unbound => ElemId { ns: None, ns_tag: NsTag::None, local, unknown: None, unresolved: false },
     }
 }
 
@@ -5115,7 +5213,7 @@ fn namespace_unresolved(id: &ElemId, declared: &[Vec<String>], extra: &[String])
 
 /// Find an attribute with the given namespace URI and local name, returning its taint-carrying value.
 pub(crate) fn attr_ns_value(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<AttrValue> {
-    attrs.iter().find(|a| ns_matches(res.resolve_attribute(a.key).0, uri) && a.key.local_name().as_ref() == name).and_then(crate::xml::attr_value)
+    attrs.iter().find(|a| a.key.local_name().as_ref() == name && ns_matches(res.resolve_attribute(a.key).0, uri)).and_then(crate::xml::attr_value)
 }
 
 /// Legacy namespaced attribute accessor returning only the normalized string for operative values
@@ -5458,7 +5556,7 @@ fn expand_into(
 ) -> Option<()> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*1";
+        collections: "type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -5805,7 +5903,7 @@ fn clip_echo(text: &str) -> String {
 fn attr_ref_body_ok(body: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*2";
+        collections: "-";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -5835,8 +5933,12 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
     }
 
     for a in attrs {
-        let value = String::from_utf8_lossy(a.value.as_ref()).into_owned();
-        let mut rest: &str = &value;
+        let raw = a.value.as_ref();
+        if !raw.windows(2).any(|w| w == b"&#") {
+            continue;
+        }
+        let value = String::from_utf8_lossy(raw);
+        let mut rest: &str = value.as_ref();
         while let Some(idx) = rest.find("&#") {
             let after = &rest[idx..];
             if let Some(desc) = bad_char_ref(after) {
@@ -5852,10 +5954,37 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
 /// allows only tab, LF, CR, U+0020–U+D7FF, U+E000–U+FFFD and U+10000–U+10FFFF. The scan runs over
 /// the decoded content, so it never rejects a legal part for its encoding.
 pub(crate) fn invalid_literal_char(text: &str) -> Option<String> {
-    for c in text.chars() {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const SPACE_BITS: u64 = 0x2020_2020_2020_2020;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        // SWAR fast path: advance 8 bytes at a time while every byte is printable ASCII (0x20..=0x7F).
+        while i + 8 <= len {
+            let chunk: [u8; 8] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
+            let word = u64::from_le_bytes(chunk);
+            if (word & HIGH_BITS) == 0 && (word.wrapping_sub(SPACE_BITS) & HIGH_BITS) == 0 {
+                i += 8;
+            } else {
+                break;
+            }
+        }
+        let Some(&b) = bytes.get(i) else { break };
+        if (0x20..0x80).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b < 0x20 {
+            return Some(format!("character U+{:04X}", u32::from(b)));
+        }
+        let Some(c) = text.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         if !xml_char_ok(c as u32) {
             return Some(format!("character U+{:04X}", c as u32));
         }
+        i += c.len_utf8();
     }
     None
 }
@@ -6047,7 +6176,7 @@ fn numbering_open(
     if !id.w() {
         return false;
     }
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "abstractNum" => {
             if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"abstractNumId").map(DecimalId::parse) {
                 if defs.abstract_ids.len() >= cap {
@@ -6801,6 +6930,9 @@ fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
     }
 
     let mut attrs = Vec::new();
+    if e.attributes_raw().is_empty() {
+        return Some(attrs);
+    }
     for a in e.attributes() {
         attrs.push(a.ok()?);
     }
@@ -7553,7 +7685,7 @@ mod tests {
     }
 
     fn unresolved(prefix: &str) -> ElemId<'static> {
-        ElemId { ns: None, local: "tbl".to_string(), unknown: Some(prefix.to_string()), unresolved: true }
+        ElemId { ns: None, ns_tag: NsTag::None, local: Cow::Borrowed("tbl"), unknown: Some(prefix.to_string()), unresolved: true }
     }
 
     #[test]

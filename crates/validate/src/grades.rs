@@ -1249,7 +1249,7 @@ mod tests {
         }
         let bytes = buf.into_inner();
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc).unwrap().unwrap();
         let mut roles = None;
         let mut alt_chunk = None;
         let mut custom_xml = None;
