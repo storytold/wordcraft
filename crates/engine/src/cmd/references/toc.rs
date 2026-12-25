@@ -128,7 +128,8 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         // A paragraph deleted as a whole under Track Changes is gone once accepted: it takes no
         // number, so the headings after it keep theirs (#4535).
-        let gone = p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some());
+        // Zero-width markers left live (the TOC's own bookmark) don't keep it; a picture would.
+        let gone = p.mark.del.is_some() && p.final_text().is_empty() && p.live_objects().iter().all(|o| o.is_marker());
         // Accepting it takes its section break too: its section joins the next one.
         section_ended = p.section.is_some() && !gone;
         let number = p
