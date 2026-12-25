@@ -4318,6 +4318,52 @@ fn non_animating_caret_does_not_request_fade_frames_on_blink() {
     assert!(delay > fade_frame && delay <= blink, "caret_animation off skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
 }
 
+/// #5636: a caret left at rest keeps blinking with the animation on, but asks for no 16 ms frames to fade: an idle
+/// window draws a frame at each blink change, not sixty a second through every fade.
+#[test]
+fn a_caret_at_rest_blinks_without_fade_frames() {
+    use std::time::Duration;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    // kittest zeroes egui's animation time, which turns the caret's motion off; the default animates it.
+    h.ctx.all_styles_mut(|style| style.animation_time = egui::Style::default().animation_time);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page has the keyboard focus");
+
+    let next_frame = |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    // 5 ms into a blink change, a second after the last key, then ten seconds after it. Frames that asked for an
+    // immediate repaint run first (#9859).
+    let delay_into_a_change = |h: &mut H, rested_ms: f64| {
+        for _ in 0..8 {
+            h.app_frame();
+            if next_frame(h) > Duration::ZERO {
+                break;
+            }
+        }
+        h.state_mut().canvas.glide.restart(craft::platform::clock::monotonic_ms() - rested_ms);
+        h.app_frame();
+        next_frame(h)
+    };
+    let fade_frame = Duration::from_millis(16);
+    let delay = delay_into_a_change(&mut h, 2.0 * 530.0 + 5.0);
+    assert!(delay <= fade_frame, "a second after a key, the blink fades: {delay:?}");
+    let delay = delay_into_a_change(&mut h, 20.0 * 530.0 + 5.0);
+    assert!(delay > fade_frame && delay <= Duration::from_millis(530), "at rest, it waits for the next blink change: {delay:?}");
+}
+
 #[test]
 fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
