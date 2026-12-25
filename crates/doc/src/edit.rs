@@ -2478,6 +2478,8 @@ impl Document {
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
         remap_media_in(&mut blocks, &mut parts, &media_remap);
+        // A copy of commented text gets a comment of its own (#11741).
+        self.own_pasted_comments(&mut blocks, &mut parts);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
         budget.alloc.merge(frag.box_alloc.take());
@@ -2643,5 +2645,6 @@ fn clear_drop_cap(props: &mut crate::props::ParaProps) {
     props.drop_cap_font = None;
 }
 
+mod comments;
 #[cfg(test)]
 mod tests;
