@@ -1,5 +1,7 @@
 # Layout and pagination parity with Microsoft Word
 
+> **Last updated:** 2026-12-25 · Bottom alignment places the last cell at the bottom margin for a body table with the default text anchor. Explicit page alignment and numeric offsets keep their own origins (#5669).
+
 > **Drop caps** · 2026-12-17 · Text in the following paragraphs now wraps beside a dropped initial that extends below its own paragraph (#7934).
 
 > **Last updated:** 2026-12-15 · Justified Balinese, Javanese and Kawi paragraphs share space between syllables (#7869).
@@ -148,6 +150,12 @@ is missing, the graphic uses its usual fallback ranking (#8506).
 compared with Word.
 
 ## Floating tables across header and body
+
+A floating body table with `w:tblpYSpec="bottom"` and the default text anchor
+ends at the bottom margin. The model uses the same anchor for omitted and
+explicit `w:vertAnchor="text"`. A page anchor uses the page edge, and numeric
+text offsets still start at the paragraph (#5669,
+`a_bottom_aligned_body_table_uses_the_bottom_margin_by_default`).
 
 A body floating table with `tblOverlap=never` clears floating header tables.
 Allowed overlap retains its requested position. Original native controls confirm
@@ -351,6 +359,7 @@ The front-of-text opt-out is retained from the earlier implementation; this patc
 
 ## Revision history
 
+> 2026-12-25 · Bottom-aligned floating body tables use the text area by default (#5669).
 > 2026-12-20 · AutoFit ignores the indents of empty unnumbered cell paragraphs (part of #11535).
 
 > 2026-12-17 · A short opening paragraph leaves room for text beside its initial. The next lines use the full width once below the letter, including when paragraph spacing takes up some of its height (#7934).
