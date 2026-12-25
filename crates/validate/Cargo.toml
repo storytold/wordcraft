@@ -25,4 +25,5 @@ rayon = { workspace = true }
 [dev-dependencies]
 cfb = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 zip = { workspace = true }
