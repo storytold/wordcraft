@@ -1054,6 +1054,9 @@ Quoted field escapes are interpreted like Word, and body `PAGE` fields use their
 
 Section page-numbering settings preserve `w:chapStyle` values across the full unsigned-byte range.
 MATH glyphs that reference the same construction now share its immutable variants and assembly data (#3630). Glyph mappings, values and the existing partial-record fallback stay unchanged. Repeated glyph IDs keep their last valid reference without retaining superseded constructions. Distinct overlapping constructions and assembly-only sharing remain separate.
+- 2026-11-16: Layout: in a run of Keep with next paragraphs, a kept paragraph that does not fit in the room left on the page breaks as usual, with the paragraphs kept with it staying on the page, instead of the whole run moving to the next page (#6852); a run longer than a page is still given up on, as before. Readiness estimates unchanged.
+
+- 2026-11-19: Layout: Keep with next preflight uses the same spacing between paragraphs as placement, including overlap, additive spacing, and contextual or automatic suppression. Readiness estimates unchanged.
 
 - 2026-10-15: Design › Paragraph Spacing presets update built-in paragraph styles, so existing styled paragraphs follow the preset; custom paragraph styles keep their own spacing (#1913). Readiness unchanged.
 - 2026-10-15: Find opens Navigation on Results; editing the query restores Results after manual Headings/Pages navigation. Typed and selected-text searches retain document contents (#2096).
@@ -1079,6 +1082,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 > 2026-12-04 · Progress log: a document window can be maximized and taken full screen again on Windows (#8838).
 >
 > 2026-11-17 · Progress log: typed harakat attach to their letter in reopened text (#6766).
+> 2026-11-19 · Layout: Keep with next preflight matches paragraph spacing during placement (#6852).
 >
 > 2026-11-08 · Progress log: `convert --strict` refuses a PDF or PNG that would silently lack a character or a picture (#6005).
 >
