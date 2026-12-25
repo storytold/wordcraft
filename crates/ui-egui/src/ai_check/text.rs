@@ -12,6 +12,8 @@ const PART: usize = 3000;
 /// The most of a model's answer that is read, and the places in it tried for the JSON.
 const MAX_ANSWER: usize = 1 << 20;
 const MAX_TRIES: usize = 200;
+/// What would end the paragraph or line a fix is in.
+pub(crate) const BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
 
 /// A top-level paragraph as the reader sees it, without tracked deletions.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,9 +61,9 @@ pub(crate) fn paragraphs(doc: &Document) -> Vec<Para> {
     paras
 }
 
-/// The paragraph `old` was in `now`, or `None` when that isn't certain: an identical paragraph is not the same one.
-/// Untouched, it still has its change counter, wherever it is. Changed, it is the one beside a neighbor it had, if
-/// it is mostly what it was.
+/// The paragraph `old` was in `now`, or `None` when that isn't certain: an identical paragraph elsewhere is not the
+/// same one. Untouched, it still has its change counter, wherever it is. Changed, if only in its formatting, it is the
+/// one beside a neighbor it had, if it is mostly what it was. The same words typed again in the same place count too.
 pub(crate) fn locate<'a>(old: &Para, now: &'a [Para]) -> Option<&'a Para> {
     let only = |mut found: Vec<&'a Para>| if found.len() == 1 { found.pop() } else { None };
     let same: Vec<&Para> = now.iter().filter(|p| p.rev == old.rev && p.text == old.text).collect();
@@ -73,6 +75,10 @@ pub(crate) fn locate<'a>(old: &Para, now: &'a [Para]) -> Option<&'a Para> {
 }
 
 impl Para {
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
     fn blank(&self) -> bool {
         self.text.trim().is_empty()
     }
@@ -268,7 +274,7 @@ fn checked(value: &Value, part: &[Piece], wide: bool) -> Option<Fix> {
     let para = &part.iter().find(|p| p.para.index as u64 == index && p.text.contains(quote))?.para;
     let (old, new) = (quote.chars().count(), fix.chars().count());
     let most = if wide { 3 * old + 400 } else { 2 * old + 30 };
-    if quote == fix || new > most || fix.contains(['\n', '\r']) || quote.contains('\u{fffc}') {
+    if quote == fix || new > most || fix.contains(BREAKS) || quote.contains('\u{fffc}') {
         return None;
     }
     para.find(quote)?;
@@ -342,10 +348,11 @@ mod tests {
             {"p": "4", "quote": "the the", "fix": "the"},
             {"p": 4, "quote": "a cat", "fix": "the cat"},
             {"p": 9, "quote": "dog", "fix": "cat"},
+            {"p": 4, "quote": "He", "fix": "He\u2029"},
             {"p": 4, "quote": "dog", "fix": "dog"}, 7]} done"#;
         let (found, dropped) = fixes(answer, &part, false).unwrap();
         assert_eq!(found.iter().map(|f| f.fix.as_str()).collect::<Vec<_>>(), ["the"]);
-        assert_eq!(dropped, 4);
+        assert_eq!(dropped, 5);
         // The last was cut off: the list inside it isn't the answer.
         for hostile in ["", "no", "{", &"{".repeat(5000), "{\"fixes\": {}}", "[]", "{\"fixes\":[{\"fixes\":[]}"] {
             assert_eq!(fixes(hostile, &part, false), None);

@@ -100,6 +100,10 @@ fn an_accepted_fix_replaces_its_words_and_is_one_undo_step() {
     command(&mut app, &json!({"accept": id})).unwrap();
     assert_eq!(shown(&app), WINDOW.replace("and opened.", "and opened it."));
     assert!(!app.session.prefs.typing_replaces_selection, "the option is as it was");
+    // Nor does what is typed next join it.
+    app.run("text.insert", json!({"text": "x"})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown(&app), WINDOW.replace("and opened.", "and opened it."));
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(shown(&app), WINDOW);
     assert!(app.session.doc.revisions.is_empty() && !app.session.doc.settings.track_changes);
@@ -155,6 +159,46 @@ fn a_second_fix_in_a_paragraph_still_finds_its_words() {
         command(&mut app, &json!({"accept": id})).unwrap();
     }
     assert_eq!(shown(&app), "A clerk went to the window and opened it. Rain came in.");
+}
+
+/// Answers with what it is sent, one for each request.
+struct Told(Receiver<String>);
+
+impl Model for Told {
+    fn ask(&mut self, _prompt: &str, _halt: &Arc<Halt>) -> Result<Option<String>, String> {
+        Ok(self.0.recv().ok())
+    }
+}
+
+/// A fix that comes after another in its paragraph was accepted is for the paragraph as it is now.
+#[test]
+fn a_fix_that_comes_after_an_accepted_one_finds_its_words() {
+    let text = format!("The clerk went out. {}Rain came in.", "He waited by the window. ".repeat(200));
+    let mut app = app(&text);
+    let (tell, told) = std::sync::mpsc::channel();
+    let answer = |quote: &str, fix: &str| json!({"fixes": [{"p": 0, "quote": quote, "fix": fix}]}).to_string();
+    start(&mut app, Scope::Document, Box::new(Told(told))).unwrap();
+    app.run("review.trackChanges", json!({"value": true})).unwrap();
+    tell.send(answer("The clerk", "A clerk")).unwrap();
+    for _ in 0..500 {
+        tick(&mut app);
+        if !app.ai_check.cards.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let first = app.ai_check.cards[0].id;
+    command(&mut app, &json!({"accept": first})).unwrap();
+    tell.send(answer("Rain came in.", "Rain blew in.")).unwrap();
+    drop(tell);
+    settle(&mut app);
+    let second = app.ai_check.cards[0].id;
+    command(&mut app, &json!({"accept": second})).unwrap();
+    assert_eq!(shown(&app), text.replace("The clerk", "A clerk").replace("came in", "blew in"));
+    // With Track Changes on too, typing after it is its own step.
+    app.run("text.insert", json!({"text": "x"})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown(&app), text.replace("The clerk", "A clerk").replace("came in", "blew in"));
 }
 
 /// A failed or unreadable answer is said, never shown as a clean check.

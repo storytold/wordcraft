@@ -147,6 +147,8 @@ struct Check {
     wide: bool,
     dropped: usize,
     unread: usize,
+    /// Paragraphs an accepted fix has changed since the check began: their change counter then, and what they are now.
+    edited: std::collections::HashMap<u64, text::Para>,
 }
 
 impl Drop for Check {
@@ -353,7 +355,18 @@ fn start(app: &mut WordApp, scope: Scope, model: Box<dyn Model>) -> Result<(), S
     // The connection works out: make room for the cards.
     state.setup = false;
     state.document = app.session.document_id();
-    state.check = Some(Check { answers, halt, total: parts.len(), parts: parts.into(), address, name, wide, dropped: 0, unread: 0 });
+    state.check = Some(Check {
+        answers,
+        halt,
+        total: parts.len(),
+        parts: parts.into(),
+        address,
+        name,
+        wide,
+        dropped: 0,
+        unread: 0,
+        edited: Default::default(),
+    });
     Ok(())
 }
 
@@ -386,7 +399,10 @@ pub(crate) fn tick(app: &mut WordApp) {
                 match answer.and_then(|answer| text::fixes(&answer, &part, check.wide)) {
                     Some((fixes, dropped)) => {
                         check.dropped += dropped;
-                        for fix in fixes {
+                        for mut fix in fixes {
+                            if let Some(now) = check.edited.get(&fix.para.rev()) {
+                                fix.para = now.clone();
+                            }
                             app.ai_check.last_id += 1;
                             let changes = changes::changes(&fix.quote, &fix.fix);
                             app.ai_check.cards.push(Card { id: app.ai_check.last_id, fix, changes, editing: false });
@@ -460,7 +476,7 @@ fn edit(app: &mut WordApp, id: u64, text: &str) {
 }
 
 fn one_line(text: &str) -> String {
-    text.replace(['\r', '\n'], " ")
+    text.replace(text::BREAKS, " ")
 }
 
 /// Selects the words card `id` is about, where they are now: the document may have changed since the check. Returns
@@ -504,12 +520,19 @@ fn accept(app: &mut WordApp, id: u64, instead: Option<&str>) -> Result<(), Strin
         app.session.join_next_undo();
         app.execute("review.trackChanges", json!({"value": false}))?;
     }
+    // What is typed next is a step of its own.
+    app.session.close_typing();
     done?;
     app.ai_check.cards.retain(|c| c.id != id);
     // The other fixes in this paragraph are now for its new text.
     if let Some(now) = text::paragraphs(&app.session.doc).into_iter().find(|p| p.index == index) {
         for card in app.ai_check.cards.iter_mut().filter(|c| c.fix.para == fix.para) {
             card.fix.para = now.clone();
+        }
+        // So are those still to come.
+        if let Some(check) = &mut app.ai_check.check {
+            check.edited.values_mut().filter(|p| **p == fix.para).for_each(|p| *p = now.clone());
+            check.edited.insert(fix.para.rev(), now);
         }
     }
     let left = app.ai_check.cards.len().to_string();

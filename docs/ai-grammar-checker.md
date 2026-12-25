@@ -41,7 +41,7 @@ Each card shows the kind of problem, the suggestion in its sentence, and a short
 | Edit | Opens a box to change the suggested words; Accept then uses yours |
 | Ignore | Drops the card |
 
-Accept puts a fix only in the paragraph it was made for. If those words have changed since the check, or WordCraft can't tell which paragraph it was, Accept does nothing and says so.
+Accept puts a fix only in the paragraph it was made for, or the same words typed again in its place. If those words have changed since the check, or WordCraft can't tell which paragraph it was, Accept does nothing and says so.
 
 ## Skills
 
