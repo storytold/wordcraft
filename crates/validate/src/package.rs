@@ -588,8 +588,9 @@ pub(crate) struct Package {
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
-    /// Whether XML part classification observed every relationship declaration that can supply an
-    /// XML role target. False when entry discovery or any `.rels` part was incomplete.
+    /// Whether XML part classification observed every relationship declaration and manifest
+    /// declaration that can classify a part as XML. False when entry discovery, any `.rels` part,
+    /// or `[Content_Types].xml` discovery was incomplete.
     pub xml_parts_complete: bool,
     /// The archive declared more entries than the entry budget: the
     /// examined entry list is a prefix, so a part absent from
@@ -1440,7 +1441,7 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 /// The single classification of XML parts (J4), used by loading, decoding and `check_xml`: a part
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
 /// relationship part, or a part reached through a recognised XML relationship role. Returns the
-/// lowercased names and whether role-target discovery was complete.
+/// lowercased names and whether both role-target and manifest discovery were complete.
 fn classified_xml_parts(
     entries: &[Entry],
     ct: &ContentTypes,
@@ -1452,7 +1453,7 @@ fn classified_xml_parts(
 ) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,field.incomplete*2,field.rels*1,type.HashSet*10";
+        collections: "field.bytes*1,field.incomplete*3,field.rels*1,type.HashSet*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1501,8 +1502,12 @@ fn classified_xml_parts(
     // this it would never reach the XML scanner and an illegal reference or malformed syntax
     // inside it would go unreported.
     let mut set: HashSet<String> = HashSet::from(["[content_types].xml".to_string()]);
+    let mut manifest_entries = 0usize;
     for e in entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
+        if l == "[content_types].xml" {
+            manifest_entries += 1;
+        }
         // A whole package embedded through an altChunk is a zip whatever its `+xml` type says. A
         // part an XML relationship role also reaches (the officeDocument target among them) stays
         // XML-classified so `check_xml` still validates it, and so does every part while
@@ -1519,7 +1524,9 @@ fn classified_xml_parts(
             set.insert(l);
         }
     }
-    (set, role_targets_complete)
+    let has_collapsed_manifest = collapsed_names.iter().any(|n| n.eq_ignore_ascii_case("[Content_Types].xml"));
+    let manifest_complete = !ct.incomplete && !has_collapsed_manifest && manifest_entries <= 1;
+    (set, role_targets_complete && manifest_complete)
 }
 
 /// Whether `bytes` begin with a zip local file header, the mark of an embedded package.
@@ -1541,16 +1548,28 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
     pkg.xml_parts.contains(&name.to_ascii_lowercase())
 }
 
-/// Whether `name` is classified as XML, preserving role-target loss on negative results.
-/// Positive classification (`One(true)`) survives loss; negative classification (`One(false)`)
-/// requires complete role-target discovery, otherwise `Unknown`.
+/// Whether `name` is classified as XML, preserving role-target and manifest discovery loss on
+/// negative results. Positive classification (`One(true)`) survives loss; negative classification
+/// (`One(false)`) requires complete role-target and manifest (`[Content_Types].xml`) discovery,
+/// otherwise `Unknown`.
 pub(crate) fn xml_part_classified(pkg: &Package, name: &str) -> Resolution<bool> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.incomplete*1";
+        scope: "XML-part classification of one package part from the loaded classification set and discovery completeness";
+        loss: "incomplete XML role-target discovery or incomplete [Content_Types].xml discovery";
+        fallback: "retain positive XML classification; return Unknown instead of non-XML when role-target or manifest discovery is incomplete";
+        package_loss: "independent";
+    }
+
     if is_xml_part(pkg, name) {
         Resolution::One(true)
-    } else if pkg.xml_parts_complete {
-        Resolution::One(false)
+    } else if pkg.content_types.incomplete || pkg.has_unexamined_duplicate("[Content_Types].xml") {
+        Resolution::Unknown("[Content_Types].xml declarations were not fully examined")
+    } else if !pkg.xml_parts_complete {
+        Resolution::Unknown("XML part classification was not fully examined")
     } else {
-        Resolution::Unknown("XML role-target discovery was not fully examined")
+        Resolution::One(false)
     }
 }
 
@@ -4491,5 +4510,288 @@ mod tests {
             assert!(complete, "{label}");
             assert_eq!(!xml_parts.contains("word/afchunk.docx"), expect_excluded, "{label}: xml_parts={xml_parts:?}");
         }
+    }
+
+    fn build_two_override_package(
+        manifest_entries: &[(&str, &str)],
+        extra_defaults: &[(&str, &str)],
+        pad_count: usize,
+        tail_entries: &[(&str, &str)],
+    ) -> Vec<u8> {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>"#,
+        );
+        for (ext, ty) in extra_defaults {
+            ct.push_str(&format!(r#"<Default Extension="{ext}" ContentType="{ty}"/>"#));
+        }
+        ct.push_str(&format!(r#"<Override PartName="/word/document.xml" ContentType="{MAIN_CONTENT_TYPE}"/>"#));
+        ct.push_str(r#"<Override PartName="/customXml/item1.xml" ContentType="text/xml"/>"#);
+        for (part, ty) in manifest_entries {
+            ct.push_str(&format!(r#"<Override PartName="{part}" ContentType="{ty}"/>"#));
+        }
+        for i in 0..pad_count {
+            ct.push_str(&format!(r#"<Override PartName="/pad/p{i:05}.bin" ContentType="application/octet-stream"/>"#));
+        }
+        for (part, ty) in tail_entries {
+            ct.push_str(&format!(r#"<Override PartName="{part}" ContentType="{ty}"/>"#));
+        }
+        ct.push_str("</Types>");
+
+        let pkg_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p/></w:body></w:document>"#;
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+        let thing_body = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p><w:r><w:contentPart r:id="rIdCP"/></w:r></w:p></w:hdr>"#;
+        let thing_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdCP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../../customXml/item1.xml"/></Relationships>"#;
+        let item = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><root/>"#;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, body) in [
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", item.as_bytes()),
+        ] {
+            writer.start_file(name, opts).expect("start file");
+            writer.write_all(body).expect("write file");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    /// #8303 fix round 1: a non-XML Override recorded before the manifest entries cap must not
+    /// establish `xml_part_classified == One(false)` while manifest discovery is incomplete, because
+    /// a later unrecorded `application/xml` Override can classify the owner as XML. Withhold as
+    /// `Unknown` / `Incomplete` (no `CT-MISMATCH` Error), matching the plain Default-fallback shape.
+    #[test]
+    fn xml_part_classified_two_override_capped_manifest_withholds_ct_mismatch() {
+        let bin_ct = "application/vnd.example.binary";
+        let xml_ct = "application/xml";
+        let owner = "/word/embeddings/thing.bin";
+
+        // 2 Defaults + 2 base Overrides + 1 early owner Override + 19_995 padding Overrides = 20_000,
+        // placing the second (application/xml) Override past the default 20_000 manifest cap.
+        let repro_bytes = build_two_override_package(&[(owner, bin_ct)], &[], 19_995, &[(owner, xml_ct)]);
+        let pkg = load(&repro_bytes, &mut Acc::with_limits(crate::Limits::default())).expect("load repro");
+        assert!(!pkg.xml_parts_complete, "incomplete manifest must mark xml_parts_complete false");
+        assert!(pkg.content_types.incomplete);
+        assert_eq!(pkg.content_types.of("word/embeddings/thing.bin"), Some(bin_ct));
+        assert!(
+            matches!(xml_part_classified(&pkg, "word/embeddings/thing.bin"), Resolution::Unknown(_)),
+            "negative xml_part_classified must return Unknown on incomplete manifest"
+        );
+
+        let repro = crate::validate_bytes(&repro_bytes);
+        assert_eq!(repro.verdict, crate::Verdict::Incomplete, "repro must withhold as Incomplete: {repro:?}");
+        assert!(repro.findings.is_empty(), "repro must emit no CT-MISMATCH Error: {:?}", repro.findings);
+        assert!(
+            repro.coverage_notes.iter().any(|n| n.contains("declares more than 20000 entries")),
+            "expected manifest cap note: {:?}",
+            repro.coverage_notes
+        );
+        assert!(
+            repro.coverage_notes.iter().any(|n| n.contains("contentPart pairing absence was not checked")),
+            "expected contentPart withholding note: {:?}",
+            repro.coverage_notes
+        );
+
+        // Plain Default-fallback shape remains safe and withholds identically.
+        let default_fallback_bytes = build_two_override_package(&[], &[("bin", bin_ct)], 19_995, &[(owner, xml_ct)]);
+        let default_fallback = crate::validate_bytes(&default_fallback_bytes);
+        assert_eq!(default_fallback.verdict, crate::Verdict::Incomplete, "{default_fallback:?}");
+        assert!(default_fallback.findings.is_empty(), "{:?}", default_fallback.findings);
+        assert!(
+            default_fallback.coverage_notes.iter().any(|n| n.contains("contentPart pairing absence was not checked")),
+            "{:?}",
+            default_fallback.coverage_notes
+        );
+    }
+
+    /// #8303 fix round 1 controls: complete manifests (both XML and genuine non-XML) and an
+    /// `application/xml` Override placed before the manifest cap keep their exact behaviour.
+    #[test]
+    fn xml_part_classified_controls_complete_and_xml_override_before_cap() {
+        let bin_ct = "application/vnd.example.binary";
+        let xml_ct = "application/xml";
+        let owner = "/word/embeddings/thing.bin";
+
+        // Control 1a: exact two-Override package with complete manifest -> CT-DUP-OVERRIDE only, no CT-MISMATCH.
+        let repro_bytes = build_two_override_package(&[(owner, bin_ct)], &[], 19_995, &[(owner, xml_ct)]);
+        let complete_two = crate::validate_bytes_limited(&repro_bytes, crate::Limits { entries: 25_000, ..crate::Limits::default() });
+        assert!(complete_two.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "{:?}", complete_two.findings);
+        assert!(!complete_two.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", complete_two.findings);
+        assert!(complete_two.coverage_notes.is_empty(), "{:?}", complete_two.coverage_notes);
+
+        // Control 1b: single application/xml Override with complete manifest -> Pass, no findings.
+        let single_xml = crate::validate_bytes(&build_two_override_package(&[(owner, xml_ct)], &[], 0, &[]));
+        assert_eq!(single_xml.verdict, crate::Verdict::Pass, "{single_xml:?}");
+        assert!(single_xml.findings.is_empty(), "{:?}", single_xml.findings);
+
+        // Control 1c: single non-XML Override with complete manifest -> genuine CT-MISMATCH Error preserved.
+        let single_bin_bytes = build_two_override_package(&[(owner, bin_ct)], &[], 0, &[]);
+        let single_bin_pkg = load(&single_bin_bytes, &mut Acc::with_limits(crate::Limits::default())).expect("load complete non-xml");
+        assert!(matches!(xml_part_classified(&single_bin_pkg, "word/embeddings/thing.bin"), Resolution::One(false)));
+        let single_bin = crate::validate_bytes(&single_bin_bytes);
+        assert_eq!(single_bin.verdict, crate::Verdict::Fail, "{single_bin:?}");
+        assert!(single_bin.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", single_bin.findings);
+
+        // Control 2a: application/xml Override before the cap, non-XML past cap -> Incomplete, no findings, owner scanned.
+        let xml_before_cap_bytes = build_two_override_package(&[(owner, xml_ct)], &[], 19_995, &[(owner, bin_ct)]);
+        let xml_before_cap_pkg = load(&xml_before_cap_bytes, &mut Acc::with_limits(crate::Limits::default())).expect("load xml before cap");
+        assert!(matches!(xml_part_classified(&xml_before_cap_pkg, "word/embeddings/thing.bin"), Resolution::One(true)));
+        let xml_before_cap = crate::validate_bytes(&xml_before_cap_bytes);
+        assert_eq!(xml_before_cap.verdict, crate::Verdict::Incomplete, "{xml_before_cap:?}");
+        assert!(xml_before_cap.findings.is_empty(), "{:?}", xml_before_cap.findings);
+        assert!(
+            !xml_before_cap.coverage_notes.iter().any(|n| n.contains("contentPart pairing")),
+            "positively classified XML owner must be scanned rather than withheld: {:?}",
+            xml_before_cap.coverage_notes
+        );
+
+        // Control 2b: both Overrides before the cap (application/xml last) -> CT-DUP-OVERRIDE only, no CT-MISMATCH.
+        let both_before_cap = crate::validate_bytes(&build_two_override_package(&[(owner, bin_ct), (owner, xml_ct)], &[], 19_995, &[]));
+        assert!(both_before_cap.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "{:?}", both_before_cap.findings);
+        assert!(!both_before_cap.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", both_before_cap.findings);
+        assert!(!both_before_cap.coverage_notes.iter().any(|n| n.contains("contentPart pairing")), "{:?}", both_before_cap.coverage_notes);
+    }
+
+    /// #8303 fix round 1 edge cases: malformed and duplicate/case-colliding manifests also withhold
+    /// negative XML classification, while `classified_xml_parts`'s altChunk embedded-ZIP exclusion
+    /// remains manifest-independent.
+    #[test]
+    fn xml_part_classified_withholds_non_xml_on_malformed_or_duplicate_manifest_and_keeps_altchunk_exclusion() {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let bin_ct = "application/vnd.example.binary";
+        let xml_ct = "application/xml";
+        let pkg_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#;
+        let thing_body = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p><w:r><w:contentPart r:id="rIdCP"/></w:r></w:p></w:hdr>"#;
+        let thing_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdCP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../../customXml/item1.xml"/></Relationships>"#;
+        let ct_bin = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{MAIN_CONTENT_TYPE}"/><Override PartName="/customXml/item1.xml" ContentType="text/xml"/><Override PartName="/word/embeddings/thing.bin" ContentType="{bin_ct}"/></Types>"#
+        );
+        let ct_xml = ct_bin.replace(bin_ct, xml_ct);
+        let ct_malformed = ct_bin.replace("</Types>", "<Override");
+
+        let pack = |entries: &[(&str, &[u8])]| {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, body) in entries {
+                writer.start_file(*name, opts).expect("start file");
+                writer.write_all(body).expect("write file");
+            }
+            writer.finish().expect("finish zip").into_inner()
+        };
+
+        // 1. Malformed manifest truncated after early non-XML Override -> no CT-MISMATCH.
+        let malformed_zip = pack(&[
+            ("[Content_Types].xml", ct_malformed.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+        let malformed_report = crate::validate_bytes(&malformed_zip);
+        assert!(!malformed_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", malformed_report.findings);
+
+        // 2. Case-colliding manifests (first non-XML, second XML) -> no CT-MISMATCH, PKG-CASE-COLLISION kept.
+        let case_dup_zip = pack(&[
+            ("[Content_Types].xml", ct_bin.as_bytes()),
+            ("[content_types].xml", ct_xml.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+        let case_dup_report = crate::validate_bytes(&case_dup_zip);
+        assert!(case_dup_report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{:?}", case_dup_report.findings);
+        assert!(!case_dup_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", case_dup_report.findings);
+
+        // 3. Exact duplicate [Content_Types].xml in archive prefix (collapsed record) -> no CT-MISMATCH, PKG-DUP-ENTRY kept.
+        let mut exact_dup_zip = pack(&[
+            ("[Content_Types].xml", ct_bin.as_bytes()),
+            ("[Content_Types].xmx", ct_xml.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+        let needle = b"[Content_Types].xmx";
+        let repl = b"[Content_Types].xml";
+        let mut i = 0;
+        while i + needle.len() <= exact_dup_zip.len() {
+            if &exact_dup_zip[i..i + needle.len()] == needle {
+                exact_dup_zip[i..i + needle.len()].copy_from_slice(repl);
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        let exact_dup_report = crate::validate_bytes(&exact_dup_zip);
+        assert!(exact_dup_report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{:?}", exact_dup_report.findings);
+        assert!(!exact_dup_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", exact_dup_report.findings);
+
+        // 4. Direct check: incomplete manifest sets xml_parts_complete=false without disabling altChunk exclusion.
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/afchunk.docx" ContentType="{MAIN_CONTENT_TYPE}"/><Override PartName="/word/embeddings/thing.bin" ContentType="{bin_ct}"/></Types>"#
+        );
+        assert!(!parse_content_types(&manifest, &mut ct, 64, &mut guard));
+        ct.incomplete = true;
+        let entries = vec![
+            Entry {
+                name: "word/afchunk.docx".to_string(),
+                offset: 0,
+                bytes: Some(b"PK\x03\x04embedded".to_vec()),
+                is_dir: false,
+                decoded: None,
+                decode_error: None,
+                content_unavailable: false,
+            },
+            Entry {
+                name: "word/embeddings/thing.bin".to_string(),
+                offset: 1,
+                bytes: Some(thing_body.as_bytes().to_vec()),
+                is_dir: false,
+                decoded: None,
+                decode_error: None,
+                content_unavailable: false,
+            },
+        ];
+        let afchunk = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk";
+        let rels = vec![RelsPart {
+            name: "word/_rels/document.xml.rels".to_string(),
+            rels: vec![Rel {
+                id: "rChunk".into(),
+                role: RelationKind::parse(afchunk),
+                kind: afchunk.to_string(),
+                target_abs: Some("word/afchunk.docx".to_string()),
+                target_spelled: Some("word/afchunk.docx".to_string()),
+                external: false,
+                dtd_defaulted_external: false,
+                mode_unresolved: false,
+            }],
+            incomplete: false,
+            edges_incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
+        let (xml_parts, complete) = classified_xml_parts(&entries, &ct, &rels, &HashSet::new(), true, false, true);
+        assert!(!complete, "incomplete manifest must make classified_xml_parts complete=false");
+        assert!(!xml_parts.contains("word/afchunk.docx"), "altChunk embedded-ZIP exclusion must stay manifest-independent");
     }
 }
