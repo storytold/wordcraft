@@ -10972,6 +10972,7 @@ mod budget_tests {
             );
             assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
             assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+            assert!(report.checks_run.contains(&"XML-MALFORMED"), "swap={swap}: {:?}", report.checks_run);
             for rule in [
                 "BOOKMARK-UNPAIRED",
                 "COMMENT-RANGE-UNPAIRED",
