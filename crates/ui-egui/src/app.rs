@@ -492,6 +492,8 @@ impl WordApp {
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
+        // Drop AccessKit actions aimed behind the active modal layer before any widget reads them (#4269).
+        crate::dialogs::chrome::block_accesskit_behind_modal(&ctx);
         self.canvas.take_focus_after_pass(&ctx);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
@@ -520,5 +522,7 @@ impl WordApp {
         }
         // The synthetic step this frame took is done even when drawing ended early.
         self.control_ui(&ctx);
+        // Snapshot AccessKit node ids for next pass's modal action filtering (#4269).
+        crate::dialogs::chrome::record_accesskit_nodes(&ctx);
     }
 }

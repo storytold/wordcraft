@@ -2128,6 +2128,45 @@ fn modal_dialogs_block_the_window_behind_them() {
     assert!(h.state().ui.backstage, "File opens beside Find");
 }
 
+/// #4269: while a modal dialog is open, an AccessKit click aimed at a button behind it
+/// (such as File on the ribbon) is dropped, while controls inside the dialog, closed-modal
+/// clicks, and clicks beside a modeless dialog still work.
+#[test]
+fn modal_dialogs_block_accesskit_clicks_behind_them() {
+    let mut h = app_harness(WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default()));
+    h.run_steps(6);
+
+    super::open(h.state_mut(), "font", &json!({})).expect("font opens");
+    h.run_steps(2);
+    assert!(h.ctx.memory(|m| m.top_modal_layer().is_some()), "font registers a modal layer");
+
+    h.get_by_label("File").click_accesskit();
+    h.run_steps(4);
+    assert!(!h.state().ui.backstage, "AccessKit click on File behind modal Font doesn't open Backstage");
+
+    let cancels: Vec<_> =
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Cancel").filter(|n| !n.accesskit_node().is_hidden()).collect();
+    assert_eq!(cancels.len(), 1, "one shown Cancel button");
+    for cancel in cancels {
+        cancel.click_accesskit();
+    }
+    h.run_steps(4);
+    assert!(!is_open(h.state(), "font"), "AccessKit click on Cancel inside modal Font still closes it");
+
+    h.get_by_label("File").click_accesskit();
+    h.run_steps(4);
+    assert!(h.state().ui.backstage, "AccessKit click on File opens Backstage after modal closes");
+
+    h.state_mut().run("ui.backstage", json!({"value": false})).expect("close backstage");
+    h.run_steps(3);
+    assert!(!h.state().ui.backstage, "Backstage closed");
+
+    open_named(&mut h, "find", json!({}));
+    h.get_by_label("File").click_accesskit();
+    h.run_steps(4);
+    assert!(h.state().ui.backstage, "AccessKit click on File opens Backstage beside modeless Find");
+}
+
 /// Dismissing a dialog opened from a non-canvas command or control returns keyboard focus to the page (#7458).
 #[test]
 fn dismissing_a_dialog_from_non_canvas_control_returns_keyboard_focus_to_page() {

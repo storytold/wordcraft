@@ -1,5 +1,8 @@
 //! Modal dialog chrome: modal nudge/shake animations and decorations (#3859, #4076, #7321).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use craft::ui::runtime::env::Env;
 use craft::ui::style::rgba_color;
 use egui::emath::TSTransform;
@@ -163,4 +166,67 @@ pub(crate) fn apply_modal_nudge(app: &mut WordApp, ui: &mut Ui) {
             ctx.layer_painter(modal_layer).rect_stroke(rect, radius, stroke, StrokeKind::Inside);
         }
     }
+}
+
+fn accesskit_node_map_key(ctx: &Context) -> Id {
+    Id::NULL.with("accesskit_node_ids").with(ctx.viewport_id())
+}
+
+/// Records this pass's `AccessKit NodeId -> egui::Id` mapping so the next pass can resolve
+/// incoming AccessKit action targets back to their layer (#4269).
+pub(crate) fn record_accesskit_nodes(ctx: &Context) {
+    let Some(map) = ctx.with_accesskit_parents(|parents| parents.keys().map(|&id| (id.accesskit_id(), id)).collect::<HashMap<_, _>>()) else {
+        return;
+    };
+    let key = accesskit_node_map_key(ctx);
+    ctx.data_mut(|d| {
+        d.insert_temp(key, Arc::new(map));
+    });
+}
+
+/// Drops AccessKit action requests aimed at widgets behind the active modal layer (#4269).
+///
+/// egui turns an AccessKit `Click` request into a primary click without checking
+/// `Memory::is_above_modal_layer`. Resolve each target `NodeId` through the previous pass's
+/// mapping and `Context::widget_rect_last_pass`, and drop requests whose widget sits behind
+/// `Memory::top_modal_layer`.
+pub(crate) fn block_accesskit_behind_modal(ctx: &Context) {
+    if ctx.memory(|m| m.top_modal_layer().is_none()) {
+        return;
+    }
+    let targets: Vec<egui::accesskit::NodeId> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::AccessKitActionRequest(req) if req.target_tree == egui::accesskit::TreeId::ROOT => Some(req.target_node),
+                _ => None,
+            })
+            .collect()
+    });
+    if targets.is_empty() {
+        return;
+    }
+    let key = accesskit_node_map_key(ctx);
+    let Some(ids) = ctx.data(|d| d.get_temp::<Arc<HashMap<egui::accesskit::NodeId, Id>>>(key)) else {
+        return;
+    };
+    let mut blocked: Vec<egui::accesskit::NodeId> = Vec::new();
+    for node in targets {
+        if let Some(&id) = ids.get(&node)
+            && let Some(widget) = ctx.widget_rect_last_pass(id)
+            && !ctx.memory(|m| m.is_above_modal_layer(widget.layer_id))
+            && !blocked.contains(&node)
+        {
+            blocked.push(node);
+        }
+    }
+    if blocked.is_empty() {
+        return;
+    }
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::AccessKitActionRequest(req) if req.target_tree == egui::accesskit::TreeId::ROOT => !blocked.contains(&req.target_node),
+            _ => true,
+        });
+    });
 }
