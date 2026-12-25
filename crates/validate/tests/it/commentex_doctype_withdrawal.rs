@@ -228,12 +228,15 @@ fn inv_f_single_part_doctype_case_unchanged_from_base() {
     let rep_ex = validate_bytes(&commentex_package(Some(&ext_fail), None));
     assert_eq!(serialize_report(&rep_ex), expected_ex_literal);
 
-    // Single-part E with DOCTYPE (`default-ns` — unchanged from main `2ae361dd8` base).
+    // Single-part E with DOCTYPE (`default-ns` — original `7faebd0b5` mixed-namespace input,
+    // byte-identical to main `2ae361dd8` base). The first child is unprefixed in the unresolved
+    // default namespace, while the second child is explicitly W15 (`e:commentEx`), so main's
+    // `push_comment_ex` records `00000002` and reports its missing parent `00000001`.
     let ext_default_ns = format!(
-        "<!DOCTYPE e:commentsEx [\n  <!ENTITY s \"x\">\n  <!ATTLIST commentEx xmlns CDATA \"{NS_W15}\">\n]>\n<e:commentsEx xmlns:e=\"{NS_W15}\" xmlns=\"urn:vendor:&s;\">\n  <commentEx e:paraId=\"00000001\"/>\n  <commentEx e:paraId=\"00000002\" e:paraIdParent=\"00000001\"/>\n</e:commentsEx>"
+        "<!DOCTYPE e:commentsEx [\n  <!ENTITY s \"x\">\n  <!ATTLIST commentEx xmlns CDATA \"{NS_W15}\">\n]>\n<e:commentsEx xmlns:e=\"{NS_W15}\" xmlns=\"urn:vendor:&s;\">\n  <commentEx e:paraId=\"00000001\"/>\n  <e:commentEx e:paraId=\"00000002\" e:paraIdParent=\"00000001\"/>\n</e:commentsEx>"
     );
     let expected_default_ns = concat!(
-        r#"{"verdict":"Pass","findings":[{"rule":"XML-DOCTYPE","severity":"Warning","evidence":"ByConstruction","part":"word/commentsExtended.xml","message":"word/commentsExtended.xml contains a DOCTYPE declaration"}],"coverage_notes":["w:comment id 1 in word/comments.xml is never referenced"],"checks_run":["#,
+        r#"{"verdict":"Pass","findings":[{"rule":"COMMENTEX-LINK","severity":"Warning","evidence":"Inferred","part":"word/commentsExtended.xml","message":"w15:commentEx paraId 00000002 has paraIdParent 00000001, which matches no commentEx paraId"},{"rule":"XML-DOCTYPE","severity":"Warning","evidence":"ByConstruction","part":"word/commentsExtended.xml","message":"word/commentsExtended.xml contains a DOCTYPE declaration"}],"coverage_notes":["w:comment id 1 in word/comments.xml is never referenced"],"checks_run":["#,
         r#""PKG-NOT-ZIP","PKG-DUP-ENTRY","PKG-CASE-COLLISION","PKG-NO-CONTENT-TYPES","PKG-NO-MAIN","XML-DOCTYPE","CT-UNDECLARED","CT-MAIN-TYPE","CT-DUP-MAIN","CT-DUP-DEFAULT","CT-DUP-OVERRIDE","XML-MALFORMED","XML-UNDECLARED-PREFIX","XML-INVALID-CHAR","STRUCT-END-P","MATH-PLACEMENT","PROTECTION-PASSWORD","HEADERSOURCE-PRESENT","REL-DUP-ID","REL-DANGLING","REL-TYPED","REL-REF-MISSING","CT-MISMATCH","CONTENTPART-TYPE","COMMENT-RANGE-COUNT","BOOKMARK-COUNT","PERM-COUNT","MOVE-RANGE-COUNT","ID-COMMENT-DUP","ID-COMMENT-REF","ID-DOCPR-DUP","ID-BOOKMARK-DUP","BOOKMARK-UNPAIRED","COMMENT-RANGE-UNPAIRED","PARAID-DUP","PARAID-VALUE","ID-REVISION-DUP","NOTE-DUP","REF-NOTE","REF-HEADER","REF-STYLE","STYLE-DUP-ID","STYLE-DUP-NAME","STYLE-RESERVED-NAME","STYLE-RESERVED-ID","STYLE-COUNT","STYLE-ID-LENGTH","FONT-DUP-NAME","PROP-DUP-NAME","NUM-DANGLING","COMMENTEX-LINK","FLD-UNBALANCED","STRUCT-TC-NO-P","STRUCT-DELTEXT","STRUCT-MOVE-UNPAIRED","CUSTOMXML-SCHEMA","NOTE-PR-LISTING","NOTE-PR-DANGLING","MEDIA-MAGIC"]}"#
     );
     let rep_default_ns = validate_bytes(&commentex_package(Some(&ext_default_ns), None));
@@ -246,6 +249,22 @@ fn inv_f_single_part_doctype_case_unchanged_from_base() {
     let rep_cid_only = validate_bytes(&commentex_package(None, Some(&cids_only)));
     assert_eq!(rep_cid_only.verdict, Verdict::Pass, "single-part C with Warning DOCTYPE must stay Pass: {rep_cid_only:?}");
     assert!(withdrawal_notices(&rep_cid_only).is_empty(), "single-part C must not emit pair withdrawal notice: {rep_cid_only:?}");
+}
+
+/// (f, additional case) Single-part E with DOCTYPE where both children are unprefixed in the
+/// unresolved default namespace -> base behaviour unchanged (byte-identical to pinned base
+/// `2ae361dd8`, `XML-DOCTYPE` warning only).
+#[test]
+fn inv_f_single_part_doctype_unprefixed_default_ns_unchanged_from_base() {
+    let ext_default_ns_unprefixed = format!(
+        "<!DOCTYPE e:commentsEx [\n  <!ENTITY s \"x\">\n  <!ATTLIST commentEx xmlns CDATA \"{NS_W15}\">\n]>\n<e:commentsEx xmlns:e=\"{NS_W15}\" xmlns=\"urn:vendor:&s;\">\n  <commentEx e:paraId=\"00000001\"/>\n  <commentEx e:paraId=\"00000002\" e:paraIdParent=\"00000001\"/>\n</e:commentsEx>"
+    );
+    let expected_default_ns_unprefixed = concat!(
+        r#"{"verdict":"Pass","findings":[{"rule":"XML-DOCTYPE","severity":"Warning","evidence":"ByConstruction","part":"word/commentsExtended.xml","message":"word/commentsExtended.xml contains a DOCTYPE declaration"}],"coverage_notes":["w:comment id 1 in word/comments.xml is never referenced"],"checks_run":["#,
+        r#""PKG-NOT-ZIP","PKG-DUP-ENTRY","PKG-CASE-COLLISION","PKG-NO-CONTENT-TYPES","PKG-NO-MAIN","XML-DOCTYPE","CT-UNDECLARED","CT-MAIN-TYPE","CT-DUP-MAIN","CT-DUP-DEFAULT","CT-DUP-OVERRIDE","XML-MALFORMED","XML-UNDECLARED-PREFIX","XML-INVALID-CHAR","STRUCT-END-P","MATH-PLACEMENT","PROTECTION-PASSWORD","HEADERSOURCE-PRESENT","REL-DUP-ID","REL-DANGLING","REL-TYPED","REL-REF-MISSING","CT-MISMATCH","CONTENTPART-TYPE","COMMENT-RANGE-COUNT","BOOKMARK-COUNT","PERM-COUNT","MOVE-RANGE-COUNT","ID-COMMENT-DUP","ID-COMMENT-REF","ID-DOCPR-DUP","ID-BOOKMARK-DUP","BOOKMARK-UNPAIRED","COMMENT-RANGE-UNPAIRED","PARAID-DUP","PARAID-VALUE","ID-REVISION-DUP","NOTE-DUP","REF-NOTE","REF-HEADER","REF-STYLE","STYLE-DUP-ID","STYLE-DUP-NAME","STYLE-RESERVED-NAME","STYLE-RESERVED-ID","STYLE-COUNT","STYLE-ID-LENGTH","FONT-DUP-NAME","PROP-DUP-NAME","NUM-DANGLING","COMMENTEX-LINK","FLD-UNBALANCED","STRUCT-TC-NO-P","STRUCT-DELTEXT","STRUCT-MOVE-UNPAIRED","CUSTOMXML-SCHEMA","NOTE-PR-LISTING","NOTE-PR-DANGLING","MEDIA-MAGIC"]}"#
+    );
+    let rep_default_ns_unprefixed = validate_bytes(&commentex_package(Some(&ext_default_ns_unprefixed), None));
+    assert_eq!(serialize_report(&rep_default_ns_unprefixed), expected_default_ns_unprefixed);
 }
 
 /// (g) The withdrawal notice asserts only DOCTYPE presence in the named part(s) and that
