@@ -9,47 +9,55 @@
 //! The one exception to the workspace's no-`unsafe` rule (AGENTS.md names this module): AppKit
 //! marks `addChildWindow:ordered:` unsafe, and nothing else in these bindings ties two windows.
 
+use std::sync::Arc;
+
+use egui::{Context, ViewportId};
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSWindow, NSWindowOrderingMode};
-use wordcraft_ui_egui::i18n::t;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-/// The translated titles of the windows the app shows as utility panels.
-fn panel_titles() -> [&'static str; 6] {
-    [t("Paragraph"), t("Borders and Shading"), t("Page Setup"), t("Footnote and Endnote"), t("Track Changes Options"), t("Size")]
-}
+use crate::DialogWindows;
 
-/// Ties every new panel to the frontmost document window, the one it was opened from, and shows
-/// only that document's panels. Call every frame.
-pub fn tie(mtm: MainThreadMarker) {
-    let titles = panel_titles();
-    // The match is exact: a document window's title always ends in " - WordCraft"
-    // (`windows::title`), so a document named "Paragraph" ("Paragraph - WordCraft") never matches
-    // the panel's bare translated title.
-    let is_panel = |w: &NSWindow| titles.iter().any(|title| w.title().to_string() == *title);
-    let app = NSApplication::sharedApplication(mtm);
-    // AppKit leaves panels out of `orderedWindows`, which lists the documents front to back: the
-    // first visible one is the frontmost document. The panels are found among all the windows.
-    let front = app.orderedWindows().iter().find(|w| w.isVisible() && !is_panel(w));
-    for panel in app.windows().iter().filter(|w| is_panel(w) && w.isVisible()) {
-        // A new panel was opened from the frontmost document.
-        let parent = match (panel.parentWindow(), &front) {
-            (Some(parent), _) => parent,
-            (None, Some(front)) => {
+/// Only the panel pass knows the document that opened it. A control request can leave a different document in front.
+pub fn install(ctx: &Context, windows: Arc<DialogWindows>) {
+    ctx.on_begin_pass(
+        "wordcraft.panels",
+        Arc::new(move |ui| {
+            let ctx = ui.ctx();
+            let Some(owner) = panel_owner(ctx) else { return };
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let app = NSApplication::sharedApplication(mtm);
+            let native = |id| {
+                let window = windows.get(id)?;
+                let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
+                app.windows()
+                    .iter()
+                    .find(|w| w.contentView().is_some_and(|view| std::ptr::eq(Retained::as_ptr(&view).cast(), handle.ns_view.as_ptr())))
+            };
+            let Some(panel) = native(ctx.viewport_id()) else { return };
+            let parent = native(owner);
+            if let Some(parent) = &parent
+                && panel.parentWindow().as_ref() != Some(parent)
+            {
+                if let Some(old) = panel.parentWindow() {
+                    old.removeChildWindow(&panel);
+                }
                 panel.setHidesOnDeactivate(true);
                 panel.setExcludedFromWindowsMenu(true);
-                add_child(front, &panel);
-                front.clone()
+                add_child(parent, &panel);
             }
-            (None, None) => continue,
-        };
-        // Only the frontmost document's panels show, and none while WordCraft is in the background:
-        // `hidesOnDeactivate` alone does not keep a child panel hidden.
-        let shown = app.isActive() && front.as_ref().is_some_and(|front| front.windowNumber() == parent.windowNumber());
-        if (panel.alphaValue() > 0.0) != shown {
-            panel.setAlphaValue(if shown { 1.0 } else { 0.0 });
-            panel.setIgnoresMouseEvents(!shown);
-        }
-    }
+            let shown = app.isActive() && parent.is_some_and(|p| p.isMainWindow());
+            if (panel.alphaValue() > 0.0) != shown {
+                panel.setAlphaValue(if shown { 1.0 } else { 0.0 });
+                panel.setIgnoresMouseEvents(!shown);
+            }
+        }),
+    );
+}
+
+fn panel_owner(ctx: &Context) -> Option<ViewportId> {
+    ctx.viewport(|v| v.builder.panel == Some(true)).then(|| ctx.parent_viewport_id())
 }
 
 #[allow(unsafe_code)]
@@ -58,4 +66,26 @@ fn add_child(parent: &NSWindow, child: &NSWindow) {
     // child is not already in a window hierarchy (`parentWindow` is nil): the documented
     // preconditions. AppKit keeps the child alive while it is attached.
     unsafe { parent.addChildWindow_ordered(child, NSWindowOrderingMode::Above) };
+}
+
+#[test]
+fn a_panel_opened_for_a_background_document_keeps_that_parent() {
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let mut input = egui::RawInput { viewport_id: viewport.ids.this, focused: false, ..Default::default() };
+        input.viewports.insert(viewport.ids.this, Default::default());
+        ctx.run_ui(input, viewport.viewport_ui_cb).textures_delta.clear();
+    });
+    let parent = ViewportId::from_hash_of("background");
+    ctx.run_ui(Default::default(), |ui| {
+        ui.ctx().show_viewport_immediate(parent, Default::default(), |ui, _| {
+            assert_eq!(panel_owner(ui.ctx()), None);
+            ui.ctx().show_viewport_immediate(ViewportId::from_hash_of("panel"), egui::ViewportBuilder::default().with_panel(true), |ui, _| {
+                assert_eq!(panel_owner(ui.ctx()), Some(parent));
+            });
+        });
+    })
+    .textures_delta
+    .clear();
 }

@@ -94,10 +94,6 @@ impl App {
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.app.logic(ctx);
         #[cfg(target_os = "macos")]
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            panels::tie(mtm);
-        }
-        #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
@@ -934,6 +930,8 @@ fn main() -> eframe::Result {
     let windowless_in_app = windowless.clone();
     let creator: eframe::AppCreator<'static> = Box::new(move |cc| {
         let ctx = cc.egui_ctx.clone();
+        #[cfg(target_os = "macos")]
+        panels::install(&ctx, dialog_windows.clone());
         let _ = repaint.set(ctx.clone());
         let wake = {
             let ctx = ctx.clone();
