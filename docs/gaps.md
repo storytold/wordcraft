@@ -1,5 +1,7 @@
 # Where WordCraft falls short of Word
 
+> **Last updated:** 2026-12-25 · AutoFit now has boundary tests for the grid and row width comparisons. Floating tables still use a 20 pt minimum gap (#9142).
+
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
 > **Input method update** · 2026-12-19 · Word-final IME commits run sentence capitalization and other existing word-level AutoCorrect checks (#11595).
@@ -263,6 +265,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 ## Revision history
 
+> 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
 > 2026-12-20 · Empty unnumbered cell indents no longer compete for AutoFit content width (part of #11535).
 > 2026-12-20 · New document windows inherit maximization from their predecessor (#11593).
 
