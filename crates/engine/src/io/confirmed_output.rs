@@ -36,6 +36,34 @@ mod native {
     struct CapturedEntry {
         handle: File,
         facts: EntryFacts,
+        content: Option<[u8; 32]>,
+    }
+    // Exchange changes ctime. Compare the pinned regular file's contents as well,
+    // so a same-length edit with a restored mtime cannot pass as the old version.
+    // Never read through a selected symlink or reopen a mutable public name.
+    fn fingerprint(handle: &File, info: &fs::Metadata) -> io::Result<Option<[u8; 32]>> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        if !info.is_file() {
+            return Ok(None);
+        }
+        if info.len() > crate::recovery::MAX_IN_PLACE_BACKUP_BYTES {
+            return Err(io::Error::other("The existing file is too large to verify for replacement. Choose a new name."));
+        }
+        let mut file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?.take(info.len() + 1);
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 16384];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+        }
+        if file.limit() != 1 {
+            return Err(io::Error::other("The confirmed output file changed"));
+        }
+        Ok(Some(hash.finalize().into()))
     }
     pub(super) struct Captured {
         directory: File,
@@ -50,7 +78,7 @@ mod native {
         }
     }
     fn open_parent(path: &Path) -> io::Result<File> {
-        OpenOptions::new().read(true).custom_flags(0o200000).open(path)
+        OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(path)
     }
     pub(super) fn capture(path: &Path) -> io::Result<Captured> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -64,7 +92,11 @@ mod native {
                 if !info.is_file() && !info.file_type().is_symlink() {
                     return Err(io::Error::other("A confirmed output must be a regular file or a file link"));
                 }
-                Some(CapturedEntry { facts: EntryFacts::from(&info), handle })
+                if info.is_file() {
+                    crate::file_access::check_read(&path.to_string_lossy()).map_err(io::Error::other)?;
+                }
+                let content = fingerprint(&handle, &info)?;
+                Some(CapturedEntry { facts: EntryFacts::from(&info), handle, content })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -157,7 +189,7 @@ mod native {
             fs::symlink_metadata(stage).is_ok_and(|meta| {
                 let mut displaced = EntryFacts::from(&meta);
                 displaced.changed = old.facts.changed;
-                displaced == old.facts
+                displaced == old.facts && fingerprint(&old.handle, &meta).is_ok_and(|content| content == old.content)
             })
         };
         if !owns(target, owned) {
@@ -209,7 +241,7 @@ mod native {
         // A successor won the race. Restore it without replacing a newer
         // arrival. If that fails, leave it intact for recovery.
         move_exclusive(private, target).map_err(|error| {
-            let location = fs::read_link(private.parent().unwrap_or(private)).unwrap_or_else(|_| private.to_owned());
+            let location = recovery_path(private);
             io::Error::other(format!("Could not restore changed output. Retained rollback entry in {}: {error}", location.display()))
         })
     }
@@ -729,6 +761,36 @@ mod native {
             assert!(result.unwrap_err().to_string().contains(&stage.display().to_string()));
             assert_eq!(fs::read(path).unwrap(), b"successor");
             assert_eq!(fs::read(stage).unwrap(), b"old");
+        }
+
+        #[test]
+        fn confirmed_save_does_not_require_listing_the_parent() {
+            let root = Fixture::new();
+            let path = root.path("new");
+            fs::set_permissions(&root.0, fs::Permissions::from_mode(0o300)).unwrap();
+            let result = capture(&path).and_then(|output| publish_captured(&path, b"new", &output));
+            fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700)).unwrap();
+            result.unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"new");
+        }
+
+        #[test]
+        fn exchange_rejects_same_size_edits_with_restored_modification_time() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let stage = root.path("staging");
+            fs::write(&path, b"old").unwrap();
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            let captured = capture(&path).unwrap();
+            fs::write(&stage, b"new").unwrap();
+            let id = identity(&fs::metadata(&stage).unwrap());
+            // Simulate a write after the final validation but before exchange.
+            let file = File::create(&path).unwrap();
+            (&file).write_all(b"alt").unwrap();
+            file.set_modified(modified).unwrap();
+            exchange_checked(&stage, &path, id, captured.entry.as_ref().unwrap(), || true, |p| fs::remove_file(p)).unwrap_err();
+            assert_eq!(fs::read(&path).unwrap(), b"alt");
+            assert_eq!(fs::read(&stage).unwrap(), b"new");
         }
 
         #[test]

@@ -78,3 +78,6 @@ wordcraft-formats = { workspace = true, features = ["test-support"] }
 encoding_rs = { workspace = true }
 craft-zip = { workspace = true }
 cfb = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sha2 = { workspace = true }
