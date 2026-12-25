@@ -17812,6 +17812,55 @@ fn a_single_file_web_page_saved_as_doc_opens_by_content() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn mhtml_pictures_with_case_distinct_paths_survive_docx_conversion() {
+    use wordcraft_doc::InlineObject;
+    // Original synthetic archive. Compare the bytes reached from each paragraph after reopening,
+    // since keeping both media parts alone would miss two references to the same picture.
+    let red = tiny_png();
+    let blue = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3, 2, image::Rgba([0, 0, 255, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let part = |name: &str, png: &[u8]| {
+        let data = wordcraft_formats::model::base64_encode(png);
+        format!(
+            "--B\r\nContent-Type: image/png\r\nContent-Location: https://example.invalid/reports/{name}\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{data}\r\n"
+        )
+    };
+    let upper = part("Item.png", &red);
+    let lower = part("item.png", &blue);
+    for (first, second) in [(&upper, &lower), (&lower, &upper)] {
+        for prefix in ["", "https://example.invalid/reports/"] {
+            let archive = format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=B\r\n\r\n\
+                 --B\r\nContent-Type: text/html\r\nContent-Location: https://example.invalid/reports/index.html\r\n\r\n\
+                 <p><img src=\"{prefix}Item.png\"></p><p><img src=\"{prefix}item.png\"></p>\r\n{first}{second}--B--\r\n"
+            );
+            let chunk = docx_with_chunk(r#"<w:altChunk r:id="rIdC"/>"#, "mht", "message/rfc822", archive.as_bytes());
+            for (name, bytes) in [("report.mht", archive.as_bytes()), ("chunk.docx", chunk.as_slice())] {
+                let doc = crate::io::open_bytes(name, bytes).unwrap();
+                let saved = crate::io::save_bytes("converted.docx", &doc).unwrap();
+                let reopened = crate::io::open_bytes("converted.docx", &saved).unwrap();
+                let pictures: Vec<_> = reopened
+                    .para_paths(StoryRef::Body)
+                    .iter()
+                    .filter_map(|path| reopened.para(StoryRef::Body, path))
+                    .flat_map(|para| &para.objects)
+                    .filter_map(|object| match object {
+                        InlineObject::Image { media, .. } => Some(reopened.media[media].as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(pictures, [red.as_slice(), blue.as_slice()], "{name}, prefix {prefix:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn alt_chunks_open_in_place_as_word_brings_them_in() {
     let png = wordcraft_formats::model::base64_encode(&tiny_png());
     let mht = format!(
