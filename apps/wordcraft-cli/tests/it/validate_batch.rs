@@ -100,28 +100,113 @@ fn incomplete_docx() -> Vec<u8> {
     w.finish().unwrap()
 }
 
-/// Strip wall-time fields from the closing summary line so outputs can be compared byte-for-byte.
-fn strip_summary_timing(stdout: &str) -> String {
-    let mut lines: Vec<String> = stdout.lines().map(str::to_string).collect();
-    if let Some(last) = lines.last_mut() {
-        if let Ok(mut summary) = serde_json::from_str::<serde_json::Value>(last) {
-            if let Some(fields) = summary.get_mut("summary").and_then(serde_json::Value::as_object_mut) {
-                fields.remove("seconds");
-                fields.remove("files_per_second");
-            }
-            *last = summary.to_string();
-        } else if let Some(cut) = last.find(" in ") {
-            last.truncate(cut);
-        }
+/// Strip ONLY the wall-clock timing suffix from the closing summary line, keeping every preceding
+/// row byte and exact `\n` line endings completely untouched (no JSON parsing or key reordering).
+fn strip_summary_timing_bytes(stdout: &[u8]) -> Vec<u8> {
+    assert!(stdout.ends_with(b"\n"), "batch stdout must end with LF: {:?}", String::from_utf8_lossy(stdout));
+    let body = &stdout[..stdout.len() - 1];
+    let split = body.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let (prefix, last) = (&body[..split], &body[split..]);
+    let mut out = Vec::with_capacity(stdout.len());
+    out.extend_from_slice(prefix);
+    if last.starts_with(b"{\"summary\":") {
+        let cut = last
+            .windows(b",\"seconds\":".len())
+            .position(|w| w == b",\"seconds\":")
+            .unwrap_or_else(|| panic!("expected `,\"seconds\":` in JSON summary: {}", String::from_utf8_lossy(last)));
+        assert!(last.ends_with(b"}}"), "JSON summary must end with `}}}}`: {}", String::from_utf8_lossy(last));
+        out.extend_from_slice(&last[..cut]);
+        out.extend_from_slice(b"}}\n");
+    } else {
+        let cut = last
+            .windows(b" in ".len())
+            .position(|w| w == b" in ")
+            .unwrap_or_else(|| panic!("expected ` in ` in text summary: {}", String::from_utf8_lossy(last)));
+        out.extend_from_slice(&last[..cut]);
+        out.push(b'\n');
     }
-    lines.join("\n")
+    out
 }
 
-fn run_batch(args: &[&str], cache: &str) -> (String, String, Option<i32>) {
+/// Remove only insignificant JSON whitespace (space, tab, CR, LF) outside `"..."` string literals,
+/// preserving exact recursive key order, array order, and every byte/escape inside string literals.
+fn strip_json_pretty_whitespace(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in raw {
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => {
+                    in_string = true;
+                    out.push(b);
+                }
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                _ => out.push(b),
+            }
+        }
+    }
+    out
+}
+
+/// Independent expectation of the batch path-identifier encoding for valid UTF-8 paths: every
+/// literal `\` (Windows path separators as well as Unix filenames containing `\`) is doubled
+/// before JSON encoding or text formatting.
+fn expected_batch_path_id(path: &Path) -> String {
+    let raw = path.to_str().expect("test path is valid UTF-8");
+    if cfg!(any(unix, windows)) { raw.replace('\\', "\\\\") } else { raw.to_string() }
+}
+
+/// Assert that one raw batch JSONL row equals the standalone single-file `--json` output at the
+/// RAW-BYTE level after removing ONLY the batch `"path"` framing (`{"path":<encoded>,`) and
+/// standalone pretty-print whitespace outside JSON strings — preserving recursive field order and
+/// every string escape sequence verbatim.
+fn assert_batch_json_row_matches_single_file_raw(row_bytes: &[u8], single_stdout: &[u8], path: &Path) {
+    let expected_path_json = serde_json::to_string(&expected_batch_path_id(path)).unwrap();
+    let expected_prefix = format!("{{\"path\":{expected_path_json},");
+    assert!(
+        row_bytes.starts_with(expected_prefix.as_bytes()),
+        "batch JSONL row must start with exact framed path `{expected_prefix}`, got `{}`",
+        String::from_utf8_lossy(row_bytes)
+    );
+    let mut batch_report_bytes = Vec::with_capacity(row_bytes.len() - expected_prefix.len() + 1);
+    batch_report_bytes.push(b'{');
+    batch_report_bytes.extend_from_slice(&row_bytes[expected_prefix.len()..]);
+
+    let single_compact = strip_json_pretty_whitespace(single_stdout);
+    assert!(
+        batch_report_bytes.starts_with(b"{\"verdict\":"),
+        "batch JSONL report must preserve Report field order starting with `verdict`, got `{}`",
+        String::from_utf8_lossy(&batch_report_bytes)
+    );
+    assert_eq!(
+        batch_report_bytes,
+        single_compact,
+        "batch JSONL report bytes diverged from standalone single-file JSON for {}:\n  batch:  {}\n  single: {}",
+        path.display(),
+        String::from_utf8_lossy(&batch_report_bytes),
+        String::from_utf8_lossy(&single_compact)
+    );
+}
+
+fn split_lf_lines(raw: &[u8]) -> Vec<&[u8]> {
+    assert!(raw.ends_with(b"\n"), "output must end with LF");
+    raw[..raw.len() - 1].split(|&b| b == b'\n').collect()
+}
+
+fn run_batch(args: &[&str], cache: &str) -> (Vec<u8>, String, Option<i32>) {
     let out = cli().arg("validate").args(args).env("WORDCRAFT_VALIDATE_PART_CACHE", cache).output().unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
-    (strip_summary_timing(&stdout), stderr, out.status.code())
+    (strip_summary_timing_bytes(&out.stdout), stderr, out.status.code())
 }
 
 #[test]
@@ -200,57 +285,54 @@ fn batch_reports_are_identical_cached_vs_uncached_single_file_and_across_jobs() 
         if extra == [dir_s.as_str(), missing_s.as_str(), "--jobs", "1"] {
             text_j1 = Some(on);
         } else if extra == [dir_s.as_str(), missing_s.as_str(), "--jobs", "4"] {
-            assert_eq!(text_j1.as_deref(), Some(on.as_str()), "text output order must not depend on --jobs");
+            assert_eq!(text_j1.as_deref(), Some(on.as_slice()), "text output bytes must not depend on --jobs");
         } else if extra == [dir_s.as_str(), missing_s.as_str(), "--quiet", "--jobs", "1"] {
             quiet_j1 = Some(on);
         } else if extra == [dir_s.as_str(), missing_s.as_str(), "--quiet", "--jobs", "4"] {
-            assert_eq!(quiet_j1.as_deref(), Some(on.as_str()), "--quiet output order must not depend on --jobs");
+            assert_eq!(quiet_j1.as_deref(), Some(on.as_slice()), "--quiet output bytes must not depend on --jobs");
         } else if extra == [dir_s.as_str(), missing_s.as_str(), "--json", "--jobs", "1"] {
             json_j1 = Some(on);
         } else if extra == [dir_s.as_str(), missing_s.as_str(), "--json", "--jobs", "4"] {
-            assert_eq!(json_j1.as_deref(), Some(on.as_str()), "JSONL order must not depend on --jobs");
+            assert_eq!(json_j1.as_deref(), Some(on.as_slice()), "JSONL output bytes must not depend on --jobs");
         } else if extra == [dir_s.as_str(), missing_s.as_str(), "--json", "--quiet", "--jobs", "1"] {
             json_quiet_j1 = Some(on);
         } else if extra == [dir_s.as_str(), missing_s.as_str(), "--json", "--quiet", "--jobs", "4"] {
-            assert_eq!(json_quiet_j1.as_deref(), Some(on.as_str()), "--json --quiet order must not depend on --jobs");
+            assert_eq!(json_quiet_j1.as_deref(), Some(on.as_slice()), "--json --quiet output bytes must not depend on --jobs");
         }
     }
 
-    // Batch-vs-single-file equivalence: every file's JSONL row matches its standalone single-file
-    // `--json` report byte-for-byte (after removing `"path"`), every text row matches verdict and
-    // finding count, and the missing-file error text matches single-file stderr's OS error text.
+    // Batch-vs-single-file raw-byte equivalence: every existing file's JSONL row matches its
+    // standalone single-file `--json` output byte-for-byte after stripping only the `"path"`
+    // framing and standalone pretty-print whitespace (preserving recursive field order and string
+    // escapes); every text row matches the independently encoded batch path, verdict, and finding
+    // count; and the missing-file error text matches standalone stderr (which keeps the raw path).
     let expected_order = [&sample, &edited, &copy_sample, &fail1, &fail2, &fail3, &inc, &missing];
     let json_rows = json_j1.unwrap();
-    let json_lines: Vec<&str> = json_rows.lines().collect();
-    assert_eq!(json_lines.len(), expected_order.len() + 1, "{json_rows}");
+    let json_lines = split_lf_lines(&json_rows);
+    assert_eq!(json_lines.len(), expected_order.len() + 1, "{}", String::from_utf8_lossy(&json_rows));
     let text_rows = text_j1.unwrap();
-    let text_lines: Vec<&str> = text_rows.lines().collect();
-    assert_eq!(text_lines.len(), expected_order.len() + 1, "{text_rows}");
+    let text_lines = split_lf_lines(&text_rows);
+    assert_eq!(text_lines.len(), expected_order.len() + 1, "{}", String::from_utf8_lossy(&text_rows));
 
     for (idx, path) in expected_order.iter().enumerate() {
-        let mut row: serde_json::Value = serde_json::from_str(json_lines[idx]).unwrap();
-        let row_path = row.as_object_mut().unwrap().remove("path").unwrap();
-        assert_eq!(row_path.as_str().unwrap(), path.to_string_lossy().as_ref(), "row {idx} order");
-
+        let expected_path = expected_batch_path_id(path);
         let single = cli().args(["validate", "--json", &path.to_string_lossy()]).output().unwrap();
         if path.exists() {
+            assert_batch_json_row_matches_single_file_raw(json_lines[idx], &single.stdout, path);
             let single_val: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
-            assert_eq!(
-                serde_json::to_string(&row).unwrap(),
-                serde_json::to_string(&single_val).unwrap(),
-                "batch JSONL row must match standalone single-file JSON for {}",
-                path.display()
-            );
             let verdict = single_val["verdict"].as_str().unwrap().to_ascii_uppercase();
             let count = single_val["findings"].as_array().unwrap().len();
             let noun = if count == 1 { "finding" } else { "findings" };
-            assert_eq!(text_lines[idx], format!("{}: {verdict} ({count} {noun})", path.display()));
+            assert_eq!(text_lines[idx], format!("{expected_path}: {verdict} ({count} {noun})").as_bytes());
         } else {
             assert_eq!(single.status.code(), Some(1));
             let single_err = String::from_utf8(single.stderr).unwrap();
+            // Standalone single-file stderr retains the raw path display (not doubled backslashes).
             let expected_msg = single_err.trim_end().strip_prefix(&format!("error: {}: ", path.display())).unwrap();
-            assert_eq!(row["error"].as_str().unwrap(), expected_msg, "batch JSONL error text must match single-file error");
-            assert_eq!(text_lines[idx], format!("{}: ERROR {expected_msg}", path.display()));
+            let expected_err_row =
+                format!("{{\"path\":{},\"error\":{}}}", serde_json::to_string(&expected_path).unwrap(), serde_json::to_string(expected_msg).unwrap());
+            assert_eq!(json_lines[idx], expected_err_row.as_bytes(), "batch JSONL error row must match raw contract");
+            assert_eq!(text_lines[idx], format!("{expected_path}: ERROR {expected_msg}").as_bytes());
         }
     }
 }
@@ -324,7 +406,9 @@ fn batch_calibration_corpus_cached_matches_uncached_and_single_file() {
     assert_eq!(quiet_off, quiet_on_4);
     assert_eq!((c3, c4), (Some(1), Some(1)));
 
-    // Every single fixture row in batch JSONL matches standalone single-file `--json` byte-for-byte.
+    // Every single fixture row in batch JSONL matches standalone single-file `--json` at the
+    // RAW-BYTE level (preserving recursive key order and string escapes) after stripping only the
+    // `"path"` framing and standalone pretty-print whitespace.
     let mut fixtures: Vec<PathBuf> = std::fs::read_dir(&corpus)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -332,21 +416,135 @@ fn batch_calibration_corpus_cached_matches_uncached_and_single_file() {
         .collect();
     fixtures.sort();
     assert!(fixtures.len() >= 27, "expected calibration fixtures, found {}", fixtures.len());
-    let json_lines: Vec<&str> = on_4.lines().collect();
+    let json_lines = split_lf_lines(&on_4);
     assert_eq!(json_lines.len(), fixtures.len() + 1);
     for (idx, fixture) in fixtures.iter().enumerate() {
-        let mut row: serde_json::Value = serde_json::from_str(json_lines[idx]).unwrap();
-        let row_path = row.as_object_mut().unwrap().remove("path").unwrap();
-        assert_eq!(row_path.as_str().unwrap(), fixture.to_string_lossy().as_ref());
         let single = cli().args(["validate", "--json", &fixture.to_string_lossy()]).output().unwrap();
-        let single_val: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
-        assert_eq!(
-            serde_json::to_string(&row).unwrap(),
-            serde_json::to_string(&single_val).unwrap(),
-            "calibration fixture {} diverged between batch and single-file",
-            fixture.display()
-        );
+        assert_batch_json_row_matches_single_file_raw(json_lines[idx], &single.stdout, fixture);
+        if fixture.file_name().is_some_and(|n| n == "00-control.docx") {
+            let row_str = std::str::from_utf8(json_lines[idx]).unwrap();
+            assert!(
+                row_str.contains(r#""findings":[{"rule":"#),
+                "00-control.docx batch row must preserve nested Finding field order (`rule` first): {row_str}"
+            );
+        }
     }
+}
+
+/// A Unix path containing a literal backslash doubles each `\` in batch JSONL and text identifiers
+/// while standalone single-file stderr retains the raw path spelling.
+#[cfg(unix)]
+#[test]
+fn batch_unix_path_with_literal_backslash_matches_encoded_batch_and_raw_standalone_contract() {
+    let scratch = Scratch::new("backslash");
+    let sub = scratch.0.join(r"dir\with\slash");
+    std::fs::create_dir_all(&sub).unwrap();
+    let pass = sub.join(r"a\pass.docx");
+    let fail = sub.join(r"b\fail.docx");
+    let missing = sub.join(r"c\missing.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &pass.to_string_lossy()]).output().unwrap().status.success());
+    std::fs::write(&fail, failing_docx("bs")).unwrap();
+
+    let sub_s = sub.to_string_lossy().into_owned();
+    let miss_s = missing.to_string_lossy().into_owned();
+    let (json_bytes, json_err, json_code) = run_batch(&[&sub_s, &miss_s, "--json", "--jobs", "1"], "on");
+    let (text_bytes, text_err, text_code) = run_batch(&[&sub_s, &miss_s, "--jobs", "1"], "on");
+    assert_eq!((json_code, json_err.as_str()), (Some(1), ""));
+    assert_eq!((text_code, text_err.as_str()), (Some(1), ""));
+
+    let expected_order = [&pass, &fail, &missing];
+    let json_lines = split_lf_lines(&json_bytes);
+    let text_lines = split_lf_lines(&text_bytes);
+    assert_eq!(json_lines.len(), expected_order.len() + 1);
+    assert_eq!(text_lines.len(), expected_order.len() + 1);
+
+    for (idx, path) in expected_order.iter().enumerate() {
+        let encoded = expected_batch_path_id(path);
+        assert!(encoded.contains(r"\\"), "expected doubled backslash in {encoded}");
+        let single = cli().args(["validate", "--json", &path.to_string_lossy()]).output().unwrap();
+        if path.exists() {
+            assert_batch_json_row_matches_single_file_raw(json_lines[idx], &single.stdout, path);
+            let single_val: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+            let verdict = single_val["verdict"].as_str().unwrap().to_ascii_uppercase();
+            let count = single_val["findings"].as_array().unwrap().len();
+            let noun = if count == 1 { "finding" } else { "findings" };
+            assert_eq!(text_lines[idx], format!("{encoded}: {verdict} ({count} {noun})").as_bytes());
+        } else {
+            assert_eq!(single.status.code(), Some(1));
+            let single_err = String::from_utf8(single.stderr).unwrap();
+            // Standalone stderr keeps the raw single-backslash path.
+            let expected_msg = single_err
+                .trim_end()
+                .strip_prefix(&format!("error: {}: ", path.display()))
+                .unwrap_or_else(|| panic!("standalone stderr must retain raw path `{}`: {single_err}", path.display()));
+            let expected_err_row =
+                format!("{{\"path\":{},\"error\":{}}}", serde_json::to_string(&encoded).unwrap(), serde_json::to_string(expected_msg).unwrap());
+            assert_eq!(json_lines[idx], expected_err_row.as_bytes());
+            assert_eq!(text_lines[idx], format!("{encoded}: ERROR {expected_msg}").as_bytes());
+        }
+    }
+}
+
+/// If a host-supplied `Write` panics during batch output emission, `wordcraft_cli::run` must
+/// signal workers to stop, join them cleanly, and unwind to the caller without hanging or
+/// double-panicking on buffered-writer drop.
+#[test]
+fn batch_writer_panic_unwinds_without_hanging() {
+    const CHILD_ENV: &str = "WORDCRAFT_CLI_TEST_WRITER_PANIC_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        struct PanicOnWrite {
+            write_calls: usize,
+        }
+        impl std::io::Write for PanicOnWrite {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                self.write_calls += 1;
+                panic!("simulated host writer panic");
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("simulated host writer flush panic");
+            }
+        }
+
+        let control = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/validate/corpus/calibration/00-control.docx");
+        let control_s = control.to_string_lossy().into_owned();
+        let mut argv = vec!["validate".to_string(), "--json".to_string(), "--jobs".to_string(), "1".to_string()];
+        argv.extend(std::iter::repeat_n(control_s, 32));
+
+        let mut writer = PanicOnWrite { write_calls: 0 };
+        let mut err = Vec::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wordcraft_cli::run(&argv, &mut writer, &mut err)));
+        assert!(caught.is_err(), "host writer panic must propagate to caller's catch_unwind");
+        assert_eq!(writer.write_calls, 1, "unwinding must not retry writing on BufWriter drop");
+        assert!(err.is_empty(), "stderr should stay empty on writer panic: {}", String::from_utf8_lossy(&err));
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("test executable path");
+    let mut child = Command::new(exe)
+        .args(["--exact", "validate_batch::batch_writer_panic_unwinds_without_hanging"])
+        .env(CHILD_ENV, "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn writer-panic unwind subprocess");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child status") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("wordcraft_cli::run hung past 15s when host Write::write panicked during batch emission");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+    }
+    assert!(status.success(), "writer-panic unwind subprocess failed ({status}):\n{stderr}");
 }
 
 /// An explicit directory symlink passed as the sole operand follows the exact walk policy
