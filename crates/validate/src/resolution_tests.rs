@@ -506,6 +506,43 @@ fn skipped_altchunk_target_is_not_a_second_main_document() {
     // Control: the same skipped part reached by a relationship that is not aFChunk is still a second main.
     let other = validate_bytes_limited(&build("subDocument"), limits);
     assert!(dup(&other), "{other:?}");
+
+    // Effectively external aFChunk edges (explicit TargetMode="External" or a DTD-defaulted
+    // External mode) must never qualify a local part for the unloaded CT-DUP-MAIN exemption;
+    // only explicit Internal qualifies.
+    let build_with_dtd = |target_mode_attr: &str| {
+        let mut d = Doc::minimal();
+        d.set("word/document.xml", common::document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+        d.set(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="afchunk.docx"{target_mode_attr}/></Relationships>"#
+            ),
+        );
+        d.add_with_override("word/afchunk.docx", common::CT_MAIN, embedded.clone());
+        d.build()
+    };
+
+    // Under the small per-part limit: only explicit Internal qualifies for the unloaded exemption.
+    let internal_skipped = validate_bytes_limited(&build_with_dtd(r#" TargetMode="Internal""#), limits);
+    assert!(!dup(&internal_skipped), "explicit Internal should keep exemption: {internal_skipped:?}");
+    assert_eq!(internal_skipped.verdict, Verdict::Incomplete, "{internal_skipped:?}");
+    assert!(
+        internal_skipped.coverage_notes.iter().any(|n| n.contains("CT-DUP-MAIN: word/afchunk.docx")),
+        "explicit Internal should emit unloaded altChunk note: {:?}",
+        internal_skipped.coverage_notes
+    );
+
+    for (label, attr) in [("explicit External", r#" TargetMode="External""#), ("defaulted External", "")] {
+        let skipped_ext = validate_bytes_limited(&build_with_dtd(attr), limits);
+        assert!(dup(&skipped_ext), "{label} must emit CT-DUP-MAIN when skipped: {skipped_ext:?}");
+        assert_eq!(skipped_ext.verdict, Verdict::Fail, "{label} must Fail when skipped: {skipped_ext:?}");
+        assert!(
+            !skipped_ext.coverage_notes.iter().any(|n| n.contains("targeted by an altChunk")),
+            "{label} must not emit unloaded altChunk exemption note: {:?}",
+            skipped_ext.coverage_notes
+        );
+    }
 }
 
 /// Issue #10764: package indexes preserve first-entry lookup, uniqueness, live `.rels`

@@ -5513,12 +5513,14 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
 
 /// Collect lowercased internal target paths for an official relationship kind from every
 /// relationships part, without the establishment gate [`relationship_targets`] applies.
+/// Effectively external links (explicit or a DTD-defaulted external mode) never select a local
+/// target.
 ///
 /// This mirrors the loader's `classified_xml_parts` exclusion (see `package.rs`), which
-/// collects `aFChunk` targets from all relationships parts, without a guard, and excludes a part
-/// from XML examination only when `exclusion_sound` and its other conditions hold (it is not an
-/// office document or role target, and it is a zip package). It exists
-/// solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
+/// collects internal `aFChunk` targets from all relationships parts, without an establishment
+/// guard, and excludes a part from XML examination only when `exclusion_sound` and its other
+/// conditions hold (it is not an office document or role target, and it is a zip package). It
+/// exists solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
 /// strength of an orphan relationships part must still receive its "contents were not
 /// examined" note, even though that relationships part is not established. The set feeds
 /// `check_dup_main`'s embedded determination, which controls both the coverage note and
@@ -5539,6 +5541,7 @@ fn relationship_targets_unfiltered(pkg: &Package, kind: &str) -> HashSet<String>
     for rp in &pkg.rels {
         for r in &rp.rels {
             if r.role.kind() == Some(kind)
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 set.insert(t.trim_start_matches('/').to_ascii_lowercase());

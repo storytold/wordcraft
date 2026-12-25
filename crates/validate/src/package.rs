@@ -1476,6 +1476,7 @@ fn classified_xml_parts(
                 office_document_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
             if r.role.kind() == Some("aFChunk")
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 alt_chunk_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
@@ -4440,5 +4441,54 @@ mod tests {
 
         // Control: an unreferenced non-.rels suffix part that collides with nothing is not indexed.
         assert!(!index.contains_key("word/unrelated.xml"), "unrelated suffix part should not be indexed");
+    }
+
+    /// Effectively external `aFChunk` links (explicit External or DTD-defaulted External) must
+    /// not qualify a local ZIP entry for `classified_xml_parts`'s embedded-package exclusion.
+    #[test]
+    fn classified_xml_parts_ignores_effectively_external_altchunk_targets() {
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/afchunk.docx" ContentType="{MAIN_CONTENT_TYPE}"/></Types>"#
+        );
+        assert!(!parse_content_types(&manifest, &mut ct, 64, &mut guard));
+        let entries = vec![Entry {
+            name: "word/afchunk.docx".to_string(),
+            offset: 0,
+            bytes: Some(b"PK\x03\x04embedded".to_vec()),
+            is_dir: false,
+            decoded: None,
+            decode_error: None,
+            content_unavailable: false,
+        }];
+        let afchunk = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk";
+        for (label, external, dtd_defaulted_external, target_abs, expect_excluded) in [
+            ("internal", false, false, Some("word/afchunk.docx"), true),
+            ("explicit External", true, false, None, false),
+            ("defaulted External", false, true, Some("word/afchunk.docx"), false),
+        ] {
+            let rels = vec![RelsPart {
+                name: "word/_rels/document.xml.rels".to_string(),
+                rels: vec![Rel {
+                    id: "rChunk".into(),
+                    role: RelationKind::parse(afchunk),
+                    kind: afchunk.to_string(),
+                    target_abs: target_abs.map(str::to_string),
+                    target_spelled: target_abs.map(str::to_string),
+                    external,
+                    dtd_defaulted_external,
+                    mode_unresolved: false,
+                }],
+                incomplete: false,
+                edges_incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            }];
+            let (xml_parts, complete) = classified_xml_parts(&entries, &ct, &rels, &HashSet::new(), true, false, true);
+            assert!(complete, "{label}");
+            assert_eq!(!xml_parts.contains("word/afchunk.docx"), expect_excluded, "{label}: xml_parts={xml_parts:?}");
+        }
     }
 }
