@@ -11,7 +11,8 @@ use crate::common::{
     CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns, rels_xml,
     replace_all, rich_content_types, utf16_le_with_bom,
 };
-use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes, validate_path};
+use crate::{validate_bytes, validate_path};
+use wordcraft_validate::{Evidence, Finding, PartCache, Report, Severity, Verdict};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
@@ -9621,4 +9622,29 @@ fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
         "coverage note must not overstate unresolved non-MC element as mc:AlternateContent: {:?}",
         entity_report.coverage_notes
     );
+}
+
+/// Acceptance test (#8120): the entire calibration corpus run twice through one shared PartCache
+/// must produce byte-identical JSON reports (verdict, findings, coverage_notes, checks_run) to
+/// uncached runs, and must record real cache hits and inflate skips across shared parts.
+#[test]
+fn calibration_corpus_shared_cache_matches_uncached_twice() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/calibration");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("docx")))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 27, "expected calibration corpus fixtures, found {}", files.len());
+    let plain: Vec<String> = files.iter().map(|p| serde_json::to_string(&wordcraft_validate::validate_path(p).unwrap()).unwrap()).collect();
+    let cache = PartCache::new();
+    for pass in 0..2 {
+        for (path, want) in files.iter().zip(&plain) {
+            let got = serde_json::to_string(&wordcraft_validate::validate_path_with_cache(path, &cache).unwrap()).unwrap();
+            assert_eq!(&got, want, "pass {pass} diverged on {}", path.display());
+        }
+    }
+    let stats = cache.stats();
+    assert!(stats.hits > 0 && stats.inflate_skips > 0, "expected shared-part hits and inflate skips: {stats:?}");
 }

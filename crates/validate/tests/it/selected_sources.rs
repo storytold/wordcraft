@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::{CT_COMMENTS, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_SETTINGS, Doc, NS, rels_xml};
-use wordcraft_validate::{Verdict, validate_bytes};
+use crate::validate_bytes;
+use wordcraft_validate::Verdict;
 
 fn rel(kind: &str, target: &str) -> String {
     rel_uri(&format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}"), target)
