@@ -1259,13 +1259,44 @@ def occupied_inventory_paths(sources, *, dirs=(), extra_files=(), extra_reserved
     return tree.files | tree.dirs | frozenset(extra_reserved)
 
 
-def choose_unused_ident(base, occupied, *, prefixes=('',), sources=None, mod_files=(), reserved=(), suffix=''):
+def write_new_text(path, content):
+    with Path(path).open('x', encoding='utf-8') as handle:
+        handle.write(content)
+
+
+def choose_unused_ident(
+    base,
+    occupied,
+    *,
+    prefixes=('',),
+    sources=None,
+    mod_files=(),
+    reserved=(),
+    suffix='',
+    fs_root=None,
+):
+    occupied_folded = frozenset(p.casefold() for p in occupied)
+    reserved_exact = frozenset(reserved)
+    reserved_folded = frozenset(r.casefold() for r in reserved_exact)
+    root_path = Path(fs_root) if fs_root is not None else None
+
     def is_free(name):
-        if name in reserved:
+        if name in reserved_exact or name.casefold() in reserved_folded:
             return False
         for prefix in prefixes:
             rel = f'{prefix}/{name}' if prefix else name
-            if rel in occupied or f'{rel}.rs' in occupied:
+            rel_rs = f'{rel}.rs'
+            if (
+                rel in occupied
+                or rel_rs in occupied
+                or rel.casefold() in occupied_folded
+                or rel_rs.casefold() in occupied_folded
+            ):
+                return False
+            if root_path is not None and (
+                os.path.lexists(root_path / rel)
+                or os.path.lexists(root_path / rel_rs)
+            ):
                 return False
         if sources is not None:
             pattern = rf'\bmod\s+(?:r#)?{re.escape(name)}\b'
@@ -1282,14 +1313,16 @@ def choose_unused_ident(base, occupied, *, prefixes=('',), sources=None, mod_fil
     return candidate
 
 
-def reject_mutation(sources, label, case, *, dirs=(), extra_files=()):
+def reject_mutation(sources, label, case, *, dirs=(), extra_files=(), src_root=None):
     name, mutation = case
     expected = EXPECTED_REJECTIONS[label]
     if label == 'external module without supplied source':
         occupied = occupied_inventory_paths(
             sources, dirs=dirs, extra_files=extra_files, extra_reserved=EXCLUDED_SOURCES,
         )
-        missing_mod = choose_unused_ident('hidden', occupied, prefixes=('',), sources=sources, mod_files=('lib.rs',))
+        missing_mod = choose_unused_ident(
+            'hidden', occupied, prefixes=('',), sources=sources, mod_files=('lib.rs',), fs_root=src_root,
+        )
         if missing_mod != 'hidden':
             mutation = lambda s, mod_name=missing_mod: s + f'\nmod {mod_name};'
             expected = expected.replace('external module hidden ', f'external module {missing_mod} ', 1)
@@ -1418,7 +1451,79 @@ def case_pool(rows, mutations, controls, jobs, timings):
                 process.wait()
 
 
-def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
+def ident_fs_collision_self_test():
+    # Verify choose_unused_ident respects on-disk path identity (directories,
+    # files, symlinks, and case aliases on case-insensitive volumes) alongside
+    # the combined inventory, and write_new_text refuses to overwrite aliases.
+    with tempfile.TemporaryDirectory(prefix='wordcraft-validate-ident-') as directory:
+        root = Path(directory)
+        (root / 'Outer').mkdir()
+        write_new_text(root / 'Outer/README.md', 'real dir\n')
+        write_new_text(root / 'Shared.rs', '// keep original\n')
+        (root / 'Outer_empty_e2e').mkdir()
+        write_new_text(root / 'Outer_empty_e2e/README.md', 'real empty dir\n')
+        write_new_text(root / 'Shared_empty_e2e.rs', '// keep empty\n')
+        (root / 'package').mkdir()
+        (root / 'package/Outer_probe').mkdir()
+        write_new_text(root / 'package/Outer_probe/README.md', 'real nested dir\n')
+        write_new_text(root / 'outer_1', 'regular file collision\n')
+        (root / 'shared_1').mkdir()
+        write_new_text(root / 'shared_1/note.txt', 'dir collision\n')
+        if hasattr(os, 'symlink'):
+            try:
+                os.symlink(root / 'nonexistent_target', root / 'broken_link')
+            except OSError:
+                pass
+
+        # Empty string inventory proves fs_root lexists checks detect on-disk
+        # collisions independently of string sets.
+        empty_occupied = frozenset()
+        try:
+            write_new_text(root / 'outer_1', 'overwrite attempt\n')
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError('write_new_text overwrote existing file outer_1')
+        assert (root / 'outer_1').read_text() == 'regular file collision\n'
+
+        if os.path.lexists(root / 'outer'):
+            assert choose_unused_ident('outer', empty_occupied, fs_root=root) == 'outer_2'
+            assert choose_unused_ident('shared', empty_occupied, fs_root=root) == 'shared_2'
+            assert choose_unused_ident('outer_empty_e2e', empty_occupied, fs_root=root) == 'outer_empty_e2e_1'
+            assert choose_unused_ident('shared_empty_e2e', empty_occupied, fs_root=root) == 'shared_empty_e2e_1'
+            assert (
+                choose_unused_ident('outer_probe', empty_occupied, prefixes=('package',), fs_root=root)
+                == 'outer_probe_1'
+            )
+            try:
+                write_new_text(root / 'shared.rs', '')
+            except FileExistsError:
+                pass
+            else:
+                raise AssertionError('write_new_text silently reused case-aliased Shared.rs')
+            assert (root / 'Shared.rs').read_text() == '// keep original\n'
+
+        assert choose_unused_ident('outer_1', empty_occupied, fs_root=root) == 'outer_1_1'
+        assert choose_unused_ident('shared_1', empty_occupied, fs_root=root) == 'shared_1_1'
+        if os.path.lexists(root / 'broken_link'):
+            assert choose_unused_ident('broken_link', empty_occupied, fs_root=root) == 'broken_link_1'
+
+        inv_occupied = occupied_inventory_paths(
+            {'Shared.rs': ''}, dirs=('Outer',), extra_files=('Outer/README.md',),
+        )
+        assert choose_unused_ident('outer', inv_occupied) == 'outer_1'
+        assert choose_unused_ident('shared', inv_occupied) == 'shared_1'
+
+        final_outer = choose_unused_ident('outer', inv_occupied, fs_root=root)
+        (root / final_outer).mkdir()
+        write_new_text(root / final_outer / 'README.md', '')
+        final_shared = choose_unused_ident('shared', inv_occupied, reserved={final_outer}, fs_root=root)
+        write_new_text(root / f'{final_shared}.rs', '')
+        assert (root / 'Outer/README.md').read_text() == 'real dir\n'
+        assert (root / 'Shared.rs').read_text() == '// keep original\n'
+
+
+def module_audit_self_test(sources, rows, *, dirs=(), extra_files=(), src_root=None):
     base_dirs = frozenset(dirs)
     base_extra_files = frozenset(extra_files)
     occupied = occupied_inventory_paths(
@@ -1428,7 +1533,7 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
     def pick_name(base, *, prefixes=('',), mod_files=(), reserved=(), suffix=''):
         return choose_unused_ident(
             base, occupied, prefixes=prefixes, sources=sources, mod_files=mod_files,
-            reserved=reserved, suffix=suffix,
+            reserved=reserved, suffix=suffix, fs_root=src_root,
         )
 
     def audit(case_sources, *, case_dirs=(), case_extra_files=()):
@@ -1683,6 +1788,7 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
     pkg_rel_shared = pick_name('shared_leaf', prefixes=('package',), reserved={pkg_rel_outer})
     pkg_rel_dir = f'package/{pkg_rel_outer}'
     assert pkg_rel_dir not in occupied
+    assert src_root is None or not os.path.lexists(Path(src_root) / pkg_rel_dir)
     rel_parent_missing_dir = dict(sources)
     rel_parent_missing_dir['package.rs'] += (
         f'\n#[cfg(test)]\nmod {pkg_rel_outer} {{\n    #[path = "../{pkg_rel_shared}.rs"]\n    mod inner_probe;\n}}\n'
@@ -1707,6 +1813,7 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
     l2_outer = pick_name('outer_l2', prefixes=('',), mod_files=('lib.rs',))
     l2_shared = pick_name('shared_l2', prefixes=('',), reserved={l2_outer})
     assert l2_outer not in occupied
+    assert src_root is None or not os.path.lexists(Path(src_root) / l2_outer)
     l2_missing = dict(sources)
     l2_missing['lib.rs'] += f'\n#[cfg(test)]\nmod {l2_outer} {{\n    #[path = "../{l2_shared}.rs"]\n    mod leaf;\n}}\n'
     l2_missing[f'{l2_shared}.rs'] = 'pub fn ok() {}\n'
@@ -1766,7 +1873,7 @@ def module_audit_self_test(sources, rows, *, dirs=(), extra_files=()):
         merged_extra_files = base_extra_files | frozenset(case_extra_files)
         rejected = reject_mutation(
             l2_missing, 'undeclared consumer', sample_mutation,
-            dirs=merged_dirs, extra_files=merged_extra_files,
+            dirs=merged_dirs, extra_files=merged_extra_files, src_root=src_root,
         )
         assert rejected['label'] == 'undeclared consumer', f'reject_mutation failed with {label_suffix}'
         control_sources = dict(l2_missing)
@@ -1932,13 +2039,17 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
         expected_consumers = f'{len(rows)} declared bounded consumers; register and access audit passed'
 
         # Permanent collision regression: keep real empty README.md files at the two
-        # default missing-directory control paths (`outer_l2/` and `package/outer_probe/`).
+        # default missing-directory control paths (`outer_l2/` and `package/outer_probe/`)
+        # whenever no entry (including a case alias or symlink) already occupies them.
         for rel_readme in ('outer_l2/README.md', 'package/outer_probe/README.md'):
             readme_path = src_dir / rel_readme
-            if not os.path.lexists(readme_path.parent):
-                readme_path.parent.mkdir(parents=True)
-            if readme_path.parent.is_dir() and not os.path.lexists(readme_path):
-                readme_path.write_text('')
+            if (
+                not os.path.lexists(readme_path.parent)
+                and not readme_path.parent.parent.is_symlink()
+                and readme_path.parent.parent.is_dir()
+            ):
+                readme_path.parent.mkdir()
+                write_new_text(readme_path, '')
 
         plain_check = subprocess.run(
             [sys.executable, str(tmp_crate / 'observations/generate.py'), '--check'],
@@ -1961,27 +2072,35 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
             extra_reserved=EXCLUDED_SOURCES,
         )
 
-        outer_name = choose_unused_ident('outer', e2e_occupied, prefixes=('',), sources=e2e_sources, mod_files=('lib.rs',))
-        shared_stem = choose_unused_ident('shared', e2e_occupied, prefixes=('',), reserved={outer_name})
-        shared_name = f'{shared_stem}.rs'
-
+        outer_name = choose_unused_ident(
+            'outer', e2e_occupied, prefixes=('',), sources=e2e_sources, mod_files=('lib.rs',), fs_root=src_dir,
+        )
         outer_dir = src_dir / outer_name
         outer_dir.mkdir()
-        (outer_dir / 'README.md').write_text('Directory marker with no Rust files so outer/ survives checkout.\n')
+        write_new_text(
+            outer_dir / 'README.md',
+            'Directory marker with no Rust files so outer/ survives checkout.\n',
+        )
         assert [p.name for p in outer_dir.iterdir()] == ['README.md'], f'{outer_name}/ must contain only README.md'
-        (src_dir / shared_name).write_text('')
+
+        shared_stem = choose_unused_ident(
+            'shared', e2e_occupied, prefixes=('',), reserved={outer_name}, fs_root=src_dir,
+        )
+        shared_name = f'{shared_stem}.rs'
+        write_new_text(src_dir / shared_name, '')
 
         empty_name = choose_unused_ident(
             'outer_empty_e2e', e2e_occupied, prefixes=('',), sources=e2e_sources, mod_files=('lib.rs',),
-            reserved={outer_name, shared_stem},
+            reserved={outer_name, shared_stem}, fs_root=src_dir,
         )
+        (src_dir / empty_name).mkdir()
+
         empty_shared_stem = choose_unused_ident(
             'shared_empty_e2e', e2e_occupied, prefixes=('',),
-            reserved={outer_name, shared_stem, empty_name},
+            reserved={outer_name, shared_stem, empty_name}, fs_root=src_dir,
         )
         empty_shared = f'{empty_shared_stem}.rs'
-        (src_dir / empty_name).mkdir()
-        (src_dir / empty_shared).write_text('')
+        write_new_text(src_dir / empty_shared, '')
 
         lib_path.write_text(
             lib_text
@@ -2013,9 +2132,10 @@ def readme_dir_e2e_self_test(root, rows, jobs, timings):
             print(f'e2e {outer_name}/README.md + colliding README control passed ({jobs} jobs)', file=sys.stderr)
 
 
-def self_test(sources, rows, jobs=1, timings=False, *, dirs=(), extra_files=()):
+def self_test(sources, rows, jobs=1, timings=False, *, dirs=(), extra_files=(), src_root=None):
     artifact_self_test()
-    module_audit_self_test(sources, rows, dirs=dirs, extra_files=extra_files)
+    ident_fs_collision_self_test()
+    module_audit_self_test(sources, rows, dirs=dirs, extra_files=extra_files, src_root=src_root)
     if not os.environ.get(_E2E_SELF_TEST_GUARD):
         # Regression check: colliding README-only directories matching both default
         # missing-directory control names must shift both controls onto unused names
@@ -2025,6 +2145,7 @@ def self_test(sources, rows, jobs=1, timings=False, *, dirs=(), extra_files=()):
             rows,
             dirs=frozenset(dirs) | {'outer_l2', 'package/outer_probe'},
             extra_files=frozenset(extra_files) | {'outer_l2/README.md', 'package/outer_probe/README.md'},
+            src_root=src_root,
         )
         assert chosen['l2_outer'] != 'outer_l2', "control l2_outer collided with real directory 'outer_l2'"
         assert chosen['pkg_rel_outer'] != 'package/outer_probe', (
@@ -2033,7 +2154,10 @@ def self_test(sources, rows, jobs=1, timings=False, *, dirs=(), extra_files=()):
     mutations=checked_mutations()
     controls=checked_controls(sources)
     if jobs == 1:
-        results={label: reject_mutation(sources, label, case, dirs=dirs, extra_files=extra_files) for label, case in mutations.items()}
+        results={
+            label: reject_mutation(sources, label, case, dirs=dirs, extra_files=extra_files, src_root=src_root)
+            for label, case in mutations.items()
+        }
         inventory_check(results, MUTATION_INVENTORY, 'serial mutation')
         check_controls(controls, rows, dirs=dirs, extra_files=extra_files)
     else:
@@ -2102,7 +2226,9 @@ def main():
         if not isinstance(rows, list): raise ValueError('expected parent row list')
         for kind, label in shard_cases(mutations, controls)[index::count]:
             if kind == 'mutation':
-                item=reject_mutation(sources, label, mutations[label], dirs=source_dirs, extra_files=extra_files)
+                item=reject_mutation(
+                    sources, label, mutations[label], dirs=source_dirs, extra_files=extra_files, src_root=src_root,
+                )
                 item['kind']='mutation'
             else:
                 accept_control(label, controls[label], rows, dirs=source_dirs, extra_files=extra_files)
@@ -2119,7 +2245,10 @@ def main():
         if args.check or args.self_test:
             verify_output(path.name, path.read_text() if path.exists() else '', value)
         else: path.write_text(value)
-    if args.self_test: self_test(sources, rows, args.jobs, args.timings, dirs=source_dirs, extra_files=extra_files)
+    if args.self_test:
+        self_test(
+            sources, rows, args.jobs, args.timings, dirs=source_dirs, extra_files=extra_files, src_root=src_root,
+        )
     print(f'{len(rows)} declared bounded consumers; register and access audit passed')
     if args.timings:
         print(f'gate wall: {time.perf_counter()-start:.3f}s; units: {unit_audit.cache_info()}', file=sys.stderr)
