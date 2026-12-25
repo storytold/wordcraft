@@ -2830,3 +2830,83 @@ fn n6_multiple_repeated_and_overflow_prefixed_losses_are_order_independent() {
     }
     assert_disclosure_sets_match("N6 with 5003 prefix", &rep_pfx_mod_first, &rep_pfx_cre_first);
 }
+
+#[test]
+fn coreprop_double_bom_with_doctype_matches_plain_and_single_bom() {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let core_body = |modified: &str| {
+        format!(
+            concat!(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{modified}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            modified = modified,
+        )
+    };
+    let make_report = |raw_core: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, raw_core);
+        let root_rels = rels_xml(&format!(
+            concat!(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            ),
+            REL_CORE_PROPS = REL_CORE_PROPS,
+        ));
+        d.set("_rels/.rels", root_rels);
+        validate(&d)
+    };
+    let utf16_bom2 = |xml: &str, le: bool| -> Vec<u8> {
+        let prefix: [u8; 4] = if le { [0xFF, 0xFE, 0xFF, 0xFE] } else { [0xFE, 0xFF, 0xFE, 0xFF] };
+        prefix.into_iter().chain(xml.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })).collect()
+    };
+
+    // Bare DOCTYPE (with and without XML declaration), clean and refused timestamps:
+    // double UTF-8 BOM and double UTF-16LE/BE BOMs must match plain and single-BOM reports identically.
+    let decl = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+    let bare_clean_decl = format!("{decl}<!DOCTYPE cp:coreProperties>{}", core_body("2026-12-02T15:04:05Z"));
+    let bare_clean_nodecl = format!("<!DOCTYPE cp:coreProperties>{}", core_body("2026-12-02T15:04:05Z"));
+    let bare_bad_decl = format!("{decl}<!DOCTYPE cp:coreProperties>{}", core_body("garbage"));
+    let subset_bad_decl = format!(r#"{decl}<!DOCTYPE cp:coreProperties [<!ENTITY e "v">]>{}"#, core_body("garbage"));
+
+    for (label, xml, expect_verdict, expect_checked) in [
+        ("bare DOCTYPE + decl + clean", &bare_clean_decl, Verdict::Pass, true),
+        ("bare DOCTYPE + no decl + clean", &bare_clean_nodecl, Verdict::Pass, true),
+        ("bare DOCTYPE + decl + refused", &bare_bad_decl, Verdict::Fail, true),
+        ("subset DOCTYPE + decl + refused", &subset_bad_decl, Verdict::Fail, false),
+    ] {
+        let plain = make_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), expect_checked, "{label} plain: {plain:?}");
+        assert!(!has(&plain, "XML-MALFORMED"), "{label} plain: {:?}", plain.findings);
+
+        let bom1 = make_report([UTF8_BOM, xml.as_bytes()].concat());
+        let bom2 = make_report([UTF8_BOM, UTF8_BOM, xml.as_bytes()].concat());
+        let utf16_le = make_report(utf16_bom2(xml, true));
+        let utf16_be = make_report(utf16_bom2(xml, false));
+
+        for (variant, rep) in [("bom1", &bom1), ("bom2", &bom2), ("utf16le-bom2", &utf16_le), ("utf16be-bom2", &utf16_be)] {
+            assert_reports_grade_identically(&format!("{label} ({variant})"), rep, &plain);
+            assert_eq!(rep.checks_run, plain.checks_run, "{label} ({variant}) checks_run mismatch");
+        }
+    }
+
+    // Malformed DOCTYPE spellings behind a double BOM still fail to parse identically to plain.
+    for bad_dt in ["<!doctype cp:coreProperties>", r#"<!DOCTYPE[<!ENTITY e "v">]>"#, "<!DOCTYPE cp:coreProperties GARBAGE>"] {
+        let xml = format!("{decl}{bad_dt}{}", core_body("2026-12-02T15:04:05Z"));
+        let plain = make_report(xml.as_bytes().to_vec());
+        let bom2 = make_report([UTF8_BOM, UTF8_BOM, xml.as_bytes()].concat());
+        assert_eq!(plain.verdict, Verdict::Incomplete, "{bad_dt} plain: {plain:?}");
+        assert!(plain.coverage_notes.iter().any(|n| n.contains("does not parse; COREPROP-TIMESTAMP was not checked")), "{bad_dt}: {plain:?}");
+        assert_reports_grade_identically(&format!("malformed {bad_dt} bom2"), &bom2, &plain);
+    }
+
+    // Triple UTF-8 BOM leaves a second U+FEFF as non-whitespace prolog text; both check_xml and
+    // parse_coreprops_timestamps reject it consistently.
+    let bom3 = make_report([UTF8_BOM, UTF8_BOM, UTF8_BOM, bare_clean_decl.as_bytes()].concat());
+    assert!(has(&bom3, "XML-MALFORMED"), "bom3 should be rejected by check_xml: {bom3:?}");
+    assert!(!bom3.checks_run.contains(&"COREPROP-TIMESTAMP"), "bom3: {bom3:?}");
+}

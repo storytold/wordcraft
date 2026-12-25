@@ -6624,7 +6624,7 @@ impl CorePropsParseState {
         event: Event<'_>,
         res: &NamespaceResolver,
         guard: &mut ParseGuard,
-        text: &str,
+        counted: &[u8],
         offset: usize,
     ) -> Option<(bool, Option<CoreTimestamp>)> {
         let result = match event {
@@ -6667,7 +6667,7 @@ impl CorePropsParseState {
                 if self.doctype_seen || self.walk.depth > 0 || self.walk.roots > 0 {
                     return None;
                 }
-                let kind = classify_coreprops_doctype(text, offset, e.as_ref())?;
+                let kind = classify_coreprops_doctype(counted, offset, e.as_ref())?;
                 self.doctype_seen = true;
                 if kind == CorePropsDoctype::Unevaluated {
                     self.doctype_unevaluated = true;
@@ -6681,8 +6681,8 @@ impl CorePropsParseState {
     }
 }
 
-fn classify_coreprops_doctype(text: &str, offset: usize, raw_decl: &[u8]) -> Option<CorePropsDoctype> {
-    if !matches!(text.as_bytes().get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+fn classify_coreprops_doctype(counted: &[u8], offset: usize, raw_decl: &[u8]) -> Option<CorePropsDoctype> {
+    if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
         return None;
     }
     let decl = std::str::from_utf8(raw_decl).ok()?.trim_matches(xml_space);
@@ -6849,6 +6849,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
     if !text.chars().all(craft_xml::is_xml_char) {
         return None;
     }
+    let counted = reader_counted_bytes(text);
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
     let mut out: Vec<CoreTimestamp> = Vec::new();
@@ -6880,7 +6881,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         if matches!(event, Event::Eof) {
             return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, state.loss(capped)));
         }
-        let (keep_going, finished) = state.step(event, reader.resolver(), guard, text, offset)?;
+        let (keep_going, finished) = state.step(event, reader.resolver(), guard, counted, offset)?;
         if let Some(ts) = finished {
             if out.len() >= cap {
                 capped = true;
