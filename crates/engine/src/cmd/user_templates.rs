@@ -360,6 +360,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Nor has it been saved: the template's last save is not the new document's, so updating a
+    /// SAVEDATE in it shows today, as in any document not saved yet, and not the day the template
+    /// was saved (#11818).
+    #[test]
+    fn new_from_template_has_no_save_date_of_its_own_yet() {
+        let d = scratch("saved");
+        let path = d.join("Dated.dotx");
+        let mut t = Session::new(wordcraft_doc::Document::new());
+        t.run("document.setText", &json!({"text": "Dated"})).unwrap();
+        t.doc.core.modified = "2019-05-05T12:00:00Z".into();
+        crate::io::save_path(&path, &t.doc).unwrap();
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("file.newFromTemplate", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(s.doc.core.modified, "");
+        s.run("insert.field", &json!({"instr": r#"SAVEDATE \@ "yyyy""#, "result": "2019"})).unwrap();
+        s.run("references.updateFields", &json!({})).unwrap();
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).contains(&crate::cmd::insert::format_date("yyyy")));
+        // The template itself keeps its date.
+        let mut again = Session::new(wordcraft_doc::Document::new());
+        again.run("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(again.doc.core.modified, "2019-05-05T12:00:00Z");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// #3433: a template the platform hands the app takes an untouched blank document's place
     /// (`replaceBlank`), as a file `file.open` opens does; otherwise, and without the flag, the
     /// new document opens beside the others, as File › New's does. Either way the template on

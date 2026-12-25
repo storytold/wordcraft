@@ -351,8 +351,10 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
     let (mut doc, _) = read_document(s, path, v)?;
     doc.settings.attached_template = Some(path.to_string());
-    // A new document: not created when the template was. Saving stamps its creation date.
+    // A new document: not created when the template was, nor saved when it was. Saving stamps
+    // both dates; until then CREATEDATE and SAVEDATE have none of the template's to show.
     doc.core.created.clear();
+    doc.core.modified.clear();
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {
         s.set_document(doc);
     } else {
