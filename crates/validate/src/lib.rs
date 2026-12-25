@@ -271,9 +271,10 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
-    } else if profile_uncertain {
+    } else {
         // The streaming scan in `check_xml` still ran and can report these rules, so they are
-        // registered even though `check_story` was skipped.
+        // registered whenever `check_story` is skipped (whether for ambiguous roots or an
+        // uncertain profile).
         for rule in [
             "BOOKMARK-UNPAIRED",
             "COMMENT-RANGE-UNPAIRED",
@@ -10864,9 +10865,11 @@ mod budget_tests {
         }
     }
 
-    /// Issue #10756 (site 4): raw central-directory truncation must prevent `entry_point_profile` from
-    /// certifying `One(Transitional)` or `One(Strict)` when an unexamined `_rels/.rels` twin could
-    /// declare the opposing profile, and `check_document` must note the uncertain agreement.
+    /// Issue #10756 (site 4): an unexamined `_rels/.rels` twin past raw central-directory
+    /// truncation prevents direct `entry_point_profile` from certifying `One(Transitional)` (while
+    /// a lone visible Strict entry point still reports `One(Strict)`), marks `roots_ambiguous` so
+    /// `check_document` skips the profile query and story checks with the duplicate-root note (and
+    /// neither profile-specific note), and still registers the eight streaming scan rules.
     #[test]
     fn issue_10756_site4_entry_point_profile_directory_truncated() {
         let transitional_rels = package_rels();
@@ -10902,9 +10905,30 @@ mod budget_tests {
                 "swap={swap}: {:?}",
                 report.coverage_notes
             );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
             assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
             assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
-            assert!(report.checks_run.contains(&"XML-MALFORMED"), "swap={swap}: {:?}", report.checks_run);
+            for rule in [
+                "BOOKMARK-UNPAIRED",
+                "COMMENT-RANGE-UNPAIRED",
+                "PARAID-DUP",
+                "PARAID-VALUE",
+                "FLD-UNBALANCED",
+                "STRUCT-TC-NO-P",
+                "STRUCT-DELTEXT",
+                "STRUCT-MOVE-UNPAIRED",
+            ] {
+                assert!(report.checks_run.contains(&rule), "swap={swap} missing {rule}: {:?}", report.checks_run);
+            }
             if !swap {
                 // A lone visible Strict entry point still reports One(Strict) when queried directly.
                 assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Strict)), "swap={swap}");
@@ -10942,6 +10966,65 @@ mod budget_tests {
         let strict_report = validate_bytes_limited(&strict_zip, Limits::default());
         assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
         assert!(strict_report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{strict_report:?}");
+    }
+
+    /// Issue #10756 (site 4) reached-header regression: Strict-first, Transitional-last with
+    /// 20,000 distinct entries and a duplicate `_rels/.rels` at raw record 20,001, where the
+    /// document links a header carrying an unpaired bookmark. The streaming scan emits
+    /// `BOOKMARK-UNPAIRED` for the header and `checks_run` must list `BOOKMARK-UNPAIRED` (and the
+    /// other streaming scan rules) even though `roots_ambiguous` skips `check_story`.
+    #[test]
+    fn issue_10756_site4_duplicate_root_reached_header_registers_streaming_rules() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let transitional_rels = package_rels();
+        let strict_rels = rels(
+            r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+        );
+        let header_xml =
+            format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p><w:bookmarkStart w:id="0" w:name="unpaired"/></w:p></w:hdr>"#).into_bytes();
+        let doc_rels_hdr = rels(&format!(r#"<Relationship Id="rHdr" Type="{NS_R}/header" Target="header1.xml"/>"#));
+
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let write_file = |w: &mut zip::ZipWriter<Cursor<Vec<u8>>>, name: &str, data: &[u8]| {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+        };
+        write_file(&mut w, "[Content_Types].xml", &content_types_with_override("word/header1.xml", package::HEADER_CONTENT_TYPE));
+        write_file(&mut w, "_rels/.rels", &strict_rels);
+        write_file(&mut w, "word/document.xml", &document());
+        write_file(&mut w, "word/_rels/document.xml.rels", &doc_rels_hdr);
+        write_file(&mut w, "word/header1.xml", &header_xml);
+        // 5 files + 19,995 empty directories = 20,000 distinct entries; trailing duplicate `_rels/.rels` is record 20,001.
+        for i in 0..19_995 {
+            w.add_directory(format!("pad/d{i:05}/"), opts).unwrap();
+        }
+        write_file(&mut w, "_rels/.xels", &transitional_rels);
+        let zip = replace_same_len(&w.finish().unwrap().into_inner(), b"_rels/.xels", b"_rels/.rels");
+
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc).unwrap();
+        assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete);
+        assert!(pkg.roots_ambiguous);
+
+        let report = validate_bytes(&zip);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED" && f.part.as_deref() == Some("word/header1.xml")),
+            "expected BOOKMARK-UNPAIRED finding on reached header: {report:?}"
+        );
+        assert!(report.checks_run.contains(&"BOOKMARK-UNPAIRED"), "BOOKMARK-UNPAIRED must be listed in checks_run: {:?}", report.checks_run);
+        assert!(!report.checks_run.contains(&"REF-STYLE"), "{:?}", report.checks_run);
+        assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "{:?}", report.checks_run);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("the package main is unproven because _rels/.rels is duplicated")),
+            "{:?}",
+            report.coverage_notes
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{:?}", report.coverage_notes);
+        assert!(!report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)), "{:?}", report.coverage_notes);
     }
 
     /// Issue #10756 (site 4): withholding is a raw-directory gate; an entry-count cap alone keeps the
