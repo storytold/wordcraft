@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use craft_epub::{Epub, parse_nav};
 use wordcraft_doc::para::{GroupChild, InlineObject, NoteKind};
+use wordcraft_doc::props::VMerge;
 use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind, Pos, para_block};
 
 /// The files of `doc`'s EPUB, by their path in the archive, in reading order.
@@ -258,15 +259,21 @@ fn an_interrupted_list_goes_on_counting() {
     assert!(pages[1].contains("<ol start=\"3\">") && pages[1].contains("<ol start=\"4\">"), "{}", pages[1]);
 }
 
-/// A list that goes on in a table's cells and after the table counts the items in the cells.
+/// A list that goes on in a table's cells and after the table counts the items in the cells, but not one in a cell that
+/// a merged one covers: it isn't in the book.
 #[test]
 fn list_items_in_table_cells_count() {
     let mut d =
-        crate::import("html", b"<ol><li>one</li><li>two</li><li>three</li><li>four</li></ol><table><tr><td>x</td></tr></table>").unwrap().unwrap();
+        crate::import("html", b"<ol><li>one</li><li>two</li><li>three</li><li>four</li></ol><table><tr><td>x</td></tr><tr><td>y</td></tr></table>")
+            .unwrap()
+            .unwrap();
     let mut table = d.body.remove(4);
-    let cell = d.body.drain(1..3).collect();
+    let cell: Vec<_> = d.body.drain(1..3).collect();
     if let Block::Table(t) = Arc::make_mut(&mut table) {
+        t.rows[1].cells[0].blocks = cell.clone();
         t.rows[0].cells[0].blocks = cell;
+        t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[0].props.vmerge = VMerge::Continue;
     }
     d.body.insert(1, table);
     let (_, pages) = book(&d);

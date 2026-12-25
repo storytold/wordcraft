@@ -270,7 +270,8 @@ fn number_paragraphs(blocks: &mut [FBlock], numbering: &Numbering, counters: &mu
         let p = match block {
             FBlock::Para(p) => p,
             FBlock::Table(table) => {
-                for cell in table.rows.iter_mut().flatten() {
+                // A cell a merged one covers isn't written.
+                for cell in table.rows.iter_mut().flatten().filter(|cell| !cell.covered) {
                     number_paragraphs(&mut cell.blocks, numbering, counters);
                 }
                 continue;
