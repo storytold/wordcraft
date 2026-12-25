@@ -266,3 +266,77 @@ fn paste_special_formatted_gives_the_copy_a_comment_of_its_own() {
     run(&mut s, "edit.pasteSpecial", json!({"as": "formatted"}));
     the_copy(&mut s, original);
 }
+
+/// "Body." and a text box "Boxed words" with a comment on "Boxed" and a reply; the comment's id.
+fn commented_box() -> (Session, u64) {
+    let mut s = Session::new(Document::new());
+    run(&mut s, "text.insert", json!({"text": "Body."}));
+    run(&mut s, "insert.textBox", json!({"text": "Boxed words"}));
+    let id = comment_on(&mut s, "Boxed");
+    run(&mut s, "insert.closeHeader", json!({}));
+    (s, id)
+}
+
+/// A cut text box takes its one comment with it too, also when the cut is a tracked deletion: the
+/// box's text stays in the document then, and so do its markers, none of them in deleted text.
+#[test]
+fn a_cut_text_box_moves_its_one_comment() {
+    for track in [false, true] {
+        let (mut s, original) = commented_box();
+        run(&mut s, "review.trackChanges", json!({"value": track}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.cut", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+        // The one comment and its one reply (the tracked cut still shows the box it deleted).
+        let (on_text, replies) = listed(&mut s);
+        assert_eq!((ids(&on_text), replies.len()), (BTreeSet::from([original]), 1), "track changes {track}: {on_text:?}");
+        assert!(on_text.iter().all(|c| !c["anchor"].is_null()), "track changes {track}: {on_text:?}");
+    }
+}
+
+/// The box the paste replaces is gone, though its text is in the document until the command ends:
+/// the pasted box has the one comment, as pasted body text that replaces its original does.
+#[test]
+fn a_text_box_pasted_over_itself_keeps_its_one_comment() {
+    let (mut s, original) = commented_box();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    let (on_text, replies) = listed(&mut s);
+    assert_eq!((ids(&on_text), on_text.len(), replies.len()), (BTreeSet::from([original]), 1, 1), "{on_text:?}");
+    assert!(!on_text[0]["anchor"].is_null(), "on the pasted box's text: {on_text:?}");
+}
+
+/// Comment ids are reused: the copy's markers name the comment that was copied, not one made
+/// after it was deleted, and the paste makes no copy of that one.
+#[test]
+fn a_later_comment_with_the_deleted_ones_id_is_not_copied() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "review.deleteComment", json!({"id": original}));
+    run(&mut s, "select.text", json!({"text": "Alpha"}));
+    let later = run(&mut s, "review.newComment", json!({"text": "A later comment."}))["id"].as_u64().unwrap();
+    paste_in_a_new_paragraph(&mut s);
+    let (on_text, _) = listed(&mut s);
+    assert_eq!((ids(&on_text), on_text.len()), (BTreeSet::from([later]), 1), "{on_text:?}");
+    assert_eq!(on_text[0]["anchor"]["path"], json!([0]), "on its own text only: {on_text:?}");
+}
+
+/// A comment from a file may hang from its reference mark alone (ISO/IEC 29500-1 §17.13.4.5),
+/// one marker here: a copy that holds it holds the whole of the comment's place.
+#[test]
+fn a_copy_of_a_comment_with_one_marker_has_a_comment_of_its_own() {
+    use wordcraft_doc::{Comment, PartKind, Pos};
+    let mut doc = Document::from_text("Alpha Beta");
+    let said = doc.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("Original comment.", Default::default()))]);
+    doc.comments.insert(0, Comment { author: "Them".into(), part: said, ..Comment::default() });
+    doc.insert_object(&Pos::body(0, 5), InlineObject::CommentEnd { id: 0 }, &Default::default()).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    paste_in_a_new_paragraph(&mut s);
+    let copy = the_copy(&mut s, 0);
+    assert_eq!(copy["text"], "Original comment.");
+}
