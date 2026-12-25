@@ -11,6 +11,7 @@ use super::{parse_pos, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 const EXTEND: &str = r#"{"extend"?: bool}"#;
+const PAGE_STEP: &str = r#"{"extend"?: bool, "viewportHeight"?: number (visible height in document points in continuous views)}"#;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -49,8 +50,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .key("Mod+End")
             .params(EXTEND)
             .pure(),
-        CommandSpec::new("caret.pageUp", "Page Up", "Navigation", |s, v| page(s, v, -1)).key("PageUp").params(EXTEND).pure(),
-        CommandSpec::new("caret.pageDown", "Page Down", "Navigation", |s, v| page(s, v, 1)).key("PageDown").params(EXTEND).pure(),
+        CommandSpec::new("caret.pageUp", "Page Up", "Navigation", |s, v| page(s, v, -1)).key("PageUp").params(PAGE_STEP).pure(),
+        CommandSpec::new("caret.pageDown", "Page Down", "Navigation", |s, v| page(s, v, 1)).key("PageDown").params(PAGE_STEP).pure(),
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
             .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
             .pure(),
@@ -479,7 +480,10 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
         let at = at.unwrap_or_else(|| from.clone());
         let Some(c) = l.caret_on(&at, s.page_hint) else { return sel_result(s) };
         let page_h = l.pages.get(c.page).map_or(0.0, |p| p.h);
-        let y = (c.top + 1.0 + dir as f32 * page_step(s, &at)).min(page_h).max(0.0);
+        // Keep one line of overlap so the next screen includes the last line of this one.
+        let step =
+            p::f32(v, "viewportHeight").filter(|&height| height > 0.0).map_or_else(|| page_step(s, &at), |height| (height - c.height).max(1.0));
+        let y = (c.top + 1.0 + dir as f32 * step).min(page_h).max(0.0);
         let to = l.line_toward(&at, s.page_hint, c.x, y, dir).unwrap_or(from);
         apply(s, to, ext);
         return sel_result(s);
@@ -496,7 +500,7 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     sel_result(s)
 }
 
-/// How far Page Up/Down move in the continuous views: the height of the text area of the
+/// Without a viewport, Page Up/Down move by the height of the text area of the
 /// section `at` is in (the first section when `at` isn't in the body), at least an inch.
 fn page_step(s: &Session, at: &Pos) -> f32 {
     let block = if at.story == StoryRef::Body { at.path.0.first().map_or(0, |&i| i as usize) } else { 0 };

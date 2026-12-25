@@ -1471,6 +1471,48 @@ fn double_and_triple_click_select_in_a_note() {
     }
 }
 
+#[test]
+fn continuous_page_keys_use_the_visible_height_at_each_zoom() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    for (mode, zoom) in [("view.webLayout", 180), ("view.draft", 100), ("view.outline", 150)] {
+        let text = (0..160).map(|i| format!("Line {i} here")).collect::<Vec<_>>().join("\n");
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&text)), Default::default());
+        app.run(mode, json!({})).unwrap();
+        app.run("view.zoom", json!({"value": zoom})).unwrap();
+        app.run("caret.docStart", json!({})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        steps(&mut h, 6);
+        let start = h.state().session.sel.focus.clone();
+        let view = h.state().canvas.view_rect().unwrap();
+        let scale = h.state().canvas.shown.pages[0].scale as f32;
+        let layout = h.state_mut().session.layout();
+        let first = layout.caret(&start).unwrap();
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::PageDown);
+        steps(&mut h, 3);
+        let end = &h.state().session.sel.focus;
+        let last = layout.caret(end).unwrap();
+        let distance = (last.top - first.top) * scale;
+        assert!(distance > view.height() / 2.0 && distance <= view.height(), "{mode}: {distance} in {}", view.height());
+        assert_eq!(h.state().session.sel.anchor, start);
+        assert!(h.state().canvas.focused(&h.ctx));
+        assert!(h.query_all_by_role(Role::TextRun).any(|node| node.value().is_some_and(|s| s.contains("Line "))), "the page exposes its text");
+        h.key_press(egui::Key::PageUp);
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.sel.focus, start, "{mode}");
+        assert!(h.state().canvas.focused(&h.ctx));
+    }
+}
+
 /// #9876: Tab in the page types a tab and leaves the keyboard on the page.
 #[test]
 fn tab_in_the_page_types_a_tab_and_keeps_the_focus() {
