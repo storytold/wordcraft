@@ -1009,6 +1009,12 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         found.push(results);
     }
     let n: usize = found.iter().map(Vec::len).sum();
+    // Every match is replaced, and a paragraph mark in the replacement splits the paragraph, so
+    // the breaks the replacement carries are counted over all the matches, in every story, before
+    // any of them is replaced. The replacement is the caller's, and each break is a paragraph of
+    // about a kilobyte of document, so a megabyte of marks would be a gigabyte of document.
+    let breaks: usize = found.iter().flatten().filter_map(|f| f.rep.as_deref()).map(|r| r.split(['\r', '\u{2029}']).count().saturating_sub(1)).sum();
+    super::check_inserted_paragraphs(breaks)?;
     let saved_sel = s.sel.clone();
     // Formatting that waits at the caret is for typing there: the replacements go in without it.
     let waiting = (s.pending.take(), s.pending_at.take());
