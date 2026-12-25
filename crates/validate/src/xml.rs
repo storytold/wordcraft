@@ -280,34 +280,78 @@ pub(crate) fn resolve_element<'r, 'n>(res: &'r NamespaceResolver, name: QName<'n
 
 /// Built-in XML namespace URI (`xml` prefix).
 #[cfg(test)]
-const NS_XML: &[u8] = b"http://www.w3.org/XML/1998/namespace";
+pub(crate) const NS_XML: &[u8] = b"http://www.w3.org/XML/1998/namespace";
 
 /// Built-in XMLNS namespace URI (`xmlns` prefix).
 #[cfg(test)]
-const NS_XMLNS: &[u8] = b"http://www.w3.org/2000/xmlns/";
+pub(crate) const NS_XMLNS: &[u8] = b"http://www.w3.org/2000/xmlns/";
 
 /// Canonical URI ID reserved for the built-in `xml` namespace
 /// (`http://www.w3.org/XML/1998/namespace`).
 #[cfg(test)]
-const URI_ID_XML: u64 = 0;
+pub(crate) const URI_ID_XML: u64 = 0;
 
 /// Canonical URI ID reserved for the built-in `xmlns` namespace
 /// (`http://www.w3.org/2000/xmlns/`).
 #[cfg(test)]
-const URI_ID_XMLNS: u64 = 1;
+pub(crate) const URI_ID_XMLNS: u64 = 1;
 
 /// First canonical URI ID assigned to user-declared namespace bindings.
 #[cfg(test)]
 const FIRST_DYNAMIC_URI_ID: u64 = 2;
 
-/// Canonical namespace URI identity paired with its active intern-table slot index (when
-/// dynamically interned). Built-in `xml` and `xmlns` namespaces have `slot: None`.
+/// Copyable canonical namespace URI identity and immutable MCE policy class bits, constructed
+/// exclusively inside [`AttributeNamespaceTable`]. Membership checks, duplicate detection, and
+/// rule keys use [`Self::id`] alone; a handle grants no slot access.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UriHandle {
-    pub(crate) id: u64,
-    slot: Option<usize>,
+    id: u64,
+    class: crate::mce::UriClass,
 }
+
+#[cfg(test)]
+impl UriHandle {
+    pub(crate) const fn id(self) -> u64 {
+        self.id
+    }
+
+    pub(crate) const fn is_mc(self) -> bool {
+        self.class.is_mc()
+    }
+
+    pub(crate) const fn is_ignorable_keep(self) -> bool {
+        self.class.is_ignorable_keep()
+    }
+
+    pub(crate) const fn is_requires_supported(self) -> bool {
+        self.class.is_requires_supported()
+    }
+
+    pub(crate) const fn class(self) -> crate::mce::UriClass {
+        self.class
+    }
+}
+
+/// Permanent descriptor for a reserved XML namespace (`xml` -> 0, `xmlns` -> 1). Neither
+/// reserved URI can occupy a dynamic slot or reference count.
+#[cfg(test)]
+struct ReservedUriDescriptor {
+    prefix: &'static [u8],
+    uri: &'static [u8],
+    handle: UriHandle,
+}
+
+#[cfg(test)]
+const RESERVED_XML: ReservedUriDescriptor =
+    ReservedUriDescriptor { prefix: b"xml", uri: NS_XML, handle: UriHandle { id: URI_ID_XML, class: crate::mce::UriClass::EMPTY } };
+
+#[cfg(test)]
+const RESERVED_XMLNS: ReservedUriDescriptor =
+    ReservedUriDescriptor { prefix: b"xmlns", uri: NS_XMLNS, handle: UriHandle { id: URI_ID_XMLNS, class: crate::mce::UriClass::EMPTY } };
+
+#[cfg(test)]
+const RESERVED_URIS: [ReservedUriDescriptor; 2] = [RESERVED_XML, RESERVED_XMLNS];
 
 /// Namespace resolution of an element name or prefix against the active scope in [`XmlReader`],
 /// carrying a binding-time canonical URI handle for bound namespaces.
@@ -317,8 +361,8 @@ pub(crate) enum ResolvedUri {
     /// Unprefixed element with no active default namespace (or explicitly unbound `xmlns=""`).
     Unbound,
     /// Namespace bound cleanly to a canonical URI handle assigned at binding time. Equal
-    /// normalized URI bytes share the same ID across default, named, descendant, and alias
-    /// bindings within their active scopes.
+    /// normalized URI bytes share the same ID and class bits across default, named, descendant,
+    /// and alias bindings within their active scopes.
     Bound(UriHandle),
     /// Active namespace declaration failed value normalization or was duplicated on the tag,
     /// leaving its real namespace URI unknowable.
@@ -334,10 +378,10 @@ pub(crate) enum ResolvedUri {
 pub(crate) enum AttributeNamespace {
     /// Unprefixed attribute (in no namespace).
     Unbound,
-    /// Prefixed attribute whose prefix resolved cleanly to a canonical namespace URI ID
-    /// assigned at binding time. Equal normalized URI bytes share the same ID across
-    /// descendants and alias prefixes within their active scopes.
-    Bound(u64),
+    /// Prefixed attribute whose prefix resolved cleanly to a canonical namespace URI handle
+    /// assigned at binding time. Equal normalized URI bytes share the same ID and class bits
+    /// across descendants and alias prefixes within their active scopes.
+    Bound(UriHandle),
     /// Prefixed attribute whose active `xmlns:prefix` declaration failed value
     /// normalization (e.g. an unexpanded general entity or malformed character reference),
     /// leaving its real namespace URI unknowable.
@@ -347,69 +391,155 @@ pub(crate) enum AttributeNamespace {
     Undeclared,
 }
 
+/// Caller category for canonical attribute resolution metering in tests.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttrResolveSite {
+    Direct,
+    ControlScan,
+    SkippedCheck,
+    ConsumerQuery,
+}
+
 /// Active state of a default or named namespace binding at a given scope level.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrefixBindingState {
-    Bound(u64, usize),
+    Bound(UriHandle),
     Obscured,
     Unbound,
+}
+
+/// Outcome of the sole URI-table search primitive [`AttributeNamespaceTable::probe_uri`].
+#[cfg(test)]
+enum UriProbe {
+    Reserved(UriHandle),
+    DynamicHit(usize, UriHandle),
+    Miss(u64),
 }
 
 /// Key byte-length threshold above which `#[cfg(test)]` hash instrumentation also records
 /// long-key hash work separately, so churn regressions pin that long surviving keys are not
 /// re-hashed during map growth or rebuild-after-deletion.
 #[cfg(test)]
-const LONG_KEY_HASH_THRESHOLD: usize = 1024;
+pub(crate) const LONG_KEY_HASH_THRESHOLD: usize = 1024;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HashWorkSnapshot {
+    pub(crate) byte_hash_writes: usize,
+    pub(crate) byte_hash_bytes: usize,
+    pub(crate) long_key_hash_calls: usize,
+    pub(crate) long_key_hash_bytes: usize,
+    pub(crate) fixed_key_hash_writes: usize,
+    pub(crate) fixed_key_hash_bytes: usize,
+    pub(crate) finish_calls: usize,
+    pub(crate) eq_calls: usize,
+    pub(crate) eq_bytes: usize,
+    pub(crate) long_eq_bytes: usize,
+}
 
 #[cfg(test)]
 #[derive(Clone)]
-struct HashWorkCounters {
-    hash_bytes: Arc<AtomicUsize>,
-    long_key_hash_bytes: Arc<AtomicUsize>,
+pub(crate) struct HashWorkCounters {
+    byte_hash_writes: Arc<AtomicUsize>,
+    byte_hash_bytes: Arc<AtomicUsize>,
     long_key_hash_calls: Arc<AtomicUsize>,
+    long_key_hash_bytes: Arc<AtomicUsize>,
+    fixed_key_hash_writes: Arc<AtomicUsize>,
+    fixed_key_hash_bytes: Arc<AtomicUsize>,
+    finish_calls: Arc<AtomicUsize>,
+    eq_calls: Arc<AtomicUsize>,
     eq_bytes: Arc<AtomicUsize>,
+    long_eq_bytes: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
 impl HashWorkCounters {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            hash_bytes: Arc::new(AtomicUsize::new(0)),
-            long_key_hash_bytes: Arc::new(AtomicUsize::new(0)),
+            byte_hash_writes: Arc::new(AtomicUsize::new(0)),
+            byte_hash_bytes: Arc::new(AtomicUsize::new(0)),
             long_key_hash_calls: Arc::new(AtomicUsize::new(0)),
+            long_key_hash_bytes: Arc::new(AtomicUsize::new(0)),
+            fixed_key_hash_writes: Arc::new(AtomicUsize::new(0)),
+            fixed_key_hash_bytes: Arc::new(AtomicUsize::new(0)),
+            finish_calls: Arc::new(AtomicUsize::new(0)),
+            eq_calls: Arc::new(AtomicUsize::new(0)),
             eq_bytes: Arc::new(AtomicUsize::new(0)),
+            long_eq_bytes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    fn record_eq(&self, a: &[u8], b: &[u8]) {
-        if a.len() == b.len() {
-            self.eq_bytes.fetch_add(a.len(), Ordering::Relaxed);
+    pub(crate) fn record_eq(&self, a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        self.eq_calls.fetch_add(1, Ordering::Relaxed);
+        self.eq_bytes.fetch_add(a.len(), Ordering::Relaxed);
+        if a.len() >= LONG_KEY_HASH_THRESHOLD {
+            self.long_eq_bytes.fetch_add(a.len(), Ordering::Relaxed);
+        }
+        a == b
+    }
+
+    pub(crate) fn snapshot(&self) -> HashWorkSnapshot {
+        HashWorkSnapshot {
+            byte_hash_writes: self.byte_hash_writes.load(Ordering::Relaxed),
+            byte_hash_bytes: self.byte_hash_bytes.load(Ordering::Relaxed),
+            long_key_hash_calls: self.long_key_hash_calls.load(Ordering::Relaxed),
+            long_key_hash_bytes: self.long_key_hash_bytes.load(Ordering::Relaxed),
+            fixed_key_hash_writes: self.fixed_key_hash_writes.load(Ordering::Relaxed),
+            fixed_key_hash_bytes: self.fixed_key_hash_bytes.load(Ordering::Relaxed),
+            finish_calls: self.finish_calls.load(Ordering::Relaxed),
+            eq_calls: self.eq_calls.load(Ordering::Relaxed),
+            eq_bytes: self.eq_bytes.load(Ordering::Relaxed),
+            long_eq_bytes: self.long_eq_bytes.load(Ordering::Relaxed),
         }
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum HashMode {
+    Keyed,
+    Forced(u64),
+    Deterministic,
 }
 
 #[cfg(test)]
 #[derive(Clone)]
-struct CountingBuildHasher {
+pub(crate) struct CountingBuildHasher {
     inner: RandomState,
     counters: HashWorkCounters,
-    force_hash: Option<u64>,
+    mode: HashMode,
 }
 
 #[cfg(test)]
 impl CountingBuildHasher {
-    fn new() -> Self {
-        Self { inner: RandomState::new(), counters: HashWorkCounters::new(), force_hash: None }
+    pub(crate) fn new() -> Self {
+        Self { inner: RandomState::new(), counters: HashWorkCounters::new(), mode: HashMode::Keyed }
     }
 
-    fn with_forced_hash(fixed: u64) -> Self {
-        Self { inner: RandomState::new(), counters: HashWorkCounters::new(), force_hash: Some(fixed) }
+    pub(crate) fn with_forced_hash(fixed: u64) -> Self {
+        Self { inner: RandomState::new(), counters: HashWorkCounters::new(), mode: HashMode::Forced(fixed) }
+    }
+
+    pub(crate) fn with_deterministic_hash() -> Self {
+        Self { inner: RandomState::new(), counters: HashWorkCounters::new(), mode: HashMode::Deterministic }
+    }
+
+    pub(crate) fn snapshot(&self) -> HashWorkSnapshot {
+        self.counters.snapshot()
+    }
+
+    pub(crate) fn eq_bytes(&self, a: &[u8], b: &[u8]) -> bool {
+        self.counters.record_eq(a, b)
     }
 }
 
 #[cfg(test)]
-struct CountingHasher {
+pub(crate) struct CountingHasher {
     inner: DefaultHasher,
     counters: HashWorkCounters,
     force_hash: Option<u64>,
@@ -418,11 +548,13 @@ struct CountingHasher {
 #[cfg(test)]
 impl Hasher for CountingHasher {
     fn finish(&self) -> u64 {
+        self.counters.finish_calls.fetch_add(1, Ordering::Relaxed);
         self.force_hash.unwrap_or_else(|| self.inner.finish())
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        self.counters.hash_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+        self.counters.byte_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.byte_hash_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
         if bytes.len() >= LONG_KEY_HASH_THRESHOLD {
             self.counters.long_key_hash_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
             self.counters.long_key_hash_calls.fetch_add(1, Ordering::Relaxed);
@@ -430,14 +562,76 @@ impl Hasher for CountingHasher {
         self.inner.write(bytes);
     }
 
+    fn write_u8(&mut self, i: u8) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<u8>(), Ordering::Relaxed);
+        self.inner.write_u8(i);
+    }
+
+    fn write_u16(&mut self, i: u16) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<u16>(), Ordering::Relaxed);
+        self.inner.write_u16(i);
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<u32>(), Ordering::Relaxed);
+        self.inner.write_u32(i);
+    }
+
     fn write_u64(&mut self, i: u64) {
-        self.counters.hash_bytes.fetch_add(std::mem::size_of::<u64>(), Ordering::Relaxed);
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<u64>(), Ordering::Relaxed);
         self.inner.write_u64(i);
     }
 
+    fn write_u128(&mut self, i: u128) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<u128>(), Ordering::Relaxed);
+        self.inner.write_u128(i);
+    }
+
     fn write_usize(&mut self, i: usize) {
-        self.counters.hash_bytes.fetch_add(std::mem::size_of::<usize>(), Ordering::Relaxed);
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<usize>(), Ordering::Relaxed);
         self.inner.write_usize(i);
+    }
+
+    fn write_i8(&mut self, i: i8) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<i8>(), Ordering::Relaxed);
+        self.inner.write_i8(i);
+    }
+
+    fn write_i16(&mut self, i: i16) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<i16>(), Ordering::Relaxed);
+        self.inner.write_i16(i);
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<i32>(), Ordering::Relaxed);
+        self.inner.write_i32(i);
+    }
+
+    fn write_i64(&mut self, i: i64) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<i64>(), Ordering::Relaxed);
+        self.inner.write_i64(i);
+    }
+
+    fn write_i128(&mut self, i: i128) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<i128>(), Ordering::Relaxed);
+        self.inner.write_i128(i);
+    }
+
+    fn write_isize(&mut self, i: isize) {
+        self.counters.fixed_key_hash_writes.fetch_add(1, Ordering::Relaxed);
+        self.counters.fixed_key_hash_bytes.fetch_add(std::mem::size_of::<isize>(), Ordering::Relaxed);
+        self.inner.write_isize(i);
     }
 }
 
@@ -446,26 +640,108 @@ impl BuildHasher for CountingBuildHasher {
     type Hasher = CountingHasher;
 
     fn build_hasher(&self) -> Self::Hasher {
-        CountingHasher { inner: self.inner.build_hasher(), counters: self.counters.clone(), force_hash: self.force_hash }
+        let (inner, force_hash) = match self.mode {
+            HashMode::Keyed => (self.inner.build_hasher(), None),
+            HashMode::Forced(fixed) => (self.inner.build_hasher(), Some(fixed)),
+            HashMode::Deterministic => (DefaultHasher::new(), None),
+        };
+        CountingHasher { inner, counters: self.counters.clone(), force_hash }
     }
 }
 
 #[cfg(test)]
 type TableBuildHasher = CountingBuildHasher;
 
-/// Actual hash, equality, and resolution work observed in [`XmlReader`] during tests.
+/// Owned heap byte allocations and releases tracked by purpose in tests.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadAllocWork {
+    pub(crate) alloc_count: usize,
+    pub(crate) alloc_bytes: usize,
+    pub(crate) drop_count: usize,
+    pub(crate) drop_bytes: usize,
+}
+
+#[cfg(test)]
+impl PayloadAllocWork {
+    pub(crate) const fn new() -> Self {
+        Self { alloc_count: 0, alloc_bytes: 0, drop_count: 0, drop_bytes: 0 }
+    }
+
+    pub(crate) fn record_alloc(&mut self, len: usize) {
+        self.alloc_count += 1;
+        self.alloc_bytes += len;
+    }
+
+    pub(crate) fn record_drop(&mut self, len: usize) {
+        self.drop_count += 1;
+        self.drop_bytes += len;
+    }
+}
+
+/// Approximate bucket-array storage for a `HashMap`/`HashSet` with `cap` logical capacity.
+#[cfg(test)]
+pub(crate) fn hash_table_capacity_bytes<T>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap < 4 {
+        4
+    } else if cap < 8 {
+        8
+    } else {
+        (cap.saturating_mul(8) / 7).next_power_of_two()
+    };
+    buckets.saturating_mul(std::mem::size_of::<T>().saturating_add(1)).saturating_add(16)
+}
+
+/// Exhaustive retention accounting for [`AttributeNamespaceTable`] separated into live payload
+/// bytes and container metadata capacities.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableRetention {
+    pub(crate) live_uri_payload_bytes: usize,
+    pub(crate) live_prefix_payload_bytes: usize,
+    pub(crate) live_uri_slot_count: usize,
+    pub(crate) live_prefix_slot_count: usize,
+    pub(crate) uri_metadata_capacity_bytes: usize,
+    pub(crate) prefix_metadata_capacity_bytes: usize,
+    pub(crate) uri_payload_alloc: PayloadAllocWork,
+    pub(crate) prefix_payload_alloc: PayloadAllocWork,
+}
+
+/// Actual hash, equality, classification, copy, and resolution work observed in [`XmlReader`]
+/// during tests.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttrNamespaceWork {
+    pub(crate) uri_hash_writes: usize,
     pub(crate) uri_hash_bytes: usize,
     pub(crate) long_uri_hash_bytes: usize,
     pub(crate) long_uri_hash_calls: usize,
+    pub(crate) uri_eq_calls: usize,
     pub(crate) uri_eq_bytes: usize,
+    pub(crate) long_uri_eq_bytes: usize,
+    pub(crate) uri_bucket_hash_ops: usize,
+    pub(crate) uri_bucket_fixed_hash_bytes: usize,
+    pub(crate) uri_bucket_byte_hash_bytes: usize,
+    pub(crate) prefix_hash_writes: usize,
     pub(crate) prefix_hash_bytes: usize,
     pub(crate) long_prefix_hash_bytes: usize,
     pub(crate) long_prefix_hash_calls: usize,
+    pub(crate) prefix_eq_calls: usize,
     pub(crate) prefix_eq_bytes: usize,
+    pub(crate) prefix_bucket_hash_ops: usize,
+    pub(crate) prefix_bucket_fixed_hash_bytes: usize,
+    pub(crate) prefix_bucket_byte_hash_bytes: usize,
+    pub(crate) uri_class_work: crate::mce::UriClassWork,
+    pub(crate) uri_payload_alloc: PayloadAllocWork,
+    pub(crate) prefix_payload_alloc: PayloadAllocWork,
     pub(crate) attr_resolve_calls: usize,
+    pub(crate) direct_attr_resolve_calls: usize,
+    pub(crate) control_attr_resolve_calls: usize,
+    pub(crate) skipped_attr_resolve_calls: usize,
+    pub(crate) consumer_attr_resolve_calls: usize,
     pub(crate) raw_resolver_accesses: usize,
 }
 
@@ -488,11 +764,18 @@ impl SlotBucket {
         }
     }
 
+    fn heap_capacity_bytes(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(indices) => indices.capacity().saturating_mul(std::mem::size_of::<usize>()),
+        }
+    }
+
     fn push(&mut self, slot_idx: usize) {
         observation_contract! {
             rules: "-";
             collections: "type.Vec*1";
-            scope: "collision bucket in scoped binding-time canonical URI/prefix table bounded by element depth and per-element declaration cap";
+            scope: "collision bucket in scoped binding-time canonical URI/prefix table bounded by element depth and per-element declaration cap (up to 131,072 live bindings at default depth 512 and 256 declarations/element)";
             loss: "reader failure, namespace binding error, or declaration/depth limit";
             fallback: "chain colliding slot indices and verify full byte equality on lookup";
             package_loss: "independent";
@@ -531,9 +814,8 @@ impl SlotBucket {
 struct UriSlot {
     uri: Box<[u8]>,
     hash: u64,
-    id: u64,
+    handle: UriHandle,
     refcount: usize,
-    uri_tag: u8,
 }
 
 #[cfg(test)]
@@ -553,63 +835,102 @@ struct ScopedPrefixPush {
 /// Binding-time canonical URI interner and scoped default/prefix table for namespace
 /// declarations.
 ///
-/// Each normalized URI value and declared prefix is hashed once with a keyed 64-bit hash at
-/// binding time, and the precomputed hash is cached in its slot. The bucket maps key solely
-/// on fixed-size `u64` hashes, so map growth, rebuild-after-deletion, and scope-pop eviction
-/// never re-hash or read stored URI or prefix bytes; stored bytes are compared only on
-/// candidate bucket matches (aliases and genuine hash collisions). Element and attribute
-/// resolution returns a canonical `u64` URI ID (and slot handle for cached classification)
-/// in O(1) without scanning, hashing, or comparing URI bytes.
+/// Reserved URIs (`xml` -> 0, `xmlns` -> 1) are served from permanent static descriptors with
+/// no dynamic slot or reference count. Every remaining nonempty operative normalized URI value
+/// and declared prefix is hashed once with a keyed 64-bit hash at binding time, and fresh
+/// dynamic URIs are classified once at creation against the fixed MCE policy tables. The bucket
+/// maps key solely on fixed-size `u64` hashes, so map growth, rebuild-after-deletion, and
+/// scope-pop eviction never re-hash or read stored URI or prefix bytes; stored bytes are
+/// compared only on length-matched candidate bucket hits (aliases and genuine hash collisions).
+/// Prefix and URI collision chains are bounded by live bindings (`depth * max_declarations_per_element`,
+/// up to 131,072 entries at default depth 512 and 256 declarations/element). Element, attribute,
+/// and prefix resolution returns a copyable [`UriHandle`] carrying the canonical `u64` ID and
+/// immutable policy bits without touching stored URI bytes.
 #[cfg(test)]
 struct AttributeNamespaceTable {
     prefix_hasher: TableBuildHasher,
+    prefix_bucket_hasher: TableBuildHasher,
     prefix_buckets: HashMap<u64, SlotBucket, TableBuildHasher>,
     prefix_slots: Vec<Option<PrefixSlot>>,
     free_prefix_slots: Vec<usize>,
     uri_hasher: TableBuildHasher,
+    uri_bucket_hasher: TableBuildHasher,
     uri_buckets: HashMap<u64, SlotBucket, TableBuildHasher>,
     uri_slots: Vec<Option<UriSlot>>,
     free_uri_slots: Vec<usize>,
     default_bindings: Vec<(u16, PrefixBindingState, Option<usize>)>,
     scope_pushes: Vec<ScopedPrefixPush>,
     next_uri_id: u64,
-    attr_resolve_calls: AtomicUsize,
+    uri_class_counters: crate::mce::UriClassCounters,
+    uri_payload_alloc: PayloadAllocWork,
+    prefix_payload_alloc: PayloadAllocWork,
+    direct_attr_resolve_calls: AtomicUsize,
+    control_attr_resolve_calls: AtomicUsize,
+    skipped_attr_resolve_calls: AtomicUsize,
+    consumer_attr_resolve_calls: AtomicUsize,
 }
 
 #[cfg(test)]
 impl AttributeNamespaceTable {
     fn new() -> Self {
-        let (prefix_hasher, uri_hasher) = (CountingBuildHasher::new(), CountingBuildHasher::new());
-        Self::with_hashers(prefix_hasher, uri_hasher)
+        Self::with_hashers(CountingBuildHasher::new(), CountingBuildHasher::new(), CountingBuildHasher::new(), CountingBuildHasher::new())
     }
 
     fn with_forced_hash_collisions() -> Self {
-        Self::with_hashers(CountingBuildHasher::with_forced_hash(0x5eed_cafe_1234_5678), CountingBuildHasher::with_forced_hash(0x5eed_cafe_1234_5678))
+        let fixed = 0x5eed_cafe_1234_5678;
+        Self::with_hashers(
+            CountingBuildHasher::with_forced_hash(fixed),
+            CountingBuildHasher::with_forced_hash(fixed),
+            CountingBuildHasher::with_forced_hash(fixed),
+            CountingBuildHasher::with_forced_hash(fixed),
+        )
     }
 
-    fn with_hashers(prefix_hasher: TableBuildHasher, uri_hasher: TableBuildHasher) -> Self {
+    fn with_deterministic_hashes() -> Self {
+        Self::with_hashers(
+            CountingBuildHasher::with_deterministic_hash(),
+            CountingBuildHasher::with_deterministic_hash(),
+            CountingBuildHasher::with_deterministic_hash(),
+            CountingBuildHasher::with_deterministic_hash(),
+        )
+    }
+
+    fn with_hashers(
+        prefix_hasher: TableBuildHasher,
+        prefix_bucket_hasher: TableBuildHasher,
+        uri_hasher: TableBuildHasher,
+        uri_bucket_hasher: TableBuildHasher,
+    ) -> Self {
         observation_contract! {
             rules: "-";
             collections: "type.HashMap*2,type.Vec*6";
-            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap (prefix/URI chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            loss: "reader failure, namespace binding error, URI ID exhaustion, or declaration/depth limit";
             fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
             package_loss: "independent";
         }
 
         Self {
-            prefix_buckets: HashMap::with_hasher(prefix_hasher.clone()),
+            prefix_buckets: HashMap::with_hasher(prefix_bucket_hasher.clone()),
             prefix_hasher,
+            prefix_bucket_hasher,
             prefix_slots: Vec::new(),
             free_prefix_slots: Vec::new(),
-            uri_buckets: HashMap::with_hasher(uri_hasher.clone()),
+            uri_buckets: HashMap::with_hasher(uri_bucket_hasher.clone()),
             uri_hasher,
+            uri_bucket_hasher,
             uri_slots: Vec::new(),
             free_uri_slots: Vec::new(),
             default_bindings: Vec::new(),
             scope_pushes: Vec::new(),
             next_uri_id: FIRST_DYNAMIC_URI_ID,
-            attr_resolve_calls: AtomicUsize::new(0),
+            uri_class_counters: crate::mce::UriClassCounters::new(),
+            uri_payload_alloc: PayloadAllocWork::new(),
+            prefix_payload_alloc: PayloadAllocWork::new(),
+            direct_attr_resolve_calls: AtomicUsize::new(0),
+            control_attr_resolve_calls: AtomicUsize::new(0),
+            skipped_attr_resolve_calls: AtomicUsize::new(0),
+            consumer_attr_resolve_calls: AtomicUsize::new(0),
         }
     }
 
@@ -618,8 +939,7 @@ impl AttributeNamespaceTable {
     }
 
     fn uri_eq(&self, a: &[u8], b: &[u8]) -> bool {
-        self.uri_hasher.counters.record_eq(a, b);
-        a == b
+        self.uri_hasher.eq_bytes(a, b)
     }
 
     fn hash_prefix(&self, prefix: &[u8]) -> u64 {
@@ -627,60 +947,98 @@ impl AttributeNamespaceTable {
     }
 
     fn prefix_eq(&self, a: &[u8], b: &[u8]) -> bool {
-        self.prefix_hasher.counters.record_eq(a, b);
-        a == b
+        self.prefix_hasher.eq_bytes(a, b)
     }
 
-    fn intern_uri(&mut self, value: &[u8]) -> (usize, u64) {
+    /// Sole URI-table search primitive: checks permanent reserved descriptors first by exact
+    /// normalized bytes, then probes the keyed dynamic bucket checking length before equality.
+    fn probe_uri(&self, value: &[u8]) -> UriProbe {
         observation_contract! {
             rules: "-";
-            collections: "field.free_uri_slots*1,field.uri_buckets*2,field.uri_slots*5";
-            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
+            collections: "field.uri_buckets*1,field.uri_slots*1";
+            scope: "one exact normalized URI probe against reserved descriptors and live dynamic URI slots (chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            loss: "URI not currently bound in active scope";
+            fallback: "return Miss with computed keyed hash so binding acquisition allocates a slot or read-only literal probe falls back to static policy";
             package_loss: "independent";
         }
 
+        for desc in RESERVED_URIS {
+            if self.uri_eq(desc.uri, value) {
+                return UriProbe::Reserved(desc.handle);
+            }
+        }
         let hash = self.hash_uri(value);
-        let existing_slot = self.uri_buckets.get(&hash).and_then(|bucket| {
-            bucket
-                .as_slice()
-                .iter()
-                .copied()
-                .find(|&slot_idx| self.uri_slots.get(slot_idx).and_then(Option::as_ref).is_some_and(|slot| self.uri_eq(&slot.uri, value)))
-        });
-        if let Some(slot_idx) = existing_slot
-            && let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut)
-        {
-            slot.refcount += 1;
-            return (slot_idx, slot.id);
-        }
-        let id = self.next_uri_id;
-        self.next_uri_id += 1;
-        let slot_idx = match self.free_uri_slots.pop() {
-            Some(idx) => idx,
-            None => {
-                self.uri_slots.push(None);
-                self.uri_slots.len() - 1
-            }
-        };
-        self.uri_slots[slot_idx] = Some(UriSlot { uri: Box::from(value), hash, id, refcount: 1, uri_tag: 0 });
-        match self.uri_buckets.entry(hash) {
-            Entry::Occupied(mut occ) => occ.get_mut().push(slot_idx),
-            Entry::Vacant(vac) => {
-                vac.insert(SlotBucket::One(slot_idx));
+        if let Some(bucket) = self.uri_buckets.get(&hash) {
+            for &slot_idx in bucket.as_slice() {
+                if let Some(slot) = self.uri_slots.get(slot_idx).and_then(Option::as_ref)
+                    && self.uri_eq(&slot.uri, value)
+                {
+                    return UriProbe::DynamicHit(slot_idx, slot.handle);
+                }
             }
         }
-        (slot_idx, id)
+        UriProbe::Miss(hash)
+    }
+
+    fn probe_uri_readonly(&self, value: &[u8]) -> Option<UriHandle> {
+        match self.probe_uri(value) {
+            UriProbe::Reserved(handle) | UriProbe::DynamicHit(_, handle) => Some(handle),
+            UriProbe::Miss(_) => None,
+        }
+    }
+
+    fn acquire_uri(&mut self, value: &[u8]) -> quick_xml::Result<(UriHandle, Option<usize>)> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.free_uri_slots*1,field.uri_buckets*1,field.uri_slots*4";
+            scope: "binding-time canonical URI acquisition bounded by live declarations (chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            loss: "reader failure, namespace binding error, URI ID exhaustion, or declaration/depth limit";
+            fallback: "return permanent reserved handle with no slot on reserved hit, increment refcount on live dynamic hit, or error before insertion on u64 ID exhaustion";
+            package_loss: "independent";
+        }
+
+        match self.probe_uri(value) {
+            UriProbe::Reserved(handle) => Ok((handle, None)),
+            UriProbe::DynamicHit(slot_idx, handle) => {
+                if let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut) {
+                    slot.refcount += 1;
+                }
+                Ok((handle, Some(slot_idx)))
+            }
+            UriProbe::Miss(hash) => {
+                let id = self.next_uri_id;
+                let next_id = id.checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace URI ID overflow"))?;
+                let class = crate::mce::classify_uri_bytes(value, &self.uri_class_counters);
+                self.next_uri_id = next_id;
+                let handle = UriHandle { id, class };
+                let slot_idx = match self.free_uri_slots.pop() {
+                    Some(idx) => idx,
+                    None => {
+                        self.uri_slots.push(None);
+                        self.uri_slots.len() - 1
+                    }
+                };
+                let boxed: Box<[u8]> = Box::from(value);
+                self.uri_payload_alloc.record_alloc(boxed.len());
+                self.uri_slots[slot_idx] = Some(UriSlot { uri: boxed, hash, handle, refcount: 1 });
+                match self.uri_buckets.entry(hash) {
+                    Entry::Occupied(mut occ) => occ.get_mut().push(slot_idx),
+                    Entry::Vacant(vac) => {
+                        vac.insert(SlotBucket::One(slot_idx));
+                    }
+                }
+                Ok((handle, Some(slot_idx)))
+            }
+        }
     }
 
     fn release_uri_slot(&mut self, slot_idx: usize) {
         observation_contract! {
             rules: "-";
             collections: "field.free_uri_slots*1,field.uri_buckets*1,field.uri_slots*2";
-            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
+            scope: "scoped binding-time canonical URI release bounded by live declarations";
             loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
+            fallback: "decrement refcount and free slot by cached hash on zero without reading stored bytes";
             package_loss: "independent";
         }
 
@@ -689,6 +1047,7 @@ impl AttributeNamespaceTable {
             if slot.refcount == 0
                 && let Some(removed) = self.uri_slots[slot_idx].take()
             {
+                self.uri_payload_alloc.record_drop(removed.uri.len());
                 if let Entry::Occupied(mut occ) = self.uri_buckets.entry(removed.hash)
                     && occ.get_mut().remove(slot_idx)
                 {
@@ -699,12 +1058,12 @@ impl AttributeNamespaceTable {
         }
     }
 
-    fn bind_default(&mut self, level: u16, value: &[u8], obscured: bool) {
+    fn bind_default(&mut self, level: u16, value: &[u8], obscured: bool) -> quick_xml::Result<()> {
         observation_contract! {
             rules: "-";
             collections: "field.default_bindings*1";
-            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            scope: "scoped default namespace binding bounded by element depth and per-element declaration cap";
+            loss: "reader failure, namespace binding error, URI ID exhaustion, or declaration/depth limit";
             fallback: "return read error or mark failed default namespace as obscured until its scope pops";
             package_loss: "independent";
         }
@@ -714,24 +1073,25 @@ impl AttributeNamespaceTable {
         } else if value.is_empty() {
             (PrefixBindingState::Unbound, None)
         } else {
-            let (slot_idx, id) = self.intern_uri(value);
-            (PrefixBindingState::Bound(id, slot_idx), Some(slot_idx))
+            let (handle, slot_idx) = self.acquire_uri(value)?;
+            (PrefixBindingState::Bound(handle), slot_idx)
         };
         self.default_bindings.push((level, state, uri_slot));
+        Ok(())
     }
 
-    fn bind_named(&mut self, level: u16, prefix: &[u8], value: &[u8], obscured: bool) {
+    fn bind_named(&mut self, level: u16, prefix: &[u8], value: &[u8], obscured: bool) -> quick_xml::Result<()> {
         observation_contract! {
             rules: "-";
             collections: "field.bindings*1,field.free_prefix_slots*1,field.prefix_buckets*2,field.prefix_slots*5,field.scope_pushes*1,type.Vec*1";
-            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            scope: "scoped named prefix binding bounded by element depth and per-element declaration cap (prefix chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
+            loss: "reader failure, namespace binding error, URI ID exhaustion, or declaration/depth limit";
             fallback: "return read error or mark failed named prefix as obscured until its scope pops";
             package_loss: "independent";
         }
 
-        if prefix == b"xml" || prefix == b"xmlns" {
-            return;
+        if prefix == RESERVED_XML.prefix || prefix == RESERVED_XMLNS.prefix {
+            return Ok(());
         }
         let (state, uri_slot) = if obscured {
             (PrefixBindingState::Obscured, None)
@@ -741,8 +1101,8 @@ impl AttributeNamespaceTable {
             // shadowing any outer failed-normalization (`Obscured`) binding until this scope pops.
             (PrefixBindingState::Unbound, None)
         } else {
-            let (slot_idx, id) = self.intern_uri(value);
-            (PrefixBindingState::Bound(id, slot_idx), Some(slot_idx))
+            let (handle, slot_idx) = self.acquire_uri(value)?;
+            (PrefixBindingState::Bound(handle), slot_idx)
         };
         let prefix_hash = self.hash_prefix(prefix);
         let existing_prefix_slot =
@@ -764,7 +1124,9 @@ impl AttributeNamespaceTable {
                     self.prefix_slots.len() - 1
                 }
             };
-            self.prefix_slots[slot_idx] = Some(PrefixSlot { prefix: Box::from(prefix), hash: prefix_hash, bindings: Vec::from([(level, state)]) });
+            let boxed_prefix: Box<[u8]> = Box::from(prefix);
+            self.prefix_payload_alloc.record_alloc(boxed_prefix.len());
+            self.prefix_slots[slot_idx] = Some(PrefixSlot { prefix: boxed_prefix, hash: prefix_hash, bindings: Vec::from([(level, state)]) });
             match self.prefix_buckets.entry(prefix_hash) {
                 Entry::Occupied(mut occ) => occ.get_mut().push(slot_idx),
                 Entry::Vacant(vac) => {
@@ -774,15 +1136,16 @@ impl AttributeNamespaceTable {
             slot_idx
         };
         self.scope_pushes.push(ScopedPrefixPush { level, prefix_slot, uri_slot });
+        Ok(())
     }
 
     fn truncate_to_level(&mut self, level: u16) {
         observation_contract! {
             rules: "-";
             collections: "field.bindings*2,field.default_bindings*2,field.free_prefix_slots*1,field.prefix_buckets*1,field.prefix_slots*2,field.scope_pushes*2";
-            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed namespace binding as obscured until its scope pops";
+            scope: "scoped binding-time canonical URI and prefix unwind bounded by live declarations";
+            loss: "none";
+            fallback: "pop pushes in reverse within each stack and release each recorded dynamic acquisition by cached hash and slot index";
             package_loss: "independent";
         }
 
@@ -795,6 +1158,7 @@ impl AttributeNamespaceTable {
                 if slot.bindings.is_empty()
                     && let Some(removed) = self.prefix_slots[push.prefix_slot].take()
                 {
+                    self.prefix_payload_alloc.record_drop(removed.prefix.len());
                     if let Entry::Occupied(mut occ) = self.prefix_buckets.entry(removed.hash)
                         && occ.get_mut().remove(push.prefix_slot)
                     {
@@ -821,7 +1185,7 @@ impl AttributeNamespaceTable {
         observation_contract! {
             rules: "-";
             collections: "field.bindings*1,field.prefix_buckets*1,field.prefix_slots*1";
-            scope: "one prefix lookup against the active canonical URI and failed-normalization bindings";
+            scope: "one prefix lookup against the active canonical URI and failed-normalization bindings (chains capped by live bindings, up to 131,072 entries at default depth 512 and 256 declarations/element)";
             loss: "a namespace declaration that failed normalization";
             fallback: "report the prefix's namespace as Obscured rather than Undeclared";
             package_loss: "independent";
@@ -836,23 +1200,39 @@ impl AttributeNamespaceTable {
         })
     }
 
-    fn resolve_attribute<'n>(&self, name: QName<'n>) -> (AttributeNamespace, LocalName<'n>) {
-        self.attr_resolve_calls.fetch_add(1, Ordering::Relaxed);
+    fn resolve_qname_prefix(&self, prefix_bytes: &[u8]) -> PrefixBindingState {
+        if prefix_bytes == RESERVED_XML.prefix {
+            return PrefixBindingState::Bound(RESERVED_XML.handle);
+        }
+        if prefix_bytes == RESERVED_XMLNS.prefix {
+            return PrefixBindingState::Bound(RESERVED_XMLNS.handle);
+        }
+        self.lookup_prefix_state(prefix_bytes).unwrap_or(PrefixBindingState::Unbound)
+    }
+
+    fn resolve_attribute_at<'n>(&self, name: QName<'n>, site: AttrResolveSite) -> (AttributeNamespace, LocalName<'n>) {
+        match site {
+            AttrResolveSite::Direct => {
+                self.direct_attr_resolve_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            AttrResolveSite::ControlScan => {
+                self.control_attr_resolve_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            AttrResolveSite::SkippedCheck => {
+                self.skipped_attr_resolve_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            AttrResolveSite::ConsumerQuery => {
+                self.consumer_attr_resolve_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let (local, prefix) = name.decompose();
         let Some(prefix) = prefix else {
             return (AttributeNamespace::Unbound, local);
         };
-        let prefix_bytes = prefix.into_inner();
-        if prefix_bytes == b"xml" {
-            return (AttributeNamespace::Bound(URI_ID_XML), local);
-        }
-        if prefix_bytes == b"xmlns" {
-            return (AttributeNamespace::Bound(URI_ID_XMLNS), local);
-        }
-        let ns = match self.lookup_prefix_state(prefix_bytes) {
-            Some(PrefixBindingState::Bound(id, _)) => AttributeNamespace::Bound(id),
-            Some(PrefixBindingState::Obscured) => AttributeNamespace::Obscured,
-            Some(PrefixBindingState::Unbound) | None => AttributeNamespace::Undeclared,
+        let ns = match self.resolve_qname_prefix(prefix.into_inner()) {
+            PrefixBindingState::Bound(handle) => AttributeNamespace::Bound(handle),
+            PrefixBindingState::Obscured => AttributeNamespace::Obscured,
+            PrefixBindingState::Unbound => AttributeNamespace::Undeclared,
         };
         (ns, local)
     }
@@ -870,124 +1250,103 @@ impl AttributeNamespaceTable {
         let (local, prefix) = name.decompose();
         let Some(prefix) = prefix else {
             let ns = match self.default_bindings.last().copied() {
-                Some((_, PrefixBindingState::Bound(id, slot), _)) => ResolvedUri::Bound(UriHandle { id, slot: Some(slot) }),
+                Some((_, PrefixBindingState::Bound(handle), _)) => ResolvedUri::Bound(handle),
                 Some((_, PrefixBindingState::Obscured, _)) => ResolvedUri::Obscured,
                 Some((_, PrefixBindingState::Unbound, _)) | None => ResolvedUri::Unbound,
             };
             return (ns, local);
         };
-        let prefix_bytes = prefix.into_inner();
-        if prefix_bytes == b"xml" {
-            return (ResolvedUri::Bound(UriHandle { id: URI_ID_XML, slot: None }), local);
-        }
-        if prefix_bytes == b"xmlns" {
-            return (ResolvedUri::Bound(UriHandle { id: URI_ID_XMLNS, slot: None }), local);
-        }
-        let ns = match self.lookup_prefix_state(prefix_bytes) {
-            Some(PrefixBindingState::Bound(id, slot)) => ResolvedUri::Bound(UriHandle { id, slot: Some(slot) }),
-            Some(PrefixBindingState::Obscured) => ResolvedUri::Obscured,
-            Some(PrefixBindingState::Unbound) | None => ResolvedUri::Undeclared,
+        let ns = match self.resolve_qname_prefix(prefix.into_inner()) {
+            PrefixBindingState::Bound(handle) => ResolvedUri::Bound(handle),
+            PrefixBindingState::Obscured => ResolvedUri::Obscured,
+            PrefixBindingState::Unbound => ResolvedUri::Undeclared,
         };
         (ns, local)
     }
 
     fn resolve_prefix_id(&self, prefix_bytes: &[u8]) -> Option<UriHandle> {
-        if prefix_bytes == b"xml" {
-            return Some(UriHandle { id: URI_ID_XML, slot: None });
-        }
-        if prefix_bytes == b"xmlns" {
+        if prefix_bytes == RESERVED_XMLNS.prefix {
             return None;
         }
-        match self.lookup_prefix_state(prefix_bytes) {
-            Some(PrefixBindingState::Bound(id, slot)) => Some(UriHandle { id, slot: Some(slot) }),
-            Some(PrefixBindingState::Obscured | PrefixBindingState::Unbound) | None => None,
+        match self.resolve_qname_prefix(prefix_bytes) {
+            PrefixBindingState::Bound(handle) => Some(handle),
+            PrefixBindingState::Obscured | PrefixBindingState::Unbound => None,
         }
     }
 
-    fn lookup_uri_id(&self, value: &[u8]) -> Option<u64> {
+    fn retention(&self) -> TableRetention {
         observation_contract! {
             rules: "-";
-            collections: "field.uri_buckets*1,field.uri_slots*1";
-            scope: "one URI lookup against currently active interned namespace URIs";
-            loss: "URI not currently bound in active scope";
-            fallback: "return None so caller falls back to static classification and unresolved scope";
-            package_loss: "independent";
-        }
-
-        if value == NS_XML {
-            return Some(URI_ID_XML);
-        }
-        if value == NS_XMLNS {
-            return Some(URI_ID_XMLNS);
-        }
-        let hash = self.hash_uri(value);
-        self.uri_buckets.get(&hash).and_then(|bucket| {
-            bucket
-                .as_slice()
-                .iter()
-                .copied()
-                .find_map(|slot_idx| self.uri_slots.get(slot_idx)?.as_ref().filter(|slot| self.uri_eq(&slot.uri, value)).map(|slot| slot.id))
-        })
-    }
-
-    fn uri_tag(&self, slot_idx: usize, id: u64) -> u8 {
-        observation_contract! {
-            rules: "-";
-            collections: "field.uri_slots*1";
-            scope: "one active interned URI slot looked up by binding-time slot index and canonical ID";
-            loss: "slot cleared or ID mismatch";
-            fallback: "return 0 (unclassified) so caller classifies from stored URI bytes";
-            package_loss: "independent";
-        }
-
-        self.uri_slots.get(slot_idx).and_then(Option::as_ref).filter(|slot| slot.id == id).map_or(0, |slot| slot.uri_tag)
-    }
-
-    fn uri_bytes(&self, slot_idx: usize, id: u64) -> Option<&[u8]> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.uri_slots*1";
-            scope: "one active interned URI slot looked up by binding-time slot index and canonical ID";
-            loss: "slot cleared or ID mismatch";
-            fallback: "return None so caller treats the handle as a built-in namespace";
-            package_loss: "independent";
-        }
-
-        self.uri_slots.get(slot_idx).and_then(Option::as_ref).filter(|slot| slot.id == id).map(|slot| slot.uri.as_ref())
-    }
-
-    fn set_uri_tag(&mut self, slot_idx: usize, id: u64, tag: u8) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.uri_slots*1";
-            scope: "one active interned URI slot updated with cached classification bitflags";
-            loss: "slot cleared or ID mismatch";
-            fallback: "no-op when the slot is no longer active";
-            package_loss: "independent";
-        }
-
-        if let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut)
-            && slot.id == id
-        {
-            slot.uri_tag = tag;
-        }
-    }
-
-    fn retained_uri_bytes(&self) -> usize {
-        observation_contract! {
-            rules: "-";
-            collections: "field.uri_slots*1";
-            scope: "total URI bytes retained across currently active interned namespace slots";
+            collections: "field.bindings*1,field.default_bindings*1,field.free_prefix_slots*1,field.free_uri_slots*1,field.prefix_buckets*2,field.prefix_slots*2,field.scope_pushes*1,field.uri_buckets*2,field.uri_slots*2";
+            scope: "exhaustive test retention accounting across every owning field of AttributeNamespaceTable";
             loss: "none";
-            fallback: "report exact sum of active interned URI slot lengths";
+            fallback: "report exact live payload lengths and container capacities separately";
             package_loss: "independent";
         }
 
-        let mut total = 0usize;
-        for slot in self.uri_slots.iter().flatten() {
-            total += slot.uri.len();
+        let mut live_uri_payload_bytes = 0usize;
+        let mut live_uri_slot_count = 0usize;
+        for entry in &self.uri_slots {
+            let (bytes, count) = match entry {
+                Some(slot) => (slot.uri.len(), 1),
+                None => (0, 0),
+            };
+            live_uri_payload_bytes += bytes;
+            live_uri_slot_count += count;
         }
-        total
+        let mut uri_bucket_chain_cap = 0usize;
+        for bucket in self.uri_buckets.values() {
+            uri_bucket_chain_cap += bucket.heap_capacity_bytes();
+        }
+        let uri_metadata_capacity_bytes = self
+            .uri_slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<UriSlot>>())
+            .saturating_add(self.free_uri_slots.capacity().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(hash_table_capacity_bytes::<(u64, SlotBucket)>(self.uri_buckets.capacity()))
+            .saturating_add(uri_bucket_chain_cap);
+
+        let mut live_prefix_payload_bytes = 0usize;
+        let mut live_prefix_slot_count = 0usize;
+        let mut prefix_bindings_cap = 0usize;
+        for entry in &self.prefix_slots {
+            let (bytes, count, cap) = match entry {
+                Some(slot) => (slot.prefix.len(), 1, slot.bindings.capacity().saturating_mul(std::mem::size_of::<(u16, PrefixBindingState)>())),
+                None => (0, 0, 0),
+            };
+            live_prefix_payload_bytes += bytes;
+            live_prefix_slot_count += count;
+            prefix_bindings_cap += cap;
+        }
+        let mut prefix_bucket_chain_cap = 0usize;
+        for bucket in self.prefix_buckets.values() {
+            prefix_bucket_chain_cap += bucket.heap_capacity_bytes();
+        }
+        let prefix_metadata_capacity_bytes = self
+            .prefix_slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<PrefixSlot>>())
+            .saturating_add(prefix_bindings_cap)
+            .saturating_add(self.free_prefix_slots.capacity().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(hash_table_capacity_bytes::<(u64, SlotBucket)>(self.prefix_buckets.capacity()))
+            .saturating_add(prefix_bucket_chain_cap)
+            .saturating_add(self.default_bindings.capacity().saturating_mul(std::mem::size_of::<(u16, PrefixBindingState, Option<usize>)>()))
+            .saturating_add(self.scope_pushes.capacity().saturating_mul(std::mem::size_of::<ScopedPrefixPush>()));
+
+        TableRetention {
+            live_uri_payload_bytes,
+            live_prefix_payload_bytes,
+            live_uri_slot_count,
+            live_prefix_slot_count,
+            uri_metadata_capacity_bytes,
+            prefix_metadata_capacity_bytes,
+            uri_payload_alloc: self.uri_payload_alloc,
+            prefix_payload_alloc: self.prefix_payload_alloc,
+        }
+    }
+
+    fn set_next_uri_id_for_test(&mut self, next: u64) {
+        self.next_uri_id = next;
     }
 }
 
@@ -1003,8 +1362,8 @@ fn push_namespace_bindings(
         rules: "-";
         collections: "type.HashSet*1,type.Vec*2";
         scope: "namespace declarations on one element, capped by max_declarations_per_element";
-        loss: "declaration cap exceeded, attribute syntax error, duplicate or unnormalizable namespace binding, reserved-prefix/URI error, or nesting overflow";
-        fallback: "stop scanning on attribute syntax error (callers check syntax separately for diagnostics), poison duplicate or unnormalizable parsed bindings as unknown/obscured, and return cap, reserved-namespace, or nesting errors";
+        loss: "declaration cap exceeded, attribute syntax error, duplicate or unnormalizable namespace binding, reserved-prefix/URI error, URI ID exhaustion, or nesting overflow";
+        fallback: "stop scanning on attribute syntax error (callers check syntax separately for diagnostics), poison duplicate or unnormalizable parsed bindings as unknown/obscured, and return cap, reserved-namespace, URI ID exhaustion, or nesting errors";
         package_loss: "independent";
     }
     let level = resolver.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
@@ -1029,7 +1388,7 @@ fn push_namespace_bindings(
         // (an entity or character reference that does not expand, bad encoding) is not a
         // namespace: its spelling is never bound, so a prefix becomes unknown in the resolver
         // (so consumers can neither match nor refute a URI with it), while `attr_namespaces`
-        // preserves the failed-normalization cause and canonical URI IDs across inherited
+        // preserves the failed-normalization cause and canonical URI handles across inherited
         // scopes until popped or shadowed.
         let duplicate = !seen.insert(attr.key.into_inner());
         let attr_val = (!duplicate).then(|| attr_value(&attr)).flatten();
@@ -1050,14 +1409,14 @@ fn push_namespace_bindings(
             if value == NS_XMLNS {
                 return Err(NamespaceError::InvalidPrefixForXmlns(Vec::new()).into());
             }
-            attr_namespaces.bind_named(level, b"", value, operative.is_none());
+            attr_namespaces.bind_named(level, b"", value, operative.is_none())?;
             continue;
         }
         resolver.add(prefix, Namespace(value))?;
         #[cfg(test)]
         match prefix {
-            PrefixDeclaration::Default => attr_namespaces.bind_default(level, value, operative.is_none()),
-            PrefixDeclaration::Named(name) => attr_namespaces.bind_named(level, name, value, operative.is_none()),
+            PrefixDeclaration::Default => attr_namespaces.bind_default(level, value, operative.is_none())?,
+            PrefixDeclaration::Named(name) => attr_namespaces.bind_named(level, name, value, operative.is_none())?,
         }
     }
     Ok(())
@@ -1113,6 +1472,19 @@ impl<'a> XmlReader<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_deterministic_hashes(text: &'a str) -> Self {
+        Self {
+            reader: Reader::from_reader(text.as_bytes()),
+            resolver: NamespaceResolver::default(),
+            attr_namespaces: AttributeNamespaceTable::with_deterministic_hashes(),
+            pending_pop: false,
+            synchronized: true,
+            isolate_empty_prefix: false,
+            raw_resolver_accesses: AtomicUsize::new(0),
+        }
+    }
+
     pub(crate) fn resolver(&self) -> &NamespaceResolver {
         #[cfg(test)]
         self.raw_resolver_accesses.fetch_add(1, Ordering::Relaxed);
@@ -1135,32 +1507,74 @@ impl<'a> XmlReader<'a> {
 
     #[cfg(test)]
     pub(crate) fn attr_namespace_work(&self) -> AttrNamespaceWork {
+        let uri = self.attr_namespaces.uri_hasher.snapshot();
+        let uri_bucket = self.attr_namespaces.uri_bucket_hasher.snapshot();
+        let prefix = self.attr_namespaces.prefix_hasher.snapshot();
+        let prefix_bucket = self.attr_namespaces.prefix_bucket_hasher.snapshot();
+        let direct = self.attr_namespaces.direct_attr_resolve_calls.load(Ordering::Relaxed);
+        let control = self.attr_namespaces.control_attr_resolve_calls.load(Ordering::Relaxed);
+        let skipped = self.attr_namespaces.skipped_attr_resolve_calls.load(Ordering::Relaxed);
+        let consumer = self.attr_namespaces.consumer_attr_resolve_calls.load(Ordering::Relaxed);
         AttrNamespaceWork {
-            uri_hash_bytes: self.attr_namespaces.uri_hasher.counters.hash_bytes.load(Ordering::Relaxed),
-            long_uri_hash_bytes: self.attr_namespaces.uri_hasher.counters.long_key_hash_bytes.load(Ordering::Relaxed),
-            long_uri_hash_calls: self.attr_namespaces.uri_hasher.counters.long_key_hash_calls.load(Ordering::Relaxed),
-            uri_eq_bytes: self.attr_namespaces.uri_hasher.counters.eq_bytes.load(Ordering::Relaxed),
-            prefix_hash_bytes: self.attr_namespaces.prefix_hasher.counters.hash_bytes.load(Ordering::Relaxed),
-            long_prefix_hash_bytes: self.attr_namespaces.prefix_hasher.counters.long_key_hash_bytes.load(Ordering::Relaxed),
-            long_prefix_hash_calls: self.attr_namespaces.prefix_hasher.counters.long_key_hash_calls.load(Ordering::Relaxed),
-            prefix_eq_bytes: self.attr_namespaces.prefix_hasher.counters.eq_bytes.load(Ordering::Relaxed),
-            attr_resolve_calls: self.attr_namespaces.attr_resolve_calls.load(Ordering::Relaxed),
+            uri_hash_writes: uri.byte_hash_writes,
+            uri_hash_bytes: uri.byte_hash_bytes,
+            long_uri_hash_bytes: uri.long_key_hash_bytes,
+            long_uri_hash_calls: uri.long_key_hash_calls,
+            uri_eq_calls: uri.eq_calls,
+            uri_eq_bytes: uri.eq_bytes,
+            long_uri_eq_bytes: uri.long_eq_bytes,
+            uri_bucket_hash_ops: uri_bucket.finish_calls,
+            uri_bucket_fixed_hash_bytes: uri_bucket.fixed_key_hash_bytes,
+            uri_bucket_byte_hash_bytes: uri_bucket.byte_hash_bytes,
+            prefix_hash_writes: prefix.byte_hash_writes,
+            prefix_hash_bytes: prefix.byte_hash_bytes,
+            long_prefix_hash_bytes: prefix.long_key_hash_bytes,
+            long_prefix_hash_calls: prefix.long_key_hash_calls,
+            prefix_eq_calls: prefix.eq_calls,
+            prefix_eq_bytes: prefix.eq_bytes,
+            prefix_bucket_hash_ops: prefix_bucket.finish_calls,
+            prefix_bucket_fixed_hash_bytes: prefix_bucket.fixed_key_hash_bytes,
+            prefix_bucket_byte_hash_bytes: prefix_bucket.byte_hash_bytes,
+            uri_class_work: self.attr_namespaces.uri_class_counters.snapshot(),
+            uri_payload_alloc: self.attr_namespaces.uri_payload_alloc,
+            prefix_payload_alloc: self.attr_namespaces.prefix_payload_alloc,
+            attr_resolve_calls: direct + control + skipped + consumer,
+            direct_attr_resolve_calls: direct,
+            control_attr_resolve_calls: control,
+            skipped_attr_resolve_calls: skipped,
+            consumer_attr_resolve_calls: consumer,
             raw_resolver_accesses: self.raw_resolver_accesses.load(Ordering::Relaxed),
         }
     }
 
     #[cfg(test)]
+    pub(crate) fn uri_class_work(&self) -> crate::mce::UriClassWork {
+        self.attr_namespaces.uri_class_counters.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_retention(&self) -> TableRetention {
+        self.attr_namespaces.retention()
+    }
+
+    #[cfg(test)]
     pub(crate) fn retained_uri_bytes(&self) -> usize {
-        self.attr_namespaces.retained_uri_bytes()
+        self.attr_namespaces.retention().live_uri_payload_bytes
     }
 
     /// Resolve an attribute name against the active namespace scope, returning a binding-time
-    /// canonical URI ID for bound prefixes and distinguishing failed value normalization
+    /// canonical URI handle for bound prefixes and distinguishing failed value normalization
     /// ([`AttributeNamespace::Obscured`]) from undeclared or explicitly unbound prefixes
     /// ([`AttributeNamespace::Undeclared`]).
     #[cfg(test)]
     pub(crate) fn resolve_attribute<'n>(&self, name: QName<'n>) -> (AttributeNamespace, LocalName<'n>) {
-        self.attr_namespaces.resolve_attribute(name)
+        self.attr_namespaces.resolve_attribute_at(name, AttrResolveSite::Direct)
+    }
+
+    /// Resolve an attribute name attributing the canonical resolution call to `site`.
+    #[cfg(test)]
+    pub(crate) fn resolve_attribute_at<'n>(&self, name: QName<'n>, site: AttrResolveSite) -> (AttributeNamespace, LocalName<'n>) {
+        self.attr_namespaces.resolve_attribute_at(name, site)
     }
 
     /// Resolve an element name against the active namespace scope, returning a binding-time
@@ -1176,31 +1590,16 @@ impl<'a> XmlReader<'a> {
         self.attr_namespaces.resolve_prefix_id(prefix)
     }
 
-    /// Look up the canonical URI ID of an already active interned URI byte slice (or built-in
-    /// `xml` / `xmlns` URI).
+    /// Test-only read-only probe of an independently supplied normalized URI literal against
+    /// reserved descriptors and currently active dynamic slots. Never call on resolver output.
     #[cfg(test)]
-    pub(crate) fn lookup_uri_id(&self, uri: &[u8]) -> Option<u64> {
-        self.attr_namespaces.lookup_uri_id(uri)
+    pub(crate) fn probe_uri_literal(&self, literal_uri: &[u8]) -> Option<UriHandle> {
+        self.attr_namespaces.probe_uri_readonly(literal_uri)
     }
 
     #[cfg(test)]
-    pub(crate) fn uri_tag(&self, handle: UriHandle) -> u8 {
-        match handle.slot {
-            Some(slot_idx) => self.attr_namespaces.uri_tag(slot_idx, handle.id),
-            None => 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn uri_bytes(&self, handle: UriHandle) -> Option<&[u8]> {
-        handle.slot.and_then(|slot_idx| self.attr_namespaces.uri_bytes(slot_idx, handle.id))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_uri_tag(&mut self, handle: UriHandle, tag: u8) {
-        if let Some(slot_idx) = handle.slot {
-            self.attr_namespaces.set_uri_tag(slot_idx, handle.id, tag);
-        }
+    pub(crate) fn set_next_uri_id_for_test(&mut self, next: u64) {
+        self.attr_namespaces.set_next_uri_id_for_test(next);
     }
 
     /// Current nesting depth of the namespace resolver stack.
@@ -1610,6 +2009,145 @@ mod tests {
         assert_eq!(
             resolve_inner(dup_named),
             vec![("outer".to_string(), Some("urn:outer".to_string()), false), ("dup".to_string(), None, true), ("child".to_string(), None, true),]
+        );
+    }
+
+    #[test]
+    fn xml_reader_reserved_defaults_map_to_permanent_handles_with_no_dynamic_slot() {
+        // Both static descriptors must agree with the MCE policy classifier (all bits clear).
+        let counters = crate::mce::UriClassCounters::new();
+        assert!(crate::mce::classify_uri_bytes(NS_XML, &counters) == crate::mce::UriClass::EMPTY);
+        assert!(crate::mce::classify_uri_bytes(NS_XMLNS, &counters) == crate::mce::UriClass::EMPTY);
+
+        let xml = concat!(
+            r#"<r>"#,
+            r#"<x xmlns="http://www.w3.org/XML/1998/namespace"/>"#,
+            r#"<xcr xmlns="http://www.w3.org/XML/1998/&#110;amespace"/>"#,
+            r#"<xml:xp/>"#,
+            r#"<y xmlns="http://www.w3.org/2000/xmlns/"><cleared xmlns=""/><restored/></y>"#,
+            r#"<ycr xmlns="http://www.w3.org/2000/&#120;mlns/"/>"#,
+            r#"<xmlns:yp/>"#,
+            r#"</r>"#,
+        );
+        let mut reader = XmlReader::new(xml);
+        assert!(matches!(reader.read_event().expect("r"), Event::Start(_)));
+        assert_eq!(reader.table_retention().live_uri_slot_count, 0);
+
+        // Literal and char-ref XML defaults and prefixed xml:xp all resolve to permanent ID 0.
+        for label in ["x", "xcr", "xml:xp"] {
+            let ev = reader.read_event().expect(label);
+            let Event::Empty(e) = ev else { panic!("expected Empty({label})") };
+            let (res, _) = reader.resolve_element_id(e.name());
+            match res {
+                ResolvedUri::Bound(handle) => {
+                    assert_eq!(handle.id(), URI_ID_XML, "{label} must map to permanent XML ID 0");
+                    assert!(handle.class() == crate::mce::UriClass::EMPTY, "{label} must have clear class bits");
+                }
+                _ => panic!("{label} must resolve to Bound(0)"),
+            }
+            assert_eq!(reader.table_retention().live_uri_slot_count, 0, "{label} must not allocate a dynamic URI slot");
+            assert_eq!(reader.retained_uri_bytes(), 0, "{label} must not retain dynamic URI bytes");
+        }
+
+        // XMLNS default resolves to permanent ID 1, clears to Unbound, and restores to ID 1.
+        let Event::Start(y_elem) = reader.read_event().expect("y") else { panic!("expected Start(y)") };
+        match reader.resolve_element_id(y_elem.name()).0 {
+            ResolvedUri::Bound(h) => {
+                assert_eq!(h.id(), URI_ID_XMLNS);
+                assert!(h.class() == crate::mce::UriClass::EMPTY);
+            }
+            _ => panic!("y must resolve to Bound(1)"),
+        }
+        assert_eq!(reader.table_retention().live_uri_slot_count, 0);
+
+        let Event::Empty(cleared) = reader.read_event().expect("cleared") else { panic!("expected Empty(cleared)") };
+        assert!(reader.resolve_element_id(cleared.name()).0 == ResolvedUri::Unbound);
+
+        let Event::Empty(restored) = reader.read_event().expect("restored") else { panic!("expected Empty(restored)") };
+        match reader.resolve_element_id(restored.name()).0 {
+            ResolvedUri::Bound(h) => assert_eq!(h.id(), URI_ID_XMLNS),
+            _ => panic!("restored must return to Bound(1)"),
+        }
+        assert!(matches!(reader.read_event().expect("end y"), Event::End(_)));
+
+        // Char-ref XMLNS default and xmlns:yp QName both resolve to permanent ID 1 with no slot.
+        for label in ["ycr", "xmlns:yp"] {
+            let Event::Empty(e) = reader.read_event().expect(label) else { panic!("expected Empty({label})") };
+            match reader.resolve_element_id(e.name()).0 {
+                ResolvedUri::Bound(h) => {
+                    assert_eq!(h.id(), URI_ID_XMLNS, "{label} must map to permanent XMLNS ID 1");
+                    assert!(h.class() == crate::mce::UriClass::EMPTY);
+                }
+                _ => panic!("{label} must resolve to Bound(1)"),
+            }
+            assert_eq!(reader.table_retention().live_uri_slot_count, 0);
+        }
+
+        // Token resolution preserves `xml` -> Some(0) and `xmlns` -> None before lookup.
+        let xml_tok = reader.resolve_prefix_id(b"xml").expect("xml token admissible");
+        assert_eq!(xml_tok.id(), URI_ID_XML);
+        assert!(xml_tok.class() == crate::mce::UriClass::EMPTY);
+        assert!(reader.resolve_prefix_id(b"xmlns").is_none());
+    }
+
+    #[test]
+    fn xml_reader_reserved_validation_boundary_and_id_exhaustion() {
+        // Valid explicit xmlns:xml is a built-in no-op with no dynamic slot.
+        let mut valid_xml = XmlReader::new(r#"<r xmlns:xml="http://www.w3.org/XML/1998/namespace"/>"#);
+        assert!(matches!(valid_xml.read_event().expect("valid xmlns:xml"), Event::Empty(_)));
+        assert_eq!(valid_xml.table_retention().live_uri_slot_count, 0);
+        assert!(matches!(valid_xml.resolve_attribute(QName(b"xml:lang")).0, AttributeNamespace::Bound(h) if h.id() == URI_ID_XML));
+
+        // Invalid reserved named bindings keep quick-xml's exact NamespaceError variants.
+        let mut wrong_xml = XmlReader::new(r#"<r xmlns:xml="urn:wrong"/>"#);
+        assert!(matches!(wrong_xml.read_event(), Err(quick_xml::Error::Namespace(NamespaceError::InvalidXmlPrefixBind(_)))));
+
+        for xml in [r#"<r xmlns:xmlns="http://www.w3.org/2000/xmlns/"/>"#, r#"<r xmlns:xmlns="urn:other"/>"#] {
+            let mut r = XmlReader::new(xml);
+            assert!(matches!(r.read_event(), Err(quick_xml::Error::Namespace(NamespaceError::InvalidXmlnsPrefixBind(_)))));
+        }
+
+        let mut p_xml = XmlReader::new(r#"<r xmlns:p="http://www.w3.org/XML/1998/namespace"/>"#);
+        assert!(matches!(p_xml.read_event(), Err(quick_xml::Error::Namespace(NamespaceError::InvalidPrefixForXml(_)))));
+
+        let mut p_xmlns = XmlReader::new(r#"<r xmlns:p="http://www.w3.org/2000/xmlns/"/>"#);
+        assert!(matches!(p_xmlns.read_event(), Err(quick_xml::Error::Namespace(NamespaceError::InvalidPrefixForXmlns(_)))));
+
+        let mut empty_xml = XmlReader::new(r#"<r xmlns:="http://www.w3.org/XML/1998/namespace"/>"#);
+        empty_xml.set_isolate_empty_prefix(true);
+        assert!(matches!(empty_xml.read_event(), Err(quick_xml::Error::Namespace(NamespaceError::InvalidPrefixForXml(_)))));
+
+        let mut empty_xmlns = XmlReader::new(r#"<r xmlns:="http://www.w3.org/2000/xmlns/"/>"#);
+        empty_xmlns.set_isolate_empty_prefix(true);
+        assert!(matches!(empty_xmlns.read_event(), Err(quick_xml::Error::Namespace(NamespaceError::InvalidPrefixForXmlns(_)))));
+
+        // Checked ID advance propagates a reader error before slot insertion on u64 exhaustion.
+        let mut exhausted = XmlReader::new(r#"<r xmlns:a="urn:new"/>"#);
+        exhausted.set_next_uri_id_for_test(u64::MAX);
+        assert!(exhausted.read_event().is_err(), "URI ID exhaustion must error without wraparound");
+        assert!(!exhausted.is_synchronized());
+        assert_eq!(exhausted.table_retention().live_uri_slot_count, 0, "failed ID advance must not insert a slot");
+    }
+
+    #[test]
+    fn xml_reader_syntax_error_stops_binding_scan_and_preserves_outer_binding() {
+        let xml = r#"<r xmlns:p="urn:old"><p:x xmlns:p=bad xmlns:p="urn:new"/></r>"#;
+        let mut reader = XmlReader::new(xml);
+        assert!(matches!(reader.read_event().expect("r"), Event::Start(_)));
+        let outer = match reader.resolve_prefix_id(b"p") {
+            Some(h) => h.id(),
+            None => panic!("expected outer p binding"),
+        };
+
+        let Event::Empty(elem) = reader.read_event().expect("binding scan stops on syntax error") else {
+            panic!("expected Empty(p:x)");
+        };
+        assert!(matches!(reader.resolve_element_id(elem.name()).0, ResolvedUri::Bound(h) if h.id() == outer));
+        assert_eq!(resolve_element(reader.resolver(), elem.name()).0, ResolveResult::Bound(Namespace(b"urn:old")));
+        let attr_errs: Vec<_> = elem.attributes().filter_map(Result::err).collect();
+        assert!(
+            attr_errs.iter().any(|err| matches!(err, quick_xml::events::attributes::AttrError::UnquotedValue(_))),
+            "separate attribute syntax check must report UnquotedValue: {attr_errs:?}"
         );
     }
 }

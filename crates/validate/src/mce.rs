@@ -32,83 +32,273 @@
 //! re-pushing only that element's own bindings on exit), so sibling Fallbacks under large
 //! inherited namespace declarations never clone ancestor namespace buffers.
 
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+    hash::BuildHasher,
 };
 
 use quick_xml::{
     events::{BytesStart, Event, attributes::AttrError},
-    name::{Namespace, NamespaceResolver, ResolveResult},
+    name::{NamespaceResolver, QName},
 };
 
 #[cfg(test)]
-use crate::xml::AttrNamespaceWork;
+use crate::xml::{
+    AttrNamespaceWork, CountingBuildHasher, HashWorkSnapshot, LONG_KEY_HASH_THRESHOLD, PayloadAllocWork, TableRetention, hash_table_capacity_bytes,
+};
 use crate::{
     Limits, NS_MC,
-    xml::{AttrValue, AttributeNamespace, ResolvedUri, UriHandle, XmlReader, attr_value},
+    xml::{AttrResolveSite, AttrValue, AttributeNamespace, ResolvedUri, XmlReader, attr_value},
 };
 
 /// Maximum active `mc:Ignorable` strip URIs or `mc:ProcessContent` rules tracked at once.
 const MAX_SCOPE_ENTRIES: usize = 4_096;
 
-/// Cached per-interned-URI classification bitflags stored in `UriSlot::uri_tag`.
-const URI_CLASS_INIT: u8 = 1 << 0;
-const URI_CLASS_MC: u8 = 1 << 1;
-const URI_CLASS_IGNORABLE_KEEP: u8 = 1 << 2;
-const URI_CLASS_REQUIRES_SUPPORTED: u8 = 1 << 3;
+/// Immutable MCE policy classification bits computed once when a dynamic URI slot is created.
+///
+/// Keeps MC protection ([`Self::is_mc`]) separate from the measured [`IGNORABLE_KEPT`] set
+/// ([`Self::is_ignorable_keep`]) and [`REQUIRES_SUPPORTED`] set ([`Self::is_requires_supported`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UriClass(u8);
 
-/// Actual URI classification and `mc:ProcessContent` rule-probe work observed during tests.
+impl UriClass {
+    /// No MCE policy bits set (also used for the permanent `xml` and `xmlns` descriptors).
+    pub(crate) const EMPTY: Self = Self(0);
+    const MC: u8 = 1 << 0;
+    const IGNORABLE_KEEP: u8 = 1 << 1;
+    const REQUIRES_SUPPORTED: u8 = 1 << 2;
+
+    pub(crate) const fn is_mc(self) -> bool {
+        (self.0 & Self::MC) != 0
+    }
+
+    pub(crate) const fn is_ignorable_keep(self) -> bool {
+        (self.0 & Self::IGNORABLE_KEEP) != 0
+    }
+
+    pub(crate) const fn is_requires_supported(self) -> bool {
+        (self.0 & Self::REQUIRES_SUPPORTED) != 0
+    }
+}
+
+/// Binding-time URI classification work counters isolated per reader/projector in tests.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UriClassWork {
+    pub(crate) classify_calls: usize,
+    pub(crate) long_classify_calls: usize,
+    pub(crate) classify_table_checks: usize,
+    pub(crate) classify_eq_calls: usize,
+    pub(crate) classify_eq_bytes: usize,
+    pub(crate) long_classify_eq_bytes: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct UriClassCounters {
+    classify_calls: Arc<AtomicUsize>,
+    long_classify_calls: Arc<AtomicUsize>,
+    classify_table_checks: Arc<AtomicUsize>,
+    classify_eq_calls: Arc<AtomicUsize>,
+    classify_eq_bytes: Arc<AtomicUsize>,
+    long_classify_eq_bytes: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+impl UriClassCounters {
+    pub(crate) fn new() -> Self {
+        Self {
+            classify_calls: Arc::new(AtomicUsize::new(0)),
+            long_classify_calls: Arc::new(AtomicUsize::new(0)),
+            classify_table_checks: Arc::new(AtomicUsize::new(0)),
+            classify_eq_calls: Arc::new(AtomicUsize::new(0)),
+            classify_eq_bytes: Arc::new(AtomicUsize::new(0)),
+            long_classify_eq_bytes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> UriClassWork {
+        UriClassWork {
+            classify_calls: self.classify_calls.load(Ordering::Relaxed),
+            long_classify_calls: self.long_classify_calls.load(Ordering::Relaxed),
+            classify_table_checks: self.classify_table_checks.load(Ordering::Relaxed),
+            classify_eq_calls: self.classify_eq_calls.load(Ordering::Relaxed),
+            classify_eq_bytes: self.classify_eq_bytes.load(Ordering::Relaxed),
+            long_classify_eq_bytes: self.long_classify_eq_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn eq_policy_bytes(expected: &[u8], actual: &[u8], #[cfg(test)] counters: &UriClassCounters) -> bool {
+    #[cfg(test)]
+    counters.classify_table_checks.fetch_add(1, Ordering::Relaxed);
+    if expected.len() != actual.len() {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        counters.classify_eq_calls.fetch_add(1, Ordering::Relaxed);
+        counters.classify_eq_bytes.fetch_add(actual.len(), Ordering::Relaxed);
+        if actual.len() >= LONG_KEY_HASH_THRESHOLD {
+            counters.long_classify_eq_bytes.fetch_add(actual.len(), Ordering::Relaxed);
+        }
+    }
+    expected == actual
+}
+
+/// Pure binding-time URI classifier called on each fresh dynamic URI slot in the gated
+/// namespace table. Compares lengths first against `NS_MC`, `IGNORABLE_KEPT`, and
+/// `REQUIRES_SUPPORTED`.
+pub(crate) fn classify_uri_bytes(uri: &[u8], #[cfg(test)] counters: &UriClassCounters) -> UriClass {
+    #[cfg(test)]
+    {
+        counters.classify_calls.fetch_add(1, Ordering::Relaxed);
+        if uri.len() >= LONG_KEY_HASH_THRESHOLD {
+            counters.long_classify_calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mut bits = 0u8;
+    if eq_policy_bytes(
+        NS_MC.as_bytes(),
+        uri,
+        #[cfg(test)]
+        counters,
+    ) {
+        bits |= UriClass::MC;
+    }
+    if IGNORABLE_KEPT.iter().any(|entry| {
+        eq_policy_bytes(
+            entry.as_bytes(),
+            uri,
+            #[cfg(test)]
+            counters,
+        )
+    }) {
+        bits |= UriClass::IGNORABLE_KEEP;
+    }
+    if REQUIRES_SUPPORTED.iter().any(|entry| {
+        eq_policy_bytes(
+            entry.as_bytes(),
+            uri,
+            #[cfg(test)]
+            counters,
+        )
+    }) {
+        bits |= UriClass::REQUIRES_SUPPORTED;
+    }
+    UriClass(bits)
+}
+
+/// Phase-specific `mc:ProcessContent` storage accessor counts isolated per projector in tests.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PcPhaseCounters {
+    pub(crate) wildcard_probes: usize,
+    pub(crate) wildcard_hits: usize,
+    pub(crate) wildcard_inserts: usize,
+    pub(crate) wildcard_removes: usize,
+    pub(crate) local_byte_hashes: usize,
+    pub(crate) local_byte_hash_bytes: usize,
+    pub(crate) long_local_byte_hash_calls: usize,
+    pub(crate) long_local_byte_hash_bytes: usize,
+    pub(crate) local_index_probes: usize,
+    pub(crate) local_index_hits: usize,
+    pub(crate) local_index_updates: usize,
+    pub(crate) local_index_removes: usize,
+    pub(crate) local_index_key_eqs: usize,
+    pub(crate) log_entries_visited: usize,
+    pub(crate) local_eq_calls: usize,
+    pub(crate) local_eq_bytes: usize,
+    pub(crate) long_local_eq_bytes: usize,
+    pub(crate) local_payload_copies: usize,
+    pub(crate) local_payload_copied_bytes: usize,
+    pub(crate) local_payload_drops: usize,
+    pub(crate) local_payload_dropped_bytes: usize,
+}
+
+#[cfg(test)]
+impl PcPhaseCounters {
+    const fn new() -> Self {
+        Self {
+            wildcard_probes: 0,
+            wildcard_hits: 0,
+            wildcard_inserts: 0,
+            wildcard_removes: 0,
+            local_byte_hashes: 0,
+            local_byte_hash_bytes: 0,
+            long_local_byte_hash_calls: 0,
+            long_local_byte_hash_bytes: 0,
+            local_index_probes: 0,
+            local_index_hits: 0,
+            local_index_updates: 0,
+            local_index_removes: 0,
+            local_index_key_eqs: 0,
+            log_entries_visited: 0,
+            local_eq_calls: 0,
+            local_eq_bytes: 0,
+            long_local_eq_bytes: 0,
+            local_payload_copies: 0,
+            local_payload_copied_bytes: 0,
+            local_payload_drops: 0,
+            local_payload_dropped_bytes: 0,
+        }
+    }
+}
+
+/// Actual URI classification and `mc:ProcessContent` rule-probe/hash/visit work observed
+/// during tests, separated into container hasher totals and install/match/restore phases.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScopeMatchWork {
-    pub(crate) scope_uri_classify_calls: usize,
-    pub(crate) scope_uri_eq_bytes: usize,
-    pub(crate) process_content_rule_probes: usize,
+    pub(crate) uri_class: UriClassWork,
+    pub(crate) wildcard_set_hash: HashWorkSnapshot,
+    pub(crate) local_index_hash: HashWorkSnapshot,
+    pub(crate) local_byte_hash: HashWorkSnapshot,
+    pub(crate) pc_install: PcPhaseCounters,
+    pub(crate) pc_match: PcPhaseCounters,
+    pub(crate) pc_restore: PcPhaseCounters,
+}
+
+/// Exhaustive retention snapshot separating live byte payload from container metadata
+/// capacities across both the namespace table and projector structures.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjectorRetention {
+    pub(crate) table: TableRetention,
+    pub(crate) live_pc_local_payload_bytes: usize,
+    pub(crate) live_pc_local_entries: usize,
+    pub(crate) live_pc_wildcard_entries: usize,
+    pub(crate) pc_log_capacity_bytes: usize,
+    pub(crate) pc_index_capacity_bytes: usize,
+    pub(crate) pc_wildcards_capacity_bytes: usize,
+    pub(crate) ignorable_capacity_bytes: usize,
+    pub(crate) frames_and_buffers_capacity_bytes: usize,
+    pub(crate) pc_local_payload_alloc: PayloadAllocWork,
 }
 
 #[cfg(test)]
-impl ScopeMatchWork {
-    const fn new() -> Self {
-        Self { scope_uri_classify_calls: 0, scope_uri_eq_bytes: 0, process_content_rule_probes: 0 }
+impl ProjectorRetention {
+    pub(crate) const fn total_live_payload_bytes(self) -> usize {
+        self.table.live_uri_payload_bytes + self.table.live_prefix_payload_bytes + self.live_pc_local_payload_bytes
     }
-}
 
-fn eq_uri_bytes(a: &[u8], b: &[u8], #[cfg(test)] work: &mut ScopeMatchWork) -> bool {
-    #[cfg(test)]
-    if a.len() == b.len() {
-        work.scope_uri_eq_bytes += a.len();
+    pub(crate) const fn total_pc_metadata_capacity_bytes(self) -> usize {
+        self.pc_log_capacity_bytes + self.pc_index_capacity_bytes + self.pc_wildcards_capacity_bytes
     }
-    a == b
-}
 
-fn classify_uri_handle_on(reader: &mut XmlReader<'_>, handle: UriHandle, #[cfg(test)] work: &mut ScopeMatchWork) -> u8 {
-    let cached = reader.uri_tag(handle);
-    if cached != 0 {
-        return cached;
+    pub(crate) const fn total_metadata_capacity_bytes(self) -> usize {
+        self.table.uri_metadata_capacity_bytes
+            + self.table.prefix_metadata_capacity_bytes
+            + self.total_pc_metadata_capacity_bytes()
+            + self.ignorable_capacity_bytes
+            + self.frames_and_buffers_capacity_bytes
     }
-    let tag = {
-        let Some(uri) = reader.uri_bytes(handle) else {
-            return URI_CLASS_INIT;
-        };
-        #[cfg(test)]
-        {
-            work.scope_uri_classify_calls += 1;
-        }
-        let mut flags = URI_CLASS_INIT;
-        if eq_uri_bytes(NS_MC.as_bytes(), uri, work) {
-            flags |= URI_CLASS_MC;
-        }
-        if IGNORABLE_KEPT.iter().any(|entry| eq_uri_bytes(entry.as_bytes(), uri, work)) {
-            flags |= URI_CLASS_IGNORABLE_KEEP;
-        }
-        if REQUIRES_SUPPORTED.iter().any(|entry| eq_uri_bytes(entry.as_bytes(), uri, work)) {
-            flags |= URI_CLASS_REQUIRES_SUPPORTED;
-        }
-        flags
-    };
-    reader.set_uri_tag(handle, tag);
-    tag
 }
 
 /// Classification of a resolved namespace URI for `mc:Choice/@Requires`.
@@ -278,7 +468,11 @@ pub(crate) const IGNORABLE_STRIP_MEASURED: &[&str] = &[
 /// [`REQUIRES_SUPPORTED`]; any other resolved URI (measured unsupported or unlisted)
 /// returns [`RequiresSupport::Unsupported`].
 pub(crate) fn classify_requires(uri: &[u8]) -> RequiresSupport {
-    if REQUIRES_SUPPORTED.iter().any(|entry| entry.as_bytes() == uri) { RequiresSupport::Supported } else { RequiresSupport::Unsupported }
+    if REQUIRES_SUPPORTED.iter().any(|entry| entry.len() == uri.len() && entry.as_bytes() == uri) {
+        RequiresSupport::Supported
+    } else {
+        RequiresSupport::Unsupported
+    }
 }
 
 /// Classify a resolved namespace URI for `mc:Ignorable` subtree stripping.
@@ -288,7 +482,11 @@ pub(crate) fn classify_requires(uri: &[u8]) -> RequiresSupport {
 /// `mc:Ignorable` despite being unsupported in `@Requires`). Any resolved URI not in
 /// [`IGNORABLE_KEPT`] returns [`IgnorableAction::Strip`].
 pub(crate) fn classify_ignorable(uri: &[u8]) -> IgnorableAction {
-    if IGNORABLE_KEPT.iter().any(|entry| entry.as_bytes() == uri) { IgnorableAction::Keep } else { IgnorableAction::Strip }
+    if IGNORABLE_KEPT.iter().any(|entry| entry.len() == uri.len() && entry.as_bytes() == uri) {
+        IgnorableAction::Keep
+    } else {
+        IgnorableAction::Strip
+    }
 }
 
 /// Why an MCE construct could not be decided cleanly.
@@ -423,9 +621,65 @@ struct Frame {
     scope: ScopeSnapshot,
 }
 
+/// Fixed-size index key `(uri_id, byte_len, keyed_hash)` for local `mc:ProcessContent` rules.
+/// Map growth, rebuild-after-deletion, and undo hash and move only this 24-byte scalar tuple.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LocalRuleKey(u64, usize, u64);
+
+/// Owned local-name bytes for a `mc:ProcessContent` rule, kept private behind metered
+/// length-gated comparison so every byte read during lookup is counted in tests.
+struct LocalPayload(Box<[u8]>);
+
+impl LocalPayload {
+    fn new(bytes: &[u8]) -> Self {
+        Self(Box::from(bytes))
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn eq_bytes(&self, other: &[u8], #[cfg(test)] phase: &mut PcPhaseCounters) -> bool {
+        if self.0.len() != other.len() {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            phase.local_eq_calls += 1;
+            phase.local_eq_bytes += other.len();
+            if other.len() >= LONG_KEY_HASH_THRESHOLD {
+                phase.long_local_eq_bytes += other.len();
+            }
+        }
+        self.0.as_ref() == other
+    }
+}
+
 enum ProcessContentEntry {
     Wildcard(u64),
-    Local(u64, Box<[u8]>),
+    Local(LocalRuleKey, LocalPayload, Option<usize>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalMatch {
+    Matched,
+    NotMatched,
+    CorruptLink,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PcPhase {
+    Install,
+    Match,
+}
+
+fn attribute_ns_as_resolved(ns: AttributeNamespace) -> ResolvedUri {
+    match ns {
+        AttributeNamespace::Unbound => ResolvedUri::Unbound,
+        AttributeNamespace::Bound(handle) => ResolvedUri::Bound(handle),
+        AttributeNamespace::Obscured => ResolvedUri::Obscured,
+        AttributeNamespace::Undeclared => ResolvedUri::Undeclared,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -478,7 +732,8 @@ enum ElementOutcome {
 ///
 /// Yields the effective XML event stream for measured Windows Word MCE behaviour and the
 /// validator's `#8231` Fallback-only deferral policy:
-/// - Evaluates `mc:AlternateContent` / `mc:Choice` / `mc:Fallback` using [`classify_requires`]:
+/// - Evaluates `mc:AlternateContent` / `mc:Choice` / `mc:Fallback` using binding-time
+///   [`UriHandle`] policy bits matching [`classify_requires`]:
 ///   - `Choice(Unsupported)+` followed by a final `Fallback` selects the `Fallback` (measured
 ///     on Windows Word in the 2026-12-04 census and 2026-12-05 critic-probe U1).
 ///   - A closed Fallback-only `mc:AlternateContent` (a single resolved `mc:Fallback` with no
@@ -489,13 +744,28 @@ enum ElementOutcome {
 ///     and U1 record cover `Choice`-then-`Fallback` only). Accordingly, ambiguous orders
 ///     (leading or non-final `Fallback` followed by a `Choice`, second `Fallback`, unresolved
 ///     branch sibling, or premature EOF) withhold as [`UnresolvedReason::FallbackOrder`].
-/// - Strips `mc:Ignorable` subtrees using [`classify_ignorable`] (preserving the
-///   `chartex 2016/5/11` keep exception and all supported namespaces).
+/// - Strips `mc:Ignorable` subtrees using binding-time [`UriHandle`] policy bits matching
+///   [`classify_ignorable`] (preserving the `chartex 2016/5/11` keep exception and all
+///   supported namespaces).
 /// - Unwraps `mc:ProcessContent` QName and `prefix:*` wildcard matches (drops only the
-///   wrapper tag, projects children).
+///   wrapper tag, projects children) using an indexed undo log keyed by
+///   `(uri_id, byte_len, keyed_hash)` with local collision chains capped at `MAX_SCOPE_ENTRIES`
+///   (4,096).
 /// - Ignores `mc:MustUnderstand` (measured negative: never fails or withholds).
 /// - Surfaces undecided MCE constructs explicitly via [`ProjectedEvent::Unresolved`] and
 ///   skips their undecided subtrees rather than silently passing them through.
+///
+/// ## Work bound
+///
+/// Projector identity and rule work is `O(B + P + sum(c_i * b_i))`, where `B` covers the
+/// event's own declarations, attributes, tokens, names, and supplied query keys (counting a
+/// re-applied declaration again on replay), `P` counts fixed-size table operations, moved or
+/// undone records, and scalar candidate probes (stream-wide expected
+/// `P = O(events + applied declarations + attributes + tokens)` because every undo is charged
+/// to one install and hash-table rebuilds are amortized), and for each byte probe `i`, `b_i` is
+/// the incoming slice length and `c_i` is its collision-chain candidate count (capped at 4,096
+/// for local rules and by live bindings—up to 131,072 at default depth 512 and 256
+/// declarations/element—for reader prefix/URI tables).
 pub(crate) struct MceProjector<'a> {
     reader: XmlReader<'a>,
     max_events: usize,
@@ -508,8 +778,11 @@ pub(crate) struct MceProjector<'a> {
     alt_stack: Vec<AltState>,
     ignorable_strip_set: HashSet<u64>,
     ignorable_strip_log: Vec<u64>,
-    process_content_wildcards: HashSet<u64>,
-    process_content_locals: HashMap<u64, HashSet<Box<[u8]>>>,
+    process_content_wildcard_hasher: CountingBuildHasher,
+    process_content_wildcards: HashSet<u64, CountingBuildHasher>,
+    process_content_local_hasher: CountingBuildHasher,
+    process_content_index_hasher: CountingBuildHasher,
+    process_content_local_index: HashMap<LocalRuleKey, usize, CountingBuildHasher>,
     process_content_log: Vec<ProcessContentEntry>,
     process_content_rule_count: usize,
     unresolved_ignorable_depth: usize,
@@ -519,7 +792,13 @@ pub(crate) struct MceProjector<'a> {
     budget_limit: Option<BudgetLimit>,
     fused: bool,
     #[cfg(test)]
-    scope_match_work: ScopeMatchWork,
+    pc_install_work: PcPhaseCounters,
+    #[cfg(test)]
+    pc_match_work: PcPhaseCounters,
+    #[cfg(test)]
+    pc_restore_work: PcPhaseCounters,
+    #[cfg(test)]
+    pc_local_payload_alloc: PayloadAllocWork,
 }
 
 impl<'a> MceProjector<'a> {
@@ -531,7 +810,43 @@ impl<'a> MceProjector<'a> {
 
     /// Construct a projector over decoded XML `text` with explicit raw-event and nesting-depth bounds.
     pub(crate) fn with_limits(text: &'a str, max_events: usize, max_depth: usize) -> Self {
-        Self::from_empty_scope_reader(XmlReader::new(text), max_events, max_depth)
+        Self::from_empty_scope_reader_with_hashers(
+            XmlReader::new(text),
+            max_events,
+            max_depth,
+            CountingBuildHasher::new(),
+            CountingBuildHasher::new(),
+            CountingBuildHasher::new(),
+        )
+    }
+
+    /// Construct a projector forcing all reader prefix/URI hashes and local `mc:ProcessContent`
+    /// byte hashes to collide into single chains (tests exact byte verification under collisions).
+    #[cfg(test)]
+    pub(crate) fn with_forced_hash_collisions(text: &'a str, max_events: usize, max_depth: usize) -> Self {
+        let fixed = 0x5eed_cafe_1234_5678;
+        Self::from_empty_scope_reader_with_hashers(
+            XmlReader::with_forced_hash_collisions(text),
+            max_events,
+            max_depth,
+            CountingBuildHasher::new(),
+            CountingBuildHasher::with_forced_hash(fixed),
+            CountingBuildHasher::new(),
+        )
+    }
+
+    /// Construct a projector with deterministic SipHash keys for controlled distinct-hash
+    /// measurement fixtures.
+    #[cfg(test)]
+    pub(crate) fn with_deterministic_hashes(text: &'a str, max_events: usize, max_depth: usize) -> Self {
+        Self::from_empty_scope_reader_with_hashers(
+            XmlReader::with_deterministic_hashes(text),
+            max_events,
+            max_depth,
+            CountingBuildHasher::with_deterministic_hash(),
+            CountingBuildHasher::with_deterministic_hash(),
+            CountingBuildHasher::with_deterministic_hash(),
+        )
     }
 
     /// Construct a projector wrapping an existing [`XmlReader`] with explicit raw-event and depth bounds.
@@ -562,14 +877,28 @@ impl<'a> MceProjector<'a> {
             )
             .into());
         }
-        Ok(Self::from_empty_scope_reader(reader, max_events, max_depth))
+        Ok(Self::from_empty_scope_reader_with_hashers(
+            reader,
+            max_events,
+            max_depth,
+            CountingBuildHasher::new(),
+            CountingBuildHasher::new(),
+            CountingBuildHasher::new(),
+        ))
     }
 
-    fn from_empty_scope_reader(mut reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
+    fn from_empty_scope_reader_with_hashers(
+        mut reader: XmlReader<'a>,
+        max_events: usize,
+        max_depth: usize,
+        wildcard_hasher: CountingBuildHasher,
+        local_hasher: CountingBuildHasher,
+        index_hasher: CountingBuildHasher,
+    ) -> Self {
         observation_contract! {
             rules: "-";
             collections: "type.HashMap*1,type.HashSet*2,type.Vec*4";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits (local chains capped at 4,096; stream-wide expected P = O(events + applied declarations + attributes + tokens))";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
@@ -590,8 +919,11 @@ impl<'a> MceProjector<'a> {
             alt_stack: Vec::new(),
             ignorable_strip_set: HashSet::new(),
             ignorable_strip_log: Vec::new(),
-            process_content_wildcards: HashSet::new(),
-            process_content_locals: HashMap::new(),
+            process_content_wildcards: HashSet::with_hasher(wildcard_hasher.clone()),
+            process_content_wildcard_hasher: wildcard_hasher,
+            process_content_local_hasher: local_hasher,
+            process_content_local_index: HashMap::with_hasher(index_hasher.clone()),
+            process_content_index_hasher: index_hasher,
             process_content_log: Vec::new(),
             process_content_rule_count: 0,
             unresolved_ignorable_depth: 0,
@@ -601,7 +933,13 @@ impl<'a> MceProjector<'a> {
             budget_limit: None,
             fused: false,
             #[cfg(test)]
-            scope_match_work: ScopeMatchWork::new(),
+            pc_install_work: PcPhaseCounters::new(),
+            #[cfg(test)]
+            pc_match_work: PcPhaseCounters::new(),
+            #[cfg(test)]
+            pc_restore_work: PcPhaseCounters::new(),
+            #[cfg(test)]
+            pc_local_payload_alloc: PayloadAllocWork::new(),
         }
     }
 
@@ -638,7 +976,15 @@ impl<'a> MceProjector<'a> {
 
     #[cfg(test)]
     pub(crate) fn scope_match_work(&self) -> ScopeMatchWork {
-        self.scope_match_work
+        ScopeMatchWork {
+            uri_class: self.reader.uri_class_work(),
+            wildcard_set_hash: self.process_content_wildcard_hasher.snapshot(),
+            local_index_hash: self.process_content_index_hasher.snapshot(),
+            local_byte_hash: self.process_content_local_hasher.snapshot(),
+            pc_install: self.pc_install_work,
+            pc_match: self.pc_match_work,
+            pc_restore: self.pc_restore_work,
+        }
     }
 
     #[cfg(test)]
@@ -646,69 +992,232 @@ impl<'a> MceProjector<'a> {
         self.reader.retained_uri_bytes()
     }
 
+    /// Exhaustive retention measurement over every owning field of the projector and its
+    /// namespace table, separating live payload bytes from container metadata capacities.
     #[cfg(test)]
-    pub(crate) fn process_content_retained_uri_bytes(&self) -> usize {
-        0
+    pub(crate) fn retention_stats(&self) -> ProjectorRetention {
+        observation_contract! {
+            rules: "-";
+            collections: "field.alt_stack*1,field.buffered*1,field.frames*1,field.ignorable_strip_log*1,field.ignorable_strip_set*1,field.process_content_local_index*1,field.process_content_log*2,field.process_content_wildcards*1";
+            scope: "exhaustive test retention accounting across every owning field of MceProjector";
+            loss: "none";
+            fallback: "report exact live payload lengths and container capacities separately";
+            package_loss: "independent";
+        }
+
+        let mut live_pc_local_payload_bytes = 0usize;
+        let mut live_pc_local_entries = 0usize;
+        let mut live_pc_wildcard_entries = 0usize;
+        for entry in &self.process_content_log {
+            match entry {
+                ProcessContentEntry::Wildcard(_) => {
+                    live_pc_wildcard_entries += 1;
+                }
+                ProcessContentEntry::Local(_, payload, _) => {
+                    live_pc_local_payload_bytes += payload.len();
+                    live_pc_local_entries += 1;
+                }
+            }
+        }
+        let pc_log_capacity_bytes = self.process_content_log.capacity().saturating_mul(std::mem::size_of::<ProcessContentEntry>());
+        let pc_index_capacity_bytes = hash_table_capacity_bytes::<(LocalRuleKey, usize)>(self.process_content_local_index.capacity());
+        let pc_wildcards_capacity_bytes = hash_table_capacity_bytes::<u64>(self.process_content_wildcards.capacity());
+        let ignorable_capacity_bytes = hash_table_capacity_bytes::<u64>(self.ignorable_strip_set.capacity())
+            .saturating_add(self.ignorable_strip_log.capacity().saturating_mul(std::mem::size_of::<u64>()));
+        let frames_and_buffers_capacity_bytes = self
+            .frames
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Frame>())
+            .saturating_add(self.alt_stack.capacity().saturating_mul(std::mem::size_of::<AltState>()))
+            .saturating_add(self.buffered.capacity().saturating_mul(std::mem::size_of::<BufferedEvent<'_>>()));
+        ProjectorRetention {
+            table: self.reader.table_retention(),
+            live_pc_local_payload_bytes,
+            live_pc_local_entries,
+            live_pc_wildcard_entries,
+            pc_log_capacity_bytes,
+            pc_index_capacity_bytes,
+            pc_wildcards_capacity_bytes,
+            ignorable_capacity_bytes,
+            frames_and_buffers_capacity_bytes,
+            pc_local_payload_alloc: self.pc_local_payload_alloc,
+        }
     }
 
-    fn classify_uri_handle(&mut self, handle: UriHandle) -> u8 {
-        classify_uri_handle_on(
-            &mut self.reader,
-            handle,
-            #[cfg(test)]
-            &mut self.scope_match_work,
-        )
+    /// Verify invariant 6 on the live `mc:ProcessContent` undo log, local index, wildcard set,
+    /// and `mc:Ignorable` strip set.
+    #[cfg(test)]
+    pub(crate) fn verify_scope_invariants(&self) -> Result<(), &'static str> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_log*2,field.ignorable_strip_set*2,field.process_content_local_index*1,field.process_content_log*4,field.process_content_wildcards*2";
+            scope: "test invariant verification over active MCE strip set, wildcard set, and indexed ProcessContent undo log";
+            loss: "none";
+            fallback: "return Err naming the violated invariant";
+            package_loss: "independent";
+        }
+
+        if self.ignorable_strip_set.len() != self.ignorable_strip_log.len() {
+            return Err("ignorable strip set and log length mismatch");
+        }
+        for &id in &self.ignorable_strip_log {
+            if !self.ignorable_strip_set.iter().any(|&present| present == id) {
+                return Err("ignorable strip log entry missing from strip set");
+            }
+        }
+        if self.process_content_rule_count < self.process_content_log.len() {
+            return Err("process_content_rule_count below log length");
+        }
+        let log_len = self.process_content_log.len();
+        let mut reachable_locals = 0usize;
+        for (&key, &head) in &self.process_content_local_index {
+            let mut idx = head;
+            let mut steps = 0usize;
+            loop {
+                if steps >= log_len {
+                    return Err("local index chain cycle");
+                }
+                steps += 1;
+                let Some(entry) = self.process_content_log.get(idx) else {
+                    return Err("local index head or link out of bounds");
+                };
+                match entry {
+                    ProcessContentEntry::Local(entry_key, _, prev) => {
+                        if *entry_key != key {
+                            return Err("local index entry key mismatch");
+                        }
+                        reachable_locals += 1;
+                        match *prev {
+                            Some(prev_idx) => {
+                                if prev_idx >= idx {
+                                    return Err("local index link not strictly decreasing");
+                                }
+                                idx = prev_idx;
+                            }
+                            None => break,
+                        }
+                    }
+                    ProcessContentEntry::Wildcard(_) => {
+                        return Err("local index points at wildcard entry");
+                    }
+                }
+            }
+        }
+        let mut log_locals = 0usize;
+        let mut log_wildcards = 0usize;
+        for entry in &self.process_content_log {
+            match entry {
+                ProcessContentEntry::Wildcard(id) => {
+                    log_wildcards += 1;
+                    if !self.process_content_wildcards.iter().any(|&present| present == *id) {
+                        return Err("wildcard log entry missing from wildcard set");
+                    }
+                }
+                ProcessContentEntry::Local(_, _, _) => {
+                    log_locals += 1;
+                }
+            }
+        }
+        if reachable_locals != log_locals {
+            return Err("local log entries unreachable from local index");
+        }
+        if log_wildcards != self.process_content_wildcards.len() {
+            return Err("wildcard set and log count mismatch");
+        }
+        Ok(())
     }
 
-    /// Query the active `mc:Ignorable` strip status of a resolved namespace URI `ns`
-    /// (useful for callers filtering attributes on a projected element without discarding
-    /// the element itself).
-    pub(crate) fn ignorable_scope_status(&self, ns: &[u8]) -> IgnorableScopeStatus {
+    /// Test-only fault injection to exercise the broken-log-link withholding fallback.
+    #[cfg(test)]
+    pub(crate) fn corrupt_local_index_head_for_test(&mut self, uri_id: u64, local: &[u8], bad_idx: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.process_content_local_index*1";
+            scope: "test-only fault injection overwriting one ProcessContent local index head";
+            loss: "none";
+            fallback: "test helper only";
+            package_loss: "independent";
+        }
+
+        let hash = self.process_content_local_hasher.hash_one(local);
+        let key = LocalRuleKey(uri_id, local.len(), hash);
+        self.process_content_local_index.insert(key, bad_idx);
+    }
+
+    /// Test-only fault injection creating a non-decreasing link on the top local entry.
+    #[cfg(test)]
+    pub(crate) fn corrupt_top_local_prev_for_test(&mut self, bad_prev: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.process_content_log*1";
+            scope: "test-only fault injection overwriting the top ProcessContent local entry previous link";
+            loss: "none";
+            fallback: "test helper only";
+            package_loss: "independent";
+        }
+
+        if let Some(ProcessContentEntry::Local(_, _, prev)) = self.process_content_log.last_mut() {
+            *prev = Some(bad_prev);
+        }
+    }
+
+    /// Shared `mc:Ignorable` scope decision over the four canonical namespace resolution states,
+    /// used identically by both element projection and [`Self::ignorable_attr_status`].
+    fn scope_status(&self, resolved: ResolvedUri) -> IgnorableScopeStatus {
         observation_contract! {
             rules: "-";
             collections: "field.ignorable_strip_set*2";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            scope: "active mc:Ignorable strip set (capped at 4,096 distinct IDs) and unresolved Ignorable depth for one canonically resolved element or attribute";
+            loss: "unresolved mc:Ignorable scope or obscured/undeclared prefix binding";
+            fallback: "report Unresolved when an active strip rule or unresolved Ignorable scope could match; Kept when unambiguously unbound, protected, or outside active strip rules";
             package_loss: "independent";
         }
 
-        if !self.ignorable_strip_set.is_empty()
-            && let Some(id) = self.reader.lookup_uri_id(ns)
-            && self.ignorable_strip_set.contains(&id)
-        {
-            IgnorableScopeStatus::Stripped
-        } else if ns == NS_MC.as_bytes() || classify_ignorable(ns) == IgnorableAction::Keep {
-            IgnorableScopeStatus::Kept
-        } else if self.unresolved_ignorable_depth > 0 {
-            IgnorableScopeStatus::Unresolved
-        } else {
-            IgnorableScopeStatus::Kept
-        }
-    }
-
-    /// Query the active `mc:Ignorable` strip status for an attribute namespace returned by
-    /// `self.resolver().resolve_attribute(...)`, handling `Unbound` and `Unknown` directly.
-    pub(crate) fn ignorable_attr_status(&self, ns: &ResolveResult<'_>) -> IgnorableScopeStatus {
-        observation_contract! {
-            rules: "-";
-            collections: "field.ignorable_strip_set*1";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
-            package_loss: "independent";
-        }
-
-        match ns {
-            ResolveResult::Bound(Namespace(uri)) => self.ignorable_scope_status(uri),
-            ResolveResult::Unbound => IgnorableScopeStatus::Kept,
-            ResolveResult::Unknown(_) => {
+        match resolved {
+            ResolvedUri::Unbound => IgnorableScopeStatus::Kept,
+            ResolvedUri::Undeclared | ResolvedUri::Obscured => {
                 if !self.ignorable_strip_set.is_empty() || self.unresolved_ignorable_depth > 0 {
                     IgnorableScopeStatus::Unresolved
                 } else {
                     IgnorableScopeStatus::Kept
                 }
             }
+            ResolvedUri::Bound(handle) => {
+                if self.ignorable_strip_set.contains(&handle.id()) {
+                    IgnorableScopeStatus::Stripped
+                } else if handle.is_mc() || handle.is_ignorable_keep() {
+                    IgnorableScopeStatus::Kept
+                } else if self.unresolved_ignorable_depth > 0 {
+                    IgnorableScopeStatus::Unresolved
+                } else {
+                    IgnorableScopeStatus::Kept
+                }
+            }
+        }
+    }
+
+    /// Query the active `mc:Ignorable` strip status for an ordinary attribute `name` on the
+    /// most recently yielded `Start` or `Empty` element (skip namespace declarations before
+    /// calling, and query before advancing the projector). Read-only: changes neither the
+    /// stream nor [`Self::saw_unresolved`].
+    pub(crate) fn ignorable_attr_status(&self, name: QName<'_>) -> IgnorableScopeStatus {
+        let (attr_ns, _) = self.reader.resolve_attribute_at(name, AttrResolveSite::ConsumerQuery);
+        self.scope_status(attribute_ns_as_resolved(attr_ns))
+    }
+
+    /// Test-only literal probe for an independently supplied normalized URI literal (including
+    /// literals not currently bound in scope). Uses the table's read-only `probe_uri`; never
+    /// call on resolver output or use to manufacture IDs.
+    #[cfg(test)]
+    pub(crate) fn probe_ignorable_uri_literal(&self, literal_uri: &[u8]) -> IgnorableScopeStatus {
+        if let Some(handle) = self.reader.probe_uri_literal(literal_uri) {
+            self.scope_status(ResolvedUri::Bound(handle))
+        } else if (literal_uri.len() == NS_MC.len() && literal_uri == NS_MC.as_bytes()) || classify_ignorable(literal_uri) == IgnorableAction::Keep {
+            IgnorableScopeStatus::Kept
+        } else if self.unresolved_ignorable_depth > 0 {
+            IgnorableScopeStatus::Unresolved
+        } else {
+            IgnorableScopeStatus::Kept
         }
     }
 
@@ -866,10 +1375,10 @@ impl<'a> MceProjector<'a> {
     fn restore_scope(&mut self, snapshot: ScopeSnapshot) {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_log*2,field.ignorable_strip_set*1,field.process_content_locals*2,field.process_content_log*2,field.process_content_wildcards*1";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            collections: "field.ignorable_strip_log*2,field.ignorable_strip_set*1,field.process_content_local_index*1,field.process_content_log*3,field.process_content_wildcards*1";
+            scope: "indexed MCE scope undo bounded by live installs (at most 4,096 strip IDs and 4,096 ProcessContent rule occurrences; restores previous local-index heads by index without reading or hashing stored local bytes)";
+            loss: "none";
+            fallback: "pop undo logs to snapshot lengths, restore previous local-index heads safely without corrupting unrelated entries, and restore counts and uncertainty depths";
             package_loss: "independent";
         }
 
@@ -882,12 +1391,39 @@ impl<'a> MceProjector<'a> {
             match self.process_content_log.pop() {
                 Some(ProcessContentEntry::Wildcard(id)) => {
                     self.process_content_wildcards.remove(&id);
+                    #[cfg(test)]
+                    {
+                        self.pc_restore_work.wildcard_removes += 1;
+                    }
                 }
-                Some(ProcessContentEntry::Local(id, local)) => {
-                    if let Some(locals) = self.process_content_locals.get_mut(&id) {
-                        locals.remove(local.as_ref());
-                        if locals.is_empty() {
-                            self.process_content_locals.remove(&id);
+                Some(ProcessContentEntry::Local(key, payload, prev)) => {
+                    let popped_idx = self.process_content_log.len();
+                    let len = payload.len();
+                    drop(payload);
+                    #[cfg(test)]
+                    {
+                        self.pc_restore_work.local_payload_drops += 1;
+                        self.pc_restore_work.local_payload_dropped_bytes += len;
+                        self.pc_local_payload_alloc.record_drop(len);
+                    }
+                    if let Entry::Occupied(mut occ) = self.process_content_local_index.entry(key)
+                        && *occ.get() == popped_idx
+                    {
+                        match prev {
+                            Some(prev_idx) => {
+                                *occ.get_mut() = prev_idx;
+                                #[cfg(test)]
+                                {
+                                    self.pc_restore_work.local_index_updates += 1;
+                                }
+                            }
+                            None => {
+                                occ.remove();
+                                #[cfg(test)]
+                                {
+                                    self.pc_restore_work.local_index_removes += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -1129,13 +1665,12 @@ impl<'a> MceProjector<'a> {
         let is_unknown = matches!(ns_res, ResolvedUri::Obscured | ResolvedUri::Undeclared);
 
         if parent_is_alt {
-            let is_mc = (local == b"Choice" || local == b"Fallback")
-                && matches!(ns_res, ResolvedUri::Bound(handle) if (self.classify_uri_handle(handle) & URI_CLASS_MC) != 0);
+            let is_mc = (local == b"Choice" || local == b"Fallback") && matches!(ns_res, ResolvedUri::Bound(handle) if handle.is_mc());
             return self.classify_alt_child(element, is_empty, fallback_check, is_mc, is_unknown, local);
         }
 
         if local == b"AlternateContent" {
-            if matches!(ns_res, ResolvedUri::Bound(handle) if (self.classify_uri_handle(handle) & URI_CLASS_MC) != 0) {
+            if matches!(ns_res, ResolvedUri::Bound(handle) if handle.is_mc()) {
                 if !is_empty {
                     self.alt_stack.push(AltState::Searching);
                 }
@@ -1173,28 +1708,21 @@ impl<'a> MceProjector<'a> {
         }
 
         if is_mc && local == b"Choice" {
-            return Ok(
-                match eval_choice_requires(
-                    element,
-                    &mut self.reader,
-                    #[cfg(test)]
-                    &mut self.scope_match_work,
-                ) {
-                    ChoiceEval::Supported => {
-                        if let Some(top) = self.alt_stack.last_mut() {
-                            *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
-                        }
-                        ElementOutcome::PushFrame(FrameKind::SelectedBranch)
+            return Ok(match eval_choice_requires(element, &self.reader) {
+                ChoiceEval::Supported => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
                     }
-                    ChoiceEval::Unsupported => ElementOutcome::Skip,
-                    ChoiceEval::Unresolved => {
-                        if let Some(top) = self.alt_stack.last_mut() {
-                            *top = AltState::Unresolved;
-                        }
-                        ElementOutcome::Unresolved(UnresolvedReason::ChoiceRequires)
+                    ElementOutcome::PushFrame(FrameKind::SelectedBranch)
+                }
+                ChoiceEval::Unsupported => ElementOutcome::Skip,
+                ChoiceEval::Unresolved => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = AltState::Unresolved;
                     }
-                },
-            );
+                    ElementOutcome::Unresolved(UnresolvedReason::ChoiceRequires)
+                }
+            });
         }
 
         // Select mc:Fallback only once established as the final branch before
@@ -1375,7 +1903,7 @@ impl<'a> MceProjector<'a> {
         let local = local_name.as_ref();
         let is_unknown = matches!(ns_res, ResolvedUri::Obscured | ResolvedUri::Undeclared);
         let is_mc_local = local == b"AlternateContent" || local == b"Choice" || local == b"Fallback";
-        let is_mc = is_mc_local && matches!(ns_res, ResolvedUri::Bound(handle) if (self.classify_uri_handle(handle) & URI_CLASS_MC) != 0);
+        let is_mc = is_mc_local && matches!(ns_res, ResolvedUri::Bound(handle) if handle.is_mc());
 
         if let Some(ScanFrame::Alt(pending_fallback)) = scan_stack.last_mut() {
             let early = if is_mc && local == b"Fallback" {
@@ -1443,89 +1971,187 @@ impl<'a> MceProjector<'a> {
         }
     }
 
-    fn classify_regular_element_id(&mut self, ns_res: ResolvedUri, local: &[u8]) -> ElementOutcome {
+    fn hash_local_bytes(&mut self, local: &[u8], phase: PcPhase) -> u64 {
+        let hash = self.process_content_local_hasher.hash_one(local);
+        #[cfg(test)]
+        {
+            let counters = match phase {
+                PcPhase::Install => &mut self.pc_install_work,
+                PcPhase::Match => &mut self.pc_match_work,
+            };
+            counters.local_byte_hashes += 1;
+            counters.local_byte_hash_bytes += local.len();
+            if local.len() >= LONG_KEY_HASH_THRESHOLD {
+                counters.long_local_byte_hash_calls += 1;
+                counters.long_local_byte_hash_bytes += local.len();
+            }
+        }
+        hash
+    }
+
+    fn find_local(&mut self, key: LocalRuleKey, local: &[u8], phase: PcPhase) -> LocalMatch {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_set*2,field.process_content_locals*1,field.process_content_wildcards*1";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            collections: "field.process_content_local_index*1,field.process_content_log*2";
+            scope: "indexed local mc:ProcessContent rule lookup keyed by (uri_id, byte_len, keyed_hash), with collision chains bounded by MAX_SCOPE_ENTRIES (4,096)";
+            loss: "out-of-bounds, non-decreasing, mismatched-key, or wildcard-targeted log link";
+            fallback: "return CorruptLink so callers withhold with ProcessContentScope instead of silently stripping";
             package_loss: "independent";
         }
 
-        match ns_res {
-            ResolvedUri::Bound(handle) => {
-                let status = if self.ignorable_strip_set.contains(&handle.id) {
-                    IgnorableScopeStatus::Stripped
-                } else if self.unresolved_ignorable_depth > 0 {
-                    if (self.classify_uri_handle(handle) & (URI_CLASS_MC | URI_CLASS_IGNORABLE_KEEP)) != 0 {
-                        IgnorableScopeStatus::Kept
-                    } else {
-                        IgnorableScopeStatus::Unresolved
+        #[cfg(test)]
+        {
+            let counters = match phase {
+                PcPhase::Install => &mut self.pc_install_work,
+                PcPhase::Match => &mut self.pc_match_work,
+            };
+            counters.local_index_probes += 1;
+        }
+        let Some(mut idx) = self.process_content_local_index.get(&key).copied() else {
+            return LocalMatch::NotMatched;
+        };
+        #[cfg(test)]
+        {
+            let counters = match phase {
+                PcPhase::Install => &mut self.pc_install_work,
+                PcPhase::Match => &mut self.pc_match_work,
+            };
+            counters.local_index_hits += 1;
+        }
+        let log_len = self.process_content_log.len();
+        let mut steps = 0usize;
+        loop {
+            if steps >= log_len {
+                return LocalMatch::CorruptLink;
+            }
+            steps += 1;
+            let Some(entry) = self.process_content_log.get(idx) else {
+                return LocalMatch::CorruptLink;
+            };
+            #[cfg(test)]
+            let counters = match phase {
+                PcPhase::Install => &mut self.pc_install_work,
+                PcPhase::Match => &mut self.pc_match_work,
+            };
+            #[cfg(test)]
+            {
+                counters.log_entries_visited += 1;
+            }
+            match entry {
+                ProcessContentEntry::Local(entry_key, stored, prev) => {
+                    #[cfg(test)]
+                    {
+                        counters.local_index_key_eqs += 1;
                     }
-                } else {
-                    IgnorableScopeStatus::Kept
-                };
-                match status {
-                    IgnorableScopeStatus::Stripped => {
+                    if *entry_key != key {
+                        return LocalMatch::CorruptLink;
+                    }
+                    if stored.eq_bytes(
+                        local,
                         #[cfg(test)]
-                        {
-                            self.scope_match_work.process_content_rule_probes += 1;
+                        counters,
+                    ) {
+                        return LocalMatch::Matched;
+                    }
+                    match *prev {
+                        Some(prev_idx) => {
+                            if prev_idx >= idx {
+                                return LocalMatch::CorruptLink;
+                            }
+                            idx = prev_idx;
                         }
-                        let matched_pc = self.process_content_wildcards.contains(&handle.id)
-                            || self.process_content_locals.get(&handle.id).is_some_and(|locals| locals.contains(local));
-                        if matched_pc {
-                            ElementOutcome::PushFrame(FrameKind::ProcessContentUnwrap)
-                        } else if self.unresolved_process_content_depth > 0 {
+                        None => return LocalMatch::NotMatched,
+                    }
+                }
+                ProcessContentEntry::Wildcard(_) => {
+                    return LocalMatch::CorruptLink;
+                }
+            }
+        }
+    }
+
+    fn match_process_content(&mut self, uri_id: u64, local: &[u8]) -> LocalMatch {
+        observation_contract! {
+            rules: "-";
+            collections: "field.process_content_local_index*1,field.process_content_wildcards*1";
+            scope: "active mc:ProcessContent rule match for one stripped element (capped at 4,096 active rule occurrences; local collision chain capped at 4,096)";
+            loss: "broken log link or unresolved mc:ProcessContent scope";
+            fallback: "withhold with ProcessContentScope on broken log link or unresolved ProcessContent depth; otherwise skip";
+            package_loss: "independent";
+        }
+
+        #[cfg(test)]
+        {
+            self.pc_match_work.wildcard_probes += 1;
+        }
+        if self.process_content_wildcards.contains(&uri_id) {
+            #[cfg(test)]
+            {
+                self.pc_match_work.wildcard_hits += 1;
+            }
+            return LocalMatch::Matched;
+        }
+        if self.process_content_local_index.is_empty() {
+            return LocalMatch::NotMatched;
+        }
+        let hash = self.hash_local_bytes(local, PcPhase::Match);
+        let key = LocalRuleKey(uri_id, local.len(), hash);
+        self.find_local(key, local, PcPhase::Match)
+    }
+
+    fn classify_regular_element_id(&mut self, ns_res: ResolvedUri, local: &[u8]) -> ElementOutcome {
+        match self.scope_status(ns_res) {
+            IgnorableScopeStatus::Stripped => {
+                let ResolvedUri::Bound(handle) = ns_res else {
+                    return ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope);
+                };
+                match self.match_process_content(handle.id(), local) {
+                    LocalMatch::Matched => ElementOutcome::PushFrame(FrameKind::ProcessContentUnwrap),
+                    LocalMatch::CorruptLink => ElementOutcome::Unresolved(UnresolvedReason::ProcessContentScope),
+                    LocalMatch::NotMatched => {
+                        if self.unresolved_process_content_depth > 0 {
                             ElementOutcome::Unresolved(UnresolvedReason::ProcessContentScope)
                         } else {
                             ElementOutcome::Skip
                         }
                     }
-                    IgnorableScopeStatus::Unresolved => ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope),
-                    IgnorableScopeStatus::Kept => ElementOutcome::Emit,
                 }
             }
-            ResolvedUri::Obscured | ResolvedUri::Undeclared => {
-                if !self.ignorable_strip_set.is_empty() || self.unresolved_ignorable_depth > 0 {
-                    ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope)
-                } else {
-                    ElementOutcome::Emit
-                }
-            }
-            ResolvedUri::Unbound => ElementOutcome::Emit,
+            IgnorableScopeStatus::Unresolved => ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope),
+            IgnorableScopeStatus::Kept => ElementOutcome::Emit,
         }
     }
 
     /// Read MCE scoping attributes (`mc:Ignorable`, `mc:ProcessContent`) from `element` into
-    /// the projector's active delta stacks. `mc:MustUnderstand` is explicitly ignored per
-    /// measured Windows Word behaviour (critic-probes M1/M2, 2026-12-05).
+    /// the projector's active delta stacks via the canonical attribute resolver.
+    /// `mc:MustUnderstand` is explicitly ignored per measured Windows Word behaviour
+    /// (critic-probes M1/M2, 2026-12-05).
     fn push_scope_attrs(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<Result<(), BudgetLimit>> {
         for attr_res in element.attributes() {
             let attr = attr_res?;
             if attr.key.as_namespace_binding().is_some() {
                 continue;
             }
-            let (attr_ns, attr_local) = self.reader.resolver().resolve_attribute(attr.key);
+            let (attr_ns, attr_local) = self.reader.resolve_attribute_at(attr.key, AttrResolveSite::ControlScan);
             match (attr_ns, attr_local.as_ref()) {
-                (ResolveResult::Bound(Namespace(ns)), b"Ignorable") if ns == NS_MC.as_bytes() => {
+                (AttributeNamespace::Bound(handle), b"Ignorable") if handle.is_mc() => {
                     if let Err(limit) = self.push_ignorable_attr(&attr) {
                         return Ok(Err(limit));
                     }
                 }
-                (ResolveResult::Bound(Namespace(ns)), b"ProcessContent") if ns == NS_MC.as_bytes() => {
+                (AttributeNamespace::Bound(handle), b"ProcessContent") if handle.is_mc() => {
                     if let Err(limit) = self.push_process_content_attr(&attr) {
                         return Ok(Err(limit));
                     }
                 }
-                (ResolveResult::Bound(Namespace(ns)), b"MustUnderstand") if ns == NS_MC.as_bytes() => {
+                (AttributeNamespace::Bound(handle), b"MustUnderstand") if handle.is_mc() => {
                     // Measured negative (critic-probes M1/M2, 2026-12-05): Windows Word does
                     // not enforce mc:MustUnderstand in this carrier.
                 }
-                (ResolveResult::Unknown(_), b"Ignorable") => {
+                (AttributeNamespace::Obscured | AttributeNamespace::Undeclared, b"Ignorable") => {
                     self.unresolved_ignorable_depth += 1;
                 }
-                (ResolveResult::Unknown(_), b"ProcessContent") => {
+                (AttributeNamespace::Obscured | AttributeNamespace::Undeclared, b"ProcessContent") => {
                     self.unresolved_process_content_depth += 1;
                 }
                 _ => {}
@@ -1538,7 +2164,7 @@ impl<'a> MceProjector<'a> {
         observation_contract! {
             rules: "-";
             collections: "field.ignorable_strip_log*2,field.ignorable_strip_set*2";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits (at most 4,096 distinct strip IDs)";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
@@ -1555,18 +2181,18 @@ impl<'a> MceProjector<'a> {
                 self.unresolved_ignorable_depth += 1;
                 continue;
             };
-            if self.ignorable_strip_set.contains(&handle.id) {
+            if self.ignorable_strip_set.contains(&handle.id()) {
                 continue;
             }
             // ECMA-376 Part 3 §10.1.1: the MC namespace itself is never ignorable.
-            if (self.classify_uri_handle(handle) & (URI_CLASS_MC | URI_CLASS_IGNORABLE_KEEP)) != 0 {
+            if handle.is_mc() || handle.is_ignorable_keep() {
                 continue;
             }
             if self.ignorable_strip_log.len() >= MAX_SCOPE_ENTRIES {
                 return Err(BudgetLimit::Scope);
             }
-            if self.ignorable_strip_set.insert(handle.id) {
-                self.ignorable_strip_log.push(handle.id);
+            if self.ignorable_strip_set.insert(handle.id()) {
+                self.ignorable_strip_log.push(handle.id());
             }
         }
         Ok(())
@@ -1575,10 +2201,10 @@ impl<'a> MceProjector<'a> {
     fn push_process_content_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
         observation_contract! {
             rules: "-";
-            collections: "field.process_content_locals*1,field.process_content_log*2,field.process_content_wildcards*1";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            collections: "field.process_content_local_index*1,field.process_content_log*3,field.process_content_wildcards*1";
+            scope: "indexed mc:ProcessContent rule installation capped at 4,096 active rule occurrences including duplicates and wildcards";
+            loss: "malformed/obscured attribute value, invalid or unresolved token, broken log link, or MCE scope-table budget";
+            fallback: "increment unresolved_process_content_depth on invalid/unresolved tokens or broken log links, and return BudgetLimit::Scope on capacity exhaustion";
             package_loss: "independent";
         }
 
@@ -1606,16 +2232,35 @@ impl<'a> MceProjector<'a> {
             }
             self.process_content_rule_count += 1;
             if local_name == "*" {
-                if self.process_content_wildcards.insert(handle.id) {
-                    self.process_content_log.push(ProcessContentEntry::Wildcard(handle.id));
+                if self.process_content_wildcards.insert(handle.id()) {
+                    self.process_content_log.push(ProcessContentEntry::Wildcard(handle.id()));
+                    #[cfg(test)]
+                    {
+                        self.pc_install_work.wildcard_inserts += 1;
+                    }
                 }
             } else {
                 let local_bytes = local_name.as_bytes();
-                let locals = self.process_content_locals.entry(handle.id).or_default();
-                if !locals.contains(local_bytes) {
-                    let boxed: Box<[u8]> = Box::from(local_bytes);
-                    locals.insert(boxed.clone());
-                    self.process_content_log.push(ProcessContentEntry::Local(handle.id, boxed));
+                let hash = self.hash_local_bytes(local_bytes, PcPhase::Install);
+                let key = LocalRuleKey(handle.id(), local_bytes.len(), hash);
+                match self.find_local(key, local_bytes, PcPhase::Install) {
+                    LocalMatch::Matched => {}
+                    LocalMatch::NotMatched => {
+                        let new_idx = self.process_content_log.len();
+                        let prev_head = self.process_content_local_index.insert(key, new_idx);
+                        let payload = LocalPayload::new(local_bytes);
+                        #[cfg(test)]
+                        {
+                            self.pc_install_work.local_index_updates += 1;
+                            self.pc_install_work.local_payload_copies += 1;
+                            self.pc_install_work.local_payload_copied_bytes += payload.len();
+                            self.pc_local_payload_alloc.record_alloc(payload.len());
+                        }
+                        self.process_content_log.push(ProcessContentEntry::Local(key, payload, prev_head));
+                    }
+                    LocalMatch::CorruptLink => {
+                        self.unresolved_process_content_depth += 1;
+                    }
                 }
             }
         }
@@ -1750,7 +2395,7 @@ fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) ->
         if attr.key.as_namespace_binding().is_some() {
             continue;
         }
-        let (attr_ns, local) = reader.resolve_attribute(attr.key);
+        let (attr_ns, local) = reader.resolve_attribute_at(attr.key, AttrResolveSite::SkippedCheck);
         let local_bytes = local.into_inner();
         match attr_ns {
             AttributeNamespace::Unbound | AttributeNamespace::Undeclared => continue,
@@ -1759,7 +2404,8 @@ fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) ->
                     binding_obscured = true;
                 }
             }
-            AttributeNamespace::Bound(uri_id) => {
+            AttributeNamespace::Bound(handle) => {
+                let uri_id = handle.id();
                 let key_pos = attr.key.as_ref().as_ptr().addr().saturating_sub(raw.as_ptr().addr());
                 if let Some(map) = seen_bound.as_mut() {
                     if let Some(prev_pos) = map.insert((uri_id, local_bytes), key_pos) {
@@ -1850,7 +2496,7 @@ fn is_xml_ncname(s: &str) -> bool {
 /// - Otherwise every listed prefix resolves to a canonical URI handle: returns
 ///   [`ChoiceEval::Supported`] iff ALL URIs classify as [`RequiresSupport::Supported`],
 ///   and [`ChoiceEval::Unsupported`] if any URI classifies as [`RequiresSupport::Unsupported`].
-fn eval_choice_requires(element: &BytesStart<'_>, reader: &mut XmlReader<'_>, #[cfg(test)] work: &mut ScopeMatchWork) -> ChoiceEval {
+fn eval_choice_requires(element: &BytesStart<'_>, reader: &XmlReader<'_>) -> ChoiceEval {
     let mut found = None;
     for attr_res in element.attributes() {
         let Ok(attr) = attr_res else { return ChoiceEval::Unresolved };
@@ -1872,7 +2518,7 @@ fn eval_choice_requires(element: &BytesStart<'_>, reader: &mut XmlReader<'_>, #[
         let Some(handle) = is_xml_ncname(prefix).then(|| reader.resolve_prefix_id(prefix.as_bytes())).flatten() else {
             return ChoiceEval::Unresolved;
         };
-        if (classify_uri_handle_on(reader, handle, work) & URI_CLASS_REQUIRES_SUPPORTED) == 0 {
+        if !handle.is_requires_supported() {
             any_unsupported = true;
         }
     }
