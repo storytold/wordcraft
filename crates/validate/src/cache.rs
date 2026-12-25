@@ -434,20 +434,32 @@ fn facts_weight(f: &StoryFacts) -> usize {
     w.saturating_add(observed_weight(&f.num_ids, DecimalId::heap_capacity))
 }
 
-/// Conservative upper bound on the heap bytes allocated by a `HashMap<K, V>` with `cap` capacity.
-fn hashmap_table_bytes<K, V>(cap: usize) -> usize {
+/// Power-of-two bucket count for a hash table with `cap` reported insertion capacity.
+fn hashmap_buckets(cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
-    // Rust's `HashMap` (hashbrown) allocates a power-of-two bucket count `B` such that
+    // Rust's `HashMap`/`HashSet` (hashbrown) allocates a power-of-two bucket count `B` such that
     // `cap == B - 1` for `B < 8` and `cap == B * 7 / 8` for `B >= 8`.
-    let buckets = if cap < 4 { 4 } else { cap.saturating_mul(8).saturating_add(6).saturating_div(7).next_power_of_two() };
-    let entry_bytes = buckets.saturating_mul(std::mem::size_of::<(K, V)>());
+    if cap < 4 { 4 } else { cap.saturating_mul(8).saturating_add(6).saturating_div(7).checked_next_power_of_two().unwrap_or(usize::MAX) }
+}
+
+/// Conservative upper bound on the heap bytes allocated by a hash table of `buckets` slots of `T`.
+fn hashtable_bytes_for_buckets<T>(buckets: usize) -> usize {
+    if buckets == 0 {
+        return 0;
+    }
+    let entry_bytes = buckets.saturating_mul(std::mem::size_of::<T>());
     // Control bytes (1 per bucket) plus one SIMD group width and table alignment (conservatively
     // 32 bytes to cover 16-byte SSE2/NEON and 32-byte AVX2 groups).
-    let align = std::mem::align_of::<(K, V)>().max(32);
-    let data_padded = entry_bytes.saturating_add(align - 1) & !(align - 1);
+    let align = std::mem::align_of::<T>().max(32);
+    let data_padded = entry_bytes.checked_add(align - 1).map_or(usize::MAX, |n| n & !(align - 1));
     data_padded.saturating_add(buckets).saturating_add(align)
+}
+
+/// Conservative upper bound on the heap bytes allocated by a `HashMap<K, V>` with `cap` capacity.
+fn hashmap_table_bytes<K, V>(cap: usize) -> usize {
+    hashtable_bytes_for_buckets::<(K, V)>(hashmap_buckets(cap))
 }
 
 /// Conservative upper bound on the `HashMap<K, V>` table heap after inserting one new key when
@@ -456,20 +468,38 @@ fn hashmap_next_table_bytes<K, V>(len: usize, cap: usize) -> usize {
     if len < cap {
         return hashmap_table_bytes::<K, V>(cap);
     }
-    let next_cap = if cap == 0 { 3 } else { cap.saturating_mul(2).max(7) };
-    hashmap_table_bytes::<K, V>(next_cap)
+    let buckets = hashmap_buckets(cap);
+    let next_buckets = if buckets == 0 { 4 } else { buckets.saturating_mul(2) };
+    hashtable_bytes_for_buckets::<(K, V)>(next_buckets)
 }
 
-/// Hash-table overhead bytes of `in_flight` not already covered by per-element
-/// `Identity::weight()` in `reserved`.
-fn in_flight_spare_bytes(len: usize, cap: usize) -> usize {
-    hashmap_table_bytes::<Identity, ()>(cap).saturating_sub(len.saturating_mul(std::mem::size_of::<Identity>()))
+/// Hash-table overhead bytes of `in_flight` for a backing table of `buckets` slots not already
+/// covered by per-element `Identity::weight()` in `reserved`.
+fn in_flight_spare_bytes(len: usize, buckets: usize) -> usize {
+    hashtable_bytes_for_buckets::<Identity>(buckets).saturating_sub(len.saturating_mul(std::mem::size_of::<Identity>()))
+}
+
+/// Conservative bucket count of `in_flight` after inserting one more identity.
+///
+/// Tracks the conservative high-water `charged_buckets` rather than `cap` alone: removals leave
+/// deleted slots that reduce `HashSet::capacity()` while the backing allocation stays in place,
+/// and when `len >= cap` (zero growth left) an insertion can double the backing allocation even
+/// when `cap` is below half the table's full capacity.
+fn in_flight_next_buckets(len: usize, cap: usize, charged_buckets: usize) -> usize {
+    let current = charged_buckets.max(hashmap_buckets(cap));
+    if len < cap {
+        current
+    } else if current == 0 {
+        4
+    } else {
+        current.saturating_mul(2)
+    }
 }
 
 /// Hash-table overhead bytes of `in_flight` after inserting one more identity.
-fn in_flight_next_spare_bytes(len: usize, cap: usize) -> usize {
+fn in_flight_next_spare_bytes(len: usize, cap: usize, charged_buckets: usize) -> usize {
     let next_len = len.saturating_add(1);
-    hashmap_next_table_bytes::<Identity, ()>(len, cap).saturating_sub(next_len.saturating_mul(std::mem::size_of::<Identity>()))
+    in_flight_spare_bytes(next_len, in_flight_next_buckets(len, cap, charged_buckets))
 }
 
 /// One cached entry identity: the exactly-compared header and name fields under a digest, the
@@ -585,6 +615,9 @@ struct State {
     entries_weight: usize,
     /// Charged weight of the `records` hash table's own allocation.
     table_weight: usize,
+    /// Conservative bucket count of `in_flight`'s backing hash table. Never decreases on removal;
+    /// cleared only when `in_flight` becomes empty and is replaced with `HashSet::new()`.
+    in_flight_buckets: usize,
     /// Budget promised to outstanding claims (released when each settles).
     reserved: usize,
     stats: PartCacheStats,
@@ -596,14 +629,14 @@ impl State {
     fn retained_weight(&self) -> usize {
         observation_contract! {
             rules: "-";
-            collections: "field.in_flight*2";
-            scope: "cache memory accounting across stored entries, hash table, and in-flight buffer capacity";
+            collections: "field.in_flight*1";
+            scope: "cache memory accounting across stored entries, hash table, and conservative in-flight table charge";
             loss: "none";
             fallback: "saturating arithmetic avoids overflow";
             package_loss: "independent";
         }
 
-        self.entries_weight.saturating_add(self.table_weight).saturating_add(in_flight_spare_bytes(self.in_flight.len(), self.in_flight.capacity()))
+        self.entries_weight.saturating_add(self.table_weight).saturating_add(in_flight_spare_bytes(self.in_flight.len(), self.in_flight_buckets))
     }
 
     /// The stored fragment for `id`, if any.
@@ -712,7 +745,7 @@ impl State {
         };
         self.records.insert(id.blob.digest, Box::new(Bucket { head: record, more: Box::default() }));
         self.entries_weight = self.entries_weight.saturating_add(added);
-        self.table_weight = hashmap_table_bytes::<[u8; 32], Box<Bucket>>(self.records.capacity());
+        self.table_weight = self.table_weight.max(hashmap_table_bytes::<[u8; 32], Box<Bucket>>(self.records.capacity()));
         self.stats.inserts = self.stats.inserts.saturating_add(1);
         true
     }
@@ -853,7 +886,7 @@ impl PartCache {
     pub(crate) fn lookup_or_claim(&self, blob: &BlobId, name: &str, part_bytes: u64, key: &FragKey, reserve: usize) -> Option<Lookup<'_>> {
         observation_contract! {
             rules: "-";
-            collections: "field.in_flight*3";
+            collections: "field.in_flight*4";
             scope: "single-flight lookup/claim with upfront budget reservation in PartCache";
             loss: "none";
             fallback: "returns None on budget exhaustion so caller scans uncached";
@@ -871,7 +904,7 @@ impl PartCache {
         }
         let in_flight = id.clone();
         let reserve = reserve.clamp(MIN_RESERVE, FRAGMENT_CAP).saturating_add(id.weight()).saturating_add(in_flight.weight());
-        let next_spare = in_flight_next_spare_bytes(state.in_flight.len(), state.in_flight.capacity());
+        let next_spare = in_flight_next_spare_bytes(state.in_flight.len(), state.in_flight.capacity(), state.in_flight_buckets);
         let next_retained = state.entries_weight.saturating_add(state.table_weight).saturating_add(next_spare);
         if next_retained.saturating_add(state.reserved).saturating_add(reserve) > self.budget {
             state.stats.bypassed = state.stats.bypassed.saturating_add(1);
@@ -879,6 +912,7 @@ impl PartCache {
         }
         state.reserved = state.reserved.saturating_add(reserve);
         state.in_flight.insert(in_flight);
+        state.in_flight_buckets = state.in_flight_buckets.max(hashmap_buckets(state.in_flight.capacity()));
         Some(Lookup::Claimed(Claim { cache: self, id: Some(id), reserve }))
     }
 
@@ -919,6 +953,7 @@ impl PartCache {
                 state.in_flight.remove(&id);
                 if state.in_flight.is_empty() {
                     state.in_flight = HashSet::new();
+                    state.in_flight_buckets = 0;
                 }
                 let remaining = id.weight();
                 state.reserved = state.reserved.saturating_sub(reserve.saturating_sub(remaining));
@@ -1059,18 +1094,81 @@ pub(crate) fn capture_raw_span(zip: &mut zip::ZipArchive<SliceTap<'_>>, index: u
 mod tests {
     use super::*;
 
-    /// Independently measure the cache state's retained heap bytes directly from its live container
-    /// capacities and owned allocations, without reading `entries_weight` or `table_weight`.
+    /// Independent lower bound on `in_flight`'s backing table bytes, computed solely from live
+    /// element memory addresses (`max_addr - min_addr + size_of::<Identity>()`). Does not consult
+    /// `HashSet::capacity()` or any cache accounting field.
+    fn in_flight_addr_span_bytes(set: &HashSet<Identity>) -> usize {
+        let mut min_addr = usize::MAX;
+        let mut max_addr = 0usize;
+        for id in set {
+            let addr = std::ptr::from_ref(id).addr();
+            min_addr = min_addr.min(addr);
+            max_addr = max_addr.max(addr);
+        }
+        if min_addr == usize::MAX { 0 } else { max_addr.saturating_sub(min_addr).saturating_add(std::mem::size_of::<Identity>()) }
+    }
+
+    /// Independent lower bound on `records`'s backing table bytes from live key addresses.
+    fn records_addr_span_bytes(map: &HashMap<[u8; 32], Box<Bucket>>) -> usize {
+        let mut min_addr = usize::MAX;
+        let mut max_addr = 0usize;
+        for key in map.keys() {
+            let addr = std::ptr::from_ref(key).addr();
+            min_addr = min_addr.min(addr);
+            max_addr = max_addr.max(addr);
+        }
+        if min_addr == usize::MAX { 0 } else { max_addr.saturating_sub(min_addr).saturating_add(std::mem::size_of::<([u8; 32], Box<Bucket>)>()) }
+    }
+
+    /// Independently measure a conservative lower bound on retained bytes using ONLY live element
+    /// address spans and stored allocations (zero reliance on `HashSet::capacity()` or hash-table
+    /// bucket rounding formulas). Returns `(in_flight_table_lb, cached_roots_bytes, total_lb)`.
+    fn independent_retained_lower_bound(state: &State) -> (usize, usize, usize) {
+        let in_flight_table_lb = in_flight_addr_span_bytes(&state.in_flight);
+        let in_flight_names: usize = state.in_flight.iter().map(|id| id.name.capacity()).sum();
+        let records_table_lb = records_addr_span_bytes(&state.records);
+        let mut cached_roots_bytes = 0usize;
+        let mut stored_entries = 0usize;
+        for bucket in state.records.values() {
+            stored_entries += std::mem::size_of::<Bucket>();
+            stored_entries += bucket.more.len() * std::mem::size_of::<Record>();
+            for record in std::iter::once(&bucket.head).chain(bucket.more.iter()) {
+                stored_entries += record.name.len();
+                stored_entries += record.more.len() * std::mem::size_of::<(FragKey, Arc<Fragment>)>();
+                for (_, frag) in std::iter::once(&record.head).chain(record.more.iter()) {
+                    cached_roots_bytes += frag.root_element.as_ref().map_or(0, CachedRoot::heap_capacity);
+                    stored_entries += frag.weight();
+                }
+            }
+        }
+        let total_lb = in_flight_table_lb + in_flight_names + records_table_lb + stored_entries;
+        (in_flight_table_lb, cached_roots_bytes, total_lb)
+    }
+
+    /// Independently measure the cache state's retained heap bytes directly from its live
+    /// container allocations and live element address spans, without reading `entries_weight` or
+    /// `table_weight` and without trusting `HashSet::capacity()` alone across removals.
     fn measure_state_retained_bytes(state: &State) -> usize {
         let mut total = 0usize;
-        // 1. HashMap bucket table allocation (power-of-two buckets × (entry + ctrl byte) + group).
+        // 1. HashMap bucket table allocation (power-of-two buckets × (entry + ctrl byte) + group),
+        // bounded below by the live key address span.
         let cap = state.records.capacity();
-        if cap > 0 {
-            let buckets = if cap < 4 { 4 } else { (cap * 8).div_ceil(7).next_power_of_two() };
-            let entry_bytes = buckets * std::mem::size_of::<([u8; 32], Box<Bucket>)>();
+        let records_cap_buckets = if cap == 0 {
+            0
+        } else if cap < 4 {
+            4
+        } else {
+            (cap * 8).div_ceil(7).next_power_of_two()
+        };
+        let records_span = records_addr_span_bytes(&state.records);
+        let records_span_slots = records_span.div_ceil(std::mem::size_of::<([u8; 32], Box<Bucket>)>());
+        let records_span_buckets = if records_span_slots == 0 { 0 } else { records_span_slots.max(4).next_power_of_two() };
+        let records_buckets = records_cap_buckets.max(records_span_buckets);
+        if records_buckets > 0 {
+            let entry_bytes = records_buckets * std::mem::size_of::<([u8; 32], Box<Bucket>)>();
             let align = std::mem::align_of::<([u8; 32], Box<Bucket>)>().max(16);
             let data_padded = entry_bytes.div_ceil(align) * align;
-            total += data_padded + buckets + align;
+            total += (data_padded + records_buckets + align).max(records_span);
         }
         // 2. Every Box<Bucket>, Record, overflow slice, owned name, and Arc<Fragment>.
         for bucket in state.records.values() {
@@ -1086,13 +1184,25 @@ mod tests {
             }
         }
         // 3. `in_flight` HashSet backing allocation and every retained `Identity` name.
+        // Removals leave tombstones that can shrink `HashSet::capacity()` while the backing array
+        // stays allocated, so combine reported capacity with the live element address span.
         let in_flight_cap = state.in_flight.capacity();
-        if in_flight_cap > 0 {
-            let buckets = if in_flight_cap < 4 { 4 } else { (in_flight_cap * 8).div_ceil(7).next_power_of_two() };
+        let cap_buckets = if in_flight_cap == 0 {
+            0
+        } else if in_flight_cap < 4 {
+            4
+        } else {
+            (in_flight_cap * 8).div_ceil(7).next_power_of_two()
+        };
+        let span_bytes = in_flight_addr_span_bytes(&state.in_flight);
+        let span_slots = span_bytes.div_ceil(std::mem::size_of::<Identity>());
+        let span_buckets = if span_slots == 0 { 0 } else { span_slots.max(4).next_power_of_two() };
+        let buckets = cap_buckets.max(span_buckets);
+        if buckets > 0 {
             let entry_bytes = buckets * std::mem::size_of::<Identity>();
             let align = std::mem::align_of::<Identity>().max(16);
             let data_padded = entry_bytes.div_ceil(align) * align;
-            total += data_padded + buckets + align;
+            total += (data_padded + buckets + align).max(span_bytes);
         }
         for id in &state.in_flight {
             total += id.name.capacity();
@@ -1233,7 +1343,7 @@ mod tests {
         assert!(none.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0).is_none());
         assert_eq!(none.stats().bypassed, 1);
 
-        let two = PartCache::with_budget(2 * (MIN_RESERVE + 2 * (std::mem::size_of::<Identity>() + "a.xml".len())) + in_flight_spare_bytes(2, 3));
+        let two = PartCache::with_budget(2 * (MIN_RESERVE + 2 * (std::mem::size_of::<Identity>() + "a.xml".len())) + in_flight_spare_bytes(2, 4));
         let Some(Lookup::Claimed(a)) = two.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0) else { panic!("room for one") };
         let Some(Lookup::Claimed(b)) = two.lookup_or_claim(&blob(b"b"), "b.xml", 1, &key, 0) else { panic!("room for two") };
         assert!(two.lookup_or_claim(&blob(b"c"), "c.xml", 1, &key, 0).is_none());
@@ -1434,50 +1544,385 @@ mod tests {
         assert!(state.retained_weight() <= budget, "charged {} > budget {budget}", state.retained_weight());
     }
 
+    /// Return the indices into `claims` whose corresponding `in_flight` identities occupy the
+    /// lowest and highest memory addresses in `state.in_flight`.
+    fn extreme_address_claim_indices(state: &State, claims: &[Claim<'_>]) -> (usize, usize) {
+        let mut min_entry: Option<(usize, usize)> = None;
+        let mut max_entry: Option<(usize, usize)> = None;
+        for (idx, claim) in claims.iter().enumerate() {
+            let id = claim.id.as_ref().expect("live claim carries identity");
+            let stored = state.in_flight.get(id).expect("live claim is in `in_flight`");
+            let addr = std::ptr::from_ref(stored).addr();
+            if min_entry.is_none_or(|(best, _)| addr < best) {
+                min_entry = Some((addr, idx));
+            }
+            if max_entry.is_none_or(|(best, _)| addr > best) {
+                max_entry = Some((addr, idx));
+            }
+        }
+        (min_entry.expect("non-empty claims").1, max_entry.expect("non-empty claims").1)
+    }
+
+    /// Build a stored ZIP matching the first three entries of `cache_tests::package("<w:p/>", "",
+    /// "", "")` plus `customXml/big.xml` containing `<a xmlns='…'/>` with `ns_len` ASCII `x` bytes.
+    fn stored_zip_with_big_custom_xml(ns_len: usize) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        const CT_RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType=""/><Override PartName="/word/styles.xml" ContentType="{}"/><Override PartName="/word/theme/theme1.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/></Types>"#,
+            crate::package::MAIN_CONTENT_TYPE,
+            crate::package::STYLES_CONTENT_TYPE,
+            crate::package::THEME_CONTENT_TYPE,
+            crate::package::FOOTNOTES_CONTENT_TYPE
+        );
+        let root = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let document = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{}" xmlns:r="{}"><w:body><w:p/><w:sectPr><w:headerReference w:type="default" r:id="rH"/></w:sectPr></w:body></w:document>"#,
+            crate::NS_W,
+            crate::NS_R
+        );
+        let big = format!("<a xmlns='{}'/>", "x".repeat(ns_len));
+        let entries = [
+            ("[Content_Types].xml", ct.into_bytes()),
+            ("_rels/.rels", root.into_bytes()),
+            ("word/document.xml", document.into_bytes()),
+            ("customXml/big.xml", big.into_bytes()),
+        ];
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            w.start_file(name, SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+            w.write_all(&data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    /// Assert that live retained allocations stay within both the cache's own conservative charge
+    /// and its configured byte budget, measured against both the raw address-distance lower bound
+    /// and `measure_state_retained_bytes`. Returns `(table_lb, cached_roots_bytes, total_lb, measured)`.
+    fn assert_live_bounds(cache: &PartCache, context: &str) -> (usize, usize, usize, usize) {
+        let state = cache.state.lock().unwrap();
+        let (table_lb, cached_roots_bytes, total_lb) = independent_retained_lower_bound(&state);
+        let measured = measure_state_retained_bytes(&state);
+        let live_in_flight: usize = state.in_flight.iter().map(Identity::weight).sum();
+        let charged = state.retained_weight();
+        assert!(
+            table_lb + cached_roots_bytes <= cache.budget,
+            "{context}: table_lb ({table_lb}) + cached_roots ({cached_roots_bytes}) = {} > budget ({}); cap={}, charged={charged}, reserved={}",
+            table_lb + cached_roots_bytes,
+            cache.budget,
+            state.in_flight.capacity(),
+            state.reserved
+        );
+        assert!(
+            total_lb <= cache.budget,
+            "{context}: total_lb ({total_lb}) > budget ({}); cap={}, charged={charged}, reserved={}",
+            cache.budget,
+            state.in_flight.capacity(),
+            state.reserved
+        );
+        assert!(
+            total_lb <= charged.saturating_add(live_in_flight),
+            "{context}: total_lb ({total_lb}) (table_lb={table_lb}, cap={}) > charged ({charged}) + live_in_flight ({live_in_flight})",
+            state.in_flight.capacity()
+        );
+        assert!(
+            measured <= cache.budget && measured <= charged.saturating_add(live_in_flight),
+            "{context}: measured ({measured}) exceeded budget ({}) or charged ({charged}) + live_in_flight ({live_in_flight})",
+            cache.budget
+        );
+        assert!(
+            charged.saturating_add(state.reserved) <= cache.budget,
+            "{context}: charged ({charged}) + reserved ({}) > budget ({})",
+            state.reserved,
+            cache.budget
+        );
+        (table_lb, cached_roots_bytes, total_lb, measured)
+    }
+
+    /// Assert that all in-flight claims and backing table allocations have been released cleanly.
+    fn assert_in_flight_released(cache: &PartCache) {
+        let state = cache.state.lock().unwrap();
+        assert_eq!(state.reserved, 0);
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.in_flight.capacity(), 0);
+        assert_eq!(state.in_flight_buckets, 0);
+        assert_eq!(in_flight_addr_span_bytes(&state.in_flight), 0);
+        assert!(measure_state_retained_bytes(&state) <= state.retained_weight());
+        assert!(state.retained_weight() <= cache.budget);
+    }
+
+    /// Claim `range` distinct identities from `cache`, returning the live claims.
+    fn take_distinct_claims<'a>(
+        cache: &'a PartCache,
+        tag: &str,
+        name_prefix: &str,
+        method: zip::CompressionMethod,
+        range: std::ops::Range<usize>,
+        key: &FragKey,
+        reserve: usize,
+    ) -> Vec<Claim<'a>> {
+        let limits = Limits::default();
+        let mut claims = Vec::with_capacity(range.len());
+        for i in range {
+            let blob = BlobId::of(format!("{tag}-{i}").as_bytes(), method, i as u32);
+            let name = format!("{name_prefix}{i}.xml");
+            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &name, limits.part_bytes, key, reserve) else {
+                panic!("claim {tag}-{i} should fit in budget {}", cache.budget);
+            };
+            claims.push(claim);
+        }
+        claims
+    }
+
+    /// Keep the two claims occupying the lowest and highest addresses in `in_flight`; drop or
+    /// fulfil the rest according to `settle_rest`.
+    fn keep_extreme_claims<'a>(cache: &'a PartCache, claims: Vec<Claim<'a>>, mut settle_rest: impl FnMut(Claim<'a>)) -> Vec<Claim<'a>> {
+        let (lo_idx, hi_idx) = {
+            let state = cache.state.lock().unwrap();
+            extreme_address_claim_indices(&state, &claims)
+        };
+        assert_ne!(lo_idx, hi_idx);
+        let mut survivors = Vec::with_capacity(2);
+        for (idx, claim) in claims.into_iter().enumerate() {
+            if idx == lo_idx || idx == hi_idx {
+                survivors.push(claim);
+            } else {
+                settle_rest(claim);
+            }
+        }
+        survivors
+    }
+
     #[test]
-    /// Holding and settling thousands of simultaneous claims in the `HashSet`-backed in-flight
-    /// table keeps actual retained heap strictly within charged weight and releases back to zero.
+    /// Holding, partially draining, performing an intervening claim/admission, and fully settling
+    /// thousands of simultaneous claims in the `HashSet`-backed in-flight table keeps actual
+    /// retained heap strictly within charged weight and releases back to zero.
     fn many_concurrent_claims_stay_budgeted_and_release_cleanly() {
         let cache = PartCache::new();
         let limits = Limits::default();
         let key = FragKey::new(PartRole::default(), &limits, false);
         let template = Arc::new(empty_fragment());
         let count = 2_000usize;
-        let mut claims = Vec::with_capacity(count);
-        let mut blobs = Vec::with_capacity(count);
+        let mut claims = take_distinct_claims(&cache, "part", "customXml/item", zip::CompressionMethod::Deflated, 0..count, &key, 64);
+
+        // Every outstanding claim reports InFlight without allocating extra entries.
         for i in 0..count {
             let blob = BlobId::of(format!("part-{i}").as_bytes(), zip::CompressionMethod::Deflated, i as u32);
             let name = format!("customXml/item{i}.xml");
-            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &name, limits.part_bytes, &key, 64) else {
-                panic!("claim {i} should fit in default budget");
-            };
-            blobs.push((blob, name));
-            claims.push(claim);
+            assert!(matches!(cache.lookup_or_claim(&blob, &name, limits.part_bytes, &key, 64), Some(Lookup::InFlight)));
         }
-        // Every outstanding claim reports InFlight without allocating extra entries.
-        for (blob, name) in &blobs {
-            assert!(matches!(cache.lookup_or_claim(blob, name, limits.part_bytes, &key, 64), Some(Lookup::InFlight)));
+        let (table_lb_2k, _, _, _) = assert_live_bounds(&cache, "2000 live claims");
+        assert!(table_lb_2k > 0);
+        assert_eq!(cache.state.lock().unwrap().in_flight.len(), count);
+
+        // Fill the same 4,096-bucket table to its 7/8 load threshold (3,584 entries) so partial
+        // removals leave deleted tombstones that shrink `HashSet::capacity()` while the 4,096-
+        // bucket allocation stays live.
+        let full_count = 3_584usize;
+        claims.extend(take_distinct_claims(&cache, "part", "customXml/item", zip::CompressionMethod::Deflated, count..full_count, &key, 64));
+        assert_eq!(cache.state.lock().unwrap().in_flight.len(), full_count);
+
+        // Partially settle: fulfil 3,582 claims while keeping the two extreme-address claims live.
+        let survivors = keep_extreme_claims(&cache, claims, |claim| assert!(claim.fulfil(64, &template)));
+        let (table_lb, _, _, _) = assert_live_bounds(&cache, "partially drained 4096-bucket table");
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.in_flight.len(), 2);
+            assert!(
+                state.in_flight.capacity() < full_count / 2,
+                "expected tombstones to shrink cap below {}, got {}",
+                full_count / 2,
+                state.in_flight.capacity()
+            );
+            assert!(table_lb > 400 << 10, "expected >400 KiB address span, got {table_lb} B");
+        }
+
+        // Intervening claim and fulfilment while the two extreme claims stay live.
+        let extra_blob = BlobId::of(b"intervening-part", zip::CompressionMethod::Deflated, 999_999);
+        let Some(Lookup::Claimed(extra)) = cache.lookup_or_claim(&extra_blob, "customXml/intervening.xml", limits.part_bytes, &key, 64) else {
+            panic!("intervening claim should fit in default budget");
+        };
+        assert!(extra.fulfil(64, &template));
+        assert_live_bounds(&cache, "after intervening claim/fulfil");
+
+        for claim in survivors {
+            assert!(claim.fulfil(64, &template));
+        }
+        assert_in_flight_released(&cache);
+        assert_eq!(cache.stats().inserts, (full_count + 1) as u64);
+    }
+
+    #[test]
+    /// Partial settlement followed by intervening fragment admission must stay strictly within a
+    /// 2 MiB budget when measured against an independent address-distance allocation lower bound.
+    fn partial_settlement_intervening_admission_stays_within_budget() {
+        let budget = 2 << 20;
+        let cache = PartCache::with_budget(budget);
+        let limits = Limits::default();
+        let key = FragKey::new(PartRole::default(), &limits, false);
+
+        // 1. Take 448 distinct claims (fills a 512-bucket HashSet), keep the two claims occupying
+        //    the lowest and highest addresses in `in_flight`, and drop the other 446.
+        let claims = take_distinct_claims(&cache, "claim", "p", zip::CompressionMethod::Stored, 0..448, &key, 64);
+        assert_eq!(cache.state.lock().unwrap().in_flight.len(), 448);
+        let survivors = keep_extreme_claims(&cache, claims, drop);
+
+        // 2. Validate a package with a 2,052,096-byte XML namespace in `customXml/big.xml` while
+        //    holding the two surviving claims.
+        let zip = stored_zip_with_big_custom_xml(2_052_096);
+        let cached_report = crate::validate_bytes_with_cache(&zip, &cache);
+        let plain_report = crate::validate_bytes(&zip);
+        assert_eq!(serde_json::to_string(&cached_report).unwrap(), serde_json::to_string(&plain_report).unwrap());
+
+        // 3. Check the independent address-distance allocation bound while the two claims are live.
+        let (table_lb, _, _, _) = assert_live_bounds(&cache, "after validate_bytes_with_cache with 2 live claims");
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.in_flight.len(), 2);
+            assert!(state.in_flight_buckets >= 512, "conservative bucket charge must not shrink: {}", state.in_flight_buckets);
+            assert!(table_lb > 40 << 10, "expected >40 KiB address-distance lower bound, got {table_lb} B");
+            assert!(state.stats.bypassed >= 1, "oversized reservation must bypass while 512-bucket table is live: {:?}", state.stats);
+        }
+
+        // 4. Also exercise the fragment-admission gate (`State::admit`) directly while the two
+        //    claims remain live: a small reservation succeeds, but fulfilling it with a
+        //    2,052,096-byte root-string fragment must be rejected rather than spending phantom
+        //    table savings.
+        let mut big_frag = empty_fragment();
+        big_frag.root_element = Some(CachedRoot::Resolved("x".repeat(2_052_096), "a".to_string()));
+        big_frag.compact();
+        let big_frag = Arc::new(big_frag);
+        let big_blob = BlobId::of(b"small-compressed-big-root", zip::CompressionMethod::Deflated, 777);
+        let Some(Lookup::Claimed(small_claim)) = cache.lookup_or_claim(&big_blob, "customXml/big-admit.xml", limits.part_bytes, &key, 64) else {
+            panic!("small reservation should fit beside two surviving claims");
+        };
+        assert!(!small_claim.fulfil(2_052_111, &big_frag), "fragment admission must reject oversized fragment while 512-bucket table is live");
+        assert!(!cache.insert(&big_blob, "customXml/big-admit.xml", limits.part_bytes, 2_052_111, key, &big_frag));
+        assert_live_bounds(&cache, "after direct State::admit rejections with 2 live claims");
+        assert!(cache.stats().rejected >= 2, "expected both admission paths to reject: {:?}", cache.stats());
+
+        // 5. Releasing the final two claims frees the backing table so the big fragment can now be
+        //    admitted cleanly within the same 2 MiB budget.
+        drop(survivors);
+        assert_in_flight_released(&cache);
+        let after_report = crate::validate_bytes_with_cache(&zip, &cache);
+        assert_eq!(serde_json::to_string(&after_report).unwrap(), serde_json::to_string(&plain_report).unwrap());
+        let (_, cached_roots_after, _, _) = assert_live_bounds(&cache, "after releasing claims and re-validating");
+        assert!(cached_roots_after >= 2_052_096, "big fragment should admit once backing table is released: {cached_roots_after}");
+    }
+
+    /// Fill `cache` with compacted filler fragments until at most `target_headroom` bytes of free
+    /// budget remain (leaving `> target_headroom - 8 KiB` for small reservations).
+    fn tighten_budget_headroom(cache: &PartCache, target_headroom: usize, key: FragKey) {
+        let limits = Limits::default();
+        let mut filler_idx = 0u32;
+        loop {
+            let remaining = {
+                let state = cache.state.lock().unwrap();
+                cache.budget.saturating_sub(state.retained_weight().saturating_add(state.reserved))
+            };
+            if remaining <= target_headroom {
+                break;
+            }
+            let pad = (remaining - (target_headroom - (4 << 10))).min(256 << 10);
+            let mut frag = empty_fragment();
+            frag.root_element = Some(CachedRoot::Resolved("f".repeat(pad), "a".to_string()));
+            frag.compact();
+            let blob = BlobId::of(format!("filler-{filler_idx}").as_bytes(), zip::CompressionMethod::Stored, filler_idx);
+            if !cache.insert(&blob, &format!("fill{filler_idx}.xml"), limits.part_bytes, pad as u64, key, &Arc::new(frag)) {
+                break;
+            }
+            filler_idx += 1;
+        }
+    }
+
+    #[test]
+    /// Partial settlement followed by intervening reservations must not spend phantom table
+    /// savings when filling the rest of the cache budget.
+    fn partial_settlement_intervening_reservations_stay_within_budget() {
+        let budget = 2 << 20;
+        let cache = PartCache::with_budget(budget);
+        let limits = Limits::default();
+        let key = FragKey::new(PartRole::default(), &limits, false);
+
+        let claims = take_distinct_claims(&cache, "res-a", "a", zip::CompressionMethod::Stored, 0..448, &key, 64);
+        let mut live = keep_extreme_claims(&cache, claims, drop);
+
+        // Request large reservations to spend every remaining byte of budget without doubling the
+        // 512-bucket table, testing that `lookup_or_claim` cannot spend phantom savings.
+        for j in 0..32usize {
+            let blob = BlobId::of(format!("intervene-a-{j}").as_bytes(), zip::CompressionMethod::Stored, 10_000 + j as u32);
+            if let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &format!("b{j}.xml"), limits.part_bytes, &key, 128 << 10) {
+                live.push(claim);
+            }
+            assert_live_bounds(&cache, &format!("intervening reservation step {j}"));
+        }
+        assert!(cache.stats().bypassed > 0, "intervening reservations must hit the budget ceiling");
+        drop(live);
+        assert_in_flight_released(&cache);
+    }
+
+    #[test]
+    /// When tombstones exhaust `growth_left` (`len == cap`) in a partially drained 512-bucket
+    /// table, `lookup_or_claim` must charge potential doubling from `in_flight_buckets` (512 ->
+    /// 1024) rather than doubling `cap`, bypassing claims that would otherwise blow the budget.
+    fn partial_settlement_tombstone_growth_stays_within_budget() {
+        let budget = 2 << 20;
+        let cache = PartCache::with_budget(budget);
+        let limits = Limits::default();
+        let key = FragKey::new(PartRole::default(), &limits, false);
+
+        let claims = take_distinct_claims(&cache, "res-b", "g", zip::CompressionMethod::Stored, 0..448, &key, 64);
+        let (lo_idx, hi_idx) = {
+            let state = cache.state.lock().unwrap();
+            extreme_address_claim_indices(&state, &claims)
+        };
+        let mut live: Vec<Claim<'_>> = Vec::with_capacity(260);
+        for (idx, claim) in claims.into_iter().enumerate() {
+            if idx == lo_idx || idx == hi_idx || (live.len() < 220 && idx % 2 == 0) {
+                live.push(claim);
+            } else {
+                drop(claim);
+            }
+        }
+        // Refill until `len == cap` (zero growth_left) while the 512-bucket table holds tombstones.
+        for refill in 0..256u32 {
+            let at_cap = {
+                let state = cache.state.lock().unwrap();
+                state.in_flight.len() >= state.in_flight.capacity()
+            };
+            if at_cap {
+                break;
+            }
+            let blob = BlobId::of(format!("refill-{refill}").as_bytes(), zip::CompressionMethod::Stored, 20_000 + refill);
+            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &format!("r{refill}.xml"), limits.part_bytes, &key, 64) else {
+                panic!("refill claim {refill} should fit");
+            };
+            live.push(claim);
         }
         {
             let state = cache.state.lock().unwrap();
-            let actual = measure_state_retained_bytes(&state);
-            let live_in_flight: usize = state.in_flight.iter().map(Identity::weight).sum();
-            assert_eq!(state.in_flight.len(), count);
-            assert!(
-                actual <= state.retained_weight().saturating_add(live_in_flight),
-                "actual {actual} > charged retained {} + live_in_flight {live_in_flight}",
-                state.retained_weight()
-            );
-            assert!(state.retained_weight().saturating_add(state.reserved) <= cache.budget);
+            assert_eq!(state.in_flight.len(), state.in_flight.capacity(), "expected zero growth_left before doubling test");
+            assert_eq!(state.in_flight_buckets, 512, "expected 512-bucket table before doubling test");
         }
-        for claim in claims {
-            assert!(claim.fulfil(64, &template));
+        // Leave <= 24 KiB headroom: enough for one claim reserve (~4.3 KiB), not enough for a
+        // 512 -> 1024 bucket doubling (~62 KiB).
+        tighten_budget_headroom(&cache, 24 << 10, key);
+
+        for j in 0..64usize {
+            let blob = BlobId::of(format!("grow-{j}").as_bytes(), zip::CompressionMethod::Stored, 50_000 + j as u32);
+            if let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &format!("n{j}.xml"), limits.part_bytes, &key, 64) {
+                live.push(claim);
+            }
+            assert_live_bounds(&cache, &format!("tombstone growth step {j}"));
         }
-        let state = cache.state.lock().unwrap();
-        assert_eq!(state.reserved, 0);
-        assert!(state.in_flight.is_empty());
-        assert_eq!(state.in_flight.capacity(), 0);
-        assert_eq!(state.stats.inserts, count as u64);
-        assert!(measure_state_retained_bytes(&state) <= state.retained_weight());
+        assert!(cache.stats().bypassed > 0, "table-doubling claim must bypass when headroom is below 512->1024 growth");
+        drop(live);
+        assert_in_flight_released(&cache);
     }
 }
