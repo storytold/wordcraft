@@ -7964,6 +7964,33 @@ fn caret_navigation() {
 }
 
 #[test]
+fn select_text_can_include_field_results_in_document_order() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text":"名 "}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.field", json!({"instr":"FORMTEXT", "result":"[1] [1]"}));
+    run(&mut s, "text.insert", json!({"text":" [1]"}));
+    run(&mut s, "insert.field", json!({"instr":"REF Source", "result":"[1]"}));
+    let plain = run(&mut s, "select.text", json!({"text":"[1]"}));
+    assert_eq!(s.sel.anchor, Pos::body(0, "名 \u{fffc} ".len()));
+    assert_eq!(run(&mut s, "select.text", json!({"text":"[1]", "inFieldResults":false}))["anchor"], plain["anchor"]);
+    let first = run(&mut s, "select.text", json!({"text":"[1]", "inFieldResults":true}));
+    assert_eq!(first["inField"], true);
+    assert_eq!(s.sel.anchor, Pos::body(0, "名 ".len()));
+    assert_eq!(s.sel.focus, Pos::body(0, "名 \u{fffc}".len()));
+    let second = run(&mut s, "select.text", json!({"text":"[1]", "inFieldResults":true, "occurrence":2}));
+    assert_eq!(second["inField"], false);
+    assert_eq!(second["anchor"], plain["anchor"]);
+    let last = run(&mut s, "select.text", json!({"text":"[1]", "inFieldResults":true, "occurrence":3}));
+    assert_eq!(last["inField"], true);
+    assert_eq!(run(&mut s, "select.field", json!({"instr":" REF Source "}))["anchor"], last["anchor"]);
+    assert_eq!(s.sel.focus, s.doc.end_of(StoryRef::Body));
+    run(&mut s, "view.fieldCodes", json!({"value":true}));
+    let with_codes = run(&mut s, "select.text", json!({"text":"[1]", "inFieldResults":true}));
+    assert_eq!(with_codes["anchor"], plain["anchor"]);
+}
+
+#[test]
 fn select_text_does_not_wrap_large_occurrence_numbers() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "match match"}));
