@@ -100,6 +100,18 @@ where
     }
     let mut io = Io { out, err };
     if program {
+        // Like installed system fonts, profile fonts are startup inputs, never a writable
+        // font store for CLI commands. An embedding host manages its own process-wide database.
+        if !matches!(cli.command, args::Command::Commands(_) | args::Command::Parity(_) | args::Command::Validate(_))
+            && std::env::var_os("WORDCRAFT_NO_PREFS").is_none()
+            && let Some(dir) = wordcraft_control_key::settings_dir().map(|dir| dir.join("fonts"))
+            && dir.is_dir()
+        {
+            let (_, skipped) = wordcraft_fonts::FontDb::global().load_session_fonts(&dir);
+            if !skipped.is_empty() {
+                errln!(io, "wordcraft-cli: warning: skipped {} added font file(s)", skipped.len());
+            }
+        }
         // Language packs installed in the suite's font store are used; `proof.installPack` installs
         // only while the person has turned downloading on in the app.
         wordcraft_engine::packs::use_font_store(false);

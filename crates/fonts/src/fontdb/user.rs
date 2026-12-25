@@ -619,11 +619,22 @@ impl FontDb {
     /// why).
     pub fn load_user_fonts(&self, dir: &Path) -> (Vec<UserFont>, Vec<(String, String)>) {
         self.write_user().dir = Some(dir.to_path_buf());
+        self.read_user_fonts(dir, true)
+    }
+
+    /// Load the desktop profile's fonts for this process only. Leave the storage folder unset
+    /// and keep no deletion paths, so adding or removing a face cannot change the profile.
+    pub fn load_session_fonts(&self, dir: &Path) -> (Vec<UserFont>, Vec<(String, String)>) {
+        self.read_user_fonts(dir, false)
+    }
+
+    fn read_user_fonts(&self, dir: &Path, persistent: bool) -> (Vec<UserFont>, Vec<(String, String)>) {
         let mut loaded = Vec::new();
         let mut skipped = Vec::new();
         let Ok(rd) = std::fs::read_dir(dir) else { return (loaded, skipped) };
         let mut paths: Vec<PathBuf> = rd
             .flatten()
+            .filter(|e| persistent || e.file_type().is_ok_and(|t| t.is_file()))
             .map(|e| e.path())
             .filter(|p| p.is_file())
             .filter(|p| p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| STORED_EXTS.contains(&e.to_ascii_lowercase().as_str())))
@@ -638,10 +649,10 @@ impl FontDb {
                 Ok(_) => std::fs::read(&p).map_err(|e| UserFontError::Unusable(e.to_string())),
                 Err(e) => Err(UserFontError::Unusable(e.to_string())),
             };
-            let r = read.and_then(|b| decode_font_file(&b)).and_then(|sfnt| self.add_user_faces(&file, sfnt, Some(p.clone())));
+            let r = read.and_then(|b| decode_font_file(&b)).and_then(|sfnt| self.add_user_faces(&file, sfnt, persistent.then(|| p.clone())));
             match r {
                 Ok(mut f) => {
-                    // Its own file name, so removing it deletes this file.
+                    // Report the stored name even when this session only reads the file.
                     if let Some(u) = self.write_user().fonts.iter_mut().find(|u| u.face_ids == f.face_ids) {
                         u.file.clone_from(&file);
                     }
