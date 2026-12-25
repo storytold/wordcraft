@@ -9456,10 +9456,10 @@ mod budget_tests {
         );
     }
 
-    /// The field-reporting gate keys specifically on content-reference loss (`fld_state_unknown`),
-    /// not on the shared `unresolved_subset` note flag (which attribute references also set) and
-    /// not on unrelated fact/reference caps; unrelated pairing rules keep running on unresolved
-    /// content entities.
+    /// The field-reporting gate keys specifically on content-reference loss (`fld_state_unknown`)
+    /// and XML-walk completion, not on attribute-path entity flags (`unresolved_subset` or
+    /// `unchecked_replacement`) and not on unrelated fact/reference caps; unrelated pairing rules
+    /// keep running on unresolved content entities.
     #[test]
     fn extra_field_end_gate_keys_on_content_entity_not_attribute_ref_or_unrelated_caps() {
         let unused_zip = |unused_xml: String| {
@@ -9472,7 +9472,7 @@ mod budget_tests {
             ])
         };
 
-        // 1. Attribute entity reference with an unresolvable subset sets the shared
+        // 1a. Attribute entity reference with an unresolvable subset sets the shared
         // `unresolved_subset` note flag, but cannot introduce `<w:fldChar>` markup in XML 1.0, so
         // `FLD-UNBALANCED` still fires.
         let attr_only = unused_zip(format!(
@@ -9490,6 +9490,26 @@ mod budget_tests {
             attr_report.findings
         );
         assert_eq!(attr_report.verdict, Verdict::Fail, "attribute-only unresolved subset must keep Fail: {attr_report:?}");
+
+        // 1b. Fully-declared attribute entity alias whose replacement contains another reference
+        // yields `UncheckedReplacement` on the attribute path (`syntax_complete` becomes false,
+        // `fld_state_unknown` stays false). An attribute value cannot introduce `<w:fldChar>`
+        // markup, so a directly observed extra `w:fldChar end` must still fire `FLD-UNBALANCED`
+        // (#8911).
+        let attr_alias = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "00000001"><!ENTITY alias "&a;">]><w:document xmlns:w="{NS_W}"><w:body><w:p w:rsidR="&alias;"><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let attr_alias_report = validate_bytes(&attr_alias);
+        assert!(
+            attr_alias_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("replacement text")),
+            "attribute alias must still record the unchecked-replacement note: {:?}",
+            attr_alias_report.coverage_notes
+        );
+        assert!(
+            attr_alias_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/unused.xml")),
+            "attribute-only unchecked replacement must not suppress FLD-UNBALANCED: {attr_alias_report:?}"
+        );
+        assert_eq!(attr_alias_report.verdict, Verdict::Fail, "attribute-only unchecked replacement must keep Fail: {attr_alias_report:?}");
 
         // 2. Unrelated style-reference and relationship-reference fact caps do not suppress
         // extra `w:fldChar end`.
