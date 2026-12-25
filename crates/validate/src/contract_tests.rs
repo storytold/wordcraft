@@ -15,10 +15,11 @@
 //!    reviewed exception table for test/oracle fixtures.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -43,16 +44,10 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
 }
 
 fn audit_crate_boundary(crate_root: &Path) -> Result<(), String> {
-    let src_root = crate_root.join("src");
-    let tests_root = crate_root.join("tests");
-
-    let mut src_files = Vec::new();
-    collect_rs_files(&src_root, &mut src_files)?;
-    src_files.sort();
-
-    let mut test_files = Vec::new();
-    collect_rs_files(&tests_root, &mut test_files)?;
-    test_files.sort();
+    let collected = collect_crate_rs_files(crate_root)?;
+    let canon_crate_root = collected.canon_crate_root;
+    let src_files = collected.src_files;
+    let test_files = collected.test_files;
 
     // Reviewed token-precise exception table for test/oracle files outside `package::authority`.
     // Every entry names the EXACT `zip` crate identifiers and decoded raw-header signature tokens
@@ -124,6 +119,11 @@ fn audit_crate_boundary(crate_root: &Path) -> Result<(), String> {
 
     let mut visited_exception_files: BTreeSet<String> = BTreeSet::new();
     let mut saw_authority = false;
+    let mut canon_authority: Option<PathBuf> = None;
+    let mut canon_contracts_generated: Option<PathBuf> = None;
+    let mut audited_full_canonical: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut audited_prod_canonical: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut mod_queue: VecDeque<PendingModuleFile> = VecDeque::new();
 
     for path in src_files.iter().chain(test_files.iter()) {
         let rel = path
@@ -132,75 +132,41 @@ fn audit_crate_boundary(crate_root: &Path) -> Result<(), String> {
             .to_string_lossy()
             .replace('\\', "/");
         if rel == "src/contracts_generated.rs" {
+            canon_contracts_generated = Some(fs::canonicalize(path).map_err(|e| format!("failed to canonicalize {rel}: {e}"))?);
             continue;
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {rel}: {e}"))?;
         let all_tokens = try_parse_tokens(&raw, &rel)?;
+        let canon = fs::canonicalize(path).map_err(|e| format!("failed to canonicalize {rel}: {e}"))?;
 
         if rel == "src/package/authority.rs" {
             saw_authority = true;
+            canon_authority = Some(canon);
             let prod_tokens = strip_cfg_test_items(&all_tokens);
             check_authority_pub_surface(&prod_tokens)?;
+            mod_queue.push_back(PendingModuleFile { path: path.clone(), rel, owns_dir: false, is_prod_src: true, tokens: all_tokens });
             continue;
         }
 
+        let is_prod_src = rel.starts_with("src/") && !rel.ends_with("_tests.rs");
         // 1. Production code in `src/` (excluding `*_tests.rs` and `#[cfg(test)]` items):
         //    zero exceptions for any raw ZIP, authority-internal, or capability token.
-        if rel.starts_with("src/") && !rel.ends_with("_tests.rs") {
-            let prod_tokens = strip_cfg_test_items(&all_tokens);
-            let prod_audit = audit_tokens(&prod_tokens);
-            if !prod_audit.forbidden_authority.is_empty() {
-                return Err(format!(
-                    "authority boundary violation in {rel} (production): forbidden tokens {:?} found outside package::authority",
-                    prod_audit.forbidden_authority
-                ));
-            }
-            if !prod_audit.forbidden_struct_literals.is_empty() {
-                return Err(format!(
-                    "authority boundary violation in {rel} (production): forbidden struct literals {:?} found outside package::authority",
-                    prod_audit.forbidden_struct_literals
-                ));
-            }
-            if !prod_audit.zip_and_raw.is_empty() {
-                return Err(format!(
-                    "authority boundary violation in {rel} (production): forbidden ZIP/raw-header tokens {:?} found outside package::authority",
-                    prod_audit.zip_and_raw
-                ));
-            }
+        if is_prod_src {
+            audit_production_tokens(&all_tokens, &rel)?;
+            audited_prod_canonical.insert(canon.clone());
         }
 
         // 2. Full file (including `#[cfg(test)]`, `*_tests.rs`, and `tests/**`):
-        //    - Authority-internal and capability tokens have ZERO exceptions.
-        let full_audit = audit_tokens(&all_tokens);
-        if !full_audit.forbidden_authority.is_empty() {
-            return Err(format!(
-                "authority boundary violation in {rel}: forbidden tokens {:?} found outside package::authority",
-                full_audit.forbidden_authority
-            ));
-        }
-        if !full_audit.forbidden_struct_literals.is_empty() {
-            return Err(format!(
-                "authority boundary violation in {rel}: forbidden struct literals {:?} found outside package::authority",
-                full_audit.forbidden_struct_literals
-            ));
-        }
+        audit_full_tokens(&all_tokens, &rel, &reviewed_exceptions, Some(&mut visited_exception_files))?;
+        audited_full_canonical.insert(canon);
 
-        //    - ZIP reader/writer identifiers and decoded raw-header signatures require an exact
-        //      token-precise entry in `reviewed_exceptions`.
-        let permitted_tokens: BTreeSet<&str> = reviewed_exceptions.get(rel.as_str()).map(|list| list.iter().copied().collect()).unwrap_or_default();
-        if reviewed_exceptions.contains_key(rel.as_str()) {
-            visited_exception_files.insert(rel.clone());
-        }
-        let unpermitted: Vec<&str> = full_audit.zip_and_raw.difference(&permitted_tokens).copied().collect();
-        if !unpermitted.is_empty() {
-            return Err(format!(
-                "authority boundary violation in {rel}: unpermitted ZIP/raw-header tokens {unpermitted:?} outside reviewed exception list"
-            ));
-        }
-        let stale: Vec<&str> = permitted_tokens.difference(&full_audit.zip_and_raw).copied().collect();
-        if !stale.is_empty() {
-            return Err(format!("stale exception tokens in reviewed_exceptions for {rel}: {stale:?} are no longer present in the file"));
-        }
+        mod_queue.push_back(PendingModuleFile {
+            path: path.clone(),
+            owns_dir: default_module_owns_dir(&rel, path),
+            rel,
+            is_prod_src,
+            tokens: all_tokens,
+        });
     }
 
     if !saw_authority {
@@ -210,6 +176,87 @@ fn audit_crate_boundary(crate_root: &Path) -> Result<(), String> {
         if !visited_exception_files.contains(*exc) {
             return Err(format!("stale file entry in reviewed_exceptions: {exc}"));
         }
+    }
+
+    // 3. Follow referenced external `mod` / `#[path = "..."]` declarations so modules reached
+    //    through out-of-crate directory symlinks, `..` escapes, non-`.rs` `#[path]` targets, or
+    //    uninspectable targets can never escape the boundary audit.
+    let mut ref_ctx = ReferencedModAuditCtx {
+        crate_root,
+        canon_crate_root: &canon_crate_root,
+        canon_authority: canon_authority.as_deref(),
+        canon_contracts_generated: canon_contracts_generated.as_deref(),
+        reviewed_exceptions: &reviewed_exceptions,
+        audited_full_canonical: &mut audited_full_canonical,
+        audited_prod_canonical: &mut audited_prod_canonical,
+    };
+    audit_referenced_external_modules(&mut ref_ctx, &mut mod_queue)?;
+
+    Ok(())
+}
+
+fn audit_production_tokens(all_tokens: &[TokenTree], rel: &str) -> Result<(), String> {
+    let prod_tokens = strip_cfg_test_items(all_tokens);
+    let prod_audit = audit_tokens(&prod_tokens);
+    if !prod_audit.forbidden_authority.is_empty() {
+        return Err(format!(
+            "authority boundary violation in {rel} (production): forbidden tokens {:?} found outside package::authority",
+            prod_audit.forbidden_authority
+        ));
+    }
+    if !prod_audit.forbidden_struct_literals.is_empty() {
+        return Err(format!(
+            "authority boundary violation in {rel} (production): forbidden struct literals {:?} found outside package::authority",
+            prod_audit.forbidden_struct_literals
+        ));
+    }
+    if !prod_audit.zip_and_raw.is_empty() {
+        return Err(format!(
+            "authority boundary violation in {rel} (production): forbidden ZIP/raw-header tokens {:?} found outside package::authority",
+            prod_audit.zip_and_raw
+        ));
+    }
+    Ok(())
+}
+
+fn audit_full_tokens(
+    all_tokens: &[TokenTree],
+    rel: &str,
+    reviewed_exceptions: &BTreeMap<&str, &[&str]>,
+    visited_exception_files: Option<&mut BTreeSet<String>>,
+) -> Result<(), String> {
+    // Authority-internal and capability tokens have ZERO exceptions.
+    let full_audit = audit_tokens(all_tokens);
+    if !full_audit.forbidden_authority.is_empty() {
+        return Err(format!(
+            "authority boundary violation in {rel}: forbidden tokens {:?} found outside package::authority",
+            full_audit.forbidden_authority
+        ));
+    }
+    if !full_audit.forbidden_struct_literals.is_empty() {
+        return Err(format!(
+            "authority boundary violation in {rel}: forbidden struct literals {:?} found outside package::authority",
+            full_audit.forbidden_struct_literals
+        ));
+    }
+
+    // ZIP reader/writer identifiers and decoded raw-header signatures require an exact
+    // token-precise entry in `reviewed_exceptions`.
+    let permitted_tokens: BTreeSet<&str> = reviewed_exceptions.get(rel).map(|list| list.iter().copied().collect()).unwrap_or_default();
+    if let Some(visited) = visited_exception_files
+        && reviewed_exceptions.contains_key(rel)
+    {
+        visited.insert(rel.to_string());
+    }
+    let unpermitted: Vec<&str> = full_audit.zip_and_raw.difference(&permitted_tokens).copied().collect();
+    if !unpermitted.is_empty() {
+        return Err(format!(
+            "authority boundary violation in {rel}: unpermitted ZIP/raw-header tokens {unpermitted:?} outside reviewed exception list"
+        ));
+    }
+    let stale: Vec<&str> = permitted_tokens.difference(&full_audit.zip_and_raw).copied().collect();
+    if !stale.is_empty() {
+        return Err(format!("stale exception tokens in reviewed_exceptions for {rel}: {stale:?} are no longer present in the file"));
     }
     Ok(())
 }
@@ -454,7 +501,11 @@ fn run_raw_use_mod_probe_check(crate_root: &Path) {
 
 #[test]
 fn moved_sole_withheld_constructor_is_rejected_by_surface_audit() {
-    let tmp = TempCrateCopy::from_current_crate();
+    run_moved_withheld_constructor_checks(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+fn run_moved_withheld_constructor_checks(crate_root: &Path) {
+    let tmp = TempCrateCopy::from_crate_root(crate_root);
     let authority_path = tmp.root.join("src/package/authority.rs");
     let orig = fs::read_to_string(&authority_path).unwrap();
     let target = "        Withheld(self._brand)\n    }";
@@ -642,7 +693,11 @@ fn modifier_prefixed_authority_functions_are_rejected_by_visibility_audit() {
 
 #[test]
 fn forbidden_authority_types_are_rejected_across_all_type_declaration_forms() {
-    let tmp = TempCrateCopy::from_current_crate();
+    run_forbidden_authority_types_checks(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+fn run_forbidden_authority_types_checks(crate_root: &Path) {
+    let tmp = TempCrateCopy::from_crate_root(crate_root);
     let authority_path = tmp.root.join("src/package/authority.rs");
     let orig = fs::read_to_string(&authority_path).unwrap();
 
@@ -804,7 +859,8 @@ fn run_grouped_use_tree_terminal_self_checks(crate_root: &Path) {
     let open_authority_path = tmp_open.root.join("src/package/authority.rs");
     let open_orig = fs::read_to_string(&open_authority_path).unwrap();
     let open_child = tmp_open.create_unused_rs_file("src/package/authority", "open", "pub use std::io as safe;\n", true, &BTreeSet::new());
-    let open_mod_decl = if open_child.stem == "open" { "mod open;".to_string() } else { format!("#[path = \"{}.rs\"]\nmod open;", open_child.stem) };
+    let open_mod_decl =
+        if open_child.stem == "open" { "mod open;".to_string() } else { format!("#[path = \"authority/{}.rs\"]\nmod open;", open_child.stem) };
     fs::write(&open_authority_path, format!("{open_orig}\n{open_mod_decl}\npub(crate) use open::{{safe::self}};\n")).unwrap();
     let res_fp = audit_crate_boundary(&tmp_open.root);
 
@@ -970,9 +1026,13 @@ fn grouped_use_tree_terminal_self_survives_extra_authority_child_module() {
 
 #[test]
 fn harness_probe_tests_survive_colliding_files_case_aliases_and_directories() {
+    run_harness_probe_collision_checks(Path::new(env!("CARGO_MANIFEST_DIR")));
+}
+
+fn run_harness_probe_collision_checks(crate_root: &Path) {
     // Part A: directories placed at every formerly hardcoded probe/child path must not cause
     // `IsADirectory` panics or clobbering across any of the four file-creating harness tests.
-    let seed_dirs = TempCrateCopy::from_current_crate();
+    let seed_dirs = TempCrateCopy::from_crate_root(crate_root);
     for colliding_dir in [
         "src/package/authority/exports.rs",
         "src/package/authority/open.rs",
@@ -995,7 +1055,7 @@ fn harness_probe_tests_survive_colliding_files_case_aliases_and_directories() {
 
     // Part B: mixed-case files colliding with the base probe stems must never be overwritten or
     // deleted on either case-sensitive (Linux) or case-insensitive (macOS) filesystems.
-    let seed_files = TempCrateCopy::from_current_crate();
+    let seed_files = TempCrateCopy::from_crate_root(crate_root);
     let sentinels = [
         ("src/package/authority", "Exports.rs", "exports", true, "// sentinel exports\n"),
         ("src/package/authority", "Open.rs", "open", true, "// sentinel open\n"),
@@ -1131,6 +1191,423 @@ fn boundary_audit_and_temp_copy_handle_symlinks_uppercase_rs_and_missing_dirs() 
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn boundary_audit_covers_compiled_modules_behind_directory_symlinks() {
+    // Low 1 acceptance case: compiled test module reached through a directory symlink
+    // (`tests/it/linked_dir -> ../../fixtures`, `#[path = "linked_dir/linked.rs"] mod linked;`)
+    // must be audited and rejected when it imports `zip::ZipArchive`.
+    let seed = TempCrateCopy::from_current_crate();
+    let fixtures_dir = seed.root.join("fixtures");
+    fs::create_dir_all(&fixtures_dir).unwrap();
+    let linked_target = fixtures_dir.join("linked.rs");
+    fs::write(
+        &linked_target,
+        "use zip::ZipArchive;\n#[test]\nfn linked_zip_test() {\n    assert!(ZipArchive::new(std::io::Cursor::new(&b\"\"[..])).is_err());\n}\n",
+    )
+    .unwrap();
+    let linked_dir = seed.root.join("tests/it/linked_dir");
+    std::os::unix::fs::symlink(Path::new("../../fixtures"), &linked_dir).unwrap();
+    let main_rs = seed.root.join("tests/it/main.rs");
+    let orig_main = fs::read_to_string(&main_rs).unwrap();
+    fs::write(&main_rs, format!("{orig_main}\n#[path = \"linked_dir/linked.rs\"]\nmod linked;\n")).unwrap();
+
+    // Retain harmless directory-symlink controls alongside the compiled symlinked module.
+    let (dir_link, _) = seed.choose_unused_entry_path("src", "dir_link", None);
+    std::os::unix::fs::symlink(Path::new("package"), &dir_link).unwrap();
+    let (dir_link_rs, _) = seed.choose_unused_entry_path("src", "dir_link_rs", Some("rs"));
+    std::os::unix::fs::symlink(Path::new("package"), &dir_link_rs).unwrap();
+    let (loop_dir, _) = seed.choose_unused_entry_path("src", "loop_dir", None);
+    std::os::unix::fs::symlink(Path::new(".."), &loop_dir).unwrap();
+
+    let err = audit_crate_boundary(&seed.root).expect_err("compiled module behind directory symlink must fail boundary audit");
+    assert!(
+        err.contains("tests/it/linked_dir/linked.rs") && err.contains("ZipArchive") && err.contains("zip::"),
+        "expected Low 1 directory-symlink violation, got: {err}"
+    );
+
+    // Clean module behind the directory symlink passes both real audit and TempCrateCopy audit.
+    fs::write(&linked_target, "pub fn clean_linked() {}\n").unwrap();
+    audit_crate_boundary(&seed.root).expect("clean compiled module behind directory symlink must pass");
+    let copied = TempCrateCopy::from_crate_root(&seed.root);
+    audit_crate_boundary(&copied.root).expect("TempCrateCopy from tree with linked_dir must pass");
+
+    // Unreferenced directory symlink inside crate + directory symlink named `*.rs` + mutual dir cycle.
+    let cyc_a = seed.root.join("fixtures_a");
+    let cyc_b = seed.root.join("fixtures_b");
+    fs::create_dir_all(cyc_a.join("nested")).unwrap();
+    fs::create_dir_all(&cyc_b).unwrap();
+    std::os::unix::fs::symlink(Path::new("../fixtures_b"), cyc_a.join("to_b")).unwrap();
+    std::os::unix::fs::symlink(Path::new("../fixtures_a"), cyc_b.join("to_a")).unwrap();
+    let cyc_leak = cyc_b.join("nested_leak.rs");
+    fs::write(&cyc_leak, "use zip::ZipArchive;\n").unwrap();
+    let (rs_dir_link, _) = seed.choose_unused_entry_path("tests/it", "linked_dir_rs", Some("rs"));
+    std::os::unix::fs::symlink(Path::new("../../fixtures_a"), &rs_dir_link).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("leak reached through *.rs dir symlink + mutual cycle must be caught");
+    assert!(err.contains("ZipArchive"), "unexpected mutual-cycle dir symlink error: {err}");
+    fs::write(&cyc_leak, "pub fn ok() {}\n").unwrap();
+    audit_crate_boundary(&seed.root).expect("clean mutual dir symlink cycle must terminate and pass");
+
+    // Multi-hop symlink chain: dir hop1 -> hop2 -> ../../fixtures_chain, file f1.rs -> f2.rs -> payload.txt.
+    let chain_dir = seed.root.join("fixtures_chain");
+    fs::create_dir_all(&chain_dir).unwrap();
+    let chain_payload = chain_dir.join("payload.txt");
+    fs::write(&chain_payload, "use zip::ZipArchive;\n").unwrap();
+    std::os::unix::fs::symlink(Path::new("payload.txt"), chain_dir.join("f2.rs")).unwrap();
+    std::os::unix::fs::symlink(Path::new("f2.rs"), chain_dir.join("f1.rs")).unwrap();
+    std::os::unix::fs::symlink(Path::new("../../fixtures_chain"), seed.root.join("tests/it/hop2")).unwrap();
+    std::os::unix::fs::symlink(Path::new("hop2"), seed.root.join("tests/it/hop1")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("multi-hop dir+file symlink chain leak must be caught");
+    assert!(err.contains("ZipArchive"), "unexpected multi-hop symlink error: {err}");
+    fs::write(&chain_payload, "pub fn ok() {}\n").unwrap();
+    audit_crate_boundary(&seed.root).expect("clean multi-hop symlink chain must pass");
+
+    // Out-of-crate directory symlink: unreferenced does not walk external tree, but referenced #[path]
+    // module through it is audited and rejected.
+    let external = TempCrateCopy::empty();
+    let ext_leak = external.root.join("ext_leak.rs");
+    fs::write(&ext_leak, "use zip::ZipArchive;\n").unwrap();
+    let ext_link = seed.root.join("tests/it/ext_dir");
+    std::os::unix::fs::symlink(&external.root, &ext_link).unwrap();
+    audit_crate_boundary(&seed.root).expect("unreferenced out-of-crate dir symlink must not walk external filesystem");
+    fs::write(&main_rs, format!("{orig_main}\n#[path = \"ext_dir/ext_leak.rs\"]\nmod ext_leak;\n")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("referenced module behind out-of-crate dir symlink must be rejected");
+    assert!(err.contains("ZipArchive"), "unexpected out-of-crate referenced module error: {err}");
+
+    fs::write(&main_rs, format!("{orig_main}\n#[cfg_attr(all(), path = \"ext_dir/ext_leak.rs\")]\nmod ext_cfg_leak;\n")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("cfg_attr-referenced module behind out-of-crate dir symlink must be rejected");
+    assert!(err.contains("ZipArchive"), "unexpected cfg_attr out-of-crate referenced module error: {err}");
+
+    // Non-`.rs` target referenced via `#[path = "linked_dir/leak.txt"]` and direct `..` escape.
+    let txt_leak = fixtures_dir.join("leak.txt");
+    fs::write(&txt_leak, "use zip::ZipArchive;\n").unwrap();
+    fs::write(&main_rs, format!("{orig_main}\n#[path = \"linked_dir/leak.txt\"]\nmod txt_leak;\n")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("non-.rs module referenced via #[path] must be rejected");
+    assert!(err.contains("ZipArchive"), "unexpected non-.rs #[path] error: {err}");
+
+    let escape_dir = seed.root.join("outside_tests");
+    fs::create_dir_all(&escape_dir).unwrap();
+    fs::write(escape_dir.join("escape_leak.rs"), "use zip::ZipArchive;\n").unwrap();
+    fs::write(&main_rs, format!("{orig_main}\n#[path = \"../../outside_tests/escape_leak.rs\"]\nmod escape_leak;\n")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("direct .. #[path] module outside tests/ must be rejected");
+    assert!(err.contains("ZipArchive"), "unexpected direct .. #[path] error: {err}");
+
+    // Loading `src/package/authority.rs` from `tests/` via `#[path]` must be rejected.
+    fs::write(&main_rs, format!("{orig_main}\n#[path = \"../../src/package/authority.rs\"]\nmod auth_alias;\n")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("loading authority.rs from tests/ via #[path] must be rejected");
+    assert!(err.contains("outside package::authority"), "unexpected authority-alias error: {err}");
+
+    // Explicit `#[path]` pointing to a dangling symlink must be diagnosed as uninspectable.
+    std::os::unix::fs::symlink(Path::new("does_not_exist.rs"), seed.root.join("tests/it/dangling_ref.rs")).unwrap();
+    fs::write(&main_rs, format!("{orig_main}\n#[path = \"dangling_ref.rs\"]\nmod dangling_ref;\n")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("dangling #[path] module must be diagnosed");
+    assert!(err.contains("cannot inspect referenced module"), "unexpected dangling #[path] error: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn temp_crate_copy_and_real_audit_handle_symlinked_input_roots_consistently() {
+    // Low 3 acceptance case: rename `tests` to `test-dir` and create `tests -> test-dir`.
+    let seed = TempCrateCopy::from_current_crate();
+    let real_tests = seed.root.join("test-dir");
+    fs::rename(seed.root.join("tests"), &real_tests).unwrap();
+    std::os::unix::fs::symlink(Path::new("test-dir"), seed.root.join("tests")).unwrap();
+
+    audit_crate_boundary(&seed.root).expect("real audit must accept symlinked tests -> test-dir root");
+    let copied = TempCrateCopy::from_crate_root(&seed.root);
+    audit_crate_boundary(&copied.root).expect("TempCrateCopy from symlinked tests -> test-dir root must pass audit");
+
+    // Run mutation harnesses against the symlinked-`tests` crate root.
+    run_raw_identifier_mutation_checks(&seed.root);
+    run_aliased_zip_import_checks(&seed.root);
+    run_raw_use_mod_probe_check(&seed.root);
+    run_grouped_use_tree_terminal_self_checks(&seed.root);
+    run_moved_withheld_constructor_checks(&seed.root);
+    run_forbidden_authority_types_checks(&seed.root);
+    run_harness_probe_collision_checks(&seed.root);
+
+    // Combine Low 1 + Low 3: symlinked `tests` root containing `it/linked_dir -> ../../fixtures`.
+    let fixtures_dir = seed.root.join("fixtures");
+    fs::create_dir_all(&fixtures_dir).unwrap();
+    let linked_rs = fixtures_dir.join("linked.rs");
+    fs::write(&linked_rs, "use zip::ZipArchive;\n").unwrap();
+    std::os::unix::fs::symlink(Path::new("../../fixtures"), real_tests.join("it/linked_dir")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("leak behind linked_dir under symlinked tests root must be caught");
+    assert!(err.contains("ZipArchive"), "unexpected combined Low 1+3 error: {err}");
+    let copied_leak = TempCrateCopy::from_crate_root(&seed.root);
+    let copied_err = audit_crate_boundary(&copied_leak.root).expect_err("TempCrateCopy must preserve linked_dir leak under symlinked tests root");
+    assert!(copied_err.contains("ZipArchive"), "unexpected copied Low 1+3 error: {copied_err}");
+    fs::write(&linked_rs, "pub fn clean() {}\n").unwrap();
+    audit_crate_boundary(&seed.root).expect("clean combined Low 1+3 layout must pass");
+
+    // Symlinked `src` root (`src -> src-dir`) and absolute symlinked `tests` root.
+    let src_linked = TempCrateCopy::from_current_crate();
+    let real_src = src_linked.root.join("src-dir");
+    fs::rename(src_linked.root.join("src"), &real_src).unwrap();
+    std::os::unix::fs::symlink(Path::new("src-dir"), src_linked.root.join("src")).unwrap();
+    let abs_tests = src_linked.root.join("abs-tests-dir");
+    fs::rename(src_linked.root.join("tests"), &abs_tests).unwrap();
+    std::os::unix::fs::symlink(&abs_tests, src_linked.root.join("tests")).unwrap();
+    audit_crate_boundary(&src_linked.root).expect("symlinked src and absolute symlinked tests roots must pass");
+    let copied_both = TempCrateCopy::from_crate_root(&src_linked.root);
+    audit_crate_boundary(&copied_both.root).expect("TempCrateCopy from symlinked src + abs tests roots must pass");
+
+    // Invalid roots (dangling symlink, file where directory expected) must fail consistently in
+    // BOTH `audit_crate_boundary` and `TempCrateCopy::try_from_crate_root`.
+    let dangling = TempCrateCopy::from_current_crate();
+    fs::remove_dir_all(dangling.root.join("tests")).unwrap();
+    std::os::unix::fs::symlink(Path::new("nonexistent-tests"), dangling.root.join("tests")).unwrap();
+    assert!(audit_crate_boundary(&dangling.root).is_err(), "dangling tests root must fail real audit");
+    assert!(TempCrateCopy::try_from_crate_root(&dangling.root).is_err(), "dangling tests root must fail TempCrateCopy");
+
+    let file_as_dir = TempCrateCopy::from_current_crate();
+    fs::remove_dir_all(file_as_dir.root.join("tests")).unwrap();
+    fs::write(file_as_dir.root.join("tests"), "not a dir\n").unwrap();
+    assert!(audit_crate_boundary(&file_as_dir.root).is_err(), "regular file at tests root must fail real audit");
+    assert!(TempCrateCopy::try_from_crate_root(&file_as_dir.root).is_err(), "regular file at tests root must fail TempCrateCopy");
+}
+
+#[cfg(unix)]
+#[test]
+fn temp_crate_copy_handles_readonly_files_dirs_and_preserves_source_modes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Low 4 acceptance case 1: `src/package/authority.rs` at mode 0444.
+    let ro_auth = TempCrateCopy::from_current_crate();
+    let auth_path = ro_auth.root.join("src/package/authority.rs");
+    let orig_auth = fs::read_to_string(&auth_path).unwrap();
+    fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o444)).unwrap();
+    let dac_enforced = fs::OpenOptions::new().write(true).open(&auth_path).is_err();
+
+    audit_crate_boundary(&ro_auth.root).expect("real audit must pass with mode-0444 authority.rs");
+    run_moved_withheld_constructor_checks(&ro_auth.root);
+    run_forbidden_authority_types_checks(&ro_auth.root);
+    run_raw_identifier_mutation_checks(&ro_auth.root);
+    run_grouped_use_tree_terminal_self_checks(&ro_auth.root);
+    assert_eq!(fs::symlink_metadata(&auth_path).unwrap().permissions().mode() & 0o777, 0o444, "source authority.rs mode must remain 0444");
+    assert_eq!(fs::read_to_string(&auth_path).unwrap(), orig_auth, "source authority.rs content must remain intact");
+
+    // Low 4 acceptance case 2: mode-0444 `tests/it/Raw_Ident_Mutation_Probe.rs` containing only a comment.
+    let ro_probe = TempCrateCopy::from_current_crate();
+    let probe_path = ro_probe.root.join("tests/it/Raw_Ident_Mutation_Probe.rs");
+    let probe_content = "// read-only comment probe\n";
+    fs::write(&probe_path, probe_content).unwrap();
+    fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    audit_crate_boundary(&ro_probe.root).expect("real audit must pass with mode-0444 Raw_Ident_Mutation_Probe.rs");
+    run_harness_probe_collision_checks(&ro_probe.root);
+    assert_eq!(
+        fs::symlink_metadata(&probe_path).unwrap().permissions().mode() & 0o777,
+        0o444,
+        "source Raw_Ident_Mutation_Probe.rs mode must remain 0444"
+    );
+    assert_eq!(fs::read_to_string(&probe_path).unwrap(), probe_content, "source Raw_Ident_Mutation_Probe.rs content must remain intact");
+
+    // Read-only directories (0555) and read-only symlinked `authority.rs` target.
+    let ro_dirs = TempCrateCopy::from_current_crate();
+    let ext_dir = ro_dirs.root.join("fixtures");
+    fs::create_dir_all(&ext_dir).unwrap();
+    let ext_auth = ext_dir.join("ro_authority.rs");
+    fs::rename(ro_dirs.root.join("src/package/authority.rs"), &ext_auth).unwrap();
+    fs::set_permissions(&ext_auth, fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink(Path::new("../../fixtures/ro_authority.rs"), ro_dirs.root.join("src/package/authority.rs")).unwrap();
+    let pkg_dir = ro_dirs.root.join("src/package");
+    let it_dir = ro_dirs.root.join("tests/it");
+    fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&it_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    audit_crate_boundary(&ro_dirs.root).expect("real audit must pass with 0555 dirs and 0444 symlinked authority.rs");
+    run_moved_withheld_constructor_checks(&ro_dirs.root);
+    run_raw_identifier_mutation_checks(&ro_dirs.root);
+    assert_eq!(fs::symlink_metadata(&pkg_dir).unwrap().permissions().mode() & 0o777, 0o555);
+    assert_eq!(fs::symlink_metadata(&it_dir).unwrap().permissions().mode() & 0o777, 0o555);
+    assert_eq!(fs::symlink_metadata(&ext_auth).unwrap().permissions().mode() & 0o777, 0o444);
+
+    // Unreadable `.rs` file (0000), unreadable directory (0000), unsearchable directory (0444),
+    // and symlink into unreadable directory must all fail closed when DAC is enforced.
+    if dac_enforced {
+        let unreadable_file = TempCrateCopy::from_current_crate();
+        let secret_rs = unreadable_file.root.join("tests/it/unreadable_probe.rs");
+        fs::write(&secret_rs, "use zip::ZipArchive;\n").unwrap();
+        fs::set_permissions(&secret_rs, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(audit_crate_boundary(&unreadable_file.root).is_err(), "unreadable 0000 .rs file must fail closed");
+
+        let unreadable_dir = TempCrateCopy::from_current_crate();
+        let locked_dir = unreadable_dir.root.join("tests/it/locked_dir");
+        fs::create_dir(&locked_dir).unwrap();
+        fs::write(locked_dir.join("leak.rs"), "use zip::ZipArchive;\n").unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(audit_crate_boundary(&unreadable_dir.root).is_err(), "unreadable 0000 directory must fail closed");
+
+        let unsearchable_dir = TempCrateCopy::from_current_crate();
+        let noexec_dir = unsearchable_dir.root.join("tests/it/noexec_dir");
+        fs::create_dir(&noexec_dir).unwrap();
+        fs::write(noexec_dir.join("leak.rs"), "use zip::ZipArchive;\n").unwrap();
+        fs::set_permissions(&noexec_dir, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(audit_crate_boundary(&unsearchable_dir.root).is_err(), "unsearchable 0444 directory must fail closed");
+
+        let locked_target = TempCrateCopy::from_current_crate();
+        let hidden_dir = locked_target.root.join("fixtures_locked");
+        fs::create_dir(&hidden_dir).unwrap();
+        fs::write(hidden_dir.join("leak.rs"), "use zip::ZipArchive;\n").unwrap();
+        std::os::unix::fs::symlink(Path::new("../../fixtures_locked/leak.rs"), locked_target.root.join("tests/it/locked_link.rs")).unwrap();
+        fs::set_permissions(&hidden_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(audit_crate_boundary(&locked_target.root).is_err(), "symlink into 0000 directory must fail closed");
+    }
+}
+
+#[test]
+fn boundary_audit_filesystem_matrix_edge_cases() {
+    // Unicode filenames, spaces/punctuation, hidden files & directories, non-UTF8 bytes, empty files,
+    // deep nesting, long filenames, missing/empty roots, dirs-as-files, and relative crate_root.
+    let seed = TempCrateCopy::from_current_crate();
+
+    // Clean Unicode, spaces, hidden dotfile without .rs, hidden .rs file, non-UTF8 non-.rs file, empty .rs file.
+    let unicode_rs = seed.root.join("tests/it/naïve_café.rs");
+    fs::write(&unicode_rs, "pub fn ok() {}\n").unwrap();
+    fs::write(seed.root.join("tests/it/my probe #1.rs"), "pub fn ok_space() {}\n").unwrap();
+    fs::write(seed.root.join("tests/it/.DS_Store"), b"\x00\xffbinary").unwrap();
+    fs::write(seed.root.join("src/blob.bin"), b"\xff\xfe\x00\x01").unwrap();
+    let hidden_rs = seed.root.join("tests/it/.hidden_probe.rs");
+    fs::write(&hidden_rs, "pub fn ok_hidden() {}\n").unwrap();
+    let hidden_dir = seed.root.join("tests/it/.hidden_dir");
+    fs::create_dir(&hidden_dir).unwrap();
+    let hidden_dir_rs = hidden_dir.join("inside.rs");
+    fs::write(&hidden_dir_rs, "pub fn ok_dir() {}\n").unwrap();
+    fs::write(seed.root.join("tests/it/empty_clean.rs"), "").unwrap();
+
+    // Deep nesting (25 levels) and long filename (200 chars).
+    let mut deep_dir = seed.root.join("tests/it");
+    for level in 0..25 {
+        deep_dir.push(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep_dir).unwrap();
+    let deep_rs = deep_dir.join("deep.rs");
+    fs::write(&deep_rs, "pub fn deep_ok() {}\n").unwrap();
+    let long_name = format!("{}.rs", "long_probe_".repeat(17));
+    let long_rs = seed.root.join("tests/it").join(&long_name);
+    fs::write(&long_rs, "pub fn long_ok() {}\n").unwrap();
+
+    audit_crate_boundary(&seed.root).expect("clean Unicode, hidden, binary non-.rs, empty, deep, and long-name files must pass");
+
+    // Leaks in Unicode, hidden file, hidden dir, deep dir, and long filename must all be caught.
+    for (label, path) in [
+        ("unicode", &unicode_rs),
+        ("hidden file", &hidden_rs),
+        ("hidden dir", &hidden_dir_rs),
+        ("deep nesting", &deep_rs),
+        ("long filename", &long_rs),
+    ] {
+        fs::write(path, "use zip::ZipArchive;\n").unwrap();
+        let err = audit_crate_boundary(&seed.root).unwrap_err();
+        assert!(err.contains("ZipArchive"), "expected leak detection for {label}, got: {err}");
+        fs::write(path, "pub fn ok() {}\n").unwrap();
+    }
+
+    // Invalid UTF-8 inside a `.rs` file fails closed with Err (never panics).
+    let bad_utf8 = seed.root.join("tests/it/bad_utf8.rs");
+    fs::write(&bad_utf8, b"\xff\xfe\x00").unwrap();
+    assert!(audit_crate_boundary(&seed.root).is_err(), "non-UTF-8 .rs file must fail closed");
+    fs::remove_file(&bad_utf8).unwrap();
+
+    // Dotfile literally named `.rs` referenced via `#[path = ".rs"]` is audited and rejected.
+    let main_rs = seed.root.join("tests/it/main.rs");
+    let orig_main = fs::read_to_string(&main_rs).unwrap();
+    let dot_rs = seed.root.join("tests/it/.rs");
+    fs::write(&dot_rs, "use zip::ZipArchive;\n").unwrap();
+    fs::write(&main_rs, format!("{orig_main}\n#[path = \".rs\"]\nmod dot_rs;\n")).unwrap();
+    let err = audit_crate_boundary(&seed.root).expect_err("referenced `.rs` dotfile leak must be caught");
+    assert!(err.contains("ZipArchive"), "unexpected `.rs` dotfile error: {err}");
+    fs::write(&main_rs, &orig_main).unwrap();
+    fs::remove_file(&dot_rs).unwrap();
+
+    // Hardlinks: clean hardlink passes, leaking hardlink rejected, hardlink to authority.rs rejected,
+    // and mutating TempCrateCopy never mutates an external hardlink peer.
+    let hard_clean_src = seed.root.join("tests/it/hard_clean_src.rs");
+    let hard_clean_dst = seed.root.join("tests/it/hard_clean_dst.rs");
+    fs::write(&hard_clean_src, "pub fn ok() {}\n").unwrap();
+    fs::hard_link(&hard_clean_src, &hard_clean_dst).unwrap();
+    audit_crate_boundary(&seed.root).expect("clean hardlinked .rs file must pass");
+    fs::write(&hard_clean_src, "use zip::ZipArchive;\n").unwrap();
+    assert!(audit_crate_boundary(&seed.root).is_err(), "leaking hardlinked .rs file must fail");
+    fs::remove_file(&hard_clean_src).unwrap();
+    fs::remove_file(&hard_clean_dst).unwrap();
+
+    let hard_auth_leak = seed.root.join("src/hard_auth_alias.rs");
+    fs::hard_link(seed.root.join("src/package/authority.rs"), &hard_auth_leak).unwrap();
+    assert!(audit_crate_boundary(&seed.root).is_err(), "hardlink to authority.rs outside package::authority must fail");
+    fs::remove_file(&hard_auth_leak).unwrap();
+
+    let peer_dir = TempCrateCopy::empty();
+    let auth_peer = peer_dir.root.join("authority_peer.rs");
+    let orig_auth = fs::read_to_string(seed.root.join("src/package/authority.rs")).unwrap();
+    fs::hard_link(seed.root.join("src/package/authority.rs"), &auth_peer).unwrap();
+    run_moved_withheld_constructor_checks(&seed.root);
+    assert_eq!(fs::read_to_string(&auth_peer).unwrap(), orig_auth, "TempCrateCopy mutations must never alter hardlink peer");
+
+    // Special files (Unix): Unix domain socket, FIFO (if mkfifo available), and symlink to /dev/null
+    // must never hang when unreferenced, and must fail closed without opening if referenced via #[path].
+    #[cfg(unix)]
+    {
+        let sock_path = seed.root.join("tests/it/sock_probe.rs");
+        // macOS limits `sockaddr_un.sun_path` to 104 bytes (`SUN_LEN`); bind in a short `/tmp`
+        // directory and move into place when the test path exceeds that limit.
+        let sock_tmp = PathBuf::from(format!("/tmp/wc-sock-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_tmp);
+        let sock_listener = std::os::unix::net::UnixListener::bind(&sock_path)
+            .or_else(|_| {
+                let listener = std::os::unix::net::UnixListener::bind(&sock_tmp)?;
+                if fs::rename(&sock_tmp, &sock_path).is_err() {
+                    std::os::unix::fs::symlink(&sock_tmp, &sock_path)?;
+                }
+                Ok::<_, std::io::Error>(listener)
+            })
+            .unwrap();
+        let devnull_link = seed.root.join("tests/it/devnull_probe.rs");
+        std::os::unix::fs::symlink(Path::new("/dev/null"), &devnull_link).unwrap();
+        let fifo_path = seed.root.join("tests/it/fifo_probe.rs");
+        let has_fifo = std::process::Command::new("mkfifo").arg(&fifo_path).status().is_ok_and(|s| s.success());
+
+        audit_crate_boundary(&seed.root).expect("unreferenced socket, FIFO, and /dev/null symlink must not hang or fail");
+
+        for (label, target) in [("socket", "sock_probe.rs"), ("/dev/null symlink", "devnull_probe.rs")] {
+            fs::write(&main_rs, format!("{orig_main}\n#[path = \"{target}\"]\nmod special_ref;\n")).unwrap();
+            let err = audit_crate_boundary(&seed.root).expect_err("referenced special file must fail closed");
+            assert!(err.contains("is not a regular file"), "unexpected {label} referenced-mod error: {err}");
+        }
+        if has_fifo {
+            fs::write(&main_rs, format!("{orig_main}\n#[path = \"fifo_probe.rs\"]\nmod fifo_ref;\n")).unwrap();
+            let err = audit_crate_boundary(&seed.root).expect_err("referenced FIFO must fail closed without blocking");
+            assert!(err.contains("is not a regular file"), "unexpected FIFO referenced-mod error: {err}");
+        }
+        fs::write(&main_rs, &orig_main).unwrap();
+        drop(sock_listener);
+        let _ = fs::remove_file(&sock_tmp);
+    }
+
+    // Empty vs missing & dirs-as-files checks.
+    let empty_root = TempCrateCopy::empty();
+    assert!(audit_crate_boundary(&empty_root.root).is_err(), "empty crate root must fail");
+    fs::create_dir(empty_root.root.join("src")).unwrap();
+    fs::create_dir(empty_root.root.join("tests")).unwrap();
+    assert!(audit_crate_boundary(&empty_root.root).is_err(), "empty src/ and tests/ must fail");
+
+    let auth_as_dir = TempCrateCopy::from_current_crate();
+    let auth_file = auth_as_dir.root.join("src/package/authority.rs");
+    fs::remove_file(&auth_file).unwrap();
+    fs::create_dir(&auth_file).unwrap();
+    let err = audit_crate_boundary(&auth_as_dir.root).expect_err("authority.rs as directory must fail");
+    assert!(err.contains("expected src/package/authority.rs to exist"), "unexpected authority-as-dir error: {err}");
+
+    let empty_auth = TempCrateCopy::from_current_crate();
+    fs::write(empty_auth.root.join("src/package/authority.rs"), "").unwrap();
+    assert!(audit_crate_boundary(&empty_auth.root).is_err(), "empty authority.rs must fail");
+
+    // Path containing `..` (non-canonical crate_root) passes cleanly.
+    let non_canon = seed.root.join("src").join("..");
+    audit_crate_boundary(&non_canon).expect("non-canonical crate_root path must pass");
+}
+
 struct ProbeFile {
     path: PathBuf,
     rel_path: String,
@@ -1188,27 +1665,24 @@ impl TempCrateCopy {
     }
 
     fn from_crate_root(crate_root: &Path) -> Self {
+        Self::try_from_crate_root(crate_root)
+            .unwrap_or_else(|e| panic!("failed to construct temporary crate copy from {}: {e}", crate_root.display()))
+    }
+
+    fn try_from_crate_root(crate_root: &Path) -> Result<Self, String> {
+        let collected = collect_crate_rs_files(crate_root)?;
         let copy = Self::empty();
-        for sub in ["src", "tests"] {
-            let sub_root = crate_root.join(sub);
-            if !fs::symlink_metadata(&sub_root).is_ok_and(|meta| meta.is_dir()) {
-                continue;
+        for src_path in collected.src_files.iter().chain(collected.test_files.iter()) {
+            let rel = src_path
+                .strip_prefix(crate_root)
+                .map_err(|e| format!("failed to strip prefix {} from {}: {e}", crate_root.display(), src_path.display()))?;
+            let dst_path = copy.root.join(rel);
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
             }
-            let mut files = Vec::new();
-            collect_rs_files(&sub_root, &mut files).unwrap_or_else(|e| panic!("failed to scan {} for temporary copy: {e}", sub_root.display()));
-            files.sort();
-            for src_path in files {
-                let rel = src_path
-                    .strip_prefix(crate_root)
-                    .unwrap_or_else(|e| panic!("failed to strip prefix {} from {}: {e}", crate_root.display(), src_path.display()));
-                let dst_path = copy.root.join(rel);
-                if let Some(parent) = dst_path.parent() {
-                    fs::create_dir_all(parent).unwrap_or_else(|e| panic!("failed to create directory {}: {e}", parent.display()));
-                }
-                fs::copy(&src_path, &dst_path).unwrap_or_else(|e| panic!("failed to copy {} to {}: {e}", src_path.display(), dst_path.display()));
-            }
+            copy_file_writable(src_path, &dst_path).map_err(|e| format!("failed to copy {} to {}: {e}", src_path.display(), dst_path.display()))?;
         }
-        copy
+        Ok(copy)
     }
 
     fn create_unused_rs_file(
@@ -1303,7 +1777,39 @@ impl TempCrateCopy {
 
 impl Drop for TempCrateCopy {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        make_dirs_writable_best_effort(&self.root);
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn copy_file_writable(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::create(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_dirs_writable_best_effort(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
     }
 }
 
@@ -2163,24 +2669,453 @@ fn is_rs_file_name(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("rs"))
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
-        let ft = entry.file_type().map_err(|e| format!("failed to inspect entry in {}: {e}", dir.display()))?;
-        let path = entry.path();
-        if ft.is_dir() {
-            collect_rs_files(&path, out)?;
-        } else if ft.is_file() {
-            if is_rs_file_name(&path) {
-                out.push(path);
+fn is_broken_symlink_error(err: &std::io::Error) -> bool {
+    if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+    if err.raw_os_error() == Some(62) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(40) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if err.raw_os_error() == Some(1921) {
+        return true;
+    }
+    false
+}
+
+fn validate_crate_input_root(root: &Path) -> Result<PathBuf, String> {
+    let meta = fs::metadata(root).map_err(|e| format!("failed to read directory {}: {e}", root.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("failed to read directory {}: expected a directory", root.display()));
+    }
+    fs::canonicalize(root).map_err(|e| format!("failed to canonicalize directory {}: {e}", root.display()))
+}
+
+struct CrateRsFiles {
+    canon_crate_root: PathBuf,
+    src_files: Vec<PathBuf>,
+    test_files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum RootKind {
+    Src,
+    Tests,
+}
+
+fn walk_real_dirs(
+    root_kind: RootKind,
+    start_dir: PathBuf,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    pending_dir_links: &mut Vec<(RootKind, PathBuf)>,
+    src_files: &mut Vec<PathBuf>,
+    test_files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut stack = vec![start_dir];
+    while let Some(dir) = stack.pop() {
+        let read = fs::read_dir(&dir).map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+        let mut entries = Vec::new();
+        for entry in read {
+            entries.push(entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?);
+        }
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let ft = entry.file_type().map_err(|e| format!("failed to inspect entry in {}: {e}", dir.display()))?;
+            let path = entry.path();
+            if ft.is_dir() {
+                let canon = fs::canonicalize(&path).map_err(|e| format!("failed to canonicalize directory {}: {e}", path.display()))?;
+                if visited_dirs.insert(canon) {
+                    stack.push(path);
+                }
+            } else if ft.is_file() {
+                if is_rs_file_name(&path) {
+                    match root_kind {
+                        RootKind::Src => src_files.push(path),
+                        RootKind::Tests => test_files.push(path),
+                    }
+                }
+            } else if ft.is_symlink() {
+                match fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        if is_rs_file_name(&path) {
+                            match root_kind {
+                                RootKind::Src => src_files.push(path),
+                                RootKind::Tests => test_files.push(path),
+                            }
+                        }
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        pending_dir_links.push((root_kind, path));
+                    }
+                    Ok(_) => {
+                        // Symlink to non-regular, non-directory node (FIFO/socket/device): never open.
+                    }
+                    Err(err) if is_broken_symlink_error(&err) => {
+                        // Dangling symlink or symlink cycle: cannot compile, never panic.
+                    }
+                    Err(err) => {
+                        return Err(format!("failed to inspect symlink {}: {err}", path.display()));
+                    }
+                }
             }
-        } else if ft.is_symlink() {
-            // Never follow directory symlinks (avoids cycles and crate-root escapes) and never
-            // fail on dangling symlinks; still audit live symlinks whose target is a regular `.rs`
-            // file so symlinks cannot bypass the boundary audit.
-            if is_rs_file_name(&path) && fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-                out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn collect_crate_rs_files(crate_root: &Path) -> Result<CrateRsFiles, String> {
+    let canon_crate_root = fs::canonicalize(crate_root).map_err(|e| format!("failed to canonicalize crate root {}: {e}", crate_root.display()))?;
+    let src_root = crate_root.join("src");
+    let tests_root = crate_root.join("tests");
+    let canon_src = validate_crate_input_root(&src_root)?;
+    let canon_tests = validate_crate_input_root(&tests_root)?;
+
+    let mut ancestors: BTreeSet<PathBuf> = canon_crate_root.ancestors().map(Path::to_path_buf).collect();
+    for anc in canon_src.ancestors().skip(1).chain(canon_tests.ancestors().skip(1)) {
+        ancestors.insert(anc.to_path_buf());
+    }
+
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::from([canon_src, canon_tests]);
+    let mut pending_dir_links: Vec<(RootKind, PathBuf)> = Vec::new();
+    let mut src_files = Vec::new();
+    let mut test_files = Vec::new();
+
+    // Phase 1: walk real subdirectories under both explicit input roots first so real canonical
+    // paths (e.g. `src/package/authority.rs`, `tests/common/mod.rs`) always take precedence over
+    // harmless directory symlinks pointing to already-covered directories (`dir_link -> package`).
+    walk_real_dirs(RootKind::Src, src_root, &mut visited_dirs, &mut pending_dir_links, &mut src_files, &mut test_files)?;
+    walk_real_dirs(RootKind::Tests, tests_root, &mut visited_dirs, &mut pending_dir_links, &mut src_files, &mut test_files)?;
+
+    // Phase 2: follow live in-crate, non-ancestor directory symlinks deduplicated by canonical
+    // directory target so compiled modules reached through directory symlinks inside the crate
+    // (e.g. `tests/it/linked_dir -> ../../fixtures`) are audited without looping or duplicating.
+    while !pending_dir_links.is_empty() {
+        let mut wave = std::mem::take(&mut pending_dir_links);
+        wave.sort_by(|a, b| a.1.cmp(&b.1));
+        for (root_kind, link_path) in wave {
+            match fs::canonicalize(&link_path) {
+                Ok(canon_target) => {
+                    if ancestors.contains(&canon_target) || !canon_target.starts_with(&canon_crate_root) {
+                        continue;
+                    }
+                    if visited_dirs.insert(canon_target) {
+                        walk_real_dirs(root_kind, link_path, &mut visited_dirs, &mut pending_dir_links, &mut src_files, &mut test_files)?;
+                    }
+                }
+                Err(err) if is_broken_symlink_error(&err) => {}
+                Err(err) => {
+                    return Err(format!("failed to canonicalize symlink directory {}: {err}", link_path.display()));
+                }
+            }
+        }
+    }
+
+    src_files.sort();
+    test_files.sort();
+    Ok(CrateRsFiles { canon_crate_root, src_files, test_files })
+}
+
+struct PendingModuleFile {
+    path: PathBuf,
+    rel: String,
+    owns_dir: bool,
+    is_prod_src: bool,
+    tokens: Vec<TokenTree>,
+}
+
+struct ExternalModRef {
+    inline_segments: Vec<(String, Option<String>)>,
+    leaf_name: String,
+    leaf_path: Option<String>,
+    is_cfg_test: bool,
+}
+
+fn default_module_owns_dir(rel: &str, path: &Path) -> bool {
+    rel == "src/lib.rs"
+        || rel == "src/main.rs"
+        || path.file_name() == Some(OsStr::new("mod.rs"))
+        || path.file_name() == Some(OsStr::new("main.rs"))
+        || (rel.starts_with("tests/") && rel.matches('/').count() == 1)
+}
+
+fn is_inner_attr_at(tokens: &[TokenTree], i: usize) -> bool {
+    matches!(
+        (tokens.get(i), tokens.get(i + 1), tokens.get(i + 2)),
+        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)), Some(TokenTree::Group(g)))
+            if p1.as_char() == '#' && p2.as_char() == '!' && g.delimiter() == Delimiter::Bracket
+    )
+}
+
+fn extract_path_attr_values(group: &proc_macro2::Group, out: &mut Vec<String>) {
+    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+    if let [TokenTree::Ident(id), TokenTree::Punct(eq), TokenTree::Literal(lit)] = inner.as_slice()
+        && ident_eq_normalized(id, "path")
+        && eq.as_char() == '='
+        && let Ok(litrs::Literal::String(s)) = litrs::Literal::parse(lit.to_string())
+    {
+        out.push(s.into_value());
+        return;
+    }
+    if let [TokenTree::Ident(id), TokenTree::Group(args)] = inner.as_slice()
+        && ident_eq_normalized(id, "cfg_attr")
+        && args.delimiter() == Delimiter::Parenthesis
+    {
+        let arg_tokens: Vec<TokenTree> = args.stream().into_iter().collect();
+        for item in arg_tokens.split(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ',')).skip(1) {
+            if let [TokenTree::Ident(aid), TokenTree::Punct(eq), TokenTree::Literal(lit)] = item
+                && ident_eq_normalized(aid, "path")
+                && eq.as_char() == '='
+                && let Ok(litrs::Literal::String(s)) = litrs::Literal::parse(lit.to_string())
+            {
+                out.push(s.into_value());
+            } else if let [TokenTree::Ident(aid), TokenTree::Group(nested)] = item
+                && ident_eq_normalized(aid, "cfg_attr")
+                && nested.delimiter() == Delimiter::Parenthesis
+            {
+                let rebuilt = proc_macro2::Group::new(Delimiter::Bracket, item.iter().cloned().collect());
+                extract_path_attr_values(&rebuilt, out);
+            }
+        }
+    }
+}
+
+fn extract_leading_inner_path_attr(tokens: &[TokenTree]) -> Option<String> {
+    let mut i = 0;
+    let mut found = None;
+    while is_inner_attr_at(tokens, i) {
+        if let TokenTree::Group(g) = &tokens[i + 2] {
+            let mut paths = Vec::new();
+            extract_path_attr_values(g, &mut paths);
+            if let Some(p) = paths.pop() {
+                found = Some(p);
+            }
+        }
+        i += 3;
+    }
+    found
+}
+
+fn extract_external_mod_refs(
+    tokens: &[TokenTree],
+    parent_cfg_test: bool,
+    inline_stack: &mut Vec<(String, Option<String>)>,
+    out: &mut Vec<ExternalModRef>,
+) {
+    let mut i = 0;
+    let mut pending_cfg_test = false;
+    let mut pending_path: Option<String> = None;
+    while i < tokens.len() {
+        if is_inner_attr_at(tokens, i) {
+            i += 3;
+            continue;
+        }
+        if is_outer_attr_at(tokens, i) {
+            if let TokenTree::Group(g) = &tokens[i + 1] {
+                if group_is_cfg_test(g) {
+                    pending_cfg_test = true;
+                }
+                let mut paths = Vec::new();
+                extract_path_attr_values(g, &mut paths);
+                if let Some(p) = paths.pop() {
+                    pending_path = Some(p);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if is_keyword(tokens, i, "pub") {
+            i += 1;
+            if matches!(tokens.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                i += 1;
+            }
+            continue;
+        }
+        if is_keyword(tokens, i, "unsafe") {
+            i += 1;
+            continue;
+        }
+        if is_keyword(tokens, i, "macro_rules") && matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+            pending_cfg_test = false;
+            pending_path = None;
+            i += 2;
+            if matches!(tokens.get(i), Some(TokenTree::Ident(_))) {
+                i += 1;
+            }
+            if matches!(tokens.get(i), Some(TokenTree::Group(_))) {
+                i += 1;
+            }
+            if matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
+                i += 1;
+            }
+            continue;
+        }
+        if is_keyword(tokens, i, "mod")
+            && let Some(leaf_name) = normalized_ident_at(tokens, i + 1)
+        {
+            let mod_cfg_test = parent_cfg_test || pending_cfg_test;
+            let mod_path = pending_path.take();
+            pending_cfg_test = false;
+            if matches!(tokens.get(i + 2), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
+                out.push(ExternalModRef { inline_segments: inline_stack.clone(), leaf_name, leaf_path: mod_path, is_cfg_test: mod_cfg_test });
+                i += 3;
+                continue;
+            }
+            if let Some(TokenTree::Group(g)) = tokens.get(i + 2)
+                && g.delimiter() == Delimiter::Brace
+            {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                let effective_path = mod_path.or_else(|| extract_leading_inner_path_attr(&inner));
+                inline_stack.push((leaf_name, effective_path));
+                extract_external_mod_refs(&inner, mod_cfg_test, inline_stack, out);
+                inline_stack.pop();
+                i += 3;
+                continue;
+            }
+        }
+        match &tokens[i] {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                let inner_cfg_test = parent_cfg_test || pending_cfg_test;
+                pending_cfg_test = false;
+                pending_path = None;
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                extract_external_mod_refs(&inner, inner_cfg_test, inline_stack, out);
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => {
+                pending_cfg_test = false;
+                pending_path = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn display_referenced_path(crate_root: &Path, canon_crate_root: &Path, cand_path: &Path, canon_target: &Path) -> String {
+    if let Ok(rel) = cand_path.strip_prefix(crate_root)
+        && !rel.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    if let Ok(rel) = canon_target.strip_prefix(canon_crate_root) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    canon_target.to_string_lossy().replace('\\', "/")
+}
+
+struct ReferencedModAuditCtx<'a> {
+    crate_root: &'a Path,
+    canon_crate_root: &'a Path,
+    canon_authority: Option<&'a Path>,
+    canon_contracts_generated: Option<&'a Path>,
+    reviewed_exceptions: &'a BTreeMap<&'a str, &'a [&'a str]>,
+    audited_full_canonical: &'a mut BTreeSet<PathBuf>,
+    audited_prod_canonical: &'a mut BTreeSet<PathBuf>,
+}
+
+fn audit_referenced_external_modules(ctx: &mut ReferencedModAuditCtx<'_>, mod_queue: &mut VecDeque<PendingModuleFile>) -> Result<(), String> {
+    while let Some(file) = mod_queue.pop_front() {
+        let mut refs = Vec::new();
+        let mut inline_stack = Vec::new();
+        extract_external_mod_refs(&file.tokens, false, &mut inline_stack, &mut refs);
+        for ext_ref in refs {
+            let mut dir = file.path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let mut unowned_stem = if file.owns_dir { None } else { file.path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) };
+            for (seg_name, seg_path) in &ext_ref.inline_segments {
+                if let Some(raw) = seg_path {
+                    dir = dir.join(raw);
+                    unowned_stem = None;
+                } else {
+                    if let Some(stem) = unowned_stem.take() {
+                        dir.push(stem);
+                    }
+                    dir.push(seg_name);
+                }
+            }
+            let candidates: Vec<(PathBuf, bool)> = if let Some(raw) = &ext_ref.leaf_path {
+                vec![(dir.join(raw), true)]
+            } else {
+                if let Some(stem) = unowned_stem {
+                    dir.push(stem);
+                }
+                vec![(dir.join(format!("{}.rs", ext_ref.leaf_name)), false), (dir.join(&ext_ref.leaf_name).join("mod.rs"), false)]
+            };
+
+            for (cand_path, is_explicit_path) in candidates {
+                match fs::metadata(&cand_path) {
+                    Ok(meta) => {
+                        if !meta.is_file() {
+                            if is_explicit_path {
+                                return Err(format!(
+                                    "cannot inspect referenced module `{}` in {}: {} is not a regular file",
+                                    ext_ref.leaf_name,
+                                    file.rel,
+                                    cand_path.display()
+                                ));
+                            }
+                            continue;
+                        }
+                        let canon = fs::canonicalize(&cand_path)
+                            .map_err(|e| format!("failed to canonicalize referenced module `{}` in {}: {e}", ext_ref.leaf_name, file.rel))?;
+                        if ctx.canon_contracts_generated == Some(canon.as_path()) {
+                            continue;
+                        }
+                        if ctx.canon_authority == Some(canon.as_path()) {
+                            if file.rel == "src/package.rs" && ext_ref.leaf_name == "authority" && !is_explicit_path {
+                                continue;
+                            }
+                            return Err(format!(
+                                "authority boundary violation in {}: external module `{}` loads src/package/authority.rs outside package::authority",
+                                file.rel, ext_ref.leaf_name
+                            ));
+                        }
+                        let needs_prod = file.is_prod_src && !ext_ref.is_cfg_test;
+                        let need_full = !ctx.audited_full_canonical.contains(&canon);
+                        let need_prod = needs_prod && !ctx.audited_prod_canonical.contains(&canon);
+                        if !need_full && !need_prod {
+                            continue;
+                        }
+                        let target_rel = display_referenced_path(ctx.crate_root, ctx.canon_crate_root, &cand_path, &canon);
+                        let raw = fs::read_to_string(&cand_path).map_err(|e| format!("failed to read referenced module {target_rel}: {e}"))?;
+                        let tokens = try_parse_tokens(&raw, &target_rel)?;
+                        if need_prod {
+                            audit_production_tokens(&tokens, &target_rel)?;
+                            ctx.audited_prod_canonical.insert(canon.clone());
+                        }
+                        if need_full {
+                            audit_full_tokens(&tokens, &target_rel, ctx.reviewed_exceptions, None)?;
+                            ctx.audited_full_canonical.insert(canon);
+                        }
+                        mod_queue.push_back(PendingModuleFile {
+                            owns_dir: is_explicit_path || cand_path.file_name() == Some(OsStr::new("mod.rs")),
+                            path: cand_path,
+                            rel: target_rel,
+                            is_prod_src: needs_prod,
+                            tokens,
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(format!(
+                            "cannot inspect referenced module `{}` in {} ({}): {err}",
+                            ext_ref.leaf_name,
+                            file.rel,
+                            cand_path.display()
+                        ));
+                    }
+                    Err(err) if is_explicit_path && fs::symlink_metadata(&cand_path).is_ok() => {
+                        return Err(format!(
+                            "cannot inspect referenced module `{}` in {} ({}): {err}",
+                            ext_ref.leaf_name,
+                            file.rel,
+                            cand_path.display()
+                        ));
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
