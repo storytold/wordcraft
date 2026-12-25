@@ -8,7 +8,7 @@ use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, BufRead, Write},
 };
 use syn::{
@@ -172,20 +172,59 @@ impl ModuleSegment {
     }
 }
 
+enum CfgAttrItem {
+    Meta(Meta),
+    Unsafe(Meta),
+}
+
+impl syn::parse::Parse for CfgAttrItem {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(Token![unsafe]) && input.peek2(syn::token::Paren) {
+            let _: Token![unsafe] = input.parse()?;
+            let content;
+            syn::parenthesized!(content in input);
+            let meta: Meta = content.parse()?;
+            if !content.is_empty() {
+                return Err(content.error("unexpected trailing tokens in unsafe attribute"));
+            }
+            Ok(Self::Unsafe(meta))
+        } else {
+            Ok(Self::Meta(input.parse()?))
+        }
+    }
+}
+
+struct CfgAttrArgs {
+    attrs: Punctuated<CfgAttrItem, Token![,]>,
+}
+
+impl syn::parse::Parse for CfgAttrArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        // Parse the cfg predicate separately from the applied attributes so boolean
+        // predicates (`true` / `false`) are accepted alongside Meta predicates.
+        if input.peek(LitBool) {
+            let _: LitBool = input.parse()?;
+        } else {
+            let _: Meta = input.parse()?;
+        }
+        let _: Token![,] = input.parse()?;
+        let attrs = Punctuated::<CfgAttrItem, Token![,]>::parse_terminated(input)?;
+        Ok(Self { attrs })
+    }
+}
+
 fn attr_mentions_path_in_cfg_attr(meta: &Meta) -> Check<bool> {
     let Meta::List(list) = meta else {
         return Err(bad("cfg_attr attribute", meta));
     };
-    let parsed = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone()).map_err(|_| bad("cfg_attr attribute", meta))?;
-    if parsed.is_empty() {
-        return Err(bad("cfg_attr attribute", meta));
-    }
-    for nested in parsed.iter().skip(1) {
-        let name = tokens(nested.path());
+    let parsed: CfgAttrArgs = syn::parse2(list.tokens.clone()).map_err(|_| bad("cfg_attr attribute", meta))?;
+    for nested in &parsed.attrs {
+        let (CfgAttrItem::Meta(inner) | CfgAttrItem::Unsafe(inner)) = nested;
+        let name = tokens(inner.path());
         if name == "path" {
             return Ok(true);
         }
-        if name == "cfg_attr" && attr_mentions_path_in_cfg_attr(nested)? {
+        if name == "cfg_attr" && attr_mentions_path_in_cfg_attr(inner)? {
             return Ok(true);
         }
     }
@@ -219,15 +258,94 @@ fn extract_mod_path(attrs: &[Attribute]) -> Check<Option<String>> {
     Ok(found)
 }
 
-fn file_base_state(file: &str) -> (Vec<String>, Option<String>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DirOwnership {
+    /// Crate root (`lib.rs`, `main.rs`), `mod.rs`, or a file loaded via a leaf `#[path]` attribute.
+    /// Child modules resolve directly from the file's parent directory without appending the stem.
+    Owned,
+    /// Ordinary non-`mod.rs` file module loaded without a leaf `#[path]` attribute.
+    /// Non-`#[path]` child modules resolve under `<parent>/<stem>/`; direct `#[path]` children
+    /// resolve relative to `<parent>/`.
+    Stem,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PathTree {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+impl PathTree {
+    fn normalize(rel: &str) -> String {
+        rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>().join("/")
+    }
+
+    fn from_files_and_dirs<'a>(files: impl IntoIterator<Item = &'a str>, dirs: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut file_set = HashSet::new();
+        let mut dir_set = HashSet::new();
+        for file in files {
+            let norm = Self::normalize(file);
+            if norm.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = norm.split('/').collect();
+            for depth in 1..parts.len() {
+                dir_set.insert(parts[..depth].join("/"));
+            }
+            file_set.insert(norm);
+        }
+        for dir in dirs {
+            let norm = Self::normalize(dir);
+            if norm.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = norm.split('/').collect();
+            for depth in 1..=parts.len() {
+                dir_set.insert(parts[..depth].join("/"));
+            }
+        }
+        Self { files: file_set, dirs: dir_set }
+    }
+
+    fn check_dir(&self, path: &str, raw: &str) -> Check<()> {
+        if self.files.contains(path) {
+            return Err(format!("invalid #[path = {raw:?}]: cannot traverse non-directory '{path}'"));
+        }
+        if !self.dirs.contains(path) {
+            return Err(format!("invalid #[path = {raw:?}]: cannot traverse missing directory '{path}'"));
+        }
+        Ok(())
+    }
+
+    fn check_not_file(&self, path: &str, raw: &str) -> Check<()> {
+        if self.files.contains(path) {
+            return Err(format!("invalid #[path = {raw:?}]: cannot traverse non-directory '{path}'"));
+        }
+        Ok(())
+    }
+}
+
+fn default_file_ownership(file: &str) -> DirOwnership {
+    let filename = file.rsplit('/').next().unwrap_or(file);
+    if matches!(file, "lib.rs" | "main.rs") || filename == "mod.rs" { DirOwnership::Owned } else { DirOwnership::Stem }
+}
+
+fn child_file_ownership(target_file: &str, leaf_has_path: bool) -> DirOwnership {
+    let filename = target_file.rsplit('/').next().unwrap_or(target_file);
+    if leaf_has_path || filename == "mod.rs" { DirOwnership::Owned } else { DirOwnership::Stem }
+}
+
+fn file_base_state(file: &str, ownership: DirOwnership) -> (Vec<String>, Option<String>) {
     let mut parts: Vec<String> = file.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_owned).collect();
     let filename = parts.pop().unwrap_or_default();
-    let owns_dir = matches!(file, "lib.rs" | "main.rs") || filename == "mod.rs";
-    let unowned_stem = if owns_dir { None } else { Some(filename.strip_suffix(".rs").unwrap_or(&filename).to_owned()) };
+    let unowned_stem = match ownership {
+        DirOwnership::Owned => None,
+        DirOwnership::Stem => Some(filename.strip_suffix(".rs").unwrap_or(&filename).to_owned()),
+    };
     (parts, unowned_stem)
 }
 
-fn apply_relative_path(parts: &mut Vec<String>, raw: &str, is_file: bool) -> Check<()> {
+fn validate_relative_path_syntax(raw: &str, is_file: bool) -> Check<()> {
     if raw.contains('\0') {
         return Err(format!("invalid #[path = {raw:?}]: NUL byte is unsupported"));
     }
@@ -241,6 +359,70 @@ fn apply_relative_path(parts: &mut Vec<String>, raw: &str, is_file: bool) -> Che
     if is_file && (raw.is_empty() || raw.ends_with('/')) {
         return Err(format!("invalid #[path = {raw:?}]: external module path must name a file, not a directory"));
     }
+    let last_raw_seg = raw.split('/').rfind(|s| !s.is_empty());
+    if is_file && matches!(last_raw_seg, None | Some("." | "..")) {
+        return Err(format!("invalid #[path = {raw:?}]: external module path must name a file, not a directory"));
+    }
+    Ok(())
+}
+
+fn check_relative_path_bounds(depth: &mut usize, raw: &str, is_file: bool) -> Check<()> {
+    validate_relative_path_syntax(raw, is_file)?;
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if *depth == 0 {
+                return Err(format!("invalid #[path = {raw:?}]: escapes crate source root"));
+            }
+            *depth -= 1;
+        } else {
+            *depth += 1;
+        }
+    }
+    if is_file && *depth == 0 {
+        return Err(format!("invalid #[path = {raw:?}]: external module path must name a file, not a directory"));
+    }
+    Ok(())
+}
+
+fn validate_inline_dir_syntax(file: &str, inline: &[ModuleSegment]) -> Check<(usize, bool)> {
+    // Use the tightest sound upper bound on base depth during single-file parsing; actual
+    // directory ownership and `..` directory existence checks run during crate resolution.
+    let filename = file.rsplit('/').next().unwrap_or(file);
+    let max_ownership = if file == "lib.rs" || filename == "mod.rs" { DirOwnership::Owned } else { DirOwnership::Stem };
+    let (parts, unowned_stem) = file_base_state(file, max_ownership);
+    let mut depth = parts.len();
+    let mut has_stem = unowned_stem.is_some();
+    for seg in inline {
+        if let Some(raw) = &seg.path {
+            check_relative_path_bounds(&mut depth, raw, false)?;
+            has_stem = false;
+        } else {
+            if has_stem {
+                depth += 1;
+                has_stem = false;
+            }
+            depth += 1;
+        }
+    }
+    Ok((depth, has_stem))
+}
+
+fn validate_module_decl_syntax(file: &str, decl: &[ModuleSegment]) -> Check<()> {
+    let Some((leaf, inline)) = decl.split_last() else {
+        return Err("empty external module declaration".into());
+    };
+    let (mut depth, _) = validate_inline_dir_syntax(file, inline)?;
+    if let Some(raw) = &leaf.path {
+        check_relative_path_bounds(&mut depth, raw, true)?;
+    }
+    Ok(())
+}
+
+fn apply_relative_path(parts: &mut Vec<String>, raw: &str, is_file: bool, tree: Option<&PathTree>) -> Check<()> {
+    validate_relative_path_syntax(raw, is_file)?;
     let mut last_raw_seg: Option<&str> = None;
     for seg in raw.split('/') {
         if seg.is_empty() {
@@ -248,13 +430,34 @@ fn apply_relative_path(parts: &mut Vec<String>, raw: &str, is_file: bool) -> Che
         }
         last_raw_seg = Some(seg);
         match seg {
-            "." => {}
-            ".." => {
-                if parts.pop().is_none() {
-                    return Err(format!("invalid #[path = {raw:?}]: escapes crate source root"));
+            "." => {
+                if !parts.is_empty()
+                    && let Some(tree) = tree
+                {
+                    tree.check_not_file(&parts.join("/"), raw)?;
                 }
             }
-            other => parts.push(other.to_owned()),
+            ".." => {
+                if parts.is_empty() {
+                    return Err(format!("invalid #[path = {raw:?}]: escapes crate source root"));
+                }
+                let traversed = parts.join("/");
+                match tree {
+                    Some(tree) => tree.check_dir(&traversed, raw)?,
+                    None => {
+                        return Err(format!("invalid #[path = {raw:?}]: cannot verify '..' traversal across '{traversed}' without directory tree"));
+                    }
+                }
+                parts.pop();
+            }
+            other => {
+                if !parts.is_empty()
+                    && let Some(tree) = tree
+                {
+                    tree.check_not_file(&parts.join("/"), raw)?;
+                }
+                parts.push(other.to_owned());
+            }
         }
     }
     if is_file && (parts.is_empty() || matches!(last_raw_seg, None | Some("." | ".."))) {
@@ -263,11 +466,16 @@ fn apply_relative_path(parts: &mut Vec<String>, raw: &str, is_file: bool) -> Che
     Ok(())
 }
 
-fn resolve_inline_dir(file: &str, inline: &[ModuleSegment]) -> Check<(Vec<String>, Option<String>)> {
-    let (mut parts, mut unowned_stem) = file_base_state(file);
+fn resolve_inline_dir(
+    file: &str,
+    ownership: DirOwnership,
+    inline: &[ModuleSegment],
+    tree: Option<&PathTree>,
+) -> Check<(Vec<String>, Option<String>)> {
+    let (mut parts, mut unowned_stem) = file_base_state(file, ownership);
     for seg in inline {
         if let Some(raw) = &seg.path {
-            apply_relative_path(&mut parts, raw, false)?;
+            apply_relative_path(&mut parts, raw, false, tree)?;
             unowned_stem = None;
         } else {
             if let Some(stem) = unowned_stem.take() {
@@ -279,13 +487,13 @@ fn resolve_inline_dir(file: &str, inline: &[ModuleSegment]) -> Check<(Vec<String
     Ok((parts, unowned_stem))
 }
 
-fn resolve_module_candidates(file: &str, decl: &[ModuleSegment]) -> Check<Vec<String>> {
+fn resolve_module_candidates(file: &str, ownership: DirOwnership, decl: &[ModuleSegment], tree: Option<&PathTree>) -> Check<Vec<String>> {
     let Some((leaf, inline)) = decl.split_last() else {
         return Err("empty external module declaration".into());
     };
-    let (mut parts, unowned_stem) = resolve_inline_dir(file, inline)?;
+    let (mut parts, unowned_stem) = resolve_inline_dir(file, ownership, inline, tree)?;
     if let Some(raw) = &leaf.path {
-        apply_relative_path(&mut parts, raw, true)?;
+        apply_relative_path(&mut parts, raw, true, tree)?;
         return Ok(vec![parts.join("/")]);
     }
     if let Some(stem) = unowned_stem {
@@ -296,6 +504,86 @@ fn resolve_module_candidates(file: &str, decl: &[ModuleSegment]) -> Check<Vec<St
     parts.push(leaf.name.clone());
     parts.push("mod.rs".into());
     Ok(vec![file_parts.join("/"), parts.join("/")])
+}
+
+fn parse_module_segments_json(value: &Value) -> Check<Vec<ModuleSegment>> {
+    let items = value.as_array().ok_or("malformed module declaration")?;
+    if items.is_empty() {
+        return Err("empty external module declaration".into());
+    }
+    let mut segments = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(name) = item.as_str() {
+            segments.push(ModuleSegment { name: name.to_owned(), path: None });
+        } else if let Some(obj) = item.as_object() {
+            let name = obj.get("name").and_then(Value::as_str).ok_or("malformed module segment")?;
+            let path = obj.get("path").and_then(Value::as_str).ok_or("malformed module segment")?;
+            segments.push(ModuleSegment { name: name.to_owned(), path: Some(path.to_owned()) });
+        } else {
+            return Err("malformed module segment".into());
+        }
+    }
+    Ok(segments)
+}
+
+fn resolve_crate_modules(results: &serde_json::Map<String, Value>, tree: &PathTree, require_present: bool) -> Check<Vec<(String, Vec<String>)>> {
+    let mut resolved = Vec::new();
+    let mut visited_states: HashSet<(String, DirOwnership)> = HashSet::new();
+    let mut visited_files: HashSet<String> = HashSet::new();
+    let mut sorted_files: Vec<&String> = results.keys().collect();
+    sorted_files.sort();
+    let mut seeds: VecDeque<(String, DirOwnership)> = VecDeque::new();
+    if results.contains_key("lib.rs") {
+        seeds.push_back(("lib.rs".into(), DirOwnership::Owned));
+    } else if results.contains_key("main.rs") {
+        seeds.push_back(("main.rs".into(), DirOwnership::Owned));
+    }
+    for file in sorted_files {
+        seeds.push_back((file.clone(), default_file_ownership(file)));
+    }
+    let mut queue: VecDeque<(String, DirOwnership)> = VecDeque::new();
+    for (seed_file, seed_ownership) in seeds {
+        if visited_files.contains(&seed_file) {
+            continue;
+        }
+        queue.push_back((seed_file, seed_ownership));
+        while let Some((file, ownership)) = queue.pop_front() {
+            if !visited_states.insert((file.clone(), ownership)) {
+                continue;
+            }
+            visited_files.insert(file.clone());
+            let Some(data) = results.get(&file) else {
+                continue;
+            };
+            for field in ["modules", "test_modules"] {
+                let Some(decls) = data.get(field).and_then(Value::as_array) else {
+                    continue;
+                };
+                for decl_val in decls {
+                    let segments = parse_module_segments_json(decl_val)?;
+                    let label = segments.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                    let leaf_has_path = segments.last().is_some_and(|s| s.path.is_some());
+                    let candidates = resolve_module_candidates(&file, ownership, &segments, Some(tree))
+                        .map_err(|e| format!("{file}: external module {label}: {e}"))?;
+                    let present: Vec<String> = candidates.iter().filter(|c| tree.files.contains(c.as_str())).cloned().collect();
+                    if require_present {
+                        if present.is_empty() {
+                            return Err(format!("{file}: external module {label} ({}) has no supplied source", candidates.join(", ")));
+                        }
+                        if present.len() > 1 {
+                            return Err(format!("{file}: external module {label} is ambiguous across {present:?}"));
+                        }
+                    }
+                    if present.len() == 1 {
+                        let target = &present[0];
+                        queue.push_back((target.clone(), child_file_ownership(target, leaf_has_path)));
+                    }
+                    resolved.push((format!("{file}::{label}"), candidates));
+                }
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 struct Audit {
@@ -390,7 +678,7 @@ impl Audit {
                 let seg = ModuleSegment { name: ident(&m.ident), path: explicit_path };
                 if let Some((_, nested)) = &m.content {
                     inline_path.push(seg);
-                    if let Err(err) = resolve_inline_dir(&self.file, inline_path) {
+                    if let Err(err) = validate_inline_dir_syntax(&self.file, inline_path) {
                         self.fail(err);
                         inline_path.pop();
                         return;
@@ -400,7 +688,7 @@ impl Audit {
                 } else {
                     let mut entry = inline_path.clone();
                     entry.push(seg);
-                    if let Err(err) = resolve_module_candidates(&self.file, &entry) {
+                    if let Err(err) = validate_module_decl_syntax(&self.file, &entry) {
                         self.fail(err);
                         return;
                     }
@@ -584,7 +872,7 @@ impl<'ast> Visit<'ast> for Audit {
                 if let Some((_, items)) = &m.content {
                     let mut inline_path = self.mod_path.clone();
                     inline_path.push(ModuleSegment { name: ident(&m.ident), path: explicit_path });
-                    if let Err(err) = resolve_inline_dir(&self.file, &inline_path) {
+                    if let Err(err) = validate_inline_dir_syntax(&self.file, &inline_path) {
                         self.fail(err);
                         return;
                     }
@@ -604,7 +892,7 @@ impl<'ast> Visit<'ast> for Audit {
                     };
                     let mut entry = self.mod_path.clone();
                     entry.push(ModuleSegment { name: ident(&m.ident), path: explicit_path });
-                    if let Err(err) = resolve_module_candidates(&self.file, &entry) {
+                    if let Err(err) = validate_module_decl_syntax(&self.file, &entry) {
                         self.fail(err);
                         return;
                     }
@@ -992,7 +1280,23 @@ struct Cache {
 
 impl Cache {
     fn request(&mut self, value: Value) -> Check<Value> {
-        let sources = value.as_object().ok_or("expected source map")?;
+        let root_obj = value.as_object().ok_or("expected source map")?;
+        let (sources, path_tree) = if let Some(inner) = root_obj.get("sources").and_then(Value::as_object) {
+            let parse_str_list = |key: &str| -> Check<Vec<&str>> {
+                match root_obj.get(key) {
+                    None => Ok(Vec::new()),
+                    Some(val) => {
+                        let arr = val.as_array().ok_or("expected string list")?;
+                        arr.iter().map(|item| item.as_str().ok_or_else(|| "expected string path".into())).collect()
+                    }
+                }
+            };
+            let files = parse_str_list("files")?;
+            let dirs = parse_str_list("dirs")?;
+            (inner, Some(PathTree::from_files_and_dirs(files, dirs)))
+        } else {
+            (root_obj, None)
+        };
         // A long-lived debugging client must not retain an unbounded mutation history.
         if self.files.len() >= 256 {
             *self = Self::default();
@@ -1034,6 +1338,9 @@ impl Cache {
                 data
             };
             result.insert(name.clone(), data);
+        }
+        if let Some(tree) = &path_tree {
+            let _ = resolve_crate_modules(&result, tree, false)?;
         }
         Ok(Value::Object(result))
     }
@@ -1239,24 +1546,262 @@ mod cache_tests {
     #[test]
     fn resolve_module_candidates_matches_rustc_path_rules() -> Check<()> {
         let seg = |name: &str, path: Option<&str>| ModuleSegment { name: name.into(), path: path.map(str::to_owned) };
-        assert_eq!(resolve_module_candidates("lib.rs", &[seg("outer", None), seg("inner", Some("custom.rs"))])?, vec!["outer/custom.rs"]);
-        assert_eq!(resolve_module_candidates("package.rs", &[seg("outer", None), seg("inner", Some("custom.rs"))])?, vec!["package/outer/custom.rs"]);
-        assert_eq!(resolve_module_candidates("package.rs", &[seg("renamed", Some("bar.rs"))])?, vec!["bar.rs"]);
+        let empty = PathTree::default();
         assert_eq!(
-            resolve_module_candidates("package.rs", &[seg("outer", Some("custom")), seg("inner", None)])?,
+            resolve_module_candidates("lib.rs", DirOwnership::Owned, &[seg("outer", None), seg("inner", Some("custom.rs"))], Some(&empty))?,
+            vec!["outer/custom.rs"]
+        );
+        assert_eq!(
+            resolve_module_candidates("package.rs", DirOwnership::Stem, &[seg("outer", None), seg("inner", Some("custom.rs"))], Some(&empty))?,
+            vec!["package/outer/custom.rs"]
+        );
+        assert_eq!(resolve_module_candidates("package.rs", DirOwnership::Stem, &[seg("renamed", Some("bar.rs"))], Some(&empty))?, vec!["bar.rs"]);
+        assert_eq!(
+            resolve_module_candidates("package.rs", DirOwnership::Stem, &[seg("outer", Some("custom")), seg("inner", None)], Some(&empty))?,
             vec!["custom/inner.rs", "custom/inner/mod.rs"]
         );
         assert_eq!(
-            resolve_module_candidates("package.rs", &[seg("outer", None), seg("mid", Some("sub")), seg("inner", None)])?,
+            resolve_module_candidates(
+                "package.rs",
+                DirOwnership::Stem,
+                &[seg("outer", None), seg("mid", Some("sub")), seg("inner", None)],
+                Some(&empty)
+            )?,
             vec!["package/outer/sub/inner.rs", "package/outer/sub/inner/mod.rs"]
         );
-        assert_eq!(resolve_module_candidates("sub/child.rs", &[seg("outer", None), seg("inner", Some("bar.rs"))])?, vec!["sub/child/outer/bar.rs"]);
         assert_eq!(
-            resolve_module_candidates("sub/child.rs", &[seg("outer", Some("custom")), seg("inner", None)])?,
+            resolve_module_candidates("sub/child.rs", DirOwnership::Stem, &[seg("outer", None), seg("inner", Some("bar.rs"))], Some(&empty))?,
+            vec!["sub/child/outer/bar.rs"]
+        );
+        assert_eq!(
+            resolve_module_candidates("sub/child.rs", DirOwnership::Stem, &[seg("outer", Some("custom")), seg("inner", None)], Some(&empty))?,
             vec!["sub/custom/inner.rs", "sub/custom/inner/mod.rs"]
         );
-        assert_eq!(resolve_module_candidates("package.rs", &[seg("outer", None), seg("inner", Some("../shared.rs"))])?, vec!["package/shared.rs"]);
-        assert!(resolve_module_candidates("package.rs", &[seg("outer", None), seg("inner", Some("../../../escape.rs"))]).is_err());
+        let with_pkg_outer = PathTree::from_files_and_dirs(["package.rs", "package/shared.rs"], ["package/outer"]);
+        assert_eq!(
+            resolve_module_candidates(
+                "package.rs",
+                DirOwnership::Stem,
+                &[seg("outer", None), seg("inner", Some("../shared.rs"))],
+                Some(&with_pkg_outer)
+            )?,
+            vec!["package/shared.rs"]
+        );
+        assert!(
+            resolve_module_candidates(
+                "package.rs",
+                DirOwnership::Stem,
+                &[seg("outer", None), seg("inner", Some("../../../escape.rs"))],
+                Some(&with_pkg_outer)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_loaded_file_carries_owned_dir_ownership_without_stem() -> Check<()> {
+        let seg = |name: &str, path: Option<&str>| ModuleSegment { name: name.into(), path: path.map(str::to_owned) };
+        let empty = PathTree::default();
+        // Direct candidate resolution: a #[path]-loaded file owns its parent directory (no stem);
+        // an ordinary file module retains its file stem.
+        assert_eq!(
+            resolve_module_candidates("alt.rs", DirOwnership::Owned, &[seg("outer", None), seg("leaf", Some("custom.rs"))], Some(&empty))?,
+            vec!["outer/custom.rs"]
+        );
+        assert_eq!(
+            resolve_module_candidates("alt.rs", DirOwnership::Stem, &[seg("outer", None), seg("leaf", Some("custom.rs"))], Some(&empty))?,
+            vec!["alt/outer/custom.rs"]
+        );
+        assert_eq!(
+            resolve_module_candidates("sub/alt.rs", DirOwnership::Owned, &[seg("outer", None), seg("leaf", Some("custom.rs"))], Some(&empty))?,
+            vec!["sub/outer/custom.rs"]
+        );
+
+        let audit_map = |entries: &[(&str, &str)]| -> Check<serde_json::Map<String, Value>> {
+            let mut map = serde_json::Map::new();
+            for (name, src) in entries {
+                let (data, _) = audit(name, src, HashMap::new())?;
+                map.insert((*name).to_owned(), data);
+            }
+            Ok(map)
+        };
+
+        // Low 1 named case, row 1: #[path = "alt.rs"] mod renamed; with only outer/custom.rs -> PASS.
+        let lib_path_load = r#"#[cfg(test)] #[path = "alt.rs"] mod renamed;"#;
+        let alt_body = r#"#[cfg(test)] mod outer { #[path = "custom.rs"] mod leaf; }"#;
+        let row1_files = [("lib.rs", lib_path_load), ("alt.rs", alt_body), ("outer/custom.rs", "")];
+        let row1_tree = PathTree::from_files_and_dirs(row1_files.iter().map(|(f, _)| *f), []);
+        let row1_resolved = resolve_crate_modules(&audit_map(&row1_files)?, &row1_tree, true)?;
+        assert!(row1_resolved.iter().any(|(k, c)| k == "alt.rs::outer::leaf" && c == &vec!["outer/custom.rs".to_owned()]));
+
+        // Low 1 named case, row 2: only alt/outer/custom.rs supplied -> FAIL looking for outer/custom.rs.
+        let row2_files = [("lib.rs", lib_path_load), ("alt.rs", alt_body), ("alt/outer/custom.rs", "")];
+        let row2_tree = PathTree::from_files_and_dirs(row2_files.iter().map(|(f, _)| *f), []);
+        let row2_err = match resolve_crate_modules(&audit_map(&row2_files)?, &row2_tree, true) {
+            Ok(_) => return Err("expected missing outer/custom.rs failure".into()),
+            Err(err) => err,
+        };
+        assert!(row2_err.contains("outer/custom.rs"), "unexpected row2 error: {row2_err}");
+
+        // Ordinary file module control (no #[path]): keeps stem -> renamed/outer/custom.rs passes,
+        // only outer/custom.rs fails.
+        let lib_ordinary = r#"#[cfg(test)] mod renamed;"#;
+        let ord_ok_files = [("lib.rs", lib_ordinary), ("renamed.rs", alt_body), ("renamed/outer/custom.rs", "")];
+        let ord_ok_tree = PathTree::from_files_and_dirs(ord_ok_files.iter().map(|(f, _)| *f), []);
+        let ord_resolved = resolve_crate_modules(&audit_map(&ord_ok_files)?, &ord_ok_tree, true)?;
+        assert!(ord_resolved.iter().any(|(k, c)| k == "renamed.rs::outer::leaf" && c == &vec!["renamed/outer/custom.rs".to_owned()]));
+
+        let ord_bad_files = [("lib.rs", lib_ordinary), ("renamed.rs", alt_body), ("outer/custom.rs", "")];
+        let ord_bad_tree = PathTree::from_files_and_dirs(ord_bad_files.iter().map(|(f, _)| *f), []);
+        let ord_bad_err = match resolve_crate_modules(&audit_map(&ord_bad_files)?, &ord_bad_tree, true) {
+            Ok(_) => return Err("expected ordinary file module to require renamed/outer/custom.rs".into()),
+            Err(err) => err,
+        };
+        assert!(ord_bad_err.contains("renamed/outer/custom.rs"), "unexpected ordinary error: {ord_bad_err}");
+
+        // Inline #[path] wrapping an ordinary leaf `mod renamed;` keeps renamed's stem (alt_dir/renamed/leaf.rs).
+        let lib_inline_path = r#"#[cfg(test)] #[path = "alt_dir"] mod wrap { mod renamed; }"#;
+        let inline_child = r#"#[cfg(test)] mod leaf;"#;
+        let inline_ok = [("lib.rs", lib_inline_path), ("alt_dir/renamed.rs", inline_child), ("alt_dir/renamed/leaf.rs", "")];
+        let inline_ok_tree = PathTree::from_files_and_dirs(inline_ok.iter().map(|(f, _)| *f), []);
+        resolve_crate_modules(&audit_map(&inline_ok)?, &inline_ok_tree, true)?;
+
+        let inline_bad = [("lib.rs", lib_inline_path), ("alt_dir/renamed.rs", inline_child), ("alt_dir/leaf.rs", "")];
+        let inline_bad_tree = PathTree::from_files_and_dirs(inline_bad.iter().map(|(f, _)| *f), []);
+        assert!(resolve_crate_modules(&audit_map(&inline_bad)?, &inline_bad_tree, true).is_err());
+
+        // Same file loaded both ordinary and via #[path] must satisfy both ownerships (matches rustc).
+        let lib_dual = "mod dup;\n#[cfg(test)] #[path = \"dup.rs\"] mod dup_alt;\n";
+        let dup_body = "#[cfg(test)] mod leaf;\n";
+        let dual_both = [("lib.rs", lib_dual), ("dup.rs", dup_body), ("dup/leaf.rs", ""), ("leaf.rs", "")];
+        let dual_both_tree = PathTree::from_files_and_dirs(dual_both.iter().map(|(f, _)| *f), []);
+        resolve_crate_modules(&audit_map(&dual_both)?, &dual_both_tree, true)?;
+
+        let dual_only_stem = [("lib.rs", lib_dual), ("dup.rs", dup_body), ("dup/leaf.rs", "")];
+        let dual_only_stem_tree = PathTree::from_files_and_dirs(dual_only_stem.iter().map(|(f, _)| *f), []);
+        assert!(resolve_crate_modules(&audit_map(&dual_only_stem)?, &dual_only_stem_tree, true).is_err());
+
+        // Escape check under carried Owned ownership: alt.rs has depth 0, outer has depth 1,
+        // so ../../escape.rs must escape crate root rather than silently popping a nonexistent alt stem.
+        let alt_escape = r#"#[cfg(test)] mod outer { #[path = "../../escape.rs"] mod leaf; }"#;
+        let escape_files = [("lib.rs", lib_path_load), ("alt.rs", alt_escape)];
+        let escape_tree = PathTree::from_files_and_dirs(["lib.rs", "alt.rs"], ["outer"]);
+        let escape_err = match resolve_crate_modules(&audit_map(&escape_files)?, &escape_tree, false) {
+            Ok(_) => return Err("expected ../../escape.rs in #[path]-loaded alt.rs to escape crate root".into()),
+            Err(err) => err,
+        };
+        assert!(escape_err.contains("escapes crate source root"), "unexpected escape error: {escape_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn parent_traversal_requires_existing_directory_not_missing_or_file() -> Check<()> {
+        let seg = |name: &str, path: Option<&str>| ModuleSegment { name: name.into(), path: path.map(str::to_owned) };
+        let parent_decl = [seg("outer", None), seg("leaf", Some("../shared.rs"))];
+
+        // Without a directory tree, `..` traversal is rejected as unverifiable (never silently folded).
+        let no_tree_err = match resolve_module_candidates("lib.rs", DirOwnership::Owned, &parent_decl, None) {
+            Ok(_) => return Err("expected unverifiable '..' without tree to fail".into()),
+            Err(err) => err,
+        };
+        assert!(no_tree_err.contains("without directory tree"), "unexpected error: {no_tree_err}");
+
+        // Low 2 missing directory: shared.rs present, no outer/ directory -> FAIL.
+        let missing_tree = PathTree::from_files_and_dirs(["lib.rs", "shared.rs"], []);
+        let missing_err = match resolve_module_candidates("lib.rs", DirOwnership::Owned, &parent_decl, Some(&missing_tree)) {
+            Ok(_) => return Err("expected missing outer/ directory to fail".into()),
+            Err(err) => err,
+        };
+        assert!(missing_err.contains("missing directory 'outer'"), "unexpected missing-dir error: {missing_err}");
+
+        let mut cache = Cache::default();
+        let lib_parent = r#"#[cfg(test)] mod outer { #[path = "../shared.rs"] mod leaf; }"#;
+        assert!(cache.request(json!({"sources": {"lib.rs": lib_parent, "shared.rs": ""}, "files": ["lib.rs", "shared.rs"], "dirs": []})).is_err());
+
+        // Low 2 regular file: #[path = "other.rs/../shared.rs"] with outer/other.rs and outer/shared.rs -> FAIL.
+        let file_decl = [seg("outer", None), seg("leaf", Some("other.rs/../shared.rs"))];
+        let file_tree = PathTree::from_files_and_dirs(["lib.rs", "outer/other.rs", "outer/shared.rs"], []);
+        let file_err = match resolve_module_candidates("lib.rs", DirOwnership::Owned, &file_decl, Some(&file_tree)) {
+            Ok(_) => return Err("expected regular file traversal outer/other.rs to fail".into()),
+            Err(err) => err,
+        };
+        assert!(file_err.contains("non-directory 'outer/other.rs'"), "unexpected regular-file error: {file_err}");
+
+        let lib_file = r#"#[cfg(test)] mod outer { #[path = "other.rs/../shared.rs"] mod leaf; }"#;
+        assert!(
+            cache
+                .request(json!({
+                    "sources": {"lib.rs": lib_file, "outer/other.rs": "", "outer/shared.rs": ""},
+                    "files": ["lib.rs", "outer/other.rs", "outer/shared.rs"],
+                    "dirs": ["outer"]
+                }))
+                .is_err()
+        );
+
+        // Low 2 real directory (empty directory on disk) -> PASS.
+        let empty_dir_tree = PathTree::from_files_and_dirs(["lib.rs", "shared.rs"], ["outer"]);
+        assert_eq!(resolve_module_candidates("lib.rs", DirOwnership::Owned, &parent_decl, Some(&empty_dir_tree))?, vec!["shared.rs"]);
+        cache.request(json!({"sources": {"lib.rs": lib_parent, "shared.rs": ""}, "files": ["lib.rs", "shared.rs"], "dirs": ["outer"]}))?;
+
+        // Low 2 real directory (non-empty directory implied by outer/keep.rs) -> PASS.
+        let non_empty_tree = PathTree::from_files_and_dirs(["lib.rs", "shared.rs", "outer/keep.rs"], []);
+        assert_eq!(resolve_module_candidates("lib.rs", DirOwnership::Owned, &parent_decl, Some(&non_empty_tree))?, vec!["shared.rs"]);
+
+        // Multi-step `a/b/../../shared.rs`: `a/` existing with `a/b/` missing fails; `a/b/` existing passes.
+        let multi_decl = [seg("leaf", Some("a/b/../../shared.rs"))];
+        let partial_tree = PathTree::from_files_and_dirs(["lib.rs", "shared.rs"], ["a"]);
+        assert!(resolve_module_candidates("lib.rs", DirOwnership::Owned, &multi_decl, Some(&partial_tree)).is_err());
+        let full_tree = PathTree::from_files_and_dirs(["lib.rs", "shared.rs"], ["a/b"]);
+        assert_eq!(resolve_module_candidates("lib.rs", DirOwnership::Owned, &multi_decl, Some(&full_tree))?, vec!["shared.rs"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cfg_attr_parses_boolean_predicate_separately_from_applied_attrs() -> Check<()> {
+        // Low 3 named case: path-free test module under #[cfg_attr(true, doc = "hello")] passes.
+        for ok_src in [
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, doc = "hello")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(false, doc = "hello")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(test, doc = "hello")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(all(true, not(false)), allow(dead_code))] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, cfg_attr(false, doc = "hello"))] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, doc = "a", allow(dead_code))] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true,)] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(false, unsafe(no_mangle))] mod leaf; }"#,
+            r#"#[cfg(test)] #[cfg_attr(true, doc = "hello")] mod outer { mod leaf; }"#,
+        ] {
+            let (data, _) = audit("lib.rs", ok_src, HashMap::new())?;
+            assert_eq!(data["test_modules"], json!([["outer", "leaf"]]), "failed for: {ok_src}");
+        }
+
+        // Conditional paths inside cfg_attr (including boolean predicates and nested cfg_attr) still fail closed.
+        for bad_cond_path in [
+            r#"#[cfg(test)] mod outer { #[cfg_attr(test, path = "custom.rs")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, path = "custom.rs")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(false, path = "custom.rs")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, doc = "hello", path = "custom.rs")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, cfg_attr(false, path = "custom.rs"))] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, r#path = "custom.rs")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, r#cfg_attr(true, path = "custom.rs"))] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(false, unsafe(path = "custom.rs"))] mod leaf; }"#,
+        ] {
+            let err = match audit("lib.rs", bad_cond_path, HashMap::new()) {
+                Ok(_) => return Err(format!("expected conditional path failure for: {bad_cond_path}")),
+                Err(err) => err,
+            };
+            assert!(err.contains("conditional path attribute is unsupported"), "unexpected error for {bad_cond_path}: {err}");
+        }
+
+        // Malformed cfg_attr forms fail closed.
+        for bad_cfg_attr in [
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true)] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr()] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(123, doc = "hello")] mod leaf; }"#,
+            r#"#[cfg(test)] mod outer { #[cfg_attr(true, cfg_attr(true))] mod leaf; }"#,
+        ] {
+            assert!(audit("lib.rs", bad_cfg_attr, HashMap::new()).is_err(), "expected failure for: {bad_cfg_attr}");
+        }
         Ok(())
     }
 }

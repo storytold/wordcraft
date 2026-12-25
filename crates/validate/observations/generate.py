@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 import argparse, atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from contextlib import ExitStack
 from functools import lru_cache, wraps
-from collections import Counter
+from collections import Counter, deque
 
 FIELDS = {
     'comment_defs','comment_refs','comment_para_ids','docpr','bookmarks','revisions',
@@ -166,7 +166,7 @@ def stop_recognizer(process, directory):
     directory.cleanup()
 
 
-def recognize(sources):
+def recognize(sources, *, files=None, dirs=None):
     """Parse every audited token; an unsupported body or grammar node is an error.
 
     The helper is a standalone, locked build-time tool, never a validator dependency.
@@ -193,7 +193,12 @@ def recognize(sources):
             directory.cleanup()
             raise
         atexit.register(stop_recognizer, _RECOGNIZER, directory)
-    _RECOGNIZER.stdin.write(json.dumps(sources) + '\n')
+    payload = sources if files is None and dirs is None else {
+        'sources': sources,
+        'files': sorted(files or ()),
+        'dirs': sorted(dirs or ()),
+    }
+    _RECOGNIZER.stdin.write(json.dumps(payload) + '\n')
     _RECOGNIZER.stdin.flush()
     line = _RECOGNIZER.stdout.readline()
     if not line:
@@ -256,14 +261,58 @@ def discover_fields(sources):
         FIELDS.update(discovered_fields(text))
 
 
-def file_base_state(name):
+class PathTree:
+    """Known files and directories under src/ used to validate '..' directory traversals."""
+
+    def __init__(self, files=(), dirs=()):
+        self.files = frozenset(norm for p in files if (norm := self._norm(p)))
+        known_dirs = set()
+        for rel in self.files:
+            parts = rel.split('/')
+            for depth in range(1, len(parts)):
+                known_dirs.add('/'.join(parts[:depth]))
+        for rel in dirs:
+            norm = self._norm(rel)
+            if not norm:
+                continue
+            parts = norm.split('/')
+            for depth in range(1, len(parts) + 1):
+                known_dirs.add('/'.join(parts[:depth]))
+        self.dirs = frozenset(known_dirs)
+
+    @staticmethod
+    def _norm(rel):
+        return '/'.join(seg for seg in str(rel).split('/') if seg not in ('', '.'))
+
+    def check_dir(self, path, raw_path):
+        if path in self.files:
+            raise ValueError(f'invalid #[path = {raw_path!r}]: cannot traverse non-directory {path!r}')
+        if path not in self.dirs:
+            raise ValueError(f'invalid #[path = {raw_path!r}]: cannot traverse missing directory {path!r}')
+
+    def check_not_file(self, path, raw_path):
+        if path in self.files:
+            raise ValueError(f'invalid #[path = {raw_path!r}]: cannot traverse non-directory {path!r}')
+
+
+def default_file_ownership(name):
+    path = PurePosixPath(name)
+    return name in ('lib.rs', 'main.rs') or path.name == 'mod.rs'
+
+
+def child_file_ownership(target, *, leaf_has_path):
+    return leaf_has_path or PurePosixPath(target).name == 'mod.rs'
+
+
+def file_base_state(name, *, owns_dir=None):
     path = PurePosixPath(name)
     parts = [part for part in path.parent.parts if part not in ('', '.')]
-    owns_dir = name in ('lib.rs', 'main.rs') or path.name == 'mod.rs'
+    if owns_dir is None:
+        owns_dir = default_file_ownership(name)
     return parts, None if owns_dir else path.stem
 
 
-def apply_relative_path(parts, raw_path, *, is_file):
+def apply_relative_path(parts, raw_path, *, is_file, path_tree=None):
     if not isinstance(raw_path, str):
         raise ValueError(f'invalid #[path]: expected string literal, got {raw_path!r}')
     if '\0' in raw_path:
@@ -282,12 +331,22 @@ def apply_relative_path(parts, raw_path, *, is_file):
             continue
         last_raw_seg = seg
         if seg == '.':
+            if stack and path_tree is not None:
+                path_tree.check_not_file('/'.join(stack), raw_path)
             continue
         if seg == '..':
             if not stack:
                 raise ValueError(f'invalid #[path = {raw_path!r}]: escapes crate source root')
+            traversed = '/'.join(stack)
+            if path_tree is None:
+                raise ValueError(
+                    f"invalid #[path = {raw_path!r}]: cannot verify '..' traversal across {traversed!r} without directory tree"
+                )
+            path_tree.check_dir(traversed, raw_path)
             stack.pop()
         else:
+            if stack and path_tree is not None:
+                path_tree.check_not_file('/'.join(stack), raw_path)
             stack.append(seg)
     if is_file and (not stack or last_raw_seg in (None, '.', '..')):
         raise ValueError(f'invalid #[path = {raw_path!r}]: external module path must name a file, not a directory')
@@ -315,12 +374,12 @@ def parse_module_segments(decl):
     return tuple(segments)
 
 
-def resolve_module_candidates(name, segments):
-    parts, unowned_stem = file_base_state(name)
+def resolve_module_candidates(name, segments, *, owns_dir=None, path_tree=None):
+    parts, unowned_stem = file_base_state(name, owns_dir=owns_dir)
     *inline_segments, (leaf_name, leaf_path) = segments
     for seg_name, seg_path in inline_segments:
         if seg_path is not None:
-            parts = apply_relative_path(parts, seg_path, is_file=False)
+            parts = apply_relative_path(parts, seg_path, is_file=False, path_tree=path_tree)
             unowned_stem = None
         else:
             if unowned_stem is not None:
@@ -328,7 +387,7 @@ def resolve_module_candidates(name, segments):
                 unowned_stem = None
             parts.append(seg_name)
     if leaf_path is not None:
-        target_parts = apply_relative_path(parts, leaf_path, is_file=True)
+        target_parts = apply_relative_path(parts, leaf_path, is_file=True, path_tree=path_tree)
         return ['/'.join(target_parts)]
     if unowned_stem is not None:
         parts.append(unowned_stem)
@@ -339,35 +398,36 @@ def resolve_module_candidates(name, segments):
     ]
 
 
-def module_base_dir(name, inline_path=()):
-    parts, unowned_stem = file_base_state(name)
+def module_base_dir(name, inline_path=(), *, owns_dir=None):
+    parts, unowned_stem = file_base_state(name, owns_dir=owns_dir)
     if unowned_stem is not None:
         parts.append(unowned_stem)
     parts.extend(inline_path)
     return PurePosixPath(*parts) if parts else PurePosixPath('.')
 
 
-def module_candidates(name, module, inline_path=()):
+def module_candidates(name, module, inline_path=(), *, owns_dir=None):
     segments = tuple((seg, None) for seg in inline_path) + ((module, None),)
-    return resolve_module_candidates(name, segments)
+    return resolve_module_candidates(name, segments, owns_dir=owns_dir)
 
 
-def resolve_external_module(name, decl, sources, allowed_targets, errors, *, allow_path=False):
+def resolve_external_module(name, decl, sources, allowed_targets, errors, *, allow_path=False, owns_dir=None, path_tree=None):
     try:
         segments = parse_module_segments(decl)
     except ValueError as err:
         errors.append(f'{name}: {err}')
-        return
+        return None
     label = '::'.join(seg_name for seg_name, _ in segments)
     has_path = any(seg_path is not None for _, seg_path in segments)
+    leaf_has_path = segments[-1][1] is not None
     if has_path and not allow_path:
         errors.append(f'{name}: external module {label} uses #[path] outside #[cfg(test)]')
-        return
+        return None
     try:
-        candidates = resolve_module_candidates(name, segments)
+        candidates = resolve_module_candidates(name, segments, owns_dir=owns_dir, path_tree=path_tree)
     except ValueError as err:
         errors.append(f'{name}: external module {label}: {err}')
-        return
+        return None
     present = [candidate for candidate in candidates if candidate in sources]
     if not present:
         if has_path:
@@ -377,13 +437,15 @@ def resolve_external_module(name, decl, sources, allowed_targets, errors, *, all
             )
         else:
             errors.append(f'{name}: external module {label} has no supplied audited source or explicit excluded table/test/policy source')
-        return
+        return None
     if len(present) > 1:
         errors.append(f'{name}: external module {label} is ambiguous across supplied sources {present}')
-        return
+        return None
     target = present[0]
     if target not in allowed_targets:
         errors.append(f'{name}: external module {label} resolves to excluded test source {target} without #[cfg(test)]')
+        return None
+    return target, leaf_has_path
 
 
 
@@ -497,7 +559,7 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
     return record()
 
 
-def declarations(sources):
+def declarations(sources, *, dirs=(), extra_files=()):
     rows=[];errors=[]
     providers_text = (Path(__file__).parent / 'representation-contracts.json').read_text()
     providers = json.loads(providers_text)
@@ -510,7 +572,9 @@ def declarations(sources):
     known_rules=rule_registry(sources['lib.rs'])
     audited = {name: text for name, text in sources.items()
                if name not in EXCLUDED_SOURCES}
-    recognized = recognize(audited)
+    all_files = set(sources) | set(extra_files)
+    path_tree = PathTree(files=all_files, dirs=dirs)
+    recognized = recognize(audited, files=all_files, dirs=dirs)
     reader_contracts = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text())
     allowed_readers = Counter(json.dumps(r, sort_keys=True) for r in reader_contracts['readers'])
     actual_readers = Counter(json.dumps(r, sort_keys=True) for f in recognized.values() for r in f['readers'])
@@ -521,13 +585,44 @@ def declarations(sources):
     enum_variants = [v for file in recognized.values() for v in file['enum_variants']]
     field_key=frozenset(FIELDS); variant_key=tuple(enum_variants); rule_key=tuple(sorted(known_rules))
     allowed_prod_modules = set(audited) | EXCLUDED_TABLE_POLICY_SOURCES
+    # Walk the module tree from the crate root carrying directory ownership from each loading
+    # declaration into child module resolution (matches rustc DirOwnership).
+    visited_states = set()
+    visited_files = set()
+    def resolve_subtree(start_file, start_owns_dir):
+        queue = deque([(start_file, start_owns_dir)])
+        while queue:
+            cur_name, cur_owns_dir = queue.popleft()
+            if (cur_name, cur_owns_dir) in visited_states:
+                continue
+            visited_states.add((cur_name, cur_owns_dir))
+            visited_files.add(cur_name)
+            if cur_name in EXCLUDED_SOURCES or cur_name not in recognized:
+                continue
+            for decl in recognized[cur_name]['modules']:
+                resolved = resolve_external_module(
+                    cur_name, decl, sources, allowed_prod_modules, errors,
+                    allow_path=False, owns_dir=cur_owns_dir, path_tree=path_tree,
+                )
+                if resolved is not None:
+                    target, leaf_has_path = resolved
+                    queue.append((target, child_file_ownership(target, leaf_has_path=leaf_has_path)))
+            for decl in recognized[cur_name].get('test_modules', ()):
+                resolved = resolve_external_module(
+                    cur_name, decl, sources, sources, errors,
+                    allow_path=True, owns_dir=cur_owns_dir, path_tree=path_tree,
+                )
+                if resolved is not None:
+                    target, leaf_has_path = resolved
+                    queue.append((target, child_file_ownership(target, leaf_has_path=leaf_has_path)))
+    resolve_subtree('lib.rs', True)
+    for name in sorted(sources):
+        if name in EXCLUDED_SOURCES or name in visited_files:
+            continue
+        resolve_subtree(name, default_file_ownership(name))
     for name,text in sorted(sources.items()):
         if name in EXCLUDED_SOURCES:
             continue
-        for decl in recognized[name]['modules']:
-            resolve_external_module(name, decl, sources, allowed_prod_modules, errors, allow_path=False)
-        for decl in recognized[name].get('test_modules', ()):
-            resolve_external_module(name, decl, sources, sources, errors, allow_path=True)
         surface = surface_text(name, tuple(recognized[name]['surface']), sources['lib.rs'])
         if re.search(r'\bPackageRegistryContext\b|(?:\.|::)\s*contexts\b', surface):
             errors.append(f'{name}: module-scope package-registry aliases/queries are unsupported')
@@ -1289,7 +1384,32 @@ def module_audit_self_test(sources, rows):
     ]
     assert resolve_module_candidates('sub/child.rs', (('outer', None), ('inner', 'bar.rs'))) == ['sub/child/outer/bar.rs']
     assert resolve_module_candidates('sub/child.rs', (('outer', 'custom'), ('inner', None))) == ['sub/custom/inner.rs', 'sub/custom/inner/mod.rs']
-    assert resolve_module_candidates('package.rs', (('outer', None), ('inner', '../shared.rs'))) == ['package/shared.rs']
+    assert resolve_module_candidates('alt.rs', (('outer', None), ('leaf', 'custom.rs')), owns_dir=True) == ['outer/custom.rs']
+    assert resolve_module_candidates('alt.rs', (('outer', None), ('leaf', 'custom.rs')), owns_dir=False) == ['alt/outer/custom.rs']
+    assert resolve_module_candidates(
+        'package.rs',
+        (('outer', None), ('inner', '../shared.rs')),
+        owns_dir=False,
+        path_tree=PathTree(files=('package.rs', 'package/shared.rs'), dirs=('package/outer',)),
+    ) == ['package/shared.rs']
+    for bad_tree in (None, PathTree(files=('package.rs', 'package/shared.rs'))):
+        try:
+            resolve_module_candidates('package.rs', (('outer', None), ('inner', '../shared.rs')), owns_dir=False, path_tree=bad_tree)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('resolve_module_candidates silently folded .. without a verified directory')
+    try:
+        resolve_module_candidates(
+            'lib.rs',
+            (('outer', None), ('leaf', 'other.rs/../shared.rs')),
+            owns_dir=True,
+            path_tree=PathTree(files=('lib.rs', 'outer/other.rs', 'outer/shared.rs')),
+        )
+    except ValueError as error:
+        assert "non-directory 'outer/other.rs'" in str(error), f'unexpected regular-file error: {error}'
+    else:
+        raise AssertionError('resolve_module_candidates silently folded .. across a regular file')
 
     # Astra Finding 1 mutation: removing `#[cfg(test)]` from root `mod model_tests;`, adding an
     # unregistered Vec consumer to `src/model_tests.rs`, and supplying a clean decoy
@@ -1461,11 +1581,108 @@ def module_audit_self_test(sources, rows):
     top_path_pkg_clean['top_alt.rs'] = 'pub fn ok() {}\n'
     assert declarations(top_path_pkg_clean) == rows, 'top-level #[cfg(test)] #[path] in package.rs should resolve relative to declaring dir'
 
-    # Relative `..` staying inside src/ resolves cleanly; escaping src/ fails closed.
-    rel_parent_clean = dict(sources)
-    rel_parent_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "../shared_leaf.rs"]\n    mod inner_probe;\n}\n'
-    rel_parent_clean['package/shared_leaf.rs'] = 'pub fn ok() {}\n'
-    assert declarations(rel_parent_clean) == rows, 'nested #[path = "../shared_leaf.rs"] inside package.rs should resolve to package/shared_leaf.rs'
+    # Low 2: Relative `..` may only fold across an existing directory (never missing or regular file).
+    rel_parent_missing_dir = dict(sources)
+    rel_parent_missing_dir['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "../shared_leaf.rs"]\n    mod inner_probe;\n}\n'
+    rel_parent_missing_dir['package/shared_leaf.rs'] = 'pub fn ok() {}\n'
+    try:
+        declarations(rel_parent_missing_dir)
+    except ValueError as error:
+        assert "missing directory 'package/outer_probe'" in str(error), (
+            f'unexpected diagnostic for missing package/outer_probe dir: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted ../shared_leaf.rs without existing package/outer_probe directory')
+
+    assert declarations(rel_parent_missing_dir, dirs=('package/outer_probe',)) == rows, (
+        'nested #[path = "../shared_leaf.rs"] inside package.rs should resolve when package/outer_probe/ exists'
+    )
+
+    # Low 2 named cases in lib.rs: missing directory, regular file, and real directory (empty + non-empty).
+    l2_missing = dict(sources)
+    l2_missing['lib.rs'] += '\n#[cfg(test)]\nmod outer_l2 {\n    #[path = "../shared_l2.rs"]\n    mod leaf;\n}\n'
+    l2_missing['shared_l2.rs'] = 'pub fn ok() {}\n'
+    try:
+        declarations(l2_missing)
+    except ValueError as error:
+        assert "missing directory 'outer_l2'" in str(error), f'unexpected Low 2 missing-dir diagnostic: {error}'
+    else:
+        raise AssertionError('audit accepted outer_l2/../shared_l2.rs without outer_l2/ directory')
+
+    assert declarations(l2_missing, dirs=('outer_l2',)) == rows, (
+        'outer_l2/../shared_l2.rs should pass when empty outer_l2/ directory exists'
+    )
+    l2_non_empty = dict(l2_missing)
+    l2_non_empty['outer_l2/keep.rs'] = 'pub fn ok() {}\n'
+    assert declarations(l2_non_empty) == rows, (
+        'outer_l2/../shared_l2.rs should pass when non-empty outer_l2/ directory exists'
+    )
+
+    l2_reg_file = dict(sources)
+    l2_reg_file['lib.rs'] += '\n#[cfg(test)]\nmod outer_l2 {\n    #[path = "other.rs/../shared_l2.rs"]\n    mod leaf;\n}\n'
+    l2_reg_file['outer_l2/other.rs'] = 'pub fn other() {}\n'
+    l2_reg_file['outer_l2/shared_l2.rs'] = 'pub fn shared() {}\n'
+    try:
+        declarations(l2_reg_file)
+    except ValueError as error:
+        assert "non-directory 'outer_l2/other.rs'" in str(error), f'unexpected Low 2 regular-file diagnostic: {error}'
+    else:
+        raise AssertionError('audit accepted other.rs/../shared_l2.rs traversing regular file other.rs')
+
+    # Low 1 named cases: a file loaded via #[path] owns its parent directory (no extra stem).
+    l1_row1 = dict(sources)
+    l1_row1['lib.rs'] += '\n#[cfg(test)]\n#[path = "alt_l1.rs"]\nmod renamed_l1;\n'
+    l1_row1['alt_l1.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
+    l1_row1['outer_l1/custom_l1.rs'] = 'pub fn ok() {}\n'
+    assert declarations(l1_row1) == rows, (
+        '#[path]-loaded alt_l1.rs should resolve outer_l1/custom_l1.rs without an alt_l1/ stem'
+    )
+
+    l1_row2 = dict(sources)
+    l1_row2['lib.rs'] += '\n#[cfg(test)]\n#[path = "alt_l1.rs"]\nmod renamed_l1;\n'
+    l1_row2['alt_l1.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
+    l1_row2['alt_l1/outer_l1/custom_l1.rs'] = 'pub fn wrong_stem_dir() {}\n'
+    try:
+        declarations(l1_row2)
+    except ValueError as error:
+        assert 'outer_l1/custom_l1.rs' in str(error), f'unexpected Low 1 row2 diagnostic: {error}'
+    else:
+        raise AssertionError('audit accepted alt_l1/outer_l1/custom_l1.rs for a #[path]-loaded file')
+
+    # Ordinary file module control: keeps stem (renamed_ord/outer_l1/custom_l1.rs passes; outer_l1/custom_l1.rs fails).
+    l1_ord_ok = dict(sources)
+    l1_ord_ok['lib.rs'] += '\n#[cfg(test)]\nmod renamed_ord;\n'
+    l1_ord_ok['renamed_ord.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
+    l1_ord_ok['renamed_ord/outer_l1/custom_l1.rs'] = 'pub fn ok() {}\n'
+    assert declarations(l1_ord_ok) == rows, 'ordinary file module should retain its stem directory'
+
+    l1_ord_bad = dict(sources)
+    l1_ord_bad['lib.rs'] += '\n#[cfg(test)]\nmod renamed_ord;\n'
+    l1_ord_bad['renamed_ord.rs'] = '#[cfg(test)]\nmod outer_l1 {\n    #[path = "custom_l1.rs"]\n    mod leaf;\n}\n'
+    l1_ord_bad['outer_l1/custom_l1.rs'] = 'pub fn missing_stem() {}\n'
+    try:
+        declarations(l1_ord_bad)
+    except ValueError as error:
+        assert 'renamed_ord/outer_l1/custom_l1.rs' in str(error), f'unexpected ordinary stem diagnostic: {error}'
+    else:
+        raise AssertionError('audit skipped stem directory for ordinary file module')
+
+    # Low 3 named case: path-free test module under #[cfg_attr(true, doc = "hello")] passes;
+    # conditional #[path] under #[cfg_attr(true, path = ...)] is rejected.
+    l3_ok = dict(sources)
+    l3_ok['lib.rs'] += '\n#[cfg(test)]\nmod outer_l3 {\n    #[cfg_attr(true, doc = "hello")]\n    mod leaf_l3;\n}\n'
+    l3_ok['outer_l3/leaf_l3.rs'] = 'pub fn ok() {}\n'
+    assert declarations(l3_ok) == rows, 'path-free test module under #[cfg_attr(true, doc = "hello")] should pass'
+
+    l3_cond_path = dict(sources)
+    l3_cond_path['lib.rs'] += '\n#[cfg(test)]\nmod outer_l3 {\n    #[cfg_attr(true, path = "leaf_l3.rs")]\n    mod leaf_l3;\n}\n'
+    l3_cond_path['outer_l3/leaf_l3.rs'] = 'pub fn ok() {}\n'
+    try:
+        declarations(l3_cond_path)
+    except ValueError as error:
+        assert 'conditional path attribute is unsupported' in str(error), f'unexpected Low 3 conditional-path diagnostic: {error}'
+    else:
+        raise AssertionError('audit accepted conditional #[path] under #[cfg_attr(true, path = ...)]')
 
     escape_path = dict(sources)
     escape_path['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    #[path = "../../outside.rs"]\n    mod inner_probe;\n}\n'
@@ -1528,7 +1745,7 @@ def module_audit_self_test(sources, rows):
         raise AssertionError('audit accepted allowlisted test module declared unconditionally without #[cfg(test)]')
 
 
-def self_test(sources, rows, jobs=1, timings=False):
+def self_test(sources, rows, jobs=1, timings=False, *, dirs=(), extra_files=()):
     artifact_self_test()
     module_audit_self_test(sources, rows)
     mutations=checked_mutations()
@@ -1549,7 +1766,7 @@ def self_test(sources, rows, jobs=1, timings=False):
     except ValueError: print('rejected: generated register drift (exact byte comparison)')
     else: raise ValueError('audit accepted generated drift')
 
-    assert declarations(sources)==rows, 'mutation audit contaminated the original sources'
+    assert declarations(sources, dirs=dirs, extra_files=extra_files)==rows, 'mutation audit contaminated the original sources'
     if timings:
         print(f'inventory: {len(mutations)} mutations; sha256={inventory_digest()}; {len(controls)} positive controls', file=sys.stderr)
 
@@ -1588,7 +1805,18 @@ def main():
     if args.no_verify != (args.shard is not None) or (args.shard is not None and (not args.self_test or args.check)):
         parser.error('--no-verify is only for --self-test --shard i/n workers without --check')
     root=Path(__file__).resolve().parents[1]
-    sources={p.relative_to(root/'src').as_posix():p.read_text() for p in sorted((root/'src').rglob('*.rs'))}
+    src_root=root/'src'
+    sources={p.relative_to(src_root).as_posix():p.read_text() for p in sorted(src_root.rglob('*.rs'))}
+    source_dirs=frozenset(
+        p.relative_to(src_root).as_posix()
+        for p in sorted(src_root.rglob('*'))
+        if p.is_dir() and not p.is_symlink()
+    )
+    extra_files=frozenset(
+        p.relative_to(src_root).as_posix()
+        for p in sorted(src_root.rglob('*'))
+        if not p.is_dir() and p.suffix != '.rs'
+    )
     start=time.perf_counter()
     if args.shard is not None:
         index, count=args.shard
@@ -1609,7 +1837,7 @@ def main():
         if args.timings: print(f'shard {index}/{count} wall: {time.perf_counter()-start:.3f}s', file=sys.stderr)
         return
     print(f'observation gate: cores={os.cpu_count() or 1} jobs={args.jobs}', file=sys.stderr)
-    rows=declarations(sources)
+    rows=declarations(sources, dirs=source_dirs, extra_files=extra_files)
     values=outputs(rows)
     files=[root/'observation-contracts.md',root/'src/contracts_generated.rs']
     # Verify currency before spending time on mutations, even on the default test path.
@@ -1617,7 +1845,7 @@ def main():
         if args.check or args.self_test:
             verify_output(path.name, path.read_text() if path.exists() else '', value)
         else: path.write_text(value)
-    if args.self_test: self_test(sources, rows, args.jobs, args.timings)
+    if args.self_test: self_test(sources, rows, args.jobs, args.timings, dirs=source_dirs, extra_files=extra_files)
     print(f'{len(rows)} declared bounded consumers; register and access audit passed')
     if args.timings:
         print(f'gate wall: {time.perf_counter()-start:.3f}s; units: {unit_audit.cache_info()}', file=sys.stderr)
