@@ -54,6 +54,8 @@ pub struct ItemDisplay<'a> {
     warps: HashMap<u32, WarpedBox<'a>>,
     /// The page's text boxes (see [`text_frames`]): a turned one's lines are drawn turned.
     turned: Vec<(u32, Rect, Spin)>,
+    /// Tells table row borders from paragraph ones, which Word places differently on its grid.
+    row_edges: super::print_grid::RowEdges,
 }
 
 impl<'a> ItemDisplay<'a> {
@@ -75,7 +77,8 @@ impl<'a> ItemDisplay<'a> {
             }
         }
         let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
+        let row_edges = super::print_grid::RowEdges::new(doc, [&page.header, &page.footer, &page.items]);
+        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned, row_edges }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -101,6 +104,9 @@ impl<'a> ItemDisplay<'a> {
             return out;
         }
         stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+        if opts.print_grid && matches!(it, Placed::Rule { .. }) {
+            out.iter_mut().for_each(|line| self.row_edges.align(it, line));
+        }
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
         if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
             let mut turned = Vec::new();
@@ -382,6 +388,8 @@ struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc> {
 
 fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
     let WarpedText { doc, lines, rect, warp, opts, authors, alpha } = input;
+    // Letters put on the print grid before they are stretched would stand unevenly apart.
+    let opts = &DisplayOptions { print_grid: false, ..opts.clone() };
     let mut raw = Vec::new();
     for it in lines {
         item(doc, it, opts, authors, alpha, &mut raw);
@@ -571,6 +579,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                     authors,
                     alpha,
                     down: *turn == TextDirection::Down,
+                    grid: false,
                 },
                 &mut items,
             );
@@ -592,7 +601,8 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             out.push(Draw::Turned { x: *x, y: *y, turn: *turn, items });
         }
         Placed::Lines { story, path, para, l0, l1, x, y, .. } => {
-            lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
+            let (range, origin) = (*l0..*l1, (*x, *y));
+            lines(LineRender { doc, story: *story, path, pl: para, range, origin, opts, authors, alpha, down: false, grid: opts.print_grid }, out)
         }
     }
 }

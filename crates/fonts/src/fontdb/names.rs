@@ -401,6 +401,12 @@ pub(crate) fn last_resort_face() -> Arc<FontFace> {
     .clone()
 }
 
+/// A decoration's top and thickness, unless the font leaves them out or they can't be right.
+fn decoration(d: Option<skrifa::metrics::Decoration>, upem: f64) -> Option<(f64, f64)> {
+    let (top, thick) = d.map(|d| (f64::from(d.offset), f64::from(d.thickness)))?;
+    (top.abs() < upem && thick > 0.0 && thick < upem / 4.0).then_some((top, thick))
+}
+
 pub(super) fn make_face(
     bytes: FontBytes,
     index: u32,
@@ -449,6 +455,8 @@ pub(super) fn make_face(
         cap_height: m.cap_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.72),
         x_height: m.x_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.5),
         avg_char_width: avg_char_width(&f, upem),
+        underline: decoration(m.underline, upem).unwrap_or((upem * -0.092, upem / 18.0)),
+        strikeout: decoration(m.strikeout, upem).unwrap_or((upem * 0.308, upem / 18.0)),
         hb,
         coords,
         location,

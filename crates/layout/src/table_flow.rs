@@ -265,7 +265,7 @@ fn painted_content_span(item: &Placed) -> Option<(f32, f32)> {
     }
 }
 
-fn is_exact_height(row: &wordcraft_doc::Row) -> bool {
+pub(crate) fn is_exact_height(row: &wordcraft_doc::Row) -> bool {
     row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|height| height > 0.0)
 }
 

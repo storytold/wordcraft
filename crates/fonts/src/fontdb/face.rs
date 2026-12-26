@@ -85,6 +85,10 @@ pub struct FontFace {
     /// than the full-width figure in the table. Word's automatic spacing between East Asian and
     /// Latin text is half of it (see `wordcraft_layout::para::grid::auto_space`).
     pub avg_char_width: f64,
+    /// The font's own underline and strikethrough, in font units: how far the line's top is above
+    /// the baseline (negative below it) and how thick the line is.
+    pub underline: (f64, f64),
+    pub strikeout: (f64, f64),
     /// The shaper's view of the face, at the named instance's location for variable fonts.
     pub hb: harfrust::Font,
     /// Variable fonts: the named instance's axis settings (user units; empty = default instance)

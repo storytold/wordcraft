@@ -384,7 +384,7 @@ fn a_warped_text_box_in_a_group_is_drawn_bent() {
             draws
                 .into_iter()
                 .filter_map(|i| match i {
-                    crate::display::Draw::Art { path, .. } => Some(path.bounding_box()),
+                    crate::display::Draw::Art { path, .. } => Some(path),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -393,14 +393,16 @@ fn a_warped_text_box_in_a_group_is_drawn_bent() {
         let shown = crate::display::ItemDisplay::new(&d, page);
         let opts = Default::default();
         let per_item = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
-        (arts(crate::display::page_display(&d, page, &opts)), arts(per_item))
+        let printed = crate::display::DisplayOptions { print_grid: true, ..Default::default() };
+        [arts(crate::display::page_display(&d, page, &opts)), arts(per_item), arts(crate::display::page_display(&d, page, &printed))]
     };
-    let (bent, per_item) = drawn(wordcraft_doc::wordart::TextWarp::new("textChevron"));
+    let [bent, per_item, printed] = drawn(wordcraft_doc::wordart::TextWarp::new("textChevron"));
     let [art] = bent.as_slice() else { panic!("one bent text: {bent:?}") };
     // Stretched over the 200 pt frame inside its 7.2 pt margins.
-    assert!((art.width() - 185.6).abs() < 2.0, "{art:?}");
+    assert!((art.bounding_box().width() - 185.6).abs() < 2.0, "{art:?}");
     assert_eq!(per_item, bent, "the PDF export draws it bent too");
-    assert_eq!(drawn(None), (Vec::new(), Vec::new()), "plain text without a warp");
+    assert_eq!(printed, bent, "letters rounded to the print grid before they are stretched stand unevenly apart");
+    assert_eq!(drawn(None), [Vec::new(), Vec::new(), Vec::new()], "plain text without a warp");
 }
 
 /// A floating box that resizes to fit its text takes its text's height too, both where it is

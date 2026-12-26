@@ -49,6 +49,9 @@ pub struct DisplayOptions {
     /// Leave this object out of the page: while it is dragged, the preview under the pointer
     /// stands in for it, so the page must not also show it where it was.
     pub hide_object: Option<wordcraft_doc::Pos>,
+    /// Draw text, and in an [`super::ItemDisplay`] borders, on the quarter-point grid of Word for
+    /// Mac's PDFs (print and PDF).
+    pub print_grid: bool,
 }
 
 impl Default for DisplayOptions {
@@ -63,6 +66,7 @@ impl Default for DisplayOptions {
             hide_ink: false,
             revisions: MarkupOptions::default(),
             hide_object: None,
+            print_grid: false,
         }
     }
 }
