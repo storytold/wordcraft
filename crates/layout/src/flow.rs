@@ -770,7 +770,7 @@ impl<'a> Flow<'a> {
     /// The lines going into a new column (or page) were broken around the wrap areas where the
     /// paragraph started: break them again around this column's (the lines before stay as they
     /// were, and so do the paragraph's own floating objects), when they differ (#1374).
-    fn relay_wrap(&mut self, ctx: &mut Ctx, pb: &PageBuilder) {
+    fn relay_wrap(&mut self, ctx: &mut Ctx, pb: &mut PageBuilder) {
         if self.l0 == 0 || pb.web || self.wrap_relays >= MAX_WRAP_RELAYS {
             return;
         }
@@ -784,22 +784,26 @@ impl<'a> Flow<'a> {
         ctx.fields.page = self.laid_page;
         #[cfg(test)]
         WRAP_RELAYS.with(|c| c.set(c.get() + 1));
-        let rel = self.rel.clone();
+        let (rel, y, mut raised) = (self.rel.clone(), pb.y, false);
         for _ in 0..=MAX_BAND_RELAYS {
             let relaid = self.relay(ctx, &here);
             // Only if the rest still starts at the same line, at the same height (an outline
             // reaching above it could move the lines before down, and the column's areas with them).
             let Some(k) = relaid.lines.iter().position(|l| l.start == resume) else { return };
-            if relaid.lines.get(k).is_none_or(|l| (l.top - t).abs() >= 0.01) {
+            // Or lower, where that line is the last and goes below a raised band: the rest starts there.
+            let down = relaid.lines.get(k).map_or(f32::NAN, |l| l.top - t);
+            if !(down.abs() < 0.01 || raised && down > 0.0 && k + 1 == relaid.lines.len()) {
                 return;
             }
+            pb.y = y + down;
             (self.pl, self.rel, self.l0) = (relaid, here, k);
             let (p, block, excl_mark, label) = (self.p, self.block, self.own_areas(pb), &self.label);
-            let anchor = FloatAnchor { p, block, y0: pb.y - t, before: 0.0, excl_mark, label, place: false };
-            if !raise_bands(ctx, pb, &mut wraps, anchor, &self.pl) {
+            let anchor = FloatAnchor { p, block, y0: y - t, before: 0.0, excl_mark, label, place: false };
+            raised = raise_bands(ctx, pb, &mut wraps, anchor, &self.pl);
+            if !raised {
                 return;
             }
-            here = continued_exclusions(&rel, &wraps, pb.col_x(), pb.y, t, self.laid_width);
+            here = continued_exclusions(&rel, &wraps, pb.col_x(), y, t, self.laid_width);
         }
     }
 

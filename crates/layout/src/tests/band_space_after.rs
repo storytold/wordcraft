@@ -104,6 +104,19 @@ fn a_last_line_continued_onto_a_page_goes_below_the_band_there() {
     assert_only_last_moves(d, "second page");
 }
 
+/// The last line is the only one on its page.
+#[test]
+fn a_single_line_continued_onto_a_page_goes_below_the_band_there() {
+    let text = format!("One{}Two", wordcraft_doc::para::PAGE_BREAK);
+    let d = document(&text, LineSpacing::Exactly(LINE), 0.0);
+    assert_eq!(lines(&d, 0).iter().map(|l| l.0).collect::<Vec<_>>(), [0, 1]);
+    assert_only_last_moves(d, "after a page break");
+    let mut d = document(&["Line"; 33].join("\n"), LineSpacing::Exactly(LINE), 0.0);
+    d.para_mut(StoryRef::Body, &crate::Path::top(0)).unwrap().props.widow_control = Some(false);
+    assert_eq!(lines(&d, 0).iter().filter(|l| l.0 == 1).count(), 1);
+    assert_only_last_moves(d, "a widow");
+}
+
 /// The paragraph moves on to a page with fewer wrap areas than the one it left.
 #[test]
 fn an_own_band_moves_nothing_on_the_next_page_either() {
