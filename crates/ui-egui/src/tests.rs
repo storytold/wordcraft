@@ -2276,6 +2276,7 @@ fn title_and_account_buttons_work() {
         (Role::Button, "Undo"),
         (Role::Button, "Redo"),
         (Role::Button, "Undo History"),
+        (Role::Button, "Redo History"),
         (Role::Button, "Customize Quick Access Toolbar"),
         (Role::Button, "Document1 \u{2014} Not saved"),
         (Role::Button, "Discord"),
@@ -4840,6 +4841,30 @@ fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
     assert_eq!(body_text(&a), before);
     assert_eq!(a.session.sel, caret);
     assert!(a.canvas.scroll_to_caret, "a mixed Undo-list action still requests caret reveal");
+}
+
+/// #7847: the first Redo History row redoes one pen stroke the way Redo does,
+/// keeping the drawing in view instead of jumping to the text caret.
+#[test]
+fn redoing_one_pen_stroke_from_the_redo_list_keeps_the_view() {
+    let mut a = typed();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Drawing page"})).unwrap();
+    a.run("caret.set", json!({"pos": {"story": "body", "path": [0], "off": 1}})).unwrap();
+    let caret = a.session.sel.clone();
+    a.run("draw.stroke", json!({"page": 1, "points": [[100, 300], [200, 320]], "tool": "pen"})).unwrap();
+    let objects = |a: &WordApp| a.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.objects.len()).sum::<usize>();
+    let drawn = objects(&a);
+    a.run("edit.undo", json!({})).unwrap();
+    assert!(objects(&a) < drawn);
+
+    a.canvas.scroll_to_caret = false;
+    let result = a.run("edit.redoTo", json!({"count": 1})).unwrap();
+    assert_eq!(result["redone"], 1);
+    assert_eq!(objects(&a), drawn);
+    assert_eq!(a.session.sel, caret);
+    assert!(!a.canvas.scroll_to_caret, "a one-stroke Redo-list action must not reveal the off-page text caret");
 }
 
 /// A float anchored on page one shifts the caret's byte offset on page two when both

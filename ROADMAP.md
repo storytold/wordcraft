@@ -211,6 +211,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 - 2026-11-27: Layout: in documents in an older Word mode (before Word 2013), a left tab whose stop lies behind a floating picture or shape no longer wraps the rest of the line to a new line (a regression from #1840). As in Word, the tabs keep counting their stops behind the float and the text goes on beside it, so a header with a centred logo between two names stays on its rows (docxide-pdf `ut_koer_annual_meeting_minutes`).
 - 2026-11-27: Home › Paragraph › Borders with whole table cells selected (the table, rows, columns or a block of cells) borders the cells as one block, as Word does, instead of drawing a box around each paragraph in them: All Borders gives a continuous grid, Outside and Inside follow the block's edges, a single side toggles, and No Border clears the cells (#7874).
+- 2026-11-27: Redo history list: a ▾ beside the Quick Access Toolbar's Redo lists the undone steps, the next first, and a click redoes up to the clicked one; `edit.redoTo {count}`, and `edit.undoHistory` gains `redoList` and `redoDepth` (#7847).
 - 2026-11-25: Review › Comments › Delete is a split button whose menu has Delete, Delete All Comments in Document and Delete All Resolved Comments, which deletes each resolved comment with its replies and keeps the open ones (`review.deleteComment {"resolved": true}`, #7818). Readiness estimates unchanged.
 
 - 2026-11-24: Pasting a plain table over selected cells overwrites from the selection's top-left, even when the copy is wider than the selection (#6742).
@@ -1091,6 +1092,8 @@ MATH glyphs that reference the same construction now share its immutable variant
 >
 > 2026-12-04 · Progress log: a document window can be maximized and taken full screen again on Windows (#8838).
 >
+> 2026-11-27 · Progress log: Redo history list (#7847).
+
 > 2026-11-17 · Progress log: typed harakat attach to their letter in reopened text (#6766).
 >
 > 2026-11-08 · Progress log: `convert --strict` refuses a PDF or PNG that would silently lack a character or a picture (#6005).
