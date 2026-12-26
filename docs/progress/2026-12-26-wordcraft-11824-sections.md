@@ -1,0 +1,1 @@
+- 2026-12-26 · Track inserted section breaks and restore the original section start when rejecting them (#11824).

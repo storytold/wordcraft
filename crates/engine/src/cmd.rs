@@ -640,18 +640,22 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
             p.mark = CharProps::default();
         }
     }
+    track_split(s, at, &new, mark_revs)?;
+    Ok(new)
+}
+
+/// Record the inserted mark of a paragraph split, including a section break.
+/// The following paragraph keeps the original mark's revisions, not those
+/// of the text at the split point.
+fn track_split(s: &mut Session, at: &Pos, new: &Pos, mark_revs: (Option<u32>, Option<u32>)) -> Result<(), CmdError> {
     if s.doc.settings.track_changes {
         let rid = new_revision(s, RevisionKind::Insert);
         let p = s.doc.para_mut(at.story, &at.path)?;
-        // The split adds a new mark, not the deletion of the original mark it copied.
         (p.mark.ins, p.mark.del) = (Some(rid), None);
-        // The paragraph after the split ends with the original mark: it keeps that mark's
-        // revisions, never those of the text at the split point (which would credit the split
-        // to the author who inserted that text).
         let t = s.doc.para_mut(new.story, &new.path)?;
         (t.mark.ins, t.mark.del) = mark_revs;
     }
-    Ok(new)
+    Ok(())
 }
 
 /// ISO-8601 timestamp (UTC, seconds) for `secs` since the Unix epoch.
