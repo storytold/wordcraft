@@ -888,3 +888,34 @@ fn redoing_a_tracked_cut_does_not_revive_the_pending_move() {
     let names: Vec<Option<String>> = s.doc.revisions.iter().map(|r| r.move_name.clone()).collect();
     assert!(names.iter().all(|n| n.is_none()), "the undo ended the link; the paste after Redo is not a move: {names:?}");
 }
+
+/// A selection-only gesture stores a selection-only step and takes no document cleanup: a
+/// protected document's unreferenced text box (outside the editable exception) is not pruned
+/// by a circle. A content edit inside the exception still prunes it.
+#[test]
+fn a_selection_only_gesture_leaves_an_unreferenced_text_box_in_a_protected_document() {
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_doc::{CharProps, Paragraph, PartKind, para_block};
+    let mut d = Document::from_text("alpha beta gamma\nLocked.");
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let orphan = d.add_part(PartKind::TextBox, para_of("orphan box"));
+    // The exception covers the first paragraph; the orphan text-box story stays protected.
+    d.insert_object(&Pos::body(0, 16), InlineObject::PermEnd { id: 1 }, &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: "everyone".into(), editor: String::new() }, &CharProps::default())
+        .unwrap();
+    d.settings.protection = Some("readOnly".into());
+    let mut s = Session::new(d);
+    let map = text_map(&mut s);
+    let alpha: Vec<wordcraft_geom::Rect> = map.rows[0].cells.iter().filter(|c| c.ch.is_alphabetic()).map(|c| c.rect).take(5).collect();
+    let r = alpha.iter().cloned().reduce(|a, b| a.union(&b)).expect("five letters of alpha");
+    let pts = around(r.expand(4.0));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("select"), "{out}");
+    let m = wordcraft_doc::para::OBJ.len_utf8();
+    assert_eq!(word_offsets(&s), (m, m + 5), "the word alpha, after its exception marker");
+    assert!(s.doc.parts.contains_key(&orphan), "a selection-only gesture takes no cleanup: the unreferenced text box is still there");
+    // An edit inside the exception still runs the cleanup.
+    s.run("select.text", &json!({"text": "beta"})).unwrap();
+    s.run("text.insert", &json!({"text": "X"})).unwrap();
+    assert!(!s.doc.parts.contains_key(&orphan), "a content edit prunes the unreferenced box as before");
+}
