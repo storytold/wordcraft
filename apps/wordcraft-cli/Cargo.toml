@@ -31,6 +31,19 @@ craft = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Directory-fd traversal and symlink-free lookup (`openat`, `statat`, `readlinkat`, `Dir`).
+# Already in Cargo.lock (`wordcraft-engine`), so this adds no new crate.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# Handle-based object identity (`volume_serial_number`, `file_index`, `GetFileInformationByHandle`).
+# Already in Cargo.lock (`wordcraft-engine`), so this adds no new crate.
+winapi-util = "0.1.11"
+# Directory-handle traversal and constrained symlink/file lookup.
+# Already in Cargo.lock (`craft-font-store`), so this adds no new crate.
+cap-primitives = "4.0.3"
+
 [dev-dependencies]
 craft-image-codecs = { workspace = true }
 wordcraft-fonts = { workspace = true }

@@ -8952,6 +8952,7 @@ dependencies = [
 name = "wordcraft-cli"
 version = "0.22.0"
 dependencies = [
+ "cap-primitives",
  "clap",
  "clap_complete",
  "clap_mangen",
@@ -8959,10 +8960,12 @@ dependencies = [
  "craft-image-codecs",
  "craft-zip",
  "image",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sys-locale",
  "thiserror 2.0.21",
+ "winapi-util",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",

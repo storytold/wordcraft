@@ -65,11 +65,16 @@ pub(crate) enum Command {
     /// Structural integrity check
     ///
     /// With one plain file and no batch flags, prints the full human report (or pretty JSON with
-    /// `--json`). Multiple files, a folder (walked recursively for `.docx` files; directory
-    /// symlinks are skipped as an operand's final target and during walks, while explicitly
-    /// supplied ancestor path components undergo normal OS resolution), `--jobs`, or `--quiet` run
-    /// batch mode with a shared part cache, deterministic sorted output (JSONL with `--json`), and
-    /// a closing summary.
+    /// `--json`). Multiple files, a folder (walked recursively for `.docx` files), `--jobs`, or
+    /// `--quiet` run batch mode with a shared part cache, deterministic sorted output (JSONL with
+    /// `--json`), and a closing summary.
+    ///
+    /// Symlinks: directory symlinks are skipped as an operand's final target and during walks,
+    /// while explicitly supplied ancestor path components undergo normal OS resolution. Explicit
+    /// file-symlink operands are validated regardless of target location, whereas walk-discovered
+    /// `.docx` file symlinks are validated only when their target stays within the walked folder
+    /// tree and escaping links are skipped silently (so a walk containing only outside links exits
+    /// 0 with 0 files; broken links still yield per-file errors).
     ///
     /// Batch workers default to min(available parallelism, 4) (falling back to 4), a concurrency
     /// heuristic sized from the validator's two raw byte limits (`input_bytes` + `total_bytes`,
