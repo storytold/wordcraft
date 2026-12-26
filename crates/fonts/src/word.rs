@@ -289,25 +289,26 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
     (resolved.substituted || one_em(line_metrics(&resolved.face), resolved.face.upem)).then_some(m)
 }
 
-/// Word's distance between paragraphs of Arabic text, in em at 12 pt and single spacing in a
-/// style with 1.08 line spacing, in fonts that come with Office and Windows and have Arabic letters
-/// of their own. Measured in Word for Windows on synthetic documents, with the font missing here.
-const WORD_ARABIC_PITCH: &[(&str, f64)] = &[
-    ("traditional arabic", 1.615),
-    ("simplified arabic", 1.792),
-    ("arabic typesetting", 1.229),
-    ("sakkal majalla", 1.500),
-    ("andalus", 1.240),
-    ("aldhabi", 1.885),
-    ("urdu typesetting", 1.833),
-    ("dubai", 1.812),
-    ("arial unicode ms", 1.875),
+/// The Office Arabic families below have Arabic letters of their own. A missing one takes a
+/// taller line than Times New Roman's fallback: its Times line scaled by [`ARABIC_LINE_SCALE`].
+/// The scale is a documented fallback choice of this crate, not a measurement of any
+/// proprietary application; the families are the Arabic fonts Office and Windows ship, named
+/// here only to identify them.
+pub const ARABIC_LINE_SCALE: f64 = 1.15;
+const ARABIC_LINE_FAMILIES: &[&str] = &[
+    "traditional arabic",
+    "simplified arabic",
+    "arabic typesetting",
+    "sakkal majalla",
+    "andalus",
+    "aldhabi",
+    "urdu typesetting",
+    "dubai",
+    "arial unicode ms",
 ];
 
-/// Fonts that Word has with Arabic letters and lines of their own, installed where it measured,
-/// that aren't in [`WORD_ARABIC_PITCH`]: Tahoma's paragraphs are 1.302 em apart, Segoe UI's 1.438,
-/// Microsoft Sans Serif's 1.219. (Word draws Arabic text in a font without Arabic letters, such
-/// as Verdana, Georgia, Aptos or Sylfaen, in Times New Roman, 1.240.)
+/// Fonts that have Arabic letters and lines of their own. They keep the face's own line
+/// instead of the fallback.
 fn has_arabic_line_of_its_own(lower: &str) -> bool {
     const FAMILIES: &[&str] = &[
         "microsoft sans serif",
@@ -343,15 +344,14 @@ pub fn is_arabic_script(c: char) -> bool {
     matches!(u32::from(c), 0x0600..=0x060B | 0x060D..=0x061A | 0x0620..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFC)
 }
 
-/// The (ascent, descent) in em Word gives a line of Arabic-script text in the font `family` when
-/// it `missing` (not installed, or drawn as another font) and the line isn't the substitute's own.
-/// For a font Word doesn't have it is Times New Roman's (hhea 1825 / -443, gap 87 per 2048, 1.150
-/// em). Measured in Word for Windows on synthetic documents (12 pt, single spacing in a style with
-/// 1.08 line spacing): paragraphs of Persian and Arabic text in a missing font are 1.240 em apart,
-/// as in Times New Roman (1.150 times 1.08), however tall the face WordCraft draws the letters in
-/// (Noto Naskh Arabic's line is 1.84). The Office fonts of [`WORD_ARABIC_PITCH`] have their
-/// measured line, split like Times New Roman's. Fonts with a metric twin (Arial, Times New
-/// Roman…), symbol fonts and [`has_arabic_line_of_its_own`] keep the face's own line.
+/// The (ascent, descent) in em for a line of Arabic-script text in the font `family` when it
+/// `missing` (not installed, or drawn as another font) and the line isn't the substitute's own.
+/// The fallback is Times New Roman's line (hhea 1825 / -443, gap 87 per 2048, 1.150 em): a
+/// Latin face whose Arabic letters are drawn by a substitute, however tall that substitute's
+/// line is, takes a Latin line rather than a Naskh one. The Office Arabic families of
+/// [`ARABIC_LINE_FAMILIES`] take that line scaled by [`ARABIC_LINE_SCALE`], split like Times
+/// New Roman's. Fonts with a metric twin (Arial, Times New Roman…), symbol fonts and
+/// [`has_arabic_line_of_its_own`] keep the face's own line.
 pub fn missing_arabic_line(family: &str, missing: bool) -> Option<(f64, f64)> {
     if !missing {
         return None;
@@ -361,9 +361,8 @@ pub fn missing_arabic_line(family: &str, missing: bool) -> Option<(f64, f64)> {
     let lower = base.to_ascii_lowercase();
     let (a, d) = hhea_line(1825, -443, 87);
     let (a, d) = (a / 2048.0, d / 2048.0);
-    if let Some((_, pitch)) = WORD_ARABIC_PITCH.iter().find(|(n, _)| *n == lower) {
-        let k = pitch / 1.08 / (a + d);
-        return Some((a * k, d * k));
+    if ARABIC_LINE_FAMILIES.contains(&lower.as_str()) {
+        return Some((a * ARABIC_LINE_SCALE, d * ARABIC_LINE_SCALE));
     }
     if symbol_font_metrics(name).is_some() || metric_twins(base).next().is_some() || has_arabic_line_of_its_own(&lower) {
         return None;
@@ -1181,10 +1180,10 @@ mod tests {
 
     #[test]
     fn a_missing_arabic_font_takes_times_new_romans_line() {
-        // Times New Roman's 1.150 em; Word's paragraphs in it lie 1.240 = 1.150 x 1.08 em apart.
+        // Times New Roman's 1.150 em; a 1.08 line spacing turns it into 1.240 em between paragraphs.
         let times = 2355.0 / 2048.0;
         let total = |m: Option<(f64, f64)>| m.map(|(a, d)| a + d);
-        // Fonts Word hasn't, and fonts it has without Arabic letters (measured: also 1.240).
+        // Fonts without Arabic letters of their own take the same Latin fallback.
         for family in [
             "B Lotus",
             "IRZar",
@@ -1218,14 +1217,27 @@ mod tests {
     }
 
     #[test]
-    fn office_arabic_fonts_have_the_line_word_measured() {
-        // Word's paragraphs lie this far apart (em), a line of that over 1.08.
-        for (family, pitch) in
-            [("Traditional Arabic", 1.615), ("Simplified Arabic", 1.792), ("Sakkal Majalla", 1.5), ("Andalus", 1.24), ("Arial Unicode MS", 1.875)]
-        {
+    fn office_arabic_families_take_the_scaled_fallback_line() {
+        // The formula: Times New Roman's line, scaled by ARABIC_LINE_SCALE, ascent and descent
+        // in the same ratio as Times New Roman's own.
+        let (times_a, times_d) = missing_arabic_line("Zz Invented Naskh 6803", true).unwrap();
+        for family in [
+            "Traditional Arabic",
+            "Simplified Arabic",
+            "Arabic Typesetting",
+            "Sakkal Majalla",
+            "Andalus",
+            "Aldhabi",
+            "Urdu Typesetting",
+            "Dubai",
+            "Arial Unicode MS",
+        ] {
             let (a, d) = missing_arabic_line(family, true).unwrap_or_default();
-            assert!(((a + d) * 1.08 - pitch).abs() < 1e-9, "{family}: {}", (a + d) * 1.08);
+            assert!(((a - times_a * ARABIC_LINE_SCALE).abs() < 1e-12) && ((d - times_d * ARABIC_LINE_SCALE).abs() < 1e-12), "{family}: ({a}, {d})");
         }
+        // A family merely starting with a listed name is another font.
+        let (a, d) = missing_arabic_line("Simplified Arabic Fixed", true).unwrap();
+        assert!((a - times_a).abs() < 1e-12 && (d - times_d).abs() < 1e-12, "an unlisted variant takes the plain fallback");
         // Fonts with Arabic letters and lines of their own, symbol fonts and fonts with a metric twin.
         for family in [
             "Arial",

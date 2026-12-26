@@ -269,7 +269,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
-> 2026-11-15 · Gap 16: Arabic text in a font that isn't installed takes Times New Roman's line height (paragraphs 1.240 em apart at 12 pt, single spacing), as Word does, instead of the tall Naskh substitute's; Traditional Arabic, Simplified Arabic, Arabic Typesetting, Sakkal Majalla, Andalus, Aldhabi, Urdu Typesetting, Dubai and Arial Unicode MS have the heights measured in Word (#6803). Hebrew, Syriac, Thaana, and an empty paragraph's mark in a missing font, are not covered. Readiness unchanged.
+> 2026-11-15 · Gap 16: Arabic text in a font that isn't installed takes Times New Roman's line height (paragraphs 1.240 em apart at 12 pt, single spacing), as Word does, instead of the tall Naskh substitute's; Traditional Arabic, Simplified Arabic, Arabic Typesetting, Sakkal Majalla, Andalus, Aldhabi, Urdu Typesetting, Dubai and Arial Unicode MS take Times New Roman's line scaled by the documented fallback factor 1.15 (#6803). Hebrew, Syriac, Thaana, and an empty paragraph's mark in a missing font, are not covered. Readiness unchanged.
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
 

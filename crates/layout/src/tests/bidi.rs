@@ -1074,14 +1074,16 @@ fn arabic_text_in_a_missing_font_has_times_new_romans_line_height() {
     for e in &em {
         assert!((e - TIMES_LINE_EM).abs() < 1e-3, "{em:?}");
     }
-    // Word's own value for Simplified Arabic (1.792 em between paragraphs).
-    for e in &line_em_per_cluster("ببب", "Simplified Arabic", "Simplified Arabic") {
-        assert!((e - 1.792 / 1.08).abs() < 1e-3, "{e}");
+    // The Office Arabic families take the fallback formula: Times New Roman's line scaled by
+    // ARABIC_LINE_SCALE, in the complex-script slot as well as the Latin one.
+    for family in ["Simplified Arabic", "Traditional Arabic"] {
+        for e in &line_em_per_cluster("ببب", family, family) {
+            assert!((e - TIMES_LINE_EM * wordcraft_fonts::word::ARABIC_LINE_SCALE).abs() < 1e-3, "{family}: {e}");
+        }
     }
-    // Word's own value for Traditional Arabic (paragraphs 1.615 em apart, a line of 1.615 / 1.08).
     let em = line_em_per_cluster("ببب", "Zz Invented Naskh 6803", "Traditional Arabic");
     for e in &em {
-        assert!((e - 1.615 / 1.08).abs() < 1e-3, "{em:?}");
+        assert!((e - TIMES_LINE_EM * wordcraft_fonts::word::ARABIC_LINE_SCALE).abs() < 1e-3, "{em:?}");
     }
 }
 
