@@ -42,7 +42,7 @@ fn printed_text_sits_on_quarter_points() {
     }
     let [plain, printed] = runs(&d);
     assert!(plain.iter().flatten().any(|g| !on_grid(g.2)), "the layout itself is off the grid");
-    assert_eq!(plain.len(), printed.len());
+    assert!(plain.iter().map(Vec::len).eq(printed.iter().map(Vec::len)), "every run keeps its glyphs");
     for (a, b) in plain.iter().flatten().zip(printed.iter().flatten()) {
         assert!(on_grid(b.1) && on_grid(b.2), "{b:?}");
         assert!((a.1 - b.1).abs() < 1.0 && (a.2 - b.2).abs() < 0.5, "{a:?} drawn at {b:?}");
@@ -50,16 +50,20 @@ fn printed_text_sits_on_quarter_points() {
 }
 
 /// Each glyph advances by its own rounded width, so equal letters stand equally far apart until
-/// the rounding has added up, and a long run still ends where the layout has it.
+/// the rounding has added up; then one goes back to its place, so none is ever far from it.
 #[test]
 fn rounded_advances_do_not_add_up() {
     let mut d = Document::new();
-    d.body = vec![para_block(Paragraph::with_text(&"n".repeat(60), CharProps { size: Some(11.0), ..Default::default() }))];
+    d.body = vec![para_block(Paragraph::with_text(&"n".repeat(60), CharProps { size: Some(12.0), ..Default::default() }))];
     let [plain, printed] = runs(&d);
     let steps: Vec<f32> = printed[0].windows(2).map(|w| w[1].1 - w[0].1).collect();
     assert!(steps.iter().filter(|s| (**s - steps[0]).abs() < 0.01).count() * 2 > steps.len(), "{steps:?}");
-    let (a, b) = (plain[0].last().unwrap(), printed[0].last().unwrap());
-    assert!((a.1 - b.1).abs() < 1.0, "{a:?} drawn at {b:?}");
+    // The rounding would add up to much more than this over the run.
+    let added = plain[0][1].1 - plain[0][0].1 - steps[0];
+    assert!(added.abs() * steps.len() as f32 > 2.0, "{added} a glyph");
+    for (a, b) in plain[0].iter().zip(&printed[0]) {
+        assert!((a.1 - b.1).abs() <= 0.51, "{a:?} drawn at {b:?}");
+    }
 }
 
 /// What is drawn around and between the letters moves with its own line's text, however far that is
