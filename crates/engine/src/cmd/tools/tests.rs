@@ -2600,6 +2600,55 @@ fn macros_record_and_run() {
 }
 
 #[test]
+fn macro_failure_reports_completed_commands_and_stops() {
+    let mut s = Session::new(Document::new());
+    let steps = json!([
+        {"command": "text.insert", "params": {"text": "first"}},
+        {"command": "tools.macros", "params": {"run": "m"}},
+        {"command": "text.insert", "params": {"text": " second"}},
+        {"command": "missing.command"},
+        {"command": "text.insert", "params": {"text": " third"}}
+    ]);
+    s.run("tools.macros", &json!({"define": {"name": "m", "steps": steps}})).unwrap();
+    let error = s.run("tools.macros", &json!({"run": "m"})).unwrap_err().to_string();
+    assert!(error.contains("2 completed") && error.contains("step 4") && error.contains("missing.command"), "{error}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "first second");
+}
+
+#[test]
+fn macro_failure_says_documents_it_opened_are_closed() {
+    let mut s = Session::new(Document::new());
+    let home = s.documents()[0].id;
+    let steps = json!([
+        {"command": "text.insert", "params": {"text": "kept"}},
+        {"command": "file.new"},
+        {"command": "text.insert", "params": {"text": "lost"}},
+        {"command": "missing.command"}
+    ]);
+    s.run("tools.macros", &json!({"define": {"name": "m", "steps": steps}})).unwrap();
+    let error = s.run("tools.macros", &json!({"run": "m"})).unwrap_err().to_string();
+    assert!(error.contains("3 completed") && error.contains("documents the completed steps opened are closed again"), "{error}");
+    assert_eq!(s.documents().iter().map(|d| d.id).collect::<Vec<_>>(), [home]);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "kept");
+}
+
+#[test]
+fn macro_failure_does_not_claim_closure_when_the_starting_document_is_gone() {
+    let mut s = Session::new(Document::new());
+    let home = s.documents()[0].id;
+    let steps = json!([
+        {"command": "file.closeDocument", "params": {"id": home, "force": true}},
+        {"command": "text.insert", "params": {"text": "stays"}},
+        {"command": "missing.command"}
+    ]);
+    s.run("tools.macros", &json!({"define": {"name": "m", "steps": steps}})).unwrap();
+    let error = s.run("tools.macros", &json!({"run": "m"})).unwrap_err().to_string();
+    assert!(error.contains("2 completed") && !error.contains("closed again"), "{error}");
+    assert!(!s.is_open(home));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "stays", "the document the macro left open keeps its edit");
+}
+
+#[test]
 fn autocorrect_on_space() {
     let mut s = Session::new(Document::new());
     for t in ["teh", " ", "Teh", " ", "(c)", " "] {
