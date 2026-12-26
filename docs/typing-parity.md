@@ -35,6 +35,20 @@ Evidence: `crates/engine/src/tests/typing.rs::delete_previous_sentence_respects_
 `delete_previous_sentence_does_not_cross_a_table_cell_boundary`, and
 `crates/ui-egui/src/keys/tests.rs::delete_previous_sentence_shortcut_dispatches_and_can_be_reassigned`.
 
+## Additional typing command: Persian half-space (#3447)
+
+`text.zwnj` (Zero Width Non-Joiner, Insert › Symbols) types U+200C, the Persian half-space
+(نیم‌فاصله), at the caret or over the selection, as typing does. Its key is Ctrl+Shift+2
+(Cmd+Shift+2 on macOS), the chord Persian typists use for it; it is a WordCraft key, not
+compared with Word's defaults. The key can be reassigned in Customize Keyboard. The half-space
+stays inside its word for Select Word and Ctrl+arrow movement (`is_word_char`). The Symbol dialog's Special
+Characters tab lists it as Zero Width Non-Joiner, with its key, and inserts it through the command.
+
+Evidence: `crates/engine/src/tests/typing.rs::zwnj_types_the_persian_half_space_inside_a_word`,
+`crates/engine/src/tests/typing.rs::word_moves_cross_a_half_space_word_in_one_press`,
+the `Mod+Shift+2 types a half-space` row of `crates/ui-egui/src/tests.rs::default_chords_fire_their_commands`,
+and `crates/ui-egui/src/dialogs/dialogs_insert/tests.rs::special_characters_list_the_half_space_with_its_command`.
+
 ## Finding smart-quoted text (#5388)
 
 Ordinary Find and Replace treat a keyboard apostrophe (`'`) as a straight or typographic single quote (`‘`, `’`), so a search for `Tau'va` finds `Tau’va` typed with smart quotes. Partial queries, case options and whole-word matching still apply. Wildcards, regular expressions, literal searches (`special: false`) and numeric character codes such as `^u39` remain exact. A curly-quote query also stays exact, and the modifier-letter apostrophe `ʼ` is distinct. Replacement `^&` keeps the original matched spelling. This behavior is covered by original engine and CLI/MCP controls; no fresh Word or native desktop comparison is claimed.
@@ -734,6 +748,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 | 2026-10-28 | trivial | Equation editing refuses excessive nesting with atomic command failure; empty slots, native matrix/list arrays and table context count (#3618). |
 | 2026-12-04 | trivial | Ctrl+K: a changed Text to display that a selection can't take is reported on the status line and as a `warning` in the `insert.link` result (#8541) |
 | 2026-12-03 | trivial | Ctrl+K on a column selection: the block holds a piece of each line it covers, so Text to display shows `<<Selection in Document>>` and the block keeps its text, even when both its ends are in one paragraph (#8581); the link doesn't reach the block: `insert.link` inserts the link text at the block's top-left corner and leaves the block's own text unlinked (#8602) |
+| 2026-11-27 | trivial | Ctrl/Cmd+Shift+2 (`text.zwnj`) types the Persian half-space U+200C, also listed on Insert › Symbol › Special Characters; a WordCraft key, not compared with Word (#3447) |
 | 2026-11-04 | trivial | Explicit list IDs must be non-negative 32-bit JSON integers; malformed IDs no longer select, create or change another list (#5517). Omitted defaults, valid IDs and readiness estimates unchanged |
 | 2026-11-27 | trivial | Replace with: a typed `"` or `'` goes in curly by the typing rule when smart quotes are on; `^034`/`^039` stay straight; a match that already is a curly quote of that kind is left and not counted (#7307) |
 | 2026-11-17 | trivial | A combining mark typed alone (an Arabic haraka, a Hebrew point, an accent) takes the direction of the run it is typed into, so in reopened right-to-left text it stays in its letter's run and the font places it on the letter; typed letters still take their direction from themselves (#1543). It landed in a run of its own and was drawn beside the letter (#6766; `tests::typing::a_typed_haraka_joins_the_run_of_its_letter`) |
