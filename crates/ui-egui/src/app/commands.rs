@@ -1280,6 +1280,7 @@ impl WordApp {
                 }
                 json!({"startScreen": self.ui.start_screen})
             }
+            "ui.recentCopyPath" => return Some(self.copy_recent_path(s("path"))),
             "ui.recentRemove" => {
                 // Backstage ▸ Home/Open ▸ Recent: take one document off the list (Word's context
                 // menu Remove). The path must be an entry that is on the list (#2716).
@@ -1463,6 +1464,19 @@ impl WordApp {
             self.status(i18n::fmt(tl!("Recipients: {count}"), &[("count", &records)]));
         }
         r
+    }
+
+    fn copy_recent_path(&mut self, path: Option<&str>) -> Result<Value, String> {
+        let path = path.filter(|p| !p.is_empty()).ok_or("`path` must name a document on the recent list")?;
+        let resolved = crate::prefs::expand_recent_path(path);
+        if !self.ui.recent.iter().any(|r| r == path || r == &resolved) {
+            return Err(tl!("The document is no longer on the recent list.").into());
+        }
+        let copied = system_clipboard::copy_path(self, &resolved)?;
+        if copied {
+            self.status(tl!("Copied the document path"));
+        }
+        Ok(json!({"copied": copied, "queued": !copied}))
     }
 
     fn clear_command_targets(&mut self, id: &str) {
@@ -1662,6 +1676,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.caretAnimation"
             | "ui.startScreen"
             | "ui.citations.provider"
+            | "ui.recentCopyPath"
             | "ui.recentRemove"
             | "ui.recentClear"
             | "ui.displayServer"
