@@ -191,19 +191,48 @@ pub fn upright_in_vertical(c: char) -> bool {
     UPRIGHT.get(i).is_some_and(|&(first, _)| first <= c)
 }
 
+/// #6320: a face may already have a vertical drawing of a bracket or colon.
+/// The glyph is upright in the finished column. Keep the ordinary glyph and
+/// orientation if the face has no alternate or shaping changes the glyph count.
+fn vertical_form(face: wordcraft_fonts::FaceRef, text: &str, base: u32) -> Option<u32> {
+    let features = [wordcraft_fonts::feature_value(b"vert", 1), wordcraft_fonts::feature_value(b"vrt2", 1)];
+    let shaped = wordcraft_fonts::shape(&face, text, &features, |c| c);
+    match shaped.as_slice() {
+        [g] if g.gid != 0 && g.gid != base => Some(g.gid),
+        _ => None,
+    }
+}
+
 /// Top-to-bottom text drawn turned 90° clockwise, with its upright characters
 /// ([`upright_in_vertical`]) turned back, each about the centre of its em square (`tbRl`:
 /// ideographs and symbols such as ▲ stand, Latin lies).
 /// Glyph runs are split where uprightness changes, so the text keeps its order.
 pub(super) fn upright_east_asian(items: Vec<Draw>) -> Vec<Draw> {
     let mut out = Vec::with_capacity(items.len());
+    // A repeated mark only needs one shaping call per face in this column.
+    let mut forms = HashMap::new();
     for d in items {
-        let Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, text, link, ranges, text_bg, x_scale } = d else {
+        let Draw::Glyphs { face, size, mut glyphs, color, alpha, synth_bold, synth_italic, text, link, ranges, text_bg, x_scale } = d else {
             out.push(d);
             continue;
         };
-        let up = |k: usize| ranges.get(k).and_then(|r| text.get(r.clone())).and_then(|t| t.chars().next()).is_some_and(upright_in_vertical);
-        if ranges.len() != glyphs.len() || !(0..glyphs.len()).any(up) {
+        let mut upright = Vec::new();
+        if ranges.len() == glyphs.len() {
+            for (r, (gid, ..)) in ranges.iter().zip(&mut glyphs) {
+                let part = text.get(r.clone()).unwrap_or_default();
+                let ch = part.chars().next();
+                let mut up = ch.is_some_and(upright_in_vertical);
+                if matches!(part, "「" | "」" | "（" | "）" | "：")
+                    && *gid != 0
+                    && let Some(form) = *forms.entry((face.id(), *gid, ch)).or_insert_with(|| vertical_form(face, part, *gid))
+                {
+                    *gid = form;
+                    up = true;
+                }
+                upright.push(up);
+            }
+        }
+        if !upright.iter().any(|&up| up) {
             out.push(Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, text, link, ranges, text_bg, x_scale });
             continue;
         }
@@ -217,8 +246,8 @@ pub(super) fn upright_east_asian(items: Vec<Draw>) -> Vec<Draw> {
         };
         let mut k0 = 0;
         while k0 < glyphs.len() {
-            let u = up(k0);
-            let k1 = (k0 + 1..glyphs.len()).find(|&k| up(k) != u).unwrap_or(glyphs.len());
+            let u = upright[k0];
+            let k1 = (k0 + 1..glyphs.len()).find(|&k| upright[k] != u).unwrap_or(glyphs.len());
             if !u {
                 out.push(piece(k0, k1));
             } else {
@@ -260,7 +289,55 @@ pub(super) fn upright_east_asian(items: Vec<Draw>) -> Vec<Draw> {
 
 #[cfg(test)]
 mod tests {
-    use super::UPRIGHT;
+    use super::{Draw, Rgb, UPRIGHT, upright_east_asian};
+
+    /// #6320: the vertical glyph is already oriented for a vertical line.
+    /// Draw it upright, but keep the horizontal text for PDF extraction.
+    #[test]
+    fn vertical_punctuation_uses_the_faces_own_forms() {
+        use wordcraft_fonts::{FaceRef, FontDb, feature, shape};
+        let Some(font) = wordcraft_fonts::japanese_document_fonts().into_iter().find(|f| f.style == "Regular") else {
+            eprintln!("no craft-fonts input for the vertical forms check");
+            return;
+        };
+        // Use the optional craft-fonts face in a private database so font
+        // selection in other layout tests does not depend on test order.
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        let face = FaceRef::of(&db.face(font.family, font.style));
+        assert_eq!(face.family, font.family);
+        let mut substitutions = 0;
+        for ch in ['「', '」', '（', '）', '：'] {
+            let text = ch.to_string();
+            let base = face.glyph_for(ch);
+            let forms = shape(&face, &text, &[feature("vert").unwrap(), feature("vrt2").unwrap()], |c| c);
+            let [form] = forms.as_slice() else { panic!("expected one glyph for {ch}") };
+            if form.gid == base || form.gid == 0 {
+                continue;
+            }
+            substitutions += 1;
+            let draws = upright_east_asian(vec![Draw::Glyphs {
+                face,
+                size: 12.0,
+                glyphs: vec![(base, 10.0, 20.0)],
+                color: Rgb::BLACK,
+                alpha: 1.0,
+                synth_bold: false,
+                synth_italic: false,
+                text: text.clone(),
+                link: None,
+                ranges: std::iter::once(0..text.len()).collect(),
+                text_bg: None,
+                x_scale: 1.0,
+            }]);
+            let [Draw::Rotated { items, spin, .. }] = draws.as_slice() else { panic!("{ch} should stand upright") };
+            assert_eq!((spin.deg + 90.0).rem_euclid(360.0), 0.0, "counter the column turn");
+            let [Draw::Glyphs { glyphs, text: original, ranges, .. }] = items.as_slice() else { panic!("expected one drawing") };
+            assert_eq!(glyphs[0].0, form.gid, "{ch}");
+            assert_eq!(&original[ranges[0].clone()], text);
+        }
+        assert!(substitutions > 0, "{} has no punctuation variants", font.family);
+    }
 
     /// `upright_in_vertical` searches the ranges by halves: they must be sorted, with a gap between
     /// each and the next (adjacent ones would be one range), and each within Unicode.
