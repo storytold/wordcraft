@@ -5205,8 +5205,7 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    fld_unclosed_begins(state) > 0
-        || state.fld_end_withheld
+    ((fld_unclosed_begins(state) > 0 || state.fld_end_withheld) && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
@@ -5245,7 +5244,7 @@ fn unresolved_pairing_pending(state: &State) -> bool {
     }
 
     let families = state.unresolved_families;
-    (families & FAMILY_FIELD != 0 && (fld_unclosed_begins(state) > 0 || state.fld_end_withheld))
+    (families & FAMILY_FIELD != 0 && !state.fld_noncanonical && (fld_unclosed_begins(state) > 0 || state.fld_end_withheld))
         || (families & FAMILY_MOVE != 0
             && (state.move_from_start != state.move_from_end
                 || state.move_to_start != state.move_to_end
@@ -9105,7 +9104,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_field_char_withholds_nothing_when_noncanonical_marker_can_close_open_begin() {
+    fn unresolved_field_char_withholds_nothing_when_a_noncanonical_marker_suppresses_field_pairing() {
         let scan = |fields: &str| {
             let mut acc = Acc::with_limits(crate::Limits::default());
             let xml = format!(
@@ -9121,17 +9120,91 @@ mod tests {
         assert_eq!(canonical.verdict, crate::Verdict::Incomplete, "{canonical:?}");
         assert!(pairing_note(&canonical), "{canonical:?}");
 
-        // A noncanonical marker that can close the open begin leaves nothing pending for the
-        // unresolved element.
-        let pairable = scan(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/>"#);
-        assert!(!pairing_note(&pairable), "{pairable:?}");
-        assert_eq!(pairable.verdict, crate::Verdict::Pass, "{pairable:?}");
+        // A noncanonical marker turns the part's field pairing check off part-wide regardless of
+        // marker order; resolving the unresolved element cannot lift the suppression.
+        let begin_then_noncanonical = scan(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/>"#);
+        assert!(!pairing_note(&begin_then_noncanonical), "{begin_then_noncanonical:?}");
+        assert_eq!(begin_then_noncanonical.verdict, crate::Verdict::Pass, "{begin_then_noncanonical:?}");
 
-        // A noncanonical marker preceding an unclosed canonical begin cannot close it, so the
-        // open begin still depends on the unresolved element (#8926).
-        let unpairable = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
-        assert_eq!(unpairable.verdict, crate::Verdict::Incomplete, "{unpairable:?}");
-        assert!(pairing_note(&unpairable), "{unpairable:?}");
+        let noncanonical_then_begin = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
+        assert!(!pairing_note(&noncanonical_then_begin), "{noncanonical_then_begin:?}");
+        assert_eq!(noncanonical_then_begin.verdict, crate::Verdict::Pass, "{noncanonical_then_begin:?}");
+    }
+
+    #[test]
+    fn noncanonical_field_guard_covers_withheld_end_skipped_content_and_keeps_other_families() {
+        let scan = |xml: &str| {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let out = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+            (out, acc.finish())
+        };
+        let pairing_note = |report: &crate::Report| {
+            report.coverage_notes.iter().any(|n| n.contains("pairing checks were not run") || n.contains("pairing checks could complete"))
+        };
+
+        // 1. Unresolved fldChar with fld_end_withheld: canonical control is Incomplete + note;
+        //    later noncanonical marker suppresses the field pairing note part-wide.
+        let unresolved_withheld = |tail: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "{NS_W}">]><w:document xmlns:w="{NS_W}" xmlns:u="&ns;"><w:body><w:p><w:r><u:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="end"/>{tail}</w:r></w:p></w:body></w:document>"#
+            )
+        };
+        let (_, uw_canon) = scan(&unresolved_withheld(""));
+        assert_eq!(uw_canon.verdict, crate::Verdict::Incomplete, "{uw_canon:?}");
+        assert!(pairing_note(&uw_canon), "{uw_canon:?}");
+        let (_, uw_noncanon) = scan(&unresolved_withheld(r#"<w:fldChar w:fldCharType="Begin"/>"#));
+        assert_eq!(uw_noncanon.verdict, crate::Verdict::Pass, "{uw_noncanon:?}");
+        assert!(!pairing_note(&uw_noncanon), "{uw_noncanon:?}");
+
+        // 2. Skipped mc:AlternateContent with open begin or fld_end_withheld: canonical controls
+        //    are Incomplete + note; noncanonical markers suppress the pairing note part-wide.
+        let skipped_ac = |after_ac: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="begin"/></mc:Choice><mc:Fallback><w:fldChar w:fldCharType="begin"/></mc:Fallback></mc:AlternateContent>{after_ac}</w:r></w:p></w:body></w:document>"#
+            )
+        };
+        let (_, ac_begin_canon) = scan(&skipped_ac(r#"<w:fldChar w:fldCharType="begin"/>"#));
+        assert_eq!(ac_begin_canon.verdict, crate::Verdict::Incomplete, "{ac_begin_canon:?}");
+        assert!(pairing_note(&ac_begin_canon), "{ac_begin_canon:?}");
+        let (_, ac_begin_noncanon) = scan(&skipped_ac(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#));
+        assert_eq!(ac_begin_noncanon.verdict, crate::Verdict::Pass, "{ac_begin_noncanon:?}");
+        assert!(!pairing_note(&ac_begin_noncanon), "{ac_begin_noncanon:?}");
+
+        let (_, ac_end_canon) = scan(&skipped_ac(r#"<w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/>"#));
+        assert_eq!(ac_end_canon.verdict, crate::Verdict::Incomplete, "{ac_end_canon:?}");
+        assert!(pairing_note(&ac_end_canon), "{ac_end_canon:?}");
+        let (_, ac_end_noncanon) =
+            scan(&skipped_ac(r#"<w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="Begin"/>"#));
+        assert_eq!(ac_end_noncanon.verdict, crate::Verdict::Pass, "{ac_end_noncanon:?}");
+        assert!(!pairing_note(&ac_end_noncanon), "{ac_end_noncanon:?}");
+
+        // 3. Malformed EOF: canonical open begin emits Incomplete + pairing note, while
+        //    fld_end_withheld + noncanonical suppresses the pairing note.
+        let (mal_canon_scan, mal_canon) = scan(&format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/>"#));
+        assert!(mal_canon_scan.malformed.is_some());
+        assert_eq!(mal_canon.verdict, crate::Verdict::Incomplete, "{mal_canon:?}");
+        assert!(pairing_note(&mal_canon), "{mal_canon:?}");
+
+        let (mal_withheld_scan, mal_withheld) = scan(&format!(
+            r#"<w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="begin"/></mc:Choice><mc:Fallback><w:fldChar w:fldCharType="begin"/></mc:Fallback></mc:AlternateContent><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="Begin"/>"#
+        ));
+        assert!(mal_withheld_scan.malformed.is_some());
+        assert_eq!(mal_withheld.verdict, crate::Verdict::Pass, "{mal_withheld:?}");
+        assert!(!pairing_note(&mal_withheld), "{mal_withheld:?}");
+
+        // 4. Non-field pairing families remain independent of fld_noncanonical in both predicates.
+        let (mal_bm_scan, mal_bm) = scan(&format!(
+            r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:bookmarkStart w:id="1" w:name="b"/><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#
+        ));
+        assert!(mal_bm_scan.malformed.is_some());
+        assert_eq!(mal_bm.verdict, crate::Verdict::Incomplete, "{mal_bm:?}");
+        assert!(pairing_note(&mal_bm), "{mal_bm:?}");
+
+        let (_, unres_comment) = scan(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "{NS_W}">]><w:document xmlns:w="{NS_W}" xmlns:u="&ns;"><w:body><w:p><w:commentRangeStart w:id="1"/><u:commentRangeEnd w:id="1"/><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:body></w:document>"#
+        ));
+        assert_eq!(unres_comment.verdict, crate::Verdict::Incomplete, "{unres_comment:?}");
+        assert!(pairing_note(&unres_comment), "{unres_comment:?}");
     }
 
     #[test]
@@ -9874,12 +9947,14 @@ mod tests {
             assert!(!has_any_fld(&rep), "limit {limit}: {rep:?}");
             assert!(rep.coverage_notes.iter().any(|n| n.contains("XML events")), "limit {limit}: {rep:?}");
         }
-        // Row 6: [xyz begin] malformed EOF after both -> I+n
+        // Row 6: [xyz begin] malformed EOF after both -> P, no FLD, no pairing note
+        // (part-wide noncanonical suppression cannot be lifted by completing the XML;
+        // the malformed stop alone does not downgrade the scan_part verdict, cf. rows 3 & 8)
         let (scan_xm, rep_xm) = scan_fld_xml(&xyz_b_open, crate::Limits::default());
         assert!(scan_xm.malformed.is_some());
-        assert_eq!(rep_xm.verdict, crate::Verdict::Incomplete, "{rep_xm:?}");
+        assert_eq!(rep_xm.verdict, crate::Verdict::Pass, "{rep_xm:?}");
         assert!(!has_any_fld(&rep_xm), "{rep_xm:?}");
-        assert!(has_pairing_note(&rep_xm), "{rep_xm:?}");
+        assert!(!has_pairing_note(&rep_xm), "{rep_xm:?}");
         // Row 7: [xyz begin] complete -> P (the noncanonical spelling suppresses the
         // unclosed-begin report part-wide, upstream gate, port ruling)
         let (_, rep_xc) = scan_fld_xml(&xyz_b_full, crate::Limits::default());
@@ -9901,7 +9976,8 @@ mod tests {
     /// and skipped `mc:AlternateContent` branches.
     #[test]
     fn oracle_4d_unresolved_non_operative_and_skipped_branches() {
-        // Rows 9-11: [b u:end] -> I+n, [Begin b u:end] -> I+n, [b Begin u:end] -> P no note
+        // Rows 9-11: [b u:end] -> I+n (canonical control); [Begin b u:end] and [b Begin u:end]
+        // -> P no note (part-wide noncanonical suppression cannot be lifted by resolving u:fldChar)
         let scan_u = |inner: &str| {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "{NS_W}">]><w:document xmlns:w="{NS_W}" xmlns:u="&ns;"><w:body><w:p><w:r>{inner}</w:r></w:p></w:body></w:document>"#
@@ -9914,9 +9990,9 @@ mod tests {
         assert!(has_pairing_note(&r9));
 
         let r10 = scan_u(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/><u:fldChar w:fldCharType="end"/>"#);
-        assert_eq!(r10.verdict, crate::Verdict::Incomplete, "{r10:?}");
+        assert_eq!(r10.verdict, crate::Verdict::Pass, "{r10:?}");
         assert!(!has_any_fld(&r10));
-        assert!(has_pairing_note(&r10));
+        assert!(!has_pairing_note(&r10));
 
         let r11 = scan_u(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><u:fldChar w:fldCharType="end"/>"#);
         assert_eq!(r11.verdict, crate::Verdict::Pass, "{r11:?}");
@@ -10779,6 +10855,34 @@ mod tests {
                     check_stream(&nest, &toks);
                 }
             }
+        }
+    }
+
+    /// Direct matcher count assertions for cross-scope F2 textbox streams and their same-owner
+    /// control: the exhaustive witness check permits a zero count because `CapBegin` can act as
+    /// neutral, so pin the matcher's local-pairing preference directly.
+    #[test]
+    fn f2_cross_scope_textbox_matcher_counts() {
+        use FldEv::*;
+
+        let cases: &[(&str, &[FldEv], (u64, usize))] = &[
+            // (a) Same-paragraph textbox: End pairs locally with box-outside CapBegin; textbox begin stays unclosed.
+            ("same-paragraph textbox [T([b]) Begin e]", &[OpenP, OpenBox, OpenP, Begin, CloseP, CloseBox, CapBegin, End, CloseP], (1, 0)),
+            // (b) Next-paragraph variant: textbox begin stays unclosed across paragraph boundary.
+            (
+                "next-paragraph textbox [T([b])] [Begin e]",
+                &[OpenP, OpenBox, OpenP, Begin, CloseP, CloseBox, CloseP, OpenP, CapBegin, End, CloseP],
+                (1, 0),
+            ),
+            // (c) Reverse nesting: End pairs locally with box CapBegin; outer begin stays unclosed.
+            ("reverse nesting [b T([Begin e])]", &[OpenP, Begin, OpenBox, OpenP, CapBegin, End, CloseP, CloseBox, CloseP], (1, 0)),
+            // (d) Same-owner control: Begin, CapBegin, and End share one owner, so counts are (0, 0).
+            ("same-owner control [b Begin e]", &[OpenP, Begin, CapBegin, End, CloseP], (0, 0)),
+        ];
+
+        for &(label, stream, expected) in cases {
+            let (unclosed, extra, _) = run_fld_events(stream);
+            assert_eq!((unclosed, extra), expected, "{label}: unexpected matcher counts for {stream:?}");
         }
     }
 

@@ -189,11 +189,13 @@ fn acceptance_f1_split_single_fields_pass_for_all_seven_spellings() {
     });
 }
 
-/// Acceptance (F2): every nested-textbox mask from the ship review (both test wrapper and VML
+/// Acceptance (F2): nested-textbox masks from the ship review (both test wrapper and VML
 /// textbox with PAGE, both nesting directions, sibling paragraph, sibling boxes, and recursive
-/// nesting) must Fail with 1 unclosed begin.
+/// nesting). Under the ported part-wide noncanonical gate, masks carrying a noncanonical
+/// spelling Pass under suppression while the canonical baseline masks still Fail with 1
+/// unclosed begin.
 #[test]
-fn acceptance_f2_textbox_masks_all_fail() {
+fn acceptance_f2_textbox_masks_canonical_baselines_fail_and_noncanonical_masks_suppress() {
     let cases = [
         OracleCase { name: "F2 baseline [T([b])]", body: p(&txbx(&p(&fld("begin")))), expect: Expect::Unclosed(1), provisional: false },
         OracleCase {
