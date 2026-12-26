@@ -53,25 +53,50 @@ fn caption_paragraph(v: &Value, text: &str) -> Result<Paragraph, CmdError> {
     let label = if label.trim().is_empty() { "Figure".to_string() } else { label.trim().to_string() };
     // SEQ identifiers are one word: Word joins a multi-word label with underscores.
     let ident = label.split_whitespace().collect::<Vec<_>>().join("_");
-    let format = seq_format(p::str(v, "format").unwrap_or("ARABIC"));
-    let chapter = p::u64(v, "chapter").filter(|l| (1..=9).contains(l));
-    let sep = p::str(v, "separator").and_then(|x| CHAPTER_SEPARATORS.iter().find(|s| **s == x)).copied().unwrap_or("-");
     let mut para = Paragraph::new().styled("Caption");
-    let field = |instr: String| InlineObject::Field { instr, result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
     if !p::bool(v, "excludeLabel").unwrap_or(false) {
         para.insert_text(0, &format!("{label} "), &CharProps::default())?;
     }
-    let mut seq = format!("SEQ {ident} \\* {format}");
-    if let Some(l) = chapter {
-        para.insert_object(para.len(), field(format!("STYLEREF {l} \\s")), &CharProps::default())?;
-        para.insert_text(para.len(), sep, &CharProps::default())?;
-        seq.push_str(&format!(" \\s {l}"));
-    }
-    para.insert_object(para.len(), field(seq), &CharProps::default())?;
+    SeqNumber::from_params(&ident, v).append_to(&mut para)?;
     if !text.is_empty() {
         para.insert_text(para.len(), &format!(": {text}"), &CharProps::default())?;
     }
     Ok(para)
+}
+
+/// A caption's or an equation's number: a `SEQ` field, after the chapter's number and a separator
+/// when the number restarts in each chapter.
+pub(crate) struct SeqNumber<'a> {
+    ident: &'a str,
+    format: &'static str,
+    /// The chapter headings' level, and what stands between the two numbers.
+    chapter: Option<(u64, &'static str)>,
+}
+
+impl<'a> SeqNumber<'a> {
+    /// The `format`, `chapter` and `separator` parameters, for the sequence `ident`.
+    pub(crate) fn from_params(ident: &'a str, v: &Value) -> Self {
+        let sep = p::str(v, "separator").and_then(|x| CHAPTER_SEPARATORS.iter().find(|s| **s == x)).copied().unwrap_or("-");
+        SeqNumber {
+            ident,
+            format: seq_format(p::str(v, "format").unwrap_or("ARABIC")),
+            chapter: p::u64(v, "chapter").filter(|l| (1..=9).contains(l)).map(|l| (l, sep)),
+        }
+    }
+
+    /// Put the number's fields, not filled in yet, at the end of `para`.
+    pub(crate) fn append_to(&self, para: &mut Paragraph) -> Result<(), CmdError> {
+        let field =
+            |instr: String| InlineObject::Field { instr, result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+        let mut seq = format!("SEQ {} \\* {}", self.ident, self.format);
+        if let Some((l, sep)) = self.chapter {
+            para.insert_object(para.len(), field(format!("STYLEREF {l} \\s")), &CharProps::default())?;
+            para.insert_text(para.len(), sep, &CharProps::default())?;
+            seq.push_str(&format!(" \\s {l}"));
+        }
+        para.insert_object(para.len(), field(seq), &CharProps::default())?;
+        Ok(())
+    }
 }
 
 fn caption_site(s: &Session, v: &Value) -> (StoryRef, Path) {

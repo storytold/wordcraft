@@ -223,6 +223,7 @@ fn builtin_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
     craft::ui::display::Divider::horizontal().show(ui);
     MenuItem::command(CommandRef::with_params("insert.equation", json!({}))).label(tl!("Insert New Equation").to_string()).show(ui);
+    MenuItem::command(CommandRef::with_params("insert.numberedEquation", json!({}))).label(tl!("Insert Numbered Equation").to_string()).show(ui);
 }
 
 /// Insert › Symbols › Equation: a split button (insert a new equation, or pick a ready-made one).

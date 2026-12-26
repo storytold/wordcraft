@@ -12,6 +12,8 @@ use wordcraft_doc::{InlineObject, Pos};
 use super::{delete_selection, sel_result, split_para};
 use crate::{CmdError, CmdResult, CommandSpec, ImeEditOutcome, MathEdit, Selection, Session, p};
 
+mod numbered;
+
 fn editing(s: &Session) -> Option<&'static str> {
     if s.math.is_none() { Some("not editing an equation") } else { None }
 }
@@ -28,6 +30,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("insert.equation", "Equation", "Insert › Symbols", insert)
             .key("Alt+=")
             .params(r#"{"linear"?: string, "latex"?: string, "builtin"?: "pythagoras|area|quadratic|binomial|expansion|euler|derivative|taylor|gaussian|fourier|trig1|trig2|normal|bayes", "display"?: bool, "edit"?: bool (default true)}"#),
+        CommandSpec::new("insert.numberedEquation", "Numbered Equation", "Insert › Symbols", numbered::insert).params(
+            r#"{"linear"?: string, "latex"?: string, "builtin"?: string (see insert.equation), "chapter"?: 1-9 (heading level), "separator"?: "-|.|:|—|–", "format"?: "ARABIC|alphabetic|ALPHABETIC|roman|ROMAN", "edit"?: bool (default true)} (without an equation, numbers the display equation at the caret, or inserts an empty one)"#,
+        ),
         CommandSpec::new("equation.edit", "Edit Equation", "Equation", edit)
             .pure()
             .when(near_equation)
