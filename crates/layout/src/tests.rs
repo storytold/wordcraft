@@ -24482,7 +24482,7 @@ fn keep_with_next_chain_before_a_tall_picture_keeps_its_list_on_the_page() {
 /// A keep-with-next chain that fits on a fresh page once paragraph spacing collapses (merged
 /// before/after gaps, contextual spacing, and dropped fresh-page space before) moves together
 /// instead of being misclassified as overflowing (#6593). When spacing is additive and the chain
-/// genuinely exceeds a page, it still breaks at the page bottom.
+/// genuinely exceeds a page, it starts on a new page and breaks at that page's bottom.
 #[test]
 fn keep_with_next_chain_that_fits_with_collapsed_spacing_moves_together() {
     use wordcraft_doc::props::LineSpacing;
@@ -24525,9 +24525,45 @@ fn keep_with_next_chain_that_fits_with_collapsed_spacing_moves_together() {
     assert_eq!(pages(85.0, 30.0, false, false), vec![0, 1, 1, 1], "fresh-page spacing drops leading space before");
     // Contextual spacing drops both sides of A-B and B-C, so A/B/C need 60 pt and fit in 70 pt.
     assert_eq!(pages(70.0, 20.0, true, false), vec![0, 1, 1, 1], "contextual spacing collapses same-style gaps");
-    // Additive spacing: 20 + 20 + 20 + 20 + 20 = 100 pt genuinely overflows 95 pt, so A and B stay
-    // on page 1 and only C goes over.
-    assert_eq!(pages(95.0, 20.0, false, true), vec![0, 0, 0, 1], "additive spacing still breaks an overlong chain");
+    // Additive spacing: 20 + 20 + 20 + 20 + 20 = 100 pt genuinely overflows 95 pt, so A starts a new
+    // page and the chain breaks there, before C.
+    assert_eq!(pages(95.0, 20.0, false, true), vec![0, 1, 1, 2], "additive spacing still breaks an overlong chain");
+}
+
+/// A keep-with-next chain too long for a page that begins partway down one starts on a new page and
+/// breaks at that page's bottom, as in Word for Mac: it leaves the rest of the first page empty.
+/// With or without keep lines together, which a heading style sets too.
+#[test]
+fn keep_with_next_chain_longer_than_the_page_starts_on_a_new_one() {
+    crate::test_fonts();
+    let pages = |keep: bool, keep_lines: bool, new_page: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        let plain = ParaProps {
+            space_before: Some(0.0),
+            space_after: Some(0.0),
+            line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+            ..Default::default()
+        };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        let kept = ParaProps { keep_next: Some(keep), keep_lines: Some(keep_lines), ..plain.clone() };
+        d.body.extend((0..5).map(|i| para(&format!("Text {i}"), &plain)));
+        d.body.push(para("Heading", &ParaProps { page_break_before: Some(new_page), ..kept.clone() }));
+        d.body.extend((0..69).map(|i| para(&format!("Line {i}"), &kept)));
+        d.body.push(para("Last line", &plain));
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let expected = pages(false, false, true);
+    // After the empty paragraph a new document has and the five of text.
+    assert_eq!((expected[5], expected[6]), (0, 1));
+    assert!(expected.contains(&2), "the run is longer than a page: {expected:?}");
+    for keep_lines in [false, true] {
+        assert_eq!(pages(true, keep_lines, false), expected, "keep lines together: {keep_lines}");
+    }
 }
 
 /// A keep-with-next chain of more than eight paragraphs that fits on a fresh page but not in what

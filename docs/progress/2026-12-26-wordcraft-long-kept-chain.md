@@ -1,0 +1,1 @@
+- 2026-12-26 · A keep-with-next chain too long for one page starts on a new page, as in Word, instead of partway down the page before it (`flow::keep_together`).

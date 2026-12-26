@@ -700,18 +700,22 @@ impl<'a> Flow<'a> {
             } else {
                 0.0
             };
-        // A chain too long for any page is not carried over: it breaks at the page bottom, and
-        // only keep lines together still moves the paragraph (#6593). One that needs more than a
-        // whole page from here is that long, without walking back to where it starts.
+        // A chain too long for any page starts on a new one (measured in Word for Mac), and from
+        // there breaks at the page bottom: past its first paragraph only keep lines together still
+        // moves one (#6593). A chain that needs more than a whole page from here is that long,
+        // without walking back to where it starts.
         if kept_next
             && pb.y + need > pb.bottom + 0.01
             && !self.fresh(pb)
             && (need > room + 0.01 || chain_overflows(ctx, self.block, self.laid_width, pb.next_starts_page, room))
         {
-            if !rp.keep_lines {
+            if !pb.web && chain_starts_at(ctx, self.block) {
+                need = room;
+            } else if rp.keep_lines {
+                need = height;
+            } else {
                 return before;
             }
-            need = height;
         }
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
@@ -1765,8 +1769,8 @@ fn chain_room(
 }
 
 /// Whether the whole keep-with-next chain `block` is in, from the paragraph that starts it, needs
-/// more than `room`: then it cannot be kept on one page, and Word lays it out from where it is
-/// and breaks it at the page bottom rather than carrying its tail over (#6593). The chain is
+/// more than `room`: then it cannot be kept on one page, and Word starts it on a new page and
+/// breaks it at the page bottom rather than carrying its tail over (#6593). The chain is
 /// measured with the list counters as they stood at its start ([`Ctx::chain_start`]), so its
 /// labels are the ones it was placed with.
 fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room: f32) -> bool {
