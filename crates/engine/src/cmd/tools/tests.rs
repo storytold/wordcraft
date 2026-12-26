@@ -45,6 +45,49 @@ fn inspect_remove_all_is_one_undo_step() {
     assert!(s.doc == after, "one Redo removes it all again");
 }
 
+/// Remove All for headers and footers takes every slot of every section, wherever the caret is: it
+/// is no first-page-only removal when the caret sits in a first-page header or footer. The parts go
+/// too, so a second inspection finds none.
+#[test]
+fn inspect_remove_headers_ignores_the_caret_and_drops_the_parts() {
+    for caret_in_header in [true, false] {
+        let mut s = Session::new(Document::from_text("Body text"));
+        s.run("insert.header", &json!({"text": "Head"})).unwrap();
+        s.run("insert.footer", &json!({"text": "Foot"})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+        // The first-page ones, last the one the caret ends in.
+        let order = if caret_in_header { [false, true] } else { [true, false] };
+        for header in order {
+            s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+            s.run(if header { "insert.header" } else { "insert.footer" }, &json!({"text": "First"})).unwrap();
+            if header != caret_in_header {
+                s.run("insert.closeHeader", &json!({})).unwrap();
+            }
+        }
+        let sec = &s.doc.last_section;
+        assert!(sec.headers.first.is_some() && sec.headers.default.is_some() && sec.footers.first.is_some() && sec.footers.default.is_some());
+        assert!(matches!(s.sel.focus.story, StoryRef::Part(_)), "the caret is in a first-page header or footer");
+
+        let found = s.run("file.inspect", &json!({})).unwrap();
+        assert_eq!(found["found"]["headers"], 4);
+        let steps = s.undo_labels().len();
+        let before = s.doc.clone();
+        let out = s.run("file.inspect", &json!({"remove": ["headers"]})).unwrap();
+        assert_eq!(out["removed"], json!(["headers"]));
+        let sec = &s.doc.last_section;
+        for set in [&sec.headers, &sec.footers] {
+            assert_eq!((set.default, set.first, set.even), (None, None, None), "caret in header: {caret_in_header}");
+        }
+        assert!(s.doc.parts.values().all(|p| !matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)));
+        assert_eq!(s.sel.focus.story, StoryRef::Body, "the caret leaves the removed part");
+        assert_eq!(s.run("file.inspect", &json!({})).unwrap()["found"]["headers"], 0);
+        assert_eq!(s.undo_labels().len(), steps + 1);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.doc == before, "one Undo brings the headers and footers back");
+    }
+}
+
 /// Top-level body blocks that are empty paragraphs.
 fn empty_paras(s: &Session) -> usize {
     s.doc.body.iter().filter(|b| matches!(b.as_para(), Some(p) if p.is_empty())).count()

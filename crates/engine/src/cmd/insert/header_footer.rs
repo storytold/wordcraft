@@ -269,6 +269,21 @@ pub(crate) fn saved_copy(s: &Session) -> Option<wordcraft_doc::Document> {
     strip_headers(&mut doc, &ids).then_some(doc)
 }
 
+/// Takes every header and footer out of the document: the default, first-page and even-page slot
+/// of every section, and the parts themselves, wherever the caret is. Whether anything was taken.
+pub(crate) fn remove_all_headers_footers(doc: &mut wordcraft_doc::Document) -> bool {
+    let mut ids: Vec<u32> = doc.parts.iter().filter(|(_, p)| matches!(p.kind, PartKind::Header | PartKind::Footer)).map(|(id, _)| *id).collect();
+    // A slot whose part is already gone goes too.
+    for (_, sec) in doc.sections() {
+        for set in [&sec.headers, &sec.footers] {
+            ids.extend([set.default, set.first, set.even].into_iter().flatten());
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    strip_headers(doc, &ids)
+}
+
 /// Takes headers/footers `ids` out of the document and every section that refers to them;
 /// whether anything was taken away.
 pub(super) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> bool {

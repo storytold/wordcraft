@@ -43,8 +43,11 @@ pub(super) fn inspect_doc(s: &mut Session, v: &Value) -> CmdResult {
             }
             "hidden" => removed_notes = remove_hidden(&mut s.doc)?,
             "headers" => {
-                run_joined(s, "insert.removeHeader", &json!({}))?;
-                run_joined(s, "insert.removeFooter", &json!({}))?;
+                // Every section's slots and the parts, wherever the caret is; the caret may sit in
+                // a header or footer, and `clamp_selection` below moves it out.
+                if crate::cmd::insert::remove_all_headers_footers(&mut s.doc) {
+                    s.touch();
+                }
             }
             _ => {}
         }
