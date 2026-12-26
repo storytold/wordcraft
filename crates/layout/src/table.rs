@@ -2472,7 +2472,7 @@ fn stale_grid_widths(t: &Table, grid: &[f32]) -> Option<Vec<f32>> {
         }
     }
     let total = edges[grid.len()]?;
-    if width.is_some_and(|w| (total - w).abs() > WIDTH_EPSILON) {
+    if !total.is_finite() || width.is_some_and(|w| (total - w).abs() > WIDTH_EPSILON) {
         return None;
     }
     let widths: Option<Vec<f32>> = edges.windows(2).map(|pair| Some(pair[1]? - pair[0]?)).collect();

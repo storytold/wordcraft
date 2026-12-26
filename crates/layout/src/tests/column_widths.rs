@@ -107,3 +107,10 @@ fn empty_cells_asking_for_more_than_the_tables_width_shrink_like_ones_with_text(
     let (got, _) = columns(t);
     assert!((got[0] - got[1]).abs() < 0.1 && (got[0] + got[1] - 200.0).abs() < 0.1, "{got:?}");
 }
+
+#[test]
+fn a_fixed_tables_cells_too_wide_to_add_up_keep_its_grid() {
+    let mut t = table(&["a", "b"], &[&[f32::MAX, f32::MAX]]);
+    (t.props.fixed, t.grid) = (true, vec![60.0, 140.0]);
+    assert_eq!(columns(t).0, [60.0, 140.0]);
+}
