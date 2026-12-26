@@ -443,7 +443,8 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     }
     let gx = s.goal_x;
     apply(s, to, ext);
-    s.goal_x = gx;
+    // In turned text a goal is a distance along the line, not across the page.
+    s.goal_x = if turn(s).is_some() { None } else { gx };
     sel_result(s)
 }
 
@@ -466,8 +467,8 @@ fn line(s: &mut Session, v: &Value, home: bool) -> CmdResult {
     sel_result(s)
 }
 
-/// Page Up (`dir < 0`) / Page Down: the same place on the page before or after, or in the views
-/// that are one long page, the line a printed page's text above or below.
+/// Page Up (`dir < 0`) / Page Down: the same place on the page before or after that has text, or in the
+/// views that are one long page, the line a printed page's text above or below.
 fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     let ext = extend(v);
     let l = s.layout();
@@ -485,13 +486,13 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
         return sel_result(s);
     }
     let Some(c) = l.caret_on(&from, s.page_hint) else { return sel_result(s) };
-    let np = if dir < 0 { c.page.saturating_sub(1) } else { (c.page + 1).min(l.pages.len().saturating_sub(1)) };
-    let to = if np == c.page {
-        if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
-    } else {
-        l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
+    let np = l.next_page(c.page, from.story, dir);
+    let to = match np {
+        Some(np) => l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from),
+        None if dir < 0 => s.doc.start_of(from.story),
+        None => s.doc.end_of(from.story),
     };
-    s.set_page_hint(np);
+    s.set_page_hint(np.unwrap_or(c.page));
     apply(s, to, ext);
     sel_result(s)
 }

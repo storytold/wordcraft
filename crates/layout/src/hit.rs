@@ -294,6 +294,10 @@ fn story_cell_at(page: &Page, story: StoryRef, x: f32, y: f32) -> Option<(&Path,
         .max_by_key(|(table, _, _)| table.0.len())
 }
 
+fn in_cell(path: &Path, table: &Path, row: usize, col: usize) -> bool {
+    path.0.starts_with(&table.0) && path.0.get(table.0.len()) == Some(&(row as u32)) && path.0.get(table.0.len() + 1) == Some(&(col as u32))
+}
+
 /// Whether header/footer part `id` has text near (x, y) on the page (its header or footer
 /// lines). Used so an object behind the header text is only grabbed where there's no text,
 /// mirroring `text_at` for the body.
@@ -383,6 +387,61 @@ fn between(a: &Path, b: &Path, l: &Path) -> bool {
     lo < l && l < hi && !beside(a, l) && !beside(b, l)
 }
 
+/// Where Up or Down enters a page of turned text. In a table, use the near row first:
+/// vertical alignment can put another row's text closer to `gx`.
+fn turned_entry(layout: &DocLayout, page_idx: usize, story: StoryRef, gx: f32, dir: i32) -> Option<Pos> {
+    let page = layout.pages.get(page_idx)?;
+    let mut lines = Vec::new();
+    for it in items_of(page, story) {
+        let Placed::Lines { story: s, path, para, l0, l1, x, y, turn } = it else { continue };
+        if *s != story || !turn.is_turned() {
+            continue;
+        }
+        let Some(first) = para.lines.get(*l0) else { continue };
+        for li in *l0..*l1 {
+            let Some(l) = para.lines.get(li) else { continue };
+            let r = crate::turn_rect(*turn, *x, *y, Rect::new(l.left, l.top - first.top, l.right - l.left, l.height));
+            lines.push((path, r, para, li, *turn));
+        }
+    }
+    let edge = |a: &Rect, b: &Rect| if dir < 0 { b.bottom().total_cmp(&a.bottom()) } else { a.y.total_cmp(&b.y) };
+    let dx = |r: &Rect| band_dist(gx, r.x, r.w);
+    let inside = |r: &Rect| if dir < 0 { r.bottom() - 1.0 } else { r.y + 1.0 };
+    // Use the physical cells, not the extent of their text: a negative end indent can take a line past its cell.
+    let entry = if lines.iter().all(|(path, ..)| path.depth() > 0) {
+        items_of(page, story)
+            .filter_map(|it| match it {
+                Placed::Cell { story: s, rect, covered: false, .. } if *s == story => Some(rect),
+                _ => None,
+            })
+            .min_by(|a, b| edge(a, b).then_with(|| dx(a).total_cmp(&dx(b))))
+    } else {
+        None
+    };
+    // The start of the line above or below may be just outside the table.
+    let point = entry.map(|r| (gx.max(r.x).min(r.right()), inside(r)));
+    let cell = point.and_then(|(x, y)| story_cell_at(page, story, x, y));
+    // In that cell or a vertical section, an indent can end the nearest line before the one beside it.
+    let (path, para, li, turn) = lines
+        .iter()
+        .filter(|(path, ..)| cell.is_none_or(|(table, row, col)| in_cell(path, table, row, col)))
+        .min_by(|(_, a, ..), (_, b, ..)| dx(a).total_cmp(&dx(b)).then_with(|| edge(a, b)))
+        .map(|&(path, _, para, li, turn)| (path, para, li, turn))
+        .or_else(|| {
+            // A split row can leave this cell's text on the other page. Let the hit choose the
+            // nearest line on this one, not how far along it to go.
+            let (x, y) = point?;
+            let hit = layout.hit(page_idx, x, y, story)?;
+            let &(path, _, para, _, turn) = lines.iter().find(|(path, ..)| *path == &hit.path)?;
+            Some((path, para, para.line_of(hit.off), turn))
+        })?;
+    // Take the outermost caret on that line. It can be past the cell edge, where a click could land in another row.
+    let right = (dir < 0) == (turn == TextDirection::Down);
+    let carets = para.line_carets(li).into_iter().filter_map(|(off, x)| x.map(|x| (off, x)));
+    let (off, _) = carets.min_by(|(_, a), (_, b)| if right { b.total_cmp(a) } else { a.total_cmp(b) })?;
+    Some(Pos { story, path: path.clone(), off })
+}
+
 /// The position in turned text (a table cell's text direction) of `story` under page point
 /// (x, y), if there is turned text there in a paragraph `skip` doesn't leave out.
 fn turned_hit(page: &Page, story: StoryRef, x: f32, y: f32, skip: &dyn Fn(&Path) -> bool) -> Option<Pos> {
@@ -467,9 +526,6 @@ impl DocLayout {
         let floats = if story == StoryRef::Body { float_table_areas(p) } else { Vec::new() };
         let away = |path: &Path| floats.iter().any(|(t, r)| path.0.len() > t.0.len() && path.0.starts_with(&t.0) && !r.contains(Point::new(x, y)));
         let cell = story_cell_at(p, story, x, y);
-        let in_cell = |path: &Path, table: &Path, row: usize, col: usize| {
-            path.0.starts_with(&table.0) && path.0.get(table.0.len()) == Some(&(row as u32)) && path.0.get(table.0.len() + 1) == Some(&(col as u32))
-        };
         // Turned cell text takes a click up to 2pt outside it, so outside a floating table too,
         // but a click inside one table cell must never be stolen by a neighbouring cell's text.
         let skip_turned = |path: &Path| away(path) || cell.is_some_and(|(table, row, col)| !in_cell(path, table, row, col));
@@ -840,13 +896,13 @@ impl DocLayout {
             if let Some(t) = lines.get(here + 1) {
                 t
             } else {
-                adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
+                adjacent = if crosses_pages { page_lines(self.next_page(c.page, pos.story, 1)?) } else { Vec::new() };
                 adjacent.iter().find(|(path, _, li)| (*path, *li) > current)?
             }
         } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
             prev
         } else {
-            adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
+            adjacent = if crosses_pages { page_lines(self.next_page(c.page, pos.story, -1)?) } else { Vec::new() };
             adjacent.iter().rfind(|(path, _, li)| (*path, *li) < current)?
         };
         let gx = match goal {
@@ -885,12 +941,24 @@ impl DocLayout {
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
         }
         // Next/previous page.
-        let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
+        let np = self.next_page(c.page, pos.story, dir)?;
         let p = self.pages.get(np)?;
         let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
+        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top)) } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top)) };
+        let Some(l) = l else {
+            return turned_entry(self, np, pos.story, gx, dir).map(|to| (to, gx));
+        };
         let off = l.para.off_at_x(l.li, gx - l.x);
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+    }
+
+    /// The page on which `story` goes on after `page` (`dir < 0`: before it). For the body that is the next one with body text:
+    /// a section starting on an odd or even page can leave an empty page before it, and endnotes can have pages of their own.
+    /// Any other story stays with the adjacent page, as a header is laid out again on every page.
+    pub fn next_page(&self, page: usize, story: StoryRef, dir: i32) -> Option<usize> {
+        let has_text = |p: &Page| items_of(p, StoryRef::Body).any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, .. }));
+        let goes_on = |at: &usize| story != StoryRef::Body || self.pages.get(*at).is_some_and(has_text);
+        if dir < 0 { (0..page).rev().find(goes_on) } else { (page + 1..self.pages.len()).find(goes_on) }
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)

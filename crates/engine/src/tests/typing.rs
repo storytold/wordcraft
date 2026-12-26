@@ -2671,6 +2671,233 @@ fn alt_numpad_code_types_one_character() {
     assert_eq!(raw(&s), ["Café Θ ąąП"]);
 }
 
+/// #11903: a section that starts on an odd or an even page can leave an empty page before it. Down and Up went from there to
+/// the document's end and start, and the page keys did nothing.
+#[test]
+fn keys_that_change_the_page_pass_an_empty_one() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Section one"}));
+    for text in ["Section two", "Section three"] {
+        run(&mut s, "layout.break", json!({"kind": "oddPage"}));
+        run(&mut s, "text.insert", json!({"text": text}));
+    }
+    let empty: Vec<usize> = (0..).zip(&s.layout().pages).filter(|(_, page)| page.items.is_empty()).map(|(i, _)| i).collect();
+    assert_eq!(empty, [1, 3], "an empty page before the second and the third section");
+    for (key, from) in [("caret.down", 0), ("caret.pageDown", 0), ("caret.up", 2), ("caret.pageUp", 2)] {
+        for extend in [false, true] {
+            let (start, to) = (Pos::body(from, 5), Pos::body(1, 5));
+            run(&mut s, "caret.set", json!({"pos": start}));
+            run(&mut s, key, json!({"extend": extend}));
+            let anchor = if extend { &start } else { &to };
+            assert_eq!((&s.sel.anchor, &s.sel.focus), (anchor, &to), "{key} from section {from}, extend: {extend}");
+        }
+    }
+}
+
+/// The text of the next page can be turned (a vertical section): Down and Up go to it and not past it. Within vertical text
+/// Left and Right change the line, and they pass an empty page too.
+#[test]
+fn keys_that_change_the_page_go_to_turned_text_and_on_from_it() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Upright"}));
+    for (kind, direction) in [("evenPage", "down"), ("evenPage", "down"), ("nextPage", "horizontal")] {
+        run(&mut s, "layout.break", json!({"kind": kind}));
+        run(&mut s, "layout.textDirection", json!({"value": direction}));
+        run(&mut s, "text.insert", json!({"text": "Text"}));
+    }
+    let empty: Vec<usize> = (0..).zip(&s.layout().pages).filter(|(_, page)| page.items.is_empty()).map(|(i, _)| i).collect();
+    assert_eq!(empty, [2], "an empty page between the two vertical sections");
+    // Down comes to the top of the turned text and Up to its bottom; Left and Right keep the place along the line.
+    for (key, from, to) in [
+        ("caret.down", 0, Pos::body(1, 0)),
+        ("caret.left", 1, Pos::body(2, 2)),
+        ("caret.right", 2, Pos::body(1, 2)),
+        ("caret.up", 3, Pos::body(2, 4)),
+    ] {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(from, 2)}));
+        run(&mut s, key, json!({}));
+        assert_eq!(s.sel.focus, to, "{key} from section {from}");
+    }
+    // The distance from the page's side, which Down keeps, is no distance along a turned line.
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(2, 0), "Left after Down keeps the place at the top");
+}
+
+/// On a page of turned text alone Down comes to the start of the line in line with the caret, not to the first line, and Up to
+/// the end of it, not to the last. In a table of turned cells that line is in the cell below or above the caret.
+#[test]
+fn keys_that_change_the_page_come_to_the_turned_text_in_line_with_the_caret() {
+    let upright = json!({"text": "Upright text that goes on to the right side of the page"});
+    // Every second line has an indent at its end, so it ends higher on the page than the ones beside it.
+    for indented in [0, 1] {
+        let mut s = s();
+        run(&mut s, "text.insert", upright.clone());
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+        run(&mut s, "layout.textDirection", json!({"value": "down"}));
+        for line in 0..12 {
+            run(&mut s, "para.indents", json!({"right": if line % 2 == indented { 72 } else { 0 }}));
+            run(&mut s, "text.insert", json!({"text": "Text"}));
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+        run(&mut s, "layout.textDirection", json!({"value": "horizontal"}));
+        run(&mut s, "para.indents", json!({"right": 0}));
+        run(&mut s, "text.insert", upright.clone());
+        for (key, page, off) in [("caret.down", 0, 0), ("caret.up", 2, 4)] {
+            run(&mut s, "caret.set", json!({"page": page, "x": 400, "y": 80}));
+            let caret = |s: &mut Session| s.layout().caret_on(&s.sel.focus, s.page_hint).unwrap();
+            let from = caret(&mut s).x;
+            run(&mut s, key, json!({}));
+            let to = caret(&mut s);
+            let case = format!("{key}, every second line indented from line {indented} on");
+            // The lines are 25 points apart.
+            assert!(to.page == 1 && (to.x + to.width / 2.0 - from).abs() < 13.0, "{case}: from {from} to a line at {} on page {}", to.x, to.page);
+            assert_eq!(s.sel.focus.off, off, "{case}");
+        }
+    }
+
+    let mut s = self::s();
+    run(&mut s, "text.insert", upright.clone());
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "table.selectTable", json!({}));
+    run(&mut s, "layout.textDirection", json!({"value": "down"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(2, 0)}));
+    run(&mut s, "para.pageBreakBefore", json!({"value": true}));
+    run(&mut s, "text.insert", upright);
+    for (key, page, row) in [("caret.down", 0, 0), ("caret.up", 2, 1)] {
+        // Over the left part of the second column, near the text of the first.
+        run(&mut s, "caret.set", json!({"page": page, "x": 320, "y": 80}));
+        run(&mut s, key, json!({}));
+        assert_eq!(s.sel.focus.path, wordcraft_doc::Path(vec![1, row, 1, 0]), "{key}");
+    }
+}
+
+/// The two cells' vertical alignments put their turned text at different distances from the left edge of the page.
+#[test]
+fn up_and_down_enter_the_nearest_row_of_turned_cells() {
+    let cell = |row, off| Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, row, 0, 0]), off);
+    for (turn, overhang) in
+        [("down", None), ("down", Some((1, "left"))), ("up", Some((0, "left"))), ("down", Some((1, "right"))), ("up", Some((0, "right")))]
+    {
+        let mut s = s();
+        let upright = json!({"text": "A line that reaches the middle of the page"});
+        run(&mut s, "text.insert", upright.clone());
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+        run(&mut s, "table.cellAlign", json!({"value": "bottomLeft"}));
+        typ(&mut s, "First\tLast");
+        run(&mut s, "table.cellAlign", json!({"value": "centerLeft"}));
+        if let Some((row, align)) = overhang {
+            // A negative end indent takes the line past the cell's edge. Right alignment puts the text there too.
+            run(&mut s, "caret.set", json!({"pos": cell(row, 0)}));
+            run(&mut s, "para.align", json!({"value": align}));
+            run(&mut s, "para.indents", json!({"right": -12}));
+        }
+        run(&mut s, "table.selectTable", json!({}));
+        run(&mut s, "table.textDirection", json!({"value": turn}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "para.pageBreakBefore", json!({"value": true}));
+        run(&mut s, "text.insert", upright);
+
+        let first = cell(0, if turn == "down" { 0 } else { "First".len() });
+        let last = cell(1, if turn == "down" { "Last".len() } else { 0 });
+        for (key, page, far, to) in [("caret.down", 0, &last, &first), ("caret.up", 2, &first, &last)] {
+            let c = s.layout().caret(far).unwrap();
+            run(&mut s, "caret.set", json!({"page": page, "x": c.x + c.width / 2.0, "y": 80}));
+            run(&mut s, key, json!({}));
+            assert_eq!(&s.sel.focus, to, "{key}, {turn}, overhang {overhang:?}");
+        }
+        // The start of the following paragraph is just to the left of the table.
+        run(&mut s, "caret.set", json!({"pos": Pos::body(2, 0)}));
+        run(&mut s, "caret.up", json!({}));
+        assert_eq!(s.sel.focus, last, "{turn}, overhang {overhang:?}");
+    }
+}
+
+/// The two turned cells of a tall row move as whole lines. On each page the other cell has a box but no text.
+#[test]
+fn up_and_down_find_text_beside_the_blank_part_of_a_split_row() {
+    check_split_row_entry(false);
+    // The first line can start above its cell and the last end below its cell.
+    check_split_row_entry(true);
+}
+
+fn check_split_row_entry(overhang: bool) {
+    use wordcraft_layout::Placed;
+
+    let mut s = s();
+    let cell = |col, off| Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, 0, col, 0]), off);
+    let upright = json!({"text": "M".repeat(40)});
+    run(&mut s, "text.insert", upright.clone());
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut s, "text.insert", json!({"text": "First"}));
+    run(&mut s, "para.indents", json!({"right": 240}));
+    if overhang {
+        run(&mut s, "para.indents", json!({"left": -12}));
+    }
+    run(&mut s, "caret.set", json!({"pos": cell(1, 0)}));
+    run(&mut s, "text.insert", json!({"text": "Last"}));
+    if overhang {
+        run(&mut s, "para.align", json!({"value": "right"}));
+        run(&mut s, "para.indents", json!({"right": -12}));
+    }
+    run(&mut s, "table.rowHeight", json!({"height": 720, "rule": "atLeast"}));
+    run(&mut s, "table.selectTable", json!({}));
+    run(&mut s, "table.textDirection", json!({"value": "down"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "para.pageBreakBefore", json!({"value": true}));
+    run(&mut s, "text.insert", upright);
+
+    let layout = s.layout();
+    let mut landed = Vec::new();
+    for (key, page, x, part, blank, text) in [("caret.down", 0, 435, 1, 1, 0), ("caret.up", 3, 94, 2, 0, 1)] {
+        run(&mut s, "caret.set", json!({"page": page, "x": x, "y": 80}));
+        let from = layout.caret(&s.sel.focus).unwrap();
+        assert_eq!(from.page, page);
+        let items = &layout.pages[part].items;
+        assert!(
+            items.iter().any(|it| matches!(it, Placed::Cell { rect, cell, covered: false, .. }
+            if *cell == blank && from.x >= rect.x && from.x <= rect.right())),
+            "{key}: aligned with the blank cell"
+        );
+        let lines: Vec<_> = items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Body, path, turn, .. } => Some((path, turn.is_turned())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, [(&cell(text, 0).path, true)], "{key}: only the other cell has text on this page");
+        run(&mut s, key, json!({}));
+        landed.push(s.sel.focus.clone());
+    }
+    assert_eq!(landed, [cell(0, 0), cell(1, "Last".len())], "enter the split row, not the ends of the document (overhang: {overhang})");
+}
+
+/// The pages after the last text can hold endnotes alone. There is no text to go on to, so the keys go to the end, as on a last
+/// page. A header is on those pages as well, and Page Down follows it there.
+#[test]
+fn keys_that_change_the_page_end_with_the_text() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "The only line"}));
+    run(&mut s, "references.endnote", json!({"text": "words ".repeat(4000)}));
+    let header = s.run("insert.header", &json!({"text": "Header"})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert!(s.layout().pages.len() > 2, "the endnote goes on over pages of its own");
+    for key in ["caret.down", "caret.pageDown"] {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+        run(&mut s, key, json!({}));
+        assert_eq!(s.sel.focus, s.doc.end_of(StoryRef::Body), "{key} on the last line of the text");
+    }
+    let in_header = Pos::new(StoryRef::Part(header), wordcraft_doc::Path::top(0), 3);
+    run(&mut s, "caret.set", json!({"pos": in_header}));
+    run(&mut s, "caret.pageDown", json!({}));
+    assert_eq!((&s.sel.focus, s.page_hint), (&in_header, 1), "in the header Page Down goes to the next page's");
+}
+
 #[test]
 fn shift_f5_goes_back_through_the_last_edits() {
     let mut s = typed("One\nTwo\nThree");
