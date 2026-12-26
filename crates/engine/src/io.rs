@@ -561,6 +561,9 @@ pub fn save_bytes(name: &str, doc: &Document) -> Result<Vec<u8>, String> {
 
 /// [`save_bytes`] with export options (Print Markup).
 pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Result<Vec<u8>, String> {
+    // The marks of an automatic correction are on screen only.
+    let clean = crate::cmd::review::correct::without_marks(doc);
+    let doc = clean.as_ref().unwrap_or(doc);
     let ext = ext_of(name);
     match ext.as_str() {
         // List paragraphs get their label and a tab, as in Word's plain-text save.

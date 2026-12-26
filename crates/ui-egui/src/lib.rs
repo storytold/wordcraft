@@ -36,6 +36,7 @@ pub mod chrome;
 pub mod colors;
 pub mod content_controls;
 pub mod control;
+mod correction_pane;
 pub mod credits;
 pub mod crop;
 pub mod dialogs;
@@ -462,6 +463,7 @@ pub struct WordApp {
     /// so a window can tell a new result from one it already said even when the text is the same.
     print_gen: u64,
     pub canvas: canvas::CanvasState,
+    pub(crate) correction: correction_pane::CorrectionPane,
     /// The Restrict Editing pane (#412).
     pub(crate) restrict: restrict_pane::RestrictPane,
     /// The language-aware spelling and grammar task pane.

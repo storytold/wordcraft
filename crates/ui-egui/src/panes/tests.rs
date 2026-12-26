@@ -219,6 +219,7 @@ fn pane_bodies_fit_the_narrowest_pane() {
         Pane::AltText,
         Pane::FormatShape,
         Pane::RestrictEditing,
+        Pane::Correction,
         Pane::Comments,
     ];
 

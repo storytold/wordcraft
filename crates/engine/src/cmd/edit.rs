@@ -199,17 +199,20 @@ fn copy(s: &mut Session, _: &Value) -> CmdResult {
 /// Copy, `whole` being the table the selection covers whole, if it does.
 fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
     let (a, b) = s.sel.ordered();
+    // A correction's marks stay on screen: the copy is the corrected text.
+    let clean = super::review::correct::copy_source(s, &a, &b);
+    let (doc, a, b) = clean.as_ref().map_or((&s.doc, &a, &b), |(d, a, b)| (d, a, b));
     // Whole table cells selected copy as a table, even empty ones (their selection has no
     // length): the whole table, or a table of just the selected rows or cells (#1744).
     let table = match (whole, s.cell_range()) {
-        (Some(tp), _) => s.doc.copy_block(a.story, tp),
-        (None, Some(r)) => s.doc.copy_table_cells(r.story, &r.table, r.rows, r.cols),
+        (Some(tp), _) => doc.copy_block(a.story, tp),
+        (None, Some(r)) => doc.copy_table_cells(r.story, &r.table, r.rows, r.cols),
         (None, None) => None,
     };
     let f = match table {
         Some(f) => f,
         None if a == b => return Ok(json!({"text": ""})),
-        None => s.doc.copy_range(&a, &b),
+        None => doc.copy_range(a, b),
     };
     let text = f.clipboard_text();
     let r = copy_result(s, f, text)?;

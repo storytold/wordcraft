@@ -3425,6 +3425,7 @@ fn a_deleted_list_items_number_is_drawn_as_deleted_text() {
         kind: wordcraft_doc::RevisionKind::Delete,
         author: "Ana".into(),
         date: String::new(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -6146,6 +6147,7 @@ fn a_tracked_paragraph_mark_shows_in_its_authors_colour() {
         kind: wordcraft_doc::RevisionKind::Insert,
         author: "Ana".into(),
         date: String::new(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -6169,6 +6171,7 @@ fn a_style_definition_format_change_does_not_draw_change_bars_on_every_line() {
         kind: wordcraft_doc::RevisionKind::Format,
         author: "Editor".into(),
         date: String::new(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -6184,6 +6187,39 @@ fn a_style_definition_format_change_does_not_draw_change_bars_on_every_line() {
         .filter(|i| matches!(i, display::Draw::Line { color, width, .. } if *color == display::CHANGE_BAR && (*width - 0.75).abs() < 1e-4))
         .collect();
     assert!(change_bars.is_empty(), "a style definition revision must not draw change bars on every line using that style");
+}
+
+/// The marks of an automatic correction keep their colours when tracked insertions and deletions
+/// aren't shown, and bring no change bar, on a paragraph mark either.
+#[test]
+fn an_automatic_correction_shows_apart_from_tracked_changes() {
+    let mut d = Document::from_text("recieved received");
+    for kind in [wordcraft_doc::RevisionKind::Delete, wordcraft_doc::RevisionKind::Insert] {
+        let mut r = wordcraft_doc::Revision::new(kind, "Editor", "");
+        r.screen_only = true;
+        d.revisions.push(r);
+    }
+    let para = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    para.format(0, 8, &|c| c.del = Some(0)).unwrap();
+    para.format(9, 17, &|c| c.ins = Some(1)).unwrap();
+    para.mark.ins = Some(1);
+    let l = lay(&d);
+    let glyph_color = |items: &[display::Draw], want: &str| {
+        items.iter().find_map(|i| match i {
+            display::Draw::Glyphs { text, color, .. } if text.contains(want) => Some(*color),
+            _ => None,
+        })
+    };
+    let bars =
+        |items: &[display::Draw]| items.iter().filter(|i| matches!(i, display::Draw::Line { color, .. } if *color == display::CHANGE_BAR)).count();
+    for shown in [true, false] {
+        let mut o = display::DisplayOptions { markup: true, ..Default::default() };
+        o.revisions.insertions_deletions = shown;
+        let items = display::page_display(&d, &l.pages[0], &o);
+        assert_eq!(glyph_color(&items, "recieved"), Some(display::REMOVED_COLOR), "{shown}");
+        assert_eq!(glyph_color(&items, "received"), Some(display::CORRECTED_COLOR), "{shown}");
+        assert_eq!(bars(&items), 0);
+    }
 }
 
 #[test]
@@ -20096,9 +20132,9 @@ fn a_paragraph_left_out_whole_takes_no_room() {
     assert!((three_top(&d, &fin, 2) - without).abs() < 0.01, "no blank line in the final text");
     assert!(three_top(&d, &LayoutOptions::default(), 2) > without + 1.0, "with markup it keeps its line");
     // Only moved-away text hidden: an ordinary deletion keeps its line.
-    let moves = LayoutOptions { hide_marked: HideDeleted { plain: false, moved_from: true }, ..Default::default() };
+    let moves = LayoutOptions { hide_marked: HideDeleted { moved_from: true, ..Default::default() }, ..Default::default() };
     assert!(three_top(&d, &moves, 2) > without + 1.0);
-    let plain = LayoutOptions { hide_marked: HideDeleted { plain: true, moved_from: false }, ..Default::default() };
+    let plain = LayoutOptions { hide_marked: HideDeleted { plain: true, ..Default::default() }, ..Default::default() };
     assert!((three_top(&d, &plain, 2) - without).abs() < 0.01);
 }
 

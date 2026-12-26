@@ -281,17 +281,29 @@ impl LayoutOptions {
 pub struct HideDeleted {
     pub plain: bool,
     pub moved_from: bool,
+    /// What an automatic correction took out ([`wordcraft_doc::Revision::screen_only`]).
+    pub corrected: bool,
 }
 
 impl HideDeleted {
-    pub const ALL: HideDeleted = HideDeleted { plain: true, moved_from: true };
+    pub const ALL: HideDeleted = HideDeleted { plain: true, moved_from: true, corrected: true };
+    /// Only what an automatic correction took out: shown or not, the caret passes over it.
+    pub const CORRECTED: HideDeleted = HideDeleted { plain: false, moved_from: false, corrected: true };
     /// Whether any deletion is left out.
     pub fn any(self) -> bool {
-        self.plain || self.moved_from
+        self.plain || self.moved_from || self.corrected
     }
     /// Whether text deleted by revision `del` (`None`: not deleted) is left out.
     pub fn hides(self, doc: &Document, del: Option<u32>) -> bool {
-        del.is_some() && if doc.move_name(del).is_some() { self.moved_from } else { self.plain }
+        del.is_some_and(|r| {
+            if doc.screen_only(r) {
+                self.corrected
+            } else if doc.move_name(del).is_some() {
+                self.moved_from
+            } else {
+                self.plain
+            }
+        })
     }
 }
 

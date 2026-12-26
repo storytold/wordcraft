@@ -11,6 +11,11 @@ use super::{
 /// Colour of moved text (both ends of a tracked move).
 pub const MOVE_COLOR: Rgb = Rgb(0x1A, 0x7F, 0x37);
 
+/// Colour of the text an automatic correction put in.
+pub const CORRECTED_COLOR: Rgb = Rgb(0x1A, 0x7F, 0x37);
+/// Colour of the text an automatic correction took out.
+pub const REMOVED_COLOR: Rgb = Rgb(0xC6, 0x28, 0x28);
+
 /// Colour for revisions by author index.
 pub fn revision_color(i: u32) -> Rgb {
     const C: [Rgb; 6] =
@@ -433,6 +438,8 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
     };
     let bx = if right { page.body.right() + 9.0 } else { page.body.x - 9.0 };
     let color = m.changed_lines_color.unwrap_or(CHANGE_BAR);
+    // An automatic correction needs no bar: its colours show it.
+    let seen = |r: Option<u32>| r.is_some_and(|r| !doc.screen_only(r));
     for it in items {
         let Placed::Lines { story, path, para: pl, l0, l1, y, turn, .. } = it else { continue };
         if turn.is_turned() {
@@ -441,7 +448,7 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
         let Some(first) = pl.lines.get(*l0) else { continue };
         let (text, fmt) = (m.insertions_deletions, m.formatting);
         let para = doc.para(*story, path);
-        let mark_rev = para.is_some_and(|p| (text && (p.mark.ins.is_some() || p.mark.del.is_some())) || (fmt && p.mark.fmt_change.is_some()));
+        let mark_rev = para.is_some_and(|p| (text && (seen(p.mark.ins) || seen(p.mark.del))) || (fmt && p.mark.fmt_change.is_some()));
         // A paragraph whose own formatting changed is marked on every line.
         let para_fmt = fmt && para.is_some_and(|p| p.props.fmt_change.is_some());
         for li in *l0..*l1 {
@@ -449,7 +456,7 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
             let changed = para_fmt
                 || (line.c0..line.c1)
                     .filter_map(|k| pl.clusters.get(k).and_then(|c| pl.styles.get(c.style as usize)))
-                    .any(|st| (text && (st.rc.ins.is_some() || st.rc.del.is_some())) || (fmt && st.rc.fmt.is_some()))
+                    .any(|st| (text && (seen(st.rc.ins) || seen(st.rc.del))) || (fmt && st.rc.fmt.is_some()))
                 || (mark_rev && line.end == LineEnd::Para);
             if changed {
                 let top = y + (line.top - first.top);

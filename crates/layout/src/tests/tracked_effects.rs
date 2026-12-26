@@ -10,6 +10,7 @@ fn tracked_text_in_revision_colours_keeps_its_legacy_effects() {
         kind: wordcraft_doc::RevisionKind::Insert,
         author: "Ana".into(),
         date: String::new(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });

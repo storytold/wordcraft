@@ -22,6 +22,8 @@ pub struct ViewState {
     pub table_gridlines: bool,
     pub nav_pane: bool,
     pub styles_pane: bool,
+    /// The Correction pane (`view.correctionPane`).
+    pub correction_pane: bool,
     /// Where the Styles pane sits: docked right (the default) or left, or floating (#1756).
     /// Kept in the user's preferences, not the document.
     #[serde(default)]
@@ -186,6 +188,7 @@ impl Default for ViewState {
             table_gridlines: false,
             nav_pane: false,
             styles_pane: false,
+            correction_pane: false,
             styles_pane_dock: StylesPaneDock::Right,
             style_inspector: false,
             comments_pane: false,

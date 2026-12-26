@@ -11,6 +11,8 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod changes;
 mod comments;
+pub(crate) mod correct;
+pub use correct::{CorrectionMode, Corrections, Suggestion, has_marks, poll, suggestions_waiting, without_marks};
 mod proofing;
 pub use proofing::thesaurus_word;
 
@@ -84,6 +86,39 @@ pub fn specs() -> Vec<CommandSpec> {
             .key(super::mac_or("F7 / Alt+F7 / Mod+Alt+L", "F7 / Alt+F7"))
             .params(r#"{"wrap"?: bool (default true; false stops at the end of the current story)}"#)
             .pure(),
+        CommandSpec::new("review.correctAll", "Correct Automatically", "Review › Proofing", correct::correct_all)
+            .key("Mod+Alt+F7")
+            .params(r#"{"scope"?: "document" (default) | "selection" (its paragraphs), "background"?: bool (in a window, answer {"started": true} at once and put the corrections in once found)} → {"corrected": n, "corrections": [{"from", "to"}] (at most 200), "remaining": n (issues left for the person), "missingDictionaries": ["fr" | "en"]}: corrects spelling and grammar, showing on screen what went in (green) and what came out (red, struck through); a saved, exported, printed or copied document has the corrections without the marks. With Track Changes on, the corrections are tracked changes instead"#),
+        CommandSpec::new("review.finishCorrections", "Finish Corrections", "Review › Proofing", correct::finish_corrections)
+            .params("puts in the corrections found so far in the background; the window does it by itself"),
+        CommandSpec::new("review.suggestCorrections", "Suggest Corrections", "Review › Proofing", correct::suggest_corrections)
+            .params(r#"{"scope"?: "document" (default) | "selection" (its paragraphs), "background"?: bool (in a window, answer {"started": true} at once)} → {"suggestions": [{"id", "from", "to", "text": the paragraph}] (at most 200), "missingDictionaries": [...]}: finds what review.correctAll would correct and lists it without changing the text; review.takeCorrection makes one of them"#)
+            .pure(),
+        CommandSpec::new("review.takeCorrection", "Take Correction", "Review › Proofing", correct::take_correction)
+            .params(r#"{"id"?: n (of review.suggestCorrections; omit for all of them)} → as review.correctAll. The others keep their ids"#),
+        CommandSpec::new("review.leaveCorrection", "Leave Correction", "Review › Proofing", correct::leave_correction)
+            .params(r#"{"id"?: n (of review.suggestCorrections; omit for all of them)} → {"left": n}: takes it off the list, the text stays as it is"#)
+            .pure(),
+        CommandSpec::new("review.correctionMode", "Correction Mode", "Review › Proofing", correct::correction_mode)
+            .params(r#"{"mode"?: "automatic" (Enter corrects the paragraph it ends) | "suggest" (its corrections wait to be taken or left) | "onDemand" (nothing until review.correctAll); omit to read it}"#)
+            .pure(),
+        CommandSpec::new("review.clearCorrectionMarks", "Clear Correction Marks", "Review › Proofing", correct::clear_correction_marks),
+        CommandSpec::new("review.showCorrections", "Show Corrections", "Review › Proofing", |s, v| {
+            let value = p::bool(v, "value").unwrap_or(s.prefs.markup.hide_corrections);
+            s.prefs.markup.hide_corrections = !value;
+            s.view.show_markup |= value;
+            s.relayout();
+            Ok(json!({"value": value}))
+        })
+        .params(r#"{"value"?: bool (omit to toggle)}: false shows automatically corrected text clean, as it is saved; true shows again what went in (green) and what came out (red, struck through)"#)
+        .pure(),
+        CommandSpec::new("review.correctAsYouType", "Correct as You Type", "Review › Proofing", |s, v| {
+            let value = p::bool(v, "value").unwrap_or(!s.prefs.correct_as_you_type);
+            s.prefs.correct_as_you_type = value;
+            Ok(json!({"value": value}))
+        })
+        .params(r#"{"value"?: bool (omit to toggle)}: Enter corrects the paragraph it ends, as review.correctAll does"#)
+        .pure(),
         CommandSpec::new("review.issues", "Proofing Issues", "Review › Proofing", all_issues).pure(),
         CommandSpec::new("review.suggestions", "Spelling Suggestions", "Review › Proofing", suggestions).params(r#"{"pos"?: Pos}"#).pure(),
         CommandSpec::new("review.addToDictionary", "Add to Dictionary", "Review › Proofing", |s, v| {

@@ -433,6 +433,7 @@ impl WordApp {
         v.table_gridlines.hash(&mut h);
         v.nav_pane.hash(&mut h);
         v.styles_pane.hash(&mut h);
+        v.correction_pane.hash(&mut h);
         v.style_inspector.hash(&mut h);
         v.comments_pane.hash(&mut h);
         v.clipboard_pane.hash(&mut h);
@@ -526,6 +527,9 @@ impl WordApp {
         self.font_generation.hash(&mut h);
         if self.ui.tab == "Review" {
             wordcraft_engine::proof::dictionary_generation().hash(&mut h);
+            // The toggles of automatic correction.
+            self.session.prefs.correct_as_you_type.hash(&mut h);
+            self.session.prefs.markup.hide_corrections.hash(&mut h);
         }
         self.equation_symbol_set.hash(&mut h);
         self.smart_art_item.hash(&mut h);

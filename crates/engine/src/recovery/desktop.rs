@@ -1488,7 +1488,9 @@ impl Recovery {
             };
             let name = d.path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled draft".into());
             let info = RecoveryInfo { id: id.clone(), name, saved_at: crate::cmd::now_iso() };
-            self.queue(Job::Save(Box::new(Snapshot { version: 1, info, generation: 0, document: d.doc.clone() }), d.id))?;
+            // The marks of an automatic correction are on screen only: the copy is the corrected text.
+            let document = crate::cmd::review::without_marks(d.doc).unwrap_or_else(|| d.doc.clone());
+            self.queue(Job::Save(Box::new(Snapshot { version: 1, info, generation: 0, document }), d.id))?;
             d.slot.id = Some(id);
             d.slot.revision = Some(d.rev);
             d.slot.due = now + INTERVAL;

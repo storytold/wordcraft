@@ -54,6 +54,8 @@ pub enum Pane {
     AltText,
     FormatShape,
     RestrictEditing,
+    /// Automatic correction ([`crate::correction_pane`]).
+    Correction,
     Proofing,
     Comments,
 }
@@ -70,6 +72,7 @@ impl Pane {
             Self::AltText => "Alt Text",
             Self::FormatShape => "Format Shape",
             Self::RestrictEditing => "Restrict Editing",
+            Self::Correction => "Correction",
             Self::Proofing => "Proofing",
             Self::Comments => "Comments",
         }
@@ -88,6 +91,7 @@ impl Pane {
             Self::AltText => (PaneEdge::End, 260.0),
             Self::FormatShape => (PaneEdge::End, 280.0),
             Self::RestrictEditing => (PaneEdge::End, 270.0),
+            Self::Correction => (PaneEdge::End, 300.0),
             Self::Proofing => (PaneEdge::End, 400.0),
             Self::Comments => (PaneEdge::End, 290.0),
         }
@@ -121,12 +125,13 @@ impl Pane {
             Self::AltText => "altText",
             Self::FormatShape => "formatShape",
             Self::RestrictEditing => "restrictEditing",
+            Self::Correction => "correction",
             Self::Proofing => "proofing",
             Self::Comments => "comments",
         }
     }
 
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::SmartArtText,
         Self::Navigation,
         Self::Clipboard,
@@ -136,6 +141,7 @@ impl Pane {
         Self::AltText,
         Self::FormatShape,
         Self::RestrictEditing,
+        Self::Correction,
         Self::Proofing,
         Self::Comments,
     ];
@@ -155,6 +161,7 @@ impl Pane {
             Self::Accessibility => Some("view.accessibilityPane"),
             Self::AltText => Some("view.altTextPane"),
             Self::FormatShape => Some("view.formatShapePane"),
+            Self::Correction => Some("view.correctionPane"),
             Self::Comments => Some("view.commentsPane"),
             Self::RestrictEditing | Self::Proofing => None,
         }
@@ -173,6 +180,7 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
         Pane::AltText => crate::a11y_pane::alt_text(app, ui),
         Pane::FormatShape => crate::format_shape::pane(app, ui),
         Pane::RestrictEditing => crate::restrict_pane::show(app, ui),
+        Pane::Correction => crate::correction_pane::show(app, ui),
         Pane::Proofing => crate::proofing_pane::show(app, ui),
         Pane::Comments => comments(app, ui),
     }

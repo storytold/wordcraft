@@ -131,6 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("view.stylesPane", "Styles Pane", "Home › Styles", |s, v| toggle(s, v, |x| &mut x.styles_pane)).pure(),
         // Where the Styles pane sits: docked right or left, or floating (#1756). No `dock` reads it.
+        CommandSpec::new("view.correctionPane", "Correction Pane", "Review › Proofing", |s, v| toggle(s, v, |x| &mut x.correction_pane)).pure(),
         CommandSpec::new("view.stylesPaneDock", "Styles Pane Position", "Home › Styles", styles_pane_dock)
             .params(r#"{"dock"?: "left" | "right" | "float"}"#)
             .pure(),

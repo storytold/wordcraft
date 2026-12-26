@@ -56,6 +56,7 @@ pub fn open(app: &WordApp) -> Vec<Pane> {
         (Pane::AltText, v.alt_text_pane),
         (Pane::FormatShape, v.format_shape_pane),
         (Pane::RestrictEditing, app.restrict.open),
+        (Pane::Correction, v.correction_pane),
         (Pane::Proofing, app.spelling_review.is_some()),
         (Pane::Comments, v.comments_pane),
     ]

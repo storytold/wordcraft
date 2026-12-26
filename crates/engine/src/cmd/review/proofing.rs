@@ -42,11 +42,21 @@ pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
 /// skipping text left unchecked — the same issues the layout underlines.
 fn para_issues(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> Vec<(Pos, Pos, wordcraft_proof::Issue)> {
     let Some(p) = s.doc.para(story, path) else { return Vec::new() };
-    let runs = wordcraft_layout::para::proof_runs(&s.doc, p, None);
-    wordcraft_layout::para::paragraph_issues(p, &runs, &s.prefs.spelling(), true, wordcraft_layout::para::is_list_item(&s.doc, p))
-        .into_iter()
-        .map(|i| (Pos { story, path: path.clone(), off: i.start }, Pos { story, path: path.clone(), off: i.end }, i))
-        .collect()
+    issues_of(s, p).into_iter().map(|i| (Pos { story, path: path.clone(), off: i.start }, Pos { story, path: path.clone(), off: i.end }, i)).collect()
+}
+
+/// The issues of a paragraph of the document, or of a corrected copy of it.
+fn issues_of(s: &Session, p: &wordcraft_doc::Paragraph) -> Vec<wordcraft_proof::Issue> {
+    paragraph_issues(&s.doc, p, &s.prefs.spelling())
+}
+
+pub(super) fn paragraph_issues(
+    doc: &wordcraft_doc::Document,
+    p: &wordcraft_doc::Paragraph,
+    options: &wordcraft_proof::Options,
+) -> Vec<wordcraft_proof::Issue> {
+    let runs = wordcraft_layout::para::proof_runs(doc, p, None);
+    wordcraft_layout::para::paragraph_issues(p, &runs, options, true, wordcraft_layout::para::is_list_item(doc, p))
 }
 
 /// The issue under a position.

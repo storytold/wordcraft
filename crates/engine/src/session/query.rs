@@ -457,15 +457,25 @@ impl Session {
         self.counted_stories().iter().map(|st| self.doc.plain_text(*st)).collect::<Vec<_>>().join("\n")
     }
 
+    /// The text of each of `pieces`, a line each, without what an automatic correction took out.
+    fn pieces_text(&self, pieces: &[(Pos, Pos)], text: fn(&wordcraft_doc::edit::Fragment) -> String) -> String {
+        let clean = crate::cmd::review::correct::copy_source_of(self, pieces);
+        let (doc, pieces) = clean.as_ref().map_or((&self.doc, pieces), |(doc, pieces)| (doc, pieces.as_slice()));
+        pieces.iter().map(|(a, b)| text(&doc.copy_range(a.min(b), a.max(b)))).collect::<Vec<_>>().join("\n")
+    }
+
     /// Selected plain text.
     pub fn selected_text(&self) -> String {
         // A column block or whole cells that aren't one run of the text: each piece's own text,
         // a line each, so the status bar and Word Count count those cells only.
         if let Some(segs) = self.column_segments() {
-            return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).plain_text()).collect::<Vec<_>>().join("\n");
+            return self.pieces_text(segs, wordcraft_doc::edit::Fragment::plain_text);
         }
         let (a, b) = self.sel.ordered();
-        self.doc.copy_range(&a, &b).plain_text()
+        match crate::cmd::review::correct::copy_source(self, &a, &b) {
+            Some((doc, a, b)) => doc.copy_range(&a, &b).plain_text(),
+            None => self.doc.copy_range(&a, &b).plain_text(),
+        }
     }
 
     /// The selected text as a copy puts it on the clipboard: [`Session::selected_text`]'s pieces
@@ -473,10 +483,13 @@ impl Session {
     /// ([`wordcraft_doc::Fragment::clipboard_text`]).
     pub fn selected_clipboard_text(&self) -> String {
         if let Some(segs) = self.column_segments() {
-            return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).clipboard_text()).collect::<Vec<_>>().join("\n");
+            return self.pieces_text(segs, wordcraft_doc::edit::Fragment::clipboard_text);
         }
         let (a, b) = self.sel.ordered();
-        self.doc.copy_range(&a, &b).clipboard_text()
+        match crate::cmd::review::correct::copy_source(self, &a, &b) {
+            Some((doc, a, b)) => doc.copy_range(&a, &b).clipboard_text(),
+            None => self.doc.copy_range(&a, &b).clipboard_text(),
+        }
     }
 }
 

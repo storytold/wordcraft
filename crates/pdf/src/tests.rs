@@ -411,8 +411,22 @@ fn hostile_documents_export() {
 fn tracked_deletions_are_left_out_without_markup() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Ada".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Ada".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
     let mut p = Paragraph::with_text("Keep ", CharProps::default());
     let n = p.len();
     p.insert_text(n, "DELETEDTEXT ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
@@ -434,8 +448,22 @@ fn markup_takes_the_track_changes_option_colours() {
     use wordcraft_doc::props::Rgb;
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Ada".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Ada".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
     let mut p = Paragraph::with_text("Keep ", CharProps::default());
     let n = p.len();
     p.insert_text(n, "Kansas ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
@@ -485,8 +513,22 @@ fn markup_takes_the_track_changes_option_colours() {
 fn hidden_deletions_stay_out_of_markup_pdf() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Ada".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Ada".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
     let mut p = Paragraph::with_text("Keep ", CharProps::default());
     let n = p.len();
     p.insert_text(n, "Kansas ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
@@ -514,7 +556,14 @@ fn hidden_deletions_stay_out_of_markup_pdf() {
 fn deleted_heading_text_stays_out_of_bookmarks_and_tags() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Ada".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
     let del = CharProps { del: Some(0), ..Default::default() };
     // "Intro SECRET Part" with "SECRET " deleted, then a heading deleted as a whole.
     let mut h = Paragraph::with_text("Intro ", CharProps::default()).styled("Heading1");
@@ -3593,7 +3642,14 @@ fn tracked_wordart_run_keeps_its_legacy_outline_in_pdf() {
     use wordcraft_doc::{Revision, RevisionKind};
     const GREEN: [u8; 4] = [0, 200, 0, 255];
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ana".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Ana".into(),
+        date: String::new(),
+        screen_only: false,
+        move_name: None,
+        date_utc: None,
+    });
     let props = CharProps {
         outline: Some(true),
         text_effects: Some(Box::new(TextEffects {

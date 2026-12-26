@@ -1765,6 +1765,7 @@ fn adopted_style_tracked_revisions_remap_offset_and_author() {
             author: "Alice".into(),
             kind: RevisionKind::Format,
             date: "2026-01-01T00:00:00Z".into(),
+            screen_only: false,
             move_name: None,
             date_utc: None,
         });
@@ -1774,6 +1775,7 @@ fn adopted_style_tracked_revisions_remap_offset_and_author() {
             author: "Bob".into(),
             kind: RevisionKind::Format,
             date: "2026-02-02T00:00:00Z".into(),
+            screen_only: false,
             move_name: None,
             date_utc: None,
         });
@@ -1812,6 +1814,7 @@ fn adopted_style_out_of_range_revisions_are_dropped() {
         author: "Alice".into(),
         kind: RevisionKind::Format,
         date: "2026-01-01T00:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1845,6 +1848,7 @@ fn adopted_style_rejection_baseline_gets_source_defaults() {
         author: "Alice".into(),
         kind: RevisionKind::Format,
         date: "2026-01-01T00:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });
@@ -1860,6 +1864,7 @@ fn adopted_style_rejection_baseline_gets_source_defaults() {
         author: "Bob".into(),
         kind: RevisionKind::Format,
         date: "2026-02-02T00:00:00Z".into(),
+        screen_only: false,
         move_name: None,
         date_utc: None,
     });

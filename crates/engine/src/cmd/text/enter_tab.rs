@@ -73,7 +73,9 @@ pub(super) fn new_paragraph(s: &mut Session, _: &Value) -> CmdResult {
     if crate::cmd::controls::refuses_paragraph(s) || crate::cmd::objects::object_selection(s).is_some() {
         return sel_result(s);
     }
+    let ended = s.sel.ordered().0;
     enter(s, true)?;
+    crate::cmd::review::correct::after_enter(s, &ended);
     sel_result(s)
 }
 

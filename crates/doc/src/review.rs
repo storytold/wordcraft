@@ -47,17 +47,21 @@ pub struct Revision {
     /// file doesn't give it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date_utc: Option<String>,
+    /// Marks an automatic correction on screen only: the change is already part of the text, so
+    /// nothing written, printed or copied from the document shows it as tracked.
+    #[serde(skip)]
+    pub screen_only: bool,
 }
 
 impl Revision {
     pub fn new(kind: RevisionKind, author: impl Into<String>, date: impl Into<String>) -> Revision {
-        Revision { kind, author: author.into(), date: date.into(), move_name: None, date_utc: None }
+        Revision { kind, author: author.into(), date: date.into(), move_name: None, date_utc: None, screen_only: false }
     }
 
     /// A change made here: `date` is the local wall-clock time it was made at, as Word writes
     /// `w:date`, and `date_utc` the same instant in UTC.
     pub fn made_at(kind: RevisionKind, author: impl Into<String>, date: impl Into<String>, utc: impl Into<String>) -> Revision {
-        Revision { kind, author: author.into(), date: date.into(), move_name: None, date_utc: Some(utc.into()) }
+        Revision { kind, author: author.into(), date: date.into(), move_name: None, date_utc: Some(utc.into()), screen_only: false }
     }
 
     /// The instant changes are grouped by: the UTC time when it is known, else `date`.
@@ -70,6 +74,11 @@ impl Document {
     /// The move name of revision `idx`, when it is one end of a move.
     pub fn move_name(&self, idx: Option<u32>) -> Option<&str> {
         idx.and_then(|i| self.revisions.get(i as usize)).and_then(|r| r.move_name.as_deref())
+    }
+
+    /// Whether revision `idx` marks an automatic correction on screen ([`Revision::screen_only`]).
+    pub fn screen_only(&self, idx: u32) -> bool {
+        self.revisions.get(idx as usize).is_some_and(|r| r.screen_only)
     }
 }
 

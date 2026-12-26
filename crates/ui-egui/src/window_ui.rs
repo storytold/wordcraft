@@ -20,6 +20,7 @@ use crate::{Status, WordApp, backstage, canvas, chrome, colors, dialogs, file_di
 pub(crate) struct WindowUi {
     pub(crate) canvas: canvas::CanvasState,
     pub(crate) restrict: crate::restrict_pane::RestrictPane,
+    pub(crate) correction: crate::correction_pane::CorrectionPane,
     pub(crate) spelling_review: Option<crate::proofing_pane::SpellingForm>,
     pub(crate) status: Option<Status>,
     /// Announcement belonging to this document window.
@@ -81,6 +82,7 @@ impl WindowUi {
         WindowUi {
             canvas: Default::default(),
             restrict: Default::default(),
+            correction: Default::default(),
             spelling_review: None,
             status: None,
             announcement: None,
@@ -215,6 +217,7 @@ impl WordApp {
             ui,
             canvas,
             restrict,
+            correction,
             spelling_review,
             status,
             announcement,
@@ -320,6 +323,7 @@ impl WordApp {
         swap_fields!(w:
             canvas,
             restrict,
+            correction,
             spelling_review,
             status,
             announcement,
