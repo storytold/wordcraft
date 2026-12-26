@@ -314,14 +314,17 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         place_para_in_flow(ctx, pb, p, block, body_top);
         pb.bottom = bottom;
         // From Word 2013's layout the mark right after a table takes its line all the same, unless
-        // a floating table leaves it no room and moves it down.
+        // a floating table leaves it no room and moves it down, or the page has none for it (balanced
+        // columns grow to hold it).
+        let (floor, free) = (pb.uncapped_bottom() + 0.01, pb.notes.is_empty());
         if closes_section
             && ctx.doc.settings.effective_compat_mode() >= 15
             && block.checked_sub(1).and_then(|i| ctx.doc.body.get(i)).is_some_and(|b| matches!(**b, Block::Table(_)))
-            && pb.page().is_some_and(|page| {
+            && pb.pages.last().is_some_and(|page| {
                 page.items.iter().skip(drawn).any(|i| {
-                    matches!(i, Placed::Lines { story: StoryRef::Body, path, para, l0: 0, .. }
-                        if path.0 == [block as u32] && para.lines.first().is_some_and(|l| l.top < 0.01))
+                    matches!(i, Placed::Lines { story: StoryRef::Body, path, para, l0: 0, y, .. }
+                        if path.0 == [block as u32]
+                            && para.lines.first().is_some_and(|l| l.top < 0.01 && y + fit_height(pb, l, &para.rp, free) <= floor))
                 })
             })
         {
