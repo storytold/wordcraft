@@ -3998,6 +3998,185 @@ fn coreprop_stray_nul_after_whitespace_keeps_invalid_char_across_utf8_boms() {
 }
 
 #[test]
+fn coreprop_pre_markup_non_whitespace_bomless_utf16_agrees_across_bom_multiplicity() {
+    // Minor 2 regression (core part): BOM-less UTF-16LE/BE with non-XML-whitespace character(s)
+    // before aligned markup (`<!DOCTYPE ...>`, root element, PI) must decode as UTF-16 and agree
+    // identically with 1/2-BOM UTF-16 and 0/1/2-BOM UTF-8 (XML-DOCTYPE recovered, no UTF-8/NUL
+    // diagnostics, no "could not be decoded" note, verdict Fail, COREPROP-TIMESTAMP withheld).
+    let body_bad = coreprop_bare_body("garbage");
+    let body_ok = coreprop_bare_body("2026-12-02T15:04:05Z");
+    let pi = r#"<?xml-model href="a.rng" encoding="windows-1252"?>"#;
+
+    let cases: &[(&str, String, bool)] = &[
+        ("CRLF+NBSP+DOCTYPE refused body", format!("\r\n\u{00A0}<!DOCTYPE cp:coreProperties>{body_bad}"), true),
+        ("CRLF+NBSP+DOCTYPE clean body", format!("\r\n\u{00A0}<!DOCTYPE cp:coreProperties>{body_ok}"), true),
+        ("CRLF+EMSPACE+DOCTYPE refused body", format!("\r\n\u{2003}<!DOCTYPE cp:coreProperties>{body_bad}"), true),
+        ("NBSP+DOCTYPE (0 leading ws)", format!("\u{00A0}<!DOCTYPE cp:coreProperties>{body_bad}"), true),
+        ("EMSPACE+DOCTYPE (0 leading ws)", format!("\u{2003}<!DOCTYPE cp:coreProperties>{body_bad}"), true),
+        ("ASCII+DOCTYPE (0 leading ws)", format!("x<!DOCTYPE cp:coreProperties>{body_bad}"), true),
+        ("CRLF+emoji+DOCTYPE", format!("\r\n\u{1F600}<!DOCTYPE cp:coreProperties>{body_bad}"), true),
+        ("emoji+DOCTYPE (0 leading ws)", format!("\u{1F600}<!DOCTYPE cp:coreProperties>{body_bad}"), true),
+        ("CRLF+NBSP+root (no DOCTYPE)", format!("\r\n\u{00A0}{body_bad}"), false),
+        ("CRLF+NBSP+xml-model PI", format!("\r\n\u{00A0}{pi}{body_bad}"), false),
+    ];
+
+    for (label, xml, expect_doctype) in cases {
+        let plain = coreprop_validate_raw_core(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, Verdict::Fail, "{label} plain: {plain:?}");
+        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert_eq!(has(&plain, "XML-DOCTYPE"), *expect_doctype, "{label} plain DOCTYPE: {plain:?}");
+        assert!(!has(&plain, "XML-INVALID-CHAR"), "{label} plain must not emit XML-INVALID-CHAR: {plain:?}");
+        let malformed = assert_finding(&plain, "XML-MALFORMED", Some("docProps/core.xml"));
+        assert!(malformed.message.contains("text before the document element"), "{label} plain: {}", malformed.message);
+        assert!(
+            plain.coverage_notes.iter().any(|n| n.contains("docProps/core.xml is present but does not parse")),
+            "{label} plain notes: {:?}",
+            plain.coverage_notes
+        );
+        assert!(
+            !plain.coverage_notes.iter().any(|n| n.contains("could not be decoded")),
+            "{label} plain must not emit decode-loss note: {:?}",
+            plain.coverage_notes
+        );
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(xml, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+
+        // Three BOMs still agree across all three encodings.
+        let bom3 = coreprop_encode_variants(xml, 3);
+        let first = coreprop_validate_raw_core(bom3[0].1.clone());
+        for (enc, bytes) in bom3.into_iter().skip(1) {
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("{label} ({enc}, bom=3)");
+            assert_reports_grade_identically(&tag, &rep, &first);
+            assert_eq!(rep.checks_run, first.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+
+    // Truncated trailing byte after `\r\n\u{00A0}<!DOCTYPE cp:coreProperties>` in UTF-16LE/BE still
+    // selects UTF-16, recovers XML-DOCTYPE via decoded_prefix, and matches 1/2-BOM UTF-16 forms.
+    let trunc_xml = format!("\r\n\u{00A0}<!DOCTYPE cp:coreProperties>{body_ok}");
+    for (enc_idx, enc_name) in [(1usize, "utf16le"), (2usize, "utf16be")] {
+        let mut bom1_bytes = coreprop_encode_variants(&trunc_xml, 1)[enc_idx].1.clone();
+        bom1_bytes.push(0x00);
+        let bom1 = coreprop_validate_raw_core(bom1_bytes);
+        assert!(has(&bom1, "XML-DOCTYPE"), "truncated {enc_name} bom=1 should recover DOCTYPE: {bom1:?}");
+        assert!(has(&bom1, "XML-MALFORMED"), "truncated {enc_name} bom=1: {bom1:?}");
+        for bom_count in [0usize, 2usize] {
+            let mut bytes = coreprop_encode_variants(&trunc_xml, bom_count)[enc_idx].1.clone();
+            bytes.push(0x00);
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("truncated NBSP+DOCTYPE ({enc_name}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &bom1);
+            assert_eq!(rep.checks_run, bom1.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+}
+
+#[test]
+fn coreprop_rels_pre_markup_non_whitespace_bomless_utf16_agrees_across_bom_multiplicity() {
+    // Minor 2 regression (`_rels/.rels` probe): `\r\n\u{00A0}<!DOCTYPE Relationships>` followed by
+    // normal main and core relationships in UTF-16LE/BE at 0 BOMs must decode as UTF-16 and match
+    // 1/2-BOM UTF-16 and 0/1/2-BOM UTF-8 (XML-DOCTYPE recovered, no UTF-8/NUL diagnostics, no
+    // spurious "declarations could not be read" / "not fully examined" notes).
+    let make_rels_report = |raw_rels: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("garbage"));
+        d.set("_rels/.rels", raw_rels);
+        validate(&d)
+    };
+    let rels_body = format!(
+        concat!(
+            r#"<!DOCTYPE Relationships>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        ),
+        REL_CORE_PROPS = REL_CORE_PROPS,
+    );
+
+    for (label, prefix) in [
+        ("CRLF+NBSP rels DOCTYPE", "\r\n\u{00A0}"),
+        ("CRLF+EMSPACE rels DOCTYPE", "\r\n\u{2003}"),
+        ("NBSP rels DOCTYPE (0 leading ws)", "\u{00A0}"),
+        ("EMSPACE rels DOCTYPE (0 leading ws)", "\u{2003}"),
+    ] {
+        let rels = format!("{prefix}{rels_body}");
+        let plain = make_rels_report(rels.as_bytes().to_vec());
+        assert_eq!(plain.verdict, Verdict::Fail, "{label} plain: {plain:?}");
+        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert_finding(&plain, "XML-DOCTYPE", Some("_rels/.rels"));
+        let malformed = assert_finding(&plain, "XML-MALFORMED", Some("_rels/.rels"));
+        assert!(malformed.message.contains("text before the document element"), "{label} plain: {}", malformed.message);
+        assert!(!has(&plain, "XML-INVALID-CHAR"), "{label} plain must not emit XML-INVALID-CHAR: {plain:?}");
+        assert!(
+            !plain.coverage_notes.iter().any(|n| n.contains("declarations could not be read") || n.contains("were not fully examined")),
+            "{label} plain must not emit read/join loss notes: {:?}",
+            plain.coverage_notes
+        );
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(&rels, bom_count) {
+                let rep = make_rels_report(bytes);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_bomless_utf16_stray_byte_controls_remain_utf8() {
+    // Stray-byte controls must stay on UTF-8 across 0/1/2 UTF-8 BOMs without losing XML-INVALID-CHAR.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let body = coreprop_bare_body("2026-12-02T15:04:05Z");
+    let stray_core = format!(" \0{body}").into_bytes();
+
+    let controls: &[(&str, &[u8], bool)] = &[
+        ("stray NUL after SP before <r/>", b" \0<r/>", true),
+        ("NUL before SP before <r/>", b"\0 <r/>", true),
+        ("stray NUL after SP before core body", &stray_core, true),
+        ("NUL prefix BE-like 00 00 00 <", &[0x00, 0x00, 0x00, b'<'], true),
+        ("NUL prefix LE-like 00 00 < 00", &[0x00, 0x00, b'<', 0x00], true),
+        ("double NUL", &[0x00, 0x00], true),
+        ("odd-length LF+NUL+a", &[b'\n', 0x00, b'a'], true),
+        ("odd-length NUL+LF+a", &[0x00, b'\n', b'a'], true),
+        ("empty", b"", false),
+        ("stray NUL + text + trailing <NUL", b" \0ab<\0", true),
+        ("NUL + SP + text + trailing NUL<", b"\0 ab\0<", true),
+        ("stray NUL + UTF-8 tag + interior <NUL", b" \0<r>foo<\0/r>", true),
+        ("UTF-8 tag + even NUL<", b"<r>a\0</r>b", true),
+        ("UTF-8 tag + interior <NULaNUL", b"<r>x<\0a\0</r>", true),
+        ("UTF-8 text + tag + interior <NUL!NUL", b"fo<r>x<\0!\0>", true),
+        ("CRLF + stray NUL + <r/>", b"\r\n\0<r/>", true),
+        ("CRLF + < + stray NUL + r/>", b"\r\n<\0r/>", true),
+        ("a + stray NUL + <r/>", b"a\0<r/>", true),
+        ("NUL + a + <r/>", b"\0a<r/>", true),
+    ];
+
+    for &(label, payload, expect_invalid_char) in controls {
+        let bom0 = coreprop_validate_raw_core(payload.to_vec());
+        let bom1 = coreprop_validate_raw_core([UTF8_BOM, payload].concat());
+        let bom2 = coreprop_validate_raw_core([UTF8_BOM, UTF8_BOM, payload].concat());
+        assert_eq!(bom0.verdict, Verdict::Fail, "{label} bom=0: {bom0:?}");
+        assert!(!bom0.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} bom=0: {bom0:?}");
+        assert_eq!(has(&bom0, "XML-INVALID-CHAR"), expect_invalid_char, "{label} bom=0 invalid-char: {bom0:?}");
+        for (bom_label, rep) in [("bom=1", &bom1), ("bom=2", &bom2)] {
+            assert_reports_grade_identically(&format!("{label} ({bom_label})"), rep, &bom0);
+            assert_eq!(rep.checks_run, bom0.checks_run, "{label} ({bom_label}) checks_run mismatch");
+        }
+    }
+}
+
+#[test]
 fn coreprop_invalid_utf8_malformed_index_matches_across_bom_multiplicity() {
     const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
     let payload = [b"\r\n<!DOCTYPE cp:coreProperties>".as_slice(), &[0xFF]].concat();
@@ -4014,5 +4193,200 @@ fn coreprop_invalid_utf8_malformed_index_matches_across_bom_multiplicity() {
     for (label, rep) in [("utf8 bom=1", &bom1), ("utf8 bom=2", &bom2)] {
         assert_reports_grade_identically(label, rep, &bom0);
         assert_eq!(rep.checks_run, bom0.checks_run, "{label} checks_run mismatch");
+    }
+}
+
+#[test]
+fn coreprop_full_nine_variant_matrix_sweep_agrees_except_named_whitespace_exception() {
+    // Full 9-variant matrix (UTF-8 / UTF-16LE / UTF-16BE x 0/1/2 BOMs) over the review's sweep
+    // shapes: prologs, leading whitespace, DOCTYPE forms, pre-markup non-whitespace, CRLF
+    // capture boundaries, AlternateContent, namespace budget transitions, `_rels/.rels` entity
+    // expansion, and the single named residual exception (whitespace-only parts with no markup).
+    let body_bad = coreprop_bare_body("garbage");
+    let body_ok = coreprop_bare_body("2026-12-02T15:04:05Z");
+    let make_rels_report = |raw_rels: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("garbage"));
+        d.set("_rels/.rels", raw_rels);
+        validate(&d)
+    };
+
+    let mut core_shapes: Vec<(String, String)> = Vec::new();
+
+    // 1. Leading whitespace x prolog forms (valid, lookalike PIs, comments, real/misplaced XMLDecl, non-XML ws).
+    let prologs = [
+        ("none", ""),
+        ("xml-decl-plain", r#"<?xml version="1.0"?>"#),
+        ("xml-decl-utf16", r#"<?xml version="1.0" encoding="UTF-16"?>"#),
+        ("xml-decl-unsupported", r#"<?xml version="1.0" encoding="windows-1252"?>"#),
+        ("pi-xml-model", "<?xml-model href='a.rng' encoding='windows-1252'?>"),
+        ("pi-xml-stylesheet", r#"<?xml-stylesheet type="text/xsl" href="a.xsl"?>"#),
+        ("pi-xmlfoo", r#"<?xmlfoo encoding="windows-1252"?>"#),
+        ("pi-upper-XML", r#"<?XML version="1.0" encoding="windows-1252"?>"#),
+        ("comment-decl-lookalike", r#"<!-- <?xml version="1.0" encoding="windows-1252"?> -->"#),
+        ("non-xml-ws-ff-decl", "<?xml\u{000C}version=\"1.0\" encoding=\"windows-1252\"?>"),
+        ("non-xml-ws-nbsp-decl", "<?xml\u{00A0}version=\"1.0\" encoding=\"windows-1252\"?>"),
+        ("myencoding-decl", r#"<?xml version="1.0" myencoding="windows-1252"?>"#),
+        ("quoted-encoding-decl", r#"<?xml version="1.0" version="encoding='windows-1252'"?>"#),
+        ("pre-markup-nbsp", "\u{00A0}"),
+        ("pre-markup-emspace", "\u{2003}"),
+        ("pre-markup-ascii", "junk"),
+    ];
+    for (ws_label, ws) in [("empty", ""), ("sp", " "), ("lf", "\n"), ("crlf", "\r\n"), ("mixed", "\r\n\t ")] {
+        for (p_label, prolog) in prologs {
+            core_shapes.push((format!("prolog {ws_label}+{p_label}"), format!("{ws}{prolog}{body_bad}")));
+        }
+    }
+
+    // 2. DOCTYPE forms x leading whitespace (including pre-markup non-whitespace).
+    let doctypes = [
+        ("bare", "<!DOCTYPE cp:coreProperties>"),
+        ("empty-subset", "<!DOCTYPE cp:coreProperties []>"),
+        ("comment-subset", "<!DOCTYPE cp:coreProperties [<!-- c -->]>"),
+        ("entity", r#"<!DOCTYPE cp:coreProperties [<!ENTITY e "v">]>"#),
+        ("nested-entity", r#"<!DOCTYPE cp:coreProperties [<!ENTITY a "x"><!ENTITY b "&a;">]>"#),
+        ("attlist", r#"<!DOCTYPE cp:coreProperties [<!ATTLIST cp:coreProperties a CDATA "v">]>"#),
+        ("ext-system", r#"<!DOCTYPE cp:coreProperties SYSTEM "x.dtd">"#),
+        ("ext-public", r#"<!DOCTYPE cp:coreProperties PUBLIC "-//X//Y//EN" "x.dtd">"#),
+        ("mixed-case", "<!DocType cp:coreProperties>"),
+        ("junk-after-subset", r#"<!DOCTYPE cp:coreProperties [<!ENTITY e "v">] junk>"#),
+        ("missing-closure", r#"<!DOCTYPE cp:coreProperties [<!ENTITY e "v">"#),
+    ];
+    for (ws_label, ws) in [
+        ("empty", ""),
+        ("crlf", "\r\n"),
+        ("crlf+nbsp", "\r\n\u{00A0}"),
+        ("crlf+emspace", "\r\n\u{2003}"),
+        ("nbsp", "\u{00A0}"),
+        ("emspace", "\u{2003}"),
+    ] {
+        for (d_label, dt) in doctypes {
+            core_shapes.push((format!("doctype {ws_label}+{d_label}"), format!("{ws}{dt}{body_ok}")));
+        }
+    }
+
+    // 3. CRLF normalization + 4-byte UTF-8 char at 255 / 256 / 257 capture boundary.
+    for (label, pad_len) in [("crlf-255", 250usize), ("crlf-256", 251usize), ("crlf-257", 252usize)] {
+        let val = format!("\r\n{}\u{1F600}", "a".repeat(pad_len));
+        core_shapes.push((label.to_string(), coreprop_bare_body(&val)));
+    }
+
+    // 4. AlternateContent abstention, foreign root, and core namespace-budget transition.
+    core_shapes.push((
+        "alternate-content".to_string(),
+        concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+            r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></mc:Choice></mc:AlternateContent>"#,
+            r#"</cp:coreProperties>"#,
+        )
+        .to_string(),
+    ));
+    core_shapes.push(("foreign-root".to_string(), "<other/>".to_string()));
+    for (label, uri_len) in [("core-ns-within", 695usize), ("core-ns-over", 696usize)] {
+        let uri_tail = "a".repeat(uri_len - "urn:".len());
+        let attrs = r#"<p x:a=""/>"#.repeat(31);
+        core_shapes.push((
+            label.to_string(),
+            format!(
+                concat!(
+                    " \n\r",
+                    r#"<?xml-stylesheet type="text/xsl" href="a.xsl"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:x="urn:{uri_tail}" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                    r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{attrs}"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></cp:coreProperties>"#,
+                ),
+                uri_tail = uri_tail,
+                attrs = attrs,
+            ),
+        ));
+    }
+
+    for (label, xml) in &core_shapes {
+        let baseline = coreprop_validate_raw_core(xml.as_bytes().to_vec());
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(xml, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                let tag = format!("core matrix {label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &baseline);
+                assert_eq!(rep.checks_run, baseline.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+
+    // 5. Package relationships (`_rels/.rels`) matrix shapes.
+    let core_rel = format!(r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#);
+    let main_rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#;
+    let rels_shapes: Vec<(String, String)> = vec![
+        (
+            "rels-nested-entity".to_string(),
+            format!(
+                r#"<?xml-model href='a.rng' encoding='windows-1252'?><!DOCTYPE Relationships [<!ENTITY inner '{core_rel}'><!ENTITY outer '&inner;'>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{main_rel}&outer;</Relationships>"#
+            ),
+        ),
+        (
+            "rels-unsupported-decl".to_string(),
+            format!(
+                r#"<?xml version="1.0" encoding="windows-1252"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{main_rel}{core_rel}</Relationships>"#
+            ),
+        ),
+        (
+            "rels-crlf-nbsp-doctype".to_string(),
+            format!(
+                "\r\n\u{00A0}<!DOCTYPE Relationships><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{main_rel}{core_rel}</Relationships>"
+            ),
+        ),
+        (
+            "rels-crlf-emspace-doctype".to_string(),
+            format!(
+                "\r\n\u{2003}<!DOCTYPE Relationships><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{main_rel}{core_rel}</Relationships>"
+            ),
+        ),
+        (
+            "rels-nbsp-doctype-no-ws".to_string(),
+            format!(
+                "\u{00A0}<!DOCTYPE Relationships><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{main_rel}{core_rel}</Relationships>"
+            ),
+        ),
+        (
+            "rels-emspace-doctype-no-ws".to_string(),
+            format!(
+                "\u{2003}<!DOCTYPE Relationships><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{main_rel}{core_rel}</Relationships>"
+            ),
+        ),
+    ];
+    for (label, rels) in &rels_shapes {
+        let baseline = make_rels_report(rels.as_bytes().to_vec());
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(rels, bom_count) {
+                let rep = make_rels_report(bytes);
+                let tag = format!("rels matrix {label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &baseline);
+                assert_eq!(rep.checks_run, baseline.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+
+    // 6. Named residual exception (the ONLY divergence in the 9-variant matrix): whitespace-only
+    //    parts with no markup diverge in malformed diagnostics at bom=0 UTF-16LE/BE while keeping
+    //    Verdict::Fail and COREPROP-TIMESTAMP withheld across all 9 variants.
+    for ws in ["\n", "\r", "\t", " ", "\r\n\t "] {
+        let baseline = coreprop_validate_raw_core(ws.as_bytes().to_vec());
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(ws, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                assert_eq!(rep.verdict, Verdict::Fail);
+                assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
+                if bom_count == 0 && enc != "utf8" {
+                    assert!(has(&rep, "XML-INVALID-CHAR"), "named exception ({enc}, bom=0): {rep:?}");
+                    assert!(has(&rep, "XML-MALFORMED"), "named exception ({enc}, bom=0): {rep:?}");
+                } else {
+                    assert_reports_grade_identically(&format!("ws matrix ({enc}, bom={bom_count})"), &rep, &baseline);
+                    assert_eq!(rep.checks_run, baseline.checks_run);
+                }
+            }
+        }
     }
 }

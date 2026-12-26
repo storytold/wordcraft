@@ -1017,23 +1017,79 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
     Ok((encoding, rest))
 }
 
-/// Detect BOM-less UTF-16BE or UTF-16LE when the byte stream begins with zero or more XML 1.0
-/// whitespace code units (` `, `\t`, `\r`, `\n`) followed by `<`.
+/// Detect BOM-less UTF-16BE or UTF-16LE when the byte stream carries aligned UTF-16 markup (`<`).
 ///
-/// Whitespace-only BOM-less byte pairs without `<` (such as `0A 00`) remain on the UTF-8 fallback
-/// so encoding inference never erases `XML-INVALID-CHAR` on UTF-8 stray-NUL payloads.
+/// Recognizes:
+/// 1. A non-NUL UTF-16-aligned leading unit (`[0x00, lo]` for BE, `[lo, 0x00]` for LE with
+///    `lo != 0x00`) whose leading XML 1.0 whitespace units (` `, `\t`, `\r`, `\n`) are followed
+///    immediately by an aligned `<`, or — after malformed pre-markup units — by an aligned `<`
+///    (either with all preceding units non-NUL single-byte units in that endianness, or as the
+///    start of an aligned 3-unit markup opening).
+/// 2. Malformed pre-markup units without a leading zero byte (such as leading U+2003 or a
+///    surrogate pair before `<!DOCTYPE ...>`) or a leading U+0000 unit, when no UTF-8 markup
+///    opening precedes an aligned 3-unit UTF-16 markup opening (`<` + aligned markup-start unit
+///    + aligned XML character unit).
+///
+/// Whitespace-only payloads without markup (e.g. `0A 00`), stray-NUL UTF-8 payloads, NUL-prefixed
+/// bare `<` payloads, double-NUL, odd-length non-markup payloads, and empty inputs return `None`
+/// so the UTF-8 fallback preserves any `XML-INVALID-CHAR` findings.
 fn bomless_utf16_encoding(bytes: &[u8]) -> Option<WireEncoding> {
     let is_xml_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let is_ascii_markup_start = |b: u8| matches!(b, b'!' | b'?' | b'/' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b':');
+    let is_markup_start = |b: u8| is_ascii_markup_start(b) || matches!(b, 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0xFF);
+    let is_xml_low_char = |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0xFF);
     let (units, _) = bytes.as_chunks::<2>();
-    match bytes {
-        [0x00, _, ..] => {
-            units.iter().find(|&&[hi, lo]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [0x00, b'<']).then_some(WireEncoding::Utf16Be)
-        }
-        [_, 0x00, ..] => {
-            units.iter().find(|&&[lo, hi]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [b'<', 0x00]).then_some(WireEncoding::Utf16Le)
-        }
-        _ => None,
+    if units.is_empty() {
+        return None;
     }
+
+    let low_byte_unit = |unit: [u8; 2], le: bool| -> Option<u8> {
+        let [lo, hi] = if le { unit } else { [unit[1], unit[0]] };
+        (hi == 0x00).then_some(lo)
+    };
+    let is_aligned_markup_triple = |triple: &[[u8; 2]], le: bool| -> bool {
+        low_byte_unit(triple[0], le) == Some(b'<')
+            && low_byte_unit(triple[1], le).is_some_and(is_markup_start)
+            && low_byte_unit(triple[2], le).is_some_and(is_xml_low_char)
+    };
+
+    // Primary path: unit 0 establishes a non-NUL UTF-16 alignment (`[0x00, lo]` or `[lo, 0x00]`).
+    if let Some((wire, le)) = match units[0] {
+        [0x00, lo] if lo != 0x00 => Some((WireEncoding::Utf16Be, false)),
+        [lo, 0x00] if lo != 0x00 => Some((WireEncoding::Utf16Le, true)),
+        _ => None,
+    } {
+        let first_non_ws = units.iter().position(|&unit| !low_byte_unit(unit, le).is_some_and(is_xml_ws))?;
+        let tail = &units[first_non_ws..];
+        let mut all_nonzero_low = true;
+        for (i, &unit) in tail.iter().enumerate() {
+            if low_byte_unit(unit, le) == Some(b'<')
+                && (all_nonzero_low || tail.get(i..i + 3).is_some_and(|triple| is_aligned_markup_triple(triple, le)))
+            {
+                return Some(wire);
+            }
+            all_nonzero_low &= matches!(low_byte_unit(unit, le), Some(b) if b != 0x00);
+        }
+        return None;
+    }
+
+    // Secondary path: unit 0 has no zero byte (e.g. leading U+2003 or a surrogate pair before
+    // `<!DOCTYPE`) or is a literal U+0000 unit before aligned 3-unit UTF-16 markup. Stop if a
+    // UTF-8 markup opening (`<` + ASCII markup-start byte) appears first.
+    for triple in units.windows(3) {
+        if is_aligned_markup_triple(triple, false) {
+            return Some(WireEncoding::Utf16Be);
+        }
+        if is_aligned_markup_triple(triple, true) {
+            return Some(WireEncoding::Utf16Le);
+        }
+        let [a, b] = triple[0];
+        let c = triple[1][0];
+        if (a == b'<' && is_ascii_markup_start(b)) || (b == b'<' && is_ascii_markup_start(c)) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Recover the strictly decodable prefix of a part with malformed UTF-8 or UTF-16.
@@ -7755,6 +7811,57 @@ mod tests {
         ] {
             assert_eq!(decode_strict(raw), Ok(expected.to_string()), "control={raw:?}");
         }
+    }
+
+    #[test]
+    fn decode_strict_recognizes_bomless_utf16_after_pre_markup_units() {
+        let to_utf16 = |s: &str, le: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
+        // Minor 2: malformed pre-markup text (non-XML whitespace such as U+00A0 or U+2003,
+        // ASCII text, or a surrogate pair, with or without leading XML whitespace) followed by
+        // aligned UTF-16 markup decodes as UTF-16LE/BE while preserving U+00A0 as non-XML
+        // whitespace.
+        for sample in [
+            "\r\n\u{00A0}<!DOCTYPE cp:coreProperties><r/>",
+            "\r\n\u{2003}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{00A0}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{2003}<!DOCTYPE cp:coreProperties><r/>",
+            "x<!DOCTYPE cp:coreProperties><r/>",
+            "\r\n\u{1F600}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{1F600}<!DOCTYPE cp:coreProperties><r/>",
+            "\r\n\u{00A0}<r/>",
+            "\r\n\u{00A0}<",
+        ] {
+            for le in [true, false] {
+                let raw = to_utf16(sample, le);
+                assert_eq!(decode_strict(&raw), Ok(sample.to_string()), "sample={sample:?}, le={le}");
+                assert_eq!(decoded_prefix(&raw).as_deref(), Some(sample), "sample={sample:?}, le={le}");
+            }
+        }
+        // Stray-byte and interior-NUL UTF-8 controls stay UTF-8.
+        for raw in
+            [&b" \0ab<\0"[..], b"\0 ab\0<", b" \0<r>foo<\0/r>", b"<r>a\0</r>b", b"<r>x<\0a\0</r>", b"fo<r>x<\0!\0>", b"\r\n\0<r/>", b"\r\n<\0r/>"]
+        {
+            let expected = std::str::from_utf8(raw).expect("valid utf8 control");
+            assert_eq!(decode_strict(raw), Ok(expected.to_string()), "control={raw:?}");
+        }
+        // U+00A0 alone (no `<` following) is not XML whitespace and fails UTF-8 decode rather than
+        // claiming UTF-16. Truncation or an unpaired surrogate after `<` behind `\r\n\u{00A0}` still
+        // decodes as UTF-16.
+        for raw in [&[0xA0u8, 0x00][..], &[0x00, 0xA0]] {
+            assert!(matches!(decode_strict(raw), Err(DecodeError::Malformed(msg)) if msg.contains("invalid UTF-8")), "raw={raw:?}");
+        }
+        for le in [true, false] {
+            let mut trunc = to_utf16("\r\n\u{00A0}<", le);
+            trunc.push(0x00);
+            assert!(matches!(decode_strict(&trunc), Err(DecodeError::Malformed(msg)) if msg.contains("truncated unit")), "trunc le={le}");
+            let mut surr = to_utf16("\r\n\u{00A0}<", le);
+            surr.extend_from_slice(&if le { 0xD800u16.to_le_bytes() } else { 0xD800u16.to_be_bytes() });
+            assert!(matches!(decode_strict(&surr), Err(DecodeError::Malformed(msg)) if msg.contains("unpaired surrogate")), "surr le={le}");
+        }
+        // Without a complete aligned `<` unit (truncated first `<` or lone surrogate before `<`),
+        // BOM-less bytes stay on the finding-preserving UTF-8 fallback.
+        assert_eq!(decode_strict(&[0x0D, 0x00, 0x0A, 0x00, 0x09, 0x00, 0x20, 0x00, 0x3C]), Ok("\r\0\n\0\t\0 \0<".to_string()));
+        assert_eq!(decode_strict(&[0x00, 0x0D, 0x00, 0x0A, 0x00, 0x09, 0x00, 0x20, 0x00]), Ok("\0\r\0\n\0\t\0 \0".to_string()));
     }
 
     #[test]
