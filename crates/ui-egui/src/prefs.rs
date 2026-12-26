@@ -282,7 +282,7 @@ impl Settings for Prefs {
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
             ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },
-            ["editing", "autocorrect", "removed" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
+            ["editing", "autocorrect", "removed" | "immediate" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
             | ["fontPicker", "favorites"]
             | ["ribbon", "qat"]
             | ["captionLabels" | "inkPens" | "dictionary"] => MergeRule::Entries { key: whole_entry },

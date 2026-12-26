@@ -349,6 +349,8 @@ pub struct AutoCorrectForm {
     /// Replace / With boxes.
     pub from: String,
     pub to: String,
+    /// Also expand the entry before typing a delimiter.
+    pub immediate: bool,
     /// Exceptions shown, and the exception being typed.
     pub show_exceptions: bool,
     pub exception: String,
@@ -399,6 +401,7 @@ fn list_change(app: &mut WordApp, f: &mut AutoCorrectForm, params: Value) -> boo
         Ok(_) => {
             let now = app.session.prefs.autocorrect.clone();
             f.options.entries = now.entries;
+            f.options.immediate = now.immediate;
             f.options.removed = now.removed;
             f.options.exceptions = now.exceptions;
             f.options.exceptions_removed = now.exceptions_removed;
@@ -427,6 +430,7 @@ fn settle_lists(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle
                 if list_change(app, &mut form, params) {
                     form.from.clear();
                     form.to.clear();
+                    form.immediate = false;
                 }
             }
             ListEdit::Exception(params) => {
@@ -508,12 +512,17 @@ impl AutoCorrectForm {
         Checkbox::new(Bind::bound(&mut self.options.replace_text)).label(Label::from(tl!("Replace text as you type").to_string())).show(ui);
         Row::new().show(ui, |ui, _| {
             Field::new(Label::from(tl!("Replace:").to_string())).show(ui, |ui, _| {
+                let previous = self.from.clone();
                 TextField::new(Label::from(tl!("Replace:").to_string()), Bind::bound(&mut self.from)).show(ui);
+                if self.from != previous {
+                    self.immediate = self.options.immediate.contains(&self.from);
+                }
             });
             Field::new(Label::from(tl!("With:").to_string())).show(ui, |ui, _| {
                 TextField::new(Label::from(tl!("With:").to_string()), Bind::bound(&mut self.to)).show(ui);
             });
         });
+        Checkbox::new(Bind::bound(&mut self.immediate)).label(Label::from(tl!("Replace immediately").to_string())).show(ui);
         // The list, filtered to what's typed in Replace (as Word scrolls to it).
         let list = self.options.list();
         let typed = self.from.trim().to_lowercase();
@@ -528,14 +537,15 @@ impl AutoCorrectForm {
         {
             self.from = a.clone();
             self.to = b.clone();
+            self.immediate = self.options.immediate.contains(a);
         }
         let exists = list.iter().any(|(a, _, _)| *a == self.from);
-        let same = list.iter().any(|(a, b, _)| *a == self.from && *b == self.to);
+        let same = self.immediate == self.options.immediate.contains(&self.from) && list.iter().any(|(a, b, _)| *a == self.from && *b == self.to);
         let can_add = !self.from.trim().is_empty() && !same;
         Row::new().show(ui, |ui, _| {
             let name = if exists { tl!("Replace") } else { tl!("Add") };
             if clicked(&Button::new(Label::from(name.to_string())).enabled(can_add).show(ui)) {
-                let edit = ListEdit::Entry(json!({"add": {"from": self.from, "to": self.to}}));
+                let edit = ListEdit::Entry(json!({"add": {"from": self.from, "to": self.to, "immediate": self.immediate}}));
                 self.pending.push(edit);
             }
             if clicked(&Button::new(Label::from(tl!("Delete").to_string())).enabled(exists).show(ui)) {
@@ -738,6 +748,48 @@ mod tests {
             h.step();
         }
         assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello. world");
+    }
+
+    #[test]
+    fn immediate_replacement_can_be_set_by_keyboard_and_survives_reopening() {
+        use egui::accesskit::{Role, Toggled};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut a = app("");
+        a.run("tools.autocorrect", json!({"add":{"from":"..","to":":"}})).unwrap();
+        a.run("tools.autocorrect", json!({})).unwrap();
+        let host = a.dialog_host.get_mut::<FormHost<AutoCorrectForm>>().unwrap();
+        host.form_mut().from = "..".into();
+        host.form_mut().to = ":".into();
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..4 {
+            h.step();
+        }
+        h.get_by_role_and_label(Role::CheckBox, "Replace immediately").focus();
+        h.step();
+        h.key_press(egui::Key::Space);
+        for _ in 0..3 {
+            h.step();
+        }
+        let checkbox = h.get_by_role_and_label(Role::CheckBox, "Replace immediately");
+        assert_eq!(checkbox.accesskit_node().toggled(), Some(Toggled::True));
+        h.get_by_role_and_label(Role::Dialog, "AutoCorrect").get_by_role_and_label(Role::Button, "Replace").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        let mut reopened = app("");
+        let saved = serde_json::to_string(&h.state().prefs()).unwrap();
+        reopened.apply_prefs(serde_json::from_str(&saved).unwrap());
+        for _ in 0..2 {
+            reopened.session.run("text.insert", &json!({"text":"."})).unwrap();
+        }
+        assert_eq!(reopened.session.doc.plain_text(wordcraft_doc::StoryRef::Body), ":");
     }
 
     /// #3036: the Replace list says so when the filter matches nothing instead of going blank.

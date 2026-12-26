@@ -137,8 +137,10 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     };
     // An input method can deliver the word and its finishing space or punctuation in one commit.
     // Treat that boundary like the corresponding key without changing scripted bulk insertions.
-    let trigger = text.chars().next_back().is_some_and(autocorrect_delimiter) && (s.is_ime_command() || text.chars().count() == 1);
-    if raw || !trigger {
+    let key = !raw && (s.is_ime_command() || text.chars().count() == 1);
+    let trigger = key && text.chars().next_back().is_some_and(autocorrect_delimiter);
+    let immediate = (key && effect.content_changed).then(|| immediate_entry(s)).flatten();
+    if !trigger && immediate.is_none() {
         s.set_ime_edit_outcome(outcome);
         return sel_result(s);
     }
@@ -147,7 +149,10 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let typed = s.doc.para_at(&f).cloned().map(|p| (p, s.sel.clone()));
     // A list label ("a. ") becomes a list before AutoCorrect could capitalise it.
     let listed = text == " " && s.prefs.autocorrect.enabled && list_autoformat(s)?;
-    if !listed {
+    if let Some((start, replacement)) = immediate {
+        s.sel.anchor = Pos { off: start, ..f.clone() };
+        type_text_effect(s, &replacement)?;
+    } else if !listed {
         autocorrect_finished_word(s, text).inspect_err(|_| s.autocap = None)?;
     }
     let dashed = text == " "
@@ -185,6 +190,29 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
     s.set_ime_edit_outcome(outcome);
     sel_result(s)
+}
+
+/// Only expand a complete token at the caret. Never extend the edit into protected
+/// text, field results, controls, a deleted run or part of a grapheme cluster.
+fn immediate_entry(s: &Session) -> Option<(usize, String)> {
+    let ac = &s.prefs.autocorrect;
+    if ac.immediate.is_empty() {
+        return None;
+    }
+    let at = &s.sel.focus;
+    let para = s.doc.para_at(at)?;
+    let (start, to) = ac.immediate_replacement(para.text.get(..at.off)?)?;
+    if para.text.get(at.off..)?.starts_with(char::is_alphanumeric)
+        || !is_cluster_boundary(&para.text, start)
+        || !is_cluster_boundary(&para.text, at.off)
+        || para.run_ranges().any(|(r, c)| r.start < at.off && r.end > start && c.del.is_some())
+        || crate::cmd::protect::editing_restricted(&s.doc)
+        || s.doc.control_at(at).is_some()
+        || s.doc.field_ranges(at.story).iter().any(|r| r.start < *at && *at <= r.end)
+    {
+        return None;
+    }
+    Some((start, to))
 }
 
 fn autocorrect_delimiter(c: char) -> bool {
