@@ -353,6 +353,8 @@ fn iso_time(v: &str) -> Option<String> {
 struct Grid {
     cells: BTreeMap<(u32, u32), String>,
     over: Option<String>,
+    /// The first and the last row with a filled cell: blank rows above the header row are dropped, and don't count.
+    rows: Option<(u32, u32)>,
 }
 
 impl Grid {
@@ -364,7 +366,9 @@ impl Grid {
         if text.is_empty() {
             return;
         }
-        if row as usize > MAX_ROWS {
+        let (first, last) = self.rows.map_or((row, row), |(first, last)| (first.min(row), last.max(row)));
+        self.rows = Some((first, last));
+        if (last - first) as usize > MAX_ROWS {
             self.over = Some(format!("the sheet can't have more than {MAX_ROWS} rows under its header row"));
         } else if col as usize >= MAX_COLS {
             self.over = Some(format!("the sheet can't have more than {MAX_COLS} columns"));
@@ -436,6 +440,10 @@ mod tests {
         assert_eq!(rows(&[(0, 0, "Name"), (100_000, 0, "Last"), (100_001, 0, "")]).unwrap(), [["Name"], ["Last"]]);
         assert_eq!(rows(&[(0, 999, "Last")]).unwrap()[0].len(), 1000);
         assert!(rows(&[(0, 0, "Name"), (100_001, 0, "Lost")]).unwrap_err().contains("100000 rows"));
+        // The rows are counted from the first filled one: blank rows above the header are dropped.
+        assert_eq!(rows(&[(1, 0, "Name"), (100_001, 0, "Last")]).unwrap(), [["Name"], ["Last"]]);
+        assert!(rows(&[(1, 0, "Name"), (100_002, 0, "Lost")]).unwrap_err().contains("100000 rows"));
+        assert!(rows(&[(100_001, 0, "Last"), (1, 0, "Name"), (100_002, 0, "Lost")]).unwrap_err().contains("100000 rows"));
         assert!(rows(&[(0, 0, "Name"), (0, 1000, "Lost")]).unwrap_err().contains("1000 columns"));
         // One value in each row, but as many cells as its column says: a header and 4,000 rows of 1,000 fit.
         let sparse = |records: u32| rows(&(0..=records).map(|row| (row, 999, "v")).collect::<Vec<_>>());

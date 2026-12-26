@@ -161,7 +161,11 @@ pub(super) fn cell(x: &Value) -> String {
 /// `fields`, the columns are the objects' keys.
 fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<String>>), CmdError> {
     let headers: Vec<String> = match fields {
-        Some(f) => f.iter().map(|h| cell(h).trim().to_string()).collect(),
+        Some(f) => {
+            // Before the names are copied: an over-wide list is refused for its length alone.
+            check_shape(0, f.len())?;
+            f.iter().map(|h| cell(h).trim().to_string()).collect()
+        }
         None => {
             if arr.iter().any(Value::is_array) {
                 return Err(CmdError::Params("`fields` is required when `rows` are arrays".into()));
@@ -178,7 +182,8 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
             headers
         }
     };
-    check_shape(arr.len(), headers.len())?;
+    // Only the arrays and objects become records; other entries are ignored and cost nothing.
+    check_shape(arr.iter().filter(|r| r.is_array() || r.is_object()).count(), headers.len())?;
     let rows = arr
         .iter()
         .filter_map(|r| match r {

@@ -221,6 +221,11 @@ fn a_sparse_recipient_list_is_refused_before_it_is_padded() {
     let sheet: Vec<Vec<String>> = std::iter::once(fields.clone()).chain((0..records).map(|_| vec!["x".to_string()])).collect();
     let e = super::recipients::header_split(sheet, true).unwrap_err();
     assert!(e.to_string().contains(&format!("{MAX_CELLS} cells")), "{e}");
+    // Entries that are neither arrays nor objects are ignored, and aren't recipients to count.
+    let mut rows = vec![json!("x"); 100_001];
+    rows.push(json!(["Ann"]));
+    let r = s.run("mailings.recipients", &json!({"fields": ["Name"], "rows": rows})).unwrap();
+    assert_eq!(r["records"], json!(1));
     let wide: Vec<String> = (0..=MAX_FIELDS).map(|i| format!("F{i}")).collect();
     let e = s.run("mailings.recipients", &json!({"fields": wide, "rows": [["x"]]})).unwrap_err();
     assert!(e.to_string().contains("1000 fields"), "{e}");
