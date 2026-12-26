@@ -160,6 +160,67 @@ fn objects_in(items: &[Placed], index: usize) -> impl Iterator<Item = ObjectHit>
     })
 }
 
+/// Orders `cands` (objects of the item lists `lists`, listed topmost first as [`objects_in`] gives
+/// them) topmost first as the page draws them. The hit areas don't follow the drawing: every
+/// object's area goes with the objects in front of the text, while an object behind the text is
+/// drawn under the text and one in line with it with its line. So a shape in front of the text
+/// drawn over a picture in line with it was listed under the picture, and of two objects behind
+/// the text the one drawn on top could be listed under the other (#11051). Objects in front of
+/// the text and in line with it come first, then those behind it; floating ones by where their
+/// drawing is among the items. Earlier lists stay first, as before.
+fn by_drawing(cands: &mut [ObjectHit], lists: &[&[Placed]]) {
+    // Each object's list and the place of its drawing in it (of its area when it has none).
+    let (mut drawn, mut listed): (HashMap<Pos, (usize, usize)>, HashMap<Pos, (usize, usize)>) = Default::default();
+    // Each object's wrap and the text box (or group) holding it. What a box holds is drawn with
+    // the box, in its layer, whatever its own wrap.
+    let mut hosts: HashMap<Pos, (Wrap, Option<&Pos>)> = HashMap::new();
+    for (l, items) in lists.iter().enumerate() {
+        for (i, it) in items.iter().enumerate() {
+            wordcraft_doc::work::steps(1);
+            if let Placed::Object { story, path, off, wrap, host, .. } = it {
+                hosts.insert(Pos { story: *story, path: path.clone(), off: *off }, (*wrap, host.as_ref()));
+            }
+            let (map, pos) = match it {
+                Placed::Image { story, path, off, .. } | Placed::Graphic { story, path, off, .. } => {
+                    (&mut drawn, Pos { story: *story, path: path.clone(), off: *off })
+                }
+                Placed::Shape { object: Some(pos), .. } => (&mut drawn, pos.clone()),
+                Placed::Object { story, path, off, .. } => (&mut listed, Pos { story: *story, path: path.clone(), off: *off }),
+                _ => continue,
+            };
+            map.insert(pos, (l, i));
+        }
+    }
+    // Lower is nearer the top: the list, the layer (in front, in line, behind), then the drawing
+    // backwards. An object in line with the text, or without a drawing, goes by its area's place.
+    // An object in a text box is drawn in the layer of the outermost box holding it (the one
+    // placement put it in, of a linked chain's too).
+    let host_wrap = |o: &ObjectHit| {
+        let (mut host, mut wrap) = (hosts.get(&o.pos()).and_then(|h| h.1), None);
+        for _ in 0..hosts.len() {
+            let Some((w, outer)) = host.and_then(|h| hosts.get(h)) else { break };
+            (host, wrap) = (*outer, Some(*w));
+        }
+        wrap
+    };
+    let key = |o: &ObjectHit| {
+        let pos = o.pos();
+        let area = listed.get(&pos).copied().unwrap_or_default();
+        let at = drawn.get(&pos).copied().filter(|d| o.floating() && d.0 == area.0).unwrap_or(area);
+        // An object in a text box, in line with its text too, takes its box's layer.
+        let wrap = host_wrap(o).unwrap_or(o.wrap);
+        let layer = if o.behind() || wrap == Wrap::BehindText {
+            2
+        } else if wrap != Wrap::Inline {
+            0
+        } else {
+            1
+        };
+        (area.0, layer, usize::MAX - at.1)
+    };
+    cands.sort_by_cached_key(key);
+}
+
 /// A text box inside a group, on the page: the group's place (`story`, `path`, `off`), the box's
 /// upright page frame and the story it shows.
 struct GroupBox<'a> {
@@ -546,10 +607,15 @@ impl DocLayout {
             let pt = o.unspin(x, y);
             o.rect.expand(edge).contains(pt) && (o.text_box.is_none() || !o.rect.expand(-edge).contains(pt) || o.rect.w.min(o.rect.h) <= edge * 3.0)
         };
-        let cands: Vec<ObjectHit> = match story {
+        let mut cands: Vec<ObjectHit> = match story {
             StoryRef::Body => objects(p, page).collect(),
             StoryRef::Part(_) => all_objects(p, page).filter(|o| o.story == story).collect(),
         };
+        // Topmost as drawn, not as the hit areas are listed (#11051).
+        match story {
+            StoryRef::Body => by_drawing(&mut cands, &[&p.items]),
+            StoryRef::Part(_) => by_drawing(&mut cands, &[&p.header, &p.footer]),
+        }
         let text_here = match story {
             StoryRef::Body => text_at(p, page, x, y).is_some(),
             StoryRef::Part(id) => hf_text_at(p, id, x, y),
@@ -1233,6 +1299,7 @@ mod object_index_tests {
             wrap: Wrap::InFrontOfText,
             origin: Point::new(5.0, 6.0),
             group_boxes: Vec::new(),
+            host: None,
         }
     }
 

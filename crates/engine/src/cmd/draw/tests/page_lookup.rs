@@ -34,6 +34,7 @@ fn placed(story: StoryRef, path: Path, off: usize, x: f32) -> Placed {
         wrap: Wrap::InFrontOfText,
         origin: Default::default(),
         group_boxes: Vec::new(),
+        host: None,
     }
 }
 

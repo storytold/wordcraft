@@ -976,9 +976,17 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 wrap: float.wrap,
                 origin: Point::new(at.col.0, origin_y),
                 group_boxes,
+                host: None,
             });
+            let host = wordcraft_doc::Pos { story, path: Path(path.to_vec()), off: c.start };
             for (id, rect) in boxes {
-                let items = textbox::box_items(ctx, id, rect, depth);
+                let mut items = textbox::box_items(ctx, id, rect, depth);
+                // The objects this box's text holds (those of boxes inside it already know theirs).
+                for it in &mut items {
+                    if let Placed::Object { host: h @ None, .. } = it {
+                        *h = Some(host.clone());
+                    }
+                }
                 let layer = if float.wrap == Wrap::BehindText { &mut behind } else { &mut front };
                 layer.extend(items);
             }
