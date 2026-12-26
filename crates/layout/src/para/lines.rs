@@ -596,6 +596,7 @@ impl<'e> Breaker<'e> {
         let rp = &self.rp;
         let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
+        let top = rp.text_alignment == Some(wordcraft_doc::props::TextAlignment::Top);
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
@@ -645,7 +646,7 @@ impl<'e> Breaker<'e> {
                 // keeps the tallest individual component height so multiple spacing does not sum
                 // independently maximised ascent and descent extents.
                 let (a, d) = st.line_extent();
-                let a = a.max(c.obj_h + st.shift);
+                let a = a.max(c.obj_h + st.shift) + if top { st.top_aligned_growth() } else { 0.0 };
                 let d = d.max(c.obj_d);
                 let h = if c.run_h > 0.0 { c.run_h } else { a + d };
                 (a, d, h)
@@ -667,12 +668,20 @@ impl<'e> Breaker<'e> {
         }
         if ex.asc == 0.0
             && ex.desc == 0.0
-            && let Some(st) = pl.styles.get(self.mark_style as usize)
+            && let Some(mark) = self.mark_extent(pl)
         {
-            // A raised or lowered mark moves its line's box like raised text.
-            (ex.asc, ex.desc) = st.shifted(st.ascent, st.descent);
+            (ex.asc, ex.desc) = mark;
         }
         ex
+    }
+
+    /// The ascent and descent of a line that holds only the paragraph mark: a raised or lowered
+    /// mark moves its line's box like raised text.
+    fn mark_extent(&self, pl: &ParaLayout) -> Option<(f32, f32)> {
+        let st = pl.styles.get(self.mark_style as usize)?;
+        let (asc, desc) = st.shifted(st.ascent, st.descent);
+        let top = self.rp.text_alignment == Some(wordcraft_doc::props::TextAlignment::Top);
+        Some((asc + if top { st.top_aligned_growth() } else { 0.0 }, desc))
     }
 
     /// The line's height, baseline and text extent.
@@ -846,7 +855,7 @@ impl<'e> Breaker<'e> {
     fn empty_last_line(&mut self, pl: &ParaLayout) {
         let rp = &self.rp;
         let grid = self.grid.as_ref();
-        let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| s.shifted(s.ascent, s.descent)).unwrap_or((10.0, 3.0));
+        let (asc, desc) = self.mark_extent(pl).unwrap_or((10.0, 3.0));
         let natural = asc + desc;
         let h = match (rp.line_spacing, grid) {
             (LineSpacing::Multiple(m), Some(g)) => g.snap_height(natural) * m,

@@ -1,8 +1,8 @@
-//! How tall a line without ordinary text is.
+//! How tall a line without ordinary text, or with lowered text, is.
 
 use crate::Placed;
 use crate::para::Line;
-use wordcraft_doc::props::{CharProps, LineSpacing, ParaProps};
+use wordcraft_doc::props::{CharProps, LineSpacing, ParaProps, TextAlignment};
 use wordcraft_doc::{Document, Paragraph};
 
 fn lines(text: &[(&str, &CharProps)], props: ParaProps) -> Vec<Line> {
@@ -11,6 +11,7 @@ fn lines(text: &[(&str, &CharProps)], props: ParaProps) -> Vec<Line> {
     for (t, c) in text {
         let n = p.len();
         p.insert_text(n, t, c).unwrap();
+        p.mark = (*c).clone();
     }
     p.props = ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..props };
     let mut d = Document::new();
@@ -39,5 +40,27 @@ fn a_wrapped_line_of_only_a_tab_or_spaces_is_as_tall_as_they_are() {
         let ((small, text), (big, text2)) = (first(10.0), first(20.0));
         assert!(small < text - 1.0, "10 pt {blank:?}: {small}, 14 pt text: {text}");
         assert!(big > text2 + 1.0, "20 pt {blank:?}: {big}, 14 pt text: {text2}");
+    }
+}
+
+/// Word (docxide-pdf `top-aligned-lowered-run`): lowered text makes a line with
+/// `w:textAlignment="top"` taller by the drop less the font's external leading, and an empty
+/// line with a lowered mark too; any other line keeps its height.
+#[test]
+fn lowered_text_makes_a_top_aligned_line_taller() {
+    // A line of text, an empty paragraph, and the empty last line after a line break.
+    for text in ["Text", "", "Text\n"] {
+        let height = |position: f32, alignment: Option<TextAlignment>| {
+            let c = CharProps { size: Some(12.0), position: Some(position), ..Default::default() };
+            let l = lines(&[(text, &c)], ParaProps { text_alignment: alignment, ..Default::default() });
+            l.last().unwrap().height
+        };
+        let plain = height(0.0, Some(TextAlignment::Top));
+        let grown = height(-3.0, Some(TextAlignment::Top));
+        assert!(grown > plain + 1.0 && grown < plain + 3.01, "{text:?}: {plain} to {grown}");
+        for other in [None, Some(TextAlignment::Baseline)] {
+            assert!((height(-3.0, other) - plain).abs() < 0.01, "{text:?} {other:?}");
+        }
+        assert!((height(3.0, Some(TextAlignment::Top)) - height(3.0, None)).abs() < 0.01, "{text:?}: raised text");
     }
 }
