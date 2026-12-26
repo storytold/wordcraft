@@ -3122,11 +3122,35 @@ fn the_view_key_changes_when_a_drag_takes_an_object_off_the_page() {
 }
 
 #[test]
+fn page_rules_follow_the_document_viewport_not_the_root() {
+    let ctx = egui::Context::default();
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.ctx = Some(ctx.clone());
+    let child = egui::ViewportId::from_hash_of("document window");
+    let frame = |native: f32| {
+        let mut input = egui::RawInput { viewport_id: child, ..Default::default() };
+        input.viewports.entry(child).or_default().native_pixels_per_point = Some(native);
+        let mut observation = None;
+        ctx.run_ui(input, |_| {
+            observation = Some((page_render_options(&app, false).light_rules, view_key(&app, false, None)));
+        })
+        .drop_without_applying_deltas();
+        observation.unwrap()
+    };
+    let normal = frame(1.0);
+    let dense = frame(2.0);
+    assert!(!normal.0 && dense.0, "the document can be on a 2x display even with a windowless root");
+    assert_ne!(normal.1, dense.1, "moving to that display must redraw the page");
+    assert_eq!(normal, frame(1.0), "moving back restores the original weight and key");
+    assert!(!wordcraft_render::RenderOptions::default().light_rules, "exports do not follow the display");
+}
+
+#[test]
 fn only_pages_follow_the_systems_text_settings() {
     use crate::screen_text::ScreenText;
     // Previews and thumbnails are cached without the system's settings in their keys: they are
     // drawn the platform's fixed way. Thumbnails are not baseline-snapped either.
-    let (screen, thumb) = (screen_render_options(), thumbnail_render_options());
+    let (screen, thumb) = (screen_render_options(1.0), thumbnail_render_options(1.0));
     for opts in [&screen, &thumb] {
         assert_eq!((opts.text_darkening, opts.hinting, opts.lcd), (ScreenText::PLATFORM.darkening, ScreenText::PLATFORM.hinting, None));
     }
