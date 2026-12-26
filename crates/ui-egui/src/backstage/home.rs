@@ -275,9 +275,15 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             _ => {}
         }
     }
-    if lead.is_some() {
+    // The row that opened the menu can differ from the keyboard lead. The collection
+    // keeps that row available for the lifetime of the menu.
+    if let Some(path) = table.menu.as_ref().map(|menu| &menu.key).or(lead.as_ref()) {
         let _ = Menu::context(words.recent_menu.clone(), &table.response).show(ui, |ui, _| {
             let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
+            if MenuItem::new(tl!("Copy path").to_string()).show(ui).ran {
+                let result = app.run("ui.recentCopyPath", json!({"path": path.to_string_lossy()}));
+                app.backstage_state.open_error = result.err();
+            }
             let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
             let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
         });

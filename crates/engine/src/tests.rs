@@ -9204,6 +9204,41 @@ fn exporting_a_copy_keeps_the_documents_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exporting_to_another_format_does_not_count_as_a_document_save() {
+    let dir = scratch_dir("export-save-stamps");
+    let original = dir.join("original.docx");
+    let mut doc = wordcraft_doc::Document::from_text("Original");
+    doc.core.modified = "2024-01-02T03:04:05Z".into();
+    doc.core.revision = 7;
+    doc.core.last_modified_by = "Previous editor".into();
+    std::fs::write(&original, wordcraft_docx::write(&doc).unwrap()).unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path":original.to_string_lossy()}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text":" edited"}));
+    run(&mut s, "view.zoom", json!({"value":125}));
+    let before = s.doc.core.clone();
+    let zoom = s.doc.settings.zoom;
+    for extension in ["pdf", "txt"] {
+        let export = dir.join(format!("export.{extension}"));
+        let result = run(&mut s, "file.save", json!({"path":export.to_string_lossy()}));
+        assert_eq!(result["saved"], true);
+        assert!(export.is_file());
+        assert_eq!(s.path.as_deref(), Some(original.as_path()));
+        assert!(s.dirty);
+        assert_eq!(s.doc.core, before, "{extension} changed the document's save metadata");
+        assert_eq!(s.doc.settings.zoom, zoom);
+    }
+    run(&mut s, "file.save", json!({}));
+    let saved = crate::io::open_path(&original).unwrap();
+    assert_eq!(saved.core.revision, before.revision + 1);
+    assert_ne!(saved.core.modified, before.modified);
+    assert_eq!(saved.plain_text(StoryRef::Body), "Original edited");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A copy with no path would open the Save As picker on an untitled document (whose answer is an
 /// ordinary save that adopts the file) or fall back to the open file's path and overwrite it while
 /// leaving the document dirty: refused in both cases (#6131 review).
@@ -9907,6 +9942,43 @@ fn props_reader_refuses_unknown_keys() {
     // The renamed paragraph fields round-trip under their wire names.
     let read: ParaProps = p::props(&json!({"props": {"autoSpaceDE": true, "autoSpaceDN": false}}), "props").unwrap().unwrap();
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
+}
+
+/// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
+#[test]
+fn styles_modify_resolves_the_next_paragraph_style_before_enter() {
+    for next in ["No Spacing", "no spacing", "NoSpacing"] {
+        let mut s = s();
+        let original = s.doc.styles.get("Heading1").unwrap().next.clone();
+        run(&mut s, "styles.modify", json!({"style": "Heading 1", "next": next}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next, original);
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "para.style", json!({"style": "Heading 1"}));
+        run(&mut s, "text.insert", json!({"text": "Title"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Body"}));
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            assert_eq!(doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+            let body = doc.body[1].as_para().unwrap();
+            assert_eq!(body.props.style.as_deref(), Some("NoSpacing"));
+            assert_eq!(doc.styles.resolve_para(&body.props).space_after, 0.0);
+        }
+    }
+}
+
+#[test]
+fn styles_modify_rejects_an_invalid_next_style_before_changing_formatting() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for next in [json!("Nonexistent"), json!("Strong"), json!("TableGrid"), json!(""), json!(42)] {
+        let result = s.run("styles.modify", &json!({"style": "Heading1", "next": next, "chr": {"size": 37}, "name": "New title"}));
+        assert!(matches!(result, Err(crate::CmdError::Params(_))), "{next}: {result:?}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
 }
 
 /// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)

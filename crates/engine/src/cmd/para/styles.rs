@@ -437,7 +437,19 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
     let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
-    let next = p::str(v, "next").map(str::to_string);
+    // Enter looks up the following style by ID. Resolve names before mutating the style,
+    // so an invalid target also refuses the other changes in this command.
+    let next = match v.get("next") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let name = p::req_str(v, "next")?;
+            let target = s.doc.styles.find(name).ok_or_else(|| CmdError::Params(format!("no style `{name}` for `next`")))?;
+            if target.kind != StyleKind::Paragraph {
+                return Err(CmdError::Params(format!("`next` must be a paragraph style, got `{name}`")));
+            }
+            Some(target.id.clone())
+        }
+    };
     let name = p::str(v, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // A new name can't be another style's, nor, for a table style, Normal Table's (as in
     // `table.modifyStyle`).
