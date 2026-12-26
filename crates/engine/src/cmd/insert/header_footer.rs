@@ -286,7 +286,8 @@ pub(crate) fn remove_all_headers_footers(doc: &mut wordcraft_doc::Document) -> b
 
 /// Takes headers/footers `ids` out of the document and every section that refers to them;
 /// whether anything was taken away: a part removed or a section's slot cleared (a slot may refer
-/// to a part that is already gone).
+/// to a part that is already gone or is no header or footer: the slot is cleared, but only header
+/// and footer parts are removed).
 pub(super) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> bool {
     if ids.is_empty() {
         return false;
@@ -312,8 +313,12 @@ pub(super) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> b
             any |= clear(&mut sec.footers);
         }
     }
+    // A slot may name a part that isn't a header or footer (a note, say): the slot goes, the
+    // part stays.
     for id in ids {
-        any |= doc.parts.remove(id).is_some();
+        if doc.parts.get(id).is_some_and(|p| matches!(p.kind, PartKind::Header | PartKind::Footer)) {
+            any |= doc.parts.remove(id).is_some();
+        }
     }
     any
 }

@@ -99,6 +99,18 @@ fn removing_all_headers_counts_a_dangling_slot() {
     assert!(!crate::cmd::insert::remove_all_headers_footers(&mut doc));
 }
 
+/// A section slot that names a note clears, but the note stays: only headers and footers go.
+#[test]
+fn removing_all_headers_keeps_a_note_a_slot_names() {
+    let mut doc = Document::from_text("Body");
+    let note =
+        doc.add_part(wordcraft_doc::PartKind::Footnote, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text("Note", Default::default())))]);
+    doc.last_section.headers.first = Some(note);
+    assert!(crate::cmd::insert::remove_all_headers_footers(&mut doc));
+    assert_eq!(doc.last_section.headers.first, None);
+    assert!(doc.parts.get(&note).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote), "the note is still there");
+}
+
 /// Top-level body blocks that are empty paragraphs.
 fn empty_paras(s: &Session) -> usize {
     s.doc.body.iter().filter(|b| matches!(b.as_para(), Some(p) if p.is_empty())).count()
