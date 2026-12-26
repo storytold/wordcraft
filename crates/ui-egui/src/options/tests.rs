@@ -523,11 +523,14 @@ fn proofing_custom_dictionary_interaction() {
     with_model(&mut a, true, |m| m.set("proofing.customDictionaryFile", PrefValue::Text("/invalid/path/nonexistent.dic".into())));
     assert_eq!(a.session.prefs.custom_dictionary, None, "invalid path was not applied to prefs");
 
+    wordcraft_engine::proof::add_word("zqxkeptword");
     let path = valid_path_str.clone();
     with_model(&mut a, true, move |m| m.set("proofing.customDictionaryFile", PrefValue::Text(path)));
     assert_eq!(a.session.prefs.custom_dictionary.as_deref(), Some(&valid_path_str[..]));
     let words = wordcraft_engine::proof::user_dictionary();
     assert!(!words.contains(&"uiword".to_string()), "a file in use is not loaded again, as `use_dictionary_file` needs");
+    assert!(words.contains(&"zqxkeptword".to_string()), "choosing the file in use leaves the words of the process alone");
+    wordcraft_engine::proof::remove_word("zqxkeptword");
 
     // Empty reverts to the default dictionary.
     with_model(&mut a, true, |m| m.set("proofing.customDictionaryFile", PrefValue::Text(String::new())));
