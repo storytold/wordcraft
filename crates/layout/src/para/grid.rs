@@ -160,12 +160,13 @@ pub(super) fn auto_space(b: &mut Builder, text: &str, de: bool, dn: bool, ea_lac
 
 /// A character border (`w:bdr`) takes room in the text: Word sets its line and the space inside it
 /// before the first and after the last character of the runs that share the border. Returns the room
-/// left and right in those clusters' advances, by cluster.
+/// left and right in those clusters' advances, by cluster. The first `dropped` clusters, a drop cap,
+/// hang beside the text and have no border.
 /// shortcut: where the runs wrap, the open ends are drawn outside the text, not given room.
-pub(super) fn border_room(b: &mut Builder<'_>) -> Vec<(usize, f32, f32)> {
+pub(super) fn border_room(b: &mut Builder<'_>, dropped: usize) -> Vec<(usize, f32, f32)> {
     let mut groups: Vec<(wordcraft_doc::props::Border, usize, usize)> = Vec::new();
     let mut joins = false;
-    for (k, c) in b.clusters.iter().enumerate() {
+    for (k, c) in b.clusters.iter().enumerate().skip(dropped) {
         if !takes_room(c) {
             continue;
         }

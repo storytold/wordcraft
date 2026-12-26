@@ -596,17 +596,24 @@ impl<'e> Breaker<'e> {
         let rp = &self.rp;
         let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
+        // The tallest font without a character border, and the room for a border around spaces.
+        let (mut font, mut spaces_border) = ((0.0f32, 0.0f32), 0.0f32);
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
             // its other characters (a line of only them takes the paragraph mark's), measured in
             // Word for Windows with 9 pt text and 11–20 pt tabs, spaces and ideographic spaces.
+            // A border around them still needs its room above and below the line's text.
             // Floating and hidden drawings have no inline extent; their anchor font takes no height.
             let anchor = matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0;
-            if matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab) || anchor || c0 + k < dropped {
+            if c.kind == ClKind::Marker || anchor || c0 + k < dropped {
                 continue;
             }
             let Some(st) = pl.styles.get(c.style as usize) else { continue };
+            if matches!(c.kind, ClKind::Space | ClKind::Tab) {
+                spaces_border = spaces_border.max(st.border_room());
+                continue;
+            }
             let object = if let ClKind::Object(o) = c.kind { Some(o) } else { None };
             let math = object.is_some_and(|o| pl.maths.iter().any(|(k, _)| *k == o));
             let check_box = object.is_some_and(|o| pl.check_boxes.contains(&o));
@@ -649,6 +656,8 @@ impl<'e> Breaker<'e> {
             ex.desc = ex.desc.max(d);
             ex.single = ex.single.max(single_h);
             any = true;
+            let (a, d) = st.line_extent();
+            font = (font.0.max(a), font.1.max(d));
             // Text needs its descent below the line; so do inline math (an object with its own
             // descent) and a check box. A line break ending the line is no text.
             ex.text |=
@@ -659,6 +668,10 @@ impl<'e> Breaker<'e> {
         {
             // A raised or lowered mark moves its line's box like raised text.
             (ex.asc, ex.desc) = st.shifted(st.ascent, st.descent);
+            font = (ex.asc, ex.desc);
+        }
+        if spaces_border > 0.0 {
+            (ex.asc, ex.desc) = (ex.asc.max(font.0 + spaces_border), ex.desc.max(font.1 + spaces_border));
         }
         ex
     }

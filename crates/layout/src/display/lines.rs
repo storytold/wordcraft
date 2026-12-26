@@ -499,42 +499,42 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 /// Paint highlights and shading before glyphs, grouping adjacent equal character borders.
 fn character_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     character_fills(ctx, out);
-    // The clusters of a box, its left and right edges, and how far its text reaches above and below
-    // the baseline, the border's room included.
     let mut open: Option<CharBox> = None;
-    for k in ctx.line.c0..ctx.line.c1 {
+    // A dropped letter hangs beside the text, outside its boxes.
+    for k in ctx.line.c0.max(dropped(ctx.pl))..ctx.line.c1 {
         let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(k), ctx.line.cl_left(k), ctx.line.cl_right(k)) else { continue };
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
         if !crate::para::takes_room(cluster) {
             continue;
         }
-        let (up, down) = style.cluster_extent(cluster);
         if let Some(b) = open.as_mut()
             && Some(b.border) == style.rc.border
         {
             (b.last, b.x0, b.x1) = (k, b.x0.min(ctx.x + left), b.x1.max(ctx.x + right));
-            (b.up, b.down) = (b.up.max(up), b.down.max(down));
             continue;
         }
         if let Some(b) = open.take() {
             b.draw(ctx, out);
         }
-        open = style.rc.border.map(|border| CharBox { border, first: k, last: k, x0: ctx.x + left, x1: ctx.x + right, up, down });
+        open = style.rc.border.map(|border| CharBox { border, first: k, last: k, x0: ctx.x + left, x1: ctx.x + right });
     }
     if let Some(b) = open {
         b.draw(ctx, out);
     }
 }
 
-/// The part of a character border's box on one line.
+/// How many of the paragraph's first clusters are a drop cap.
+fn dropped(pl: &ParaLayout) -> usize {
+    pl.drop_cap.map_or(0, |d| d.0)
+}
+
+/// The part of a character border's box on one line: its clusters and its left and right edges.
 struct CharBox {
     border: Border,
     first: usize,
     last: usize,
     x0: f32,
     x1: f32,
-    up: f32,
-    down: f32,
 }
 
 impl CharBox {
@@ -547,10 +547,23 @@ impl CharBox {
             if border == Some(self.border) { -self.border.space - half } else { half }
         };
         let clusters = &ctx.pl.clusters;
-        let before = side(clusters.get(..self.first).into_iter().flatten().rev().find(|c| crate::para::takes_room(c)));
+        let before = side(clusters.get(dropped(ctx.pl)..self.first).into_iter().flatten().rev().find(|c| crate::para::takes_room(c)));
         let after = side(clusters.get(self.last + 1..).into_iter().flatten().find(|c| crate::para::takes_room(c)));
         let (left, right) = if ctx.line.cl_rtl(self.first) { (after, before) } else { (before, after) };
-        let (top, bottom) = (ctx.base - self.up + half, ctx.base + self.down - half);
+        // The box is as tall as its text; around nothing but spaces, which make no line taller,
+        // at most as tall as the line.
+        let reach = |spaces: bool| {
+            clusters
+                .get(self.first..=self.last)
+                .into_iter()
+                .flatten()
+                .filter(|c| crate::para::takes_room(c) && matches!(c.kind, ClKind::Space | ClKind::Tab) == spaces)
+                .filter_map(|c| Some(ctx.pl.styles.get(c.style as usize)?.cluster_extent(c)))
+                .reduce(|(up, down), (u, d)| (up.max(u), down.max(d)))
+        };
+        let spaces = || reach(true).map(|(up, down)| (up.min(ctx.base - ctx.top), down.min(ctx.bottom - ctx.base)));
+        let (up, down) = reach(false).or_else(spaces).unwrap_or_default();
+        let (top, bottom) = (ctx.base - up + half, ctx.base + down - half);
         char_box(&self.border, self.x0 + left, self.x1 - right, top, bottom, ctx.alpha, out);
     }
 }

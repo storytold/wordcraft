@@ -784,7 +784,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         };
         auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn, ea_lacks)
     };
-    let border_room = border_room(&mut sh.b);
+    let border_room = border_room(&mut sh.b, sh.drop_cap.map_or(0, |d| d.0));
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);

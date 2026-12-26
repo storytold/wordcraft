@@ -150,6 +150,52 @@ fn boxes(d: &Document) -> (std::sync::Arc<crate::ParaLayout>, Lines) {
     (para.clone(), lines)
 }
 
+/// `text` in one paragraph with single line spacing, the bytes `range` of it with `border`.
+fn bordered(text: &str, range: std::ops::Range<usize>, border: Border) -> Document {
+    crate::test_fonts();
+    let mut d = Document::from_text(text);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.line_spacing = Some(LineSpacing::Multiple(1.0));
+    d.format_range(&Pos::body(0, range.start), &Pos::body(0, range.end), &|c| c.border = Some(border)).unwrap();
+    d
+}
+
+/// Every box of the paragraph is within its line; returns their heights.
+fn heights_inside_lines(d: &Document) -> Vec<f32> {
+    let (_, lines) = boxes(d);
+    let inside = |((top, bottom), r): (&(f32, f32), &Rect)| {
+        assert!(r.y - WIDTH / 2.0 > top - 0.01 && r.bottom() + WIDTH / 2.0 < bottom + 0.01, "{r:?} in the line {top} to {bottom}");
+        r.h
+    };
+    lines.iter().flat_map(|(line, boxes)| boxes.iter().map(move |r| (line, r))).map(inside).collect()
+}
+
+#[test]
+fn a_dropped_letter_takes_no_part_in_its_lines_character_border() {
+    let text = "Dropped letters hang beside the lines after them. ".repeat(6);
+    let mut d = bordered(&text, 0..text.len(), Border::single(WIDTH));
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.drop_cap = Some(3);
+    assert!(heights_inside_lines(&d).len() > 1);
+    assert_eq!(boxes(&d).0.clusters[0].adv, 0.0, "the letter takes no room in the first line");
+}
+
+#[test]
+fn a_character_border_around_spaces_stays_in_its_line() {
+    let border = Border { space: 2.0, ..Border::single(WIDTH) };
+    // A blank to fill in, by a tab or spaces, and nothing but one.
+    for (text, range) in [("Name: \tend", 6..7), ("Name:    end", 6..8), ("   ", 0..3)] {
+        for size in [None, Some(40.0)] {
+            let mut d = bordered(text, range.clone(), border);
+            d.format_range(&Pos::body(0, range.start), &Pos::body(0, range.end), &|c| c.size = size).unwrap();
+            assert_eq!(heights_inside_lines(&d).len(), 1, "{text:?} {size:?}");
+        }
+    }
+    // A large space among letters makes neither their line nor their box taller.
+    let mut d = bordered("One two", 0..7, border);
+    let small = heights_inside_lines(&d);
+    d.format_range(&Pos::body(0, 3), &Pos::body(0, 4), &|c| c.size = Some(40.0)).unwrap();
+    assert_eq!(heights_inside_lines(&d), small);
+}
+
 #[test]
 fn a_character_border_takes_its_room_once_around_an_object() {
     // Ruby text high over its base, and a check box three times its text's size.
