@@ -1087,10 +1087,11 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
     let mut objects = f.objects.iter().peekable();
     let text = f.rep.as_deref().unwrap_or_default();
     let mut start = 0;
-    // Whether an earlier replacement paragraph already holds content: the drop cap
+    // Whether content already stands before the replacement paragraphs — the
+    // destination text before the match, or an earlier replacement paragraph: the drop cap
     // follows the split position, not the paragraph index (see split_paragraph, which
     // clears the tail's cap only when the split is past offset zero).
-    let mut content_before = false;
+    let mut content_before = destination.is_some() && f.a.off > 0;
     for (end, separator) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))) {
         let part = &text[start..end];
         let mut p = Paragraph::new();

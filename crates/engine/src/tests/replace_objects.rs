@@ -231,6 +231,45 @@ fn split_replacement_at_offset_zero_keeps_the_drop_cap_on_the_content_paragraph(
 }
 
 #[test]
+fn split_replacement_after_a_prefix_keeps_the_drop_cap_off_the_picture_paragraph() {
+    // The reviewer's scenario: a drop-capped paragraph `A` + picture, replacing the
+    // picture with a paragraph break plus the picture. The match starts at offset 1,
+    // so the destination prefix `A` is prior content: only `A`'s paragraph keeps the
+    // cap, even though the first fragment paragraph is empty.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"A"}));
+    let picture = InlineObject::Image {
+        media: "pic".into(),
+        w: 48.,
+        h: 24.,
+        alt: "demo".into(),
+        float: Default::default(),
+        crop: [0.; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    s.doc.insert_object(&Pos::body(0, 1), picture, &Default::default()).unwrap();
+    let p = s.doc.para_mut(s.sel.focus.story, &s.sel.focus.path).unwrap();
+    p.props.drop_cap = Some(2);
+    p.props.drop_cap_margin = Some(true);
+    p.props.drop_cap_distance = Some(6.0);
+    p.props.drop_cap_font = Some("Calibri".into());
+    run(&mut s, "edit.replaceAll", json!({"text":"^g","with":"^p^&"}));
+    assert_eq!(s.doc.body.len(), 2);
+    let caps: Vec<_> = s
+        .doc
+        .body
+        .iter()
+        .map(|b| {
+            let p = b.as_para().unwrap();
+            (p.props.drop_cap, p.props.drop_cap_margin, p.props.drop_cap_distance, p.props.drop_cap_font.clone())
+        })
+        .collect();
+    assert_eq!(caps[0], (Some(2), Some(true), Some(6.0), Some("Calibri".into())), "the paragraph holding `A` keeps its drop cap");
+    assert_eq!(caps[1], (None, None, None, None), "the picture paragraph has none: {caps:?}");
+}
+
+#[test]
 fn identity_match_over_a_deletion_locked_control_does_not_fail_replace_all() {
     use wordcraft_doc::control::{ContentControl, ControlLock};
     let mut s = s();
