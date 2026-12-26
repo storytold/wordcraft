@@ -1861,7 +1861,12 @@ fn check_owner_note_pr(
 /// `CONTENTPART-TYPE` (MS-OI29500 Part 1 §17.3.3.2 note (a)): each
 /// `w:contentPart` element's relationship must reach a part whose declared
 /// content type is an exact case-insensitive match for `text/xml` (full
-/// value, parameters included); Word fails to load the document otherwise.
+/// value, parameters included). This check is the full-value exception
+/// among the XML media-type comparisons: parameter tolerance could not be
+/// established for it — the 2026-12-26 measurement (word-oracles
+/// measurements/11657-essence) found Word refusing the `w:contentPart`
+/// construction at every typing, the exact type included — so exact
+/// matching is retained rather than widened to essence.
 /// The declared type comes from `ContentTypes::entry`, where a part Override
 /// beats the extension Default (OPC §9.1.2). A relationship id the owner
 /// does not define is REL-REF-MISSING's finding, and an undeclared target
@@ -10966,7 +10971,9 @@ mod budget_tests {
     /// (`application/xml`, `text/xml`, `application/inkml+xml`, `application/xhtml+xml`) are
     /// classified as XML by `ContentTypes::of_is_xml` (matching their essence before `;`), so
     /// every comparison site gating those media types must match the same essence rather than
-    /// rejecting valid `;...` parameters. Catalogue OOXML/MS-DOCX part types remain exact-match
+    /// rejecting valid `;...` parameters — with one exception: `CONTENTPART-TYPE` stays
+    /// full-value exact, because parameter tolerance could not be established for it (see
+    /// `check_content_part_types`). Catalogue OOXML/MS-DOCX part types remain exact-match
     /// (see `content_type_parameters_namespace_decls_and_camelcase_catalogue_types`).
     fn doc_with_mce_and_w14(body: &str) -> Vec<u8> {
         let w14_ns = "http://schemas.microsoft.com/office/word/2010/wordml";
