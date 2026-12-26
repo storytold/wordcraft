@@ -1575,8 +1575,19 @@ fn wrap_spans(
         taken.push(if text_left { (left, span_hi.max(right), e.bottom, min) } else { (span_lo.min(left), right, e.bottom, min) });
     }
     taken.retain(|(l, r, _, _)| *r > span_lo && *l < span_hi);
+    // A table's overhang moves text, not a block or the edge the minimum is measured from. It
+    // reaches into the row from a table that ends right at the row's start or a little before it.
+    let clear = |a: f32, b: f32| {
+        let beside = || {
+            let reaches = |e: &&Exclusion| e.intersects_row(top, h, table_h, span_lo - e.overhang.1, span_hi + e.overhang.0);
+            exclusions.iter().filter(|_| layout_2013.is_some()).filter(reaches)
+        };
+        let left = beside().filter(|e| e.right <= a).map(|e| e.right + e.overhang.1).fold(a.max(lo), f32::max);
+        let right = beside().filter(|e| e.left >= b).map(|e| e.left - e.overhang.0).fold(b.min(hi), f32::min);
+        (left, right)
+    };
     if taken.is_empty() {
-        return Ok(VecDeque::from([(lo, hi)]));
+        return Ok(VecDeque::from([clear(lo, hi)]));
     }
     // Each span with the minimum of what borders it on the left and on the right (nothing at the
     // row's ends): an object cutting a span becomes the new edge of both pieces, and an object
@@ -1604,10 +1615,7 @@ fn wrap_spans(
             // remains the edge of an interior gap, even if it is entirely under an indent.
             let measure_left = if ml == 0.0 && a == span_lo { column_left } else { a };
             let measure_right = if mr == 0.0 && b == span_hi { column_right } else { b };
-            // A table's overhang moves text, not a block or the edge the minimum is measured from.
-            let text = layout_2013.is_some();
-            let left = here.iter().filter(|e| text && e.right <= a).map(|e| e.right + e.overhang.1).fold(a.max(lo), f32::max);
-            let right = here.iter().filter(|e| text && e.left >= b).map(|e| e.left - e.overhang.0).fold(b.min(hi), f32::min);
+            let (left, right) = clear(a, b);
             let fits = right > left || (layout_2013.is_none() && right == left);
             (fits && measure_right - measure_left >= ml.max(mr)).then_some((left, right))
         })
@@ -1675,6 +1683,19 @@ mod tests {
             let spans = row_spans(&order, (0.0, 12.0, 12.0), (0.0, 119.0), (0.0, 119.0), false, true);
             assert_eq!(spans, Ok(VecDeque::from([(100.0, 119.0)])), "{order:?}");
         }
+    }
+
+    /// The room text keeps past a table's right border counts from a table that ends at the row's
+    /// start, or before it by less than that room, too.
+    #[test]
+    fn a_table_ending_at_the_rows_start_keeps_the_text_off_its_border() {
+        let row = (0.0, 12.0, 12.0);
+        let start = |left: f32| {
+            let table = Exclusion { left: left - 50.0, overhang: (0.0, 0.7), ..area(left, true, false) };
+            row_spans(&[table], row, (0.0, 200.0), (0.0, 200.0), false, true).unwrap()[0].0
+        };
+        assert!((start(0.0) - 0.7).abs() < 0.01 && (start(-0.3) - 0.4).abs() < 0.01, "{} and {}", start(0.0), start(-0.3));
+        assert!(start(-1.0).abs() < 0.01, "one further off is out of reach: {}", start(-1.0));
     }
 
     #[test]
