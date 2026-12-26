@@ -264,6 +264,8 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
 
 /// Cut the selection, selected object, or whole table cells to the clipboard and remove it from the document.
 fn cut(s: &mut Session, _: &Value) -> CmdResult {
+    // What the deletion takes goes to the clipboard too.
+    super::controls::take_whole_check_box(s);
     let whole = super::table::selected_table(s);
     let r = copy_with(s, whole.as_ref())?;
     // A whole table selected: Cut removes the table, as Delete Table does (#1744). With Track
@@ -296,6 +298,7 @@ const SPIKE: &str = "Spike";
 
 /// Ctrl+F3: cut the selection to the end of the Spike. The clipboard is left alone.
 fn spike(s: &mut Session, _: &Value) -> CmdResult {
+    super::controls::take_whole_check_box(s);
     let (a, b) = s.sel.ordered();
     // Column selection collapses the selection before the command runs.
     if a == b {
