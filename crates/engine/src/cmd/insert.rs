@@ -25,7 +25,7 @@ use links::{bookmark, delete_bookmark, link, link_targets};
 pub use links::{bookmark_name_ok, bookmark_range, bookmark_span, selection_is_one_line};
 pub use objects::{MAX_TABLE_ROWS, base64_decode, base64_encode};
 use objects::{icon, shape, table, text_box};
-pub(crate) use objects::{image_ext, picture};
+pub(crate) use objects::{image_ext, insert_block_at_caret, picture, table_width_at_caret};
 
 /// Command specifications for the Insert ribbon tab and menu.
 pub fn specs() -> Vec<CommandSpec> {

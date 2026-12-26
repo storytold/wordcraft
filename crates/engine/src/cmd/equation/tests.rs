@@ -1,6 +1,6 @@
 use super::*;
 use crate::Session;
-use wordcraft_doc::Document;
+use wordcraft_doc::{Document, StoryRef};
 
 fn session() -> Session {
     let mut s = Session::new(Document::new());
@@ -1247,4 +1247,295 @@ fn undo_keeps_waiting_bold_in_its_own_equation() {
     s.run("equation.type", &json!({"text": "y"})).unwrap();
     let runs = runs_bold(&s.doc, &b);
     assert!(runs.iter().any(|r| r.0.contains('y')) && runs.iter().all(|r| !r.1), "{runs:?}");
+}
+
+/// The text of each block of the body: a table's cells joined with `|`.
+fn body_lines(s: &Session) -> Vec<String> {
+    use wordcraft_doc::Block;
+    let text = |b: &Block| match b {
+        Block::Para(p) => p.plain_text(),
+        Block::Table(_) => "nested".into(),
+    };
+    s.doc
+        .body
+        .iter()
+        .map(|b| match &**b {
+            Block::Table(t) => {
+                t.rows.iter().flat_map(|r| &r.cells).map(|c| c.blocks.iter().map(|b| text(b)).collect::<String>()).collect::<Vec<_>>().join("|")
+            }
+            b => text(b),
+        })
+        .collect()
+}
+
+fn numbered(s: &mut Session, v: Value) -> CmdResult {
+    s.run("insert.numberedEquation", &v)
+}
+
+/// #6889: numbered equations count on by themselves, and one inserted before the others takes its
+/// place in the count.
+#[test]
+fn numbered_equations_count_in_document_order() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Intro"})).unwrap();
+    for linear in ["a=b", "c=d"] {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        numbered(&mut s, json!({"linear": linear, "edit": false})).unwrap();
+    }
+    assert_eq!(body_lines(&s), ["Intro", "|a=b|(1)", "", "|c=d|(2)", ""]);
+    s.run("caret.docStart", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "e=f", "edit": false})).unwrap();
+    assert_eq!(body_lines(&s), ["|e=f|(1)", "Intro", "|a=b|(2)", "", "|c=d|(3)", ""]);
+    // One step takes each back.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(body_lines(&s), ["Intro", "|a=b|(1)", "", "|c=d|(2)", ""]);
+}
+
+/// A new one opens for typing, as a display equation centred between two equal cells.
+#[test]
+fn a_numbered_equation_is_a_display_equation_ready_to_type_in() {
+    let mut s = session();
+    numbered(&mut s, json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    assert_eq!(linear(&s), "x");
+    let at = s.math.as_ref().unwrap().at.clone();
+    assert!(matches!(s.doc.para_at(&at).unwrap().object_at(at.off), Some(InlineObject::Equation { display: true, .. })));
+    let t = s.doc.table(at.story, &at.path.cell().unwrap().0).unwrap();
+    assert_eq!(t.grid.len(), 3);
+    assert_eq!(t.grid.first(), t.grid.last());
+    let width = s.doc.last_section.text_width();
+    assert!((t.grid.iter().sum::<f32>() - width).abs() < 0.01);
+}
+
+/// The command numbers the display equation at the caret where it stands, in place of a number
+/// typed in the equation, and refuses one numbered already.
+#[test]
+fn the_equation_at_the_caret_gets_the_number() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "E=mc^2#(7)", "edit": false})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "After"})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 0));
+    numbered(&mut s, json!({"edit": false})).unwrap();
+    assert_eq!(body_lines(&s), ["|E=mc^2|(1)", "After"]);
+    let before = s.doc.clone();
+    assert!(numbered(&mut s, json!({})).is_err());
+    assert_eq!(s.doc, before);
+}
+
+/// An equation in the middle of a sentence stays in it: the numbered one is a new one.
+#[test]
+fn an_inline_equation_keeps_its_place_in_the_text() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "where "})).unwrap();
+    s.run("insert.equation", &json!({"linear": "x", "edit": false})).unwrap();
+    numbered(&mut s, json!({"linear": "y=x", "edit": false})).unwrap();
+    assert_eq!(body_lines(&s), ["where x", "|y=x|(1)", ""]);
+}
+
+/// Two display equations on lines next to each other, both numbered, stay two tables: Word joins
+/// tables with nothing between them.
+#[test]
+fn numbered_equations_next_to_each_other_stay_apart() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "a", "edit": false})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("insert.equation", &json!({"linear": "b", "edit": false})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 0));
+    numbered(&mut s, json!({"edit": false})).unwrap();
+    s.sel = Selection::caret(Pos::body(1, 0));
+    numbered(&mut s, json!({"edit": false})).unwrap();
+    assert_eq!(body_lines(&s), ["|a|(1)", "", "|b|(2)", ""]);
+}
+
+/// The number can start with the chapter's, and counts with the captions labelled Equation.
+#[test]
+fn an_equation_number_takes_the_chapter_and_shares_the_captions_sequence() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Methods"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "chapter": 1, "separator": "."})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "a", "chapter": 1, "separator": ".", "edit": false})).unwrap();
+    assert_eq!(body_lines(&s).get(1..3).unwrap(), ["Equation 1.1", "|a|(1.2)"]);
+}
+
+/// Saved as DOCX, the number is a `SEQ Equation` field and the equation a display one, and both
+/// read back as they were.
+#[test]
+fn a_numbered_equation_survives_docx() {
+    let mut s = session();
+    numbered(&mut s, json!({"linear": "a/b", "edit": false})).unwrap();
+    let xml = document_xml(&s);
+    assert!(xml.contains("SEQ Equation") && xml.contains("<m:oMathPara"), "{xml}");
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let mut again = Session::new(back);
+    assert_eq!(body_lines(&again), body_lines(&s));
+    again.sel = s.sel.clone();
+    assert!(numbered(&mut again, json!({})).is_err(), "still known as numbered");
+}
+
+/// #6889: a cross-reference lists the numbered equations, shows the number alone, and follows it
+/// when an equation inserted before it takes its number. After other edits output shows the new
+/// number, and Update Field stores it. A reference to a missing bookmark is left as it is.
+#[test]
+fn a_cross_reference_follows_its_equation() {
+    let mut s = session();
+    for linear in ["a=b", "c=d"] {
+        numbered(&mut s, json!({"linear": linear, "edit": false})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+    }
+    s.run("text.insert", &json!({"text": "See Eq. "})).unwrap();
+    assert_eq!(s.run("insert.crossReference", &json!({"to": "equation"})).unwrap(), json!(["(1) a=b", "(2) c=d"]));
+    for show in ["text", "number"] {
+        s.run("insert.crossReference", &json!({"to": "equation", "target": "(2) c=d", "show": show})).unwrap();
+    }
+    // Both use the one bookmark around the number.
+    assert_eq!(s.doc.bookmarks().len(), 1);
+    let last = |lines: Vec<String>| lines.last().cloned().unwrap();
+    assert_eq!(last(body_lines(&s)), "See Eq. (2)(2)");
+    // With the caret in the first equation's row, the new one goes below it, not inside.
+    s.run("caret.docStart", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "new", "edit": false})).unwrap();
+    assert_eq!(body_lines(&s).get(..5).unwrap(), ["|a=b|(1)", "", "|new|(2)", "", "|c=d|(3)"]);
+    assert_eq!(last(body_lines(&s)), "See Eq. (3)(3)");
+    // The first equation taken out.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "REF Gone", "result": "kept"})).unwrap();
+    s.doc.remove_block(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    s.touch();
+    let out = Session::new(crate::cmd::references::output_fields(&s.doc).expect("the references change"));
+    assert!(last(body_lines(&out)).starts_with("See Eq. (2)(2)"), "{:?}", body_lines(&out));
+    s.run("caret.docStart", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "again", "edit": false})).unwrap();
+    assert_eq!(last(body_lines(&s)), "See Eq. (3)(3)kept");
+    // And from the file: Word and WordCraft find the number by the bookmark.
+    let back = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(last(body_lines(&back)), "See Eq. (3)(3)kept");
+    assert_eq!(back.doc.bookmarks().len(), 1);
+}
+
+/// A chapter separator that is a colon doesn't cut the number short, as it ends a caption's.
+#[test]
+fn a_cross_reference_shows_a_whole_chapter_number() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Methods"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "a", "chapter": 1, "separator": ":", "edit": false})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "equation", "target": "(1:1)", "show": "number"})).unwrap();
+    assert_eq!(body_lines(&s).last().unwrap(), "(1:1)");
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(body_lines(&s).last().unwrap(), "(1:1)");
+}
+
+/// Numbering an equation keeps its bookmark, its linear form and its justification, and the
+/// reference to the bookmark what it shows.
+#[test]
+fn numbering_an_equation_keeps_what_it_has() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "a/b", "edit": false})).unwrap();
+    s.run("equation.justify", &json!({"jc": "left"})).unwrap();
+    s.run("equation.convert", &json!({"to": "linear"})).unwrap();
+    let len = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len) };
+    s.run("insert.bookmark", &json!({"name": "Mine"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "REF Mine", "result": "my equation"})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, OBJ.len_utf8()));
+    numbered(&mut s, json!({"edit": false})).unwrap();
+    assert_eq!(body_lines(&s), ["|a/b|(1)", "my equation"]);
+    let (_, at) = s.doc.bookmarks().into_iter().find(|(n, _)| n == "Mine").unwrap();
+    let p = s.doc.para_at(&at).unwrap();
+    assert!(p.objects.iter().any(|o| matches!(o, InlineObject::BookmarkEnd { name } if name == "Mine")));
+    let math = p.objects.iter().find_map(|o| match o {
+        InlineObject::Equation { math, display: true, .. } => Some(math),
+        _ => None,
+    });
+    assert!(math.is_some_and(|m| m.linear && m.jc == MathJc::Left), "{math:?}");
+}
+
+/// Inserting an equation changes no reference but those to equation numbers: "above" stays, and
+/// so does a stale reference to other text.
+#[test]
+fn a_new_equation_leaves_other_references_alone() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Kilns"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "a", "edit": false})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "heading", "target": "Kilns"})).unwrap();
+    for (to, target) in [("heading", "Kilns"), ("equation", "(1)")] {
+        s.run("insert.crossReference", &json!({"to": to, "target": target, "show": "aboveBelow"})).unwrap();
+    }
+    s.sel = Selection { anchor: Pos::body(0, OBJ.len_utf8()), focus: Pos::body(0, OBJ.len_utf8() + 5) };
+    s.run("text.insert", &json!({"text": "Ovens"})).unwrap();
+    let last = |s: &Session| body_lines(s).last().cloned().unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "b", "edit": false})).unwrap();
+    assert!(body_lines(&s).contains(&"Kilnsaboveabove".to_string()), "{:?}", body_lines(&s));
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert!(body_lines(&s).iter().any(|l| l.ends_with("aboveabove")), "{:?} {}", body_lines(&s), last(&s));
+}
+
+/// An unknown built-in is refused, also at an equation that could be numbered; so are a header and
+/// a text box, and an equation too deep to stand inside one more table.
+#[test]
+fn a_numbered_equation_is_refused_where_it_cannot_work() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "a", "edit": false})).unwrap();
+    let before = s.doc.clone();
+    assert!(numbered(&mut s, json!({"builtin": "nothing"})).is_err());
+    assert_eq!(s.doc, before);
+    s.run("insert.createHeader", &json!({})).unwrap();
+    assert!(s.sel.focus.story != StoryRef::Body);
+    assert!(numbered(&mut s, json!({"linear": "a"})).is_err());
+    let mut s = session();
+    s.run("insert.textBox", &json!({})).unwrap();
+    assert!(s.sel.focus.story != StoryRef::Body);
+    assert!(numbered(&mut s, json!({"linear": "a"})).is_err());
+    let mut s = session();
+    for _ in 0..13 {
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    while s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).is_ok() {}
+    s.run("equation.exit", &json!({})).unwrap();
+    let before = s.doc.clone();
+    assert!(numbered(&mut s, json!({})).is_err());
+    assert_eq!(s.doc, before);
+}
+
+/// With Track Changes on, rejecting the insertion takes the number out with the equation, so it
+/// no longer counts.
+#[test]
+fn a_rejected_numbered_equation_does_not_count() {
+    let mut s = session();
+    s.doc.settings.track_changes = true;
+    numbered(&mut s, json!({"linear": "a", "edit": false})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    s.doc.settings.track_changes = false;
+    s.run("caret.docEnd", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "b", "edit": false})).unwrap();
+    let lines = body_lines(&s);
+    assert!(lines.contains(&"|b|(1)".to_string()) && !lines.iter().any(|l| l.contains('a')), "{lines:?}");
+}
+
+/// In right-to-left text the cells run from the right: the number is at the left margin.
+#[test]
+fn a_numbered_equation_in_right_to_left_text_has_its_number_at_the_left() {
+    let mut s = session();
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.bidi = Some(true);
+    s.touch();
+    numbered(&mut s, json!({"linear": "a", "edit": false})).unwrap();
+    let l = s.layout();
+    let mut number = Pos { path: wordcraft_doc::Path(vec![0, 0, 2, 0]), ..Pos::body(0, 0) };
+    number.off = 0;
+    let x = l.caret(&number).unwrap().x;
+    assert!((x - s.doc.last_section.margin_left).abs() < 0.5, "{x}");
 }

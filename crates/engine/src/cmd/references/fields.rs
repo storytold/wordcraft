@@ -53,25 +53,50 @@ fn caption_paragraph(v: &Value, text: &str) -> Result<Paragraph, CmdError> {
     let label = if label.trim().is_empty() { "Figure".to_string() } else { label.trim().to_string() };
     // SEQ identifiers are one word: Word joins a multi-word label with underscores.
     let ident = label.split_whitespace().collect::<Vec<_>>().join("_");
-    let format = seq_format(p::str(v, "format").unwrap_or("ARABIC"));
-    let chapter = p::u64(v, "chapter").filter(|l| (1..=9).contains(l));
-    let sep = p::str(v, "separator").and_then(|x| CHAPTER_SEPARATORS.iter().find(|s| **s == x)).copied().unwrap_or("-");
     let mut para = Paragraph::new().styled("Caption");
-    let field = |instr: String| InlineObject::Field { instr, result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
     if !p::bool(v, "excludeLabel").unwrap_or(false) {
         para.insert_text(0, &format!("{label} "), &CharProps::default())?;
     }
-    let mut seq = format!("SEQ {ident} \\* {format}");
-    if let Some(l) = chapter {
-        para.insert_object(para.len(), field(format!("STYLEREF {l} \\s")), &CharProps::default())?;
-        para.insert_text(para.len(), sep, &CharProps::default())?;
-        seq.push_str(&format!(" \\s {l}"));
-    }
-    para.insert_object(para.len(), field(seq), &CharProps::default())?;
+    SeqNumber::from_params(&ident, v).append_to(&mut para, &CharProps::default())?;
     if !text.is_empty() {
         para.insert_text(para.len(), &format!(": {text}"), &CharProps::default())?;
     }
     Ok(para)
+}
+
+/// A caption's or an equation's number: a `SEQ` field, after the chapter's number and a separator
+/// when the number restarts in each chapter.
+pub(crate) struct SeqNumber<'a> {
+    ident: &'a str,
+    format: &'static str,
+    /// The chapter headings' level, and what stands between the two numbers.
+    chapter: Option<(u64, &'static str)>,
+}
+
+impl<'a> SeqNumber<'a> {
+    /// The `format`, `chapter` and `separator` parameters, for the sequence `ident`.
+    pub(crate) fn from_params(ident: &'a str, v: &Value) -> Self {
+        let sep = p::str(v, "separator").and_then(|x| CHAPTER_SEPARATORS.iter().find(|s| **s == x)).copied().unwrap_or("-");
+        SeqNumber {
+            ident,
+            format: seq_format(p::str(v, "format").unwrap_or("ARABIC")),
+            chapter: p::u64(v, "chapter").filter(|l| (1..=9).contains(l)).map(|l| (l, sep)),
+        }
+    }
+
+    /// Put the number's fields, not filled in yet, at the end of `para`, formatted as `props`.
+    pub(crate) fn append_to(&self, para: &mut Paragraph, props: &CharProps) -> Result<(), CmdError> {
+        let field =
+            |instr: String| InlineObject::Field { instr, result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+        let mut seq = format!("SEQ {} \\* {}", self.ident, self.format);
+        if let Some((l, sep)) = self.chapter {
+            para.insert_object(para.len(), field(format!("STYLEREF {l} \\s")), props)?;
+            para.insert_text(para.len(), sep, props)?;
+            seq.push_str(&format!(" \\s {l}"));
+        }
+        para.insert_object(para.len(), field(seq), props)?;
+        Ok(())
+    }
 }
 
 fn caption_site(s: &Session, v: &Value) -> (StoryRef, Path) {
@@ -174,6 +199,31 @@ fn insert_caption(doc: &mut wordcraft_doc::Document, placement: &CaptionPlacemen
 /// text or number of the nearest paragraph of a style.
 pub fn update_seq(s: &mut Session) -> Result<(), CmdError> {
     update_seq_in(&mut s.doc)
+}
+
+/// Renumber as [`update_seq`] does, and give the body's cross-references to equation numbers the
+/// new ones. Every other reference keeps what it shows until its fields are updated.
+pub(crate) fn renumber(s: &mut Session) -> Result<(), CmdError> {
+    update_seq(s)?;
+    let doc = &s.doc;
+    let numbers: std::collections::HashSet<String> = doc
+        .bookmarks()
+        .into_iter()
+        .filter(|(_, pos)| crate::cmd::equation::numbered_target(doc, &pos.path).is_some())
+        .map(|(name, _)| name)
+        .collect();
+    let to_number = |(story, path, k, _): &FieldResult| {
+        let field = doc.para(*story, path).and_then(|p| p.objects.get(*k));
+        matches!(field, Some(InlineObject::Field { instr, .. }) if numbers.contains(ref_target(&FieldCode::parse(instr))))
+    };
+    let mut refs = changed(doc, ref_results(doc, doc, REFERENCE_NOT_FOUND));
+    refs.retain(to_number);
+    apply_results(&mut s.doc, refs)
+}
+
+/// The bookmark a REF or PAGEREF field points at.
+fn ref_target(f: &FieldCode) -> &str {
+    f.args.first().map_or("", |s| s.split('\\').next().unwrap_or("").trim_matches('"'))
 }
 
 fn update_seq_in(doc: &mut wordcraft_doc::Document) -> Result<(), CmdError> {
@@ -319,7 +369,7 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
                 continue;
             }
             let f = FieldCode::parse(instr);
-            let target = f.args.first().map(|s| s.split('\\').next().unwrap_or("").trim_matches('"')).unwrap_or("");
+            let target = ref_target(&f);
             let Some(start) = starts.get(target) else {
                 out.push((StoryRef::Body, path.clone(), k, error.to_string()));
                 continue;
