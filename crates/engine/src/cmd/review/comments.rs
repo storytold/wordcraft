@@ -124,6 +124,9 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("no such comment".into()));
     }
     let text = p::req_str(v, "text")?;
+    if discussion_resolved(&s.doc, parent) {
+        return Err(CmdError::Disabled("this comment is resolved; reopen it before replying".into()));
+    }
     let style = comment_style(s);
     let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(comment_para(text, style.as_deref()))])?;
     let id = comment_id(s)?;
@@ -305,6 +308,24 @@ pub fn discussion_root(doc: &Document, id: u32) -> u32 {
         }
     }
     root
+}
+
+/// Whether `id` or any ancestor in its discussion is resolved, stopping on a cycle or missing
+/// parent as [`discussion_root`] does.
+fn discussion_resolved(doc: &Document, id: u32) -> bool {
+    let mut current = id;
+    let mut seen = BTreeSet::new();
+    while seen.insert(current) {
+        let Some(comment) = doc.comments.get(&current) else { break };
+        if comment.resolved {
+            return true;
+        }
+        match comment.parent.filter(|p| doc.comments.contains_key(p)) {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    false
 }
 
 /// Resolve or reopen the whole discussion, even when the target is a reply. A toggle uses
