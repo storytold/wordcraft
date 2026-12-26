@@ -1151,3 +1151,20 @@ fn a_ref_bookmark_after_another_mark_before_a_page_break_is_not_reused() {
     assert_eq!(pages, ["2", "2"]);
     assert_eq!(s.doc.bookmarks().iter().filter(|(n, _)| n.starts_with("_Ref")).count(), 2);
 }
+
+#[test]
+fn source_queries_find_terms_across_fields_and_keep_the_library() {
+    let mut s = Session::new(Document::new());
+    for src in [
+        json!({"tag":"A","title":"Glazes","year":"2020"}),
+        json!({"tag":"B","corporate":"Cerâmica","title":"Firing","year":"2020","doi":"10.1234/blue"}),
+        json!({"tag":"C","corporate":"Cerâmica","title":"Glazes","year":"2023"}),
+    ] {
+        s.run("references.sources", &json!({"add":src})).unwrap();
+    }
+    let found = s.run("references.sources", &json!({"query":"  CERÂMICA  2020 "})).unwrap();
+    assert_eq!(found, json!([s.doc.sources[1]]));
+    assert_eq!(s.run("references.sources", &json!({"query":"1234/BLUE"})).unwrap(), found);
+    assert_eq!(s.run("references.sources", &json!({"query":"glazes 1999"})).unwrap(), json!([]));
+    assert_eq!(s.run("references.sources", &json!({})).unwrap().as_array().unwrap().len(), 3);
+}

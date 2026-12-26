@@ -257,6 +257,9 @@ const IMPORT: u32 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SourceManagerForm {
+    pub query: String,
+    #[serde(skip)]
+    search_changed: bool,
     /// The picked row.
     pub selected: Option<usize>,
     /// The row texts, read from the document's sources before every run.
@@ -299,6 +302,20 @@ impl WordForm for SourceManagerForm {
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
+        let label = Label::from(tl!("Search sources").to_string());
+        let before = self.query.clone();
+        Field::new(label.clone()).show(ui, |ui, _| {
+            TextField::new(label.clone(), Bind::bound(&mut self.query)).show(ui);
+        });
+        if before != self.query {
+            // The refreshed rows arrive in prepare_manager. Do not let an action on
+            // this pass use the row that used to occupy a filtered index.
+            self.selected = None;
+            self.rows.clear();
+            self.tags.clear();
+            self.search_changed = true;
+            ui.ctx().request_repaint();
+        }
         let which: Vec<usize> = (0..self.rows.len()).collect();
         let source = keyed(which.as_slice(), |i: &usize| *i);
         let selection = self.selected.map_or_else(|| Selection::new(Vec::new(), None, None), Selection::single);
@@ -308,7 +325,7 @@ impl WordForm for SourceManagerForm {
             // The dialog body scrolls, and a collection owns its own scroll: the list shows this many rows
             // and scrolls the rest itself.
             .max_rows(10)
-            .empty(Label::from(tl!("No sources yet.").to_string()))
+            .empty(Label::from(if self.query.trim().is_empty() { tl!("No sources yet.") } else { tl!("No matching sources.") }.to_string()))
             .selection(Bind::given(selection))
             .show_items(ui, &source, &mut |i, _| ListRow::new(Label::from(rows.get(*i).cloned().unwrap_or_default())));
         for event in shown.events {
@@ -367,14 +384,15 @@ fn row_text(s: &Source) -> String {
 
 /// Copies the document's sources into the manager before every run.
 fn prepare_manager(app: &mut WordApp, id: DialogId) {
-    let rows: Vec<String> = app.session.doc.sources.iter().map(row_text).collect();
-    let tags: Vec<String> = app.session.doc.sources.iter().map(|s| s.tag.clone()).collect();
     if let Some(host) = app.dialog_host.get_mut_by_id::<FormHost<SourceManagerForm>>(id) {
         let form = host.form_mut();
-        form.rows = rows;
-        form.tags = tags;
-        if form.selected.is_some_and(|at| at >= form.rows.len()) {
-            form.selected = None;
+        let selected = form.picked().cloned();
+        (form.rows, form.tags) =
+            wordcraft_engine::cmd::citations::matching_sources(&app.session.doc, &form.query).map(|s| (row_text(s), s.tag.clone())).unzip();
+        form.selected = selected.and_then(|tag| form.tags.iter().position(|t| t == &tag));
+        if std::mem::take(&mut form.search_changed) {
+            let count = form.rows.len().to_string();
+            crate::announce::say(app, crate::i18n::fmt(tl!("Matching sources: {n}"), &[("n", &count)]));
         }
     }
 }

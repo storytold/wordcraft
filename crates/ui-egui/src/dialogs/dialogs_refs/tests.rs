@@ -729,3 +729,36 @@ fn the_source_manager_imports_a_word_sources_file() {
     assert!(status.contains("Imported 2 sources"), "{status:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn source_manager_search_cites_the_matching_tag_and_drops_a_hidden_selection() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = app("");
+    for (tag, title) in [("A", "Kilns"), ("B", "Blue glazes")] {
+        a.run("references.sources", json!({"add":{"tag":tag, "title":title, "year":"2024"}})).unwrap();
+    }
+    a.run("references.sources", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    h.get_by_label_contains("A — Kilns").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(form::<sources::SourceManagerForm>(h.state()).selected, Some(0));
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search sources").focus();
+    h.step();
+    h.event(egui::Event::Text("glazes".into()));
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.query_by_label_contains("A — Kilns").is_none());
+    assert!(form::<sources::SourceManagerForm>(h.state()).selected.is_none());
+    h.get_by_label_contains("B — Blue glazes").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get_by_label("Insert Citation").click();
+    crate::test_harness::frames(&mut h, 4);
+    assert!(instrs(h.state()).iter().any(|i| i.contains("CITATION B")));
+}
