@@ -1998,7 +1998,7 @@ mod fn_spans_tests {
     fn dispatch_routes_objects_and_fn_spans_arrays() {
         let mut cache = Cache::default();
         let spans = dispatch(&mut cache, json!(["fn_spans", "fn f() { 1 }"])).unwrap();
-        assert_eq!(spans, json!({"fns": [["f", 8, 11]], "macro_fns": []}));
+        assert_eq!(spans, json!({"fns": [["f", 8, 11]], "macro_fns": [], "incomplete": false}));
         let audit_res = dispatch(&mut cache, json!({"lib.rs": "fn f() {}"})).unwrap();
         assert!(audit_res["lib.rs"]["units"].is_array());
         assert_eq!(dispatch(&mut cache, json!(["unknown", "fn f() {}"])).unwrap_err(), "expected fn_spans request");
@@ -2256,7 +2256,7 @@ mod fn_spans_tests {
         assert_eq!(after_audit, baseline_audit);
         proc_macro2::extra::invalidate_current_thread_spans();
         let after_spans = dispatch(&mut cache, json!(["fn_spans", "fn f() { 1 }"])).unwrap();
-        assert_eq!(after_spans, json!({"fns": [["f", 8, 11]], "macro_fns": []}));
+        assert_eq!(after_spans, json!({"fns": [["f", 8, 11]], "macro_fns": [], "incomplete": false}));
         proc_macro2::extra::invalidate_current_thread_spans();
     }
 }
