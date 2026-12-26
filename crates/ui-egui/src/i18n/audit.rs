@@ -331,6 +331,7 @@ impl<'a> Exempt<'a> {
             || plain == "CONFIDENTIAL" // the watermark dialog's text: document content, kept as typed
             || plain == "Figure 1" // the caption dialog's sample: the label goes into the document as is
             || clock_text(plain) // the Date and Time preview: formatted from the clock
+            || crate::dialogs_insert::is_date_time_preset_picture(plain) // exact Word pictures are document input, not labels
             || is_url(plain) // a link is data, not wording
     }
 }
