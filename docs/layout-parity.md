@@ -349,7 +349,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 The front-of-text opt-out is retained from the earlier implementation; this patch does not establish native Word equivalence between front-of-text and behind-text pictures. Synthetic placement tests cover the two paths, while a new native comparison of those wrap modes remains open. Turned-cell layouts disable horizontal cell confinement because their frame x axis becomes page y.
 
-The layout used for stored page numbers omits hidden text and displays field results even when the editor shows formatting marks, hidden text or field codes (#9899). The editor keeps its own display settings and pagination.
+The layout used for stored page numbers omits hidden text and does not depend on the editor's global Field Codes setting, nor on its formatting marks or hidden-text display (#9899). A field toggled individually to show its code still lays out as its code. The editor keeps its own display settings and pagination.
 
 ## Revision history
 

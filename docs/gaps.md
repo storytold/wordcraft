@@ -151,7 +151,7 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 
 Tracked table edits (gap 5): pasted cell formatting history retains the source author of a tracked merge, and a merge whose revision is missing is discarded (#9867).
 
-The layout used for stored page numbers omits hidden text and displays field results even when the editor shows formatting marks, hidden text or field codes (#9899). The editor keeps its own display settings and pagination.
+The layout used for stored page numbers omits hidden text and does not depend on the editor's global Field Codes setting, nor on its formatting marks or hidden-text display (#9899). A field toggled individually to show its code still lays out as its code. The editor keeps its own display settings and pagination.
 
 Rich paste (#3303): the first of several pasted paragraphs now keeps its source paragraph formatting instead of the destination's. Synthetic HTML command tests cover Paste, Paste Special and Undo/Redo. Other source-formatting and clipboard fidelity gaps remain; no readiness estimate changes.
 
