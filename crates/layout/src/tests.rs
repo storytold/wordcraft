@@ -377,10 +377,46 @@ fn legacy_table_outdent_depends_on_an_explicit_indent() {
     }
 }
 
-/// #3407: older-mode files often leave `w:tblInd` off the table and put it (0) in the default
-/// table style, which the model doesn't keep. A table with a style and no indent of its own can't
-/// be told from one whose style gives it an indent, so it moves out by the first cell's margin and
-/// its text sits on the body text; a table with no style is known to have no indent and stays put.
+/// A table that names no style takes the default table style's indent. In an older mode a Normal
+/// Table that sets `w:tblInd` to 0, as Word writes it, puts the first cell's text on the body text;
+/// Word counts any other value there as 0 too. A default style of the file's own gives its value.
+#[test]
+fn legacy_table_without_a_style_takes_the_default_styles_indent() {
+    use wordcraft_doc::styles::{Style, StyleKind, TableStyleParts};
+    let text_x = |mode: u32, own_default: bool, indent: f32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(mode);
+        let table = Some(TableStyleParts { indent: Some(indent), ..Default::default() });
+        let sheet = Arc::make_mut(&mut d.styles);
+        if own_default {
+            sheet.upsert(Style { id: "Own".into(), name: "Own".into(), kind: StyleKind::Table, default: true, table, ..Default::default() });
+        } else {
+            sheet.styles.iter_mut().find(|s| s.is_normal_table()).unwrap().table = table;
+        }
+        let mut table = Table::new(1, 1, 400.0);
+        table.props.style = None;
+        table.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
+        table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Alpha", Default::default()))];
+        d.body = vec![Arc::new(Block::Table(table))];
+        let l = lay(&d);
+        let x = l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, x, .. } => Some(x + para.lines[0].cl_left(para.lines[0].c0).unwrap_or(0.0)),
+            _ => None,
+        });
+        x.unwrap() - d.last_section.margin_left
+    };
+    for (own_default, indent, text) in [(false, 0.0, 0.0), (false, 20.0, 0.0), (true, 0.0, 0.0), (true, 20.0, 20.0)] {
+        // Word 2013 mode doesn't move the table out: its text is in by the cell's margin.
+        for (mode, by) in [(14, 0.0), (15, 5.4)] {
+            let x = text_x(mode, own_default, indent);
+            assert!((x - text - by).abs() < 0.01, "mode {mode}, default style of its own: {own_default}, indent {indent}: {x}");
+        }
+    }
+}
+
+/// #3407: a table that names a style and has no indent of its own moves out by the first cell's
+/// margin whether or not the style sets an indent, so its text sits on the body text; a table with
+/// no style, in a file whose default table style sets no indent, stays put.
 #[test]
 fn legacy_table_outdent_stays_for_a_table_with_a_style() {
     let text_x = |mode: u32, style: Option<&str>| {

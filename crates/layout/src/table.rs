@@ -457,7 +457,7 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
         return first_row_left_border(t, &borders, last) / 2.0 - start;
     }
     if ctx.doc.settings.effective_compat_mode() < 15 {
-        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
+        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - table_indent(ctx, t, style.as_ref()).unwrap_or(0.0)
     } else {
         -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
     }
@@ -493,12 +493,15 @@ fn last_cell_right_margin_in(t: &Table, def: [f32; 4]) -> f32 {
 /// up with the text around the table, so the distance is the first cell's own left margin
 /// (`w:tcMar`, else the table's default). Without one Word doesn't move the table out at all: its
 /// edge stays on the margin and the text is in by the cell's margin (#3407). The indent can also
-/// come from the table's style (older-mode files often leave it to the default table style), and
-/// the model doesn't keep a style's indent, so a table with a style can't be told from one with
-/// an indent: it moves out as before. Only a table with no style, and no indent of its own, is
-/// known to have none.
-fn legacy_outdent(t: &Table, style: Option<&TableStyleProps>, def: [f32; 4]) -> f32 {
-    if t.props.indent.is_some() || style.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
+/// come from the table's style: `indent` is the table's or the default table style's
+/// ([`table_indent`]), and a table that names a style moves out whether or not the style sets one.
+fn legacy_outdent(t: &Table, indent: Option<f32>, style: Option<&TableStyleProps>, def: [f32; 4]) -> f32 {
+    if indent.is_some() || style.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
+}
+
+/// A table's indent: its own, else the default table style's when it has no style (`style`).
+fn table_indent(ctx: &Ctx, t: &Table, style: Option<&TableStyleProps>) -> Option<f32> {
+    t.props.indent.or_else(|| if style.is_none() { ctx.doc.styles.default_table_style_indent() } else { None })
 }
 
 /// What a table style gives the cells in one set of parts: shading, vertical alignment and each
@@ -743,7 +746,8 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
     // indent); earlier modes line the first cell's text up with it instead, outside cells.
     let margins_def = default_margins(t, style);
-    let indent = t.props.indent.unwrap_or(0.0);
+    let set_indent = table_indent(ctx, t, style);
+    let indent = set_indent.unwrap_or(0.0);
     let tborders = table_borders(t, style);
     // A right-to-left table (`w:bidiVisual`) mirrors: its first column stands at the right, its
     // start alignment and indent are measured from the right margin, and each cell's start
@@ -768,7 +772,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
         // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
         // moved ([`float_offset_shift`]).
-        indent - legacy_outdent(t, style, margins_def)
+        indent - legacy_outdent(t, set_indent, style, margins_def)
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
     // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
