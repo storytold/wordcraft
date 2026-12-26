@@ -612,6 +612,112 @@ fn in_editable_region(ranges: &mut std::iter::Peekable<std::slice::Iter<'_, (Pos
     ranges.peek().is_some_and(|(start, _)| start <= a)
 }
 
+/// The offset after the character at `i`.
+fn after_char(hay: &str, i: usize) -> usize {
+    hay.get(i..).and_then(|t| t.chars().next()).map_or(i + 1, |c| i + c.len_utf8())
+}
+
+/// Where the search goes on after a match: past it, or one character on when it is empty.
+fn next_search_start(hay: &str, span: &std::ops::Range<usize>) -> usize {
+    if span.is_empty() { after_char(hay, span.end) } else { span.end }
+}
+
+/// A match that must start a word may not follow a maqaf, nor may one that must end a word precede one.
+fn maqaf_joined(hay: &str, span: &std::ops::Range<usize>, c: &find_pattern::Compiled) -> bool {
+    let start_joined = c.word_start && hay.get(..span.start).is_some_and(|t| t.ends_with(find_pattern::MAQAF));
+    let end_joined = c.word_end && hay.get(span.end..).is_some_and(|t| t.starts_with(find_pattern::MAQAF));
+    !span.is_empty() && (start_joined || end_joined)
+}
+
+/// The range a replacement's group `n` stands for: group 0 is the match as taken, `span`, and the
+/// others are the first `own` groups of `caps` (the pattern's own, without [`MaqafSearch`]'s tail).
+fn group_range(
+    caps: &regex_automata::util::captures::Captures,
+    n: usize,
+    own: usize,
+    span: &std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    match n {
+        0 => Some(span.clone()),
+        _ if n < own => caps.get_group(n).map(|g| g.range()),
+        _ => None,
+    }
+}
+
+/// The search pattern with the maqaf rule built in. From a match the rule rejects, one pass finds
+/// the next one it allows, such as `אב־גד` for `אב|אב־גד`. Asking again at each later character
+/// would scan the same text once for every rejected match.
+struct MaqafSearch {
+    /// The pattern, then, when a match must end a word, the character after it, which is no maqaf.
+    plain: regex_automata::meta::Regex,
+    /// When a match must start a word: the character before it, which is no maqaf, then `plain`.
+    headed: Option<regex_automata::meta::Regex>,
+    word_end: bool,
+}
+
+impl MaqafSearch {
+    fn new(c: &find_pattern::Compiled, multi_line: bool) -> Result<Self, CmdError> {
+        use regex_automata::{meta, util::syntax};
+        let not_maqaf = format!("[^{}]", find_pattern::MAQAF);
+        // The tail's group has no name, which could clash with one in the query. It is the last group.
+        let tail = if c.word_end { format!("(?:({not_maqaf})|\\z)") } else { String::new() };
+        let build = |pattern: String| {
+            meta::Regex::builder()
+                .syntax(syntax::Config::new().case_insensitive(c.case_insensitive).multi_line(multi_line))
+                // Twice the pattern's own limit, so the characters around it always fit.
+                .configure(meta::Config::new().nfa_size_limit(Some(2 << 20)))
+                .build(&pattern)
+                .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))
+        };
+        let plain = build(format!("{}{tail}", c.pattern))?;
+        let headed = c.word_start.then(|| build(format!("{not_maqaf}{}{tail}", c.pattern))).transpose()?;
+        Ok(Self { plain, headed, word_end: c.word_end })
+    }
+
+    /// The text [`Self::find`] reads for matches that end by `end`. The pattern's `\z` must stand for
+    /// the end of the text only, not let a match run one character past `end` to reach it.
+    fn text(hay: &str, end: usize) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        if end < hay.len() && after_char(hay, end) == hay.len() { Cow::Owned(format!("{hay}\0")) } else { Cow::Borrowed(hay) }
+    }
+
+    /// The first match the rule allows that starts at or after `from` and ends by `end`, with its
+    /// groups. `hay` is [`Self::text`] for `end`.
+    fn find(&self, hay: &str, from: usize, end: usize) -> Option<(std::ops::Range<usize>, regex_automata::util::captures::Captures)> {
+        use regex_automata::{Anchored, Input};
+        // The character just past `end` is the one that must not be a maqaf.
+        let limit = if self.word_end && end < hay.len() { after_char(hay, end) } else { end };
+        let search = |re: &regex_automata::meta::Regex, start: usize, anchored: Anchored| {
+            let mut caps = re.create_captures();
+            re.search_captures(&Input::new(hay).range(start..limit).anchored(anchored), &mut caps);
+            caps.get_match().map(|m| (m.range(), caps))
+        };
+        let (m, caps) = match &self.headed {
+            None => search(&self.plain, from, Anchored::No)?,
+            Some(headed) => match hay.get(..from).and_then(|t| t.chars().next_back()) {
+                // The match starts after the one character `headed` reads first.
+                Some(before) => {
+                    let (m, caps) = search(headed, from - before.len_utf8(), Anchored::No)?;
+                    (after_char(hay, m.start)..m.end, caps)
+                }
+                // Nothing stands before the start of the text, so `headed` cannot match there.
+                None => match search(&self.plain, from, Anchored::Yes) {
+                    Some(found) => found,
+                    None => {
+                        let (m, caps) = search(headed, from, Anchored::No)?;
+                        (after_char(hay, m.start)..m.end, caps)
+                    }
+                },
+            },
+        };
+        // The tail's character is not part of the match.
+        let last = caps.group_info().group_len(regex_automata::PatternID::ZERO).checked_sub(1);
+        let tail = last.filter(|_| self.word_end).and_then(|i| caps.get_group(i));
+        let found = m.start..tail.map_or(m.end, |g| g.start);
+        Some((found, caps))
+    }
+}
+
 /// Replace All curls a typed quote by the previous replacement when two matches touch.
 /// Single Replace uses the text as it is, since it changes only the selected match (#7307).
 fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<Vec<Found>, CmdError> {
@@ -628,6 +734,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
         .build(&c.pattern)
         .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))?;
+    let maqaf = (c.word_start || c.word_end).then(|| MaqafSearch::new(&c, opts.regex)).transpose()?;
     let pieces = with_rep.then(|| {
         let index = |name: &str| re.group_info().to_index(regex_automata::PatternID::ZERO, name);
         find_pattern::resolve_names(find_pattern::parse_replace(&f.replace, &opts), &index)
@@ -719,35 +826,42 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 continue;
             }
             let mut input = Input::new(&hay).range(from..cut);
+            let maqaf_text = MaqafSearch::text(&hay, cut);
             from = cut;
             loop {
                 re.search_captures(&input, &mut caps);
                 let Some(m) = caps.get_match() else { break };
+                let mut span = m.range();
+                // The groups of the match found instead of one the maqaf rule rejects.
+                let mut other = None;
+                if let Some(maqaf) = maqaf.as_ref().filter(|_| maqaf_joined(&hay, &span, &c)) {
+                    let Some((found, groups)) = maqaf.find(&maqaf_text, span.start, cut) else { break };
+                    span = found;
+                    other = Some(groups);
+                }
                 // Step past an empty match so the search moves on.
-                let next = if m.is_empty() {
-                    hay.get(m.end()..).and_then(|t| t.chars().next()).map_or(m.end() + 1, |c| m.end() + c.len_utf8())
-                } else {
-                    m.end()
-                };
+                let next = next_search_start(&hay, &span);
                 if next > input.end() {
                     break;
                 }
                 input.set_start(next);
-                if m.is_empty() {
+                if span.is_empty() {
                     continue;
                 }
-                let (Some(a), Some(b)) = (pos_of(m.start(), false), pos_of(m.end(), true)) else { continue };
+                let groups = other.as_ref().unwrap_or(&caps);
+                let own_groups = re.group_info().group_len(regex_automata::PatternID::ZERO);
+                let (Some(a), Some(b)) = (pos_of(span.start, false), pos_of(span.end, true)) else { continue };
                 // A protected match neither uses a replacement slot nor changes the text
                 // that determines the curl of the next quote.
                 if regions.as_mut().is_some_and(|ranges| !in_editable_region(ranges, &a, &b)) {
                     continue;
                 }
-                let found = hay.get(m.range()).unwrap_or("");
+                let found = hay.get(span.clone()).unwrap_or("");
                 // A quote curls by the character in front of the match as it will read.
                 // A section mark starts a paragraph.
                 let before = match last {
-                    Some((end, c)) if end == m.start() => c,
-                    _ => hay.get(..m.start()).and_then(|t| t.chars().next_back()),
+                    Some((end, c)) if end == span.start => c,
+                    _ => hay.get(..span.start).and_then(|t| t.chars().next_back()),
                 }
                 .filter(|c| *c != find_pattern::SECT_MARK);
                 let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
@@ -755,8 +869,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     let captured = |range| {
                         if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
                     };
-                    let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
-                    find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
+                    let group = |n: usize| group_range(groups, n, own_groups, &span).map(|r| captured(r).into_owned());
+                    find_pattern::expand(pc, &captured(span.clone()), &group, &s.clipboard_text, quotes)
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
@@ -767,7 +881,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     if out.len() >= limit {
                         return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
                     }
-                    last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
+                    last = Some((span.end, rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                 }
                 out.push(Found { a, b, rep, keep });
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
