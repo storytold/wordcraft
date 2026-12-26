@@ -310,13 +310,18 @@ impl Document {
         out
     }
 
-    /// First and last positions of a story.
+    /// First and last positions of a story. A new session only needs the first
+    /// paragraph for its initial caret, even in a long document (#12082).
+    fn edge_path(&self, s: StoryRef, last: bool) -> Path {
+        self.story(s).and_then(|blocks| edit::story_edge(blocks, last)).unwrap_or_else(|| Path::top(0))
+    }
+
     pub fn start_of(&self, s: StoryRef) -> Pos {
-        let path = self.para_paths(s).into_iter().next().unwrap_or_else(|| Path::top(0));
+        let path = self.edge_path(s, false);
         Pos { story: s, path, off: 0 }
     }
     pub fn end_of(&self, s: StoryRef) -> Pos {
-        let path = self.para_paths(s).pop().unwrap_or_else(|| Path::top(0));
+        let path = self.edge_path(s, true);
         let off = self.para(s, &path).map(|p| p.len()).unwrap_or(0);
         Pos { story: s, path, off }
     }
