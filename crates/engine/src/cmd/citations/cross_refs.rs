@@ -170,6 +170,12 @@ pub(crate) fn leading_breaks(doc: &Document, pos: &Pos) -> usize {
     after
 }
 
+/// The marks before the text of `p`, with their offsets. Page breaks among them don't end the run: a hidden
+/// bookmark may start on either side of them.
+pub(crate) fn start_marks(p: &Paragraph) -> impl Iterator<Item = (usize, &InlineObject)> {
+    p.text.char_indices().filter(|(_, c)| *c != '\u{0C}').map_while(|(at, _)| Some((at, p.object_at(at).filter(|o| o.is_marker())?)))
+}
+
 /// The hidden `_Ref` bookmark around the target paragraph at `pos` (its label and number only
 /// when `number_only`), reusing one already there. Returns its name and `at` moved past the
 /// bookmark marks inserted before it.
@@ -179,20 +185,26 @@ fn ref_bookmark(s: &mut Session, pos: &Pos, number_only: bool, mut at: Pos) -> R
     let end = if number_only { para.text.find(':').unwrap_or(para.len()) } else { para.len() };
     // The bookmark starts after the leading page breaks, so `PAGEREF` reads the page the text is on.
     let start = leading_breaks(&s.doc, pos).min(end);
-    // Reuse one that starts there or at the paragraph's start (before the breaks): the field's
-    // result still reads the page the text is on.
-    for from in [start, 0] {
-        if let Some(InlineObject::BookmarkStart { name }) = para.object_at(from)
+    // Reuse one that starts with the paragraph, whatever other marks are there, and covers the
+    // same extent: up to the colon, or the whole paragraph. Marks may follow its end too. Before the
+    // breaks only the first mark will do: a page is read from where the bookmark starts, and only one
+    // at the paragraph's start counts as being on the text's page.
+    let past_marks = |mut off: usize| {
+        while para.object_at(off).is_some_and(InlineObject::is_marker) {
+            off = off.saturating_add(MARK);
+        }
+        off
+    };
+    for (off, o) in start_marks(para) {
+        if let InlineObject::BookmarkStart { name } = o
+            && (off == 0 || off >= start)
             && name.starts_with("_Ref")
+            && para
+                .object_offsets()
+                .into_iter()
+                .any(|at| matches!(para.object_at(at), Some(InlineObject::BookmarkEnd { name: n }) if n == name) && past_marks(at) == end)
         {
-            // Reuse it when it covers the same extent: up to the colon, or the whole paragraph.
-            let same = para.object_offsets().into_iter().any(|o| {
-                matches!(para.object_at(o), Some(InlineObject::BookmarkEnd { name: n }) if n == name)
-                    && para.text.get(o.saturating_add(MARK)..).is_some_and(|rest| if number_only { rest.starts_with(':') } else { rest.is_empty() })
-            });
-            if same {
-                return Ok((name.clone(), at));
-            }
+            return Ok((name.clone(), at));
         }
     }
     let next =

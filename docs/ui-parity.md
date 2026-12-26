@@ -132,6 +132,8 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 
 ## Paragraph Sort selection (#5572)
 
+Home › Sort opens the Sort Paragraphs dialog, which asks for the order, Ascending or Descending, and sorts on OK, as in Word. `para.sort` with `descending`, and scripts and agents, sort without it. OK refuses if the selection has moved, or the text of a paragraph it would sort has changed, since the dialog opened, as an agent or Read Aloud can move the selection and an agent or another window on the document can edit the text.
+
 Paragraph Sort refuses selected cross-paragraph content-control boundaries before mutation (#5578), preserving the form, selection and Undo/Redo. It still sorts complete single-paragraph controls and selected interior paragraphs when their enclosing control boundaries stay outside the sorted range.
 
 Paragraph Sort refuses a selection containing a section break before its last paragraph, before moving its page setup. A break on the last selected paragraph, as when a list ends its section, stays on whichever paragraph is sorted last. A selection ending at the next paragraph's start leaves that paragraph outside the sort, in either direction. Refusal preserves the document, selection and Undo/Redo. Sorting within one section remains available. Native Word and desktop comparison remain untested.
@@ -145,6 +147,8 @@ Regular-expression Find can match a paragraph break with `\n`. Matches can span 
 ## Find navigation (#2096)
 
 Find selects the Results tab, including when it prefills selected text. Editing the search query also reveals matching or empty results. Manual Headings and Pages navigation remains available until the next search action. Result ranges refresh after document edits, Undo and Redo, without moving the caret or changing the document or edit history (#4891). The search keeps its original story and options; selection-limited Advanced Find keeps its original absolute range bounds. Clearing Navigation results keeps them empty after later edits. Unchanged frames reuse the current ranges. A replacement rejected by protected-region checks refreshes matches against the restored text. Successful replacement and moving past an unmatched selection also retain selection-limited bounds or cleared Navigation results.
+
+Enter in the search field goes to the next result and Shift+Enter to the previous one, round at the ends, as Find Next and Find Previous do. The field keeps the keyboard, and Enter in an empty field does nothing (#5019).
 
 Footnote and endnote editing keeps body and note text at normal opacity, on light and dark pages. Headers and footers still dim outside their editing context (#2545).
 

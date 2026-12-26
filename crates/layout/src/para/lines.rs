@@ -776,8 +776,9 @@ impl<'e> Breaker<'e> {
         let align_from = last_tab.map(|k| k + 1).unwrap_or(c0);
         let display = pl.displays.iter().find(|(ci, _)| *ci >= c0 && *ci < c1).map(|d| d.1);
         // The line a paragraph shares with the one before, whose mark is hidden, starts in that
-        // one, and takes its place right after that one's text (Word, #3986).
-        let align = if self.joined && self.lines.is_empty() { Align::Left } else { rp.align };
+        // one, and takes its place right after that one's text (Word, #3986). If its first
+        // word did not fit and it moved below, align it as an ordinary line instead.
+        let align = if self.joined && self.lines.is_empty() && self.top <= 0.0 { Align::Left } else { rp.align };
         let shift = match (display, align) {
             (Some(MathJc::Left), _) => 0.0,
             (Some(MathJc::Right), _) => slack,

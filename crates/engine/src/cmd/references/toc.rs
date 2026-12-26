@@ -527,10 +527,13 @@ pub(crate) fn toc_bookmark(s: &mut Session, i: usize, lead: usize) -> Result<Str
 fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String, CmdError> {
     const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
     let para = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Failed("heading is gone".into()))?;
-    if let Some(InlineObject::BookmarkStart { name }) = para.object_at(lead)
-        && name.starts_with("_Toc")
-    {
-        return Ok(name.clone());
+    // Other marks (a cross-reference's `_Ref`, a comment) may come before the `_Toc` one.
+    let old = crate::cmd::citations::start_marks(para).find_map(|(_, o)| match o {
+        InlineObject::BookmarkStart { name } if name.starts_with("_Toc") => Some(name.clone()),
+        _ => None,
+    });
+    if let Some(name) = old {
+        return Ok(name);
     }
     let next =
         s.doc.bookmarks().iter().filter_map(|(n, _)| n.strip_prefix("_Toc").and_then(|d| d.parse::<u64>().ok())).max().unwrap_or(0).saturating_add(1);

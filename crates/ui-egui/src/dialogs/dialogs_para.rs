@@ -1,6 +1,6 @@
-//! Paragraph dialogs (#320): Tabs, and Borders and Shading. Each ends by running commands
+//! Paragraph dialogs: Tabs, Borders and Shading (#320), and Sort Paragraphs. Each ends by running commands
 //! (`para.tabs`; `para.borders`, `para.shading`, `format.set`, `format.shading`,
-//! `design.pageBorders`) as one undo step, so agents get the same result without the dialog.
+//! `design.pageBorders`; `para.sort`) as one undo step, so agents get the same result without the dialog.
 
 use std::borrow::Cow;
 
@@ -27,6 +27,7 @@ use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use wordcraft_doc::props::{Border, BorderStyle, Borders, Rgb, TabAlign, TabLeader, TabStop};
+use wordcraft_engine::Selection;
 
 use super::host::{Asks, ChildAnswer, DialogHooks, Keyed, Settle, WordForm, captioned, open_form, open_with};
 use crate::WordApp;
@@ -123,10 +124,75 @@ fn radio_set(ui: &mut Ui, label: Label, labels: &[Label], current: usize) -> Opt
     (at != current).then_some(at)
 }
 
-/// Opens the dialog `name` (`tabs`, `borders`, `pageBorders`, `shading`) over the caret's paragraph. `None` for
-/// another name, and while no paragraph holds the caret.
+/// Home › Sort's dialog: the order to sort the selected paragraphs in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct ParagraphSortForm {
+    descending: bool,
+    /// The selection that the dialog opened over; OK sorts no other.
+    #[serde(skip)]
+    selection: Selection,
+    /// A stamp of the paragraphs selected then ([`text_stamp`]): the same positions can hold others after an edit.
+    #[serde(skip)]
+    text: u64,
+}
+
+/// A stamp of the text of the paragraphs that `para.sort` sorts, equal for equal text within one run: whole paragraphs,
+/// also where the selection covers a part, but not a later one that it only ends at the start of.
+fn text_stamp(app: &WordApp) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let (a, b) = app.session.sel.ordered();
+    let end = b.path.last() + usize::from(b.off > 0 || b.path == a.path);
+    let mut hasher = DefaultHasher::new();
+    for block in app.session.doc.container(a.story, &a.path).into_iter().flatten().take(end).skip(a.path.last()) {
+        block.as_para().map(|p| p.plain_text()).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+impl WordForm for ParagraphSortForm {
+    fn key(&self) -> &'static str {
+        "paragraphSort"
+    }
+
+    fn title(&self) -> Label {
+        word(tl!("Sort Paragraphs"))
+    }
+
+    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        let orders = [word(tl!("Ascending")), word(tl!("Descending"))];
+        if let Some(at) = radios(ui, word(tl!("Order")), &orders, usize::from(self.descending)) {
+            self.descending = at == 1;
+        }
+        true
+    }
+
+    /// The page takes no input behind the dialog, but an agent or Read Aloud can still move the selection, and an agent
+    /// or another window on the document can edit the text under it.
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        if self.selection == app.session.sel && self.text == text_stamp(app) {
+            return Ok(());
+        }
+        Err(word(tl!("The selection changed while this dialog was open. Cancel, select the paragraphs and sort again.")))
+    }
+
+    fn keep_on_set(&mut self, before: &Self) {
+        self.selection = before.selection.clone();
+        self.text = before.text;
+    }
+
+    fn commands(&self) -> Vec<(String, Value)> {
+        vec![("para.sort".to_string(), json!({"descending": self.descending}))]
+    }
+}
+
+/// Opens the dialog `name` (`paragraphSort`, `tabs`, `borders`, `pageBorders`, `shading`) over the caret's paragraph.
+/// `None` for another name, and while no paragraph holds the caret.
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let tab = match name {
+        "paragraphSort" => {
+            let form = ParagraphSortForm { descending: false, selection: app.session.sel.clone(), text: text_stamp(app) };
+            return Some(open_form(app, parent, form));
+        }
         "tabs" => {
             let dialog = tabs_dialog(app)?;
             return Some(open_with(app, parent, dialog, DialogHooks { prepare: None, settle: settle_tabs }));
@@ -628,6 +694,106 @@ mod tests {
 
     fn caret_tabs_of(app: &WordApp) -> Option<Vec<TabStop>> {
         app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.tabs.clone())
+    }
+
+    /// Home › Sort asks for the order, and the selected paragraphs move only on OK. The dialog opens on Ascending each
+    /// time, so Enter at once sorts as the button did before it asked.
+    #[test]
+    fn home_sort_sorts_on_ok_in_the_chosen_order() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable as _;
+        use wordcraft_doc::{Pos, StoryRef};
+
+        fn click(h: &mut egui_kittest::Harness<'static, WordApp>, role: Role, name: &str) {
+            h.get_by_role_and_label(role, name).click();
+            h.run_steps(4);
+        }
+        let body = |h: &egui_kittest::Harness<'static, WordApp>| h.state().session.doc.plain_text(StoryRef::Body);
+        let list = "Plums\nApricots\nLemons\nBring two bags";
+        let mut app = app_with(list);
+        app.session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 0), focus: Pos::body(2, 6) });
+        let mut h = harness(app);
+        h.run_steps(2);
+
+        click(&mut h, Role::Button, "Sort");
+        assert_eq!(body(&h), list, "nothing moves before OK");
+        click(&mut h, Role::RadioButton, "Descending");
+        click(&mut h, Role::Button, "OK");
+        assert_eq!(body(&h), "Plums\nLemons\nApricots\nBring two bags");
+
+        click(&mut h, Role::Button, "Sort");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(body(&h), "Apricots\nLemons\nPlums\nBring two bags", "Enter at once sorts ascending");
+        assert!(h.state().canvas.focused(&h.ctx), "the page has the keyboard again");
+    }
+
+    /// OK sorts the paragraphs that the dialog opened over, and no others: an agent can move the selection behind it.
+    /// The order is set here as an agent sets it, through the dialog's fields.
+    #[test]
+    fn sort_paragraphs_sorts_only_what_it_opened_over() {
+        let body = |h: &egui_kittest::Harness<'static, WordApp>| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        let lines = |from: usize, to: usize| json!({"anchor": {"block": from, "off": 0}, "focus": {"block": to, "off": 4}});
+        let text = "Alder\nBirch\nCedar\nPine\nWillow";
+        let mut h = harness(app_with(text));
+        h.state_mut().execute("select.range", lines(0, 2)).expect("the first three lines are selected");
+        let id = crate::dialogs::open(h.state_mut(), "paragraphSort", &json!({})).expect("Sort Paragraphs opens");
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "descending", json!(true)).expect("the order is a field");
+        let fields = h.state().dialog_host.open_dialogs().pop().and_then(|dialog| dialog.fields);
+        assert_eq!(fields, Some(json!({"descending": true})), "the only one: what OK is checked against can't be set");
+
+        h.state_mut().execute("select.range", lines(3, 4)).expect("an agent selects the last two lines");
+        confirm(&mut h, id);
+        assert_eq!(body(&h), text, "no line moves");
+        assert!(!h.state().dialog_host.is_empty(), "the dialog stays open");
+
+        h.state_mut().execute("select.range", lines(0, 2)).expect("the first three lines are selected again");
+        confirm(&mut h, id);
+        assert_eq!(body(&h), "Cedar\nBirch\nAlder\nPine\nWillow");
+    }
+
+    /// The same positions can hold other paragraphs after an edit behind the dialog: OK then sorts nothing. Here
+    /// Cedarwood takes Cedar's place, which leaves the selected letters as they were.
+    #[test]
+    fn sort_paragraphs_refuses_text_edited_under_the_selection() {
+        let body = |h: &egui_kittest::Harness<'static, WordApp>| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        let text = "Alder\nBirch\nCedar\nPine\nWillow";
+        let mut h = harness(app_with(text));
+        h.state_mut()
+            .execute("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 2, "off": 5}}))
+            .expect("the first three lines are selected");
+        let id = crate::dialogs::open(h.state_mut(), "paragraphSort", &json!({})).expect("Sort Paragraphs opens");
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "descending", json!(true)).expect("the order is a field");
+
+        h.state_mut().execute("edit.replaceAll", json!({"text": "Cedar", "with": "Cedarwood^pCedar"})).expect("an agent adds a paragraph");
+        let edited = body(&h);
+        assert_ne!(edited, text, "the text changed");
+        confirm(&mut h, id);
+        assert_eq!(body(&h), edited, "no line moves");
+        assert!(!h.state().dialog_host.is_empty(), "the dialog stays open");
+    }
+
+    /// OK checks the paragraphs that `para.sort` sorts: the caret's own, also with the caret at its start, but not a later
+    /// one that the selection only ends at the start of.
+    #[test]
+    fn sort_paragraphs_checks_the_paragraphs_it_sorts_and_no_others() {
+        let mut h = harness(app_with("Alder\nBirch"));
+        // Whether OK is accepted over a selection from Alder's start to the start of line `to`, after an agent's edit.
+        let mut accepts = |to: usize, old: &str, new: &str| {
+            let range = json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": to, "off": 0}});
+            h.state_mut().execute("select.range", range).expect("the selection is set");
+            let id = crate::dialogs::open(h.state_mut(), "paragraphSort", &json!({})).expect("Sort Paragraphs opens");
+            h.run_steps(2);
+            h.state_mut().execute("edit.replaceAll", json!({"text": old, "with": new})).expect("an agent edits a line");
+            confirm(&mut h, id);
+            h.state().dialog_host.is_empty()
+        };
+        assert!(accepts(1, "Birch", "Beech"), "an edit to Birch, where the selection only ends, doesn't stop OK");
+        assert!(!accepts(0, "Alder", "Ash"), "an edit to Alder, with the caret at its start, stops OK");
     }
 
     /// #320: OK in Borders and Shading applies a box border with the chosen style, colour and

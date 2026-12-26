@@ -1567,6 +1567,7 @@ fn input_dialog_table(id: &str, params: &Value) -> Option<&'static str> {
         "table.split" if no_settings(params) => Some("splitCells"),
         "table.fromText" if no_settings(params) => Some("textToTable"),
         "table.toText" if no_settings(params) => Some("tableToText"),
+        "para.sort" if no_settings(params) => Some("paragraphSort"),
         "para.tabs" if no_settings(params) => Some("tabs"),
         "para.borders" if no_settings(params) => Some("borders"),
         "design.pageBorders" if no_settings(params) => Some("pageBorders"),
