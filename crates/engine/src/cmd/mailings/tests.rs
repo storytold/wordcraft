@@ -240,6 +240,25 @@ fn recipient_csv_blank_prefix_keeps_columns_without_dropping_literal_records() {
 }
 
 #[test]
+fn recipient_csv_uses_the_separator_line_without_merging_it() {
+    let mut s = Session::new(Document::new());
+    let csv = "\u{feff}sep=;\r\nName;City;Email\r\n\"Ada; A\";Riga;ada@example.org";
+    let r = s.run("mailings.recipients", &json!({"csv": csv})).unwrap();
+    assert_eq!(r, json!({"fields": ["Name", "City", "Email"], "records": 1}));
+    assert_eq!(s.merge.rows[0], ["Ada; A", "Riga", "ada@example.org"]);
+
+    // The declared comma wins over the two semicolons in the first field.
+    let data = b64(b"SEP=,\nA;B;C,Oslo\nBob,Riga");
+    s.run("mailings.recipients", &json!({"data": data, "headers": false})).unwrap();
+    assert_eq!(s.merge.rows, [["A;B;C", "Oslo"], ["Bob", "Riga"]]);
+
+    // A quoted field is data, and the shared CSV reader used by table tools keeps literal rows.
+    s.run("mailings.recipients", &json!({"csv": "\"sep=;\",City\nAda,Riga"})).unwrap();
+    assert_eq!(s.merge.headers, ["sep=;", "City"]);
+    assert_eq!(parse_csv("sep=;\nAda;Riga", &RECIPIENT_LIMITS).unwrap()[0], ["sep=", ""]);
+}
+
+#[test]
 fn csv_delimiter_keeps_record_boundaries_and_ties() {
     // Later records cannot choose the header's delimiter.
     assert_eq!(
