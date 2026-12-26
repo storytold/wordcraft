@@ -532,7 +532,7 @@ fn untranslated_interface_text() {
     let _ = app.run("ui.tab", json!({"tab": "Chart Design"}));
     let drawn = frame(&ctx, &mut app);
     record(&app, "tab Chart Design", drawn);
-    for name in ["chartData", "changeChartType", "insertChart"] {
+    for name in ["chartData", "chartTitle", "changeChartType", "insertChart"] {
         let _ = app.run("ui.dialog", json!({"name": name}));
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("dialog {name}"), drawn);
