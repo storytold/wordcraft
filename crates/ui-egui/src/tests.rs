@@ -3124,8 +3124,11 @@ fn renaming_a_saved_file_keeps_autosave_and_replaces_its_recent_entry() {
     let mut a = typed();
     a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
     assert!(a.autosaves());
+    a.run("ui.recentPin", json!({"path": path.to_string_lossy(), "value": true})).unwrap();
     a.run("file.rename", json!({"name": "Notes v2"})).unwrap();
     assert_eq!(a.session.path.as_deref(), Some(renamed.as_path()));
+    assert!(a.ui.recent_pins.contains(renamed.to_string_lossy().as_ref()));
+    assert!(!a.ui.recent_pins.contains(path.to_string_lossy().as_ref()));
     assert!(a.autosaves(), "AutoSave still covers the renamed file");
     assert_eq!(a.ui.recent.first(), Some(&renamed.to_string_lossy().to_string()));
     assert!(!a.ui.recent.contains(&path.to_string_lossy().to_string()), "{:?}", a.ui.recent);

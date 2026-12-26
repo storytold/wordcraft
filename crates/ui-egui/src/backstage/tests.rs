@@ -1424,3 +1424,27 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
     }
 }
+
+#[test]
+fn recent_menu_pins_the_clicked_row_and_unpin_restores_recency() {
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.start_screen();
+        a.ui.recent = vec!["/tmp/newer.docx".into(), "/tmp/older.docx".into()];
+        let mut h = file_page(a, page);
+        recent_row(&h, "newer.docx").unwrap().focus();
+        h.run_steps(2);
+        recent_row(&h, "older.docx").unwrap().click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Pin to list").click();
+        h.run_steps(4);
+        let older = recent_row(&h, "older.docx (Pinned)").unwrap();
+        assert!(older.rect().top() < recent_row(&h, "newer.docx").unwrap().rect().top());
+        older.click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Unpin from list").click();
+        h.run_steps(4);
+        assert!(recent_row(&h, "newer.docx").unwrap().rect().top() < recent_row(&h, "older.docx").unwrap().rect().top());
+        assert!(h.state().ui.backstage && !h.state().has_document());
+    }
+}

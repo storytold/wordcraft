@@ -247,7 +247,12 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             // A thumbnail slot always draws a frame. The paper is the icon's own outline.
             let icon = Picture::painter(Label::Empty, ThumbAspect::new(15, 16), super::recent::file_icon(file))
                 .extent(PictureSize::Thumb(ThumbSize::Medium));
-            let row = ListRow::new(file.name.clone())
+            let name = if app.ui.recent_pins.contains(path.to_string_lossy().as_ref()) {
+                crate::i18n::fmt(tl!("{name} (Pinned)"), &[("name", file.name.as_str())])
+            } else {
+                file.name.clone()
+            };
+            let row = ListRow::new(name.clone())
                 .cells(icx.cells())
                 .layer(true)
                 .detail(folder.clone())
@@ -258,7 +263,7 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             let Some(date) = &file.note else { return row };
             let name = crate::i18n::fmt(
                 tl!("{name}, {folder}, {column} {date}"),
-                &[("name", file.name.as_str()), ("folder", folder.as_str()), ("column", modified.as_str()), ("date", date.as_str())],
+                &[("name", name.as_str()), ("folder", folder.as_str()), ("column", modified.as_str()), ("date", date.as_str())],
             );
             row.cell(MODIFIED, date.clone()).cell_muted(MODIFIED).accessible_name(name)
         });
@@ -280,6 +285,12 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     if let Some(path) = table.menu.as_ref().map(|menu| &menu.key).or(lead.as_ref()) {
         let _ = Menu::context(words.recent_menu.clone(), &table.response).show(ui, |ui, _| {
             let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
+            let pinned = app.ui.recent_pins.contains(path.to_string_lossy().as_ref());
+            let pin = if pinned { tl!("Unpin from list") } else { tl!("Pin to list") };
+            if MenuItem::new(pin.to_string()).show(ui).ran {
+                let result = app.run("ui.recentPin", json!({"path": path.to_string_lossy(), "value": !pinned}));
+                app.backstage_state.open_error = result.err();
+            }
             if MenuItem::new(tl!("Copy path").to_string()).show(ui).ran {
                 let result = app.run("ui.recentCopyPath", json!({"path": path.to_string_lossy()}));
                 app.backstage_state.open_error = result.err();

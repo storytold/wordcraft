@@ -52,6 +52,7 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
     // needs the full path (#8421).
     let mut ui = app.prefs();
     ui.recent.clone_from(&app.ui.recent);
+    ui.recent_pins.clone_from(&app.ui.recent_pins);
     json!({
         "ui": ui,
         "view": app.session.view,

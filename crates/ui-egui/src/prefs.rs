@@ -41,6 +41,8 @@ pub struct Prefs {
     /// Ribbon › Quick Access Toolbar) brings it back. Kept between runs.
     pub quick_access_toolbar: bool,
     pub recent: Vec<String>,
+    /// Pins change the display order only. Unpin restores the document's place by recency.
+    pub recent_pins: std::collections::BTreeSet<String>,
     /// Symbols inserted from the Symbol dialog, most recent first (#321).
     pub recent_symbols: Vec<dialogs_insert::RecentSymbol>,
     /// Saved choices in Insert > Date & Time: format picture.
@@ -206,6 +208,7 @@ impl Default for Prefs {
             ribbon_collapsed: false,
             quick_access_toolbar: true,
             recent: Vec::new(),
+            recent_pins: Default::default(),
             recent_symbols: Vec::new(),
             date_time_format: String::new(),
             date_time_language: String::new(),
@@ -261,6 +264,22 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    /// Filter stale pins after loading or merging another process's recent list.
+    pub(crate) fn restore_recent_pins(&mut self, paths: std::collections::BTreeSet<String>) {
+        self.recent_pins = paths.into_iter().map(|p| expand_recent_path(&p)).filter(|p| self.recent.contains(p)).take(MAX_RECENT).collect();
+    }
+
+    /// Keep recency within each group. Apply the display limit after putting pins first.
+    pub(crate) fn visible_recent(&self) -> std::borrow::Cow<'_, [String]> {
+        let n = self.recent_shown().min(self.recent.len());
+        if self.recent_pins.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.recent[..n]);
+        }
+        let pinned = |path: &&String| self.recent_pins.contains(*path);
+        let rows = self.recent.iter().filter(pinned).chain(self.recent.iter().filter(|p| !pinned(p)));
+        std::borrow::Cow::Owned(rows.take(n).cloned().collect())
+    }
+
     /// How many recent documents to list.
     pub fn recent_shown(&self) -> usize {
         self.recent_count.min(MAX_RECENT)
@@ -277,6 +296,7 @@ impl Settings for Prefs {
         match path {
             [] | ["editing" | "keyboard" | "ribbon" | "panePlaces"] | ["editing", "markup" | "marks" | "autocorrect"] => MergeRule::ByKey,
             ["recent"] => MergeRule::Recent { cap: MAX_RECENT, key: text_key },
+            ["recentPins"] => MergeRule::Entries { key: text_key },
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },

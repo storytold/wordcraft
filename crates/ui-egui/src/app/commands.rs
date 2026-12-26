@@ -488,6 +488,11 @@ impl WordApp {
             }
             let old = old.to_string_lossy();
             self.ui.recent.retain(|r| *r != old);
+            if self.ui.recent_pins.remove(old.as_ref())
+                && let Some(path) = &self.session.path
+            {
+                self.ui.recent_pins.insert(path.to_string_lossy().into_owned());
+            }
         }
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
@@ -683,6 +688,12 @@ impl WordApp {
         {
             self.ui.recent.retain(|r| *r != p);
             self.ui.recent.insert(0, p);
+            // Evict the oldest unpinned document, even if a pin is older.
+            if self.ui.recent.len() > MAX_RECENT
+                && let Some(i) = self.ui.recent.iter().rposition(|r| !self.ui.recent_pins.contains(r))
+            {
+                self.ui.recent.remove(i);
+            }
             self.ui.recent.truncate(MAX_RECENT);
         }
         if !self.session.status.is_empty() {
@@ -1279,6 +1290,7 @@ impl WordApp {
                 }
                 json!({"startScreen": self.ui.start_screen})
             }
+            "ui.recentPin" => return Some(self.pin_recent(s("path"), p.get("value"))),
             "ui.recentCopyPath" => return Some(self.copy_recent_path(s("path"))),
             "ui.recentRemove" => {
                 // Backstage ▸ Home/Open ▸ Recent: take one document off the list (Word's context
@@ -1289,6 +1301,8 @@ impl WordApp {
                 let resolved = crate::prefs::expand_recent_path(path);
                 let before = self.ui.recent.len();
                 self.ui.recent.retain(|r| r != path && r != &resolved);
+                self.ui.recent_pins.remove(path);
+                self.ui.recent_pins.remove(&resolved);
                 if self.ui.recent.len() == before {
                     return Some(Err(format!("`{path}` is not on the recent list")));
                 }
@@ -1303,6 +1317,7 @@ impl WordApp {
             }
             "ui.recentClear" => {
                 // Clear the whole list, as Word's registry clear does for recent documents (#2716).
+                self.ui.recent_pins.clear();
                 let cleared = std::mem::take(&mut self.ui.recent);
                 let mut removed = cleared.len();
                 let mut saved = self.flush_prefs();
@@ -1311,6 +1326,7 @@ impl WordApp {
                 if !self.ui.recent.is_empty() {
                     removed += self.ui.recent.iter().filter(|p| !cleared.contains(p)).count();
                     self.ui.recent.clear();
+                    self.ui.recent_pins.clear();
                     saved = self.flush_prefs();
                 }
                 if !matches!(saved, Some(Err(_))) {
@@ -1463,6 +1479,33 @@ impl WordApp {
             self.status(i18n::fmt(tl!("Recipients: {count}"), &[("count", &records)]));
         }
         r
+    }
+
+    /// Pin only an existing recent document. Omitting the value reads the pin.
+    fn pin_recent(&mut self, path: Option<&str>, value: Option<&Value>) -> Result<Value, String> {
+        let path = path.filter(|p| !p.is_empty()).ok_or("`path` must name a document on the recent list")?;
+        let resolved = crate::prefs::expand_recent_path(path);
+        let Some(entry) = self.ui.recent.iter().find(|r| *r == path || *r == &resolved).cloned() else {
+            return Err(tl!("The document is no longer on the recent list.").into());
+        };
+        let Some(value) = value else { return Ok(json!({"pinned":self.ui.recent_pins.contains(&entry)})) };
+        let pinned = value.as_bool().ok_or("`value` must be true or false")?;
+        if pinned {
+            self.ui.recent_pins.insert(entry.clone());
+        } else {
+            self.ui.recent_pins.remove(&entry);
+        }
+        let saved = self.flush_prefs();
+        if !self.ui.recent.contains(&entry) {
+            return Err(tl!("The document is no longer on the recent list.").into());
+        }
+        let pinned = self.ui.recent_pins.contains(&entry);
+        if !matches!(saved, Some(Err(_))) {
+            self.status(if pinned { tl!("Pinned to the recent list") } else { tl!("Unpinned from the recent list") });
+        }
+        let mut reply = json!({"pinned":pinned});
+        add_saved(&mut reply, saved);
+        Ok(reply)
     }
 
     fn copy_recent_path(&mut self, path: Option<&str>) -> Result<Value, String> {
@@ -1675,6 +1718,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.caretAnimation"
             | "ui.startScreen"
             | "ui.citations.provider"
+            | "ui.recentPin"
             | "ui.recentCopyPath"
             | "ui.recentRemove"
             | "ui.recentClear"

@@ -400,3 +400,31 @@ fn lists_keep_the_entries_another_process_added() {
     assert_eq!(open(&dir).lock().get().ink_pens, merged);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #4913: pinning is a preference, independent of how recently a document was used.
+#[test]
+fn recent_pins_survive_restart_and_new_opens_but_not_remove_or_clear() {
+    let dir = store_dir("pinned-recent");
+    let mut a = app().with_settings(open(&dir));
+    let pinned = "/tmp/pinned.docx";
+    a.ui.recent = (0..crate::MAX_RECENT - 1).map(|i| format!("/tmp/doc{i}.docx")).collect();
+    a.ui.recent.push(pinned.into());
+    assert!(a.run("ui.recentPin", json!({"path":"/tmp/unknown.docx","value":true})).is_err());
+    let saved = a.run("ui.recentPin", json!({"path":pinned,"value":true})).unwrap();
+    assert_eq!(saved["saved"], true);
+    let mut b = app().with_settings(open(&dir));
+    b.session.path = Some("/tmp/latest.docx".into());
+    b.run("caret.docStart", json!({})).unwrap();
+    assert!(b.ui.recent.iter().any(|path| path == pinned));
+    assert_eq!(b.run("ui.recentPin", json!({"path":pinned})).unwrap()["pinned"], true);
+    b.run("ui.recentRemove", json!({"path":pinned})).unwrap();
+    b.ui.recent.push(pinned.into());
+    assert_eq!(b.run("ui.recentPin", json!({"path":pinned})).unwrap()["pinned"], false);
+    b.run("ui.recentPin", json!({"path":pinned,"value":true})).unwrap();
+    b.run("ui.recentClear", json!({})).unwrap();
+    let mut c = app().with_settings(open(&dir));
+    assert!(c.ui.recent.is_empty());
+    c.ui.recent.push(pinned.into());
+    assert_eq!(c.run("ui.recentPin", json!({"path":pinned})).unwrap()["pinned"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}

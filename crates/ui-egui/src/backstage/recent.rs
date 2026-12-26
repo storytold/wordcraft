@@ -165,10 +165,10 @@ impl Details {
 }
 
 pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> Vec<RecentFile> {
-    let paths = &app.ui.recent[..app.ui.recent_shown().min(app.ui.recent.len())];
+    let paths = app.ui.visible_recent();
     let agent_linked = app.agent_roots().is_some();
     let viewports = app.windows.viewports(ui.ctx());
-    let stamps = app.recent_details.refresh(ui.ctx(), paths, agent_linked, viewports);
+    let stamps = app.recent_details.refresh(ui.ctx(), &paths, agent_linked, viewports);
     let env = Env::of(ui);
     // Keep the same subsecond precision as the file's timestamp at minute and day boundaries.
     // The web app has no local metadata, and its target does not support SystemTime::now().

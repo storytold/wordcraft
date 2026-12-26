@@ -24,6 +24,7 @@ impl WordApp {
         ui.keyboard = Shortcuts(self.session.keymap().clone());
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
+        ui.recent_pins = ui.recent_pins.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
         ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
         ui
     }
@@ -39,6 +40,8 @@ impl WordApp {
         self.ui.font_picker.recent = recent_fonts;
         let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
         self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
+        let pins = std::mem::take(&mut self.ui.recent_pins);
+        self.ui.restore_recent_pins(pins);
         // Settings from before the theme setting: their dark-mode switch picks Dark or Light.
         if let Some(dark) = self.ui.legacy_dark.take() {
             self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };
@@ -175,6 +178,7 @@ impl WordApp {
     fn take_merged_lists(&mut self, merged: Prefs) {
         let mut seen_recent = std::collections::HashSet::with_capacity(merged.recent.len());
         self.ui.recent = merged.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
+        self.ui.restore_recent_pins(merged.recent_pins);
         self.ui.recent_symbols = merged.recent_symbols;
         self.ui.recent_colors = merged.recent_colors;
         self.ui.font_picker.recent = recent_fonts_from(merged.font_picker.recent.iter().map(String::as_str));
