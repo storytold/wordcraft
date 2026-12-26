@@ -20,6 +20,7 @@ mod grid;
 mod header_legacy_float;
 mod inline_table_wrap;
 mod joined;
+mod justified_room;
 mod keep_next_section;
 mod ligature;
 mod line_end_kern;
@@ -10715,7 +10716,7 @@ fn a_word_overruns_a_justified_line_of_many_spaces_by_less() {
     let natural = n as f32 * a + n as f32 * sw + the;
     let full = probe.last_section.text_width();
     let text = format!("{} the {}", vec!["a"; n].join(" "), vec!["tail"; 30].join(" "));
-    let share = 0.3337 + 0.215 / n as f32;
+    let share = n as f32 / (3 * n - 2) as f32;
     assert!(share < 0.34 && n as f32 * sw * 0.25 > 0.36 * (the + sw), "the word, not the spaces, sets the limit");
     // 0.345 of the word overruns by more than Word allows here (0.338), less than the old 0.355.
     for (overrun, words) in [((share - 0.004) * (the + sw), n + 1), (0.345 * (the + sw), n)] {
@@ -10727,7 +10728,7 @@ fn a_word_overruns_a_justified_line_of_many_spaces_by_less() {
 /// Measured in Word for Mac (compatibility mode 15, justified paragraphs of one repeated word,
 /// the right indent leaving room for N words plus one more that fits only if the spaces shrink):
 /// the spaces give up at most a quarter of their width, and a word with the space before it may
-/// overrun the line by at most 0.3337 + 0.215 / n of its own width, n the line's spaces ("nn"
+/// overrun the line by at most n / (3 n - 2) of its own width, n the line's spaces ("nn"
 /// fitted with its line's spaces 14.5% shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
 /// early and short ones too late.
 #[test]
@@ -10757,7 +10758,7 @@ fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
         let w = pl.x_of(0, word.len()).unwrap() - pl.x_of(0, 0).unwrap();
         let sw = pl.x_of(0, word.len() + 1).unwrap() - pl.x_of(0, word.len()).unwrap();
         let spaces = n as f32 * sw;
-        let room = (0.25 * spaces).min((0.3337 + 0.215 / n as f32) * (w + sw));
+        let room = (0.25 * spaces).min(n as f32 / (3 * n - 2) as f32 * (w + sw));
         let width = |overrun: f32| (n + 1) as f32 * w + spaces - overrun;
         let text = vec![word; 3 * n].join(" ");
         let full = probe.last_section.text_width();
@@ -13392,7 +13393,7 @@ fn unequal_formats_lay_out_in_linear_time() {
     crate::test_fonts();
     // Runs whose formats never compare equal (NaN spacing from a hostile file) each get a style;
     // finding a run's style must not compare it against every earlier one.
-    let doc = |n: usize| {
+    let doc = |align: Align, n: usize| {
         let mut p = wordcraft_doc::Paragraph::with_text("", Default::default());
         p.text = "ab ".repeat(n);
         p.runs = (0..n)
@@ -13401,13 +13402,16 @@ fn unequal_formats_lay_out_in_linear_time() {
                 props: wordcraft_doc::CharProps { spacing: Some(f32::NAN), bold: Some(i % 2 == 0), ..Default::default() },
             })
             .collect();
+        p.props.align = Some(align);
         let mut d = Document::from_text("");
         d.body = vec![wordcraft_doc::para_block(p)];
         d
     };
-    let (t1, tk, ratio) = layout_time_ratio(doc, 5_000, &LayoutOptions::default());
+    let (t1, tk, ratio) = layout_time_ratio(|n| doc(Align::Left, n), 5_000, &LayoutOptions::default());
     eprintln!("t(n) {t1:.4} s, t(8n) {tk:.4} s, ratio {ratio:.1}");
     assert!(ratio < 24.0, "8x the runs took {ratio:.1}x the time ({t1:.4} s → {tk:.4} s): not linear");
+    // Justified, the NaN widths also reach how far the line's spaces can shrink.
+    assert!(!lay(&doc(Align::Justify, 10)).pages.is_empty());
 }
 
 #[test]
