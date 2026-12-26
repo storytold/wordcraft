@@ -19,15 +19,21 @@ mod objects;
 pub(crate) use objects::ObjectLookup;
 mod text;
 
+/// Table-cell `source` for nesting a structure entry under `Table` -> `TR` -> `TH`/`TD`.
+fn table_source(story: StoryRef, path: &DocPath) -> Option<(StoryRef, DocPath)> {
+    (matches!(story, StoryRef::Part(_)) || path.0.len() >= 4).then(|| (story, path.clone()))
+}
+
 /// Where a link annotation's `OBJR` attaches in the structure tree.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum LinkTag {
     /// Inside an existing `Tag::Link` group at `(para, child)` in `Exporter::tags`, with
     /// reading-order position `at` as fallback.
     Group { para: usize, child: usize, at: (usize, usize) },
-    /// Outside any paragraph (for example a header or footer artifact), as its own `Link`
-    /// structure element placed at reading-order position `at`.
-    Standalone((usize, usize)),
+    /// Outside any paragraph (for example a header or footer artifact, or an inline object), as
+    /// its own `Link` structure element placed at reading-order position `at` (and nested inside
+    /// `source` when inside a table cell).
+    Standalone { at: (usize, usize), source: Option<(StoryRef, DocPath)> },
 }
 
 pub(crate) struct LinkRect {
@@ -37,6 +43,9 @@ pub(crate) struct LinkRect {
     pub(crate) y1: f32,
     pub(crate) quad: Option<krilla::geom::Quadrilateral>,
     pub(crate) target: String,
+    /// An inline object has its own rectangle even if adjacent linked text uses the same address,
+    /// and text links never merge across it.
+    pub(crate) object: bool,
     /// Adjacent horizontal text can share a rectangle. Pictures keep their own.
     pub(crate) merge_horizontal: bool,
     /// Neighbouring axis-aligned turned text with the same target can share a rectangle.
@@ -45,6 +54,8 @@ pub(crate) struct LinkRect {
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
     pub(crate) at: (usize, usize),
+    /// Table cell `(story, path)` when this standalone link came from inside a table cell.
+    pub(crate) source: Option<(StoryRef, DocPath)>,
 }
 
 pub(crate) struct Exporter<'a> {
@@ -238,6 +249,7 @@ impl Exporter<'_> {
                     me.draw(s, d);
                 }
             }),
+            Draw::Link { .. } => {}
             _ => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
         }
     }
@@ -276,11 +288,12 @@ impl Exporter<'_> {
             g.children.insert(0, Node::Leaf(annot_id));
             return;
         }
-        let at = match tag {
-            LinkTag::Group { at, .. } | LinkTag::Standalone(at) => at,
+        let (at, source) = match tag {
+            LinkTag::Group { at, .. } => (at, None),
+            LinkTag::Standalone { at, source } => (at, source),
         };
         let g = TagGroup::with_children(Tag::Link, vec![Node::Leaf(annot_id)]);
-        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, at });
+        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at });
     }
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
@@ -316,6 +329,7 @@ impl Exporter<'_> {
                     me.draw(s, d);
                 }
             }),
+            Draw::Link { .. } => {}
             _ => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
         }
     }
@@ -352,7 +366,7 @@ impl Exporter<'_> {
         self.at.1 = 0;
         for it in &page.header {
             let draws = shown.draws(it, &dopts);
-            self.picture_links(&draws, page_bounds);
+            self.object_links(&draws, page_bounds, None);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -362,7 +376,7 @@ impl Exporter<'_> {
         self.at.1 = usize::MAX;
         for it in &page.footer {
             let draws = shown.draws(it, &dopts);
-            self.picture_links(&draws, page_bounds);
+            self.object_links(&draws, page_bounds, None);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -372,7 +386,13 @@ impl Exporter<'_> {
         for (i, it) in page.items.iter().enumerate() {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);
-            self.picture_links(&draws, page_bounds);
+            let source = match it {
+                Placed::Lines { story, path, .. } | Placed::Image { story, path, .. } | Placed::Graphic { story, path, .. } => {
+                    table_source(*story, path)
+                }
+                _ => None,
+            };
+            self.object_links(&draws, page_bounds, source);
             match it {
                 // Note continuation notices share the decoration story but carry a block path.
                 Placed::Lines { story, path, para, l0, l1, .. } if *story != wordcraft_layout::DECOR_STORY || !path.0.is_empty() => {
