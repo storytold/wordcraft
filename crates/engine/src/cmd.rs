@@ -440,26 +440,33 @@ pub fn paste_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
     insert_text(s, text, false, None, Pasting::default()).map(|_| ())
 }
 
+/// [`paste_text`] with an optional enclosing hyperlink preserved from replaced text.
+pub(crate) fn paste_text_with_link(s: &mut Session, text: &str, link: Option<(String, bool)>) -> Result<(), CmdError> {
+    insert_text(s, text, false, None, Pasting { smart_space: false, rev: None, link }).map(|_| ())
+}
+
 /// [`paste_text`] for a paste that may need the space after sentence punctuation: once a control's
 /// placeholder is gone and the selection deleted, the text gets the same space a pasted fragment
 /// does (see `paste::wants_space`), in the same revision and undo step.
 pub(crate) fn paste_text_spaced(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    insert_text(s, text, false, None, Pasting { smart_space: true, rev: None }).map(|_| ())
+    insert_text(s, text, false, None, Pasting { smart_space: true, rev: None, link: None }).map(|_| ())
 }
 
 /// [`paste_text`] in the given insertion revision (tracked changes on), for text that belongs to
 /// another paste, such as the space in front of a tracked move.
 pub(crate) fn paste_text_in(s: &mut Session, text: &str, rev: Option<u32>) -> Result<(), CmdError> {
-    insert_text(s, text, false, None, Pasting { smart_space: false, rev }).map(|_| ())
+    insert_text(s, text, false, None, Pasting { smart_space: false, rev, link: None }).map(|_| ())
 }
 
 /// How [`insert_text`] treats pasted text.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Pasting {
     /// Put a space first when the text lands right after sentence punctuation.
     smart_space: bool,
     /// The revision of the insertion, instead of a new one.
     rev: Option<u32>,
+    /// Enclosing hyperlink `(url, has_hyperlink_style)` preserved by Replace.
+    link: Option<(String, bool)>,
 }
 
 /// Insert typed text in a chosen language without losing caret formatting or tracked changes.
@@ -493,6 +500,14 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
     // Pasted text is text: pending properties left by AutoCorrect don't give it a symbol's font (#2036).
     if !enter {
         props = props.without_symbol();
+    }
+    if let Some((url, hyperlink_style)) = pasting.link
+        && props.link.is_none()
+    {
+        props.link = Some(url);
+        if hyperlink_style && props.style.is_none() {
+            props.style = Some("Hyperlink".into());
+        }
     }
     if let Some(language) = language {
         props.lang = Some(language.to_string());

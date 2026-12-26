@@ -925,7 +925,8 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     let mut replaced = 0;
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
-        super::paste_text(s, &f.rep.unwrap_or_default())?;
+        let link = match_enclosing_link(&s.doc, &f.a, &f.b);
+        super::paste_text_with_link(s, &f.rep.unwrap_or_default(), link)?;
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -1045,23 +1046,56 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     Ok(json!({"replaced": n}))
 }
 
+/// The hyperlink shared by every non-deleted run overlapping `a..b` in one paragraph,
+/// paired with whether the first overlapping run carried the `"Hyperlink"` character style.
+fn match_enclosing_link(doc: &wordcraft_doc::Document, a: &Pos, b: &Pos) -> Option<(String, bool)> {
+    if a >= b || a.story != b.story || a.path != b.path {
+        return None;
+    }
+    let para = doc.para_at(a)?;
+    let mut off = 0usize;
+    let mut found: Option<(&str, bool)> = None;
+    for run in &para.runs {
+        let start = off;
+        let end = off.saturating_add(run.len);
+        off = end;
+        if end <= a.off || start >= b.off || run.props.del.is_some() {
+            continue;
+        }
+        let url = run.props.link.as_deref()?;
+        match found {
+            None => found = Some((url, run.props.style.as_deref() == Some("Hyperlink"))),
+            Some((prev, _)) if prev == url => {}
+            Some(_) => return None,
+        }
+    }
+    found.map(|(url, style)| (url.to_string(), style))
+}
+
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
     for Found { a, b, rep, .. } in results.into_iter().rev() {
         let with = rep.unwrap_or_default();
+        let link = match_enclosing_link(&s.doc, &a, &b);
         if s.doc.settings.track_changes {
             // Same path as a single replace, so the change is a reviewable revision.
             s.sel = Selection { anchor: a, focus: b };
-            super::paste_text(s, &with)?;
+            super::paste_text_with_link(s, &with, link)?;
             continue;
         }
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
-        let props = s.doc.para_at(&a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
+        let mut props = s.doc.para_at(&a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
+        if link.is_none() && props.link.is_some() {
+            props = props.unlinked();
+        }
         let len = s.doc.para_at(&b).map_or(0, |p| p.len());
         let mut at = s.doc.delete_range(&a, &b)?;
         for (k, part) in with.split(['\r', '\u{2029}']).enumerate() {
             if k > 0 {
                 at = s.doc.split_paragraph(&at)?;
+                if props.link.is_some() {
+                    props = props.unlinked();
+                }
             }
             if !part.is_empty() {
                 at = s.doc.insert_text(&at, part, &props)?;
@@ -1252,6 +1286,100 @@ mod replace_all_tests {
         assert!(err.to_string().contains("per story"), "{err}");
         assert_eq!(s.doc, before);
         assert_eq!(s.sel, selection);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReplaceMode {
+        Single,
+        All,
+        AllTracked,
+    }
+
+    fn link_spans(s: &Session) -> Vec<(String, Option<String>)> {
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        let mut out: Vec<(String, Option<String>)> = Vec::new();
+        let mut off = 0usize;
+        for r in &p.runs {
+            let text = p.text[off..off + r.len].to_string();
+            off += r.len;
+            if r.props.del.is_some() || text.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some((prev_text, prev_link)) if *prev_link == r.props.link => prev_text.push_str(&text),
+                _ => out.push((text, r.props.link.clone())),
+            }
+        }
+        out
+    }
+
+    fn run_replace(s: &mut Session, find: &str, with: &str, mode: ReplaceMode) {
+        s.run("caret.docStart", &json!({})).unwrap();
+        match mode {
+            ReplaceMode::Single => {
+                let first = s.run("edit.replace", &json!({"text": find, "with": with})).unwrap();
+                assert_eq!(first["replaced"], 0);
+                let second = s.run("edit.replace", &json!({"text": find, "with": with})).unwrap();
+                assert_eq!(second["replaced"], 1);
+            }
+            ReplaceMode::All => {
+                let r = s.run("edit.replaceAll", &json!({"text": find, "with": with})).unwrap();
+                assert_eq!(r["replaced"], 1);
+            }
+            ReplaceMode::AllTracked => {
+                s.run("review.trackChanges", &json!({"on": true})).unwrap();
+                let r = s.run("edit.replaceAll", &json!({"text": find, "with": with})).unwrap();
+                assert_eq!(r["replaced"], 1);
+                s.run("review.acceptAll", &json!({})).unwrap();
+            }
+        }
+    }
+
+    /// #11891: Replace, Replace All, and Replace All with Track Changes all keep a hyperlink iff
+    /// the entire matched text lies inside that single link.
+    #[test]
+    fn replace_and_replace_all_preserve_only_enclosing_hyperlinks() {
+        let u1 = "https://example.com/";
+        let u2 = "https://other.example/";
+        let s = |v: &str| Some(v.to_string());
+        for mode in [ReplaceMode::Single, ReplaceMode::All, ReplaceMode::AllTracked] {
+            // 1. Whole match is a link: see [docs] -> see [help]
+            let mut d = Session::new(Document::from_text("see docs"));
+            d.sel = Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 8) };
+            d.run("insert.link", &json!({"url": u1})).unwrap();
+            run_replace(&mut d, "docs", "help", mode);
+            assert_eq!(link_spans(&d), vec![("see ".into(), None), ("help".into(), s(u1))]);
+
+            // 2. Match inside a longer link leaves one unbroken link: [see teh docs] -> [see the docs]
+            let mut d = Session::new(Document::from_text("see teh docs"));
+            d.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 12) };
+            d.run("insert.link", &json!({"url": u1})).unwrap();
+            run_replace(&mut d, "teh", "the", mode);
+            assert_eq!(link_spans(&d), vec![("see the docs".into(), s(u1))]);
+
+            // 3. Match starts in a link and extends into plain text: [docs] page -> help pages
+            let mut d = Session::new(Document::from_text("docs page"));
+            d.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 4) };
+            d.run("insert.link", &json!({"url": u1})).unwrap();
+            run_replace(&mut d, "docs page", "help pages", mode);
+            assert_eq!(link_spans(&d), vec![("help pages".into(), None)]);
+
+            // 4. Match starts in plain text and enters a link: see [docs] -> read help
+            let mut d = Session::new(Document::from_text("see docs"));
+            d.sel = Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 8) };
+            d.run("insert.link", &json!({"url": u1})).unwrap();
+            run_replace(&mut d, "see docs", "read help", mode);
+            assert_eq!(link_spans(&d), vec![("read help".into(), None)]);
+
+            // 5. Match spans two adjacent different URLs -> plain text
+            let mut d = Session::new(Document::from_text("foo bar"));
+            d.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 4) };
+            d.run("insert.link", &json!({"url": u1})).unwrap();
+            d.sel = Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 7) };
+            d.run("insert.link", &json!({"url": u2})).unwrap();
+            run_replace(&mut d, "foo bar", "baz qux", mode);
+            assert_eq!(link_spans(&d), vec![("baz qux".into(), None)]);
+        }
     }
 }
 
