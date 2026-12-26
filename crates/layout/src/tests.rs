@@ -20,9 +20,11 @@ mod grid;
 mod header_legacy_float;
 mod inline_table_wrap;
 mod joined;
+mod justified_room;
 mod keep_next_section;
 mod ligature;
 mod line_end_kern;
+mod line_extent;
 pub(crate) mod linear;
 mod missing_glyphs;
 mod nbsp;
@@ -1886,18 +1888,20 @@ fn a_word_whose_advances_alternate_is_measured_by_its_sum() {
 #[test]
 fn a_word_is_measured_by_the_sum_of_its_advances() {
     // The measurement as the scan this replaces took it: the clusters up to the first break
-    // opportunity that isn't a hyphenation point, their advance, spaces aside.
+    // opportunity that isn't a hyphenation point, their advance, the spaces at its end aside.
     let scan = |clusters: &[para::Cluster], hyph: &[u32], c0: usize| -> f32 {
         let mut done = false;
-        let mut word = 0.0f32;
+        let (mut word, mut spaces) = (0.0f32, 0.0f32);
         for (k, c) in (c0..clusters.len()).map(|k| (k, &clusters[k])) {
             let end = c.break_after && hyph.binary_search(&(k as u32)).is_err();
             if done {
                 break;
             }
             done = end;
+            spaces += c.adv;
             if c.kind != para::ClKind::Space {
-                word += c.adv;
+                word += spaces;
+                spaces = 0.0;
             }
         }
         word
@@ -7063,15 +7067,18 @@ fn a_tab_before_a_word_longer_than_a_line_stays() {
 #[test]
 fn a_tab_whose_word_would_not_fit_after_the_next_stop_stays() {
     use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
-    let mut d = Document::from_text("Head\tWonderful");
-    let l = lay(&d);
-    let w = l.caret(&Pos::body(0, 14)).unwrap().x - l.caret(&Pos::body(0, 5)).unwrap().x;
-    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
-        p.indent_right = Some(468.0 - (100.0 + w - 5.0));
-        p.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
-    })
-    .unwrap();
-    assert_eq!(tab_lines(&d).iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 5]);
+    // A no-break space keeps the space before it inside the word, which is as wide as both.
+    for (word, short) in [("Wonderful", 5.0), ("Won \u{a0}derful", 1.0)] {
+        let mut d = Document::from_text(&format!("Head\t{word}"));
+        let l = lay(&d);
+        let w = l.caret(&Pos::body(0, 5 + word.len())).unwrap().x - l.caret(&Pos::body(0, 5)).unwrap().x;
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+            p.indent_right = Some(468.0 - (100.0 + w - short));
+            p.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
+        })
+        .unwrap();
+        assert_eq!(tab_lines(&d).iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 5], "{word:?}");
+    }
 }
 
 /// A centre positional tab whose word doesn't fit goes to the next line with it: the room there
@@ -10714,7 +10721,7 @@ fn a_word_overruns_a_justified_line_of_many_spaces_by_less() {
     let natural = n as f32 * a + n as f32 * sw + the;
     let full = probe.last_section.text_width();
     let text = format!("{} the {}", vec!["a"; n].join(" "), vec!["tail"; 30].join(" "));
-    let share = 0.3337 + 0.215 / n as f32;
+    let share = n as f32 / (3 * n - 2) as f32;
     assert!(share < 0.34 && n as f32 * sw * 0.25 > 0.36 * (the + sw), "the word, not the spaces, sets the limit");
     // 0.345 of the word overruns by more than Word allows here (0.338), less than the old 0.355.
     for (overrun, words) in [((share - 0.004) * (the + sw), n + 1), (0.345 * (the + sw), n)] {
@@ -10726,7 +10733,7 @@ fn a_word_overruns_a_justified_line_of_many_spaces_by_less() {
 /// Measured in Word for Mac (compatibility mode 15, justified paragraphs of one repeated word,
 /// the right indent leaving room for N words plus one more that fits only if the spaces shrink):
 /// the spaces give up at most a quarter of their width, and a word with the space before it may
-/// overrun the line by at most 0.3337 + 0.215 / n of its own width, n the line's spaces ("nn"
+/// overrun the line by at most n / (3 n - 2) of its own width, n the line's spaces ("nn"
 /// fitted with its line's spaces 14.5% shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
 /// early and short ones too late.
 #[test]
@@ -10756,7 +10763,7 @@ fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
         let w = pl.x_of(0, word.len()).unwrap() - pl.x_of(0, 0).unwrap();
         let sw = pl.x_of(0, word.len() + 1).unwrap() - pl.x_of(0, word.len()).unwrap();
         let spaces = n as f32 * sw;
-        let room = (0.25 * spaces).min((0.3337 + 0.215 / n as f32) * (w + sw));
+        let room = (0.25 * spaces).min(n as f32 / (3 * n - 2) as f32 * (w + sw));
         let width = |overrun: f32| (n + 1) as f32 * w + spaces - overrun;
         let text = vec![word; 3 * n].join(" ");
         let full = probe.last_section.text_width();
@@ -13391,7 +13398,7 @@ fn unequal_formats_lay_out_in_linear_time() {
     crate::test_fonts();
     // Runs whose formats never compare equal (NaN spacing from a hostile file) each get a style;
     // finding a run's style must not compare it against every earlier one.
-    let doc = |n: usize| {
+    let doc = |align: Align, n: usize| {
         let mut p = wordcraft_doc::Paragraph::with_text("", Default::default());
         p.text = "ab ".repeat(n);
         p.runs = (0..n)
@@ -13400,13 +13407,16 @@ fn unequal_formats_lay_out_in_linear_time() {
                 props: wordcraft_doc::CharProps { spacing: Some(f32::NAN), bold: Some(i % 2 == 0), ..Default::default() },
             })
             .collect();
+        p.props.align = Some(align);
         let mut d = Document::from_text("");
         d.body = vec![wordcraft_doc::para_block(p)];
         d
     };
-    let (t1, tk, ratio) = layout_time_ratio(doc, 5_000, &LayoutOptions::default());
+    let (t1, tk, ratio) = layout_time_ratio(|n| doc(Align::Left, n), 5_000, &LayoutOptions::default());
     eprintln!("t(n) {t1:.4} s, t(8n) {tk:.4} s, ratio {ratio:.1}");
     assert!(ratio < 24.0, "8x the runs took {ratio:.1}x the time ({t1:.4} s → {tk:.4} s): not linear");
+    // Justified, the NaN widths also reach how far the line's spaces can shrink.
+    assert!(!lay(&doc(Align::Justify, 10)).pages.is_empty());
 }
 
 #[test]
@@ -14335,15 +14345,20 @@ fn autofit_sizes_columns_by_their_content() {
     let l = lay(&d);
     let (&[(sx, _, _)], &[(lx, _, _)]) = (&para_at(&l, &[0, 0, 0, 0])[..], &para_at(&l, &[0, 0, 1, 0])[..]) else { panic!("lines missing") };
     assert!(lx - sx < 80.0, "the short column is {}pt wide", lx - sx);
-    // A grid column narrower than its longest word grows; the others give up the difference.
-    let mut t = Table::new(1, 3, 468.0);
-    t.grid = vec![400.0, 20.0, 48.0];
-    t.rows[0].cells[1].blocks = vec![text("Unbreakable")];
-    let mut d = Document::from_text("After");
-    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
-    let l = lay(&d);
-    let [(_, _, n)] = para_at(&l, &[0, 0, 1, 0])[..] else { panic!("line missing") };
-    assert_eq!(n, 1, "the word is broken over {n} lines");
+    // A grid column narrower than its longest word grows; the others give up the difference. A
+    // no-break space keeps the space before it inside the word.
+    for word in ["Unbreakable", "on \u{a0}21.10.2026"] {
+        let mut t = Table::new(1, 3, 468.0);
+        t.grid = vec![400.0, 20.0, 48.0];
+        t.rows[0].cells[1].blocks = vec![text(word)];
+        let mut d = Document::from_text("After");
+        let (min, max) = crate::measure_table_columns(&d, &t)[1];
+        assert!((max - min).abs() < 0.01, "{word:?} is one word, {min} of {max} wide");
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let [(_, _, n)] = para_at(&l, &[0, 0, 1, 0])[..] else { panic!("line missing") };
+        assert_eq!(n, 1, "{word:?} is broken over {n} lines");
+    }
 }
 
 /// #11535: empty unnumbered paragraphs contribute margins, but their indents alone
@@ -22321,10 +22336,23 @@ fn a_row_of_hyphens_wraps_at_any_hyphen_like_word() {
 }
 
 /// docxide-pdf `dot-open-token*`: UAX #14 allows a break between a full stop and an opening
-/// parenthesis, Word doesn't. The first width that wraps `Deed 2023.(Example` breaks at the space.
+/// parenthesis or a numero sign, Word doesn't (`dot-numero-*`). The first width that wraps
+/// `Deed 2023.(Example` breaks at the space.
 #[test]
-fn a_full_stop_before_a_parenthesis_is_no_break() {
-    let text = "Deed 2023.(Example";
+fn a_full_stop_before_a_parenthesis_or_numero_sign_is_no_break() {
+    first_wrap("Deed 2023.(Example", ["Deed ", "2023.(Example"]);
+    first_wrap("before station.№4", ["before ", "station.№4"]);
+}
+
+/// docxide-pdf `nbsp-space-space-before-nbsp`: a no-break space after an ordinary one keeps the
+/// words on both sides together, as in Word.
+#[test]
+fn a_space_before_a_no_break_space_is_no_break() {
+    first_wrap("Leading on \u{a0}21.10.2026", ["Leading ", "on \u{a0}21.10.2026"]);
+}
+
+/// The two lines of `text` at the first width that wraps it.
+fn first_wrap(text: &str, expected: [&str; 2]) {
     for m in 100..=540 {
         let mut d = Document::from_text(text);
         d.last_section.margin_right = m as f32;
@@ -22344,7 +22372,7 @@ fn a_full_stop_before_a_parenthesis_is_no_break() {
         if lines.len() < 2 {
             continue; // still fits on one line at this width
         }
-        assert_eq!(lines, ["Deed ", "2023.(Example"], "the first wrap breaks at the space");
+        assert_eq!(lines, expected, "the first wrap of {text:?}");
         return;
     }
     panic!("no width in the sweep wrapped the paragraph");

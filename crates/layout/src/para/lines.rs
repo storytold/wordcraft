@@ -109,6 +109,8 @@ struct Scan {
     last_plain: Option<(usize, f32)>,
     /// Where the spaces before the current word start.
     word_from: f32,
+    /// The width of the line's spaces before `word_from`, after its last tab.
+    kept_w: f32,
     /// Where the current run of spaces starts; a zero-width marker in it (a bookmark, hidden
     /// text) doesn't end it.
     space_from: f32,
@@ -121,10 +123,8 @@ struct Scan {
     pending_tab: Option<(usize, TabStop, f32)>,
     /// The text after a pending decimal tab looked at so far for its '.'.
     decimal: Option<DecimalScan>,
-    /// The width of the spaces so far on this line, after its last tab ...
+    /// The width of the spaces so far on this line, after its last tab.
     space_w: f32,
-    /// ... and how many there are.
-    space_n: u32,
     /// A tab at the first line's hanging-indent stop.
     hanging_tab: Option<usize>,
     /// Whether spaces after the last tab so far may shrink (true initially and after left/default
@@ -402,6 +402,7 @@ impl<'e> Breaker<'e> {
             last_break: None,
             last_plain: None,
             word_from: left,
+            kept_w: 0.0,
             space_from: left,
             hyph_ok: self.hyph_limit == 0 || self.lines.iter().rev().take_while(|l| l.hyphen.is_some()).count() < self.hyph_limit,
             end: LineEnd::Para,
@@ -409,7 +410,6 @@ impl<'e> Breaker<'e> {
             pending_tab: None,
             decimal: None,
             space_w: 0.0,
-            space_n: 0,
             hanging_tab: None,
             shrink_tab: true,
             non_left_tabs: Vec::new(),
@@ -596,11 +596,14 @@ impl<'e> Breaker<'e> {
         let rp = &self.rp;
         let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
+        let top = rp.text_alignment == Some(wordcraft_doc::props::TextAlignment::Top);
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
-            // its other characters (a line of only them takes the paragraph mark's), measured in
-            // Word for Windows with 9 pt text and 11–20 pt tabs, spaces and ideographic spaces.
+            // its other characters, measured in Word for Windows with 9 pt text and 11–20 pt
+            // tabs, spaces and ideographic spaces. A line of only them takes the paragraph mark's
+            // size when it holds the mark, else its own: in Word's PDFs a tab, or spaces before a
+            // picture too wide for the line.
             // Floating and hidden drawings have no inline extent; their anchor font takes no height.
             let anchor = matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0;
             if matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab) || anchor || c0 + k < dropped {
@@ -619,7 +622,7 @@ impl<'e> Breaker<'e> {
                 // Word sizes a line by a legacy check box as by text of the box's size (measured
                 // with Arial at 10 and 20 pt: a 20 pt box's line is 23 pt, times the spacing).
                 // The box is drawn on the unshifted baseline, so the line still holds all of it.
-                let (a, d) = st.line_extent();
+                let (a, d) = st.line_extent(false);
                 let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
                 let (ca, cd) = ((a * k).max(c.obj_h), (d * k).max(c.obj_d));
                 (ca, cd, ca + cd)
@@ -642,8 +645,8 @@ impl<'e> Breaker<'e> {
                 // clusters whose components vary in height, which the line grows to fit; `run_h`
                 // keeps the tallest individual component height so multiple spacing does not sum
                 // independently maximised ascent and descent extents.
-                let (a, d) = st.line_extent();
-                let a = a.max(c.obj_h + st.shift);
+                let (a, d) = st.line_extent(top);
+                let a = a.max(c.obj_h + st.shift + if top { st.top_aligned_growth() } else { 0.0 });
                 let d = d.max(c.obj_d);
                 let h = if c.run_h > 0.0 { c.run_h } else { a + d };
                 (a, d, h)
@@ -657,13 +660,27 @@ impl<'e> Breaker<'e> {
             ex.text |=
                 math || check_box || holds_text || !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
         }
-        if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
-            && let Some(st) = pl.styles.get(self.mark_style as usize)
+        if !any && c1 < self.n {
+            let blanks = pl.clusters.get(c0..c1).into_iter().flatten().filter(|c| matches!(c.kind, ClKind::Space | ClKind::Tab));
+            for (a, d) in blanks.filter_map(|c| pl.styles.get(c.style as usize)).map(|s| s.line_extent(false)) {
+                (ex.asc, ex.desc) = (ex.asc.max(a), ex.desc.max(d));
+                ex.single = ex.single.max(a + d);
+            }
+        }
+        if ex.asc == 0.0
+            && ex.desc == 0.0
+            && let Some(mark) = self.mark_extent(pl)
         {
-            // A raised or lowered mark moves its line's box like raised text.
-            (ex.asc, ex.desc) = st.shifted(st.ascent, st.descent);
+            (ex.asc, ex.desc) = mark;
         }
         ex
+    }
+
+    /// The ascent and descent of a line that holds only the paragraph mark: a raised or lowered
+    /// mark moves its line's box like raised text.
+    fn mark_extent(&self, pl: &ParaLayout) -> Option<(f32, f32)> {
+        let st = pl.styles.get(self.mark_style as usize)?;
+        Some(st.shifted(st.ascent, st.descent, self.rp.text_alignment == Some(wordcraft_doc::props::TextAlignment::Top)))
     }
 
     /// The line's height, baseline and text extent.
@@ -837,7 +854,7 @@ impl<'e> Breaker<'e> {
     fn empty_last_line(&mut self, pl: &ParaLayout) {
         let rp = &self.rp;
         let grid = self.grid.as_ref();
-        let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| s.shifted(s.ascent, s.descent)).unwrap_or((10.0, 3.0));
+        let (asc, desc) = self.mark_extent(pl).unwrap_or((10.0, 3.0));
         let natural = asc + desc;
         let h = match (rp.line_spacing, grid) {
             (LineSpacing::Multiple(m), Some(g)) => g.snap_height(natural) * m,
@@ -1092,7 +1109,7 @@ impl Scan {
         let j = self.j;
         // Only the spaces after a line's last tab shrink (measured in Word for Mac).
         self.space_w = 0.0;
-        self.space_n = 0;
+        self.kept_w = 0.0;
         resolve_tab(pl, &mut self.pending_tab, &mut self.xs, self.c0, self.x, &mut self.x);
         let rp = &bk.rp;
         let ptab = ptab_at(bk, pl, j);
@@ -1228,12 +1245,15 @@ impl Scan {
         let advance = pl.atomic_advance(j);
         let absorbs = self.absorbs(pl, advance);
         let shrink = if bk.shrink_spaces && self.shrink_tab {
-            space_room(self.space_w, self.space_n, self.x + advance - pl.auto_space_after(j) - self.word_from)
+            space_room(self.space_w, self.kept_w, self.x + advance - pl.auto_space_after(j) - self.word_from)
         } else {
             0.0
         };
+        // Word keeps to the limit of the shrinking spaces: text a hundredth of a point past it wraps
+        // (docxide-pdf `squeeze-keep-slack`), so there only a thousandth is left for rounding.
+        let limit = self.right_edge + (shrink + 0.001).max(0.01);
         let fits = absorbs
-            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
+            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= limit
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
         if !fits && pl.is_edit_boundary(c.start) {
@@ -1257,7 +1277,6 @@ impl Scan {
         self.x += c.adv;
         if c.kind == ClKind::Space {
             self.space_w += c.adv;
-            self.space_n = self.space_n.saturating_add(1);
         }
         self.shift_pending_tab(pl);
         if is_display {
@@ -1265,7 +1284,7 @@ impl Scan {
             return true;
         }
         if c.break_after {
-            self.note_break(bk, pl, c, shrink);
+            self.note_break(bk, pl, c, limit);
         }
         self.j += 1;
         false
@@ -1332,8 +1351,9 @@ impl Scan {
         self.end = if self.j >= n { LineEnd::Para } else { LineEnd::Wrap };
     }
 
-    /// The cluster (already on the line) is followed by a break opportunity, or a hyphenation point.
-    fn note_break(&mut self, bk: &mut Breaker, pl: &ParaLayout, c: &Cluster, shrink: f32) {
+    /// The cluster (already on the line) is followed by a break opportunity, or a hyphenation point,
+    /// where the line may end if its hyphen stays within `limit`.
+    fn note_break(&mut self, bk: &mut Breaker, pl: &ParaLayout, c: &Cluster, limit: f32) {
         let j = self.j;
         if pl.hyph_after.binary_search(&(j as u32)).is_err() {
             self.last_break = Some(j);
@@ -1341,9 +1361,10 @@ impl Scan {
             // From the start of the spaces before the word, all of them: Word lets a word after a
             // run of spaces ("terms      and") overrun as far as the word and the run allow.
             self.word_from = if matches!(c.kind, ClKind::Space | ClKind::Marker) { self.space_from } else { self.x };
+            self.kept_w = self.space_w - (self.x - self.word_from);
         } else if self.hyph_ok
             && !pl.clusters.get(j + 1).is_some_and(|n| n.kind == ClKind::Text && n.g1 <= n.g0)
-            && self.x - line_end_kern(pl, j) + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= self.right_edge + shrink + 0.01
+            && self.x - line_end_kern(pl, j) + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= limit
         {
             self.last_break = Some(j);
         }

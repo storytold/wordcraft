@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::props::{
-    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont, Underline, VertAlign,
+    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextAlignment, TextColor, ThemeFont,
+    Underline, VertAlign,
 };
 use crate::styles::{StyleKind, StyleSheet};
 
@@ -235,6 +236,9 @@ pub struct ResolvedPara {
     pub auto_space_dn: bool,
     /// Lines snap to the document grid, when the section has one.
     pub snap_to_grid: bool,
+    /// How characters of different sizes line up on a line (see `ParaProps::text_alignment`).
+    #[serde(default)]
+    pub text_alignment: Option<TextAlignment>,
     /// Indents in characters (left, right, first line; 0 = in points), which win over the
     /// point values; see [`ResolvedPara::set_char_unit`].
     #[serde(default)]
@@ -344,6 +348,7 @@ impl ResolvedPara {
             auto_space_de: p.auto_space_de.unwrap_or(true),
             auto_space_dn: p.auto_space_dn.unwrap_or(true),
             snap_to_grid: p.snap_to_grid.unwrap_or(true),
+            text_alignment: p.text_alignment,
             indent_chars: [p.indent_left_chars, p.indent_right_chars, p.indent_first_chars]
                 .map(|c| c.filter(|c| c.is_finite()).unwrap_or(0.0).clamp(-MAX_CHARS, MAX_CHARS)),
             space_lines: [p.space_before_lines, p.space_after_lines].map(|l| l.filter(|l| l.is_finite()).unwrap_or(0.0).clamp(0.0, MAX_LINES)),

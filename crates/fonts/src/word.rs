@@ -945,6 +945,15 @@ pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
     v
 }
 
+/// The external leading of `face` in font units, as Windows reports it: what of the hhea line gap
+/// the OS/2 win ascent and descent don't already cover.
+pub fn external_leading(face: &crate::FontFace) -> f64 {
+    let Some((h, o)) = face.skrifa().and_then(|f| Some((f.hhea().ok()?, f.os2().ok()?))) else { return 0.0 };
+    let win = f64::from(o.us_win_ascent()) + f64::from(o.us_win_descent());
+    let hhea = f64::from(h.ascender().to_i16()) - f64::from(h.descender().to_i16());
+    (f64::from(h.line_gap().to_i16()) - (win - hhea)).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,1 @@
+- 2026-12-26 · Match Word's height of lines of only tabs or spaces, of top-aligned lines with lowered text and of lines with characters an old Times New Roman lacks; keep `st.№4` and words held by a no-break space on one line; let a justified line's spaces shrink as far as Word does.

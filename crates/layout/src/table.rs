@@ -281,19 +281,24 @@ fn measure_para(p: &wordcraft_doc::Paragraph, env: &crate::para::ParaEnv) -> (f3
     let pl = crate::para::layout_para(p, env);
     let rp = &pl.rp;
     let indents = rp.indent_left.max(0.0) + rp.indent_right.max(0.0) + rp.indent_first.max(0.0);
-    let (mut word, mut min) = (0.0f32, 0.0f32);
+    // Spaces count in a word when it goes on after them (held by a no-break space).
+    let (mut word, mut spaces, mut min) = (0.0f32, 0.0f32, 0.0f32);
     for c in &pl.clusters {
         match c.kind {
-            ClKind::Text | ClKind::Object(_) => word += c.adv.max(0.0),
+            ClKind::Text | ClKind::Object(_) => {
+                word += spaces + c.adv.max(0.0);
+                spaces = 0.0;
+            }
+            ClKind::Space => spaces += c.adv.max(0.0),
             ClKind::Marker => {}
             _ => {
                 min = min.max(word);
-                word = 0.0;
+                (word, spaces) = (0.0, 0.0);
             }
         }
         if c.break_after {
             min = min.max(word);
-            word = 0.0;
+            (word, spaces) = (0.0, 0.0);
         }
     }
     min = min.max(word);
@@ -2294,25 +2299,22 @@ fn para_content(pl: &ParaLayout) -> (f32, f32) {
     for c in &pl.clusters {
         let adv = if c.adv.is_finite() { c.adv.clamp(0.0, UNBOUNDED) } else { 0.0 };
         match c.kind {
-            ClKind::Space => {
-                lo = lo.max(word);
-                word = 0.0;
-                spaces += adv;
-            }
+            ClKind::Space => spaces += adv,
             ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak => {
                 lo = lo.max(word);
                 hi = hi.max(line);
                 (word, line, spaces) = (0.0, 0.0, 0.0);
             }
             _ => {
-                word += adv;
+                // Spaces count in a word that goes on after them (held by a no-break space).
+                word += adv + if word > 0.0 { spaces } else { 0.0 };
                 line += spaces + adv;
                 spaces = 0.0;
-                if c.break_after {
-                    lo = lo.max(word);
-                    word = 0.0;
-                }
             }
+        }
+        if c.break_after {
+            lo = lo.max(word);
+            word = 0.0;
         }
     }
     (lo.max(word) + indents, hi.max(line) + indents)
