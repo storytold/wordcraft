@@ -105,14 +105,9 @@ impl WordApp {
         // the scale of the page as drawn, including fit modes.
         if matches!(id, "caret.pageUp" | "caret.pageDown")
             && let Some(map) = params.as_object_mut()
-            && let Some(view) = self.canvas.view_rect()
-            && let Some(page) = self.canvas.shown.pages.first()
-            && page.scale > 0.0
+            && let Some(height) = self.canvas.viewport_height()
         {
-            let height = f64::from(view.height()) / page.scale;
-            if height.is_finite() && height > 0.0 {
-                map.entry("viewportHeight").or_insert_with(|| json!(height));
-            }
+            map.entry("viewportHeight").or_insert_with(|| json!(height));
         }
         // All ordinary Paste controls use the same system clipboard formats.
         let bitmap_if_empty = match system_clipboard::fill(self, id, &mut params) {

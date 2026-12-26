@@ -176,6 +176,10 @@ pub struct CanvasState {
     pub keep_view: bool,
     /// A heading navigation click aligns its page against the navigation pane, not just visible.
     pub(crate) nav_to_caret: bool,
+    /// The visible height of the page view in document points while this pass runs its page keys:
+    /// the keys are handled before the pass stores `shown`, so a window resized in this frame
+    /// would otherwise still show the previous frame's height.
+    pub(crate) pass_viewport_height: Option<f64>,
     /// Reading controls (as opposed to window resizes) must reflow at once.
     pub(crate) read_force_reflow: bool,
     /// Web Layout's width follows the window once a drag has settled, not on every frame of it.
@@ -435,6 +439,17 @@ impl CanvasState {
         self.shown.canvas.map(|_| self.shown.view)
     }
 
+    /// The visible height inside the rulers in document points, at the scale of the page as drawn:
+    /// this pass's while its page keys run, else the last pass's.
+    pub fn viewport_height(&self) -> Option<f64> {
+        let height = self.pass_viewport_height.or_else(|| {
+            let view = self.view_rect()?;
+            let page = self.shown.pages.first()?;
+            (page.scale > 0.0).then(|| f64::from(view.height()) / page.scale)
+        })?;
+        (height.is_finite() && height > 0.0).then_some(height)
+    }
+
     /// Every page's rectangle on screen in the last pass, in page order, including pages scrolled out of view.
     pub fn laid_page_rects(&self) -> &[Rect] {
         &self.shown.laid
@@ -506,6 +521,7 @@ impl Default for CanvasState {
             keep_view: false,
             nav_to_caret: false,
             read_force_reflow: false,
+            pass_viewport_height: None,
             web_viewport: Default::default(),
             page_side: None,
             web_force_reflow: false,
@@ -1000,7 +1016,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
                 ran = true;
+                app.canvas.pass_viewport_height = body.pages.first().filter(|p| p.scale > 0.0).map(|p| f64::from(body.view.rect.height()) / p.scale);
                 let response = run_page_tool(app, ui, layout, body, pass);
+                app.canvas.pass_viewport_height = None;
                 // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
                 // the menu acts on it (the page tool takes the primary button only).
                 if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {
