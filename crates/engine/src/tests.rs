@@ -35,6 +35,7 @@ mod paste_table_in_cell;
 mod replace_all_caret;
 mod revision_checks;
 mod similar;
+mod table_merge;
 mod table_sort;
 mod typing;
 mod unbold_pasted;
