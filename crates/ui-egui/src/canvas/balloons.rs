@@ -6,6 +6,7 @@ use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PlacedPage;
 use craft::review::ui::{BalloonItem, BalloonPlace, CommentBalloons, CommentEdit};
 use craft::review::{CommentAnchor, CommentMessage, CommentThread, Revision, RevisionKind, ThreadId};
+use craft::ui::canvas::{CanvasScrollbars, ShownBars};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Role, Show};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
@@ -81,6 +82,12 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
     // `PageView` already consumed `ui`'s vertical flow; scope the balloons to the canvas viewport so
     // `CommentBalloons` sizes its `Leaders` clip to `view` instead of a 0-height strip at the bottom.
+    // The viewport's scroll bars are painted by now, so the column and the cards end before them (#11865). The horizontal
+    // bar shows only while the pages and their columns are wider than the viewport.
+    let bars = if out.layout.size.width > f64::from(view.width()) { ShownBars::Both } else { ShownBars::Vertical };
+    let view = CanvasScrollbars::clear_of(ui, view, false, bars);
+    // A card is never wider than the cleared view, or its right edge would lie under the clip.
+    let width = width.min(view.width());
     let shown = ui
         .scope_builder(egui::UiBuilder::new().max_rect(view), |ui| {
             ui.set_clip_rect(view.intersect(ui.clip_rect()));
@@ -179,9 +186,9 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit, addressed_message
                 let _ = app.run("review.reply", json!({"id": id, "text": text.trim_end()}));
             }
         }
-        CommentEdit::Resolve { thread, .. } => {
+        CommentEdit::Mark { thread, marked: resolved, .. } | CommentEdit::Resolve { thread, resolved, .. } => {
             if let Some(id) = app_id(thread) {
-                let _ = app.run("review.resolveComment", json!({"id": id}));
+                let _ = app.run("review.resolveComment", json!({"id": id, "value": resolved}));
             }
         }
         CommentEdit::Delete { index, .. } => {
@@ -320,7 +327,8 @@ fn thread_of(app: &WordApp, id: u32, page: usize, anchor: Pos2, color: Color32) 
         messages,
         statuses: Vec::new(),
         reply_statuses: Vec::new(),
-        marked: false,
+        // The checkmark and Resolve/Reopen show the same saved discussion state.
+        marked: root.resolved,
         locked: false,
         resolved: root.resolved,
     })

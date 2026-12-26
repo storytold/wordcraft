@@ -66,12 +66,12 @@ pub use para::{InlineObject, Paragraph, Run};
 pub use props::{Align, CharProps, ParaProps, Rgb, TextColor};
 pub use section::SectionProps;
 pub use shrink::FitState;
-pub use styles::{Style, StyleKind, StyleSheet};
+pub use styles::{FontTheme, Style, StyleKind, StyleSheet};
 pub use table::{Cell, Row, Table};
 
 mod review;
 
-pub use review::{AUTO_TEXT_GALLERY, BuildingBlock, Comment, QUICK_PARTS_GALLERY, Revision, RevisionKind};
+pub use review::{AUTO_TEXT_GALLERY, BuildingBlock, Comment, CompareHfFlags, QUICK_PARTS_GALLERY, Revision, RevisionKind};
 
 mod block;
 mod compare;
@@ -149,6 +149,10 @@ pub struct Document {
     /// Cumulative fit-to-page typography reduction state; internal tracking outside user-visible custom properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_state: Option<shrink::FitState>,
+    /// The header/footer selection flags as they were before Compare changed them (#5837). Not a
+    /// user-visible property.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_hf: Option<CompareHfFlags>,
 }
 
 #[cfg(test)]

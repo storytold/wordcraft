@@ -247,7 +247,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     {
         s.activate(id)?;
         return Ok(
-            json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
+            json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
         );
     }
     let password = p::str(v, "password");
@@ -281,14 +281,14 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         s.password = password.map(crate::io::Password::new);
     }
     Ok(
-        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
+        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
     )
 }
 
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in
 /// `data`, the same ones `read_document` decodes), else the head of the file at `path`.
 /// `FileText::from_bytes` keeps it only when it can be written back as it is.
-fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
+pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     if let Some(data) = p::str(v, "data") {
         // `read_document` has already refused a text it cannot decode.
         return super::insert::base64_decode(data).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default();
@@ -298,7 +298,14 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let max = u64::try_from(super::md_source::MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-        crate::io::read_file_head(path, max).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default()
+        match crate::io::read_file_head(path, max) {
+            Ok(bytes) => super::md_source::FileText::from_bytes(&bytes),
+            Err(_) => {
+                // Neither the path nor the I/O error text: both can carry a filename.
+                log::warn!("file.open: cannot read the head of the Markdown file");
+                super::md_source::FileText::default()
+            }
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -346,6 +353,7 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
+    super::references::refresh_template_fields(&mut doc);
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {
         s.set_document(doc);
     } else {
@@ -471,9 +479,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Err(CmdError::Params(format!("`format` is \"{FORMAT_WORD_2003}\" or \"{FORMAT_FLAT_OPC}\", and only for an .xml file")));
         }
     }
-    // Undone below if the write fails: a failed save (no permission, disk full, a bad path)
-    // must not leave the document's own save stamps — zoom, modified/created, author, revision —
-    // changed, or a later save would persist them for a write that never actually happened.
+    // Keep the new save stamps only when the write succeeds and saves the active document.
     let before_stamp =
         (s.doc.settings.zoom, s.doc.core.last_modified_by.clone(), s.doc.core.created.clone(), s.doc.core.modified.clone(), s.doc.core.revision);
     s.stamp_save();
@@ -531,7 +537,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
         None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, allow_in_place),
     };
-    if written.is_err() || as_copy {
+    if written.is_err() || as_copy || !saves_document {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
     let stamp = written.map_err(CmdError::Failed)?;
@@ -803,7 +809,7 @@ fn info(s: &mut Session, _: &Value) -> CmdResult {
         "path": s.path.as_ref().map(|p| p.to_string_lossy().to_string()),
         "dirty": s.dirty,
         "pages": l.pages.len(),
-        "words": s.doc.word_count(),
+        "words": s.word_count(),
         "paragraphs": s.doc.paragraph_count(),
         "properties": s.doc.core,
         "trackChanges": s.doc.settings.track_changes,
@@ -1000,7 +1006,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         "parts": parts,
         "selection": {"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus), "text": s.selected_text()},
         "pages": l.pages.len(),
-        "words": s.doc.word_count(),
+        "words": s.word_count(),
         "sections": s.doc.sections().iter().map(|(end, sp)| json!({"endBlock": end, "props": sp})).collect::<Vec<_>>(),
         "comments": s.doc.comments.len(),
         "trackChanges": s.doc.settings.track_changes,

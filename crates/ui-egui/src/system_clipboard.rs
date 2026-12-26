@@ -327,6 +327,10 @@ fn has_copied_content(r: &Value) -> bool {
 /// the system clipboard is unreachable (e.g. Linux Wayland/Flatpak without `data-control` or X11
 /// access, #10254). Returns whether native clipboard ownership was published.
 pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_text: &str) -> bool {
+    matches!(offer_with_fallback(ctx, items, plain_text), Ok(Written::Written))
+}
+
+fn offer_with_fallback(ctx: &egui::Context, items: &[ClipItem], plain_text: &str) -> Result<Written, ClipboardError> {
     let result = ClipboardHandle::of(ctx).offer(items);
     if let Err(e) = &result {
         log::warn!("clipboard: {e}");
@@ -334,7 +338,21 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
     if matches!(result, Err(ClipboardError::Unavailable)) && !plain_text.is_empty() {
         ctx.copy_text(plain_text.to_owned());
     }
-    matches!(result, Ok(Written::Written))
+    result
+}
+
+/// A recent file path replaces the system clipboard with text only. It must not be mistaken
+/// for the document fragment from the last Copy, even if the clipboard is still ours.
+pub(crate) fn copy_path(app: &mut WordApp, path: &str) -> Result<bool, String> {
+    let failed = || tl!("Couldn't copy the document path.").to_string();
+    let ctx = app.ctx.as_ref().ok_or_else(failed)?;
+    let written = match offer_with_fallback(ctx, &[ClipItem::Text(path.into())], path) {
+        Ok(Written::Written) => true,
+        Err(ClipboardError::Unavailable) => false,
+        Ok(Written::Fenced) | Err(_) => return Err(failed()),
+    };
+    app.clipboard_published = false;
+    Ok(written)
 }
 
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
@@ -1352,6 +1370,22 @@ mod tests {
                 })
                 .collect()
         })
+    }
+
+    #[test]
+    fn copying_a_recent_path_reports_fallback_and_releases_document_clipboard_ownership() {
+        let mut a = app_with_write_error(|| ClipboardError::Unavailable);
+        let path = "/tmp/report.docx";
+        a.ui.recent = vec![path.into()];
+        a.clipboard_published = true;
+        let result = a.run("ui.recentCopyPath", json!({"path": path})).unwrap();
+        assert_eq!(copied_texts(a.ctx.as_ref().unwrap()), [path]);
+        assert_eq!(result, json!({"copied": false, "queued": true}));
+        assert!(!a.clipboard_published);
+        let mut failed = app_with_write_error(|| ClipboardError::Busy);
+        failed.ui.recent = a.ui.recent.clone();
+        assert!(failed.run("ui.recentCopyPath", json!({"path": path})).is_err());
+        assert!(copied_texts(failed.ctx.as_ref().unwrap()).is_empty());
     }
 
     #[test]

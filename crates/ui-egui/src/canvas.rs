@@ -213,6 +213,19 @@ pub struct CanvasState {
     pub(crate) ime_preedit_range: Option<std::ops::Range<usize>>,
     pub context_issue: Option<serde_json::Value>,
     pub context_synonyms: Option<serde_json::Value>,
+    /// Where in the selection the right click that opened the context menu landed, when its proofing rows are for the
+    /// word there rather than for the selection or the caret.
+    pub(crate) context_click: Option<Pos>,
+    /// The text of the paragraph that the rows' word is in, at `context_click` or else at the caret, when they were looked
+    /// up: the same place in a paragraph that has changed may hold another occurrence of the word.
+    context_text: Option<String>,
+    /// The document's layout and the selection when the proofing rows were looked up: while the layout is still the
+    /// same, so are the text and its proofing marks.
+    context_basis: (std::sync::Weak<DocLayout>, wordcraft_engine::Selection),
+    /// The pass in which proofing rows last went from the open context menu (not a flag, as one pass can show the menu
+    /// twice: to measure it and to draw it). The ids of the menu's rows are made with it, and in the next pass the first
+    /// row gets the keyboard if it was on one that went.
+    context_rows_went: Option<u64>,
     /// The right-click context menu is open (the mini toolbar stands down while it is).
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
@@ -223,8 +236,10 @@ pub struct CanvasState {
     pub(crate) context_paste_serial: u64,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
-    /// The selection the mini toolbar was put away for by a click outside the document (the
-    /// ribbon, a pane, the status bar); it comes back when the selection changes.
+    /// The selection the mini toolbar is put away for: after a click outside the document (the
+    /// ribbon, a pane, the status bar), or because Find or the accessibility checker made it to
+    /// show text (`mini_toolbar::put_away`). It comes back when the selection changes, on a press
+    /// in the document, or when the user selects with a command, also the same text.
     pub mini_dismissed: Option<wordcraft_engine::Selection>,
     /// Crop mode (Picture Format › Crop) is on for the picture here (`crop`).
     pub(crate) crop: Option<wordcraft_doc::Pos>,
@@ -518,6 +533,10 @@ impl Default for CanvasState {
             ime_preedit_range: None,
             context_issue: None,
             context_synonyms: None,
+            context_click: None,
+            context_text: None,
+            context_basis: Default::default(),
+            context_rows_went: None,
             context_menu_open: false,
             context_menu_at: None,
             context_paste: None,
@@ -612,7 +631,13 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
 /// The layout the pass shows, after the viewport sizes are settled.
 fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ui: &Ui) -> Arc<DocLayout> {
     let reflow_anchor = update_viewport(app, full, metrics, side, ui);
+    let asked = (app.canvas.table_preview, app.canvas.command_preview.clone());
     let layout = shown_layout(app);
+    // `shown_layout` takes the preview that Insert › Table's grid or the mini toolbar asked for, and neither asks again
+    // before the real run. A measuring run puts the request back: without that, the page lost the preview for a frame.
+    if ui.is_sizing_pass() {
+        (app.canvas.table_preview, app.canvas.command_preview) = asked;
+    }
     if let Some(anchor) = reflow_anchor
         && let Some(page) = reading_anchor_page(&layout, &anchor)
     {

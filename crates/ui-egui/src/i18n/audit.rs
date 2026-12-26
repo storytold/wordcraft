@@ -418,7 +418,8 @@ fn runtime_data_is_exempt_and_wording_is_not() {
 /// prints the missing-translation report (`report_catalog_gaps`). `cargo xtask i18n-report` runs it
 /// with `--nocapture`; `cargo xtask test` and `ci` run it that way instead of in the main test run.
 /// It can also run with the other tests: input is synthetic and timed by `TIME`, Read Aloud never
-/// starts a speech thread, and process-wide names other tests change are gathered every frame.
+/// starts a speech thread, process-wide names other tests change are gathered every frame, and the
+/// tests that set Language packs wait while it checks the page that lists them.
 #[test]
 fn untranslated_interface_text() {
     let ctx = crate::test_harness::context();
@@ -446,6 +447,11 @@ fn untranslated_interface_text() {
     }
     for pane in wordcraft_engine::cmd::options::PANES {
         let _ = app.run("ui.backstage", json!({"value": true, "page": "options", "pane": pane}));
+        // Options › Language lists the installed Language packs, which belong to the process, by their
+        // own names, and the check leaves out the names of the packs that it finds. The tests that set
+        // packs must not take them away in between (#11881).
+        let _turn =
+            (pane == "language").then(|| crate::language_packs::tests::BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("File › Options › {pane}"), drawn);
     }

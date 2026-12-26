@@ -55,6 +55,14 @@ pub fn editing_restricted(doc: &Document) -> bool {
     doc.settings.protection.as_deref().is_some_and(|m| m != "none")
 }
 
+/// Compare cannot resolve revisions in an original whose change tracking is locked.
+pub(super) fn check_compare_original(doc: &Document) -> Result<(), CmdError> {
+    if doc.settings.protection.as_deref() == Some("trackedChanges") {
+        return Err(CmdError::Disabled("review.compare: document protection is in effect for the original document".into()));
+    }
+    Ok(())
+}
+
 /// May `author` edit inside the range?
 fn editable_by(r: &PermRange, author: &str) -> bool {
     r.everyone() || (!r.editor.is_empty() && r.editor.eq_ignore_ascii_case(author.trim()))
@@ -328,6 +336,10 @@ pub(crate) fn greyed_out(s: &Session, id: &str, facts: impl FnOnce() -> Facts) -
 /// lets it run as long as it only changes the exceptions (checked afterwards with
 /// [`outside_unchanged`]).
 pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool, CmdError> {
+    // Refuse before Session::run forces tracking on. An explicit original is checked after load.
+    if id == "review.compare" && p::str(params, "original").is_none() {
+        check_compare_original(&s.doc)?;
+    }
     let Some(mode) = s.doc.settings.protection.as_deref() else { return Ok(false) };
     if always_allowed(id, params) {
         return Ok(false);
@@ -672,10 +684,11 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
     let editable: HashSet<u32> = s.doc.perm_ranges().iter().filter(|r| editable_by(r, &s.author)).map(|r| r.id).collect();
     // Count the preceding objects once. Each adjacent marker can then use the matching
     // object directly, forwards for starts and backwards for ends, even with short storage.
-    let index = before.chars().filter(|c| *c == OBJ).count();
+    let index = before.chars().inspect(|_| wordcraft_doc::work::steps(1)).filter(|c| *c == OBJ).count();
     let w = OBJ.len_utf8();
     let mut off = p.off;
     for (ch, object) in after.chars().zip(para.objects.iter().skip(index)) {
+        wordcraft_doc::work::steps(1);
         if ch != OBJ || !matches!(object, InlineObject::PermStart { id, .. } if editable.contains(id)) {
             break;
         }
@@ -686,6 +699,7 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
     }
     if let Some(objects) = para.objects.get(..index) {
         for (ch, object) in before.chars().rev().zip(objects.iter().rev()) {
+            wordcraft_doc::work::steps(1);
             if ch != OBJ || !matches!(object, InlineObject::PermEnd { id } if editable.contains(id)) {
                 break;
             }

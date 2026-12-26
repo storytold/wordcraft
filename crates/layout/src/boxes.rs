@@ -439,7 +439,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
                 mark_top = mark_line_top(&pl, y + lead);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
-                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
+                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
+                    .filter(|_| mark_hidden && !shows_nothing)
+                    .map(|j| j.with_previous(taken.as_ref().map(|t| t.joint)))
+                    .or(joint);
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
                     let at = ObjFrame {
@@ -538,6 +541,9 @@ pub(crate) fn mark_alone(pl: &ParaLayout, k: usize) -> bool {
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
 pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
+    // The label's line, and the room it needs up to its text past the left indent added below.
+    // Found once: `label_line` reads through the first line's clusters.
+    let label_room = pl.label.as_ref().map(|lab| (pl.label_line(), lab.text_x - pl.rp.indent_left.max(0.0)));
     let widest = pl
         .lines
         .iter()
@@ -560,8 +566,14 @@ pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
                 }
                 right - left
             };
-            // The first line reserves this room again when laid out at the smaller width.
-            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 }
+            let label = label_room.filter(|&(at, _)| at == li).map_or(0.0, |(_, room)| room);
+            if li == 0 {
+                // The first line reserves its indent again when laid out at the smaller width.
+                text + pl.rp.indent_first.max(label).max(0.0)
+            } else {
+                // After an opening page break the text starts at the left indent, not past the label.
+                text.max(label)
+            }
         })
         .fold(0.0f32, f32::max);
     widest + pl.rp.indent_left.max(0.0) + pl.rp.indent_right.max(0.0)
@@ -854,9 +866,8 @@ pub(crate) struct Joint {
     baseline: f32,
     left: f32,
     end: f32,
-    /// The room under the line for the paragraph's bottom border: what follows the shared line
-    /// starts below it.
-    room: f32,
+    /// The lowest edge occupied by the shared line and its bottom borders.
+    pub(crate) bottom: f32,
 }
 
 impl Joint {
@@ -871,7 +882,17 @@ impl Joint {
         }
         let end = pl.x_of(li, pl.text_len)?;
         let (top, height, baseline) = (y + last.top - first.top, last.height, last.baseline - last.top);
-        Some(Joint { next: block + 1, page: 0, col: 0, top, height, baseline, left: x, end: x + end, room })
+        let bottom = top + height + room;
+        Some(Joint { next: block + 1, page: 0, col: 0, top, height, baseline, left: x, end: x + end, bottom })
+    }
+
+    /// A shorter paragraph can continue the same line. Its own baseline and end guide the
+    /// next join, but the space already occupied by the earlier paragraphs still counts.
+    pub(crate) fn with_previous(mut self, previous: Option<Joint>) -> Self {
+        if let Some(previous) = previous {
+            self.bottom = self.bottom.max(previous.bottom);
+        }
+        self
     }
 
     /// Paragraph `p`, block `i`, arriving at `joint`: whether its mark is hidden, whether it shows
@@ -893,11 +914,6 @@ impl Joint {
         (mark_hidden, shows_nothing, taken)
     }
 
-    /// The bottom of the shared line, with the room for the first paragraph's bottom border.
-    pub(crate) fn bottom(&self) -> f32 {
-        self.top + self.height + self.room
-    }
-
     /// How the next paragraph `q`, laid out `width` wide, goes on from here: how far below the
     /// shared line's top it starts (its first line's text sits on this paragraph's baseline, not
     /// above it), and the areas it keeps clear of: its first line, this paragraph's text, down to
@@ -915,8 +931,8 @@ impl Joint {
         // line can be taller than the real one (a large word that wraps off the narrower shared
         // line), so its height can't be used here.
         let below = self.top + gap + probe.row_est + 0.01;
-        if self.bottom() > below {
-            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom() - below), true, None, WrapText::BothSides, AreaKind::Joint));
+        if self.bottom > below {
+            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom - below), true, None, WrapText::BothSides, AreaKind::Joint));
         }
         (gap, areas)
     }
@@ -986,7 +1002,7 @@ impl TakenUp {
     fn end(taken: Option<&TakenUp>, ctx: &mut Ctx, (y, after): (f32, f32), outer: Option<Joining>) -> f32 {
         let Some(t) = taken else { return y + after };
         ctx.joined = outer;
-        y.max(t.joint.bottom()) + after
+        y.max(t.joint.bottom) + after
     }
 }
 

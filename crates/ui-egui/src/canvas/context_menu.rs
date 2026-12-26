@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use craft::behavior::overlay::{Align, Side};
 use craft::behavior::{Metrics, Sense};
@@ -20,6 +21,7 @@ use craft::ui::style::{ComponentStyle, StyleCx, SurfaceKind};
 use egui::{Pos2, Rect, Response, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
+use super::Pos;
 use crate::WordApp;
 
 /// Comfort spacing (in screen points) between the context menu and its companion mini toolbar,
@@ -446,10 +448,93 @@ pub(crate) fn companion_side(menu_side: Option<Side>, menu_rect: Option<Rect>, a
 }
 
 /// The spelling suggestions and synonyms the context menu offers for the selection or the word
-/// at the caret.
-pub(super) fn context_suggestions(app: &mut WordApp) {
-    app.canvas.context_issue = app.session.run("review.suggestions", &json!({})).ok().filter(|v| !v.is_null());
-    app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({})).ok().and_then(|v| v.get("synonyms").cloned());
+/// at the caret, or with `clicked` ([`clicked_in_selection`]) for the word there.
+pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
+    app.canvas.context_issue = app.session.run("review.suggestions", &json!({"pos": clicked})).ok().filter(|v| !v.is_null());
+    // The thesaurus takes a word, not a place; without one it is the caret's.
+    let word = clicked.as_ref().and_then(|at| {
+        let (a, b) = wordcraft_engine::cmd::review::thesaurus_word(&app.session, at)?;
+        app.session.doc.para_at(&a)?.text.get(a.off..b.off).map(str::to_string)
+    });
+    let synonyms = app.session.run("review.thesaurus", &json!({"word": word})).ok().and_then(|v| v.get("synonyms").cloned());
+    // A word without synonyms has no row, so none can go.
+    app.canvas.context_synonyms = synonyms.filter(|words| words.as_array().is_some_and(|words| !words.is_empty()));
+    app.canvas.context_text = paragraph_text(app, clicked.as_ref().unwrap_or(&app.session.sel.focus));
+    app.canvas.context_click = clicked;
+    app.canvas.context_basis = (Arc::downgrade(&app.session.layout()), app.session.sel.clone());
+}
+
+/// The text of the paragraph at `at`.
+fn paragraph_text(app: &WordApp, at: &Pos) -> Option<String> {
+    app.session.doc.para_at(at).map(|para| para.text.to_string())
+}
+
+/// Takes each row out of the open menu that is no longer for the word it was looked up for: the word or its mark has
+/// changed, the text of its paragraph has changed (the same place may hold another occurrence of the word), or the
+/// caret, which the rows follow when no place was clicked, is in another word. The menu stays open while
+/// its bar gives the page the keyboard back and while an agent works in the document, and an old row would change
+/// whatever is there now.
+fn drop_stale_rows(app: &mut WordApp, ui: &Ui) {
+    let (layout, sel) = &app.canvas.context_basis;
+    if layout.ptr_eq(&Arc::downgrade(&app.session.layout())) && *sel == app.session.sel {
+        return;
+    }
+    let clicked = app.canvas.context_click.clone();
+    // An issue has its place in it, but the same word elsewhere has the same synonyms.
+    let word = |at| wordcraft_engine::cmd::review::thesaurus_word(&app.session, at);
+    let elsewhere = clicked.is_none() && word(&sel.focus) != word(&app.session.sel.focus);
+    // The word is told by its place and its paragraph's text: edits elsewhere may put another occurrence there.
+    let replaced = paragraph_text(app, clicked.as_ref().unwrap_or(&sel.focus)) != app.canvas.context_text;
+    let (issue, synonyms) = (app.canvas.context_issue.take(), app.canvas.context_synonyms.take());
+    context_suggestions(app, clicked);
+    app.canvas.context_issue.take_if(|now| replaced || issue.as_ref() != Some(now));
+    app.canvas.context_synonyms.take_if(|now| elsewhere || replaced || synonyms.as_ref() != Some(now));
+    if app.canvas.context_issue != issue || app.canvas.context_synonyms != synonyms {
+        app.canvas.context_rows_went = Some(ui.ctx().cumulative_pass_nr());
+    }
+    ui.ctx().request_repaint();
+}
+
+/// What a right click at a point is for, with a selection.
+enum Clicked {
+    /// The menu is for what is selected, or for the caret's word: no click in the selection, table
+    /// cells, an object, or one proofing issue exactly, as F7 selects it (a longer issue may cover it).
+    Selection,
+    /// The word at this place in the selection.
+    Word(Pos),
+    /// A selection of spaces and line breaks only: there is no word in it, so no proofing rows.
+    NoWord,
+}
+
+/// Where in the text a right click at `p` landed inside the selection (on the selection's end, the
+/// character before it): one that misses the selection has moved the caret there.
+fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Clicked {
+    let s = &mut app.session;
+    if s.sel.is_collapsed() || s.cell_range().is_some() || wordcraft_engine::cmd::objects::object_selection(s).is_some() {
+        return Clicked::Selection;
+    }
+    let (from, to) = s.sel.ordered();
+    let issue = s.run("review.suggestions", &json!({})).unwrap_or_default();
+    if issue["start"] == json!(from) && issue["end"] == json!(to) {
+        return Clicked::Selection;
+    }
+    let text = s.selected_text();
+    if !text.is_empty() && text.chars().all(char::is_whitespace) {
+        return Clicked::NoWord;
+    }
+    let Some(at) = super::pos_from_screen(app, p) else { return Clicked::Selection };
+    // The selection's end is also where the next word starts (a double-click takes the spaces after
+    // a word): a point on the end is for the selected text before it, so step back one character
+    // and then over the spaces before that, to the end of the word, but not out of the selection.
+    if at == to
+        && let Some(before) = app.session.doc.para_at(&at).and_then(|para| para.text.get(..at.off))
+        && let Some((prev, _)) = before.char_indices().next_back()
+    {
+        let floor = if from.story == at.story && from.path == at.path { from.off } else { 0 };
+        let end = if before.get(prev..) == Some(" ") { before.get(..prev).unwrap_or("").trim_end_matches(' ').len().max(floor) } else { prev };
+        return Clicked::Word(Pos { off: end, ..at });
+    }
+    Clicked::Word(at)
 }
 
 /// Hands the keyboard back to the page from a menu action, in this same pass, and asks for a
@@ -477,9 +562,10 @@ pub(crate) fn issue_heading(issue: &serde_json::Value) -> String {
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Option<ContextAsk>) {
     let was_open = app.canvas.context_menu_open;
     let mut open = was_open;
+    let rows_went = app.canvas.context_rows_went.is_some_and(|pass| pass + 1 == ui.ctx().cumulative_pass_nr());
     match ask {
         Some(ContextAsk::AtCaret) => {
-            context_suggestions(app);
+            context_suggestions(app, None);
             capture_paste(app);
             if let Some((p, h)) = super::cursor::caret_screen(app) {
                 app.canvas.context_menu_at = Some(p + vec2(0.0, h));
@@ -491,15 +577,19 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
             capture_paste(app);
             // The equation strip's menu is the equation's own: it has no proofing rows.
             if app.session.math.is_none() {
-                if wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
-                    app.canvas.context_issue = None;
-                    app.canvas.context_synonyms = None;
-                } else {
-                    context_suggestions(app);
+                match clicked_in_selection(app, p) {
+                    Clicked::Word(at) => context_suggestions(app, Some(at)),
+                    Clicked::Selection if wordcraft_engine::cmd::objects::selected(&app.session).is_none() => context_suggestions(app, None),
+                    Clicked::Selection | Clicked::NoWord => {
+                        app.canvas.context_issue = None;
+                        app.canvas.context_synonyms = None;
+                        app.canvas.context_click = None;
+                    }
                 }
             }
             open = true;
         }
+        None if open => drop_stale_rows(app, ui),
         None => {}
     }
     if !open || app.modal_open() {
@@ -539,7 +629,20 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         let mut close_menu = false;
         let _ = menu.show(ui, |ui, cx| {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                if rows(&mut app, ui, cx.is_exiting()) {
+                if rows_went && !craft::ui::runtime::focus::has_any(ui.ctx()) {
+                    // The keyboard was on a row when some of them went: the first one left gets it.
+                    let ctx = ui.ctx().clone();
+                    let (page, _) = craft::ui::runtime::focus::request_first_in(&ctx, || {
+                        if show_rows(&mut app, ui, cx.is_exiting()) {
+                            close_menu = true;
+                        }
+                        app.canvas.focused(&ctx)
+                    });
+                    // A row that ran in this pass gave the page the keyboard: the request for the first row came after it.
+                    if page {
+                        app.canvas.focus_page(&ctx);
+                    }
+                } else if show_rows(&mut app, ui, cx.is_exiting()) {
                     close_menu = true;
                 }
                 if bar_visible && !cx.is_exiting() {
@@ -683,10 +786,22 @@ impl Container for ContextMiniToolbar {
     }
 }
 
-/// A menu row for `edit.paste` that runs `WordApp::run("edit.paste", ...)` directly instead of
-/// `MenuItem::command`: `edit.paste` is linked to the framework's `EditCommands::Paste`, which
-/// routes through `ViewportCommand::RequestPaste` when the page canvas has focus and silently does
-/// nothing if the platform paste event never arrives or carries no text (#8849).
+/// Shows the text menu's rows, all with new ids once some of them have gone. The ids follow the order of the rows, and a
+/// release, a typed letter or a screen reader's click runs the row with the id it was for: with the old ids, that could be
+/// another row by then.
+fn show_rows(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool {
+    let ids = egui::Id::unique(("context menu rows", app.canvas.context_rows_went));
+    // Not `push_id`, which would take the rows out of the menu's flow: they would be only as wide as their text.
+    craft::ui::runtime::env::with_env(ui, |env| env.id_salt = Some(ids), |ui| rows(app, ui, exiting))
+}
+
+/// A menu row for `edit.paste` that runs `WordApp::run("edit.paste", ...)` directly when the page
+/// canvas has focus instead of `MenuItem::command`: `edit.paste` is linked to the framework's
+/// `EditCommands::Paste`, which routes through `ViewportCommand::RequestPaste` when the page canvas
+/// has focus and silently does nothing if the platform paste event never arrives or carries no text
+/// (#8849). When focus returned to another control (such as a comment box), fire
+/// `EditCommands::Paste` so the framework routes it to the focused text field instead of pasting
+/// into the main document (#12051).
 pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
     let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
     let mut row = MenuItem::new(tl!("Paste").to_string()).icon(crate::icons::spec("paste")).enabled(resolved.enabled);
@@ -699,8 +814,12 @@ pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
         row = row.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
     }
     if row.show(ui).ran {
-        let _ = app.run("edit.paste", json!({}));
-        refocus_canvas(app, ui);
+        if app.canvas.focused(ui.ctx()) {
+            let _ = app.run("edit.paste", json!({}));
+            refocus_canvas(app, ui);
+        } else {
+            let _ = craft::ui::runtime::commands::fire(ui.ctx(), CommandRef::new("edit.paste"), craft::ui::runtime::commands::FireSource::Menu);
+        }
     }
 }
 
@@ -925,13 +1044,27 @@ fn rows(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool {
         }
         for sgt in sugg {
             if MenuItem::new(sgt.clone()).show(ui).ran {
-                let _ = app.run("review.applySuggestion", json!({"text": sgt}));
+                // The command changes the issue at the caret.
+                let before = app.session.sel.clone();
+                let moved = app
+                    .canvas
+                    .context_click
+                    .clone()
+                    .inspect(|at| app.session.set_selection(wordcraft_engine::Selection::caret(at.clone())))
+                    .is_some();
+                // A refused edit leaves the selection as the menu found it.
+                if app.run("review.applySuggestion", json!({"text": sgt})).is_err() && moved {
+                    app.session.set_selection(before);
+                }
                 refocus_canvas(app, ui);
             }
         }
         if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
-            item(app, ui, "Ignore All", "check", "review.ignoreAll", json!({}));
-            item(app, ui, "Add to Dictionary", "spelling", "review.addToDictionary", json!({}));
+            // These two can be given the word, so the selection stays. Without one the row shows the
+            // command's own shortcut, which is for the word at the caret.
+            let word = if app.canvas.context_click.is_some() { json!({"word": issue["text"]}) } else { json!({}) };
+            item(app, ui, "Ignore All", "check", "review.ignoreAll", word.clone());
+            item(app, ui, "Add to Dictionary", "spelling", "review.addToDictionary", word);
         }
         rule(ui);
     }
@@ -947,9 +1080,14 @@ fn rows(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool {
             for w in syn.iter().filter_map(|x| x.as_str()) {
                 if MenuItem::new(w.to_string()).show(ui).ran {
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
-                    if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
+                    let at = app.canvas.context_click.as_ref().unwrap_or(&app.session.sel.focus);
+                    if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session, at) {
+                        let before = app.session.sel.clone();
                         app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });
-                        let _ = app.run("text.insert", json!({"text": w, "raw": true}));
+                        // A refused edit leaves the selection as the menu found it.
+                        if app.run("text.insert", json!({"text": w, "raw": true})).is_err() {
+                            app.session.set_selection(before);
+                        }
                         refocus_canvas(app, ui);
                     }
                 }

@@ -1585,6 +1585,32 @@ fn output_keeps_a_reference_to_a_bookmark_over_paragraphs_as_stored() {
     assert_eq!(results_in(&out, &last), ["stored", "Short mark"]);
 }
 
+/// A REF to a bookmark around a numbered equation keeps its stored result, in output and after F9:
+/// the equation's text is its linear source, which the field would show as raw code. A REF to a
+/// bookmark beside the equation still shows that bookmark's new text.
+#[test]
+fn a_reference_to_a_bookmark_holding_an_equation_keeps_its_result() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Sum  (1) end\nRefs "));
+    let at = |off: usize| wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off };
+    let eq = InlineObject::Equation { linear: "a/b".into(), display: false, math: Default::default() };
+    s.doc.insert_object(&at(4), eq, &Default::default()).unwrap();
+    let len = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    s.sel = crate::Selection { anchor: at(0), focus: at(len - 4) };
+    s.run("insert.bookmark", &json!({"name": "Whole"})).unwrap();
+    s.run("select.text", &json!({"text": "end"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Beside"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for instr in ["REF Whole \\h", "REF Beside \\h"] {
+        s.run("insert.field", &json!({"instr": instr, "result": "x"})).unwrap();
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+    }
+    let last = stale_last_paragraph(&mut s, "Eq. 1");
+    let out = output_fields(&s.doc).expect("the REF beside the equation changes");
+    assert_eq!(results_in(&out, &last), ["Eq. 1", "end"]);
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(results_in(&s.doc, &last), ["Eq. 1", "end"]);
+}
+
 /// A STYLEREF to a heading holding a SEQ field shows the heading with the SEQ field's new number,
 /// in output and after F9: the numbers are filled in before the style references read them.
 #[test]
@@ -1736,4 +1762,32 @@ fn a_field_refused_in_a_header_leaves_no_layout_with_it() {
     assert!(e.to_string().contains("only the editable regions"), "{e}");
     let page = format!("{:?}", s.layout().pages[0]);
     assert!(page.contains("Head") && !page.contains("Refused"), "{page}");
+}
+
+#[test]
+fn one_update_gives_a_list_below_a_growing_contents_table_its_final_pages() {
+    let text = (1..=40).map(|i| format!("Part {i}")).collect::<Vec<_>>().join("\n");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("{text}\nKiln")));
+    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    // New headings: the next update makes the contents table much longer.
+    for path in s.doc.para_paths(StoryRef::Body) {
+        if s.doc.para(StoryRef::Body, &path).is_some_and(|p| p.plain_text().starts_with("Part ")) {
+            s.doc.para_mut(StoryRef::Body, &path).unwrap().props.style = Some("Heading1".into());
+        }
+    }
+    s.touch();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let text = |s: &Session, path: &Path| s.doc.para(StoryRef::Body, path).unwrap().plain_text();
+    let caption = paths.iter().find(|p| text(&s, p) == "Figure 1: Kiln").unwrap().clone();
+    let entry = paths.iter().map(|p| text(&s, p)).find(|t| t.starts_with("Figure 1: Kiln\t")).unwrap();
+    let page = page_label(&mut s, &Pos { story: StoryRef::Body, path: caption, off: 0 });
+    assert_eq!(entry, format!("Figure 1: Kiln\t{page}"));
 }

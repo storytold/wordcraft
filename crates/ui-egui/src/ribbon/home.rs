@@ -224,8 +224,17 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
-/// The Numbering drop-down: preset numbering formats, Restart at 1, and None.
-pub(crate) fn numbering_menu(ui: &mut Ui) {
+/// Whether applying Numbering or Bullets leaves blank paragraphs without a list label.
+fn skip_blank_list_paragraphs_option(ui: &mut Ui, app: &mut WordApp) {
+    let checked = app.session.prefs.skip_blank_list_paragraphs;
+    MenuItem::command(CommandRef::with_params("file.options", json!({"skipBlankListParagraphs": !checked})))
+        .label(tl!("Skip blank paragraphs").to_string())
+        .check(checked)
+        .show(ui);
+}
+
+/// The Numbering drop-down: preset numbering formats, Restart at 1, None, and skip blank paragraphs.
+pub(crate) fn numbering_menu(ui: &mut Ui, app: &mut WordApp) {
     for (l, k) in [
         ("1. 2. 3.", "numbered"),
         ("1) 2) 3)", "numberedParen"),
@@ -240,6 +249,8 @@ pub(crate) fn numbering_menu(ui: &mut Ui) {
     Divider::horizontal().show(ui);
     MenuItem::command(CommandRef::new("para.restartNumbering")).label(tl!("Restart at 1").to_string()).show(ui);
     MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
+    Divider::horizontal().show(ui);
+    skip_blank_list_paragraphs_option(ui, app);
 }
 
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
@@ -266,6 +277,8 @@ pub(crate) fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) 
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
     bullet_list_items(ui, app);
+    Divider::horizontal().show(ui);
+    skip_blank_list_paragraphs_option(ui, app);
 }
 
 /// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
@@ -460,7 +473,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .show(ui);
                     SplitButton::<String>::command(
                         CommandRef::with_params("para.numbering", json!({})),
-                        SplitMenu::Body(Box::new(|ui, _| numbering_menu(ui))),
+                        SplitMenu::Body(Box::new(|ui, _| numbering_menu(ui, app))),
                     )
                     .icon(crate::icons::spec("numbering"))
                     .selected(lists.numbering)
@@ -477,6 +490,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             // reads as its first three levels, number then (translated) style name.
                             for (numbers, k) in [
                                 (["1", "1.1", "1.1.1"], "headings"),
+                                (["1", "1.01", "1.01.01"], "paddedHeadings"),
+                                (["1", "1(a)", "1(a)(1)"], "statute"),
                                 (["Article I.", "Section 1.01", "(a)"], "article"),
                                 (["I.", "A.", "1."], "outlineHeadings"),
                                 (["Chapter 1", "", ""], "chapter"),

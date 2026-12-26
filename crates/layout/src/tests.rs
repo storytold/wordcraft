@@ -11,6 +11,7 @@ mod budget;
 mod cell_floats;
 mod cell_para_shading;
 mod combining_marks;
+mod comment_shading;
 mod complex;
 mod float_space_before;
 mod float_top;
@@ -11155,12 +11156,12 @@ fn justified_line_with_non_left_tab_preserves_anchor_and_does_not_shrink() {
     // must keep its final edge at the stop rather than shrinking left of it.
     let right_text = "lead\tnnnn nnnn nnnn";
     let right_stop = 280.0;
-    let text_left = 240.0;
+    let right_edge = 240.0;
     let right_tabs = vec![TabStop { pos: right_stop, align: TabAlign::Right, leader: Default::default() }];
     let right_unconstrained = para(right_text, 0.0, right_tabs.clone());
     let full = right_unconstrained.last_section.text_width();
     let pl_right_unconstrained = first_pl(&right_unconstrained);
-    let pl_right = first_pl(&para(right_text, full - text_left, right_tabs));
+    let pl_right = first_pl(&para(right_text, full - right_edge, right_tabs));
     assert_eq!(pl_right.lines.len(), 1, "absorbed multiword run after right tab stays on line 0");
     assert!(
         (pl_right.x_of(0, right_text.len()).unwrap() - right_stop).abs() < 0.01,
@@ -25986,6 +25987,51 @@ fn a_right_aligned_widthless_body_frame_fits_its_text() {
     near(first.x, 36.0);
     near(flowing.x, first.x);
     assert!(flowing.top > first.top && flowing.top < implicit.top, "the unpositioned frame stays in the body flow: {flowing:?}");
+}
+
+/// #11472: a numbered paragraph in a widthless frame gets the room its number takes, and no more:
+/// the text stays on one line and ends at the page edge the frame is aligned to.
+#[test]
+fn a_numbered_widthless_frame_fits_its_number_and_text() {
+    use wordcraft_doc::numbering::LevelSuffix::{Nothing, Space, Tab};
+    use wordcraft_doc::props::{NumRef, TextFrame};
+
+    crate::test_fonts();
+    let check = |align, suffix, (left, first): (f32, f32), bidi: bool, text: &str| {
+        let mut d = Document::from_text(&format!("Unframed\n{text}"));
+        d.last_section.page_w = 432.0;
+        (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+        let numbering = Arc::make_mut(&mut d.numbering);
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let level = &mut numbering.abstracts.last_mut().unwrap().levels[0];
+        (level.align, level.suffix) = (align, suffix);
+        let p = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        (p.props.indent_left, p.props.indent_first, p.props.bidi) = (Some(left), Some(first), Some(bidi));
+        p.props.frame = Some(TextFrame {
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            // The side the text ends on, so a frame too wide leaves a gap there.
+            x_align: Some(if bidi { "left" } else { "right" }.into()),
+            y: 110.0,
+            wrap: "none".into(),
+            ..Default::default()
+        });
+        let l = lay(&d);
+        let opening_break = usize::from(text.starts_with('\u{c}'));
+        let (start, end) = (l.caret(&Pos::body(1, opening_break)).unwrap(), l.caret(&Pos::body(1, text.len())).unwrap());
+        let case = format!("{align:?} {suffix:?} {left} {first} {text:?}");
+        assert!((start.top - end.top).abs() < 0.5, "{case} wraps: {start:?} {end:?}");
+        assert!((end.x - if bidi { 0.0 } else { 432.0 }).abs() < 0.5, "{case} misses the edge: {end:?}");
+    };
+    for align in [Align::Left, Align::Center, Align::Right] {
+        for (suffix, indents) in [(Tab, (0.0, 0.0)), (Tab, (20.0, 15.0)), (Tab, (36.0, -18.0)), (Space, (0.0, 0.0)), (Nothing, (20.0, 15.0))] {
+            check(align, suffix, indents, false, "alpha beta");
+            check(align, suffix, indents, true, "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}\u{5d5}");
+            // After an opening page break the text starts at the left indent.
+            check(align, suffix, indents, false, "\u{c}alpha beta");
+        }
+    }
 }
 
 fn right_aligned_widthless_body_frame(text: &str, first_indent: f32, spacing: Option<f32>) -> DocLayout {

@@ -124,6 +124,19 @@ pub fn visible(app: &WordApp) -> bool {
     !app.session.sel.is_collapsed()
 }
 
+/// Keeps the bar away from the current selection: Find and the accessibility checker select text to show it,
+/// not to format it (#5017). The next selection gets the bar as usual.
+pub(crate) fn put_away(app: &mut WordApp) {
+    app.canvas.mini_dismissed = Some(app.session.sel.clone());
+}
+
+/// [`put_away`] for a search, which leaves the selection at `before` when it finds nothing to go to.
+pub(crate) fn put_away_if_moved(app: &mut WordApp, before: &wordcraft_engine::Selection) {
+    if app.session.sel != *before {
+        put_away(app);
+    }
+}
+
 /// Shows the bar over the selection's anchor (`CanvasState::mini_anchor`, computed in this pass
 /// from this pass's selection rects). It runs inside the page view's body, because the task bar
 /// maps its anchor through the canvas view of its environment, and stays inside the view's rect.
@@ -332,7 +345,7 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) -> bool {
 
                         let numbering = SplitButton::<String>::command(
                             CommandRef::with_params("para.numbering", json!({})),
-                            SplitMenu::Body(Box::new(|ui, _| crate::ribbon::home::numbering_menu(ui))),
+                            SplitMenu::Body(Box::new(|ui, _| crate::ribbon::home::numbering_menu(ui, app))),
                         )
                         .variant(Variant::GHOST)
                         .size(ControlSize::Sm)

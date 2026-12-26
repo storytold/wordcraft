@@ -12,9 +12,11 @@ use wordcraft_doc::{Pos, StoryRef};
 use crate::{Session, cmd};
 
 mod bidi;
+mod clear_formatting;
 mod documents;
 mod find_apostrophes;
 mod find_paragraphs;
+mod find_picked_formatting;
 mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
@@ -22,6 +24,7 @@ mod fonts;
 mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
+mod language_on_blocks;
 mod linked_styles;
 mod normal_template;
 mod page_number_formats_in_lists;
@@ -29,6 +32,7 @@ mod para_tools;
 mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
+mod replace_all_caret;
 mod revision_checks;
 mod similar;
 mod table_sort;
@@ -143,6 +147,43 @@ fn txt_save_writes_list_labels() {
     assert_eq!(crate::io::save_bytes("l.txt", &doc).unwrap(), "•\talpha\r\n•\tbeta\r\n1.\tfirst\r\n2.\tsecond".as_bytes());
     let plain = crate::io::open_bytes("p.md", b"alpha\n\nbeta\n").unwrap();
     assert_eq!(crate::io::save_bytes("p.txt", &plain).unwrap(), b"alpha\r\nbeta");
+}
+
+#[test]
+fn docx_lists_restart_at_a_section_break_only_when_flagged() {
+    // Generate both DOCX inputs here with WordCraft's writer. Each uses one list across two sections.
+    for restart in [true, false] {
+        let mut doc = wordcraft_doc::Document::from_text("First\nSecond\nThird");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let id = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let abstract_id = numbering.num(id).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == abstract_id).unwrap().restart_after_section_break = restart;
+        doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 5), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 }))
+            .unwrap();
+        doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().section = Some(Box::default());
+
+        for _ in 0..2 {
+            let bytes = wordcraft_docx::write(&doc).unwrap();
+            let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 100, max_total_bytes: 1 << 20 }).unwrap();
+            let xml = String::from_utf8(zip.read("word/numbering.xml", 1 << 20).unwrap().unwrap()).unwrap();
+            assert_eq!(xml.contains(r#"w15:restartNumberingAfterBreak="1""#), restart);
+
+            doc = wordcraft_docx::read(&bytes).unwrap();
+            let layout = Session::new(doc.clone()).layout();
+            let labels: Vec<_> = layout
+                .pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|label| &label.text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.len(), 3);
+            assert_ne!(labels[0], labels[1]);
+            assert_eq!(labels[0] == labels[2], restart);
+        }
+    }
 }
 
 #[test]
@@ -1262,7 +1303,7 @@ fn a_synonym_replaces_the_word_and_keeps_its_quotes() {
         let mut s = s();
         run(&mut s, "text.insert", json!({"text": text, "raw": true}));
         run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": caret}}));
-        let (a, b) = crate::cmd::review::thesaurus_word(&s).unwrap();
+        let (a, b) = crate::cmd::review::thesaurus_word(&s, &s.sel.focus).unwrap();
         s.set_selection(crate::Selection { anchor: a, focus: b });
         run(&mut s, "text.insert", json!({"text": "fine", "raw": true}));
         s.doc.plain_text(StoryRef::Body)
@@ -3430,6 +3471,37 @@ fn new_table_rows_type_in_the_rows_font() {
     assert_eq!(typed(&s, 4, 0), courier("tab"));
 }
 
+/// A new row types in the font of the first character of the cell it was copied from. A bookmark's
+/// or a comment's start in front of it is no character and has no font, and neither a content
+/// control's placeholder nor a link passes on its style.
+#[test]
+fn new_table_rows_type_in_the_font_of_the_first_character() {
+    // What is done to the "A2" of a cell "A2 sum" after it is set in Courier New.
+    for (case, steps) in [
+        ("a bookmark and a comment on it", vec![("insert.bookmark", json!({"name": "Total"})), ("review.newComment", json!({"text": "Check"}))]),
+        ("a field in its place", vec![("insert.field", json!({"instr": "AUTHOR", "result": "Ann"}))]),
+        ("an empty content control in its place", vec![("developer.datePicker", json!({}))]),
+        ("a link on it", vec![("insert.link", json!({"url": "https://example.com"}))]),
+    ] {
+        let mut s = table_doc();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 0, 0], "off": 2}}));
+        run(&mut s, "text.insert", json!({"text": " sum"}));
+        run(&mut s, "select.text", json!({"text": "A2"}));
+        run(&mut s, "format.font", json!({"name": "Courier New"}));
+        for (cmd, params) in steps {
+            run(&mut s, "select.text", json!({"text": "A2"}));
+            run(&mut s, cmd, params);
+        }
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 1, 0], "off": 2}}));
+        run(&mut s, "text.tab", json!({}));
+        run(&mut s, "text.insert", json!({"text": "new"}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        let p = t.rows[2].cells[0].blocks[0].as_para().unwrap();
+        let typed = (p.plain_text(), p.props_at(0).font.clone(), p.props_at(0).style.clone());
+        assert_eq!(typed, ("new".to_string(), Some("Courier New".to_string()), None), "{case}");
+    }
+}
+
 fn body_table_cells(s: &Session) -> Vec<Vec<String>> {
     s.doc
         .body
@@ -5198,6 +5270,45 @@ fn layout_size_when_focus_is_in_header_updates_correct_section() {
     assert_eq!((s0.page_w, s0.page_h), (612.0, 792.0));
 }
 
+/// The first section has no section before it to link to: Link to Previous is refused there
+/// instead of dropping its header or footer, in a one-section document and in the first of two.
+#[test]
+fn link_to_previous_keeps_the_first_sections_header_and_footer() {
+    use wordcraft_doc::StoryRef;
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "body"}));
+    let header = run(&mut s, "insert.header", json!({"text": "H"}))["story"].as_u64().map(|id| id as u32);
+    let footer = run(&mut s, "insert.footer", json!({"text": "F"}))["story"].as_u64().map(|id| id as u32);
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in a one-section document");
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err());
+    }
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in the first of two sections");
+        let last_before = s.last_command.clone();
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section");
+        assert_eq!(s.last_command, last_before, "a refused Link to Previous is not what Repeat repeats");
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(header.unwrap_or_default())));
+        s.page_hint = 0;
+        let last_before = s.last_command.clone();
+        s.recording = Some(("m".into(), Vec::new()));
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section's header");
+        assert_eq!(s.last_command, last_before, "a refusal in the header is not what Repeat repeats");
+        assert!(s.recording.take().is_some_and(|(_, steps)| steps.is_empty()), "nor a step of the macro being recorded");
+    }
+    assert_eq!(s.doc.sections()[0].1.headers.default, header);
+    assert_eq!(s.doc.sections()[0].1.footers.default, footer);
+    assert!(s.layout().pages.first().is_some_and(|pg| pg.header_story.is_some() && pg.footer_story.is_some()), "page 1 still shows them");
+    // A later section still links.
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    assert!(s.why_disabled("layout.linkToPrevious").is_none(), "available in a later section");
+    run(&mut s, "layout.linkToPrevious", json!({}));
+}
+
 /// #3639: with the caret in section 2's header, the header and footer commands change section 2.
 /// The caret's block index counts the header's paragraphs, and block 0 of the body is in section 1.
 #[test]
@@ -6713,6 +6824,55 @@ fn docx_with_styles(body: &str, styles: &str) -> Vec<u8> {
         zip.add(name, value.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
     zip.finish().unwrap()
+}
+
+/// #9803: hand-written cover sidebar using the OOXML page and margin shares. Its
+/// fixed extent is much smaller than the space it should occupy on either paper size.
+#[test]
+fn docx_sidebar_follows_the_paper_size_after_saving_and_reopening() {
+    let body = r#"<w:p><w:r><w:drawing>
+        <wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            simplePos="0" relativeHeight="1" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">
+            <wp:simplePos x="0" y="0"/>
+            <wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>
+            <wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>
+            <wp:extent cx="635000" cy="1270000"/>
+            <wp:wrapNone/><wp:docPr id="1" name="Sidebar"/>
+            <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                <wps:wsp><wps:cNvSpPr/><wps:spPr>
+                    <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                    <a:solidFill><a:srgbClr val="146280"/></a:solidFill>
+                </wps:spPr><wps:bodyPr/></wps:wsp>
+            </a:graphicData></a:graphic>
+            <wp14:sizeRelH relativeFrom="margin"><wp14:pctWidth>25000</wp14:pctWidth></wp14:sizeRelH>
+            <wp14:sizeRelV relativeFrom="page"><wp14:pctHeight>100000</wp14:pctHeight></wp14:sizeRelV>
+        </wp:anchor>
+    </w:drawing></w:r><w:r><w:t>Cover</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/>
+    <w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let open = |bytes: &[u8]| Session::new(crate::io::open_bytes("cover.docx", bytes).unwrap());
+    let check = |s: &Session| {
+        let layout = s.export_layout();
+        let page = &layout.pages[0];
+        let rect = layout.object(&Pos::body(0, 0), 0).unwrap().rect;
+        assert!((rect.h - page.h).abs() < 0.5, "the sidebar spans the page: {rect:?}");
+        assert!((rect.w - page.body.w / 4.0).abs() < 0.5, "width follows the text area: {rect:?}");
+        rect
+    };
+    let mut s = open(&docx_with_styles(body, ""));
+    let letter = check(&s);
+    s.run("layout.size", &json!({"name": "A4"})).unwrap();
+    let a4 = check(&s);
+    assert!(a4.h > letter.h && a4.w < letter.w, "the two shares follow the new page independently");
+    let saved = crate::io::save_bytes("cover.docx", &s.doc).unwrap();
+    let mut reopened = open(&saved);
+    check(&reopened);
+    reopened.run("layout.size", &json!({"name": "Letter"})).unwrap();
+    let restored = check(&reopened);
+    assert!((restored.h - letter.h).abs() < 0.5 && (restored.w - letter.w).abs() < 0.5, "both shares survived the round trip");
 }
 
 /// #3891: Update Table on a TOC Word wrote in Portuguese keeps the formatting of its TOC styles,
@@ -8452,6 +8612,22 @@ fn word_count_includes_text_boxes_by_default() {
     assert_eq!(s.word_count(), 2);
 }
 
+/// File › Info, the status bar and Word Count give one number for one document (#11941).
+#[test]
+fn file_info_counts_the_words_word_count_does() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "one two"}));
+    run(&mut s, "references.footnote", json!({"text": "three four five"}));
+    for (notes, words) in [(true, 5), (false, 2)] {
+        let counted = run(&mut s, "review.wordCount", json!({"includeTextBoxes": notes}))["words"].as_u64();
+        assert_eq!(counted, Some(words));
+        for command in ["file.info", "document.inspect"] {
+            assert_eq!(run(&mut s, command, json!({}))["words"].as_u64(), counted, "{command}, notes counted: {notes}");
+        }
+        assert_eq!(s.word_count() as u64, words);
+    }
+}
+
 #[test]
 fn word_count_includes_numbered_list_labels_in_words_but_not_characters() {
     let mut d = wordcraft_doc::Document::new();
@@ -9026,6 +9202,41 @@ fn exporting_a_copy_keeps_the_documents_file() {
         assert!(!s.dirty);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exporting_to_another_format_does_not_count_as_a_document_save() {
+    let dir = scratch_dir("export-save-stamps");
+    let original = dir.join("original.docx");
+    let mut doc = wordcraft_doc::Document::from_text("Original");
+    doc.core.modified = "2024-01-02T03:04:05Z".into();
+    doc.core.revision = 7;
+    doc.core.last_modified_by = "Previous editor".into();
+    std::fs::write(&original, wordcraft_docx::write(&doc).unwrap()).unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path":original.to_string_lossy()}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text":" edited"}));
+    run(&mut s, "view.zoom", json!({"value":125}));
+    let before = s.doc.core.clone();
+    let zoom = s.doc.settings.zoom;
+    for extension in ["pdf", "txt"] {
+        let export = dir.join(format!("export.{extension}"));
+        let result = run(&mut s, "file.save", json!({"path":export.to_string_lossy()}));
+        assert_eq!(result["saved"], true);
+        assert!(export.is_file());
+        assert_eq!(s.path.as_deref(), Some(original.as_path()));
+        assert!(s.dirty);
+        assert_eq!(s.doc.core, before, "{extension} changed the document's save metadata");
+        assert_eq!(s.doc.settings.zoom, zoom);
+    }
+    run(&mut s, "file.save", json!({}));
+    let saved = crate::io::open_path(&original).unwrap();
+    assert_eq!(saved.core.revision, before.revision + 1);
+    assert_ne!(saved.core.modified, before.modified);
+    assert_eq!(saved.plain_text(StoryRef::Body), "Original edited");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A copy with no path would open the Save As picker on an untitled document (whose answer is an
@@ -9731,6 +9942,43 @@ fn props_reader_refuses_unknown_keys() {
     // The renamed paragraph fields round-trip under their wire names.
     let read: ParaProps = p::props(&json!({"props": {"autoSpaceDE": true, "autoSpaceDN": false}}), "props").unwrap().unwrap();
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
+}
+
+/// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
+#[test]
+fn styles_modify_resolves_the_next_paragraph_style_before_enter() {
+    for next in ["No Spacing", "no spacing", "NoSpacing"] {
+        let mut s = s();
+        let original = s.doc.styles.get("Heading1").unwrap().next.clone();
+        run(&mut s, "styles.modify", json!({"style": "Heading 1", "next": next}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next, original);
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "para.style", json!({"style": "Heading 1"}));
+        run(&mut s, "text.insert", json!({"text": "Title"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Body"}));
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            assert_eq!(doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+            let body = doc.body[1].as_para().unwrap();
+            assert_eq!(body.props.style.as_deref(), Some("NoSpacing"));
+            assert_eq!(doc.styles.resolve_para(&body.props).space_after, 0.0);
+        }
+    }
+}
+
+#[test]
+fn styles_modify_rejects_an_invalid_next_style_before_changing_formatting() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for next in [json!("Nonexistent"), json!("Strong"), json!("TableGrid"), json!(""), json!(42)] {
+        let result = s.run("styles.modify", &json!({"style": "Heading1", "next": next, "chr": {"size": 37}, "name": "New title"}));
+        assert!(matches!(result, Err(crate::CmdError::Params(_))), "{next}: {result:?}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
 }
 
 /// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
@@ -18625,6 +18873,67 @@ fn paste_reports_or_falls_back_when_html_import_fails() {
         cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>"}))
     });
     assert!(none.is_none());
+}
+
+struct CaptureLog;
+thread_local! {
+    /// Records logged on this thread while a capture is active (`None` = not capturing).
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl log::Log for CaptureLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record) {
+        CAPTURED.with(|c| {
+            if let Some(v) = c.borrow_mut().as_mut() {
+                v.push(format!("{}: {}", r.level(), r.args()));
+            }
+        });
+    }
+    fn flush(&self) {}
+}
+
+/// The warnings `f` logs that start with `"{LEVEL}: {prefix}"`, captured per thread so parallel tests don't mix their records.
+fn captured_warnings<R>(prefix: &str, f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = log::set_logger(&CaptureLog);
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let warnings = CAPTURED.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let ours = format!("WARN: {prefix}");
+    (r, warnings.into_iter().filter(|w| w.starts_with(&ours)).collect())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn markdown_head_read_failure_logs_no_path_and_falls_back() {
+    let path = std::env::temp_dir().join("wordcraft-secret-client-name/missing.md").to_string_lossy().into_owned();
+    let (text, logs) = captured_warnings("file.open:", || cmd::file::markdown_file_text(&path, &json!({})));
+    assert!(text.is_empty(), "falls back to no kept text");
+    assert_eq!(logs, ["WARN: file.open: cannot read the head of the Markdown file"]);
+    for l in &logs {
+        assert!(!l.contains("secret-client-name") && !l.contains("missing.md"), "{l}");
+    }
+}
+
+#[test]
+fn html_import_failure_logs_no_content_and_falls_back() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let (fragment, logs) = captured_warnings("paste:", || {
+        wordcraft_formats::with_shared_conversion_error_after(0, "html import failed for secret-clipboard-text", || {
+            cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>secret-clipboard-text</p>", "rtf": "{\\rtf1 from rtf}"}))
+        })
+    });
+    assert_eq!(fragment.map(|f| f.plain_text()), Some("from rtf".to_string()));
+    assert_eq!(logs, ["WARN: paste: html import failed"]);
+    for l in &logs {
+        assert!(!l.contains("secret-clipboard-text"), "{l}");
+    }
 }
 
 #[test]
