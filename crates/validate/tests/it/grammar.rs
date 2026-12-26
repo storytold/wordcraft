@@ -2095,6 +2095,45 @@ fn chart_strref_formularef_controls_keep_missing_formula_warning() {
     assert!(cat_all[0].message.contains("c:strRef") && cat_all[0].message.contains("c:f"), "{:?}", cat_all[0]);
 }
 
+fn assert_strref_formularef_sqref_keeps_missing_formula(label: &str, sqref_xml: &str) {
+    const C15: &str = "http://schemas.microsoft.com/office/drawing/2012/chart";
+    const URI: &str = "{02D57815-91ED-43cb-92C2-25804820EDAC}";
+
+    let doc = chart_doc(&format!(
+        r#"<c:barChart><c:barDir/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef>{sqref_xml}</c15:formulaRef></c:ext></c:extLst></c:strRef></c:tx></c:ser><c:axId/><c:axId/></c:barChart>"#
+    ));
+    let report = validate(&doc);
+    assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+    let all = grammar_findings(&report);
+    assert_eq!(all.len(), 1, "{label}: {all:?}");
+    assert_eq!(all[0].rule, "GRAMMAR-REQUIRED-CHILD", "{label}: {:?}", all[0]);
+    assert!(all[0].message.contains("c:strRef") && all[0].message.contains("c:f"), "{label}: {:?}", all[0]);
+}
+
+#[test]
+fn chart_strref_formularef_mixed_content_text_after_child_keeps_warning() {
+    assert_strref_formularef_sqref_keeps_missing_formula(
+        "partial wrap, text after child",
+        r#"<c15:sqref><x:w xmlns:x="urn:foreign">'[Book.xlsx]Sheet1'!$B$</x:w>1</c15:sqref>"#,
+    );
+}
+
+#[test]
+fn chart_strref_formularef_mixed_content_text_before_child_keeps_warning() {
+    assert_strref_formularef_sqref_keeps_missing_formula(
+        "partial wrap, text before child",
+        r#"<c15:sqref>1<x:w xmlns:x="urn:foreign">$B$</x:w></c15:sqref>"#,
+    );
+}
+
+#[test]
+fn chart_strref_formularef_empty_intervening_child_keeps_warning() {
+    assert_strref_formularef_sqref_keeps_missing_formula(
+        "empty intervening element",
+        r#"<c15:sqref>'[Book.xlsx]Sheet1'!$B$<x:w xmlns:x="urn:foreign"/>1</c15:sqref>"#,
+    );
+}
+
 #[test]
 fn chart_numref_and_multilvlstrref_formularef_guards_keep_missing_formula_warning() {
     const C15: &str = "http://schemas.microsoft.com/office/drawing/2012/chart";
