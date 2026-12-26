@@ -133,7 +133,8 @@ pub(super) fn align(draws: &mut [Draw], objects: Range<usize>, para: &ParaLayout
     for d in draws.iter_mut() {
         if let Draw::Glyphs { face, size, glyphs, x_scale, .. } = d {
             let em = face.upem.max(1.0) as f32;
-            run(glyphs, |gid| face.advance(gid) as f32 * *size * *x_scale / em, *size, &mut row);
+            let metrics = face.unscaled_metrics();
+            run(glyphs, |gid| metrics.advance(gid) as f32 * *size * *x_scale / em, *size, &mut row);
         }
     }
     let mut shape = None;
