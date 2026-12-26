@@ -19,7 +19,7 @@ fn mapped_runs(s: &Session, text: &str) -> Result<Vec<Run>, CmdError> {
     if s.sel.is_collapsed()
         || !crate::cmd::insert::selection_is_one_line(s)
         || text.is_empty()
-        || text.chars().any(|c| c == OBJ || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        || text.chars().any(|c| c == OBJ || (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
     {
         return Err(CmdError::Params("preserveFormatting requires a nonempty selection and replacement on one line without objects".into()));
     }

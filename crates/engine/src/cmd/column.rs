@@ -143,7 +143,11 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     // The proofing language goes on the block's pieces and leaves the block as it is, like character
     // formatting. A block without text takes it at its corner, like any other edit.
     let marks_block = id == "review.language" && super::format::column_rows(s).is_some();
-    if matches!(id, "caret.set" | "select.collapse") || (mutates && !marks_block && !id.starts_with("format.") && !id.starts_with("para.")) {
+    // A refused replacement leaves the document and the selection alone, so it leaves the mode too.
+    let refused = id == "text.insert" && p::bool(v, "preserveFormatting") == Some(true) && s.column_segments().is_some();
+    if matches!(id, "caret.set" | "select.collapse")
+        || (mutates && !refused && !marks_block && !id.starts_with("format.") && !id.starts_with("para."))
+    {
         s.column_mode = false;
     }
     // Extending the selection (Shift+arrows, Shift+click, a drag) goes on from where it really

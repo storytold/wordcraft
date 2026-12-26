@@ -236,6 +236,37 @@ fn preserving_replacement_formatting_refuses_ambiguous_mappings_before_editing()
 }
 
 #[test]
+fn preserving_replacement_formatting_allows_matching_tabs() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Quiet\tharbour."));
+    run(&mut s, "select.text", json!({"text": "harbour"}));
+    run(&mut s, "format.italic", json!({}));
+    run(&mut s, "select.text", json!({"text": "Quiet\tharbour"}));
+    run(&mut s, "text.insert", json!({"text": "Still\tcoastline", "raw": true, "preserveFormatting": true}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "Still\tcoastline.");
+    assert_eq!(p.props_of_char("Still\t".len()).italic, Some(true));
+    assert_ne!(p.props_of_char(0).italic, Some(true));
+    run(&mut s, "select.text", json!({"text": "Still\tcoastline"}));
+    assert!(s.run("text.insert", &json!({"text": "Still\u{7}coastline", "raw": true, "preserveFormatting": true})).is_err());
+}
+
+#[test]
+fn preserving_replacement_refusal_keeps_column_mode() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abcdef\nabcdef\nabcdef"));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+    run(&mut s, "select.column", json!({}));
+    run(&mut s, "caret.right", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    assert!(s.column_mode);
+    let selection = s.sel.clone();
+    assert!(s.run("text.insert", &json!({"text": "x", "raw": true, "preserveFormatting": true})).is_err());
+    assert!(s.column_mode);
+    assert_eq!(s.sel, selection);
+    let r = s.run("caret.down", &json!({})).unwrap();
+    assert_eq!(r["rows"], json!(["b", "b", "b"]));
+}
+
+#[test]
 fn preserving_replacement_formatting_keeps_tracked_changes_separate_from_styles() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Café bleu."));
     run(&mut s, "select.text", json!({"text": "bleu"}));
