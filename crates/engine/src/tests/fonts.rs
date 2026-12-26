@@ -37,6 +37,60 @@ fn format_state_reports_the_east_asian_theme_face_and_per_run_fallbacks() {
     assert!(s.run("format.state", &json!({})).unwrap()["fontEastAsia"].is_null(), "the theme face and named face differ");
 }
 
+#[test]
+fn format_font_clears_only_the_replaced_theme_slots() {
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Document, Path, StoryRef};
+
+    let mut doc = Document::from_text("hello");
+    let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    para.format(0, 5, &|props| {
+        props.font_ascii_theme = Some(ThemeFont::MinorAscii);
+        props.font_hansi_theme = Some(ThemeFont::MinorHAnsi);
+        props.font_cs_theme = Some(ThemeFont::MinorBidi);
+        props.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+    })
+    .unwrap();
+
+    let mut s = Session::new(doc);
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.font", &json!({"name": "Georgia"})).unwrap();
+
+    let props = &s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs[0].props;
+    assert_eq!(props.font.as_deref(), Some("Georgia"));
+    assert_eq!(props.font_cs.as_deref(), Some("Georgia"));
+    assert_eq!(props.font_ascii_theme, None);
+    assert_eq!(props.font_hansi_theme, None);
+    assert_eq!(props.font_cs_theme, None);
+    assert_eq!(props.font_ea_theme, Some(ThemeFont::MinorEastAsia));
+}
+
+#[test]
+fn para_style_resets_direct_theme_font_slots() {
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Document, Path, StoryRef};
+
+    let mut doc = Document::from_text("hello");
+    let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    para.format(0, 5, &|props| {
+        props.font_ascii_theme = Some(ThemeFont::MinorAscii);
+        props.font_hansi_theme = Some(ThemeFont::MinorHAnsi);
+        props.font_cs_theme = Some(ThemeFont::MinorBidi);
+        props.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+    })
+    .unwrap();
+
+    let mut s = Session::new(doc);
+    s.run("select.all", &json!({})).unwrap();
+    s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+
+    let props = &s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs[0].props;
+    assert_eq!(props.font_ascii_theme, None);
+    assert_eq!(props.font_hansi_theme, None);
+    assert_eq!(props.font_cs_theme, None);
+    assert_eq!(props.font_ea_theme, None);
+}
+
 /// The bundled face `file` of family `original` renamed `family` (as long as `original`), so it
 /// is a font the database doesn't have.
 fn renamed(file: &str, original: &str, family: &str) -> Vec<u8> {
