@@ -3151,10 +3151,17 @@ impl<'a> TokRuns<'a> {
 fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: impl Fn(&CharProps) -> CharProps) {
     match runs {
         TokRuns::Single(props) => {
-            p.append_text_runs(text, std::iter::once((text.len(), map_props(props))));
+            append_text_segment(p, text, &map_props(props));
         }
         TokRuns::Multi(v) => {
-            p.append_text_runs(text, v.iter().map(|&(len, props)| (len, map_props(props))));
+            let mut off = 0;
+            for &(len, props) in v {
+                let end = off + len;
+                if let Some(segment) = text.get(off..end) {
+                    append_text_segment(p, segment, &map_props(props));
+                }
+                off = end;
+            }
         }
     }
 }
@@ -3659,6 +3666,59 @@ fn tok_run_list<'a>(text: &str, runs: &TokRuns<'a>) -> Vec<(usize, &'a CharProps
     }
 }
 
+/// The portion of each run inside a token's byte range.
+fn token_slice<'a>(runs: &[(usize, &'a CharProps)], range: std::ops::Range<usize>) -> Vec<(usize, &'a CharProps)> {
+    let mut start = 0;
+    runs.iter()
+        .filter_map(|&(len, props)| {
+            let end = start + len;
+            let overlap = end.min(range.end).saturating_sub(start.max(range.start));
+            start = end;
+            (overlap > 0).then_some((overlap, props))
+        })
+        .collect()
+}
+
+/// #12100: a matched word can include a different separator. Keep the word
+/// and any common trailing spaces matched. Only the changed part needs the
+/// two sides of the existing edit, so Reject All can recover the original.
+fn emit_separator_change(
+    doc: &mut Document,
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    (a, runs_a): (&str, &TokRuns<'_>),
+    (b, runs_b): (&str, &TokRuns<'_>),
+    fallback: (&CharProps, &CharProps),
+) {
+    // The words match as compared, so they may differ in case (and in byte length): each side has
+    // its own word end.
+    let (prefix_a, prefix_b) = (a.trim_end().len(), b.trim_end().len());
+    let suffix: usize = a[prefix_a..].chars().rev().zip(b[prefix_b..].chars().rev()).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum();
+    let (end_a, end_b) = (a.len() - suffix, b.len() - suffix);
+    let (runs_a, runs_b) = (tok_run_list(a, runs_a), tok_run_list(b, runs_b));
+    let (del, ins, plain_revised) = (ctx.del, ctx.ins, ctx.plain_revised);
+    let mut same = |p: &mut Paragraph, range_a: std::ops::Range<usize>, range_b: std::ops::Range<usize>| {
+        let left = token_slice(&runs_a, range_a.clone());
+        let right = token_slice(&runs_b, range_b.clone());
+        emit_same_multi(doc, ctx, p, (&a[range_a], &left), (&b[range_b], &right), fallback, None);
+    };
+    same(p, 0..prefix_a, 0..prefix_b);
+    let old = token_slice(&runs_a, prefix_a..end_a);
+    // Plain revised text has no formatting of its own: the inserted bytes take that of the
+    // original run they stand at, like the matched pieces around them.
+    let new = if plain_revised {
+        let src = advance_run(&runs_a, &mut 0, &mut 0, prefix_a, fallback.0);
+        if end_b > prefix_b { vec![(end_b - prefix_b, src)] } else { Vec::new() }
+    } else {
+        token_slice(&runs_b, prefix_b..end_b)
+    };
+    emit_tok_runs(p, &a[prefix_a..end_a], &TokRuns::Multi(old.into_boxed_slice()), |props| CharProps { del: Some(del), ..strip_char_props(props) });
+    emit_tok_runs(p, &b[prefix_b..end_b], &TokRuns::Multi(new.into_boxed_slice()), |props| CharProps { ins: Some(ins), ..strip_char_props(props) });
+    if suffix > 0 {
+        same(p, end_a..a.len(), end_b..b.len());
+    }
+}
+
 fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
     while let Some(&(len, _)) = runs.get(*idx) {
         let next = *acc + len;
@@ -3743,13 +3803,9 @@ fn emit_same_multi(
         };
         slices.push((slice, props));
     }
-    let mut text = String::with_capacity(text_b.len());
-    let mut runs = Vec::with_capacity(slices.len());
     for (s, props) in slices {
-        text.push_str(s);
-        runs.push((s.len(), props));
+        append_text_segment(p, s, &props);
     }
-    p.append_text_runs(&text, runs);
 }
 
 /// Append plain text (dropping any `OBJ` sentinel) at the end of `p` in O(1) amortized time;
@@ -3886,6 +3942,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // a short interior match need folding back into its surrounding edit.
     // An unchanged field is never noise, so it is not folded into the edits around it.
     let ops = if chars { collapse_noise_matches(&ops, |j| matches!(tb.get(j), Some(Tok::Obj(InlineObject::Field { .. }, _)))) } else { ops };
+    let keep_separators = !chars && !ctx.opts.white_space && ctx.preserve_del.is_none() && ops.iter().any(|op| *op != Op::Same);
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // (`tok_props`) and the mark, because `fmt_change`/`num_change` are indices into the revised
@@ -3929,7 +3986,14 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     while let Some(&first) = ops.get(k) {
         if first == Op::Same {
             let mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: false });
-            if let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
+            if keep_separators
+                && let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
+                && text_a != text_b
+                && !text_a.trim_end().is_empty()
+                && ctx.opts.key(text_a.trim_end()) == ctx.opts.key(text_b.trim_end())
+            {
+                emit_separator_change(doc, ctx, &mut p, (text_a, runs_a), (text_b, runs_b), (&fallback, &fallback_b));
+            } else if let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
                 && (matches!(runs_a, TokRuns::Multi(_)) || matches!(runs_b, TokRuns::Multi(_)))
             {
                 let (list_a, list_b) = (tok_run_list(text_a, runs_a), tok_run_list(text_b, runs_b));
