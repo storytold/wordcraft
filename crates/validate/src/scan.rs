@@ -1037,9 +1037,10 @@ pub(crate) enum DoctypeForm {
     Other,
 }
 
-/// The bytes `quick_xml::Reader` counts `buffer_position` against: it strips one leading U+FEFF
-/// without advancing the offset, so a second BOM left by `xml_encoding` shifts raw-text offsets.
-fn reader_counted_bytes(text: &str) -> &[u8] {
+/// The bytes `quick_xml::Reader` counts against: it strips one leading U+FEFF without advancing
+/// `buffer_position`, so raw-text offsets and byte-derived budgets would otherwise shift when
+/// `xml_encoding` leaves a second BOM in the decoded text.
+pub(crate) fn reader_counted_bytes(text: &str) -> &[u8] {
     text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
 }
 

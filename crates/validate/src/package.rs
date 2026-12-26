@@ -2308,7 +2308,7 @@ fn parse_opc_children(
     let mut unknown_namespace = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
-    let mut namespace_work = text.len().saturating_mul(16);
+    let mut namespace_work = crate::scan::reader_counted_bytes(text).len().saturating_mul(16);
     loop {
         if !guard.tick() {
             return (false, false);

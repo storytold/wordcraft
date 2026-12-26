@@ -3158,6 +3158,90 @@ fn coreprop_bomless_utf16_leading_whitespace_matches_bom_forms_at_budget_boundar
 }
 
 #[test]
+fn coreprop_rels_bom_multiplicity_preserves_selection_at_namespace_budget_boundary() {
+    let make_report = |raw_rels: Vec<u8>, core_value: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified(core_value));
+        d.set("_rels/.rels", raw_rels);
+        validate(&d)
+    };
+    let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+        let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+        let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+    };
+    let boundary_rels = |leading_ws: &str, a_count: usize| {
+        let uri_tail = "a".repeat(a_count);
+        let mut extra_attrs = String::new();
+        for i in 0..36 {
+            let _ = write!(extra_attrs, r#" x:a{i:02}="""#);
+        }
+        format!(
+            concat!(
+                "{leading_ws}",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:x="urn:{uri_tail}">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"{extra_attrs}/>"#,
+                r#"</Relationships>"#,
+            ),
+            leading_ws = leading_ws,
+            uri_tail = uri_tail,
+            REL_CORE_PROPS = REL_CORE_PROPS,
+            extra_attrs = extra_attrs,
+        )
+    };
+
+    // 36 bound x:* attributes on the core relationship:
+    // - no leading ws, a_count=574: 1,300 counted bytes => 20,800 budget vs 20,808 work (exhausted;
+    //   spurious 2-BOM text.len() budget of 20,848 flips core-part selection to Pass/Fail at base).
+    // - no leading ws, a_count=573: 1,299 counted bytes => 20,784 budget vs 20,772 work (12 units left).
+    // - leading LF, a_count=575: 1,302 counted bytes => 20,832 budget vs 20,844 work (exhausted;
+    //   spurious 2-BOM budget of 20,880 flips selection, and BOM-less UTF-16 must also decode the LF).
+    // - leading LF, a_count=574: 1,301 counted bytes => 20,816 budget vs 20,808 work (8 units left).
+    let decl = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+    let cases = [
+        ("rels exhausted clean core (574a)", boundary_rels("", 574), "2026-12-02T15:04:05Z", Verdict::Incomplete, false),
+        ("rels exhausted refused core (574a)", boundary_rels("", 574), "garbage", Verdict::Incomplete, false),
+        ("rels within budget clean core (573a)", boundary_rels("", 573), "2026-12-02T15:04:05Z", Verdict::Pass, true),
+        ("rels within budget refused core (573a)", boundary_rels("", 573), "garbage", Verdict::Fail, true),
+        ("XMLDecl rels exhausted clean core (618a)", boundary_rels(decl, 618), "2026-12-02T15:04:05Z", Verdict::Incomplete, false),
+        ("XMLDecl rels within budget clean core (617a)", boundary_rels(decl, 617), "2026-12-02T15:04:05Z", Verdict::Pass, true),
+        ("LF rels exhausted clean core (575a)", boundary_rels("\n", 575), "2026-12-02T15:04:05Z", Verdict::Incomplete, false),
+        ("LF rels within budget clean core (574a)", boundary_rels("\n", 574), "2026-12-02T15:04:05Z", Verdict::Pass, true),
+    ];
+
+    for (label, rels, core_value, expect_verdict, expect_checked) in &cases {
+        let plain = make_report(rels.as_bytes().to_vec(), core_value);
+        assert_eq!(plain.verdict, *expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), *expect_checked, "{label} plain: {plain:?}");
+        if !expect_checked {
+            assert!(
+                plain.coverage_notes.iter().any(|n| n.contains("package relationships were malformed or not fully examined")),
+                "{label} plain notes: {:?}",
+                plain.coverage_notes
+            );
+        }
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(rels, bom_count) {
+                let rep = make_report(bytes, core_value);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+
+    // Three BOMs on _rels/.rels remain XML-MALFORMED with core-part selection withheld.
+    for (enc, bytes) in encode_variants(&cases[0].1, 3) {
+        let rep = make_report(bytes, "2026-12-02T15:04:05Z");
+        assert!(has(&rep, "XML-MALFORMED"), "rels bom=3 ({enc}): {rep:?}");
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "rels bom=3 ({enc}): {rep:?}");
+    }
+}
+
+#[test]
 fn coreprop_timestamp_unprobed_values_emit_bounded_coverage_note() {
     let unprobed_created = r#"<dcterms:created xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:created>"#;
     let unprobed_modified = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:modified>"#;
