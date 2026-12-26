@@ -1,0 +1,55 @@
+name: Nightly cache cleanup
+
+# The FreeBSD and Windows ARM64 runs save up to 3 GB of build caches that their next run almost never
+# finds, and GitHub keeps 10 GB for the whole repository: they push out caches that pull requests
+# need. This deletes them as soon as such a run ends; the runs themselves stay as they are. FreeBSD's
+# system image (`freebsd-15…`) is found every night and stays. Started by hand, it clears what is there.
+on:
+  workflow_run:
+    workflows: [FreeBSD, Windows ARM64]
+    types: [completed]
+    branches: [main, release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-cache-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: nightly cache cleanup
+    # A pull request run saves no such cache, and a fork's branch can be named main too.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event != 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Delete the entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for prefix in freebsd-cargo- v0-rust-windows-arm64-package-; do
+            # `key` matches the start of an entry's key.
+            entries="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?key=$prefix&per_page=100" \
+              --jq '.actions_caches[] | "\(.id) \(.size_in_bytes) \(.key)"')"
+            if [ -z "$entries" ]; then
+              echo "$prefix: no entry"
+              continue
+            fi
+            while read -r id size key; do
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+              echo "deleted $key ($((size / 1000000)) MB)"
+            done <<< "$entries"
+          done
