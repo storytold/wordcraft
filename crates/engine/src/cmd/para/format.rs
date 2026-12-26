@@ -5,9 +5,9 @@ use super::{Align, CmdError, CmdResult, LineSpacing, NumRef, ParaProps, Pos, Ses
 pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
     // A selection ending at the next paragraph's start doesn't format that paragraph (#418), so
     // its state comes from the last paragraph it does cover.
-    let (a, b) = s.sel.ordered();
+    let b = s.sel.ordered().1;
     let mut at = s.sel.focus.clone();
-    if let Some(last) = s.doc.para_paths_in(&a, &b).pop()
+    if let Some(last) = crate::cmd::selected_paths(s).pop()
         && last != at.path
         && at == b
     {
