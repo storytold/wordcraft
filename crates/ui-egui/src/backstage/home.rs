@@ -74,14 +74,25 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
     }
 }
 
-/// Shows on the page a failed save of the Recent list after a removal or clear: the change holds
-/// for this run only, and the status bar is hidden here. A successful save drops an earlier one.
+/// Keeps for the page a failed save of the Recent list after a removal or clear: until a save
+/// works the change holds for this run only, and the status bar is hidden here.
 fn recent_saved(app: &mut WordApp, result: Result<serde_json::Value, String>) {
     let Ok(r) = result else { return };
-    app.backstage_state.open_error = (r["saved"] == false).then(|| {
+    app.backstage_state.recent_save_error = (r["saved"] == false).then(|| {
         let error = r["saveError"].as_str().unwrap_or_default();
         crate::i18n::fmt(tl!("Couldn't save the Recent list: {error}"), &[("error", error)])
     });
+}
+
+/// The Home and Open pages' error lines. The settings store retries a failed save by itself, so the
+/// Recent list's warning goes once the store has nothing left to write.
+fn error_lines(ui: &mut Ui, app: &mut WordApp) {
+    if app.backstage_state.recent_save_error.is_some() && app.settings.as_ref().is_some_and(|s| !s.lock().is_dirty()) {
+        app.backstage_state.recent_save_error = None;
+    }
+    for error in [&app.backstage_state.open_error, &app.backstage_state.recent_save_error].into_iter().flatten() {
+        error_line(ui, error);
+    }
 }
 
 /// Home: a greeting, Blank plus a short row of templates with a link to New, then Recent.
@@ -107,9 +118,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     } else {
         "Good evening"
     };
-    if let Some(error) = app.backstage_state.open_error.clone() {
-        error_line(ui, &error);
-    }
+    error_lines(ui, app);
     let mut actions = Vec::new();
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);
     let store = thumbs::store(&ctx);
@@ -175,9 +184,7 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
     if app.object_pick_pending() && clicked(&Button::new(label("Continue Insert Object…")).id_salt("open-recover-object").show(ui)) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "object"}));
     }
-    if let Some(error) = app.backstage_state.open_error.clone() {
-        error_line(ui, &error);
-    }
+    error_lines(ui, app);
     let actions = recent_list(ui, app);
     run_actions(app, actions);
 }
