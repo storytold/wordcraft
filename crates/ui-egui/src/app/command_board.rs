@@ -47,6 +47,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
         // While the mode is on the button stays live, so it can always turn the mode off.
         None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
+        #[cfg(not(target_arch = "wasm32"))]
+        None if id == "ui.changePictureFromClipboard" => gate_registered(app, "picture.change"),
         None => (id.starts_with("ui."), None),
     }
 }
@@ -60,6 +62,8 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 /// entry without a chord and a command state, so bound controls resolve them like any command.
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.crop", "Crop"),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.changePictureFromClipboard", "Change Picture from Clipboard"),
     ("ui.linkTextBox", "Link Text Box"),
     ("ui.highlighter", "Text Highlight Color"),
     ("ui.citations.provider", "Zotero"),
