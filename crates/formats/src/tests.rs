@@ -1421,6 +1421,117 @@ fn odt_list_item_later_paragraphs_stay_in_the_item() {
     assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
 
+/// #1938: rows without their `<table>` (a partial table copy) read as a table; a lone cell and a
+/// page that has its own table are left as they were.
+#[test]
+fn html_rows_without_a_table_read_as_a_table() {
+    let tables = |h: &str| crate::html::import(h).unwrap().body.iter().filter(|b| b.as_table().is_some()).count();
+    let rows = "<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
+    assert_eq!(tables(rows), 1);
+    assert_eq!(tables(&format!("<p>x</p><TBODY>{rows}</TBODY><p>y</p>")), 1);
+    assert_eq!(tables(&format!("<table>{rows}</table>")), 1);
+    assert_eq!(tables("<td>a</td><td>b</td>"), 0);
+    // A last row left open still belongs to the table.
+    let open = crate::html::import("<tr><td>a</td></tr><tr><td>b</td>").unwrap();
+    assert_eq!(open.body.iter().filter(|b| b.as_table().is_some()).count(), 1);
+    assert!(!open.body.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains('b')), "row b fell out of the table");
+    // A `</track>` after the rows is not a row end: the text after the table stays after it.
+    let doc = crate::html::import(&format!("{rows}<p>x<video><track src=a></track></video>after</p>")).unwrap();
+    let table = doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let after = doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.text.starts_with('x'))).unwrap();
+    assert!(table < after, "text after the rows moved above the table");
+    // Tags in comments and quoted attribute values are not rows.
+    assert_eq!(tables(&format!("<!-- <tr> --><p title=\"<tr>\">x</p>{rows}")), 1);
+    // A quote inside an unquoted value opens nothing.
+    assert_eq!(tables(&format!("<p title=don't>x</p>{rows}")), 1);
+    assert_eq!(tables("<!-- <tr><td>c</td></tr> --><script>var s = '<tr>';</script><p>x</p>"), 0);
+    // A real table does not stop bare rows elsewhere from being wrapped.
+    assert_eq!(tables(&format!("<table><tr><td>x</td></tr></table><p>p</p>{rows}")), 2);
+    // Order of blocks: kinds of "p" (paragraph) and "T" (table), with text of the paragraph.
+    let shape = |h: &str| -> Vec<String> {
+        crate::html::import(h)
+            .unwrap()
+            .body
+            .iter()
+            .filter_map(|b| {
+                if b.as_table().is_some() { Some("T".to_string()) } else { b.as_para().map(|p| p.text.to_string()).filter(|t| !t.is_empty()) }
+            })
+            .collect()
+    };
+    // An empty row group before other content does not pull the content into the table.
+    assert_eq!(shape(&format!("<tbody></tbody><p>mid</p>{rows}")), ["mid", "T"]);
+    // Two groups of rows around a paragraph are two tables.
+    assert_eq!(shape(&format!("{rows}<p>mid</p>{rows}")), ["T", "mid", "T"]);
+    // A stray `<tr` in trailing content does not extend the table over what lies between.
+    assert_eq!(shape(&format!("{rows}<p>mid</p><tr><td>z</td></tr>")), ["T", "mid", "T"]);
+    // A closing row group ends an open last row and the table.
+    assert_eq!(shape("<tbody><tr><td>a</td><tr><td>b</td></tbody><p>after</p>"), ["T", "after"]);
+    // A table nested in an open row stays inside it.
+    assert_eq!(shape("<tr><td><table><tr><td>n</td></tr></table></td><td>m</td></tr><p>after</p>"), ["T", "after"]);
+    assert_eq!(tables("<tr><td><table><tr><td>n</td></tr></table></td></tr>"), 1);
+    // `</scriptx>` does not end a script, so the `</table>` after it does not close the real table.
+    assert_eq!(shape(&format!("<table><tr><td><script>x</scriptx></table></SCRIPT ></td></tr>{rows}</table><p>after</p>")), ["T", "after"]);
+    // A `</table>` inside a textarea does not close the real table around it.
+    assert_eq!(shape(&format!("<table><tr><td><textarea></table></textarea></td></tr>{rows}</table><p>after</p>")), ["T", "after"]);
+    // A self-closing textarea has no content to skip: the rows after it still get a table.
+    assert_eq!(shape(&format!("<p>x</p><textarea/>{rows}<p>after</p>")), ["x", "T", "after"]);
+    // A `/` inside an unquoted attribute value does not make `<textarea>` self-closing, so the
+    // literal `</table>` inside it is skipped and the two-row table stays intact.
+    let attr_doc = crate::html::import("<table><tr><td>a<textarea data=x/></table></textarea></td></tr><tr><td>b</td></tr></table>").unwrap();
+    let attr_tables: Vec<_> = attr_doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(attr_tables.len(), 1);
+    let row_texts: Vec<_> = attr_tables[0].rows.iter().map(|r| r.cells[0].blocks[0].as_para().unwrap().text.as_str()).collect();
+    assert_eq!(row_texts, ["a", "b"]);
+}
+
+/// #1938: what the search for bare rows takes for a comment, an end tag or a declaration ends where
+/// the reader ends it, so both see the same tables.
+#[test]
+fn html_bare_rows_are_found_where_the_reader_sees_them() {
+    let blocks = |h: &str| -> Vec<String> {
+        let doc = crate::html::import(h).unwrap();
+        doc.body
+            .iter()
+            .filter_map(|b| match b.as_table() {
+                Some(t) => Some(format!("table of {}", t.rows.len())),
+                None => b.as_para().map(|p| p.text.to_string()).filter(|t| !t.is_empty()),
+            })
+            .collect()
+    };
+    // `<!-->` is a whole comment: the real table after it is one, and its rows get no other.
+    let doc = crate::html::import("<!--><table><tr><td>a</td></tr>--><tr><td>b</td></tr></table>").unwrap();
+    let tables: Vec<_> = doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 1);
+    let nested = tables[0].rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).any(|b| b.as_table().is_some());
+    assert!(!nested, "a table was put inside the real one");
+    let row = |t: &str| format!("<tr><td>{t}</td></tr>");
+    // Each of these is over at its first `>`, a quoted one too.
+    for before in ["<!-->", "<!--->", "<!x a=\">", "<?x a=\">", "<i></i a=\">", "<script></script a=\">", "</>"] {
+        assert_eq!(blocks(&format!("{before}{}<!-- -->{}", row("a"), row("b"))), ["table of 2"], "{before}");
+    }
+    // `</>` is nothing at all, so it doesn't part two rows; `</!x>` is text, so it does.
+    assert_eq!(blocks(&format!("{}</>{}", row("a"), row("b"))), ["table of 2"]);
+    assert_eq!(blocks(&format!("{}</!x>{}", row("a"), row("b"))), ["table of 1", "</!x>", "table of 1"]);
+}
+
+/// #1938: a row tag named in prose is not a partial table copy. Only a `<td>`/`<th>` after the
+/// `<tr>` makes one, so the `<code>` around the mention still closes and later text keeps its look.
+#[test]
+fn html_row_tag_in_prose_opens_no_table() {
+    let doc = crate::html::import("<div>Use <code><tr></code> to add a row.</div><p>Next</p>").unwrap();
+    assert!(doc.body.iter().all(|b| b.as_table().is_none()), "a table appeared");
+    let plain = crate::html::import("<p>Next</p>").unwrap();
+    let props = |d: &wordcraft_doc::Document| {
+        d.body.iter().filter_map(|b| b.as_para()).find(|p| p.text == "Next").map(|p| p.runs.iter().map(|r| r.props.clone()).collect::<Vec<_>>())
+    };
+    assert!(props(&doc).is_some(), "Next paragraph missing");
+    assert_eq!(props(&doc), props(&plain), "text after the mention took the look of the code span");
+    // A row group with no row, or a row with no cell, starts no table either.
+    for h in ["<p>a <tbody><tr> b</p>", "<p>a <tbody>b</p>", "<p>a <tr>b</p><p>c</p>", "<p>a <thead><tr><b>x</b></p>"] {
+        assert!(crate::html::import(h).unwrap().body.iter().all(|b| b.as_table().is_none()), "{h}");
+    }
+}
+
 #[test]
 fn unnamed_default_font_exports_as_times_new_roman_in_rtf_and_odt() {
     let mut doc = Document::from_text("Plain text");
