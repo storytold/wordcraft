@@ -200,6 +200,28 @@ fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
     }
 }
 
+/// Marks each run of `blocks` (cells included) whose character style hides it as hidden itself, as
+/// a run hidden directly is, which the flow leaves out of plain text. A run that states it is
+/// visible stays visible.
+fn hide_styled_runs(styles: &craft_wordmodel::styles::StyleSheet, blocks: &mut craft_wordmodel::Blocks) {
+    for b in blocks {
+        match std::sync::Arc::make_mut(b) {
+            craft_wordmodel::Block::Para(p) => {
+                for run in &mut p.runs {
+                    if run.props.hidden != Some(true) && crate::model::is_hidden(styles, &run.props) {
+                        run.props.hidden = Some(true);
+                    }
+                }
+            }
+            craft_wordmodel::Block::Table(t) => {
+                for cell in t.rows.iter_mut().flat_map(|row| row.cells.iter_mut()) {
+                    hide_styled_runs(styles, &mut cell.blocks);
+                }
+            }
+        }
+    }
+}
+
 /// Which of the flow blocks of `blocks` start one of the story's own paragraphs. The flow splits a
 /// paragraph at each page break inside it, the same as two paragraphs with a break starting the
 /// second, and this tells them apart. Empty when the counts disagree with `flow_len`.
@@ -220,9 +242,13 @@ fn paragraph_starts(shared: &craft_wordmodel::Document, blocks: &craft_wordmodel
 /// UTF-8 text, CRLF line ends; a page break is a form feed and a column break U+000E. The notes
 /// follow the text after an empty line.
 pub fn export(doc: &Document) -> Vec<u8> {
-    let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
+    let Ok(mut shared) = wordcraft_docx::to_shared_model(doc) else {
         return Vec::new();
     };
+    // The flow drops only text a run hides itself, so text its character style hides is marked.
+    let styles = shared.styles.clone();
+    hide_styled_runs(&styles, &mut shared.body);
+    shared.parts.values_mut().for_each(|part| hide_styled_runs(&styles, &mut part.blocks));
     let opts = FlowOpts { notes: true, ..Default::default() };
     let mut flow = from_doc_with(&shared, opts);
     let starts = paragraph_starts(&shared, &shared.body, flow.blocks.len(), opts);
@@ -409,15 +435,8 @@ mod tests {
         assert_eq!(out[1], "\tRow 2 Col 2\tRow 2 Col 3");
     }
 
-    /// A body text box keeps its notes (numbered after the body's, listed after the text) and a
-    /// page break inside one of its paragraphs, as the body does.
-    #[test]
-    fn body_text_box_keeps_its_notes_and_page_breaks_like_the_body() {
-        use wordcraft_doc::{CharProps, InlineObject, PartKind, Pos, StoryRef, para::NoteKind};
-        let mut doc = Document::from_text("Body");
-        let note = doc.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text("Note text", CharProps::default()))]);
-        let story = doc.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(&format!("A{PAGE_BREAK}B"), CharProps::default()))]);
-        let shape = InlineObject::Shape {
+    fn text_box_shape(story: u32) -> wordcraft_doc::InlineObject {
+        wordcraft_doc::InlineObject::Shape {
             kind: wordcraft_doc::para::ShapeKind::TextBox,
             w: 50.0,
             h: 20.0,
@@ -429,14 +448,51 @@ mod tests {
             freeform: None,
             effects: Default::default(),
             extra: Default::default(),
-        };
+        }
+    }
+
+    /// A body text box keeps its notes (numbered after the body's, listed after the text) and a
+    /// page break inside one of its paragraphs, as the body does.
+    #[test]
+    fn body_text_box_keeps_its_notes_and_page_breaks_like_the_body() {
+        use wordcraft_doc::{InlineObject, PartKind, Pos, StoryRef, para::NoteKind};
+        let mut doc = Document::from_text("Body");
+        let note_of = |doc: &mut Document, text| doc.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
+        let (body_note, box_note) = (note_of(&mut doc, "Body note"), note_of(&mut doc, "Box note"));
+        let story = doc.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(&format!("A{PAGE_BREAK}B"), CharProps::default()))]);
+        let cite = |id| InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() };
         let at = |off| Pos::new(StoryRef::Body, wordcraft_doc::Path::top(0), off);
-        doc.insert_object(&at(4), shape, &CharProps::default()).unwrap();
+        doc.insert_object(&at(4), cite(body_note), &CharProps::default()).unwrap();
+        let off = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+        doc.insert_object(&at(off), text_box_shape(story), &CharProps::default()).unwrap();
         let end = doc.end_of(StoryRef::Part(story));
-        let reference = InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() };
-        doc.insert_object(&end, reference, &CharProps::default()).unwrap();
+        doc.insert_object(&end, cite(box_note), &CharProps::default()).unwrap();
 
         let text = String::from_utf8(export(&doc)).unwrap();
-        assert_eq!(text, format!("Body\r\nA{}B[1]\r\n\r\n[1] Note text", '\u{000C}'));
+        assert_eq!(text, format!("Body[1]\r\nA{}B[2]\r\n\r\n[1] Body note\r\n[2] Box note", '\u{000C}'));
+    }
+
+    /// Text a character style hides stays out of the body and of a text box, as text hidden
+    /// directly does; a run that says it is visible stays.
+    #[test]
+    fn text_hidden_by_a_character_style_stays_out_of_the_export() {
+        use wordcraft_doc::styles::{Style, StyleKind};
+        use wordcraft_doc::{PartKind, Pos, StoryRef};
+        let mut doc = Document::new();
+        std::sync::Arc::make_mut(&mut doc.styles).upsert(Style {
+            id: "Secret".into(),
+            name: "Secret".into(),
+            kind: StyleKind::Character,
+            chr: CharProps { hidden: Some(true), ..Default::default() },
+            ..Default::default()
+        });
+        let styled = |text, hidden| Paragraph::with_text(text, CharProps { style: Some("Secret".into()), hidden, ..Default::default() });
+        let story = doc.add_part(PartKind::TextBox, vec![para_block(styled("box secret", None)), para_block(styled("box shown", Some(false)))]);
+        doc.body = vec![para_block(styled("body secret", None)), para_block(styled("body shown", Some(false)))];
+        let off = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().len();
+        let at = Pos::new(StoryRef::Body, wordcraft_doc::Path::top(1), off);
+        doc.insert_object(&at, text_box_shape(story), &CharProps::default()).unwrap();
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "\r\nbody shown\r\n\r\nbox shown");
     }
 }
