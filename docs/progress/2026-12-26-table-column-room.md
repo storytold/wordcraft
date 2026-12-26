@@ -1,1 +1,1 @@
-- 2026-12-26 · Table columns share their width as in Word when a long word or wide cells need more than there is, and a fixed table without a width of its own takes its cells' widths over an outdated saved grid.
+- 2026-12-26 · Table columns share their width as in Word when a long word or wide cells need more than there is, and a fixed table without a width of its own takes its cells' widths over an outdated saved grid where its rows agree on them.
