@@ -220,6 +220,22 @@ impl Table {
         None
     }
 
+    /// The cell to put the caret in for cell `c` of row `r`: that cell, or, when a vertical merge
+    /// covers it (nothing in it is drawn), the nearest cell of the row that isn't covered, after it
+    /// first. In a row with every cell covered it is the merge's own first cell.
+    pub fn uncovered_cell(&self, r: usize, c: usize) -> (usize, usize) {
+        let Some(row) = self.rows.get(r) else { return (r, c) };
+        let covered = |i: usize| row.cells.get(i).is_some_and(|x| x.props.vmerge == VMerge::Continue);
+        if !covered(c) {
+            return (r, c);
+        }
+        if let Some(i) = (c + 1..row.cells.len()).chain((0..c).rev()).find(|i| !covered(*i)) {
+            return (r, i);
+        }
+        let g = self.grid_col(r, c);
+        self.vertical_extent(r, c).and_then(|(top, _)| Some((top, self.cell_at_grid(top, g)?))).unwrap_or((r, c))
+    }
+
     /// Insert a row copied (formatting, empty text) from row `like` at index `at`. A vertical merge
     /// with rows on both sides of `at` takes the new row in.
     pub fn insert_row(&mut self, at: usize, like: usize) {

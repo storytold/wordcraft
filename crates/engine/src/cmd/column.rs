@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::props::CharProps;
-use wordcraft_doc::{Block, Paragraph, Pos};
+use wordcraft_doc::{Block, Paragraph, Path, Pos};
 use wordcraft_layout::hit::ColumnSelection;
 
 use super::{parse_pos, pos_json};
@@ -178,6 +178,18 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     {
         return r;
     }
+    // Text put in the place of whole rows goes into their first cell that shows.
+    if mutates
+        && (id == "text.insert" || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
+        && s.cell_range().is_some_and(|c| c.stream)
+        && let Some(segs) = s.column.as_ref().map(|c| c.segments.clone())
+    {
+        let at = block_start(s, &segs);
+        if segs.first().is_some_and(|(first, _)| first.path != at.path) {
+            delete(s, &segs)?;
+            s.sel = Selection::caret(s.doc.clamp(&at));
+        }
+    }
     let Some(segs) = s.column_segments().map(<[(Pos, Pos)]>::to_vec) else { return run(s, v) };
     let cells = s.cell_range().is_some();
     match id {
@@ -219,7 +231,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             r
         }
         _ if mutates => {
-            let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
+            let at = block_start(s, &segs);
             s.sel = Selection::caret(at);
             s.column = None;
             run(s, v)
@@ -268,6 +280,27 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     super::edit::copy_result(s, f, text)
 }
 
+/// Where the caret goes when an edit takes the place of the block: its top-left corner, or of
+/// whole cells the first one that isn't covered by a vertical merge, where nothing is drawn.
+fn block_start(s: &Session, segs: &[(Pos, Pos)]) -> Pos {
+    let Some((first, _)) = segs.first() else { return s.sel.focus.clone() };
+    let at = s.cell_range().and_then(|range| {
+        let t = s.doc.table(range.story, &range.table)?;
+        let depth = range.table.0.len();
+        let cell = |q: &Pos| Some((*q.path.0.get(depth)? as usize, *q.path.0.get(depth + 1)? as usize));
+        let shown = segs.iter().find(|(a, _)| cell(a).is_some_and(|(r, c)| t.uncovered_cell(r, c) == (r, c)));
+        if let Some((a, _)) = shown {
+            return Some(a.clone());
+        }
+        let (r, c) = cell(first)?;
+        let (r, c) = t.uncovered_cell(r, c);
+        let mut path = range.table.0.clone();
+        path.extend([r as u32, c as u32, 0]);
+        Some(Pos { story: range.story, path: Path(path), off: 0 })
+    });
+    s.doc.clamp(at.as_ref().unwrap_or(first))
+}
+
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at
 /// the block's top-left corner.
 fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
@@ -282,7 +315,7 @@ fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
             s.doc.delete_range(&a, &b)?;
         }
     }
-    let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
+    let at = block_start(s, segs);
     s.sel = Selection::caret(at);
     s.column = None;
     s.column_mode = false;

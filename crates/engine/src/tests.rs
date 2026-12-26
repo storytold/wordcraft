@@ -3471,6 +3471,34 @@ fn new_table_rows_type_in_the_rows_font() {
     assert_eq!(typed(&s, 4, 0), courier("tab"));
 }
 
+/// A row put inside a vertical merge continues it, so the caret goes into a cell of the row that
+/// shows; when the merges cover all of them, into the merge's first cell.
+#[test]
+fn typing_after_a_row_is_inserted_inside_a_vertical_merge_shows() {
+    use wordcraft_doc::props::VMerge;
+    for (wide, at) in [(false, (1, 1)), (true, (0, 0))] {
+        let mut s = table_doc();
+        {
+            let t = s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path(vec![1])).unwrap();
+            t.merge(0, 1, 0, 0);
+            if wide {
+                t.merge(0, 1, 1, 1);
+            }
+        }
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 0, 0, 0], "off": 0}}));
+        run(&mut s, "table.insertRowBelow", json!({}));
+        run(&mut s, "text.insert", json!({"text": "typed "}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        assert_eq!((t.rows.len(), t.vertical_extent(0, 0)), (3, Some((0, 3))));
+        let found: Vec<(usize, usize)> = (0..3)
+            .flat_map(|r| (0..2).map(move |c| (r, c)))
+            .filter(|(r, c)| t.rows[*r].cells[*c].blocks[0].as_para().unwrap().plain_text().starts_with("typed "))
+            .collect();
+        assert_eq!(found, [at], "both columns merged: {wide}");
+        assert_ne!(t.rows[at.0].cells[at.1].props.vmerge, VMerge::Continue);
+    }
+}
+
 /// A new row types in the font of the first character of the cell it was copied from. A bookmark's
 /// or a comment's start in front of it is no character and has no font, and neither a content
 /// control's placeholder nor a link passes on its style.

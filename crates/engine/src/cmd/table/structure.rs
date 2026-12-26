@@ -4,7 +4,8 @@ use super::layout::{fix_caret, sync_cell_widths};
 use super::{Block, CmdError, CmdResult, Paragraph, Pos, Selection, Session, Value, json, p, sel_result};
 use wordcraft_doc::Path;
 
-/// Insert Above / Below: rows like the caret's, as many as the selection spans; the caret goes into the first.
+/// Insert Above / Below: rows like the caret's, as many as the selection spans; the caret goes into the first
+/// (into a cell of it that shows, when a merge takes in the caret's own column).
 pub(in crate::cmd) fn row(s: &mut Session, below: bool) -> CmdResult {
     let (tp, r, c) = cell(s)?;
     let cells = selected_cells(s);
@@ -13,7 +14,8 @@ pub(in crate::cmd) fn row(s: &mut Session, below: bool) -> CmdResult {
     for _ in 0..n {
         t.insert_row(if below { r + 1 } else { r }, r);
     }
-    fix_caret(s, &tp, if below { r + 1 } else { r }, c)
+    let (r, c) = t.uncovered_cell(if below { r + 1 } else { r }, c);
+    fix_caret(s, &tp, r, c)
 }
 
 /// Insert Left / Right: a column beside the caret's cell; the caret goes into it.

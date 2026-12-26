@@ -331,6 +331,29 @@ fn a_paragraph_flush_above_the_table_keeps_the_row_bar() {
     assert_eq!(spot_at(&mut s, 10.0, r0.y + 0.3), Some(Spot::Row(0)), "even at the very top of the row");
 }
 
+/// A row the button adds inside a vertical merge is selected as any other, and typing over it goes
+/// into its first cell that shows; when the merges cover the whole row, into the merge's first cell.
+#[test]
+fn typing_after_the_insert_button_inside_a_vertical_merge_shows() {
+    for (wide, at) in [(false, (1, 1)), (true, (0, 0))] {
+        let mut s = table_session(3, 2);
+        let tp = table_path(&s);
+        let t = s.doc.table_mut(StoryRef::Body, &tp).unwrap();
+        t.merge(0, 2, 0, 0);
+        if wide {
+            t.merge(0, 2, 1, 1);
+        }
+        crate::cmd::table::row(&mut s, true).unwrap();
+        crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 1), (0, usize::MAX)).unwrap();
+        s.run("text.insert", &json!({"text": "x"})).unwrap();
+        let t = first_table(&s);
+        assert_eq!((t.rows.len(), t.vertical_extent(0, 0)), (4, Some((0, 4))));
+        let found: Vec<(usize, usize)> =
+            (0..4).flat_map(|r| (0..2).map(move |c| (r, c))).filter(|(r, c)| para(&s, *r, *c).plain_text() == "x").collect();
+        assert_eq!(found, [at], "both columns merged: {wide}");
+    }
+}
+
 /// The insert buttons add a row or column at their border, one undo step, and select it (as
 /// Word does); typing then goes into its first cell.
 #[test]
