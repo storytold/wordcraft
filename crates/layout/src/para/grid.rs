@@ -1,4 +1,5 @@
 use super::builder::Builder;
+use super::lines::takes_room;
 use super::model::{ClKind, StyleRun};
 use super::{Arc, CharProps, Document, WrapText};
 
@@ -155,6 +156,53 @@ pub(super) fn auto_space(b: &mut Builder, text: &str, de: bool, dn: bool, ea_lac
         prev = Some((k, last, start));
     }
     out
+}
+
+/// A character border (`w:bdr`) takes room in the text: Word sets its line and the space inside it
+/// before the first and after the last character of the runs that share the border. Returns the room
+/// left and right in those clusters' advances, by cluster.
+/// shortcut: where the runs wrap, the open ends are drawn outside the text, not given room.
+pub(super) fn border_room(b: &mut Builder<'_>) -> Vec<(usize, f32, f32)> {
+    let mut groups: Vec<(wordcraft_doc::props::Border, usize, usize)> = Vec::new();
+    let mut joins = false;
+    for (k, c) in b.clusters.iter().enumerate() {
+        if !takes_room(c) {
+            continue;
+        }
+        let border = b.styles.get(c.style as usize).and_then(|s| s.rc.border);
+        match (border, groups.last_mut()) {
+            (Some(border), Some((open, _, last))) if joins && *open == border => *last = k,
+            (Some(border), _) => groups.push((border, k, k)),
+            (None, _) => {}
+        }
+        joins = border.is_some();
+    }
+    let mut rooms: Vec<(usize, f32, f32)> = Vec::new();
+    for (border, first, last) in groups {
+        let room = char_border_room(&border);
+        for (k, start) in [(first, true), (last, false)] {
+            let Some(c) = b.clusters.get_mut(k) else { continue };
+            c.adv += room;
+            let rtl = b.levels.get(c.start).is_some_and(|l| l % 2 == 1);
+            let at_left = start != rtl;
+            let (left, right) = if at_left { (room, 0.0) } else { (0.0, room) };
+            match rooms.last_mut() {
+                Some(r) if r.0 == k => (r.1, r.2) = (r.1 + left, r.2 + right),
+                _ => rooms.push((k, left, right)),
+            }
+            if at_left {
+                for g in b.glyphs.get_mut(c.g0 as usize..c.g1 as usize).into_iter().flatten() {
+                    g.dx += room;
+                }
+            }
+        }
+    }
+    rooms
+}
+
+/// The room a character border takes on each side of the text: its line and the space inside it.
+pub(crate) fn char_border_room(b: &wordcraft_doc::props::Border) -> f32 {
+    crate::display::rule_width(b) + b.space.max(0.0)
 }
 
 /// An area text wraps around.

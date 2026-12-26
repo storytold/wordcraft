@@ -119,6 +119,9 @@ pub struct ParaLayout {
     /// Room after a cluster between Asian text and Latin text or digits ([`auto_space`]), by
     /// cluster index, sorted. It is part of the cluster's advance, but takes no room at a line's end.
     pub auto_space: Vec<(usize, f32)>,
+    /// Room left and right in a cluster's advance for its character border ([`grid::border_room`]), by
+    /// cluster, in order.
+    pub(crate) border_room: Vec<(usize, f32, f32)>,
     /// It goes on from the last line of the paragraph before, whose mark is hidden, and shares
     /// that line ([`ParaEnv::joined`]).
     pub joined: bool,
@@ -138,12 +141,20 @@ impl ParaLayout {
     /// 50 % and fixed-width rules beside floats on either side and with first-line and hanging
     /// indents: 36 pt of first-line indent ends the room 36 pt past the right margin).
     pub(crate) fn rule_room(&self, line: &Line, k: usize) -> f32 {
-        let adv = self.clusters.get(k).map_or(0.0, |c| c.adv);
+        let (left, width) = self.content_span(line, k);
         if line.rtl {
-            return adv;
+            return width;
         }
         let first = if line.c0 == 0 { self.rp.indent_first } else { 0.0 };
-        (line.right + first - line.cl_left(k).unwrap_or(0.0)).max(0.0)
+        (line.right + first - left).max(0.0)
+    }
+
+    /// Left edge and width of what cluster `k` of `line` draws: its advance without the room its
+    /// character border takes there.
+    pub(crate) fn content_span(&self, line: &Line, k: usize) -> (f32, f32) {
+        let room = self.border_room.binary_search_by_key(&k, |r| r.0).ok().and_then(|i| self.border_room.get(i));
+        let (left, right) = room.map_or((0.0, 0.0), |r| (r.1, r.2));
+        (line.cl_left(k).unwrap_or(0.0) + left, self.clusters.get(k).map_or(0.0, |c| c.adv) - left - right)
     }
 
     /// Returns whether `off` is a legal caret and edit boundary, that is, not the interior start of a
