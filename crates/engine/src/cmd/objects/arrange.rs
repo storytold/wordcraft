@@ -19,15 +19,21 @@ pub(super) fn bounds(s: &mut Session, v: &Value) -> CmdResult {
     if in_text.is_some() && to.is_some() {
         return Err(CmdError::Params("`to` or `x`/`y`, not both".into()));
     }
+    // A resize handle supplies page dimensions. The stored size is in the cell's frame.
+    let mut width = p::f32(v, "width");
+    let mut height = p::f32(v, "height");
+    if to.is_some() && movable_cell_shape(&pos, &obj) && cell_turns(s, &pos)?.len() % 2 == 1 {
+        std::mem::swap(&mut width, &mut height);
+    }
     let (w0, h0) = obj_size(&obj);
     let min = min_size(&obj);
     // A size not given stays as it is: a move must not give a level line (0 high) a height.
-    let w = p::f32(v, "width").map_or(w0, |w| w.clamp(min, MAX_OFFSET));
-    let h = p::f32(v, "height").map_or(h0, |h| h.clamp(min, MAX_OFFSET));
+    let w = width.map_or(w0, |w| w.clamp(min, MAX_OFFSET));
+    let h = height.map_or(h0, |h| h.clamp(min, MAX_OFFSET));
     // A size given sets that side outright, in place of a share of the page or a margin (#6770),
     // even one equal to the object's own size, which the share hid.
     let shared = obj.frame().map_or((false, false), |(_, _, f)| (f.rel_w.is_some(), f.rel_h.is_some()));
-    let (set_w, set_h) = (p::f32(v, "width").is_some() && shared.0, p::f32(v, "height").is_some() && shared.1);
+    let (set_w, set_h) = (width.is_some() && shared.0, height.is_some() && shared.1);
     if (w, h) != (w0, h0) || set_w || set_h {
         with_obj(s, |o| {
             o.set_size(w, h);
@@ -149,6 +155,13 @@ pub(super) fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
 pub(super) fn move_object(s: &mut Session, pos: Pos, page: Option<u64>, x: f32, y: f32, (w, h): (f32, f32)) -> Result<Pos, CmdError> {
     let cur = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?.page;
     let target = page.map_or(cur, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    if pos.path.depth() > 0 {
+        if target != cur || !s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).is_some_and(|o| movable_cell_shape(&pos, o)) {
+            return Err(CmdError::Disabled("only in-front-of-text shapes can move within a body table cell, on the same page".into()));
+        }
+        move_cell_shape(s, &pos, cur, x, y, (w, h))?;
+        return Ok(pos);
+    }
     let tries = if target == cur { 1 } else { 3 };
     let mut at = pos;
     for _ in 0..tries {
@@ -159,6 +172,51 @@ pub(super) fn move_object(s: &mut Session, pos: Pos, page: Option<u64>, x: f32, 
         }
     }
     Ok(at)
+}
+
+/// Collect the cell rotations from the innermost frame out to the page.
+fn cell_turns(s: &Session, pos: &Pos) -> Result<Vec<wordcraft_doc::props::TextDirection>, CmdError> {
+    let mut turns = Vec::new();
+    let mut path = pos.path.clone();
+    while let Some((table, row, col)) = path.cell() {
+        let cell = s
+            .doc
+            .table(pos.story, &table)
+            .and_then(|t| t.rows.get(row))
+            .and_then(|r| r.cells.get(col))
+            .ok_or_else(|| CmdError::Failed("the table cell is gone".into()))?;
+        if cell.props.text_direction.is_turned() {
+            turns.push(cell.props.text_direction);
+        }
+        path = table;
+    }
+    Ok(turns)
+}
+
+/// Keep the anchor in its cell (#10789). Turn a zero-offset frame to find the page
+/// corner that corresponds to local (0, 0), then undo the turns on the displacement.
+/// Alignment can move the origin as the shape changes the content height.
+fn move_cell_shape(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w, h): (f32, f32)) -> Result<(), CmdError> {
+    let turns = cell_turns(s, pos)?;
+    let frame = turns.iter().fold(wordcraft_geom::Rect::new(0.0, 0.0, w, h), |r, &turn| wordcraft_layout::turn_rect(turn, 0.0, 0.0, r));
+    let layout = s.layout();
+    let pg = &layout.pages[page];
+    let x = x.max(12.0 - frame.w).min(pg.w - 12.0);
+    let y = y.max(12.0 - frame.h).min(pg.h.min(MAX_OFFSET) - 12.0);
+    let mut hit = layout.object(pos, page).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
+    for _ in 0..3 {
+        let mut offset = (x - hit.origin.x - frame.x, y - hit.origin.y - frame.y);
+        for &turn in turns.iter().rev() {
+            offset = wordcraft_layout::unturn_point(turn, 0.0, 0.0, offset.0, offset.1);
+        }
+        place_relative(s, pos, wordcraft_geom::Point::new(0.0, 0.0), offset.0, offset.1)?;
+        s.touch();
+        hit = s.layout().object(pos, page).filter(|o| o.page == page).ok_or_else(|| CmdError::Failed("the shape would leave its page".into()))?;
+        if (hit.rect.x - x).abs() < 0.01 && (hit.rect.y - y).abs() < 0.01 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// [`move_object`]'s one placement: move the object's character to the anchor under (x, y) on
@@ -172,19 +230,6 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
     // Keep a corner of it on the page.
     let x = x.max(12.0 - w).min(pg.w - 12.0);
     let y = y.max(12.0 - h).min(pg.h.min(MAX_OFFSET) - 12.0);
-    // Keep an annotation in its cell. The normal body anchor search would take it out
-    // of the table, and a cell's offsets are relative to its own text (#10789).
-    if pos.path.depth() > 0 {
-        let obj = s.doc.para_at(pos).and_then(|p| p.object_at(pos.off));
-        if obj.is_some_and(|o| movable_cell_shape(pos, o))
-            && let Some(hit) = layout.object(pos, page)
-            && hit.page == page
-        {
-            place_relative(s, pos, hit.origin, x, y)?;
-            return Ok(pos.clone());
-        }
-        return Err(CmdError::Disabled("only in-front-of-text shapes can move within a body table cell, on the same page".into()));
-    }
     if !movable_story(s, story) {
         return Err(CmdError::Disabled("only objects in the body text, headers and footers can be moved".into()));
     }
