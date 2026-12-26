@@ -77,7 +77,7 @@ pub struct LangInfo {
 
 /// The languages WordCraft offers, when their catalogs are embedded. English first: it is the
 /// fallback and the source language.
-pub static LANGUAGES: [LangInfo; 30] = [
+pub static LANGUAGES: [LangInfo; 31] = [
     LangInfo { code: "en", prefer_hans: false, editing_lang: None },
     // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` resolve here (the crate's matching).
     LangInfo { code: "zh-hans", prefer_hans: true, editing_lang: None },
@@ -142,6 +142,9 @@ pub static LANGUAGES: [LangInfo; 30] = [
     // Hindi, Devanagari script; `hi`, `hi-IN` and `hi_IN.UTF-8` resolve here. WordCraft doesn't proof
     // Hindi yet, so it doesn't set the language of new documents.
     LangInfo { code: "hi", prefer_hans: false, editing_lang: None },
+    // Gujarati; `gu`, `gu-IN` and `gu_IN.UTF-8` resolve here. WordCraft proofs Gujarati text
+    // (spelling needs an installed `gu_IN` dictionary); the interface doesn't set the language of new documents.
+    LangInfo { code: "gu", prefer_hans: false, editing_lang: None },
 ];
 
 /// Interface languages written right to left. Their catalogs are written in typing order and
@@ -258,7 +261,7 @@ impl Lang {
     /// Every registered language in the order a picker lists them: English first (the source
     /// language and the fallback), then the rest by their own name with accents folded, so
     /// Čeština sits under C rather than after Z. Names in other scripts follow the Latin ones in
-    /// code point order: Greek, Cyrillic, Arabic, Devanagari, then the CJK languages.
+    /// code point order: Greek, Cyrillic, Arabic, Devanagari, Gujarati, then the CJK languages.
     pub fn for_picker() -> Vec<Lang> {
         let mut rest: Vec<Lang> = Lang::all().filter(|l| l.code() != Lang::EN.code()).collect();
         rest.sort_by_cached_key(|l| name_sort_key(l.name()));
@@ -316,7 +319,32 @@ fn detect_system_lang() -> Lang {
         return l;
     }
     let tags: Vec<String> = sys_locale::get_locales().take(16).collect();
-    first_supported(tags.iter().map(String::as_str)).unwrap_or(Lang::EN)
+    first_starting(tags.iter().map(String::as_str), starts_by_itself).unwrap_or(Lang::EN)
+}
+
+/// [`first_supported`], passing over the languages `starts` refuses by their code.
+fn first_starting<'a>(tags: impl IntoIterator<Item = &'a str>, starts: impl Fn(&str) -> bool) -> Option<Lang> {
+    tags.into_iter().filter_map(lang_from_tag).find(|l| starts(l.code()))
+}
+
+/// Whether the system language may pick `code` on this build. The web build embeds no face for
+/// Arabic, Korean or the Indian scripts and can't read installed fonts, so there these languages
+/// would start as boxes: they stay a choice in Options, and the next preferred language is used instead.
+fn starts_by_itself(code: &str) -> bool {
+    !cfg!(target_arch = "wasm32") || script_is_embedded(code, crate::app::fonts::CRAFT_FONTS)
+}
+
+/// Whether `faces` draw the script of `code`, for the languages whose script only an optional face
+/// draws; true for every other language.
+fn script_is_embedded(code: &str, faces: &[craft::ui::fonts::EmbeddedFace]) -> bool {
+    let script = match code {
+        "ar" => "Arab",
+        "ko" => "Kore",
+        "hi" => "Deva",
+        "gu" => "Gujr",
+        _ => return true,
+    };
+    faces.iter().any(|f| f.has_script(script))
 }
 
 /// The system region (#838): it picks the paper File › New starts on, the default measurement

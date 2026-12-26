@@ -150,6 +150,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("sl", &["sl", "sl-SI", "SL-si"], Some("Slovenščina")),
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
     ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
+    ("gu", &["gu", "gu-IN", "gu_IN.UTF-8", "gu-Gujr-IN"], Some("ગુજરાતી")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
 ];
 
@@ -244,6 +245,24 @@ fn the_interface_language_sets_the_language_of_new_documents() {
 fn the_editing_languages_are_the_ones_wordcraft_can_proof() {
     let with: Vec<(&str, &str)> = LANGUAGES.iter().filter_map(|l| l.editing_lang.map(|e| (l.code, e))).collect();
     assert_eq!(with, [("pt-br", "pt-BR"), ("pl", "pl-PL"), ("cs", "cs-CZ"), ("tr", "tr-TR"), ("it", "it-IT")]);
+}
+
+/// The web build embeds no face for these scripts, so it must not start in one of them by itself:
+/// the next preferred language is used, or English when there is none.
+#[test]
+fn a_language_whose_script_has_no_face_does_not_start_by_itself() {
+    for code in ["ar", "ko", "hi", "gu"] {
+        assert!(!script_is_embedded(code, &[]), "{code}");
+    }
+    for code in ["en", "ja", "fr"] {
+        assert!(script_is_embedded(code, &[]), "{code}");
+    }
+    needs_catalogs!();
+    let web = |code: &str| script_is_embedded(code, &[]);
+    assert_eq!(first_starting(["gu-IN", "hi-IN", "fr-FR"], web), Some(lang("fr")));
+    assert_eq!(first_starting(["ar-SA", "ko-KR", "en-US", "fr-FR"], web), Some(Lang::EN), "English keeps its place in the order");
+    assert_eq!(first_starting(["gu-IN"], web), None);
+    assert_eq!(first_starting(["gu-IN", "fr-FR"], |_| true), Some(lang("gu")), "a build with the face starts in it");
 }
 
 /// The framework's coverage check is each app's to run over its own catalogs: every shipped
