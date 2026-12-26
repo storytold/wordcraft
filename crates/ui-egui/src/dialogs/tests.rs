@@ -3771,6 +3771,19 @@ fn modify_style_for_new_documents_and_reset() {
     assert!(store.get().is_none(), "Reset deletes it");
 }
 
+/// Create New Style's "New documents based on this template" saves the new style in the Normal template.
+#[test]
+fn new_style_for_new_documents_saves_to_template() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    open_named(&mut h, "newStyle", json!({}));
+    h.get_by_label("Save style for all new documents").click();
+    h.run_steps(2);
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "newStyle"), "dialog closes after OK");
+    assert!(restarted(&store).styles.find("Style1").is_some(), "new style persists in template");
+}
+
 /// A template that can't be saved changes nothing (style, undo, template) and keeps Modify Style open with the edits.
 #[test]
 fn modify_style_for_new_documents_with_a_read_only_template() {
