@@ -977,7 +977,6 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
                 "utf-8" | "utf8" => (Encoding::Utf8, bytes),
                 "utf-16le" => (Encoding::Utf16Le, bytes),
                 "utf-16be" => (Encoding::Utf16Be, bytes),
-                "utf-16" if bytes.starts_with(&[b'<', 0x00]) => (Encoding::Utf16Le, bytes),
                 "utf-16" => (Encoding::Utf16Be, bytes),
                 other => (Encoding::Other(other.to_string()), bytes),
             },
