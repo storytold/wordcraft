@@ -168,3 +168,56 @@ fn split_replacement_keeps_paragraph_format() {
         assert_eq!((&p.props, &p.mark), (&expected.0, &expected.1));
     }
 }
+
+#[test]
+fn split_replacement_keeps_the_drop_cap_on_the_first_paragraph_only() {
+    // The reviewer's scenario: a drop-capped paragraph whose picture is its last content,
+    // replaced by the picture plus two paragraph breaks.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"A"}));
+    let picture = InlineObject::Image {
+        media: "pic".into(),
+        w: 48.,
+        h: 24.,
+        alt: "demo".into(),
+        float: Default::default(),
+        crop: [0.; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    s.doc.insert_object(&Pos::body(0, 1), picture, &Default::default()).unwrap();
+    let p = s.doc.para_mut(s.sel.focus.story, &s.sel.focus.path).unwrap();
+    p.props.align = Some(wordcraft_doc::props::Align::Right);
+    p.props.drop_cap = Some(2);
+    p.props.drop_cap_margin = Some(true);
+    p.props.drop_cap_distance = Some(6.0);
+    p.props.drop_cap_font = Some("Calibri".into());
+    run(&mut s, "edit.replaceAll", json!({"text":"^g","with":"^&^pmiddle^pnext"}));
+    assert_eq!(s.doc.body.len(), 3);
+    let caps: Vec<_> = s
+        .doc
+        .body
+        .iter()
+        .map(|b| {
+            let p = b.as_para().unwrap();
+            assert_eq!(p.props.align, Some(wordcraft_doc::props::Align::Right), "alignment is inherited");
+            (p.props.drop_cap, p.props.drop_cap_margin, p.props.drop_cap_distance, p.props.drop_cap_font.clone())
+        })
+        .collect();
+    assert_eq!(caps[0], (Some(2), Some(true), Some(6.0), Some("Calibri".into())), "the original paragraph keeps its drop cap");
+    assert!(caps[1..].iter().all(|c| *c == (None, None, None, None)), "the added paragraphs have none: {caps:?}");
+}
+
+#[test]
+fn identity_match_over_a_deletion_locked_control_does_not_fail_replace_all() {
+    use wordcraft_doc::control::{ContentControl, ControlLock};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"old"}));
+    let control = ContentControl { lock: ControlLock::SdtLocked, ..Default::default() };
+    s.doc.insert_object(&Pos::body(0, 3), InlineObject::ControlEnd, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    let before = s.doc.body.clone();
+    let result = run(&mut s, "edit.replaceAll", json!({"text":r"(\u{fffc}old\u{fffc})","with":"$1","regex":true}));
+    assert_eq!(result["replaced"], 1);
+    assert_eq!(s.doc.body, before, "an identity match changes nothing");
+}

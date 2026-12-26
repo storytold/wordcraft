@@ -1031,7 +1031,7 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         if results.is_empty() {
             continue;
         }
-        super::controls::check_deletions(s, story, results.iter().map(|f| (&f.a, &f.b)))?;
+        super::controls::check_deletions(s, story, results.iter().filter(|f| !f.identity).map(|f| (&f.a, &f.b)))?;
         found.push(results);
     }
     let n: usize = found.iter().map(Vec::len).sum();
@@ -1087,12 +1087,20 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
     let mut objects = f.objects.iter().peekable();
     let text = f.rep.as_deref().unwrap_or_default();
     let mut start = 0;
-    for (end, separator) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))) {
+    for (index, (end, separator)) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))).enumerate() {
         let part = &text[start..end];
         let mut p = Paragraph::new();
         if let Some(dest) = destination {
             p.props.clone_from(&dest.props);
             p.mark.clone_from(&dest.mark);
+        }
+        if index > 0 {
+            // Only the paragraph the replacement starts in keeps its drop cap: a split
+            // clears it from every paragraph that follows (see split_paragraph).
+            p.props.drop_cap = None;
+            p.props.drop_cap_margin = None;
+            p.props.drop_cap_distance = None;
+            p.props.drop_cap_font = None;
         }
         let mut from = 0;
         while let Some((offset, pos)) = objects.next_if(|(off, _)| *off < end) {
