@@ -585,7 +585,7 @@ fn anchor_floats_but(
     anchor: FloatAnchor,
     late: &[usize],
 ) -> (HashMap<usize, AnchoredFloat>, Arc<ParaLayout>, Vec<para::Exclusion>) {
-    let FloatAnchor { p, block, y0, before, excl_mark, label, place } = anchor;
+    let FloatAnchor { p, block, y0, before, excl_mark, place, .. } = anchor;
     ctx.fields.page = pb.number;
     ctx.fields.page_format = pb.page_format;
     let (col_x, width) = (pb.col_x(), pb.col_w());
@@ -650,30 +650,65 @@ fn anchor_floats_but(
             areas.insert(oi, slot);
         }
     }
-    let rel = rel_exclusions(&body_wraps(ctx, pb), col_x, y0, before);
-    let pl = ctx.para_labelled(p, width, None, &rel, before, label.clone());
-    let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0));
+    let eq_start = ctx.eq_count;
+    let wraps = body_wraps(ctx, pb);
+    let (mut pl, mut rel) = lay_around(ctx, pb, anchor, wraps);
+    let lead_of = |pl: &ParaLayout| pl.lines.first().map_or(0.0, |l| l.top.max(0.0));
+    let mut lead = lead_of(&pl);
     if !pb.web && place && lead > 0.0 {
+        // An object placed from its line goes down with it; one placed from the paragraph stays where
+        // the paragraph would have started (Word), unless the paragraph's own float is in the way.
+        // One that text wraps around goes only as far as other paragraphs' floats move the line (its
+        // own room would move it on and on), and the paragraph is laid out again around it there.
+        let wraps_at_line = |oi: usize, float: &Float| float.v_rel == Anchor::Line && areas.get(&oi).is_some_and(Option::is_some);
+        let mut pushed = 0.0;
+        if p.objects.iter().enumerate().any(|(oi, o)| floating(o).is_some_and(|(.., f)| wraps_at_line(oi, f))) {
+            let mut others = body_wraps(ctx, pb);
+            let footers = others.len().saturating_sub(pb.excl.len());
+            for (k, _) in areas.values().flatten() {
+                if let Some(own) = others.get_mut(footers + k) {
+                    own.0 = Rect::default();
+                }
+            }
+            ctx.eq_count = eq_start;
+            pushed = lead_of(&lay_around(ctx, pb, anchor, others).0);
+        }
+        // The paragraph's own objects that move the line: a Top-and-Bottom one also from the space
+        // before (#7143). They don't take themselves along.
+        let pushes = |(k, b): (usize, f32)| {
+            let reach = if pb.excl.get(k).is_some_and(|a| a.1) { before.max(0.0) } else { 0.0 };
+            b > y0 - reach && b < y0 + lead + 0.5
+        };
+        let pushers: Vec<usize> = areas.iter().filter(|(_, a)| a.is_some_and(pushes)).map(|(oi, _)| *oi).collect();
         let page = pb.pages.len().saturating_sub(1);
         let top = y0 - before;
         let text_before = top > pb.top + 0.5 || pb.col > 0;
         let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
-        for (oi, o) in p.objects.iter().enumerate() {
-            let Some((_, _, float)) = floating(o) else { continue };
-            let Some(&area) = areas.get(&oi) else { continue };
-            let Some(placed) = rects.get_mut(&oi) else { continue };
-            let r = placed.rect;
-            if float.y < 0.0 && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5 {
+        // Those first, then the others from where the line ends up.
+        for around in [true, false] {
+            for (oi, o) in p.objects.iter().enumerate() {
+                let Some((_, _, float)) = floating(o) else { continue };
+                let Some(&area) = areas.get(&oi) else { continue };
+                let Some(placed) = rects.get_mut(&oi) else { continue };
+                if around != (pushed > 0.0 && wraps_at_line(oi, float)) {
+                    continue;
+                }
+                let r = placed.rect;
+                let above = float.y < 0.0 && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5;
+                if !around && !(float.v_rel == Anchor::Line && area.is_none()) && !(!pushers.is_empty() && above && !pushers.contains(&oi)) {
+                    continue;
+                }
+                let origin = top + if around { pushed } else { lead };
                 // Only down: across it stays where it was placed (`settle_early` may have moved it).
-                let moved = Rect { y: float_rect(Some(frame), (col_x, width), top + lead, r.w, r.h, float).y, ..r };
+                let moved = Rect { y: float_rect(Some(frame), (col_x, width), origin, r.w, r.h, float).y, ..r };
                 // A wrap area moved onto the first line would cover text laid out without it.
-                if area.is_some_and(|(_, b)| b + (moved.y - r.y) > y0 + lead - 0.5) {
+                if !around && area.is_some_and(|(_, b)| b + (moved.y - r.y) > y0 + lead - 0.5) {
                     continue;
                 }
                 placed.rect = moved;
                 placed.pushed_origin = match float.v_rel {
                     Anchor::Page | Anchor::Margin | Anchor::TopMargin | Anchor::BottomMargin | Anchor::InsideMargin | Anchor::OutsideMargin => None,
-                    _ => Some(top + lead),
+                    _ => Some(origin),
                 };
                 if let Some((k, _)) = area
                     && let Some(slot) = pb.excl.get_mut(k)
@@ -683,9 +718,23 @@ fn anchor_floats_but(
                     ctx.floats_above.insert((block, oi), above);
                 }
             }
+            if around && pushed > 0.0 {
+                ctx.eq_count = eq_start;
+                let wraps = body_wraps(ctx, pb);
+                (pl, rel) = lay_around(ctx, pb, anchor, wraps);
+                lead = lead_of(&pl);
+            }
         }
     }
     (rects, pl, rel)
+}
+
+/// The paragraph of `anchor` laid out around the wrap areas `wraps`, and those relative to it.
+fn lay_around(ctx: &mut Ctx, pb: &PageBuilder, anchor: FloatAnchor, wraps: Vec<WrapArea>) -> (Arc<ParaLayout>, Vec<para::Exclusion>) {
+    let FloatAnchor { p, y0, before, label, .. } = anchor;
+    let rel = rel_exclusions(&wraps, pb.col_x(), y0, before);
+    let pl = ctx.para_labelled(p, pb.col_w(), None, &rel, before, label.clone());
+    (pl, rel)
 }
 
 pub(crate) fn body_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
