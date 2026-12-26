@@ -886,7 +886,14 @@ struct State {
     frames: Vec<Frame>,
     del_depth: i64,
     wrapper_depth: i64,
-    fld_depth: i64,
+    /// Root owner's field-pairing state (outside any `w:txbxContent`) (#8926).
+    fld_root: FieldOwner,
+    /// Open, resolved, unsuppressed `w:txbxContent` field-pairing owners (#8926).
+    fld_boxes: Vec<FieldOwner>,
+    /// Closed `w:txbxContent` aggregate `(required, canonical, possible)` (#8926).
+    fld_closed: FieldDepth,
+    /// Provisional #8926 tie state (Q1 seam; see `reserves_8926_pair`).
+    fld_tie: FieldTie,
     fld_extra_end: usize,
     /// A noncanonical spelling makes field balance unreliable for this story (#8850).
     fld_noncanonical: bool,
@@ -1708,6 +1715,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     close_fld_branch(&mut state, f.alt_branch_prev);
                     restore_branch(&mut state, f.alt_branch_prev);
                     if !f.suppressed {
+                        close_fld_scope(&mut state, f.is_p, f.is_txbx_content);
                         if f.is_del {
                             state.del_depth -= 1;
                         }
@@ -1771,6 +1779,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         out.events_spent = events;
     }
     flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
+    fld_release_hold(&mut state);
     if out.malformed.is_none() && !budget_stopped {
         out.malformed = eof_malformed_reason(!state.frames.is_empty(), root_count);
     }
@@ -3880,6 +3889,7 @@ fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceR
     if id.w() && id.local == "del" {
         state.del_depth += 1;
     }
+    open_fld_scope(state, id);
     record_ids(state, id, attrs, res, role, part);
     record_structure(state, id, attrs, res, part, acc, false);
 }
@@ -3904,6 +3914,10 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
     record_note_pr(state, id, attrs, res, role);
     if id.w() && id.local == "tc" && role.is_main() {
         acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
+    }
+    if id.w() && id.local == "p" {
+        open_fld_scope(state, id);
+        close_fld_scope(state, true, false);
     }
     record_ids(state, id, attrs, res, role, part);
     record_structure(state, id, attrs, res, part, acc, true);
@@ -4321,6 +4335,464 @@ fn hand_out_fld_begins(state: &mut State, open: u32) {
     }
 }
 
+/// Ordered field-depth triple `(lo, canon, hi)` satisfying `lo <= canon <= hi` (#8926).
+///
+/// - `lo`: canonical begins still required under the active pairing policy.
+/// - `canon`: residual canonical opening capacity if noncanonical markers were neutral.
+/// - `hi`: upper bound including all possible openings from noncanonical markers.
+#[derive(Default, Clone, Copy)]
+struct FieldDepth {
+    lo: u64,
+    canon: u64,
+    hi: u64,
+}
+
+#[derive(Clone, Copy)]
+enum FieldCoord {
+    Lo,
+    Canon,
+    Hi,
+}
+
+impl FieldDepth {
+    fn open(&mut self) {
+        self.lo = self.lo.saturating_add(1);
+        self.canon = self.canon.saturating_add(1);
+        self.hi = self.hi.saturating_add(1);
+    }
+
+    fn widen(&mut self) {
+        self.lo = self.lo.saturating_sub(1);
+        self.hi = self.hi.saturating_add(1);
+    }
+
+    fn debit(&mut self) {
+        self.lo = self.lo.saturating_sub(1);
+        self.canon = self.canon.saturating_sub(1);
+        self.hi = self.hi.saturating_sub(1);
+    }
+
+    fn add_assign(&mut self, other: FieldDepth) {
+        self.lo = self.lo.saturating_add(other.lo);
+        self.canon = self.canon.saturating_add(other.canon);
+        self.hi = self.hi.saturating_add(other.hi);
+    }
+
+    fn add(self, other: FieldDepth) -> FieldDepth {
+        FieldDepth { lo: self.lo.saturating_add(other.lo), canon: self.canon.saturating_add(other.canon), hi: self.hi.saturating_add(other.hi) }
+    }
+
+    fn coord(self, coord: FieldCoord) -> u64 {
+        match coord {
+            FieldCoord::Lo => self.lo,
+            FieldCoord::Canon => self.canon,
+            FieldCoord::Hi => self.hi,
+        }
+    }
+}
+
+/// Per-owner field-pairing state (root document or one open `w:txbxContent`) (#8926).
+///
+/// `A = c + l` componentwise is the owner's effective interval; paragraph close transfers all
+/// three coordinates of `l` into `c` and clears `l` (M1), leaving `A` invariant. `pref` (`f` in
+/// the design) counts local possible openers that arrived while a foreign requirement existed and
+/// `A.lo == 0` (M2); it orders debits ahead of foreign requirements without supplying extra
+/// opening capacity (`0 <= pref <= A.hi - A.canon`).
+#[derive(Default)]
+struct FieldOwner {
+    c: FieldDepth,
+    l: FieldDepth,
+    para_depth: usize,
+    pref: u64,
+}
+
+impl FieldOwner {
+    fn total(&self) -> FieldDepth {
+        self.c.add(self.l)
+    }
+
+    /// Debit one unit from the first positive coordinate in `L.lo, C.lo, L.canon, C.canon, L.hi,
+    /// C.hi` order, applying the elementary debit to that coordinate's whole triple so `A = C + L`
+    /// sees the exact elementary debit transition.
+    fn debit(&mut self) -> bool {
+        if self.l.lo > 0 {
+            self.l.debit();
+            true
+        } else if self.c.lo > 0 {
+            self.c.debit();
+            true
+        } else if self.l.canon > 0 {
+            self.l.debit();
+            true
+        } else if self.c.canon > 0 {
+            self.c.debit();
+            true
+        } else if self.l.hi > 0 {
+            self.l.debit();
+            true
+        } else if self.c.hi > 0 {
+            self.c.debit();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Provisional #8926 tie state tracking consecutive visible balance events `(b, Begin, e)` in
+/// one owner (Q1 seam; see [`reserves_8926_pair`]).
+///
+/// Owner indices use `0` for `State::fld_root` and `1 + i` for `State::fld_boxes[i]`.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FieldTie {
+    #[default]
+    None,
+    /// Immediately preceding visible balance event was a canonical `begin` entered inside a
+    /// paragraph of `owner` at `Rq == 0`. The `bool` is `true` once that paragraph segment ends.
+    EligibleBegin(usize, bool),
+    /// Exact operative `"Begin"` held inside a later paragraph segment of `owner` pending the
+    /// next visible balance event (or segment/owner/scan end).
+    HeldBegin(usize),
+}
+
+/// Provisional Q1 policy switch (#8926, PR #12027 review 6515136267): `false` while the
+/// provisional Fail for the isolated `[begin]` / `[Begin end]` reservation case is deferred
+/// pending reference consumer measurement. Flipping this single constant back to `true`
+/// re-enables [`reserves_8926_pair`] without redesign.
+const Q1_RESERVE_8926_PAIR: bool = false;
+
+/// Shape predicate for the isolated Q1 reservation seam (#8926): exact operative `"Begin"`
+/// immediately following an eligible paragraph `begin` (entered at zero part-wide required depth
+/// `Rq == 0` in the same owner, whose paragraph segment has already ended) while the current owner
+/// is inside a later paragraph segment.
+fn matches_8926_pair_shape(operative: Option<&str>, tie: FieldTie, cur_owner: usize, in_para: bool) -> bool {
+    operative == Some("Begin") && in_para && matches!(tie, FieldTie::EligibleBegin(owner, true) if owner == cur_owner)
+}
+
+/// Provisional Q1 validator policy (#8926): whether a noncanonical `w:fldCharType` value arriving
+/// in a paragraph segment should be held as the first half of a reserved `(Begin, end)` pair.
+///
+/// This predicate is the single seam isolating Q1 (literal regression precedence vs. spelling
+/// uniformity) pending consumer measurement; no Word alias or paragraph-break semantics are
+/// assumed. Currently deferred (`Q1_RESERVE_8926_PAIR == false`), preserving the pre-PR non-Fail
+/// outcome for the isolated reservation shape until reference behavior has been measured.
+fn reserves_8926_pair(operative: Option<&str>, tie: FieldTie, cur_owner: usize, in_para: bool) -> bool {
+    Q1_RESERVE_8926_PAIR && matches_8926_pair_shape(operative, tie, cur_owner, in_para)
+}
+
+/// Active owner index (`0` = root, `1..=fld_boxes.len()` = innermost open `w:txbxContent`).
+fn fld_cur_owner_idx(state: &State) -> usize {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_boxes*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    state.fld_boxes.len()
+}
+
+/// Borrow the live field-pairing owner at `idx` (`0` = root, `1 + i` = `fld_boxes[i]`).
+fn fld_owner(state: &State, idx: usize) -> &FieldOwner {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_boxes*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    idx.checked_sub(1).and_then(|i| state.fld_boxes.get(i)).unwrap_or(&state.fld_root)
+}
+
+/// Mutably borrow the live field-pairing owner at `idx` (`0` = root, `1 + i` = `fld_boxes[i]`).
+fn fld_owner_mut(state: &mut State, idx: usize) -> &mut FieldOwner {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_boxes*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if let Some(owner) = idx.checked_sub(1).and_then(|i| state.fld_boxes.get_mut(i)) { owner } else { &mut state.fld_root }
+}
+
+/// Part-wide required depth `Rq`: `D.required` plus `A.lo` across all live owners (#8926).
+/// Callers inspecting final or stopped-scan state release any held `Begin` first via
+/// [`fld_release_hold`].
+fn fld_unclosed_begins(state: &State) -> u64 {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_boxes*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let base = state.fld_closed.lo.saturating_add(state.fld_root.total().lo);
+    state.fld_boxes.iter().map(|owner| owner.total().lo).fold(base, u64::saturating_add)
+}
+
+/// Clear preference `f` in every live owner whose foreign requirement (`Rq - A.lo`) is zero.
+fn fld_clear_stale_prefs(state: &mut State) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_boxes*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let rq = fld_unclosed_begins(state);
+    if rq.saturating_sub(state.fld_root.total().lo) == 0 {
+        state.fld_root.pref = 0;
+    }
+    for owner in &mut state.fld_boxes {
+        if rq.saturating_sub(owner.total().lo) == 0 {
+            owner.pref = 0;
+        }
+    }
+}
+
+/// Apply one ordinary noncanonical marker `X` to `owner_idx` (including when releasing a held
+/// `Begin` in its original owner). Updates `pref` from pre-event counts, widens `L` or `C`, and
+/// clears stale preferences across live owners.
+fn fld_apply_ordinary_x(state: &mut State, owner_idx: usize) {
+    let rq = fld_unclosed_begins(state);
+    let owner = fld_owner_mut(state, owner_idx);
+    if owner.total().lo == 0 && rq > 0 {
+        owner.pref = owner.pref.saturating_add(1);
+    }
+    if owner.l.lo > 0 {
+        owner.l.widen();
+    } else if owner.c.lo > 0 {
+        owner.c.widen();
+    } else if owner.para_depth > 0 {
+        owner.l.widen();
+    } else {
+        owner.c.widen();
+    }
+    fld_clear_stale_prefs(state);
+}
+
+/// Release any held `Begin` in its original owner as one ordinary `X` and clear the hold.
+fn fld_release_hold(state: &mut State) {
+    if let FieldTie::HeldBegin(owner_idx) = state.fld_tie {
+        state.fld_tie = FieldTie::None;
+        fld_apply_ordinary_x(state, owner_idx);
+    }
+}
+
+/// End the active paragraph segment of `owner_idx`: release any hold for that owner, transfer all
+/// three `L` coordinates into `C` (retaining `pref`), clear `L`, and mark an eligible preceding
+/// `begin` from that segment as continuing.
+fn fld_end_segment(state: &mut State, owner_idx: usize) {
+    if matches!(state.fld_tie, FieldTie::HeldBegin(held) if held == owner_idx) {
+        fld_release_hold(state);
+    }
+    let owner = fld_owner_mut(state, owner_idx);
+    let local = std::mem::take(&mut owner.l);
+    owner.c.add_assign(local);
+    if matches!(state.fld_tie, FieldTie::EligibleBegin(owner, false) if owner == owner_idx) {
+        state.fld_tie = FieldTie::EligibleBegin(owner_idx, true);
+    }
+}
+
+/// Enter a resolved, unsuppressed `w:p` or `w:txbxContent` scope for field pairing (#8926).
+fn open_fld_scope(state: &mut State, id: &ElemId) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_boxes*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !id.w() {
+        return;
+    }
+    match id.local.as_str() {
+        "txbxContent" => state.fld_boxes.push(FieldOwner::default()),
+        "p" => {
+            let cur = fld_cur_owner_idx(state);
+            if fld_owner(state, cur).para_depth > 0 {
+                fld_end_segment(state, cur);
+            }
+            let owner = fld_owner_mut(state, cur);
+            owner.para_depth = owner.para_depth.saturating_add(1);
+        }
+        _ => {}
+    }
+}
+
+/// Exit a resolved, unsuppressed `w:p` or `w:txbxContent` scope for field pairing (#8926).
+fn close_fld_scope(state: &mut State, is_p: bool, is_txbx_content: bool) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.fld_boxes*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if is_p {
+        let cur = fld_cur_owner_idx(state);
+        fld_end_segment(state, cur);
+        let owner = fld_owner_mut(state, cur);
+        owner.para_depth = owner.para_depth.saturating_sub(1);
+    } else if is_txbx_content {
+        let exiting = fld_cur_owner_idx(state);
+        if exiting == 0 {
+            return;
+        }
+        if matches!(state.fld_tie, FieldTie::HeldBegin(owner) if owner == exiting) {
+            fld_release_hold(state);
+        }
+        if matches!(state.fld_tie, FieldTie::EligibleBegin(owner, _) if owner == exiting) {
+            state.fld_tie = FieldTie::None;
+        }
+        if let Some(box_owner) = state.fld_boxes.pop() {
+            state.fld_closed.add_assign(box_owner.total());
+        }
+    }
+}
+
+/// Debit the first live owner from `top` down to `0` (inclusive) whose total interval has a
+/// positive `coord` coordinate.
+fn fld_debit_first_down_from(state: &mut State, top: usize, coord: FieldCoord) -> bool {
+    for idx in (0..=top).rev() {
+        let owner = fld_owner_mut(state, idx);
+        if owner.total().coord(coord) > 0 {
+            owner.debit();
+            return true;
+        }
+    }
+    false
+}
+
+/// Route one unreserved canonical `w:fldChar` `end` through priorities 1–7 (#8926).
+fn fld_debit_end(state: &mut State) {
+    let cur = fld_cur_owner_idx(state);
+    // Priority 1: current A.lo > 0. Priority 2: current preference f > 0.
+    let cur_owner = fld_owner_mut(state, cur);
+    if cur_owner.total().lo > 0 {
+        cur_owner.debit();
+        fld_clear_stale_prefs(state);
+        return;
+    }
+    if cur_owner.pref > 0 {
+        cur_owner.pref -= 1;
+        cur_owner.debit();
+        fld_clear_stale_prefs(state);
+        return;
+    }
+    // Priority 3: closed-box required openings (D.required > 0).
+    if state.fld_closed.lo > 0 {
+        state.fld_closed.debit();
+        fld_clear_stale_prefs(state);
+        return;
+    }
+    // Priority 4: suspended owners with A.lo > 0, nearest first.
+    if cur > 0 && fld_debit_first_down_from(state, cur - 1, FieldCoord::Lo) {
+        fld_clear_stale_prefs(state);
+        return;
+    }
+    // Priority 5: remaining canonical capacity (current, suspended nearest first, then D).
+    if fld_debit_first_down_from(state, cur, FieldCoord::Canon) {
+        return;
+    }
+    if state.fld_closed.canon > 0 {
+        state.fld_closed.debit();
+        return;
+    }
+    // Priority 6: remaining possible capacity (current, suspended nearest first, then D) (M3).
+    if fld_debit_first_down_from(state, cur, FieldCoord::Hi) {
+        return;
+    }
+    if state.fld_closed.hi > 0 {
+        state.fld_closed.debit();
+        return;
+    }
+    // Priority 7: existing prefix fallback.
+    if state.fld_state_unknown {
+    } else if state.fld_unresolved_seen {
+        state.fld_end_withheld = true;
+    } else if state.fld_alt_begins > 0 {
+        state.fld_alt_begins -= 1;
+        state.fld_end_withheld = true;
+    } else {
+        state.fld_extra_end += 1;
+    }
+}
+
+/// Process one visible `w:fldChar` balance event (after selecting `w:fldCharType` and filtering
+/// inert `"separate"`). Returns `true` iff an incoming `"end"` completed a held #8926 pair.
+fn record_fld_char_kind(state: &mut State, kind: Option<&str>) -> bool {
+    let cur = fld_cur_owner_idx(state);
+    if kind == Some("end") && matches!(state.fld_tie, FieldTie::HeldBegin(owner) if owner == cur) {
+        state.fld_tie = FieldTie::None;
+        return true;
+    }
+    if matches!(state.fld_tie, FieldTie::HeldBegin(_)) {
+        fld_release_hold(state);
+    }
+    match kind {
+        Some("begin") => {
+            let rq_before = fld_unclosed_begins(state);
+            let owner = fld_owner_mut(state, cur);
+            let in_para = owner.para_depth > 0;
+            if in_para {
+                owner.l.open();
+            } else {
+                owner.c.open();
+            }
+            state.fld_tie = if in_para && rq_before == 0 { FieldTie::EligibleBegin(cur, false) } else { FieldTie::None };
+        }
+        Some("end") => {
+            state.fld_tie = FieldTie::None;
+            fld_debit_end(state);
+        }
+        // Noncanonical spellings, empty strings, and present entity-tainted or rejected values
+        // are visible balance events X. Check the isolated Q1 seam before widening.
+        Some(_) | None => {
+            // Port ruling (#12027 rebase onto #12018): upstream's part-wide noncanonical
+            // flag is set as before, so upstream's suppression conditions on the
+            // field-balance reports stay operative alongside the matcher.
+            state.fld_noncanonical = true;
+            let in_para = fld_owner(state, cur).para_depth > 0;
+            if reserves_8926_pair(kind, state.fld_tie, cur, in_para) {
+                state.fld_tie = FieldTie::HeldBegin(cur);
+            } else {
+                state.fld_tie = FieldTie::None;
+                fld_apply_ordinary_x(state, cur);
+            }
+        }
+    }
+    false
+}
+
+/// Process one visible `w:fldChar` element in the part-wide ordered field matcher (#8926).
+fn record_fld_char(state: &mut State, attrs: &[Attribute], res: &NamespaceResolver) {
+    let Some(attr) = select_fld_char_type(attrs, res) else {
+        return;
+    };
+    let operative = crate::xml::attr_value_legacy(attr);
+    let kind = operative.as_deref();
+    if kind == Some("separate") {
+        return;
+    }
+    let _ = record_fld_char_kind(state, kind);
+}
+
 /// Examine structural constraints such as fields, moves, deleted text, and custom XML elements.
 fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, part: &str, acc: &mut Acc, empty: bool) {
     observation_contract! {
@@ -4336,34 +4808,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
         return;
     }
     match id.local.as_str() {
-        "fldChar" => {
-            if let Some(attr) = select_fld_char_type(attrs, res) {
-                match crate::xml::attr_value_legacy(attr).as_deref() {
-                    Some("begin") => state.fld_depth += 1,
-                    Some("end") => {
-                        if state.fld_depth == 0 {
-                            if state.fld_state_unknown {
-                            } else if state.fld_unresolved_seen {
-                                state.fld_end_withheld = true;
-                            } else if state.fld_alt_begins > 0 {
-                                state.fld_alt_begins -= 1;
-                                state.fld_end_withheld = true;
-                            } else {
-                                state.fld_extra_end += 1;
-                            }
-                        } else {
-                            state.fld_depth -= 1;
-                        }
-                    }
-                    Some("separate") => {}
-                    // Word accepts noncanonical spellings without requiring a balanced field;
-                    // a present w:fldCharType whose value is obscured (general entity) or rejected
-                    // likewise cannot be classified as canonical. Do not guess aliases or let the
-                    // remaining canonical markers cause a Fail.
-                    Some(_) | None => state.fld_noncanonical = true,
-                }
-            }
-        }
+        "fldChar" => record_fld_char(state, attrs, res),
         "moveFromRangeStart" => {
             state.facts.move_range_starts += 1;
             if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
@@ -4764,8 +5209,9 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
     if open(FAMILY_COMMENT) {
         report_comment_ranges(acc, part, &state.comment_range_start_ids, &state.comment_range_end_ids, &comment_starts, &comment_ends);
     }
-    if state.fld_depth > 0 && !state.fld_noncanonical && !state.fld_state_unknown && open(FAMILY_FIELD) {
-        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
+    let unclosed = fld_unclosed_begins(state);
+    if unclosed > 0 && !state.fld_noncanonical && !state.fld_state_unknown && open(FAMILY_FIELD) {
+        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {unclosed} unclosed w:fldChar begin(s)"));
     }
 }
 
@@ -4782,7 +5228,7 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    ((state.fld_depth > 0 || state.fld_end_withheld) && !state.fld_noncanonical)
+    ((fld_unclosed_begins(state) > 0 || state.fld_end_withheld) && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
@@ -4821,7 +5267,7 @@ fn unresolved_pairing_pending(state: &State) -> bool {
     }
 
     let families = state.unresolved_families;
-    (families & FAMILY_FIELD != 0 && !state.fld_noncanonical && (state.fld_depth > 0 || state.fld_end_withheld))
+    (families & FAMILY_FIELD != 0 && !state.fld_noncanonical && (fld_unclosed_begins(state) > 0 || state.fld_end_withheld))
         || (families & FAMILY_MOVE != 0
             && (state.move_from_start != state.move_from_end
                 || state.move_to_start != state.move_to_end
@@ -8697,10 +9143,91 @@ mod tests {
         assert_eq!(canonical.verdict, crate::Verdict::Incomplete, "{canonical:?}");
         assert!(pairing_note(&canonical), "{canonical:?}");
 
-        // A noncanonical marker turns the part's field pairing check off whatever the unresolved element is.
-        let noncanonical = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
-        assert!(!pairing_note(&noncanonical), "{noncanonical:?}");
-        assert_eq!(noncanonical.verdict, crate::Verdict::Pass, "{noncanonical:?}");
+        // A noncanonical marker turns the part's field pairing check off part-wide regardless of
+        // marker order; resolving the unresolved element cannot lift the suppression.
+        let begin_then_noncanonical = scan(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/>"#);
+        assert!(!pairing_note(&begin_then_noncanonical), "{begin_then_noncanonical:?}");
+        assert_eq!(begin_then_noncanonical.verdict, crate::Verdict::Pass, "{begin_then_noncanonical:?}");
+
+        let noncanonical_then_begin = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
+        assert!(!pairing_note(&noncanonical_then_begin), "{noncanonical_then_begin:?}");
+        assert_eq!(noncanonical_then_begin.verdict, crate::Verdict::Pass, "{noncanonical_then_begin:?}");
+    }
+
+    #[test]
+    fn noncanonical_field_guard_covers_withheld_end_skipped_content_and_keeps_other_families() {
+        let scan = |xml: &str| {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let out = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+            (out, acc.finish())
+        };
+        let pairing_note = |report: &crate::Report| {
+            report.coverage_notes.iter().any(|n| n.contains("pairing checks were not run") || n.contains("pairing checks could complete"))
+        };
+
+        // 1. Unresolved fldChar with fld_end_withheld: canonical control is Incomplete + note;
+        //    later noncanonical marker suppresses the field pairing note part-wide.
+        let unresolved_withheld = |tail: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "{NS_W}">]><w:document xmlns:w="{NS_W}" xmlns:u="&ns;"><w:body><w:p><w:r><u:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="end"/>{tail}</w:r></w:p></w:body></w:document>"#
+            )
+        };
+        let (_, uw_canon) = scan(&unresolved_withheld(""));
+        assert_eq!(uw_canon.verdict, crate::Verdict::Incomplete, "{uw_canon:?}");
+        assert!(pairing_note(&uw_canon), "{uw_canon:?}");
+        let (_, uw_noncanon) = scan(&unresolved_withheld(r#"<w:fldChar w:fldCharType="Begin"/>"#));
+        assert_eq!(uw_noncanon.verdict, crate::Verdict::Pass, "{uw_noncanon:?}");
+        assert!(!pairing_note(&uw_noncanon), "{uw_noncanon:?}");
+
+        // 2. Skipped mc:AlternateContent with open begin or fld_end_withheld: canonical controls
+        //    are Incomplete + note; noncanonical markers suppress the pairing note part-wide.
+        let skipped_ac = |after_ac: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="begin"/></mc:Choice><mc:Fallback><w:fldChar w:fldCharType="begin"/></mc:Fallback></mc:AlternateContent>{after_ac}</w:r></w:p></w:body></w:document>"#
+            )
+        };
+        let (_, ac_begin_canon) = scan(&skipped_ac(r#"<w:fldChar w:fldCharType="begin"/>"#));
+        assert_eq!(ac_begin_canon.verdict, crate::Verdict::Incomplete, "{ac_begin_canon:?}");
+        assert!(pairing_note(&ac_begin_canon), "{ac_begin_canon:?}");
+        let (_, ac_begin_noncanon) = scan(&skipped_ac(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#));
+        assert_eq!(ac_begin_noncanon.verdict, crate::Verdict::Pass, "{ac_begin_noncanon:?}");
+        assert!(!pairing_note(&ac_begin_noncanon), "{ac_begin_noncanon:?}");
+
+        let (_, ac_end_canon) = scan(&skipped_ac(r#"<w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/>"#));
+        assert_eq!(ac_end_canon.verdict, crate::Verdict::Incomplete, "{ac_end_canon:?}");
+        assert!(pairing_note(&ac_end_canon), "{ac_end_canon:?}");
+        let (_, ac_end_noncanon) =
+            scan(&skipped_ac(r#"<w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="Begin"/>"#));
+        assert_eq!(ac_end_noncanon.verdict, crate::Verdict::Pass, "{ac_end_noncanon:?}");
+        assert!(!pairing_note(&ac_end_noncanon), "{ac_end_noncanon:?}");
+
+        // 3. Malformed EOF: canonical open begin emits Incomplete + pairing note, while
+        //    fld_end_withheld + noncanonical suppresses the pairing note.
+        let (mal_canon_scan, mal_canon) = scan(&format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/>"#));
+        assert!(mal_canon_scan.malformed.is_some());
+        assert_eq!(mal_canon.verdict, crate::Verdict::Incomplete, "{mal_canon:?}");
+        assert!(pairing_note(&mal_canon), "{mal_canon:?}");
+
+        let (mal_withheld_scan, mal_withheld) = scan(&format!(
+            r#"<w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="begin"/></mc:Choice><mc:Fallback><w:fldChar w:fldCharType="begin"/></mc:Fallback></mc:AlternateContent><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="Begin"/>"#
+        ));
+        assert!(mal_withheld_scan.malformed.is_some());
+        assert_eq!(mal_withheld.verdict, crate::Verdict::Pass, "{mal_withheld:?}");
+        assert!(!pairing_note(&mal_withheld), "{mal_withheld:?}");
+
+        // 4. Non-field pairing families remain independent of fld_noncanonical in both predicates.
+        let (mal_bm_scan, mal_bm) = scan(&format!(
+            r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:bookmarkStart w:id="1" w:name="b"/><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#
+        ));
+        assert!(mal_bm_scan.malformed.is_some());
+        assert_eq!(mal_bm.verdict, crate::Verdict::Incomplete, "{mal_bm:?}");
+        assert!(pairing_note(&mal_bm), "{mal_bm:?}");
+
+        let (_, unres_comment) = scan(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "{NS_W}">]><w:document xmlns:w="{NS_W}" xmlns:u="&ns;"><w:body><w:p><w:commentRangeStart w:id="1"/><u:commentRangeEnd w:id="1"/><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:body></w:document>"#
+        ));
+        assert_eq!(unres_comment.verdict, crate::Verdict::Incomplete, "{unres_comment:?}");
+        assert!(pairing_note(&unres_comment), "{unres_comment:?}");
     }
 
     #[test]
@@ -8883,7 +9410,7 @@ mod tests {
     }
 
     #[test]
-    fn fld_char_present_non_operative_type_suppresses_balance_while_absent_and_canonical_keep_checking() {
+    fn fld_char_nonoperative_type_suppresses_part_wide_absent_type_is_not_a_balance_event() {
         let scan_fields = |doctype: &str, body_runs: &str| {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
@@ -8893,8 +9420,11 @@ mod tests {
             acc.finish()
         };
 
-        // 1. begin + fldChar with entity-tainted (or otherwise rejected) w:fldCharType + no end
-        //    sets fld_noncanonical and suppresses FLD-UNBALANCED.
+        // 1. A fldChar with entity-tainted (or otherwise rejected) w:fldCharType enters the
+        //    ordered field matcher as a noncanonical balance event that can pair with an open
+        //    canonical begin or supply a possible opening for a later end (#8926). The report
+        //    layer additionally applies upstream's part-wide suppression: any noncanonical
+        //    event withholds both field-balance reports for the part (port ruling).
         let tainted_unclosed =
             scan_fields(r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#, r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&e;"/>"#);
         assert!(
@@ -8902,11 +9432,18 @@ mod tests {
             "entity-tainted w:fldCharType must suppress unclosed begin: {tainted_unclosed:?}"
         );
 
-        let tainted_extra_end =
+        let tainted_before_end =
+            scan_fields(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="&b;"/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            !tainted_before_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType before end must suppress extra end: {tainted_before_end:?}"
+        );
+
+        let tainted_after_extra_end =
             scan_fields(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="&b;"/>"#);
         assert!(
-            !tainted_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
-            "entity-tainted w:fldCharType must suppress extra end: {tainted_extra_end:?}"
+            !tainted_after_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType after depth-0 end suppresses the extra-end report part-wide (upstream gate, port ruling): {tainted_after_extra_end:?}"
         );
 
         let rejected_char_ref = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&#1;"/>"#);
@@ -8915,7 +9452,9 @@ mod tests {
             "present-but-rejected w:fldCharType must suppress unclosed begin: {rejected_char_ref:?}"
         );
 
-        // 2. fldChar with NO w:fldCharType attribute + unbalanced canonical markers keeps firing.
+        // 2. fldChar with NO w:fldCharType attribute is not a balance event at all (the
+        //    operative-type selection returns none), so unbalanced canonical markers keep
+        //    firing: the absent marker neither pairs nor suppresses.
         let absent_with_unclosed_begin = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar/>"#);
         assert!(
             absent_with_unclosed_begin.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
@@ -9010,8 +9549,8 @@ mod tests {
             );
         }
 
-        // Valid NCName prefix aliases with non-operative values still suppress FLD-UNBALANCED
-        // while completing syntax cleanly.
+        // Valid NCName prefix aliases with non-operative values still enter the ordered field
+        // matcher as pairable noncanonical markers while completing syntax cleanly.
         for good_prefix in ["w1", "_w-1.a"] {
             let (tainted_scan, tainted) = scan_fld_with_prefix(
                 r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#,
@@ -9093,7 +9632,8 @@ mod tests {
             );
 
             // Two begins + one (bad-attr + canonical end) must report 1 unclosed begin (proving
-            // the canonical end actually decremented depth AND the bad attr did not set fld_noncanonical).
+            // the canonical end actually decremented depth AND the bad attr was not treated as a
+            // noncanonical field marker).
             let (dec_scan, dec_report) = scan_fld_with_prefix(
                 "",
                 "&#119;",
@@ -9352,6 +9892,1085 @@ mod tests {
         );
     }
 
+    // ========================================================================
+    // #8926 Cross-scope field matcher unit tests (§4D, D2, l1, Q1 seam,
+    // event-cut sweeps, and exhaustive I2/I6/I9/I10/I11 + witness checks)
+    // ========================================================================
+
+    const FLD_X_ALL: [&str; 7] = ["Begin", "END", "start", "sep", "close", "", " begin "];
+    const FLD_Y_ALL: [&str; 6] = ["END", "start", "sep", "close", "", " begin "];
+
+    fn scan_fld_xml(xml: &str, limits: crate::Limits) -> (PartScan, crate::Report) {
+        let mut acc = Acc::with_limits(limits);
+        let scan = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        (scan, acc.finish())
+    }
+
+    fn has_fld_unclosed(report: &crate::Report, n: usize) -> bool {
+        let want = format!("{n} unclosed w:fldChar begin(s)");
+        report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml") && f.message.contains(&want))
+    }
+
+    fn has_fld_extra(report: &crate::Report, n: usize) -> bool {
+        let want = format!("{n} w:fldChar end(s)");
+        report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml") && f.message.contains(&want))
+    }
+
+    fn has_any_fld(report: &crate::Report) -> bool {
+        report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED")
+    }
+
+    fn has_pairing_note(report: &crate::Report) -> bool {
+        report.coverage_notes.iter().any(|n| n.contains("pairing checks were not run") || n.contains("pairing checks could complete"))
+    }
+
+    /// §4D rows 1–8 (#8911): exact event limits 5 & 6, malformed EOF, and hold release on
+    /// malformed `[b] [Begin]`.
+    #[test]
+    fn oracle_4d_truncation_and_malformed_stops() {
+        // Exact 4-start wrapper from DESIGN §4D: events 1..4 are document, body, p, r;
+        // event 5 reads the first empty w:fldChar, event 6 reads the second.
+        let end_xyz_open =
+            format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="xyz"/>"#);
+        let end_xyz_full = format!("{end_xyz_open}</w:r></w:p></w:body></w:document>");
+        let xyz_b_open =
+            format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="xyz"/><w:fldChar w:fldCharType="begin"/>"#);
+        let xyz_b_full = format!("{xyz_b_open}</w:r></w:p></w:body></w:document>");
+
+        // Rows 1 & 2: [end xyz] limit 5 (only end seen) and limit 6 (both seen). Port
+        // ruling: the extra-end report is upstream's completion-gated form, so a truncated
+        // walk withholds it -> I+b (events note), no FLD finding.
+        for limit in [5usize, 6] {
+            let limits = crate::Limits { events: limit, ..crate::Limits::default() };
+            let (_, rep) = scan_fld_xml(&end_xyz_full, limits);
+            assert_eq!(rep.verdict, crate::Verdict::Incomplete, "limit {limit}: {rep:?}");
+            assert!(!has_any_fld(&rep), "limit {limit}: {rep:?}");
+            assert!(rep.coverage_notes.iter().any(|n| n.contains("XML events")), "limit {limit}: {rep:?}");
+            assert!(!has_pairing_note(&rep), "limit {limit}: {rep:?}");
+        }
+        // Row 3: [end xyz] malformed EOF after both -> P (extra-end report withheld on an
+        // incomplete walk, port ruling; the malformed stop alone does not downgrade the
+        // scan_part verdict, cf. row 8)
+        let (scan_m, rep_m) = scan_fld_xml(&end_xyz_open, crate::Limits::default());
+        assert!(scan_m.malformed.is_some());
+        assert_eq!(rep_m.verdict, crate::Verdict::Pass, "{rep_m:?}");
+        assert!(!has_any_fld(&rep_m), "{rep_m:?}");
+        assert!(!has_pairing_note(&rep_m), "{rep_m:?}");
+        // Row 4: [end xyz] complete -> P (the later noncanonical spelling suppresses the
+        // extra-end report part-wide, upstream #8850 gate)
+        let (_, rep_c) = scan_fld_xml(&end_xyz_full, crate::Limits::default());
+        assert_eq!(rep_c.verdict, crate::Verdict::Pass, "{rep_c:?}");
+        assert!(!has_any_fld(&rep_c), "{rep_c:?}");
+
+        // Row 5: [xyz begin] limit 5 and limit 6 -> I+b
+        for limit in [5usize, 6] {
+            let limits = crate::Limits { events: limit, ..crate::Limits::default() };
+            let (_, rep) = scan_fld_xml(&xyz_b_full, limits);
+            assert_eq!(rep.verdict, crate::Verdict::Incomplete, "limit {limit}: {rep:?}");
+            assert!(!has_any_fld(&rep), "limit {limit}: {rep:?}");
+            assert!(rep.coverage_notes.iter().any(|n| n.contains("XML events")), "limit {limit}: {rep:?}");
+        }
+        // Row 6: [xyz begin] malformed EOF after both -> P, no FLD, no pairing note
+        // (part-wide noncanonical suppression cannot be lifted by completing the XML;
+        // the malformed stop alone does not downgrade the scan_part verdict, cf. rows 3 & 8)
+        let (scan_xm, rep_xm) = scan_fld_xml(&xyz_b_open, crate::Limits::default());
+        assert!(scan_xm.malformed.is_some());
+        assert_eq!(rep_xm.verdict, crate::Verdict::Pass, "{rep_xm:?}");
+        assert!(!has_any_fld(&rep_xm), "{rep_xm:?}");
+        assert!(!has_pairing_note(&rep_xm), "{rep_xm:?}");
+        // Row 7: [xyz begin] complete -> P (the noncanonical spelling suppresses the
+        // unclosed-begin report part-wide, upstream gate, port ruling)
+        let (_, rep_xc) = scan_fld_xml(&xyz_b_full, crate::Limits::default());
+        assert_eq!(rep_xc.verdict, crate::Verdict::Pass, "{rep_xc:?}");
+        assert!(!has_any_fld(&rep_xc), "{rep_xc:?}");
+
+        // Row 8: [begin] [Begin] malformed EOF while second paragraph open -> P (hold released!)
+        let held_eof = format!(
+            r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/>"#
+        );
+        let (scan_h, rep_h) = scan_fld_xml(&held_eof, crate::Limits::default());
+        assert!(scan_h.malformed.is_some());
+        assert_eq!(rep_h.verdict, crate::Verdict::Pass, "{rep_h:?}");
+        assert!(!has_any_fld(&rep_h), "{rep_h:?}");
+        assert!(!has_pairing_note(&rep_h), "{rep_h:?}");
+    }
+
+    /// §4D rows 9–17: unresolved `u:fldChar`, entity-tainted/rejected/absent types, separate-only,
+    /// and skipped `mc:AlternateContent` branches.
+    #[test]
+    fn oracle_4d_unresolved_non_operative_and_skipped_branches() {
+        // Rows 9-11: [b u:end] -> I+n (canonical control); [Begin b u:end] and [b Begin u:end]
+        // -> P no note (part-wide noncanonical suppression cannot be lifted by resolving u:fldChar)
+        let scan_u = |inner: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "{NS_W}">]><w:document xmlns:w="{NS_W}" xmlns:u="&ns;"><w:body><w:p><w:r>{inner}</w:r></w:p></w:body></w:document>"#
+            );
+            scan_fld_xml(&xml, crate::Limits::default()).1
+        };
+        let r9 = scan_u(r#"<w:fldChar w:fldCharType="begin"/><u:fldChar w:fldCharType="end"/>"#);
+        assert_eq!(r9.verdict, crate::Verdict::Incomplete, "{r9:?}");
+        assert!(!has_any_fld(&r9));
+        assert!(has_pairing_note(&r9));
+
+        let r10 = scan_u(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/><u:fldChar w:fldCharType="end"/>"#);
+        assert_eq!(r10.verdict, crate::Verdict::Pass, "{r10:?}");
+        assert!(!has_any_fld(&r10));
+        assert!(!has_pairing_note(&r10));
+
+        let r11 = scan_u(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><u:fldChar w:fldCharType="end"/>"#);
+        assert_eq!(r11.verdict, crate::Verdict::Pass, "{r11:?}");
+        assert!(!has_any_fld(&r11));
+        assert!(!has_pairing_note(&r11));
+
+        // Rows 12-15: entity-tainted, rejected, absent, separate-only
+        let scan_dt = |dt: &str, runs: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>{dt}<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r>{runs}</w:r></w:p></w:body></w:document>"#
+            );
+            scan_fld_xml(&xml, crate::Limits::default()).1
+        };
+        assert!(!has_any_fld(&scan_dt(
+            r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#,
+            r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&e;"/>"#
+        )));
+        assert!(!has_any_fld(&scan_dt(
+            r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#,
+            r#"<w:fldChar w:fldCharType="&b;"/><w:fldChar w:fldCharType="end"/>"#
+        )));
+        assert!(!has_any_fld(&scan_dt("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&#1;"/>"#)));
+        // Port ruling: a tainted w:fldCharType anywhere in the part suppresses both
+        // field-balance reports part-wide (upstream gate); an absent w:fldCharType is not
+        // a balance event and suppresses nothing.
+        let r13 = scan_dt(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="&b;"/>"#);
+        assert!(!has_any_fld(&r13), "{r13:?}");
+        assert!(has_fld_unclosed(&scan_dt("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar/>"#), 1));
+        assert!(has_fld_extra(&scan_dt("", r#"<w:fldChar/><w:fldChar w:fldCharType="end"/>"#), 1));
+        assert!(has_fld_unclosed(&scan_dt("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/>"#), 1));
+
+        // Rows 16-17: [AC(b/b) separate e] -> I+n, [AC(b/b) separate e e] -> E+n
+        let scan_ac = |tail: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="begin"/></mc:Choice><mc:Fallback><w:fldChar w:fldCharType="begin"/></mc:Fallback></mc:AlternateContent></w:r><w:r><w:fldChar w:fldCharType="separate"/>{tail}</w:r></w:p></w:body></w:document>"#
+            );
+            scan_fld_xml(&xml, crate::Limits::default()).1
+        };
+        let r16 = scan_ac(r#"<w:fldChar w:fldCharType="end"/>"#);
+        assert_eq!(r16.verdict, crate::Verdict::Incomplete, "{r16:?}");
+        assert!(!has_any_fld(&r16));
+        assert!(has_pairing_note(&r16));
+
+        let r17 = scan_ac(r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="end"/>"#);
+        assert_eq!(r17.verdict, crate::Verdict::Fail, "{r17:?}");
+        assert!(has_fld_extra(&r17, 1));
+        assert!(has_pairing_note(&r17));
+    }
+
+    /// §4D Unresolved wrapper controls (Q4: 9 REVISION rows + both Step-0 Addendum D2 rows),
+    /// verifying BOTH the unresolved wrapper verdict and the resolved control for every row.
+    #[test]
+    fn oracle_4d_unresolved_wrapper_controls_and_d2() {
+        #[derive(Clone, Copy)]
+        enum WExpect {
+            Pass,
+        }
+        let check = |label: &str, body_template: &str, unresolved_exp: WExpect, resolved_exp: WExpect, provisional: bool| {
+            let tag = if provisional { " [PROVISIONAL †]" } else { "" };
+            for (is_resolved, expected) in [(false, unresolved_exp), (true, resolved_exp)] {
+                let body = if is_resolved { body_template.replace("u:", "w:") } else { body_template.to_string() };
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "{NS_W}">]><w:document xmlns:w="{NS_W}" xmlns:u="&ns;"><w:body>{body}</w:body></w:document>"#
+                );
+                let (_, rep) = scan_fld_xml(&xml, crate::Limits::default());
+                let mode = if is_resolved { "resolved" } else { "unresolved" };
+                match expected {
+                    WExpect::Pass => {
+                        assert!(!has_any_fld(&rep), "{label}{tag} ({mode}): expected no FLD-UNBALANCED, got {rep:?}");
+                    }
+                }
+            }
+        };
+
+        // Rows 1-2: [u:T([b]) END], [b u:T([END])] -> P (resolved P under the port: the
+        // noncanonical "END" spelling suppresses the unclosed-begin report part-wide,
+        // upstream gate, port ruling; the matcher still scopes the begin to the box)
+        check(
+            "4D [u:T([b]) END]",
+            r#"<w:p><w:r><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="END"/></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            false,
+        );
+        check(
+            "4D [b u:T([END])]",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="END"/></w:r></w:p></u:txbxContent></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            false,
+        );
+        // Row 3: [u:T([b]) e], [b u:T([e])] -> P (resolved P)
+        check(
+            "4D [u:T([b]) e]",
+            r#"<w:p><w:r><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            false,
+        );
+        check(
+            "4D [b u:T([e])]",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></u:txbxContent></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            false,
+        );
+        // Row 4 & 5 (†, Q1 Fail deferred pending measurement): [b] [u:T(Begin) e], [b] [Begin u:T(e)] -> P (resolved P)
+        check(
+            "4D [b] [u:T(Begin) e]",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><u:txbxContent><w:fldChar w:fldCharType="Begin"/></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            true,
+        );
+        check(
+            "4D [b] [Begin u:T(e)]",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/><u:txbxContent><w:fldChar w:fldCharType="end"/></u:txbxContent></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            true,
+        );
+        // Row 8 (†, Q1 Fail deferred pending measurement): u:p(b) [Begin e], [b] u:p(Begin e) -> P (resolved P)
+        check(
+            "4D u:p(b) [Begin e]",
+            r#"<u:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></u:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            true,
+        );
+        check(
+            "4D [b] u:p(Begin e)",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><u:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></u:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            true,
+        );
+        // Row 9 (†, Q1 Fail deferred pending measurement): [b] [u:p(Begin) e], [b] [Begin u:p(e)] -> P (resolved P)
+        check(
+            "4D [b] [u:p(Begin) e]",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><u:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></u:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            true,
+        );
+        check(
+            "4D [b] [Begin u:p(e)]",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r><u:p><w:r><w:fldChar w:fldCharType="end"/></w:r></u:p></w:p>"#,
+            WExpect::Pass,
+            WExpect::Pass,
+            true,
+        );
+
+        // X-expanded rows (rows 2, 6, 7, and BOTH D2 rows — non-Q1 Error route!)
+        for x in FLD_X_ALL {
+            // Row 2: [u:T([X]) e], [X u:T([e])] -> P (resolved P)
+            check(
+                "4D [u:T([X]) e]",
+                &format!(
+                    r#"<w:p><w:r><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+                ),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+            check(
+                "4D [X u:T([e])]",
+                &format!(
+                    r#"<w:p><w:r><w:fldChar w:fldCharType="{x}"/><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></u:txbxContent></w:r></w:p>"#
+                ),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+            // Row 6: u:p(b) [X], [b] u:p(X) -> P (resolved P)
+            check(
+                "4D u:p(b) [X]",
+                &format!(r#"<u:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></u:p><w:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></w:p>"#),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+            check(
+                "4D [b] u:p(X)",
+                &format!(r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><u:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></u:p>"#),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+            // Row 7: u:p(X) [e], [X] u:p(e) -> P (resolved P)
+            check(
+                "4D u:p(X) [e]",
+                &format!(r#"<u:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></u:p><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+            check(
+                "4D [X] u:p(e)",
+                &format!(r#"<w:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></w:p><u:p><w:r><w:fldChar w:fldCharType="end"/></w:r></u:p>"#),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+            // Step-0 Addendum D2 row 1: [T([b]) u:T([X]) e] -> P in both modes under the
+            // port (the X fldChar is itself w:-resolved, so its noncanonical event is
+            // visible in both modes and suppresses the report part-wide, upstream gate)
+            check(
+                "4D D2 [T([b]) u:T([X]) e]",
+                &format!(
+                    r#"<w:p><w:r><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:txbxContent><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+                ),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+            // Step-0 Addendum D2 row 2: [b T([u:T([X]) e])] -> P in both modes under the port
+            // (same visibility as row 1)
+            check(
+                "4D D2 [b T([u:T([X]) e])]",
+                &format!(
+                    r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:txbxContent><w:p><w:r><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent></w:r></w:p>"#
+                ),
+                WExpect::Pass,
+                WExpect::Pass,
+                false,
+            );
+        }
+    }
+
+    /// §4D Hidden markers inside the provisional pair (l1, both PROVISIONAL †):
+    /// pending the Q1 measurement (`Q1_RESERVE_8926_PAIR == false`), the provisional reservation is
+    /// deferred so `Begin` widens as an ordinary noncanonical marker and `e` debits canonical
+    /// capacity, leaving nothing pending for `u:fldChar` or skipped `mc:AlternateContent`
+    /// (matching the pre-PR Pass outcome).
+    #[test]
+    fn oracle_4d_hidden_markers_inside_provisional_pair() {
+        // Row 1 [PROVISIONAL †, Q1 deferred]: [b] [Begin u:fldChar e] -> P, no pairing note
+        let xml_u = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<!DOCTYPE w:document [<!ENTITY ns "{w}">]>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:u="&ns;"><w:body>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/><u:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            w = NS_W,
+        );
+        let (_, rep_u) = scan_fld_xml(&xml_u, crate::Limits::default());
+        assert_eq!(rep_u.verdict, crate::Verdict::Pass, "[PROVISIONAL †] [b] [Begin u:fldChar e]: {rep_u:?}");
+        assert!(!has_any_fld(&rep_u), "{rep_u:?}");
+        assert!(!rep_u.coverage_notes.iter().any(|n| n.contains("namespace is not resolved")), "{rep_u:?}");
+
+        // Release control: removing the visible `e` leaves `Begin` widening `b` -> P, no note.
+        let xml_u_rel = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<!DOCTYPE w:document [<!ENTITY ns "{w}">]>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:u="&ns;"><w:body>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/><u:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            w = NS_W,
+        );
+        let (_, rep_u_rel) = scan_fld_xml(&xml_u_rel, crate::Limits::default());
+        assert_eq!(rep_u_rel.verdict, crate::Verdict::Pass, "{rep_u_rel:?}");
+        assert!(!has_any_fld(&rep_u_rel));
+        assert!(!has_pairing_note(&rep_u_rel));
+
+        // Row 2 [PROVISIONAL †, Q1 deferred]: [b] [Begin AC(b/b) e] -> P, no pairing note
+        let xml_ac = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:mc="{mc}"><w:body>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/>"#,
+                r#"<mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="begin"/></mc:Choice>"#,
+                r#"<mc:Fallback><w:fldChar w:fldCharType="begin"/></mc:Fallback></mc:AlternateContent>"#,
+                r#"<w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            w = NS_W,
+            mc = NS_MC,
+        );
+        let (_, rep_ac) = scan_fld_xml(&xml_ac, crate::Limits::default());
+        assert_eq!(rep_ac.verdict, crate::Verdict::Pass, "[PROVISIONAL †] [b] [Begin AC(b/b) e]: {rep_ac:?}");
+        assert!(!has_any_fld(&rep_ac), "{rep_ac:?}");
+        assert!(!has_pairing_note(&rep_ac), "{rep_ac:?}");
+    }
+
+    /// Direct unit test of the isolated Q1 seam [`reserves_8926_pair`] and its shape predicate
+    /// [`matches_8926_pair_shape`]. While Q1 is deferred (`Q1_RESERVE_8926_PAIR == false`),
+    /// `reserves_8926_pair` returns `false` for all inputs while the isolated shape boundary stays
+    /// intact for re-enabling after consumer measurement.
+    #[test]
+    fn q1_seam_reserves_8926_pair_isolation() {
+        // Deferred policy (`Q1_RESERVE_8926_PAIR == false`): `reserves_8926_pair` returns false
+        // even on the isolated reservation shape.
+        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(2, true), 2, true));
+
+        // Underlying shape predicate remains isolated to exact `"Begin"` + ended eligible begin in same owner + in_para.
+        assert!(matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(2, true), 2, true));
+        // Wrong spelling (every Y spelling + unreadable None + canonical values)
+        for y in FLD_Y_ALL {
+            assert!(!matches_8926_pair_shape(Some(y), FieldTie::EligibleBegin(0, true), 0, true), "Y={y:?}");
+            assert!(!reserves_8926_pair(Some(y), FieldTie::EligibleBegin(0, true), 0, true), "Y={y:?}");
+        }
+        assert!(!matches_8926_pair_shape(None, FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(!matches_8926_pair_shape(Some("begin"), FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(!matches_8926_pair_shape(Some("end"), FieldTie::EligibleBegin(0, true), 0, true));
+        // Same segment, outside paragraph, wrong owner, or no/held tie
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, false), 0, true));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, false));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, true), 1, true));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::None, 0, true));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::HeldBegin(0), 0, true));
+    }
+
+    /// Empty `<w:p/>` and `<w:p></w:p>` must produce identical field-pairing state transitions
+    /// (segment folding `L -> C`, `FieldTie::EligibleBegin` segment-ended flip, and `HeldBegin`
+    /// release) and identical scan reports in every tie-window and reservation-shape position.
+    #[test]
+    fn empty_paragraph_spellings_produce_identical_fld_state_and_reports() {
+        fn snapshot(state: &State) -> (Vec<(u64, u64, u64, u64, u64, u64, usize, u64)>, (u64, u64, u64), FieldTie, usize) {
+            let owner_snap = |o: &FieldOwner| (o.c.lo, o.c.canon, o.c.hi, o.l.lo, o.l.canon, o.l.hi, o.para_depth, o.pref);
+            let mut owners = Vec::with_capacity(1 + state.fld_boxes.len());
+            owners.push(owner_snap(&state.fld_root));
+            for b in &state.fld_boxes {
+                owners.push(owner_snap(b));
+            }
+            (owners, (state.fld_closed.lo, state.fld_closed.canon, state.fld_closed.hi), state.fld_tie, state.fld_extra_end)
+        }
+
+        let p_id = ElemId { ns: Some(NS_W.as_bytes()), local: "p".to_string(), unknown: None, unresolved: false };
+        let box_id = ElemId { ns: Some(NS_W.as_bytes()), local: "txbxContent".to_string(), unknown: None, unresolved: false };
+        let reader = XmlReader::new("");
+        let res = reader.resolver();
+
+        let apply_both = |setup: fn(&mut State, &ElemId, &ElemId)| {
+            let mut s_empty = State::default();
+            let mut s_pair = State::default();
+            setup(&mut s_empty, &p_id, &box_id);
+            setup(&mut s_pair, &p_id, &box_id);
+
+            let mut acc_e = Acc::with_limits(crate::Limits::default());
+            on_empty(&mut s_empty, &p_id, &[], res, PartRole::Main, "word/document.xml", &mut acc_e);
+
+            let mut acc_p = Acc::with_limits(crate::Limits::default());
+            on_open(&mut s_pair, &p_id, &[], res, PartRole::Main, "word/document.xml", &mut acc_p);
+            close_fld_scope(&mut s_pair, true, false);
+
+            assert!(snapshot(&s_empty) == snapshot(&s_pair), "state diverged between <w:p/> and <w:p></w:p>");
+            (s_empty, s_pair)
+        };
+
+        // (a) Inside an open paragraph right after canonical `begin` (tie window):
+        // both spellings fold `L` into `C` and flip `EligibleBegin(0, false)` -> `EligibleBegin(0, true)`.
+        let (s_empty, _) = apply_both(|state, p_id, _| {
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+        });
+        assert_eq!((s_empty.fld_root.c.lo, s_empty.fld_root.c.canon, s_empty.fld_root.c.hi), (1, 1, 1));
+        assert_eq!((s_empty.fld_root.l.lo, s_empty.fld_root.l.canon, s_empty.fld_root.l.hi), (0, 0, 0));
+        assert_eq!(s_empty.fld_root.para_depth, 1);
+        assert!(s_empty.fld_tie == FieldTie::EligibleBegin(0, true));
+
+        // (b) Inside an open paragraph while a `HeldBegin(0)` is active: both spellings release the hold.
+        let (s_held, _) = apply_both(|state, p_id, _| {
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+            close_fld_scope(state, true, false);
+            open_fld_scope(state, p_id);
+            state.fld_tie = FieldTie::HeldBegin(0);
+        });
+        assert!(s_held.fld_tie == FieldTie::None);
+        assert_eq!((s_held.fld_root.c.lo, s_held.fld_root.c.canon, s_held.fld_root.c.hi), (0, 1, 2));
+
+        // (c) Between paragraphs (`para_depth == 0`) in the deferred reservation window:
+        // both spellings keep `EligibleBegin(0, true)` and `para_depth == 0`.
+        let (s_between, _) = apply_both(|state, p_id, _| {
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+            close_fld_scope(state, true, false);
+        });
+        assert_eq!(s_between.fld_root.para_depth, 0);
+        assert!(s_between.fld_tie == FieldTie::EligibleBegin(0, true));
+
+        // (d) Inside a textbox paragraph right after canonical `begin`:
+        // both spellings fold the textbox owner's `L` into `C` and flip `EligibleBegin(1, true)`.
+        let (s_box, _) = apply_both(|state, p_id, box_id| {
+            open_fld_scope(state, p_id);
+            open_fld_scope(state, box_id);
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+        });
+        assert_eq!(s_box.fld_boxes.len(), 1);
+        assert_eq!((s_box.fld_boxes[0].c.lo, s_box.fld_boxes[0].l.lo, s_box.fld_boxes[0].para_depth), (1, 0, 1));
+        assert!(s_box.fld_tie == FieldTie::EligibleBegin(1, true));
+
+        // End-to-end `scan_part` report equality for both spellings across tie-window and reservation shapes.
+        let templates = [
+            // Empty paragraph in tie window inside one outer paragraph
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>{EMPTY_P}<w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Deferred reservation shape with empty paragraph between paragraphs
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>{EMPTY_P}<w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Deferred reservation shape with empty paragraph inside second paragraph between Begin and end
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r>{EMPTY_P}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Empty paragraph inside a textbox paragraph tie window
+            r#"<w:p><w:r><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>{EMPTY_P}<w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent></w:r></w:p>"#,
+        ];
+        for tmpl in templates {
+            let xml_self = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{}</w:body></w:document>"#, tmpl.replace("{EMPTY_P}", "<w:p/>"));
+            let xml_pair = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{}</w:body></w:document>"#, tmpl.replace("{EMPTY_P}", "<w:p></w:p>"));
+            let (_, rep_self) = scan_fld_xml(&xml_self, crate::Limits::default());
+            let (_, rep_pair) = scan_fld_xml(&xml_pair, crate::Limits::default());
+            assert_eq!(rep_self.verdict, rep_pair.verdict, "verdict mismatch on {tmpl}");
+            assert_eq!(rep_self.findings.len(), rep_pair.findings.len(), "findings mismatch on {tmpl}");
+            assert_eq!(rep_self.coverage_notes, rep_pair.coverage_notes, "notes mismatch on {tmpl}");
+        }
+    }
+
+    /// Event-cut sweep (I7 prefix permanence and I8 completion discipline): test every budget stop
+    /// `1..=full` and every malformed EOF prefix cut on representative cross-scope streams.
+    #[test]
+    fn event_cut_sweep_prefix_permanence_and_completion_discipline() {
+        let bodies = [
+            r#"<w:p><w:r><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="xyz"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:txbxContent><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        ];
+
+        for body in bodies {
+            let xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#);
+            let (_, full) = scan_fld_xml(&xml, crate::Limits::default());
+            let final_extra = extra_end_count(&full);
+            let mut prev_extra = 0usize;
+
+            for limit in 1..=40usize {
+                let limits = crate::Limits { events: limit, ..crate::Limits::default() };
+                let (_, rep) = scan_fld_xml(&xml, limits);
+                let budget_hit = rep.coverage_notes.iter().any(|n| n.contains("XML events"));
+                let cur_extra = extra_end_count(&rep);
+                // I7: extra-end count is monotone non-decreasing across prefixes and never exceeds final.
+                assert!(cur_extra >= prev_extra, "non-monotone extra end at limit {limit} on {body}: {cur_extra} < {prev_extra}");
+                assert!(cur_extra <= final_extra, "excess extra end at limit {limit} on {body}: {cur_extra} > {final_extra}");
+                prev_extra = cur_extra;
+                // I8: an incomplete (budget-stopped) scan must never emit a completion-only begin Error.
+                if budget_hit {
+                    assert!(
+                        !rep.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("unclosed")),
+                        "completion-only begin Error emitted on budget stop (limit {limit}) for {body}: {rep:?}"
+                    );
+                }
+            }
+            assert_eq!(prev_extra, final_extra, "final extra end mismatch for {body}");
+
+            // Malformed EOF sweep at every `<` cut after `<w:body>`.
+            let body_start = xml.find("<w:body>").unwrap() + "<w:body>".len();
+            let mut prev_mal_extra = 0usize;
+            for (offset, _) in xml[body_start..].match_indices('<') {
+                let cut = &xml[..body_start + offset];
+                let (scan_cut, rep_cut) = scan_fld_xml(cut, crate::Limits::default());
+                assert!(scan_cut.malformed.is_some());
+                let cur_extra = extra_end_count(&rep_cut);
+                assert!(cur_extra >= prev_mal_extra && cur_extra <= final_extra, "malformed cut {offset} on {body}: {cur_extra}");
+                prev_mal_extra = cur_extra;
+                // I8: never emit completion-only begin Error on malformed scan.
+                assert!(
+                    !rep_cut.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("unclosed")),
+                    "completion-only begin Error on malformed cut {offset} for {body}: {rep_cut:?}"
+                );
+            }
+        }
+
+        fn extra_end_count(report: &crate::Report) -> usize {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("w:fldChar end(s)"))
+                .and_then(|f| f.message.split("has ").nth(1)?.split(' ').next()?.parse().ok())
+                .unwrap_or(0)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum FldEv {
+        OpenP,
+        CloseP,
+        OpenBox,
+        CloseBox,
+        Begin,
+        End,
+        CapBegin, // exact operative "Begin"
+        OtherX,   // generic Y ("sep")
+    }
+
+    #[derive(Clone, Copy)]
+    enum BalEv {
+        Begin,
+        End,
+        Odd,
+    }
+
+    fn assert_fld_i2_state(state: &State, ctx: &str) {
+        let check_depth = |d: FieldDepth, name: &str| {
+            assert!(d.lo <= d.canon && d.canon <= d.hi, "I2 order broken ({name}) at {ctx}: ({},{},{})", d.lo, d.canon, d.hi);
+        };
+        check_depth(state.fld_closed, "D");
+        let rq = fld_unclosed_begins(state);
+        let check_owner = |o: &FieldOwner, idx: usize| {
+            check_depth(o.c, "C");
+            check_depth(o.l, "L");
+            let a = o.total();
+            check_depth(a, "A");
+            assert!(o.pref <= a.hi - a.canon, "I2 pref bound broken (owner {idx}) at {ctx}: f={} gap={}", o.pref, a.hi - a.canon);
+            if rq.saturating_sub(a.lo) == 0 {
+                assert_eq!(o.pref, 0, "I2 stale pref (owner {idx}) at {ctx}: f={}", o.pref);
+            }
+        };
+        check_owner(&state.fld_root, 0);
+        for (i, b) in state.fld_boxes.iter().enumerate() {
+            check_owner(b, i + 1);
+        }
+    }
+
+    fn step_fld_balance(state: &mut State, ev: FldEv) -> bool {
+        let kind = match ev {
+            FldEv::Begin => Some("begin"),
+            FldEv::End => Some("end"),
+            FldEv::CapBegin => Some("Begin"),
+            FldEv::OtherX => Some("sep"),
+            FldEv::OpenP | FldEv::CloseP | FldEv::OpenBox | FldEv::CloseBox => return false,
+        };
+        record_fld_char_kind(state, kind)
+    }
+
+    /// Run `events` through the scanner's field-matcher functions, checking I2 after every event.
+    fn run_fld_events(events: &[FldEv]) -> (u64, usize, Vec<usize>) {
+        let mut state = State::default();
+        let mut reserved_end_indices = Vec::new();
+        let p_id = ElemId { ns: Some(NS_W.as_bytes()), local: "p".to_string(), unknown: None, unresolved: false };
+        let box_id = ElemId { ns: Some(NS_W.as_bytes()), local: "txbxContent".to_string(), unknown: None, unresolved: false };
+        for (pos, &ev) in events.iter().enumerate() {
+            match ev {
+                FldEv::OpenP => open_fld_scope(&mut state, &p_id),
+                FldEv::CloseP => close_fld_scope(&mut state, true, false),
+                FldEv::OpenBox => open_fld_scope(&mut state, &box_id),
+                FldEv::CloseBox => close_fld_scope(&mut state, false, true),
+                FldEv::Begin | FldEv::End | FldEv::CapBegin | FldEv::OtherX => {
+                    if step_fld_balance(&mut state, ev) {
+                        reserved_end_indices.push(pos);
+                    }
+                }
+            }
+            assert_fld_i2_state(&state, &format!("{events:?}@{pos}"));
+        }
+        fld_release_hold(&mut state);
+        assert_fld_i2_state(&state, &format!("{events:?}@end"));
+        (fld_unclosed_begins(&state), state.fld_extra_end, reserved_end_indices)
+    }
+
+    fn cross_check_fld_xml(events: &[FldEv], expected_unclosed: u64, expected_extra: usize) {
+        let mut body = String::new();
+        for &ev in events {
+            match ev {
+                FldEv::OpenP => body.push_str("<w:p>"),
+                FldEv::CloseP => body.push_str("</w:p>"),
+                FldEv::OpenBox => body.push_str("<w:r><w:txbxContent>"),
+                FldEv::CloseBox => body.push_str("</w:txbxContent></w:r>"),
+                FldEv::Begin => body.push_str(r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#),
+                FldEv::End => body.push_str(r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#),
+                FldEv::CapBegin => body.push_str(r#"<w:r><w:fldChar w:fldCharType="Begin"/></w:r>"#),
+                FldEv::OtherX => body.push_str(r#"<w:r><w:fldChar w:fldCharType="sep"/></w:r>"#),
+            }
+        }
+        let xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#);
+        let (_, rep) = scan_fld_xml(&xml, crate::Limits::default());
+        // Port ruling: any noncanonical fldCharType in the part sets the part-wide flag and
+        // upstream's gates suppress both field-balance reports, whatever the matcher counted.
+        if events.iter().any(|&ev| matches!(ev, FldEv::CapBegin | FldEv::OtherX)) {
+            assert_eq!(rep.verdict, crate::Verdict::Pass, "XML gated mismatch on {events:?}: {rep:?}");
+            assert!(!has_any_fld(&rep), "XML gated mismatch on {events:?}: {rep:?}");
+        } else if expected_unclosed == 0 && expected_extra == 0 {
+            assert_eq!(rep.verdict, crate::Verdict::Pass, "XML mismatch on {events:?}: {rep:?}");
+        } else {
+            assert_eq!(rep.verdict, crate::Verdict::Fail, "XML mismatch on {events:?}: {rep:?}");
+            if expected_unclosed > 0 {
+                assert!(has_fld_unclosed(&rep, expected_unclosed as usize), "XML unclosed mismatch on {events:?}: {rep:?}");
+            }
+            if expected_extra > 0 {
+                assert!(has_fld_extra(&rep, expected_extra), "XML extra mismatch on {events:?}: {rep:?}");
+            }
+        }
+    }
+
+    fn reserved_begin_positions(events: &[FldEv], reserved_ends: &[usize]) -> Vec<usize> {
+        reserved_ends
+            .iter()
+            .map(|&end_pos| (0..end_pos).rev().find(|&i| matches!(events[i], FldEv::Begin | FldEv::End | FldEv::CapBegin | FldEv::OtherX)).unwrap())
+            .collect()
+    }
+
+    /// I11 reference: global extra-end count treating every unreserved X as an opener (+1) and
+    /// every reserved `(Begin, e)` pair as net 0.
+    fn global_fld_extra_ref(events: &[FldEv], reserved_ends: &[usize]) -> usize {
+        let reserved_begins = reserved_begin_positions(events, reserved_ends);
+        let mut hi = 0usize;
+        let mut extra = 0usize;
+        for (i, &ev) in events.iter().enumerate() {
+            if reserved_ends.contains(&i) || reserved_begins.contains(&i) {
+                continue;
+            }
+            match ev {
+                FldEv::Begin | FldEv::CapBegin | FldEv::OtherX => hi += 1,
+                FldEv::End => {
+                    if hi > 0 {
+                        hi -= 1;
+                    } else {
+                        extra += 1;
+                    }
+                }
+                FldEv::OpenP | FldEv::CloseP | FldEv::OpenBox | FldEv::CloseBox => {}
+            }
+        }
+        extra
+    }
+
+    fn canonical_counter_ref(toks: &[FldEv]) -> (u64, usize) {
+        let mut d = 0u64;
+        let mut x = 0usize;
+        for &t in toks {
+            if t == FldEv::Begin {
+                d += 1;
+            } else if d > 0 {
+                d -= 1;
+            } else {
+                x += 1;
+            }
+        }
+        (d, x)
+    }
+
+    /// Ownership-respecting witness search: every clean Pass must admit an assignment of
+    /// {Open, Neutral, Close(own owner only)} to each unreserved X and {Close(any owner)} to each
+    /// unreserved canonical `e` ending with all owners at 0.
+    fn has_fld_witness(events: &[FldEv], reserved_ends: &[usize]) -> bool {
+        let reserved_begins = reserved_begin_positions(events, reserved_ends);
+        let mut seq: Vec<(usize, BalEv)> = Vec::new();
+        let mut stack = vec![0usize];
+        let mut next_owner = 1usize;
+        for (i, &ev) in events.iter().enumerate() {
+            match ev {
+                FldEv::OpenBox => {
+                    stack.push(next_owner);
+                    next_owner += 1;
+                }
+                FldEv::CloseBox => {
+                    stack.pop();
+                }
+                FldEv::OpenP | FldEv::CloseP => {}
+                FldEv::Begin | FldEv::End | FldEv::CapBegin | FldEv::OtherX => {
+                    if !reserved_ends.contains(&i) && !reserved_begins.contains(&i) {
+                        let bal = match ev {
+                            FldEv::Begin => BalEv::Begin,
+                            FldEv::End => BalEv::End,
+                            _ => BalEv::Odd,
+                        };
+                        seq.push((*stack.last().unwrap(), bal));
+                    }
+                }
+            }
+        }
+        let mut open = vec![0u8; next_owner];
+        fn dfs(seq: &[(usize, BalEv)], idx: usize, open: &mut [u8]) -> bool {
+            if idx == seq.len() {
+                return open.iter().all(|&c| c == 0);
+            }
+            let (owner, ev) = seq[idx];
+            match ev {
+                BalEv::Begin => {
+                    open[owner] += 1;
+                    let ok = dfs(seq, idx + 1, open);
+                    open[owner] -= 1;
+                    ok
+                }
+                BalEv::End => {
+                    for k in 0..open.len() {
+                        if open[k] > 0 {
+                            open[k] -= 1;
+                            if dfs(seq, idx + 1, open) {
+                                open[k] += 1;
+                                return true;
+                            }
+                            open[k] += 1;
+                        }
+                    }
+                    false
+                }
+                BalEv::Odd => {
+                    if dfs(seq, idx + 1, open) {
+                        return true;
+                    }
+                    if open[owner] > 0 {
+                        open[owner] -= 1;
+                        if dfs(seq, idx + 1, open) {
+                            open[owner] += 1;
+                            return true;
+                        }
+                        open[owner] += 1;
+                    }
+                    open[owner] += 1;
+                    let ok = dfs(seq, idx + 1, open);
+                    open[owner] -= 1;
+                    ok
+                }
+            }
+        }
+        dfs(&seq, 0, &mut open)
+    }
+
+    fn decode_fld_tokens(len: usize, mut mask: usize) -> Vec<FldEv> {
+        let alphabet = [FldEv::Begin, FldEv::End, FldEv::CapBegin, FldEv::OtherX];
+        let mut toks = Vec::with_capacity(len);
+        for _ in 0..len {
+            toks.push(alphabet[mask % 4]);
+            mask /= 4;
+        }
+        toks
+    }
+
+    /// Exhaustive same-owner check over lengths 1..=6 (5,460 streams): proves I2, I6, I9 (all
+    /// paragraph partitions for passing streams of length 1..=5), I11, witness soundness, and XML
+    /// `scan_part` agreement.
+    #[test]
+    fn exhaustive_same_owner_i2_i6_i9_i11_and_witness() {
+        let mut xml_checked = 0usize;
+        for len in 1..=6usize {
+            for mask in 0..4usize.pow(len as u32) {
+                let toks = decode_fld_tokens(len, mask);
+                let mut single = Vec::with_capacity(len + 2);
+                single.push(FldEv::OpenP);
+                single.extend_from_slice(&toks);
+                single.push(FldEv::CloseP);
+
+                let (u, e, res) = run_fld_events(&single);
+                assert_eq!(e, global_fld_extra_ref(&single, &res), "I11 failed on {single:?}");
+                if u == 0 && e == 0 {
+                    assert!(has_fld_witness(&single, &res), "no witness for Pass on {single:?}");
+                }
+                if toks.iter().all(|&t| matches!(t, FldEv::Begin | FldEv::End)) {
+                    assert_eq!((u, e), canonical_counter_ref(&toks), "I6 canonical mismatch on {single:?}");
+                }
+                if len <= 3 || mask % 97 == 0 {
+                    cross_check_fld_xml(&single, u, e);
+                    xml_checked += 1;
+                }
+                if len <= 5 && u == 0 && e == 0 {
+                    check_i9_all_splits(&toks);
+                }
+            }
+        }
+        assert!(xml_checked > 100);
+
+        fn check_i9_all_splits(toks: &[FldEv]) {
+            let len = toks.len();
+            for split_mask in 1..(1usize << (len - 1)) {
+                let mut split = Vec::with_capacity(len * 3);
+                split.push(FldEv::OpenP);
+                for (i, &t) in toks.iter().enumerate() {
+                    split.push(t);
+                    if i + 1 < len && (split_mask & (1 << i)) != 0 {
+                        split.push(FldEv::CloseP);
+                        split.push(FldEv::OpenP);
+                    }
+                }
+                split.push(FldEv::CloseP);
+                let (su, se, sres) = run_fld_events(&split);
+                assert_eq!(se, global_fld_extra_ref(&split, &sres), "I11 failed on split {split:?}");
+                if su == 0 && se == 0 {
+                    assert!(has_fld_witness(&split, &sres), "no witness for split Pass {split:?}");
+                } else {
+                    assert!(!sres.is_empty(), "I9 violated: splitting passing {toks:?} produced ({su},{se}) without I4 reservation in {split:?}");
+                    assert_eq!(se, 0, "I9 violated: splitting passing {toks:?} produced extra end in {split:?}");
+                }
+            }
+        }
+    }
+
+    /// Exhaustive 1-box and 2-box (sibling + nested) check over lengths 2..=4: proves I2, I6
+    /// canonical exactness, I11 exhaustion before extra (no owner exception), and ownership-respecting
+    /// witness soundness.
+    #[test]
+    fn exhaustive_box_i2_i6_i11_and_witness() {
+        let check_stream = |evs: &[FldEv], toks: &[FldEv]| {
+            let (u, e, res) = run_fld_events(evs);
+            assert_eq!(e, global_fld_extra_ref(evs, &res), "I11 box failed on {evs:?}");
+            if u == 0 && e == 0 {
+                assert!(has_fld_witness(evs, &res), "no witness for box Pass {evs:?}");
+                // I9 on box streams: inserting a paragraph split between any two adjacent elements
+                // inside either the outer paragraph or a box paragraph must not fail unless an I4
+                // reservation changes.
+                for cut in 1..evs.len() {
+                    if matches!(evs[cut - 1], FldEv::OpenP | FldEv::CloseP | FldEv::OpenBox)
+                        || matches!(evs[cut], FldEv::OpenP | FldEv::CloseP | FldEv::CloseBox)
+                    {
+                        continue;
+                    }
+                    let mut split = Vec::with_capacity(evs.len() + 2);
+                    split.extend_from_slice(&evs[..cut]);
+                    split.push(FldEv::CloseP);
+                    split.push(FldEv::OpenP);
+                    split.extend_from_slice(&evs[cut..]);
+                    let (su, se, sres) = run_fld_events(&split);
+                    assert_eq!(se, global_fld_extra_ref(&split, &sres), "I11 box-split failed on {split:?}");
+                    if su != 0 || se != 0 {
+                        assert!(sres != res && !sres.is_empty(), "I9 box-split violated on {evs:?} -> {split:?}: ({su},{se})");
+                        assert_eq!(se, 0, "I9 box-split produced extra end on {split:?}");
+                    }
+                }
+            }
+            if toks.iter().all(|&t| matches!(t, FldEv::Begin | FldEv::End)) {
+                assert_eq!((u, e), canonical_counter_ref(toks), "I6 box canonical mismatch on {evs:?}");
+            }
+        };
+
+        for len in 2..=4usize {
+            for mask in 0..4usize.pow(len as u32) {
+                let toks = decode_fld_tokens(len, mask);
+                for a in 0..len {
+                    for b in (a + 1)..=len {
+                        let mut evs = Vec::with_capacity(len + 6);
+                        evs.push(FldEv::OpenP);
+                        evs.extend_from_slice(&toks[..a]);
+                        evs.push(FldEv::OpenBox);
+                        evs.push(FldEv::OpenP);
+                        evs.extend_from_slice(&toks[a..b]);
+                        evs.push(FldEv::CloseP);
+                        evs.push(FldEv::CloseBox);
+                        evs.extend_from_slice(&toks[b..]);
+                        evs.push(FldEv::CloseP);
+                        check_stream(&evs, &toks);
+                    }
+                }
+                if len <= 3 {
+                    let mut sib =
+                        vec![FldEv::OpenP, FldEv::OpenBox, FldEv::OpenP, toks[0], FldEv::CloseP, FldEv::CloseBox, FldEv::OpenBox, FldEv::OpenP];
+                    sib.extend_from_slice(&toks[1..]);
+                    sib.extend_from_slice(&[FldEv::CloseP, FldEv::CloseBox, FldEv::CloseP]);
+                    check_stream(&sib, &toks);
+
+                    let mut nest = vec![FldEv::OpenP, FldEv::OpenBox, FldEv::OpenP, toks[0], FldEv::OpenBox, FldEv::OpenP];
+                    nest.extend_from_slice(&toks[1..]);
+                    nest.extend_from_slice(&[FldEv::CloseP, FldEv::CloseBox, FldEv::CloseP, FldEv::CloseBox, FldEv::CloseP]);
+                    check_stream(&nest, &toks);
+                }
+            }
+        }
+    }
+
+    /// Direct matcher count assertions for cross-scope F2 textbox streams and their same-owner
+    /// control: the exhaustive witness check permits a zero count because `CapBegin` can act as
+    /// neutral, so pin the matcher's local-pairing preference directly.
+    #[test]
+    fn f2_cross_scope_textbox_matcher_counts() {
+        use FldEv::*;
+
+        let cases: &[(&str, &[FldEv], (u64, usize))] = &[
+            // (a) Same-paragraph textbox: End pairs locally with box-outside CapBegin; textbox begin stays unclosed.
+            ("same-paragraph textbox [T([b]) Begin e]", &[OpenP, OpenBox, OpenP, Begin, CloseP, CloseBox, CapBegin, End, CloseP], (1, 0)),
+            // (b) Next-paragraph variant: textbox begin stays unclosed across paragraph boundary.
+            (
+                "next-paragraph textbox [T([b])] [Begin e]",
+                &[OpenP, OpenBox, OpenP, Begin, CloseP, CloseBox, CloseP, OpenP, CapBegin, End, CloseP],
+                (1, 0),
+            ),
+            // (c) Reverse nesting: End pairs locally with box CapBegin; outer begin stays unclosed.
+            ("reverse nesting [b T([Begin e])]", &[OpenP, Begin, OpenBox, OpenP, CapBegin, End, CloseP, CloseBox, CloseP], (1, 0)),
+            // (d) Same-owner control: Begin, CapBegin, and End share one owner, so counts are (0, 0).
+            ("same-owner control [b Begin e]", &[OpenP, Begin, CapBegin, End, CloseP], (0, 0)),
+        ];
+
+        for &(label, stream, expected) in cases {
+            let (unclosed, extra, _) = run_fld_events(stream);
+            assert_eq!((unclosed, extra), expected, "{label}: unexpected matcher counts for {stream:?}");
+        }
+    }
+
+    /// I10 Finished-field neutrality: prepending complete, passing fields (including ones with
+    /// positive residual `canon` and `hi`) at a completed boundary before every passing 1..=4
+    /// same-owner and 1..=2-box construction never turns Pass into Fail.
+    #[test]
+    fn exhaustive_i10_finished_field_neutrality() {
+        let mut suffixes: Vec<Vec<FldEv>> = Vec::new();
+        for len in 1..=4usize {
+            for mask in 0..4usize.pow(len as u32) {
+                let toks = decode_fld_tokens(len, mask);
+                let mut single = vec![FldEv::OpenP];
+                single.extend_from_slice(&toks);
+                single.push(FldEv::CloseP);
+                if matches!(run_fld_events(&single), (0, 0, _)) {
+                    suffixes.push(single);
+                }
+                if (2..=3).contains(&len) {
+                    let mut boxed = vec![FldEv::OpenP, FldEv::OpenBox, FldEv::OpenP, toks[0], FldEv::CloseP, FldEv::CloseBox];
+                    boxed.extend_from_slice(&toks[1..]);
+                    boxed.push(FldEv::CloseP);
+                    if matches!(run_fld_events(&boxed), (0, 0, _)) {
+                        suffixes.push(boxed);
+                    }
+                }
+            }
+        }
+        assert!(suffixes.len() > 100);
+
+        let prefixes: Vec<Vec<FldEv>> = vec![
+            vec![FldEv::OpenP, FldEv::Begin, FldEv::End, FldEv::CloseP],
+            vec![FldEv::OpenP, FldEv::Begin, FldEv::OtherX, FldEv::CloseP],
+            vec![FldEv::OpenP, FldEv::Begin, FldEv::CapBegin, FldEv::End, FldEv::CloseP],
+            vec![FldEv::OpenP, FldEv::Begin, FldEv::CloseP, FldEv::OpenP, FldEv::OtherX, FldEv::CloseP, FldEv::OpenP, FldEv::End, FldEv::CloseP],
+            vec![
+                FldEv::OpenP,
+                FldEv::Begin,
+                FldEv::OpenBox,
+                FldEv::OpenP,
+                FldEv::Begin,
+                FldEv::OtherX,
+                FldEv::CloseP,
+                FldEv::CloseBox,
+                FldEv::OpenBox,
+                FldEv::OpenP,
+                FldEv::End,
+                FldEv::CloseP,
+                FldEv::CloseBox,
+                FldEv::CloseP,
+            ],
+            vec![FldEv::OpenP, FldEv::OtherX, FldEv::OpenBox, FldEv::OpenP, FldEv::End, FldEv::CloseP, FldEv::CloseBox, FldEv::CloseP],
+            vec![FldEv::OpenP, FldEv::OpenBox, FldEv::OpenP, FldEv::OtherX, FldEv::CloseP, FldEv::CloseBox, FldEv::End, FldEv::CloseP],
+        ];
+        for prefix in &prefixes {
+            assert!(matches!(run_fld_events(prefix), (0, 0, _)), "I10 prefix must pass: {prefix:?}");
+            for suffix in &suffixes {
+                let mut combined = Vec::with_capacity(prefix.len() + suffix.len());
+                combined.extend_from_slice(prefix);
+                combined.extend_from_slice(suffix);
+                let (cu, ce, _) = run_fld_events(&combined);
+                assert_eq!((cu, ce), (0, 0), "I10 violated: prefix {prefix:?} + suffix {suffix:?} => ({cu},{ce})");
+            }
+        }
+    }
     #[test]
     fn direct_child_entity_in_tc_withholds_struct_tc_no_p_in_scan_part() {
         let scan_main = |xml: &str| {
