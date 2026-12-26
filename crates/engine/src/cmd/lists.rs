@@ -786,6 +786,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn multilevel_commands_keep_column_mode_and_number_the_block() {
+        for (command, params) in [("list.define", json!({"levels": [{"text": "%1"}]})), ("list.multilevelPreset", json!({"preset": "headings"}))] {
+            let mut s = Session::new(Document::from_text("alpha\nalpha\nalpha\nalpha"));
+            s.run("select.column", &json!({"on": true})).unwrap();
+            s.run("caret.right", &json!({})).unwrap();
+            s.run("caret.down", &json!({})).unwrap();
+            s.run("caret.down", &json!({})).unwrap();
+            let selection = s.selected_text();
+            s.run(command, &params).unwrap();
+            let labels: Vec<_> = numbered(&mut s).into_iter().map(|(label, _)| label).collect();
+            assert_eq!(labels, [Some("1".into()), Some("2".into()), Some("3".into()), None], "{command}");
+            assert!(s.column_mode && s.column_segments().is_some());
+            assert_eq!(s.selected_text(), selection);
+        }
+    }
+
     /// #1793 (Word for Mac): the caret alone in a Normal paragraph makes it Heading 1 numbered 1.
     #[test]
     fn a_heading_preset_on_a_lone_normal_paragraph_makes_it_heading_1() {
