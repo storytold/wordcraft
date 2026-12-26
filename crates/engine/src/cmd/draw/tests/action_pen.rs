@@ -889,6 +889,72 @@ fn redoing_a_tracked_cut_does_not_revive_the_pending_move() {
     assert!(names.iter().all(|n| n.is_none()), "the undo ended the link; the paste after Redo is not a move: {names:?}");
 }
 
+/// A selection-only gesture takes no connector finalizer: a glued connector whose stored frame is
+/// stale keeps it (a circle never rewrites a connector), while a content edit still reroutes it.
+#[test]
+fn a_selection_only_gesture_leaves_a_stale_connector_untouched() {
+    use wordcraft_doc::connector::{ConnEnd, ShapeExtra};
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, ShapeKind, Wrap};
+    fn shape(kind: ShapeKind, extra: ShapeExtra, x: f32, y: f32) -> InlineObject {
+        InlineObject::Shape {
+            kind,
+            w: 40.0,
+            h: 20.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y, ..Default::default() },
+            story: None,
+            freeform: None,
+            effects: Default::default(),
+            extra,
+        }
+    }
+    let mut d = Document::from_text("alpha beta gamma");
+    let after_a = d
+        .insert_object(&Pos::body(0, 16), shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, 100.0, 200.0), &Default::default())
+        .unwrap();
+    let after_b =
+        d.insert_object(&after_a, shape(ShapeKind::Ellipse, ShapeExtra { id: 2, ..Default::default() }, 300.0, 200.0), &Default::default()).unwrap();
+    let connector = shape(
+        ShapeKind::ElbowConnector,
+        ShapeExtra { start: Some(ConnEnd { id: 1, site: 3 }), end: Some(ConnEnd { id: 2, site: 2 }), ..Default::default() },
+        0.0,
+        200.0,
+    );
+    d.insert_object(&after_b, connector, &Default::default()).unwrap();
+    let mut s = Session::new(d);
+    let frame = |s: &Session| -> (f32, f32, f32, f32) {
+        let para = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        let InlineObject::Shape { w, h, float, .. } =
+            para.objects.iter().find(|o| matches!(o, InlineObject::Shape { kind: ShapeKind::ElbowConnector, .. })).unwrap()
+        else {
+            panic!("connector")
+        };
+        (*w, *h, float.x, float.y)
+    };
+    let stored = frame(&s);
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = around(r.expand(4.0));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("select"), "{out}");
+    assert_eq!(frame(&s), stored, "the selection-only gesture left the stale connector as it was");
+    // A shape move still runs the finalizer and moves the connector to its routed frame.
+    let off = s
+        .doc
+        .para(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .objects_with_offsets()
+        .into_iter()
+        .find(|(_, o)| matches!(o, InlineObject::Shape { extra: ShapeExtra { id: 1, .. }, .. }))
+        .map(|(off, _)| off)
+        .expect("shape A");
+    let anchor = Pos::body(0, off);
+    s.sel = crate::Selection { anchor: anchor.clone(), focus: Pos { off: anchor.off + wordcraft_doc::para::OBJ.len_utf8(), ..anchor } };
+    s.run("arrange.nudge", &json!({"dx": 20.0, "dy": 0.0})).unwrap();
+    assert_ne!(frame(&s), stored, "a shape move reroutes the connector");
+}
+
 /// A selection-only gesture stores a selection-only step and takes no document cleanup: a
 /// protected document's unreferenced text box (outside the editable exception) is not pruned
 /// by a circle. A content edit inside the exception still prunes it.

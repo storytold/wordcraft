@@ -442,7 +442,9 @@ impl Session {
     /// and rolls back like any other protected change. Returns whether a connector moved, and
     /// whether the layout refresh for the command's own change already touched the document.
     fn reroute_before_check(&mut self, id: &str, mutates: bool, ok: bool, elsewhere: bool, before_doc: &Option<RunSnapshot>) -> (bool, bool) {
-        if !ok || elsewhere || !mutates || self.gesture_refused || !crate::cmd::connectors::reroutes_after(id) {
+        // A selection-only gesture changed nothing geometric (it only moved the selection), so it
+        // takes no connector finalizer: a circle never rewrites a connector's stored frame.
+        if !ok || elsewhere || !mutates || self.gesture_refused || self.selection_only_edit || !crate::cmd::connectors::reroutes_after(id) {
             return (false, false);
         }
         let touched = before_doc.as_ref().is_some_and(|(before, ..)| !self.doc.same_content(before));
