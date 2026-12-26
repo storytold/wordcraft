@@ -3959,7 +3959,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // a short interior match need folding back into its surrounding edit.
     // An unchanged field is never noise, so it is not folded into the edits around it.
     let ops = if chars { collapse_noise_matches(&ops, |j| matches!(tb.get(j), Some(Tok::Obj(InlineObject::Field { .. }, _)))) } else { ops };
-    let keep_separators = !chars && !ctx.opts.white_space && ctx.preserve_del.is_none() && ops.iter().any(|op| *op != Op::Same);
+    // A matched token can be entirely whitespace, including a single character (#12189).
+    let keep_separators = !ctx.opts.white_space && ctx.preserve_del.is_none() && ops.iter().any(|op| *op != Op::Same);
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // (`tok_props`) and the mark, because `fmt_change`/`num_change` are indices into the revised
@@ -4006,7 +4007,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             if keep_separators
                 && let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
                 && text_a != text_b
-                && !text_a.trim_end().is_empty()
+                && (!chars || text_a.trim_end().is_empty())
                 && ctx.opts.key(text_a.trim_end()) == ctx.opts.key(text_b.trim_end())
             {
                 emit_separator_change(doc, ctx, &mut p, (text_a, runs_a), (text_b, runs_b), (&fallback, &fallback_b));
