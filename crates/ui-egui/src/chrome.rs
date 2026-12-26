@@ -482,6 +482,12 @@ impl WordApp {
                 g.commands.hash(&mut h);
             }
         }
+        for menu in &self.host_menus {
+            (menu.label, &menu.icon, menu.items.len()).hash(&mut h);
+            for item in &menu.items {
+                (&item.command.id, &item.command.params, item.label).hash(&mut h);
+            }
+        }
         self.session.ribbon.qat().hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
         std::mem::discriminant(&self.session.units()).hash(&mut h);

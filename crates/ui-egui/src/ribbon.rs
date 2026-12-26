@@ -39,6 +39,7 @@ pub(crate) use arrange::wrap_text_items;
 use charts::{chart_design, smart_art_design};
 use common::custom_groups;
 pub(crate) use common::weight_menu;
+pub use common::{HostMenu, HostMenuItem};
 pub(crate) use context_menu::command_menu;
 use design::design;
 use draw::draw;
