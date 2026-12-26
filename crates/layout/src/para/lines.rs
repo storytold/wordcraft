@@ -430,7 +430,7 @@ impl<'e> Breaker<'e> {
             _ => left,
         };
         let end = lab.x + lab.width;
-        match self.level.map(|l| l.suffix).unwrap_or(LevelSuffix::Tab) {
+        lab.text_x = match self.level.map(|l| l.suffix).unwrap_or(LevelSuffix::Tab) {
             // An empty label (a "none" level with no text) that ends right at the left indent takes
             // no tab: the text starts there, as in Word (#4985), and not at the next stop.
             LevelSuffix::Tab if lab.width <= 0.01 && (end - self.rp.indent_left).abs() <= 0.01 => end,
@@ -444,7 +444,8 @@ impl<'e> Breaker<'e> {
             }
             LevelSuffix::Space => end + pl.styles.get(lab.style as usize).map(|s| s.size * 0.25).unwrap_or(3.0),
             LevelSuffix::Nothing => end,
-        }
+        };
+        lab.text_x
     }
 
     /// The first word doesn't fit the span beside a floating object: try the row's next span,

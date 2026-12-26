@@ -63,13 +63,24 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("Tables", crate::tl!("Tables"), IconId::new("table").into()), |ui| {
+        // The picker's rectangle and the size it last showed.
+        let last_hover = ui.scope_id().with("table-preview-size");
         let closed = menu_button(
             ui,
             Button::new(crate::tl!("Table")).icon(IconId::new("table")).tooltip(crate::tl!("Add a Table")).arrangement(Arrangement::Stacked),
             crate::tl!("Add a Table"),
             Some("insert.table"),
             |ui, cx| {
-                let out = TableSizePicker::new(crate::tl!("Insert Table")).show(ui);
+                // The picker finds no square in the gaps between them. While the pointer stays inside it, hand it
+                // the last size, so the grid, its label and the page keep showing that one.
+                let held = ui
+                    .data(|data| data.get_temp::<(egui::Rect, (usize, usize))>(last_hover))
+                    .filter(|(rect, _)| ui.input(|i| i.pointer.hover_pos().is_some_and(|point| rect.contains(point))));
+                let mut picker = TableSizePicker::new(crate::tl!("Insert Table"));
+                if let Some((_, size)) = held {
+                    picker = picker.hovered(size);
+                }
+                let out = picker.show(ui);
                 if let Some((rows, cols)) = out.picked {
                     // The new table's first cell has the caret: the page takes the keyboard so typing goes into it,
                     // as after a WordArt style pick. The closing menu would hand focus back to the Table button.
@@ -78,9 +89,15 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     }
                     app.canvas.table_preview = None;
                     cx.request_close();
-                } else {
-                    // The page shows the hovered table until a square is picked.
+                } else if !ui.is_sizing_pass() {
+                    // The page consumes its preview every frame.
                     app.canvas.table_preview = out.hovered;
+                    ui.data_mut(|data| match out.hovered {
+                        Some(size) => {
+                            data.insert_temp(last_hover, (out.response.rect, size));
+                        }
+                        None => data.remove::<(egui::Rect, (usize, usize))>(last_hover),
+                    });
                 }
                 Divider::horizontal().show(ui);
                 MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "insertTable"}))).label(crate::tl!("Insert Table…")).show(ui);
@@ -97,6 +114,7 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         .closed;
         // A closed menu leaves no preview behind: its body no longer runs to clear it.
         if closed.is_some() {
+            ui.data_mut(|data| data.remove::<(egui::Rect, (usize, usize))>(last_hover));
             app.canvas.table_preview = None;
         }
     });

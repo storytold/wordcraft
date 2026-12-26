@@ -31,6 +31,7 @@ pub struct WindowView {
     typing: Option<TypedWord>,
     math: Option<MathEdit>,
     also_selected: Vec<Pos>,
+    member: Option<crate::cmd::canvas::CanvasMember>,
     column: Option<ColumnBlock>,
     column_mode: bool,
     widened: Option<Widened>,
@@ -82,6 +83,7 @@ impl Session {
             typing: self.typing.take(),
             math: self.math.take(),
             also_selected: take(&mut self.also_selected),
+            member: self.member.take(),
             column: self.column.take(),
             column_mode: take(&mut self.column_mode),
             widened: self.widened.take(),
@@ -112,6 +114,7 @@ impl Session {
             // An equation editing session is an input method's owner: the new window's is its own.
             math: self.math.clone().and_then(|m| Some(MathEdit { session: next_math_session()?, ..m })),
             also_selected: self.also_selected.clone(),
+            member: self.member.clone(),
             column: self.column.clone(),
             column_mode: self.column_mode,
             widened: self.widened.clone(),
@@ -123,8 +126,8 @@ impl Session {
     /// Make `v` the active document's view. When the document changed since `v` was taken
     /// (another window edited it, or `v` is of another document), its positions are clamped into
     /// the document, what only made sense for the text it was taken from (a column block, a
-    /// widened table selection, more selected objects, the word being typed) is dropped, and the
-    /// window's typing no longer joins its last undo step.
+    /// widened table selection, more selected objects, a shape picked in a drawing canvas, the
+    /// word being typed) is dropped, and the window's typing no longer joins its last undo step.
     pub fn put_view(&mut self, v: WindowView) {
         let WindowView {
             sel,
@@ -144,6 +147,7 @@ impl Session {
             typing,
             math,
             also_selected,
+            member,
             column,
             column_mode,
             widened,
@@ -160,8 +164,6 @@ impl Session {
         self.page_hint = page_hint;
         self.column_mode = column_mode;
         self.math = math;
-        // A picked Drawing Canvas member (#2637) is not part of a view's saved selection.
-        self.member = None;
         if current {
             self.hf_return = hf_return;
             self.hf_section = hf_section;
@@ -171,6 +173,7 @@ impl Session {
             self.ime_text_join = ime_text_join;
             self.typing = typing;
             self.also_selected = also_selected;
+            self.member = member;
             self.column = column;
             self.widened = widened;
             return;
@@ -196,6 +199,7 @@ impl Session {
             self.pending = None;
         }
         self.also_selected = Vec::new();
+        self.member = None;
         self.column = None;
         self.widened = None;
         self.goal_x = None;

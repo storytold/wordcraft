@@ -986,12 +986,13 @@ fn legacy_password_is_verified_and_unknown_forms_refused() {
     assert!(super::enforced(&s.doc));
 }
 
-/// Consecutive permission boundaries must not recount the paragraph prefix or search all
-/// editable IDs once per marker. Both ends are used by typing and Enter.
+/// Consecutive permission boundaries must not recount the paragraph prefix once per marker. The
+/// count covers the prefix walk and the forward and backward marker walks in `typing_pos`; the
+/// editable-ID lookups (`contains`) are not counted, so it does not guard their cost. Both ends
+/// are used by typing and Enter.
 #[test]
 fn typing_boundary_many_permission_markers_is_not_quadratic() {
     use wordcraft_doc::para::Run;
-    let cpu = || std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse::<u64>().ok();
     let measure = |n: usize, at_end: bool| {
         let mut p = wordcraft_doc::Paragraph::new();
         p.text.push_str("λ prefix ");
@@ -1014,23 +1015,16 @@ fn typing_boundary_many_permission_markers_is_not_quadratic() {
         let s = Session::new(doc);
         let at = Pos::body(0, if at_end { after } else { start });
         let expected = Pos::body(0, if at_end { end } else { start + n * OBJ.len_utf8() });
-        let before = cpu();
-        for _ in 0..3 {
+        wordcraft_doc::work::count(|| {
             assert_eq!(typing_pos(std::hint::black_box(&s), &at), expected);
-        }
-        match (before, cpu()) {
-            (Some(a), Some(b)) if b > a => Some((b - a) as f64 * 1e-9),
-            _ => None,
-        }
+        })
     };
     for at_end in [false, true] {
-        let (small, large) = (measure(2_000, at_end), measure(16_000, at_end));
-        let (Some(a), Some(b)) = (small, large) else {
-            eprintln!("Typing boundary: CPU counter unavailable; semantic checks passed, timing assertion skipped");
-            continue;
-        };
-        eprintln!("Typing boundary end={at_end}: small={a:.9}s large={b:.9}s ratio={:.2}", b / a);
-        assert!(b < a * 24.0 + 0.005, "8x permission markers must not take quadratic boundary work: {a:.9}s -> {b:.9}s");
+        let (a, b) = (measure(2_000, at_end), measure(16_000, at_end));
+        let ratio = b as f64 / a.max(1) as f64;
+        eprintln!("Typing boundary end={at_end}: small={a} steps, large={b} steps, ratio={ratio:.2}");
+        assert!(a > 0, "no steps counted, so the walk this test watches no longer counts them (wordcraft_doc::work)");
+        assert!(ratio < 24.0, "8x permission markers must not take quadratic boundary work: {a} -> {b} steps ({ratio:.2}x)");
     }
 }
 

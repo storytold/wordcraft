@@ -894,20 +894,33 @@ fn hhea_line(ascender: i16, descender: i16, line_gap: i16) -> (f64, f64) {
 /// spacing, 11 and 20 pt): Times lines lie exactly as far apart as Times New Roman's (hhea 1825 /
 /// -443, gap 87 per 2048), Courier's as Courier New's (1705 / -615, no gap). On Windows, Word
 /// draws a "Times" document in Times New Roman anyway.
-fn borrowed_line(family: &str, upem: f64) -> Option<(f64, f64)> {
-    let (a, d) = match family.trim().to_ascii_lowercase().as_str() {
-        "times" => hhea_line(1825, -443, 87),
-        "courier" => hhea_line(1705, -615, 0),
+///
+/// Apple's Helvetica (hhea 1577 / -471 per 2048, no gap, one em) borrows no Windows font's line:
+/// Word for Mac makes it 1.2 em, its own ascent and descent with a gap of 0.2 em above the ascent.
+/// Measured in Word for Mac's PDFs of public documents (the neurotic_docx_bench fixtures, #9320):
+/// lines 1.2 em apart at 9, 10, 11 and 12 pt, and a first line's baseline 0.97 em below the top
+/// margin at 9, 12 and 14 pt.
+///
+/// These are rules for Apple's faces, told by `own`, the face's own line: its ascent and descent
+/// must each be Apple's (to 0.005 em). A different face under one of these names (a document can
+/// embed one) keeps its own line, even one that is also one em tall.
+fn borrowed_line(family: &str, own: (f64, f64), upem: f64) -> Option<(f64, f64)> {
+    // Apple's own (ascent, descent) and the line Word gives it, both per 2048 units to the em.
+    let (apple, (a, d)) = match family.trim().to_ascii_lowercase().as_str() {
+        "times" => ((1536.0, 512.0), hhea_line(1825, -443, 87)),
+        "courier" => ((1536.0, 512.0), hhea_line(1705, -615, 0)),
+        "helvetica" => ((1577.0, 471.0), (1577.0 + 0.2 * 2048.0, 471.0)),
         _ => return None,
     };
-    Some((a * upem / 2048.0, d * upem / 2048.0))
+    let near = |own: f64, apple: f64| (own / upem - apple / 2048.0).abs() < 0.005;
+    (near(own.0, apple.0) && near(own.1, apple.1)).then_some((a * upem / 2048.0, d * upem / 2048.0))
 }
 
 /// Line metrics for a face in font units: (ascent, descent), both positive, the way word
 /// processors measure single line spacing: the hhea values with the line gap above the ascent
 /// (Word puts the first baseline that far below the line top), falling back to OS/2
-/// usWinAscent/usWinDescent; Times and Courier borrow their Windows counterparts' (see
-/// [`borrowed_line`]).
+/// usWinAscent/usWinDescent; Apple's Times and Courier borrow their Windows counterparts', and
+/// Apple's Helvetica takes 1.2 em (see [`borrowed_line`]).
 pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
     static CACHE: OnceLock<Mutex<HashMap<u32, (f64, f64)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -915,9 +928,7 @@ pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
         return *v;
     }
     let mut v = (face.ascent.max(1.0), face.descent.abs());
-    if let Some(m) = borrowed_line(&face.family, face.upem) {
-        v = m;
-    } else if let Some(f) = face.skrifa() {
+    if let Some(f) = face.skrifa() {
         // hhea ascender + descender + line gap (Word on macOS), the gap above the ascent; OS/2
         // win metrics only when the hhea values are missing, and never more than twice the em.
         let hhea = f.hhea().ok().map(|h| hhea_line(h.ascender().to_i16(), h.descender().to_i16(), h.line_gap().to_i16()));
@@ -929,6 +940,7 @@ pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
             v = m;
         }
     }
+    v = borrowed_line(&face.family, v, face.upem).unwrap_or(v);
     cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(face.id(), v);
     v
 }
@@ -951,12 +963,39 @@ mod tests {
     #[test]
     fn times_and_courier_take_their_windows_counterparts_line() {
         // Apple's Times has 2048 units to the em, Times New Roman's line is 1.15 em.
-        assert_eq!(borrowed_line("Times", 2048.0), Some((1912.0, 443.0)));
-        assert_eq!(borrowed_line(" times ", 1000.0), Some((1912.0 / 2.048, 443.0 / 2.048)));
-        assert_eq!(borrowed_line("Courier", 2048.0), Some((1705.0, 615.0)));
-        // Only those two: the Windows fonts themselves, and other Mac fonts, keep their own.
-        for family in ["Times New Roman", "Courier New", "Helvetica", "Hoefler Text", "Palatino", ""] {
-            assert_eq!(borrowed_line(family, 2048.0), None, "{family}");
+        let apple = (1536.0, 512.0);
+        assert_eq!(borrowed_line("Times", apple, 2048.0), Some((1912.0, 443.0)));
+        assert_eq!(borrowed_line(" times ", (750.0, 250.0), 1000.0), Some((1912.0 / 2.048, 443.0 / 2.048)));
+        assert_eq!(borrowed_line("Courier", apple, 2048.0), Some((1705.0, 615.0)));
+        // Helvetica's line is taller than its one em, the extra above the ascent.
+        let (a, d) = borrowed_line("Helvetica", (1577.0, 471.0), 2048.0).unwrap();
+        assert!(a + d > 2048.0 && d == 471.0);
+        // Only those: the Windows fonts themselves, and other Mac fonts, keep their own.
+        for family in ["Times New Roman", "Courier New", "Arial", "Helvetica Neue", "Hoefler Text", "Palatino", ""] {
+            for own in [apple, (1577.0, 471.0)] {
+                assert_eq!(borrowed_line(family, own, 2048.0), None, "{family}");
+            }
+        }
+        // Another face under one of the three names, one em tall but split unlike Apple's.
+        assert_eq!(borrowed_line("Helvetica", apple, 2048.0), None);
+        for family in ["Times", "Courier"] {
+            assert_eq!(borrowed_line(family, (1577.0, 471.0), 2048.0), None, "{family}");
+        }
+    }
+
+    #[test]
+    fn another_face_under_an_apple_family_name_keeps_its_own_line() {
+        // A document can embed any face as "Times", "Courier" or "Helvetica".
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        for name in ["Times", "Courier", "Helvetica"] {
+            let db = FontDb::with_font_dirs(Vec::new());
+            db.set_system_fallback(false);
+            db.remove_document_fonts(&[name]);
+            assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), name.to_owned())]), 1);
+            let embedded = resolve_with_db(&db, name, false, false).face;
+            assert_eq!(embedded.family, name);
+            let own = resolve("Source Sans 3", false, false).face;
+            assert_eq!(line_metrics(&embedded), line_metrics(&own), "{name}");
         }
     }
 

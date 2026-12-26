@@ -57,6 +57,9 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
     if s.sel.is_collapsed() {
         let text = p::str(v, "text").unwrap_or(&label).to_string();
         let mut props = s.typing_props();
+        if !text.is_empty() {
+            crate::cmd::mark_inline_insertion(s, &mut props);
+        }
         props.link = Some(url.clone());
         props.style = style;
         let at = s.sel.focus.clone();

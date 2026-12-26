@@ -2,6 +2,68 @@ use super::{
     BTreeMap, BTreeSet, CmdError, CmdResult, Comment, Document, InlineObject, Paragraph, PartKind, Pos, Selection, Session, StoryRef, Value, json,
     now_iso, p, para_block, pos_json, sel_result,
 };
+use std::sync::Arc;
+use wordcraft_doc::props::LineSpacing;
+use wordcraft_doc::{CharProps, ParaProps, Style, StyleKind};
+
+/// The id of the document's comment text style ("annotation text"), adding the style if the
+/// document has none, so comment text doesn't take the body text's look (#11724). `None` when
+/// formatting is limited and that style is locked: a locked style isn't applied.
+fn comment_style(s: &mut Session) -> Option<String> {
+    let styles = &s.doc.styles;
+    let found = styles
+        .styles
+        .iter()
+        .find(|st| st.kind == StyleKind::Paragraph && st.name.eq_ignore_ascii_case("annotation text"))
+        .or_else(|| styles.get("CommentText").filter(|st| st.kind == StyleKind::Paragraph));
+    if let Some(st) = found {
+        let locked = st.locked && s.doc.settings.protect_formatting && crate::cmd::protect::enforced(&s.doc);
+        return (!locked).then(|| st.id.clone());
+    }
+    let id = unused_comment_style_id(&s.doc);
+    let based_on = styles.get("Normal").map(|n| n.id.clone());
+    Arc::make_mut(&mut s.doc.styles).upsert(Style {
+        id: id.clone(),
+        name: "annotation text".into(),
+        based_on,
+        para: ParaProps { space_after: Some(0.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..Default::default() },
+        chr: CharProps { size: Some(10.0), ..Default::default() },
+        priority: Some(99),
+        builtin: true,
+        ..Default::default()
+    });
+    Some(id)
+}
+
+/// `CommentText`, or the first numbered form of it, that no style has and that neither a style's
+/// base nor any text outside the comments names. A file may name a style it doesn't define, and
+/// defining it here would reformat that text, protected or not.
+fn unused_comment_style_id(doc: &Document) -> String {
+    let mut taken: BTreeSet<&str> = doc.styles.styles.iter().flat_map(|st| std::iter::once(st.id.as_str()).chain(st.based_on.as_deref())).collect();
+    let parts = doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(k, _)| StoryRef::Part(*k));
+    for story in std::iter::once(StoryRef::Body).chain(parts) {
+        for path in doc.para_paths(story) {
+            let Some(para) = doc.para(story, &path) else { continue };
+            let named = [&para.props.style, &para.mark.style].into_iter().chain(para.runs.iter().map(|r| &r.props.style));
+            taken.extend(named.filter_map(|style| style.as_deref()));
+        }
+    }
+    let mut id = "CommentText".to_string();
+    let mut n = 0usize;
+    // Ends: `taken` is finite.
+    while taken.contains(id.as_str()) {
+        n += 1;
+        id = format!("CommentText{n}");
+    }
+    id
+}
+
+/// A paragraph of comment text, in `style` if there is one to give it.
+fn comment_para(text: &str, style: Option<&str>) -> Paragraph {
+    let mut para = Paragraph::with_text(text, Default::default());
+    para.props.style = style.map(str::to_string);
+    para
+}
 
 pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::str(v, "text").unwrap_or("").to_string();
@@ -19,7 +81,8 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         (a, b)
     };
-    let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(Paragraph::with_text(&text, Default::default()))])?;
+    let style = comment_style(s);
+    let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(comment_para(&text, style.as_deref()))])?;
     let id = comment_id(s)?;
     let initials = s.user_initials();
     let now = now_iso();
@@ -61,7 +124,8 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("no such comment".into()));
     }
     let text = p::req_str(v, "text")?;
-    let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(Paragraph::with_text(text, Default::default()))])?;
+    let style = comment_style(s);
+    let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(comment_para(text, style.as_deref()))])?;
     let id = comment_id(s)?;
     let initials = s.user_initials();
     let now = now_iso();
@@ -106,7 +170,8 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     if text.matches('\n').nth(MAX_PARAGRAPHS - 1).is_some() {
         return Err(CmdError::Params(format!("a comment can have at most {MAX_PARAGRAPHS} paragraphs")));
     }
-    let blocks = text.split('\n').map(|l| para_block(Paragraph::with_text(l.trim_end_matches('\r'), Default::default()))).collect();
+    let style = comment_style(s);
+    let blocks = text.split('\n').map(|l| para_block(comment_para(l.trim_end_matches('\r'), style.as_deref()))).collect();
     s.doc.set_story(StoryRef::Part(part), blocks)?;
     Ok(json!({"id": id}))
 }

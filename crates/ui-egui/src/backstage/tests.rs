@@ -551,6 +551,38 @@ fn an_unusable_saved_folder_falls_back_to_the_apps_own() {
     let _ = std::fs::remove_dir_all(&own);
 }
 
+/// #4913: the context menu acts on the row it was opened for, even when another
+/// document was previously focused. The full path is plain text, not a document copy.
+#[test]
+fn recent_menu_copies_the_right_clicked_path_on_home_and_open() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::ClipboardHandle;
+
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.start_screen();
+        a.ui.recent = vec!["/tmp/first.docx".into(), "/tmp/Reports/Quarterly plan.docx".into()];
+        let list = a.ui.recent.clone();
+        a.run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        let mut h = crate::test_harness::builder_with(|| crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default())))
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_eframe(move |_| a);
+        h.run_steps(4);
+        recent_row(&h, "first.docx").unwrap().focus();
+        h.run_steps(2);
+        recent_row(&h, "Quarterly plan.docx").unwrap().click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Copy path").click();
+        h.run_steps(4);
+        let clip = ClipboardHandle::of(&h.ctx);
+        assert_eq!(clip.read_text().unwrap().as_deref(), Some(list[1].as_str()), "{page}");
+        assert_eq!(h.state().ui.recent, list);
+        assert!(h.state().ui.backstage && !h.state().has_document(), "{page}: copying does not open a file");
+        assert!(h.state_mut().run("ui.recentCopyPath", json!({"path": "/tmp/unlisted.docx"})).is_err());
+        assert_eq!(clip.read_text().unwrap().as_deref(), Some(list[1].as_str()), "an unlisted path cannot overwrite the clipboard");
+    }
+}
+
 /// A recent row's Remove (the Delete key on the focused row) and Clear Recent Files (the row's
 /// context menu) end in `ui.recentRemove` and `ui.recentClear`: the app's list loses one entry,
 /// then all of them, and the page stays open.

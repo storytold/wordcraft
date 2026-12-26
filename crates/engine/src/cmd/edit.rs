@@ -841,6 +841,7 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
+        s.pending = None;
     }
     Ok(json!({
         "count": s.find.results.len(),
@@ -897,6 +898,7 @@ fn step(s: &mut Session, dir: i64) -> CmdResult {
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
+        s.pending = None;
     }
     Ok(json!({"index": idx, "count": n}))
 }
@@ -1008,6 +1010,8 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     }
     let n: usize = found.iter().map(Vec::len).sum();
     let saved_sel = s.sel.clone();
+    // Formatting that waits at the caret is for typing there: the replacements go in without it.
+    let waiting = (s.pending.take(), s.pending_at.take());
     let orig_story = saved_sel.focus.story;
     let mut orig_story_sel = None;
     // The main text comes last, so under Track Changes keep the selection from the caret's own
@@ -1019,8 +1023,23 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
             orig_story_sel = Some(s.sel.clone());
         }
     }
+    // It waits on unless the caret has gone to a replacement, even one that ends at its old offset.
+    if orig_story_sel.is_none() {
+        (s.pending, s.pending_at) = waiting;
+    }
     if s.doc.settings.track_changes {
         s.sel = orig_story_sel.unwrap_or(saved_sel);
+    } else {
+        // The selection has gone along with its text (`keep_place`), and what belongs to it follows:
+        // whole cells that are selected, and formatting that Backspace carried over to the caret.
+        if let Some(crate::ColumnBlock { sel, cells: Some(cells), .. }) = &mut s.column {
+            *sel = s.sel.clone();
+            // The table may have moved down or up. The path of its first selected cell starts with its own.
+            cells.table.0.iter_mut().zip(&sel.anchor.path.0).for_each(|(i, now)| *i = *now);
+        }
+        if s.pending_at.is_some() {
+            s.pending_at = Some(s.sel.focus.clone());
+        }
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
@@ -1038,6 +1057,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
         }
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
         let props = s.doc.para_at(&a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
+        let len = s.doc.para_at(&b).map_or(0, |p| p.len());
         let mut at = s.doc.delete_range(&a, &b)?;
         for (k, part) in with.split(['\r', '\u{2029}']).enumerate() {
             if k > 0 {
@@ -1047,8 +1067,33 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
+        keep_place(s, &a, &b, len, &at);
     }
     Ok(())
+}
+
+/// Keep the caret and the other end of a selection at their text (#11901), now that the text from `a` to
+/// `b` has given way to new text that ends at `at`. An end that was inside it goes behind the new text.
+/// One that was behind it stays as far from the end of its paragraph, which was `len` long: counted from
+/// `at`, it would miss the marks of a content control that can remain there.
+fn keep_place(s: &mut Session, a: &Pos, b: &Pos, len: usize, at: &Pos) {
+    let new_len = s.doc.para_at(at).map_or(0, |p| p.len());
+    let container = b.path.parent();
+    for end in [&mut s.sel.anchor, &mut s.sel.focus] {
+        if end.story != a.story || *end <= *a {
+            continue;
+        }
+        if *end < *b {
+            *end = at.clone();
+        } else if end.path == b.path {
+            *end = Pos { off: (end.off + new_len).saturating_sub(len), ..at.clone() };
+        } else if end.path.0.starts_with(container)
+            && let Some(block) = end.path.0.get_mut(container.len())
+        {
+            // In a later block: the new text can have more or fewer paragraphs than the old.
+            *block = (*block as usize + at.path.last()).saturating_sub(b.path.last()) as u32;
+        }
+    }
 }
 
 fn goto(s: &mut Session, v: &Value) -> CmdResult {

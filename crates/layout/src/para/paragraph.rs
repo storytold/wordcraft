@@ -649,7 +649,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         x += c.adv;
     }
     let font_notice = b.merge_font_notices(cl.clusters.iter().map(|cluster| cluster.font_notice));
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, font_notice })
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, text_x: 0.0, font_notice })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
