@@ -3556,6 +3556,22 @@ fn finish_and_print_documents_ask_which_records() {
     }
 }
 
+/// A label product alone doesn't pick the records: the record prompt opens and keeps it.
+#[test]
+fn a_label_product_alone_still_asks_which_records() {
+    for (id, dialog) in [("mailings.finish", "mergeRecords"), ("mailings.printDocuments", "printRecords")] {
+        let mut a = app();
+        a.run("mailings.start", json!({"kind": "labels"})).unwrap();
+        let rows: Vec<_> = (0..15).map(|i| json!({"FirstName": format!("Recipient{i}"), "Address": "Oak Street"})).collect();
+        a.run("mailings.recipients", json!({"rows": rows})).unwrap();
+        assert_eq!(a.run(id, json!({"product": "a4-2x7"})).unwrap(), json!({"pending": dialog}));
+        assert_eq!(prompt(&a), Some(dialog), "{id}");
+        assert_eq!(open_dialog(&a).map(|d| d.1).unwrap_or_default()["product"], "a4-2x7", "{id}");
+        close_dialogs(&mut a, &crate::test_harness::context());
+    }
+}
+
+/// The product selects the sheets; with the records given too, nothing is asked.
 #[test]
 fn a_label_product_alone_selects_the_sheets_without_a_record_prompt() {
     for id in ["mailings.finish", "mailings.printDocuments"] {
@@ -3563,7 +3579,7 @@ fn a_label_product_alone_selects_the_sheets_without_a_record_prompt() {
         a.run("mailings.start", json!({"kind": "labels"})).unwrap();
         let rows: Vec<_> = (0..15).map(|i| json!({"FirstName": format!("Recipient{i}"), "Address": "Oak Street"})).collect();
         a.run("mailings.recipients", json!({"rows": rows})).unwrap();
-        a.run(id, json!({"product": "a4-2x7"})).unwrap();
+        a.run(id, json!({"product": "a4-2x7", "records": "all"})).unwrap();
         assert!(a.session.print_layout(false).pages.len() > 1, "{id}");
         assert!(body_text(&a).contains("Recipient14"));
     }
