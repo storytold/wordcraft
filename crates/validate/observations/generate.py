@@ -503,6 +503,16 @@ R18_RESTORED_UNKNOWN_CONTROL = R18_MISSING_UNKNOWN_FIXTURE.replace(
 )
 
 
+def replace_once_eol(text, pattern, replacement):
+    """Replace the first occurrence of pattern, matching either LF or CRLF endings."""
+    if pattern in text:
+        return text.replace(pattern, replacement, 1)
+    crlf_pattern = pattern.replace('\n', '\r\n')
+    if crlf_pattern in text:
+        return text.replace(crlf_pattern, replacement.replace('\n', '\r\n'), 1)
+    return text
+
+
 def mutation_cases():
     # Closed, named, in-memory audit fixtures asserting only an exact diagnostic
     # (never an arbitrary function edit, caller-supplied replacement text, or
@@ -606,15 +616,15 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'R18 raw slice alias': ('package.rs', lambda s: s+'\ntype HiddenEntries = [Entry]; fn unregistered_absence(entries: &HiddenEntries, name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical_indexed(pkg, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical_indexed(pkg, name), true)', 1)),
-      'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
+      'R18 Unknown-or-Absent': ('lib.rs', lambda s: replace_once_eol(s, 'Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,')),
       # In-memory appended probe for the missing-Unknown match rule on a
       # Resolution<String> parameter; does not edit or claim to test the
       # production match site in check_rels.
       'R18 missing Unknown': ('lib.rs', lambda s: s + R18_MISSING_UNKNOWN_FIXTURE),
       'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
       'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
-      'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
-      'R18 discovery complete negation': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', 'pkg.entries_truncated\n        && !pkg.identity_incomplete', 1)),
+      'R18 discovery complete deletion': ('lib.rs', lambda s: replace_once_eol(s, '!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete')),
+      'R18 discovery complete negation': ('lib.rs', lambda s: replace_once_eol(s, '!pkg.entries_truncated\n        && !pkg.identity_incomplete', 'pkg.entries_truncated\n        && !pkg.identity_incomplete')),
       'R18 reader assembly limit inversion': ('package.rs', lambda s: s.replace('zip.len() > limits.entries', 'zip.len() < limits.entries', 1)),
       'R18 canonical external call': ('package.rs', lambda s: s+'\nfn invented(entries: &[Entry], name: &str) -> bool { canonical(entries, name).is_none() }'),
     })
@@ -631,14 +641,14 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
     mutations['R18 local prefix with exact original contract'] = ('lib.rs', lambda s: s.replace('self.parts.values().flat_map(|p| p.special_notes.prefix().iter().cloned()).collect()', 'self.parts.values().flat_map(|p| { let retained = p.special_notes.prefix(); retained.iter().filter(|candidate| !retained.contains(candidate)).cloned() }).collect()', 1))
     mutations['R18 retained map get absence'] = ('lib.rs', lambda s: s+'\nimpl Observed<HashMap<String, String>> { fn unregistered_absence(&self, key: &String) -> bool { Self::prefix(self).get(key).is_none() } }')
     for spelling in ['serde::Serialize', 'serde::Deserialize', 'Debug']:
-        mutations['R18 unauthorized ContentTypes reader '+spelling] = ('package.rs', lambda s, d=spelling: s.replace('#[derive(Default)]\npub(crate) struct ContentTypes', '#[derive(Default, '+d+')]\npub(crate) struct ContentTypes', 1))
-    mutations['R18 renamed reader derive'] = ('package.rs', lambda s: s.replace('#[derive(Default)]\npub(crate) struct ContentTypes', '#[derive(Default, RegistrySerialize)]\npub(crate) struct ContentTypes', 1)+'\nuse serde::Serialize as RegistrySerialize;\n')
+        mutations['R18 unauthorized ContentTypes reader '+spelling] = ('package.rs', lambda s, d=spelling: replace_once_eol(s, '#[derive(Default)]\npub(crate) struct ContentTypes', '#[derive(Default, '+d+')]\npub(crate) struct ContentTypes'))
+    mutations['R18 renamed reader derive'] = ('package.rs', lambda s: replace_once_eol(s, '#[derive(Default)]\npub(crate) struct ContentTypes', '#[derive(Default, RegistrySerialize)]\npub(crate) struct ContentTypes')+'\nuse serde::Serialize as RegistrySerialize;\n')
     mutations['R18 unauthorized reader on DTO'] = ('lib.rs', lambda s: s.replace('pub struct Finding {', '#[derive(serde::Deserialize)] pub struct Finding {', 1))
     mutations['R18 registry fields added to allowed DTO'] = ('lib.rs', lambda s: s.replace('pub struct Finding {', 'pub struct Finding { hidden_registry: package::ContentTypes,', 1))
     def nested_reader(source):
         definition = re.search(r'(pub\(crate\) struct Limits \{.*?\n\})', source, re.S)
         if not definition: raise ValueError('nested reader fixture did not find Limits')
-        source = source.replace('#[derive(Debug, Clone, Copy)]\npub(crate) struct Limits', '#[derive(Clone, Copy)]\npub(crate) struct Limits', 1)
+        source = replace_once_eol(source, '#[derive(Debug, Clone, Copy)]\npub(crate) struct Limits', '#[derive(Clone, Copy)]\npub(crate) struct Limits')
         return source+'\nfn unregistered_nested_reader() { #[derive(Debug)] '+definition[1]+' }'
     mutations['R18 reader allowance cannot transfer into a function scope'] = ('lib.rs', nested_reader)
     mutations['R18 same-named DTO in another module'] = ('package.rs', lambda s: s+'\n#[derive(Debug)] struct Finding { rule: String }')
@@ -648,7 +658,7 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
     mutations['R18 qualified consuming macro arguments'] = ('lib.rs', lambda s: s+'\nfn unregistered_read(pkg: &Package) -> String { std::format!("{}", pkg.entries.len()) }')
     mutations['R18 standard namespace import shadow'] = ('lib.rs', lambda s: s+'\nuse external as std;')
     mutations['R18 derive outside type context'] = ('lib.rs', lambda s: s+'\n#[derive(Debug)] fn unregistered() {}')
-    mutations['R18 serde field attribute outside policy'] = ('lib.rs', lambda s: s.replace('pub struct Finding {\n', 'pub struct Finding {\n    #[serde(skip)]\n', 1))
+    mutations['R18 serde field attribute outside policy'] = ('lib.rs', lambda s: replace_once_eol(s, 'pub struct Finding {\n', 'pub struct Finding {\n    #[serde(skip)]\n'))
     mutations['R18 inline outside closed options'] = ('lib.rs', lambda s: s+'\n#[inline(sometimes)] fn unregistered() {}')
     getter_contract = 'observation_contract! { rules: "-"; collections: "access.prefix*1"; scope: "prefix presence control"; loss: "incomplete observed map"; fallback: "only presence is established"; package_loss: "independent"; }'
     mutations['R18 contracted retained get equality absence'] = ('lib.rs', lambda s: s+'\nimpl Observed<HashMap<String, String>> { fn unregistered_absence(&self, key: &String) -> bool { '+getter_contract+' Self::prefix(self).get(key) == None } }')
@@ -1069,7 +1079,7 @@ def verify_r18_append_preflight(sources, rows):
     reject_mutation(sources, 'R18 missing Unknown', checked_mutations()['R18 missing Unknown'])
     restored = dict(sources)
     restored['lib.rs'] = sources['lib.rs'] + R18_RESTORED_UNKNOWN_CONTROL
-    assert declarations(restored) == rows, 'R18 restored-arm control did not preserve baseline declaration rows'
+    if declarations(restored) != rows: raise AssertionError('R18 restored-arm control did not preserve baseline declaration rows')
 
 
 def reject_mutation(sources, label, case):
@@ -1823,10 +1833,6 @@ def main():
         return
     print(f'observation gate: cores={os.cpu_count() or 1} jobs={args.jobs}', file=sys.stderr)
     rows=declarations(sources)
-    if args.check or args.self_test:
-        # --check must actually run the R18 append rejection and restored-arm
-        # control against the clean baseline; a bare string append is vacuous.
-        verify_r18_append_preflight(sources, rows)
     values=outputs(rows)
     files=[root/'observation-contracts.md',root/'src/contracts_generated.rs']
     # Verify currency before spending time on mutations, even on the default test path.
@@ -1834,6 +1840,10 @@ def main():
         if args.check or args.self_test:
             verify_output(path.name, path.read_text() if path.exists() else '', value)
         else: path.write_text(value)
+    if args.check or args.self_test:
+        # --check must actually run the R18 append rejection and restored-arm
+        # control against the clean baseline; a bare string append is vacuous.
+        verify_r18_append_preflight(sources, rows)
     if args.self_test: self_test(sources, rows, args.jobs, args.timings)
     print(f'{len(rows)} declared bounded consumers; register and access audit passed')
     if args.timings:
