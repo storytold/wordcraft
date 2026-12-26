@@ -1996,3 +1996,69 @@ fn clicking_and_dragging_inside_a_canvas_works_on_its_members() {
     let is_box = matches!(story, StoryRef::Part(id) if h.state().session.doc.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox));
     assert!(is_box, "the caret is in the text box's text: {story:?}");
 }
+
+#[test]
+fn canvas_members_snap_to_the_frame_and_neighbours_unless_suspended() {
+    use egui::{Event, Modifiers, PointerButton};
+    for (enabled, alt) in [(true, false), (true, true), (false, false)] {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        app.run("view.commentsPane", json!({"value": false})).unwrap();
+        app.run("ui.alignmentGuides", json!({"value": enabled})).unwrap();
+        app.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+        for (index, x, y) in [(0, 40, 30), (1, 295, 90)] {
+            app.run("insert.shape", json!({"kind":"rectangle","width":100,"height":40})).unwrap();
+            app.run("canvas.member", json!({"index":index, "x":x, "y":y})).unwrap();
+        }
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        let before = h.state().session.doc.clone();
+        let frame = h.state_mut().session.layout().object(&Pos::body(0, 0), 0).unwrap().rect;
+        let from = crate::canvas::page_to_screen(h.state_mut(), 0, frame.x + 90.0, frame.y + 50.0).unwrap();
+        // Just past the canvas centre horizontally and the other shape's top edge vertically.
+        let to = crate::canvas::page_to_screen(h.state_mut(), 0, frame.x + frame.w / 2.0 + 1.5, frame.y + 111.5).unwrap();
+        let modifiers = Modifiers { alt, ..Default::default() };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerMoved(from));
+        h.event(button(from, true));
+        h.step();
+        for point in [from + (to - from) / 2.0, to] {
+            h.event(Event::PointerMoved(point));
+            h.step();
+        }
+        h.event(button(to, false));
+        h.run_steps(3);
+        let members = h.state_mut().run("canvas.member", json!({})).unwrap();
+        let a = &members["members"][0];
+        let b = &members["members"][1];
+        let dx = a["x"].as_f64().unwrap() + a["width"].as_f64().unwrap() / 2.0 - f64::from(frame.w) / 2.0;
+        let dy = a["y"].as_f64().unwrap() - b["y"].as_f64().unwrap();
+        let expected = if enabled && !alt { 0.0 } else { 1.5 };
+        assert!((dx - expected).abs() < 0.01 && (dy - expected).abs() < 0.01, "guides {enabled}, Alt {alt}: {members}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().session.doc, before);
+    }
+}
+
+#[test]
+fn canvas_guides_ignore_the_moving_member_and_clipped_edges() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+    app.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+    for (index, x, y) in [(0, 40, 30), (1, -20, 90), (2, 500, 170)] {
+        app.run("insert.shape", json!({"kind":"rectangle","width":100,"height":40})).unwrap();
+        app.run("canvas.member", json!({"index":index, "x":x, "y":y})).unwrap();
+    }
+    let canvas = app.session.layout().object(&Pos::body(0, 0), 0).unwrap();
+    let r = canvas.rect;
+    let targets = member_targets(&app, &canvas, 0);
+    assert!(has_target(&targets, Axis::Y, SnapKind::LayerEdge, r.x + 80.0), "the visible right edge");
+    assert!(!has_target(&targets, Axis::Y, SnapKind::LayerEdge, r.x - 20.0), "the clipped left edge");
+    assert!(!has_target(&targets, Axis::Y, SnapKind::LayerEdge, r.x + 40.0), "no self snap");
+    assert!(!has_target(&targets, Axis::X, SnapKind::LayerEdge, r.y + 170.0), "fully outside");
+}

@@ -23,7 +23,8 @@
 //! Inside a Drawing Canvas, a press on a member picks that member (`select.member`, #2637): it
 //! gets the frame and handles, inside the canvas's frame, and is dragged, resized and turned on
 //! its own; a press in a text box member's text puts the caret there. The canvas itself is
-//! picked where no member is.
+//! picked where no member is. A dragged member uses the canvas frame and the other visible
+//! members for its alignment guides.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -659,7 +660,7 @@ impl ObjectGesture {
         if !object.floating() {
             // An inline one lands in the text: the insertion cursor follows the pointer.
             self.drop_at = drop_point(app, layout, body, p.pos, self, &object);
-        } else if object.member.is_none() {
+        } else if object.member.is_none() || self.to_page == object.page {
             self.snap_move(body, cx, &object, lock);
         }
         if self.preview.is_none() {
@@ -815,15 +816,60 @@ fn drop_point(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2, g: &
 /// centre, its margins and the other floating objects on it, for every page, each catching only
 /// along its own page. Alt suspends it; File › Options › Advanced turns it off.
 pub(crate) fn snap(app: &WordApp, layout: &DocLayout) -> Option<PageSnap> {
-    let me = selected(app).and_then(|(pos, _)| layout.object(&pos, app.session.page_hint));
-    let pages: Vec<Vec<SnapTarget>> = layout.pages.iter().map(|pg| snap_targets(pg, me.as_ref())).collect();
     let mut options = SnapOptions::default();
     options.on = app.ui.alignment_guides;
     options.suspend = SnapSuspend::Alt;
     options.grid = false;
     options.layers = false;
+    // A member is positioned in its canvas even when the canvas itself is inline. Only
+    // replace the page guides during its drag, not while its selection is idle.
+    if let Some(moving) = app.canvas.object_gesture().and_then(|g| g.object.as_ref())
+        && let Some(index) = moving.member
+    {
+        let canvas = layout.object(&moving.pos(), moving.page)?;
+        let targets = member_targets(app, &canvas, index);
+        return Some(PageSnap::new(options).page(canvas.page, targets));
+    }
+    let me = selected(app).and_then(|(pos, _)| layout.object(&pos, app.session.page_hint));
+    let pages: Vec<Vec<SnapTarget>> = layout.pages.iter().map(|pg| snap_targets(pg, me.as_ref())).collect();
     // Each page's targets in its own page points, which the page view maps to document space.
     Some(pages.into_iter().enumerate().fold(PageSnap::new(options), |snap, (page, targets)| snap.page(page, targets)))
+}
+
+/// Guides in page points, clipped to the canvas. Use the same scaled member frames as
+/// hit testing, then take the turned bounds just as for a floating object.
+fn member_targets(app: &WordApp, canvas: &ObjectHit, moving: usize) -> Vec<SnapTarget> {
+    let Some(o) = pickable_canvas(app, canvas) else { return Vec::new() };
+    let r = canvas.rect;
+    let (left, top, right, bottom) = (r.x, r.y, r.right(), r.bottom());
+    if ![left, top, right, bottom].iter().all(|v| v.is_finite()) || right <= left || bottom <= top {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    let mut add = |b: wordcraft_geom::Rect, edge, centre| {
+        for (axis, start, end, lo, hi, span) in
+            [(Axis::Y, b.x, b.right(), left, right, (top, bottom)), (Axis::X, b.y, b.bottom(), top, bottom, (left, right))]
+        {
+            for (at, kind) in [(start, edge), (start.midpoint(end), centre), (end, edge)] {
+                if (lo..=hi).contains(&at) {
+                    let mut target = SnapTarget::new(axis, f64::from(at), kind);
+                    target.span = Some((f64::from(span.0), f64::from(span.1)));
+                    targets.push(target);
+                }
+            }
+        }
+    };
+    add(r, SnapKind::Bounds, SnapKind::Center);
+    for (index, frame) in o.member_rects(r.x, r.y, r.w, r.h) {
+        if index != moving
+            && let Some(hit) = member_with_frame(app, canvas, o, index, frame)
+            && let Some(bounds) = finite_spin_bounds(hit.rect, hit.spin)
+            && bounds.intersects(&r)
+        {
+            add(bounds, SnapKind::LayerEdge, SnapKind::LayerCenter);
+        }
+    }
+    targets
 }
 
 /// Axis-aligned bounds of `rect` turned by `spin`, or `None` when any input or bound is non-finite.
