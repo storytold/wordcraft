@@ -2448,6 +2448,29 @@ fn bullet_tiles_name_the_character_in_the_tip() {
     assert!(tip.contains("U+27A2") && tip.contains("Dingbats"), "{tip}");
 }
 
+/// #11245: a full first row of the Bullet Library goes on in a second one, and the menu is as high as its rows: the
+/// room below its last row is the same with and without a defined bullet.
+#[test]
+fn the_bullets_menu_fits_a_library_of_two_rows() {
+    use egui::accesskit::Role;
+    let below_last_row = |defined: bool| {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        if defined {
+            crate::bullet_library::add(&mut app.ui.bullet_library, &crate::dialogs_bullet::DefineBulletForm::plain("†"));
+        }
+        let mut h = tab_harness(app, "Home");
+        h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets menu arrow").click();
+        crate::test_harness::frames(&mut h, 30);
+        let last = h.get_by_role_and_label(Role::ListItem, "–").rect();
+        let menu = h.get_by_role_and_label(Role::Menu, "Bullets").rect();
+        assert!(menu.contains_rect(last) && last.bottom() <= h.get_by_label("None").rect().top(), "{last} is not between {menu} and None");
+        (last.top() > h.get_by_role_and_label(Role::ListItem, "•").rect().top(), menu.bottom() - h.get_by_label("Define New Bullet…").rect().bottom())
+    };
+    let (one_row, two_rows) = (below_last_row(false), below_last_row(true));
+    assert!(!one_row.0 && two_rows.0, "the eighth bullet starts a second row");
+    assert!((one_row.1 - two_rows.1).abs() < 1.0, "room below the last row: {} and {}", one_row.1, two_rows.1);
+}
+
 /// Characters outside the common list still say what they are: code point and block.
 #[test]
 fn symbol_tip_names_known_characters_and_falls_back_to_the_code_point() {

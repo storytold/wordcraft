@@ -333,6 +333,7 @@ fn add_entries(a: &mut WordApp, tag: &str, command: &str) {
     crate::dialogs_insert::remember_symbol(a, tag, "");
     crate::colors::push_recent(&mut a.ui.recent_colors, &colour);
     a.ui.caption_labels.push(format!("Label {tag}"));
+    crate::bullet_library::add(&mut a.ui.bullet_library, &crate::dialogs_bullet::DefineBulletForm::plain(tag));
     let ac = &mut a.session.prefs.autocorrect;
     ac.entries.push((format!("{tag}{tag}"), tag.to_string()));
     for list in [&mut ac.removed, &mut ac.exceptions, &mut ac.exceptions_removed, &mut ac.initial_caps_exceptions] {
@@ -353,6 +354,7 @@ fn entry_lists(p: &Prefs) -> Vec<(&'static str, Vec<String>)> {
         ("fontPicker.recent", p.font_picker.recent.clone()),
         ("fontPicker.favorites", p.font_picker.favorites.clone()),
         ("captionLabels", p.caption_labels.clone()),
+        ("bulletLibrary", crate::bullet_library::shown(&p.bullet_library).into_iter().map(|d| d.ch).collect()),
         ("autocorrect.entries", ac.entries.iter().map(|(from, _)| from.clone()).collect()),
         ("autocorrect.removed", ac.removed.clone()),
         ("autocorrect.exceptions", ac.exceptions.clone()),
@@ -391,4 +393,59 @@ fn lists_keep_the_entries_another_process_added() {
         assert!(a.iter().all(|e| shows.contains(e)), "{list}: the later process shows the earlier one's entries: {shows:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #11245: two processes share a full Bullet Library. One defines a new bullet, which drops the last one;
+/// the other then defines that last one again. Its save keeps both, and drops the oldest of the rest.
+#[test]
+fn a_bullet_defined_again_survives_another_process_dropping_it() {
+    let dir = store_dir("bullets-full");
+    let ctx = crate::test_harness::context();
+    let plain = |i: u32| crate::dialogs_bullet::DefineBulletForm::plain(&char::from_u32(0x4E00 + i).unwrap().to_string());
+    let chars = |ids: &[u32]| ids.iter().map(|&i| plain(i).ch).collect::<Vec<_>>();
+    let library = |p: &Prefs| crate::bullet_library::shown(&p.bullet_library).into_iter().map(|d| d.ch).collect::<Vec<_>>();
+    let full = crate::bullet_library::MAX_ENTRIES as u32;
+    let mut seed = app().with_settings(open(&dir));
+    for i in (0..full).rev() {
+        crate::bullet_library::add(&mut seed.ui.bullet_library, &plain(i));
+    }
+    assert!(matches!(seed.flush_prefs(), Some(Ok(()))));
+    let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    crate::bullet_library::add(&mut first.ui.bullet_library, &plain(full));
+    first.save_prefs_step(&ctx);
+    crate::bullet_library::add(&mut second.ui.bullet_library, &plain(full - 1));
+    second.save_prefs_step(&ctx);
+    second.save_prefs_step(&ctx);
+    let kept: Vec<u32> = [full - 1, full].into_iter().chain(0..full - 2).collect();
+    assert_eq!(library(open(&dir).lock().get()), chars(&kept), "in the file");
+    assert_eq!(library(&second.prefs()), chars(&kept), "shown by the later process");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #11245: the Bullet Library is kept across restarts. Saved entries that are no bullet are dropped
+/// with their repeats, and the rest of the settings load.
+#[test]
+fn the_bullet_library_survives_a_restart_and_drops_junk_entries() {
+    let dir = store_dir("bullets");
+    let mut a = app().with_settings(open(&dir));
+    let look = crate::dialogs_bullet::DefineBulletForm {
+        bold: true,
+        color: "FF0000".into(),
+        size: "14".into(),
+        ..crate::dialogs_bullet::DefineBulletForm::plain("†")
+    };
+    crate::bullet_library::add(&mut a.ui.bullet_library, &look);
+    assert!(matches!(a.flush_prefs(), Some(Ok(()))));
+    assert_eq!(app().with_settings(open(&dir)).ui.bullet_library, a.ui.bullet_library);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let saved = json!({"recentColors": ["112233"], "bulletLibrary": [{"ch": "†"}, {"ch": "†"}, {"ch": "ab"}, {"ch": "\n"}, 7, null, {"ch": "★"}]});
+    let (prefs, _) = legacy_ui_json(saved.to_string().as_bytes()).unwrap();
+    let kept: Vec<String> = prefs.bullet_library.into_iter().flatten().map(|d| d.ch).collect();
+    assert_eq!(kept, ["†", "★"]);
+    assert_eq!(prefs.recent_colors, ["112233"]);
+    for junk in [json!("oops"), json!([{"ch": "ab"}])] {
+        let (prefs, _) = legacy_ui_json(json!({"bulletLibrary": junk}).to_string().as_bytes()).unwrap();
+        assert_eq!(prefs.bullet_library, None, "no bullet in it: the built-in library");
+    }
 }

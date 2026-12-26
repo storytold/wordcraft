@@ -180,6 +180,7 @@ impl WordApp {
         self.ui.font_picker.recent = recent_fonts_from(merged.font_picker.recent.iter().map(String::as_str));
         self.ui.font_picker.favorites = merged.font_picker.favorites;
         self.ui.caption_labels = merged.caption_labels;
+        self.ui.bullet_library = merged.bullet_library;
         let (ours, theirs) = (&mut self.session.prefs.autocorrect, merged.editing.autocorrect);
         ours.entries = theirs.entries;
         ours.removed = theirs.removed;
