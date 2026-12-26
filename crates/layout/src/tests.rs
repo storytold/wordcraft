@@ -25,6 +25,7 @@ mod keep_next_section;
 mod ligature;
 mod line_end_kern;
 pub(crate) mod linear;
+mod mark_after_table;
 mod missing_glyphs;
 mod nbsp;
 mod nested_cant_split;
@@ -725,7 +726,8 @@ fn an_empty_list_mark_under_plain_text_is_the_item_above_the_next_one() {
 /// An empty mark closing a continuous section right under a table is still the paragraph above
 /// the next one (#11436): a same-style contextual paragraph drops its space before there, one under
 /// a mark of another style keeps it, and an empty list-item mark ends the next item's automatic
-/// space before, as they do under a mark with text above it.
+/// space before, as they do under a mark with text above it. Before Word 2013's layout, where the
+/// mark takes no line.
 #[test]
 fn an_empty_closing_mark_under_a_table_is_the_paragraph_above() {
     use wordcraft_doc::section::{SectionProps, SectionStart};
@@ -746,6 +748,7 @@ fn an_empty_closing_mark_under_a_table_is_the_paragraph_above() {
             p.props = props;
             p
         };
+        d.settings.compat_mode = Some(14);
         let mut table = Table::new(1, 1, 468.0);
         table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(para("Cell", ParaProps::default()))];
         let mut body = vec![Arc::new(Block::Table(table))];

@@ -312,6 +312,20 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         pb.bottom = f32::MAX / 4.0;
         place_para_in_flow(ctx, pb, p, block, body_top);
         pb.bottom = bottom;
+        // From Word 2013's layout the mark right after a table takes its line all the same, unless
+        // a floating table leaves it no room and moves it down.
+        if closes_section
+            && ctx.doc.settings.effective_compat_mode() >= 15
+            && block.checked_sub(1).and_then(|i| ctx.doc.body.get(i)).is_some_and(|b| matches!(**b, Block::Table(_)))
+            && pb.page().is_some_and(|page| {
+                page.items.iter().skip(drawn).any(|i| {
+                    matches!(i, Placed::Lines { story: StoryRef::Body, path, para, l0: 0, .. }
+                        if path.0 == [block as u32] && para.lines.first().is_some_and(|l| l.top < 0.01))
+                })
+            })
+        {
+            return;
+        }
         if (pb.pages.len(), pb.col) == at {
             // It is still the paragraph above for the next one's spacing: a mark of another style
             // keeps a same-style paragraph's space before after it (Word). What the mark left of the
