@@ -12,10 +12,10 @@
     "pkg . identity_incomplete || pkg . entries_truncated"
   ],
   "lib.rs::discovery_unavailable": [
-    "pkg . entries_truncated || pkg . identity_incomplete || pkg . directory_truncated"
+    "pkg . entries_truncated || pkg . identity_incomplete"
   ],
   "lib.rs::ownership_discovery_complete": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated && ! pkg . content_types . incomplete && ! (match package :: content_unavailable (pkg , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! pkg . rels . iter () . any (| rp | rp . incomplete)"
+    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . content_types . incomplete && ! (match package :: content_unavailable (pkg , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! pkg . rels . iter () . any (| rp | rp . incomplete)"
   ],
   "package.rs::load": [
     "producer entries_truncated = zip . len () > limits . entries",
@@ -23,15 +23,25 @@
     "producer mut unknown_unreadable = false",
     "unknown_unreadable = true",
     "unknown_unreadable |= directory_disagreement",
+    "! unknown_unreadable && reconciled_slash_only",
     "unknown_unreadable |= unexplained",
     "unknown_unreadable",
     "! content_types_present && ! entries_truncated",
     "! content_types_present && entries_truncated",
     "! entries_truncated && ! unknown_unreadable",
-    "! entries_truncated && ! unknown_unreadable && ! directory_truncated && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
+    "! entries_truncated && ! unknown_unreadable && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
+    "! entries_truncated && ! unknown_unreadable",
+    "! unknown_unreadable && ! main_ambiguous && ! root_has_unexamined_duplicate && ! root_in_entry_suffix && package_rels . is_some_and (| rp | ! rp . incomplete)",
     "! entries_truncated && ! unknown_unreadable && ! directory_truncated",
     "entries_truncated",
     "unknown_unreadable"
+  ],
+  "package.rs::identity_incomplete_for": [
+    "self . identity_incomplete && (! self . identity_reconciled_slash_only || self . entries_truncated || self . directory_truncated || self . collapsed_names . iter () . any (| n | n . eq_ignore_ascii_case (key)))"
+  ],
+  "package.rs::settings_discovery_incomplete": [
+    "pkg . entries_truncated",
+    "pkg . identity_incomplete"
   ],
   "package.rs::canonical_entry": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
@@ -43,7 +53,10 @@
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
   ],
   "package.rs::entry_point_profile": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated && (match content_unavailable (pkg , \"_rels/.rels\") { Resolution :: One (unavailable) => ! unavailable , Resolution :: Absent => true , Resolution :: Unknown (_) => false , Resolution :: Ambiguous (_) => false , }) && ! pkg . rels . iter () . any (| rp | rp . name . eq_ignore_ascii_case (\"_rels/.rels\") && rp . incomplete)",
-    "pkg . directory_truncated && ! pkg . entries_truncated"
+    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . has_unexamined_duplicate (\"_rels/.rels\") && (match content_unavailable (pkg , \"_rels/.rels\") { Resolution :: One (unavailable) => ! unavailable , Resolution :: Absent => true , Resolution :: Unknown (_) => false , Resolution :: Ambiguous (_) => false , }) && ! pkg . rels . iter () . any (| rp | rp . name . eq_ignore_ascii_case (\"_rels/.rels\") && rp . incomplete)",
+    "pkg . has_unexamined_duplicate (\"_rels/.rels\") && ! pkg . entries_truncated"
+  ],
+  "lib.rs::check_part_refs": [
+    "! values . is_empty () && (pkg . identity_incomplete || pkg . indexed_parts (part) . iter () . any (| v | v . entry_index . is_none ()) || pkg . indexed_parts (& rels_name) . iter () . any (| v | v . entry_index . is_none ()) || pkg . has_unexamined_duplicate (part) || pkg . has_unexamined_duplicate (& rels_name))"
   ]
 }

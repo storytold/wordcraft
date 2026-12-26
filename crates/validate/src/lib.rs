@@ -271,9 +271,10 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
-    } else if profile_uncertain {
+    } else {
         // The streaming scan in `check_xml` still ran and can report these rules, so they are
-        // registered even though `check_story` was skipped.
+        // registered whenever `check_story` is skipped (whether for ambiguous roots or an
+        // uncertain profile).
         for rule in [
             "BOOKMARK-UNPAIRED",
             "COMMENT-RANGE-UNPAIRED",
@@ -295,7 +296,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete or the reachability frontier was truncated every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
         fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations on established parts retain Error severity with ByConstruction evidence pending complete attestations; on unestablished parts they route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
@@ -418,19 +419,23 @@ fn rels_part_established(pkg: &Package, incomplete: bool, rels_name: &str) -> bo
 /// part is established iff its owning non-directory entry exists and is in `pkg.reachable`
 /// or is the resolved main document part; any
 /// other part is established iff it is in `pkg.reachable` or is the resolved main document part.
-/// While relationship or entry discovery is incomplete every part is established, so the cell's
-/// grade is kept rather than downgraded on a part that may be reached through an unread declaration.
+/// While relationship or entry discovery is incomplete — or the rooted reachability walk met a
+/// hidden or reader-collapsed relationships body on its frontier (`pkg.reachability_truncated`) —
+/// every part is established, so the cell's grade is kept rather than downgraded on a part that
+/// may be reached through an unread or competing declaration. Frontier loss is applied only here
+/// so it cannot qualify orphan sidecars for image selection (`MEDIA-MAGIC`) or `aFChunk` role
+/// classification.
 fn doctype_part_established(pkg: &Package, incomplete: bool, entry_name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "-";
         scope: "positive establishment of an XML or relationships part for measured-adverse XML-DOCTYPE grading";
-        loss: "archive entry cap or incomplete relationship discovery";
-        fallback: "positive establishment, or establishment kept while discovery is incomplete; unestablished parts return false only after complete discovery and route through XML_DOCTYPE_UNMEASURED";
+        loss: "archive entry cap, incomplete relationship discovery, or open reachability frontier";
+        fallback: "positive establishment, or establishment kept while discovery is incomplete or the reachability frontier was truncated; unestablished parts return false only after complete discovery and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
     }
 
-    if entry_name.eq_ignore_ascii_case("_rels/.rels") || incomplete {
+    if entry_name.eq_ignore_ascii_case("_rels/.rels") || incomplete || pkg.reachability_truncated {
         return true;
     }
     if rels_owner_name(entry_name).is_some_and(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(&owner))) {
@@ -475,7 +480,7 @@ fn classify_doctype_entry(
     observation_contract! {
         rules: "-";
         collections: "field.content_types*2,type.HashMap*1,type.HashSet*2";
-        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets, or uniquely resolved relationships owners";
+        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, reached established customXml targets, or uniquely resolved relationships owners";
         loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
         fallback: "unclassified parts, Other declaration forms, and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
@@ -515,7 +520,7 @@ fn classify_doctype_entry(
         return Some(DoctypeRole::PackageRels);
     }
     let is_main_document = |name: &str, content_type| {
-        content_type == Some(package::MAIN_CONTENT_TYPE) && matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
+        content_type == Some(package::MAIN_CONTENT_TYPE) && pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name))
     };
 
     if let Some(owner) = rels_owner.as_deref() {
@@ -529,7 +534,7 @@ fn classify_doctype_entry(
         if content_type == Some(package::CHART_CONTENT_TYPE) {
             return Some(DoctypeRole::ChartRels);
         }
-        if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner) {
+        if custom_xml_targets.get_or_insert_with(|| established_custom_xml_targets(pkg)).contains(owner) {
             return Some(DoctypeRole::CustomXmlItemRels);
         }
         match content_type {
@@ -566,7 +571,7 @@ fn classify_doctype_entry(
             return Some(role);
         }
     }
-    if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(lower.as_str()) {
+    if custom_xml_targets.get_or_insert_with(|| established_custom_xml_targets(pkg)).contains(lower.as_str()) {
         return Some(DoctypeRole::CustomXmlItem);
     }
     if let Some(role) = ct_role {
@@ -985,19 +990,57 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
 }
 
 /// Whether settings carries `w:uiCompat97to2003`, the flag the compat count
-/// limits (BOOKMARK-COUNT, PERM-COUNT, MOVE-RANGE-COUNT) key on. `Unknown`
-/// when a settings part exists but could not be read: the limits then cannot
-/// be applied either way, and the run reports INCOMPLETE rather than guess.
+/// limits (BOOKMARK-COUNT, PERM-COUNT, MOVE-RANGE-COUNT) key on. Unknown
+/// when a settings part exists but could not be read (`Unreadable`) or when
+/// settings-part discovery was incomplete under archive truncation
+/// (`DiscoveryIncomplete`): the limits then cannot be applied either way,
+/// and the run reports INCOMPLETE rather than guess.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compat {
     Off,
     On,
-    Unknown,
+    Unreadable,
+    DiscoveryIncomplete,
+}
+
+fn resolve_compat(on: bool, unreadable: bool, discovery_incomplete: bool) -> Compat {
+    if on {
+        Compat::On
+    } else if unreadable {
+        Compat::Unreadable
+    } else if discovery_incomplete {
+        Compat::DiscoveryIncomplete
+    } else {
+        Compat::Off
+    }
+}
+
+/// Per-entry contentPart consumption kept distinct by source kind so skipped and native candidates
+/// are qualified against each loaded relationships body before intersecting across owner variants.
+#[derive(Clone, Default)]
+struct EntryConsumption {
+    /// Complete set of unconditional `w:contentPart` references when entry consumption is complete,
+    /// borrowed across exemption tiers without cloning per tier.
+    direct_complete: Option<CompleteSet<RelId>>,
+    /// Number of admitted direct `w:contentPart` IDs retained within the pooled allowance.
+    #[cfg(test)]
+    direct_count: usize,
+    /// Bounded skipped `w:contentPart` candidates (exempt only a first binding to `text/xml`).
+    skipped_ids: HashSet<RelId>,
+    /// Bounded native `w14:contentPart` candidates (exempt only a first binding to `application/inkml+xml`).
+    native_ids: HashSet<RelId>,
+    /// Skipped candidate collection lost IDs; applies only to relationships bodies with a qualifying `text/xml` target.
+    skipped_incomplete: bool,
+    /// Native candidate collection lost IDs; applies only to relationships bodies with a qualifying InkML target.
+    native_incomplete: bool,
 }
 
 struct XmlScan {
     graph: PartGraph,
     parts: std::collections::BTreeMap<PartId, PartFacts>,
+    /// Per-entry contentPart consumption keyed by `Package::entries` index so case-variant
+    /// owners never overwrite one another's consumption observations.
+    entry_consumption: HashMap<usize, Observed<EntryConsumption>>,
     compat: Compat,
 }
 
@@ -1186,7 +1229,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
+        collections: "access.into_complete_set*1,access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*3,field.content_parts*3,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*3,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*4,type.HashSet*5,type.Observed*3,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1210,6 +1253,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         acc.set_incomplete();
     }
     let mut parts = std::collections::BTreeMap::new();
+    let mut entry_consumption: HashMap<usize, Observed<EntryConsumption>> = HashMap::new();
     let mut fact_budget = [0usize; 14];
 
     let mut refs: Vec<(String, Vec<RefFact>)> = Vec::new();
@@ -1220,7 +1264,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut content_part_exemptions_total = 0usize;
     let mut content_part_incomplete_owners: HashSet<String> = HashSet::new();
     let mut compat_on = false;
-    let mut compat_unknown = false;
+    let mut compat_unreadable = false;
     let mut note_listings = (Vec::new(), Vec::new());
     let mut special_notes: Vec<(String, DecimalId, bool, String)> = Vec::new();
     let mut note_incomplete_parts: HashMap<String, u8> = HashMap::new();
@@ -1231,14 +1275,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
     let mut malformed: Vec<PendingMalformed> = Vec::new();
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    let mut rels_bindings_cache = RelsBindingsCache::default();
+    for (entry_index, e) in pkg.entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
         }
         let l = e.name.to_ascii_lowercase();
         let role = roles.get(&l).copied().unwrap_or_default();
-        if role.is_settings() && e.decode_error.is_some() {
-            compat_unknown = true;
+        if role.is_settings() && (e.content_unavailable || e.decode_error.is_some()) {
+            compat_unreadable = true;
             *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
         }
         if (role.is_footnotes() || role.is_endnotes()) && e.decode_error.is_some() {
@@ -1271,6 +1316,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         if role.is_settings() {
             if scanned.malformed.is_some() {
+                compat_unreadable = true;
                 *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
             }
             // A scan stopped early (malformation or reader limit) cannot prove
@@ -1278,7 +1324,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             // already seen before a reader-limit stop still decides On, since
             // later content cannot clear it; On wins over unknown. A malformed
             // part never decides the mode.
-            compat_unknown |= !scanned.syntax_complete;
+            compat_unreadable |= !scanned.syntax_complete;
             compat_on |= scanned.malformed.is_none() && scanned.compat_97_2003;
         }
         if let Some(err) = &scanned.malformed {
@@ -1302,6 +1348,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             PartId::new(&e.name),
             PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
         );
+        let mut entry_consumption_incomplete = scanned.content_part_capped;
+        let content_room = acc.limits.facts.saturating_sub(content_part_total);
+        let direct_ids: HashSet<RelId> = scanned.content_parts.iter().take(content_room).cloned().collect();
         if scanned.content_part_capped {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
@@ -1310,29 +1359,50 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             && append_content_parts(&mut content_parts, &mut content_part_total, &e.name, scanned.content_parts, acc.limits.facts)
         {
             content_part_capped_any = true;
+            entry_consumption_incomplete = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
-        retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
-        let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
-        let mut exemptions_capped = append_content_parts(
+        let text_xml_targets = retain_skipped_text_xml_refs(
+            pkg,
+            &e.name,
+            &mut scanned.content_part_exemptions,
+            scanned.content_part_exemptions_capped,
+            &mut rels_bindings_cache,
+        );
+        let ink_targets =
+            retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped, &mut rels_bindings_cache);
+        let exempt_room = acc.limits.facts.saturating_sub(content_part_exemptions_total);
+        let skipped_ids: HashSet<RelId> = scanned.content_part_exemptions.iter().take(exempt_room).cloned().collect();
+        let skipped_pooled_capped = append_content_parts(
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
             &e.name,
             scanned.content_part_exemptions,
             acc.limits.facts,
         );
-        exemptions_capped |= append_content_parts(
+        let ink_room = acc.limits.facts.saturating_sub(content_part_exemptions_total);
+        let native_ids: HashSet<RelId> = scanned.ink_content_parts.iter().take(ink_room).cloned().collect();
+        let native_pooled_capped = append_content_parts(
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
             &e.name,
             scanned.ink_content_parts,
             acc.limits.facts,
         );
-        if scanned.content_part_exemptions_capped || (scanned.ink_content_part_capped && ink_targets) || exemptions_capped {
-            // Lost references cannot establish non-consumption; native caps matter only where InkML targets exist.
+        let skipped_loss = (scanned.content_part_exemptions_capped && text_xml_targets) || skipped_pooled_capped;
+        let native_loss = (scanned.ink_content_part_capped && ink_targets) || native_pooled_capped;
+        if skipped_loss || native_loss {
+            // Lost references cannot establish non-consumption; skipped and native caps matter only where qualifying targets exist.
             content_part_incomplete_owners.insert(e.name.clone());
+            let scope = if skipped_loss && native_loss {
+                "text/xml and application/inkml+xml"
+            } else if skipped_loss {
+                "text/xml"
+            } else {
+                "application/inkml+xml"
+            };
             acc.note(format!(
-                "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing was not checked",
+                "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing for {scope} targets was not fully checked",
                 e.name
             ));
             acc.set_incomplete();
@@ -1341,8 +1411,27 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             // An element of unresolved namespace named `contentPart` may be the consumer that exempts a customXml
             // part, so it too cannot establish non-consumption. A scan stopped by events/depth cannot establish non-consumption, even when no
             // contentPart id was reached. Fact caps also conservatively invalidate this source.
+            entry_consumption_incomplete = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
+        #[cfg(test)]
+        let direct_count = direct_ids.len();
+        let direct_complete = (!entry_consumption_incomplete).then(|| Observed::complete(direct_ids).into_complete_set()).flatten();
+        entry_consumption.insert(
+            entry_index,
+            Observed::with_status(
+                EntryConsumption {
+                    direct_complete,
+                    #[cfg(test)]
+                    direct_count,
+                    skipped_ids,
+                    native_ids,
+                    skipped_incomplete: skipped_loss,
+                    native_incomplete: native_loss,
+                },
+                if entry_consumption_incomplete { Completeness::Incomplete("source consumption incomplete") } else { Completeness::Complete },
+            ),
+        );
         if !scanned.refs.is_empty() && !refs_pooled_capped {
             if pooled_refs.saturating_add(scanned.refs.len()) > acc.limits.facts {
                 refs_pooled_capped = true;
@@ -1370,13 +1459,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         acc.note(format!("the package's relationship references exceeded {} entries at {part}; later ones were not recorded", acc.limits.facts));
         acc.set_incomplete();
     }
-    let compat = if compat_on {
-        Compat::On
-    } else if compat_unknown {
-        Compat::Unknown
-    } else {
-        Compat::Off
-    };
+    let compat = resolve_compat(compat_on, compat_unreadable, package::settings_discovery_incomplete(pkg));
     // The note collections and the contentPart ids are pooled-budgeted
     // across parts as well as per part; the allowances were enforced
     // while appending in the loop above, so the accumulated collections
@@ -1389,7 +1472,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     }
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
-    XmlScan { graph, parts, compat }
+    XmlScan { graph, parts, entry_consumption, compat }
 }
 
 type DeferredDmlWarning = (String, scan::DmlWarnEvidence, String);
@@ -1589,42 +1672,114 @@ fn append_content_parts(content_parts: &mut Vec<(String, Vec<RelId>)>, total: &m
     capped
 }
 
-/// Retain only skipped references whose first-wins relationship resolves to text/xml.
-/// Word for the web opens that pairing but refuses editing an application/octet-stream target;
-/// skipped content must retain CT-MISMATCH for other types without gaining CONTENTPART-TYPE.
-fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>) {
+/// Whether an internal relationship's target declares `want` (case-insensitively), either as its
+/// effective content type or among conflicting Override declarations.
+fn rel_targets_content_type(pkg: &Package, rel: &package::Rel, want: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,type.Vec*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        collections: "field.content_types*3";
+        scope: "effective or conflicting Override target content types of one resolved internal relationship";
+        loss: "manifest incomplete or missing override/default";
+        fallback: "false when target or content type is absent";
         package_loss: "independent";
     }
 
-    if ids.is_empty() {
-        return;
+    if rel.is_effective_external() {
+        return false;
     }
-    let rels_name = rels_part_name(owner);
-    let Some(rp) = package::rels_part(pkg, &rels_name) else {
-        ids.clear();
-        return;
-    };
-    let by_id = package::relationship_bindings(rp);
-    ids.retain(|id| match by_id.resolve(id.as_str()) {
-        Resolution::One(rel) => {
-            rel.target_abs.as_deref().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| ct.eq_ignore_ascii_case("text/xml"))
+    let Some(target) = rel.target_abs.as_deref() else { return false };
+    if let Some(summary) = pkg.content_types.conflicting_override_summary(target) {
+        if want.eq_ignore_ascii_case("text/xml") {
+            return summary.has_text_xml;
         }
-        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => false,
-    });
+        if want.eq_ignore_ascii_case("application/inkml+xml") {
+            return summary.has_ink_ml;
+        }
+        return pkg.content_types.conflicting_override_types(target).is_some_and(|types| {
+            types.iter().any(|ct| {
+                #[cfg(test)]
+                resolution_tests::record_conflict_type_visit();
+                ct.eq_ignore_ascii_case(want)
+            })
+        });
+    }
+    pkg.content_types.of(target).is_some_and(|ct| ct.eq_ignore_ascii_case(want))
 }
 
-/// Retain first-wins native references to InkML (MS-ODRAWXML §2.1.4) and report whether this owner has any InkML target.
-/// A capped native collection matters only for such an owner; documents without ink keep their existing checks and verdicts.
-fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capped: bool) -> bool {
+/// Whether `bindings`'s first declaration for `id` targets a part with effective content type `want`.
+fn binding_targets_content_type(pkg: &Package, bindings: &package::RelationshipBindings<'_>, id: &str, want: &str) -> bool {
+    match bindings.resolve(id) {
+        Resolution::One(rel) => rel_targets_content_type(pkg, rel, want),
+        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => false,
+    }
+}
+
+/// Cached first-declaration bindings and qualifying-target flags for all loaded `.rels` bodies
+/// sharing one lowercased relationships part name.
+struct CachedRelsBindings<'a> {
+    bodies: Vec<package::RelationshipBindings<'a>>,
+    has_text_xml: Option<bool>,
+    has_ink_ml: Option<bool>,
+}
+
+/// Per-validation cache of [`package::RelationshipBindings`] keyed by lowercased `.rels` name,
+/// ensuring [`retain_skipped_text_xml_refs`] and [`retain_native_ink_refs`] build each `.rels`
+/// body's bindings map (and scan its qualifying targets) at most once per package validation.
+#[derive(Default)]
+struct RelsBindingsCache<'a> {
+    rels_by_name: Option<HashMap<String, Vec<usize>>>,
+    entries: HashMap<String, CachedRelsBindings<'a>>,
+}
+
+impl<'a> RelsBindingsCache<'a> {
+    fn get_or_build(&mut self, pkg: &'a Package, rels_key: String) -> &mut CachedRelsBindings<'a> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*1,field.rels*2,field.rels_by_name*1,type.HashMap*2,type.Vec*1";
+            scope: "per-validation cache of first-declaration relationship bindings keyed by lowercased .rels name";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "preserve exact per-body first-wins bindings for all matching loaded .rels bodies";
+            package_loss: "independent";
+        }
+
+        match self.entries.entry(rels_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(vacant) => {
+                let rels_by_name = self.rels_by_name.get_or_insert_with(|| {
+                    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+                    for (i, rp) in pkg.rels.iter().enumerate() {
+                        map.entry(rp.name.to_ascii_lowercase()).or_default().push(i);
+                    }
+                    map
+                });
+                let bodies = rels_by_name
+                    .get(vacant.key())
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .map(|&i| {
+                                #[cfg(test)]
+                                cr8303_fix2_tests::record_rels_bindings_cache_build();
+                                package::relationship_bindings(&pkg.rels[i])
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vacant.insert(CachedRelsBindings { bodies, has_text_xml: None, has_ink_ml: None })
+            }
+        }
+    }
+}
+
+/// Retain only skipped references whose first-wins relationship resolves to text/xml in at least
+/// one loaded relationships body for `owner`, and report whether any such body has a `text/xml`
+/// target.
+/// Word for the web opens that pairing but refuses editing an application/octet-stream target;
+/// skipped content must retain CT-MISMATCH for other types without gaining CONTENTPART-TYPE.
+fn retain_skipped_text_xml_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec<RelId>, capped: bool, cache: &mut RelsBindingsCache<'a>) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,type.Vec*1";
+        collections: "field.bodies*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1634,17 +1789,48 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
     if ids.is_empty() && !capped {
         return false;
     }
-    let rels_name = rels_part_name(owner);
-    let Some(rp) = package::rels_part(pkg, &rels_name) else {
+    let rels_key = rels_part_name(owner).to_ascii_lowercase();
+    let cached = cache.get_or_build(pkg, rels_key);
+    if cached.bodies.is_empty() {
         ids.clear();
         return false;
-    };
-    let by_id = package::relationship_bindings(rp);
-    let is_ink = |rel: &package::Rel| {
-        rel.target_abs.as_deref().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| ct.eq_ignore_ascii_case("application/inkml+xml"))
-    };
-    let ink_targets = by_id.values().any(&is_ink);
-    ids.retain(|id| matches!(by_id.resolve(id.as_str()), Resolution::One(rel) if is_ink(rel)));
+    }
+    let text_xml_targets = capped
+        && *cached
+            .has_text_xml
+            .get_or_insert_with(|| cached.bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml"))));
+    ids.retain(|id| cached.bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "text/xml")));
+    text_xml_targets
+}
+
+/// Retain first-wins native references to InkML (MS-ODRAWXML §2.1.4) that qualify in at least one
+/// loaded relationships body for `owner`, and report whether any such body has an InkML target.
+/// A capped native collection matters only for bodies with a qualifying InkML target; documents
+/// without ink keep their existing checks and verdicts.
+fn retain_native_ink_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec<RelId>, capped: bool, cache: &mut RelsBindingsCache<'a>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bodies*3,type.Vec*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if ids.is_empty() && !capped {
+        return false;
+    }
+    let rels_key = rels_part_name(owner).to_ascii_lowercase();
+    let cached = cache.get_or_build(pkg, rels_key);
+    if cached.bodies.is_empty() {
+        ids.clear();
+        return false;
+    }
+    let ink_targets = capped
+        && *cached.has_ink_ml.get_or_insert_with(|| {
+            cached.bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml")))
+        });
+    ids.retain(|id| cached.bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "application/inkml+xml")));
     ink_targets
 }
 
@@ -1679,8 +1865,11 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             supporting_part(pkg, owner.root(), "endnotes", package::ENDNOTES_CONTENT_TYPE, acc),
         ];
         let discovered = !discovery_unavailable(pkg, owner.root());
-        let complete =
-            |source: Option<&package::Entry>| source.is_none_or(|entry| xml_source_complete(xml, entry) && xml.notes_complete(&entry.name));
+        let complete = |source: Option<&package::Entry>| {
+            source.is_none_or(|entry| {
+                !part_has_unexamined_duplicate(pkg, &entry.name) && xml_source_complete(xml, entry) && xml.notes_complete(&entry.name)
+            })
+        };
         let (forward_ok, reverse_ok) = if owner.root().is_some() {
             // Each family's listing is established on its own: an unresolved `endnote` in settings says nothing about
             // the footnote listing.
@@ -1688,7 +1877,11 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 discovered
                     && matches!(selected[0], Resolution::One(_) | Resolution::Absent)
                     && match selected[0] {
-                        Resolution::One(entry) => xml_source_complete(xml, entry) && xml.listing_complete(&entry.name, end),
+                        Resolution::One(entry) => {
+                            !part_has_unexamined_duplicate(pkg, &entry.name)
+                                && xml_source_complete(xml, entry)
+                                && xml.listing_complete(&entry.name, end)
+                        }
                         Resolution::Absent => true,
                         Resolution::Ambiguous(_) | Resolution::Unknown(_) => false,
                     }
@@ -1778,7 +1971,8 @@ fn note_sources_complete(
         !roles.get(&key).is_some_and(relevant)
             || (!unresolved_fallback_contributor(owner_map, owner, &e.name)
                 && (!part_owners(owner_map, &e.name).contains(&owner)
-                    || (xml_source_complete(xml, e)
+                    || (!part_has_unexamined_duplicate(pkg, &e.name)
+                        && xml_source_complete(xml, e)
                         && xml.notes_complete(&e.name)
                         && (!roles.get(&key).is_some_and(|r| r.is_footnotes()) || xml.category_complete(&e.name, |f| &f.footnote_defs))
                         && (!roles.get(&key).is_some_and(|r| r.is_endnotes()) || xml.category_complete(&e.name, |f| &f.endnote_defs)))))
@@ -1878,6 +2072,9 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
+            if rel.is_effective_external() {
+                continue;
+            }
             let Some(target) = &rel.target_abs else { continue };
             let Some(ct) = pkg.content_types.of(target) else { continue };
             if !ct.eq_ignore_ascii_case("text/xml") {
@@ -1904,19 +2101,15 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, pending: &mut Vec<Pend
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "field.reachable*1,type.Vec*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        scope: "malformed XML grading by established main selection or recorded reachability";
+        loss: "unexamined root or relationship declarations";
+        fallback: "grade from observed edges; require a complete root source for the unique main grade";
         package_loss: "independent";
     }
 
     let lower = name.to_ascii_lowercase();
-    let is_main = (match &pkg.main {
-        Resolution::One(name) => Some(name.as_str()),
-        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
-    })
-    .is_some_and(|m| m.eq_ignore_ascii_case(name));
-    let grade = if is_main {
+    let proven_main = pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name));
+    let grade = if proven_main {
         MalformedGrade::Main
     } else if pkg.reachable.contains(&lower) {
         MalformedGrade::Reachable
@@ -2053,6 +2246,9 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
             continue;
         }
         for r in &rp.rels {
+            if r.is_effective_external() {
+                continue;
+            }
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
             if let Resolution::One(name) = package::canonical_entry(pkg, target) {
@@ -2131,6 +2327,9 @@ fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("REL-DANGLING");
     for rp in &pkg.rels {
         for r in &rp.rels {
+            if r.is_effective_external() || r.mode_unresolved {
+                continue;
+            }
             let Some(target) = &r.target_abs else { continue };
             // An unexamined archive suffix may still contain this target.
             if match package::canonical_entry(pkg, target) {
@@ -2185,7 +2384,7 @@ fn report_duplicate_rel_ids(rp: &RelsPart, acc: &mut Acc) {
 fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletion {
     observation_contract! {
         rules: "REL-REF-MISSING";
-        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*1,field.parts*1,field.references*2,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*2,field.entry_index*2,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2203,7 +2402,7 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
         // The part's own `.rels` could not be read: which relationships it declares is unknown, so
         // its `r:id`/`r:embed`/`r:link` values are not established as unresolved.
         if pkg.collapsed_names.contains(part)
-            || package::has_collapsed_name(pkg, &rels_name)
+            || pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(&rels_name))
             || package::relationships_incomplete(pkg, part)
             || !facts.references.is_complete()
         {
@@ -2215,7 +2414,20 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
             continue;
         };
         let values = facts.references.prefix();
-        completion.active |= !values.is_empty() || package::rels_part(pkg, &rels_name).is_some();
+        if !values.is_empty()
+            && (pkg.identity_incomplete
+                || pkg.indexed_parts(part).iter().any(|v| v.entry_index.is_none())
+                || pkg.indexed_parts(&rels_name).iter().any(|v| v.entry_index.is_none())
+                || pkg.has_unexamined_duplicate(part)
+                || pkg.has_unexamined_duplicate(&rels_name))
+        {
+            // Unexamined reader-collapsed duplicates, unresolved entry identities, or suffix
+            // spellings beyond the entry budget can supply a competing body of this part or its
+            // `.rels`.
+            completion.skipped = true;
+            continue;
+        }
+        completion.active |= !values.is_empty() || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&rels_name));
         let mut reported: HashSet<&str> = HashSet::new();
         for r in values {
             if ids.missing(&r.value) && reported.insert(r.value.as_str()) {
@@ -2255,6 +2467,9 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(r.value.as_str()) else { continue };
+            if rel.mode_unresolved {
+                continue;
+            }
             if rel.role.kind() != Some("image") {
                 acc.add_proven(
                     &REL_TYPED,
@@ -2264,7 +2479,9 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                         r.value, rel.kind
                     ),
                 );
-            } else if let Some(target) = &rel.target_abs {
+            } else if !rel.is_effective_external()
+                && let Some(target) = &rel.target_abs
+            {
                 // The relationship resolves and targets an internal part. Only the next conclusion
                 // depends on the manifest: when its content could not be read the target's declared
                 // type is unknown, not absent, so it is skipped. (The non-image-relationship and
@@ -2354,6 +2571,9 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         return;
     };
     for r in &rp.rels {
+        if r.is_effective_external() || r.mode_unresolved {
+            continue;
+        }
         let Some(target) = &r.target_abs else { continue };
         let ct = pkg.content_types.of(target);
         if ct.is_none() && pkg.content_types.incomplete {
@@ -2441,35 +2661,362 @@ fn rels_owner_name(rels_name: &str) -> Option<String> {
     Some(if dir.is_empty() { owner_file.to_string() } else { format!("{dir}/{owner_file}") })
 }
 
-/// Per-part consumption evidence; no caller reconstructs completeness with a parallel ledger.
-fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<HashSet<RelId>> {
+/// Exemption tier determining which consumption sources can exempt a candidate content type.
+#[derive(Clone, Copy)]
+enum ExemptionTier {
+    /// Any content type other than `text/xml` and `application/inkml+xml`: only direct `w:contentPart`.
+    DirectOnly,
+    /// `text/xml`: direct `w:contentPart` or skipped `w:contentPart`.
+    TextXml,
+    /// `application/inkml+xml`: direct `w:contentPart` or native `w14:contentPart`.
+    InkMl,
+}
+
+impl ExemptionTier {
+    fn for_content_type(ct: &str) -> Self {
+        if ct.eq_ignore_ascii_case("text/xml") {
+            Self::TextXml
+        } else if ct.eq_ignore_ascii_case("application/inkml+xml") {
+            Self::InkMl
+        } else {
+            Self::DirectOnly
+        }
+    }
+}
+
+/// Set-evaluated consumption evidence across all case-variant owners of one relationships part.
+enum OwnerSetConsumption {
+    /// No complete owner in the set established non-consumption, or a case-variant owner straddles
+    /// the entry limit; withhold `CT-MISMATCH` and mark `Incomplete`.
+    Incomplete,
+    /// First field is the intersection of consumed IDs across every complete owner in the set.
+    /// Second field is `true` when another owner in the set was incomplete.
+    Evaluated(CompleteSet<RelId>, bool),
+}
+
+/// Per-tier consumption cache for one loaded relationships body so conflicting Override types
+/// evaluate their own exemption without bleeding across tiers.
+struct BodyConsumption {
+    direct: OwnerSetConsumption,
+    text_xml: Option<OwnerSetConsumption>,
+    ink_ml: Option<OwnerSetConsumption>,
+}
+
+impl BodyConsumption {
+    fn all_incomplete() -> Self {
+        Self { direct: OwnerSetConsumption::Incomplete, text_xml: None, ink_ml: None }
+    }
+
+    fn all_empty() -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "access.into_complete_set*1,type.HashSet*1,type.Observed*1";
+            scope: "empty complete consumption set when an owner cannot consume contentPart links";
+            loss: "none";
+            fallback: "falls back to Incomplete if complete set construction fails";
+            package_loss: "independent";
+        }
+
+        let direct = match Observed::complete(HashSet::new()).into_complete_set() {
+            Some(consumed) => OwnerSetConsumption::Evaluated(consumed, false),
+            None => OwnerSetConsumption::Incomplete,
+        };
+        Self { direct, text_xml: None, ink_ml: None }
+    }
+
+    fn for_tier(&self, tier: ExemptionTier) -> &OwnerSetConsumption {
+        match tier {
+            ExemptionTier::DirectOnly => &self.direct,
+            ExemptionTier::TextXml => self.text_xml.as_ref().unwrap_or(&self.direct),
+            ExemptionTier::InkMl => self.ink_ml.as_ref().unwrap_or(&self.direct),
+        }
+    }
+}
+
+/// Borrowed per-variant consumption view for one exemption tier, avoiding cloning `direct_ids`
+/// across tiers and cloning `RelId` strings when qualifying skipped/native candidates.
+enum VariantConsumption<'a> {
+    Incomplete,
+    Empty,
+    Evaluated(&'a CompleteSet<RelId>, Option<CompleteSet<&'a RelId>>),
+}
+
+impl VariantConsumption<'_> {
+    fn consumes(&self, id: &RelId) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*2";
+            scope: "positive membership check against complete direct and tier-qualified exemption sets";
+            loss: "incomplete variants are handled before calling consumes";
+            fallback: "false when no complete consumption evidence matches";
+            package_loss: "independent";
+        }
+
+        match self {
+            Self::Incomplete | Self::Empty => false,
+            Self::Evaluated(direct, extra) => !direct.missing(id) || extra.as_ref().is_some_and(|set| !set.missing(&id)),
+        }
+    }
+}
+
+/// Evaluate one exemption tier for one indexed case-variant owner against the active relationships
+/// body. Skipped and native candidate IDs and loss apply only to their own content-type tier.
+fn variant_consumption<'a>(
+    pkg: &Package,
+    xml: &'a XmlScan,
+    variant: &package::IndexedPart,
+    bindings: &package::RelationshipBindings<'_>,
+    tier: ExemptionTier,
+) -> VariantConsumption<'a> {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.content*1,field.content_types*1,field.exemptions*2,field.parts*1,lookup.entry_by_name*1,type.HashSet*3,type.Observed*3";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        collections: "access.into_complete_set*2,access.is_complete*1,access.prefix*5,field.collapsed_names*1,field.content_types*1,field.entry_consumption*1,field.entry_index*1,field.native_ids*1,field.skipped_ids*1,type.HashSet*2,type.Observed*2";
+        scope: "consumption observation for one stored case-variant owner spelling and exemption tier qualified against the active relationships body";
+        loss: "owner past entry budget, unreadable/unscanned XML, unexamined duplicate record, or budget-capped scan";
+        fallback: "return Incomplete for this variant so set evaluation cannot manufacture a false exemption or false mismatch";
         package_loss: "independent";
     }
 
-    let Some(owner) = rels_owner_name(&rp.name) else { return Observed::complete(HashSet::new()) };
-    if let Some(part) = xml.parts.get(&PartId::new(&owner)) {
-        let mut observed = part.content.project(|ids| ids.iter().chain(part.exemptions.prefix()).cloned().collect());
-        if !part.exemptions.is_complete() {
-            observed.invalidate("contentPart exemptions incomplete");
-        }
-        return observed;
-    }
-    let unknown = match entry_by_name(pkg, &owner) {
-        Resolution::One(_) => package::is_xml_part(pkg, &owner) || pkg.content_types.of(&owner).is_none(),
-        Resolution::Absent => package::is_xml_part(pkg, &owner),
-        Resolution::Unknown(_) => true,
-        Resolution::Ambiguous(_) => true,
+    let Some(entry_index) = variant.entry_index else {
+        return VariantConsumption::Incomplete;
     };
-    Observed::with_status(
-        HashSet::new(),
-        if unknown { Completeness::Incomplete("XML consumption source unavailable") } else { Completeness::Complete },
-    )
+    if let Some(observed) = xml.entry_consumption.get(&entry_index) {
+        if !observed.is_complete() {
+            return VariantConsumption::Incomplete;
+        }
+        match tier {
+            ExemptionTier::DirectOnly => {}
+            ExemptionTier::TextXml if observed.prefix().skipped_incomplete => {
+                return VariantConsumption::Incomplete;
+            }
+            ExemptionTier::InkMl if observed.prefix().native_incomplete => {
+                return VariantConsumption::Incomplete;
+            }
+            ExemptionTier::TextXml | ExemptionTier::InkMl => {}
+        }
+        if pkg.has_unexamined_scanned_duplicate(&variant.name) || (pkg.directory_prefix_truncated && pkg.collapsed_names.contains(&variant.name)) {
+            return VariantConsumption::Incomplete;
+        }
+        let Some(direct) = observed.prefix().direct_complete.as_ref() else {
+            return VariantConsumption::Incomplete;
+        };
+        let extra = match tier {
+            ExemptionTier::DirectOnly => None,
+            ExemptionTier::TextXml => {
+                let skipped = &observed.prefix().skipped_ids;
+                if skipped.is_empty() {
+                    None
+                } else {
+                    let set: HashSet<&'a RelId> =
+                        skipped.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "text/xml")).collect();
+                    Observed::complete(set).into_complete_set()
+                }
+            }
+            ExemptionTier::InkMl => {
+                let native = &observed.prefix().native_ids;
+                if native.is_empty() {
+                    None
+                } else {
+                    let set: HashSet<&'a RelId> =
+                        native.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "application/inkml+xml")).collect();
+                    Observed::complete(set).into_complete_set()
+                }
+            }
+        };
+        return VariantConsumption::Evaluated(direct, extra);
+    }
+    let unknown = match package::xml_part_classified(pkg, &variant.name) {
+        Resolution::One(is_xml) => is_xml || pkg.content_types.of(&variant.name).is_none(),
+        Resolution::Absent => false,
+        Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+    };
+    if unknown { VariantConsumption::Incomplete } else { VariantConsumption::Empty }
+}
+
+/// Intersect one exemption tier across all case-variant owners for one relationships body.
+fn intersect_consumption_tier(
+    pkg: &Package,
+    xml: &XmlScan,
+    rp: &RelsPart,
+    variants: &[package::IndexedPart],
+    bindings: &package::RelationshipBindings<'_>,
+    tier: ExemptionTier,
+) -> OwnerSetConsumption {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*1,field.rels*1,type.HashSet*3,type.Observed*1";
+        scope: "intersection of one exemption tier across all case-variant owners for one relationships part";
+        loss: "unreadable/capped XML scan or unexamined duplicate";
+        fallback: "withhold when no complete owner proves non-consumption for this tier";
+        package_loss: "independent";
+    }
+
+    let mut intersection: Option<HashSet<RelId>> = None;
+    let mut has_incomplete = false;
+    for variant in variants {
+        let view = variant_consumption(pkg, xml, variant, bindings, tier);
+        if matches!(view, VariantConsumption::Incomplete) {
+            has_incomplete = true;
+            continue;
+        }
+        if matches!(view, VariantConsumption::Empty) {
+            match &mut intersection {
+                None => intersection = Some(HashSet::new()),
+                Some(prev) => prev.clear(),
+            }
+            continue;
+        }
+        let ids: HashSet<RelId> = match &mut intersection {
+            None => {
+                // Collect every consumed ID from this complete variant via positive lookup.
+                rp.rels.iter().filter(|r| view.consumes(&r.id)).map(|r| r.id.clone()).collect()
+            }
+            Some(prev) => {
+                prev.retain(|id| view.consumes(id));
+                continue;
+            }
+        };
+        intersection = Some(ids);
+    }
+    match intersection.and_then(|ids| Observed::complete(ids).into_complete_set()) {
+        Some(consumed) => OwnerSetConsumption::Evaluated(consumed, has_incomplete),
+        None => OwnerSetConsumption::Incomplete,
+    }
+}
+
+/// Per-owner-set consumption evidence from the canonical case-insensitive package index;
+/// evaluates the entire set of case-variant owners rather than the first or last hit in ZIP order.
+fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart, bindings: &package::RelationshipBindings<'_>) -> BodyConsumption {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.entry_index*1,lookup.entry_by_name*1";
+        scope: "all case-variant owners for one relationships part from the canonical package name index";
+        loss: "missing or straddling case-variant owner, unreadable/capped XML scan, or unexamined duplicate";
+        fallback: "withhold on straddling collision or when no complete owner proves non-consumption";
+        package_loss: "independent";
+    }
+
+    #[cfg(test)]
+    resolution_tests::record_content_consumption_eval();
+
+    let Some(owner) = rels_owner_name(&rp.name) else {
+        return BodyConsumption::all_empty();
+    };
+    let variants = pkg.indexed_parts(&owner);
+    if variants.is_empty() {
+        let unknown = match entry_by_name(pkg, &owner) {
+            Resolution::One(_) => match package::xml_part_classified(pkg, &owner) {
+                Resolution::One(is_xml) => is_xml || pkg.content_types.of(&owner).is_none(),
+                Resolution::Absent => false,
+                Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+            },
+            Resolution::Absent => package::is_xml_part(pkg, &owner),
+            Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+        };
+        return if unknown { BodyConsumption::all_incomplete() } else { BodyConsumption::all_empty() };
+    }
+    if variants.iter().any(|v| v.entry_index.is_none()) {
+        return BodyConsumption::all_incomplete();
+    }
+    let body_has_text_xml = bindings.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml"));
+    let body_has_ink = bindings.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml"));
+    let direct = intersect_consumption_tier(pkg, xml, rp, variants, bindings, ExemptionTier::DirectOnly);
+    let text_xml = body_has_text_xml.then(|| intersect_consumption_tier(pkg, xml, rp, variants, bindings, ExemptionTier::TextXml));
+    let ink_ml = body_has_ink.then(|| intersect_consumption_tier(pkg, xml, rp, variants, bindings, ExemptionTier::InkMl));
+    BodyConsumption { direct, text_xml, ink_ml }
+}
+
+/// Deterministic mismatch candidates for `target` without allocating or scanning the full conflict
+/// set: at most three precomputed per-tier representatives for conflicting `customXml` Overrides,
+/// one deterministic mismatch for conflicting non-`customXml` Overrides, or the single effective type.
+fn mismatch_candidates<'a>(pkg: &'a Package, target: &str, kind: &str, want: &str) -> ([Option<&'a str>; 3], usize, bool) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*2";
+        scope: "precomputed mismatch candidate representatives for one relationship target";
+        loss: "manifest incomplete or missing override/default";
+        fallback: "empty when no declared type is available";
+        package_loss: "independent";
+    }
+
+    if let Some(summary) = pkg.content_types.conflicting_override_summary(target) {
+        if kind == "customXml" {
+            let (reps, len) = summary.custom_xml_representatives();
+            return (reps, len, true);
+        }
+        return match summary.first_mismatch(want) {
+            Some(ct) => ([Some(ct), None, None], 1, true),
+            None => ([None; 3], 0, true),
+        };
+    }
+    match pkg.content_types.of(target).filter(|&ct| ct != want) {
+        Some(ct) => ([Some(ct), None, None], 1, false),
+        None => ([None; 3], 0, false),
+    }
+}
+
+/// Whether one candidate content type on a `customXml` relationship is exempted or withheld by
+/// owner consumption evidence (recording any Incomplete coverage note once per `.rels` body and
+/// affected exemption scope).
+fn custom_xml_type_exempt(
+    consumption: &BodyConsumption,
+    ct: &str,
+    rel_id: &RelId,
+    first_with_id: bool,
+    rp_names: (&str, &str),
+    skipped_consumption: &mut HashSet<String>,
+    acc: &mut Acc,
+) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "access.missing*1,type.HashSet*1";
+        scope: "per-type customXml consumption exemption decision for one relationship";
+        loss: "owner consumption incomplete for this exemption tier";
+        fallback: "withhold CT-MISMATCH for this candidate type and mark Incomplete";
+        package_loss: "independent";
+    }
+
+    let (rp_name, rp_key) = rp_names;
+
+    let tier = ExemptionTier::for_content_type(ct);
+    let all_owners_examined_as_xml = matches!(consumption.direct, OwnerSetConsumption::Evaluated(_, false));
+    let mut record_note = || {
+        let key = match (tier, all_owners_examined_as_xml) {
+            (ExemptionTier::TextXml, true) => format!("{rp_key}:text_xml"),
+            (ExemptionTier::InkMl, true) => format!("{rp_key}:ink_ml"),
+            _ => rp_key.to_string(),
+        };
+        if skipped_consumption.insert(key) {
+            let source = rels_owner_name(rp_name).unwrap_or_else(|| rp_name.to_string());
+            let note = match (tier, all_owners_examined_as_xml) {
+                (ExemptionTier::TextXml, true) => format!(
+                    "skipped contentPart pairing exemptions in {source} were incomplete; customXml pairing absence for text/xml targets was not checked"
+                ),
+                (ExemptionTier::InkMl, true) => format!(
+                    "native contentPart pairing exemptions in {source} were incomplete; customXml pairing absence for application/inkml+xml targets was not checked"
+                ),
+                _ => format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"),
+            };
+            acc.note(note);
+            acc.set_incomplete();
+        }
+    };
+
+    match consumption.for_tier(tier) {
+        OwnerSetConsumption::Incomplete => {
+            // Explain only an actual skipped pairing; unrelated malformed parts have no
+            // consumption check to lose and must retain their existing coverage behavior.
+            record_note();
+            true
+        }
+        OwnerSetConsumption::Evaluated(consumed, has_incomplete) if first_with_id && !consumed.missing(rel_id) => {
+            if *has_incomplete {
+                record_note();
+            }
+            true
+        }
+        OwnerSetConsumption::Evaluated(_, _) => false,
+    }
 }
 
 /// Verify that fixed-type relationships in the package match their prescribed part content types.
@@ -2492,10 +3039,10 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
 fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-MISMATCH";
-        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*2,lookup.canonical_entry*1,type.HashSet*2";
-        scope: "per owning XML part consumption; first-bound contentPart relationship only; skipped text/xml and native InkML exemptions separate";
+        collections: "field.rels*2,lookup.canonical_entry*1,type.HashSet*2";
+        scope: "per owning XML part consumption; first-bound contentPart relationship only; per-type skipped text/xml and native InkML exemptions separate";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress customXml pairing when consumption unavailable; keep other relationships and independent contentPart presence/type findings";
+        fallback: "suppress customXml pairing per candidate type when consumption unavailable; keep other relationships and independent contentPart presence/type findings";
         package_loss: "independent";
     }
 
@@ -2515,35 +3062,38 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     for rp in &pkg.rels {
         let is_non_main_owner = non_main_owner_rels.contains(&rp.name.to_ascii_lowercase());
         let rp_key = rp.name.to_ascii_lowercase();
-        let consumed = content_consumption(pkg, xml, rp).into_complete_set();
-        let bindings = package::relationship_bindings(rp);
+        let mut bindings: Option<package::RelationshipBindings<'_>> = None;
+        let mut consumption: Option<BodyConsumption> = None;
         for r in &rp.rels {
-            let first_with_id = bindings.is_first(r);
+            if r.is_effective_external() || r.mode_unresolved {
+                continue;
+            }
             let Some(target) = &r.target_abs else { continue };
             let Some(kind) = r.role.kind() else { continue };
             let Some(want) = fixed_rel_content_type(kind) else { continue };
             if matches!(kind, "header" | "footer") && !is_non_main_owner {
                 continue;
             }
-            if kind == "customXml" {
-                if consumed.is_none() {
-                    // Explain only an actual skipped pairing; unrelated malformed parts have no
-                    // consumption check to lose and must retain their existing coverage behavior.
-                    if skipped_consumption.insert(rp_key.clone()) {
-                        let source = rels_owner_name(&rp.name).unwrap_or_else(|| rp.name.clone());
-                        acc.note(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
-                        acc.set_incomplete();
+            let (candidates, candidate_len, is_conflict) = mismatch_candidates(pkg, target, kind, want);
+            let mut mismatched_ct: Option<&str> = None;
+            for ct in candidates[..candidate_len].iter().flatten().copied() {
+                #[cfg(test)]
+                if is_conflict {
+                    resolution_tests::record_conflict_type_visit();
+                }
+                let _ = is_conflict;
+                if kind == "customXml" {
+                    let bindings = bindings.get_or_insert_with(|| package::relationship_bindings(rp));
+                    let first_with_id = bindings.is_first(r);
+                    let consumption = consumption.get_or_insert_with(|| content_consumption(pkg, xml, rp, bindings));
+                    if custom_xml_type_exempt(consumption, ct, &r.id, first_with_id, (&rp.name, &rp_key), &mut skipped_consumption, acc) {
+                        continue;
                     }
-                    continue;
                 }
-                if first_with_id && consumed.as_ref().is_some_and(|ids| !ids.missing(&r.id)) {
-                    continue;
-                }
+                mismatched_ct = Some(ct);
+                break;
             }
-            let Some(ct) = pkg.content_types.of(target) else { continue };
-            if ct == want {
-                continue;
-            }
+            let Some(ct) = mismatched_ct else { continue };
             // The finding belongs to the mistyped part itself. The glossaryDocument,
             // commentsExtended, commentsIds and people pairings carry the 2026-11-06 observations
             // (the three extension rows on one combined A/B observation: see the rule's doc
@@ -2594,8 +3144,12 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("PERM-COUNT");
     acc.ran("MOVE-RANGE-COUNT");
     match compat {
-        Compat::Unknown => {
+        Compat::Unreadable => {
             acc.note("a settings part could not be read, so the Word 97-2003 compatibility limits on bookmarks, range permissions, and move ranges could not be applied".to_string());
+            acc.set_incomplete();
+        }
+        Compat::DiscoveryIncomplete => {
+            acc.note("settings part discovery was incomplete, so the Word 97-2003 compatibility limits on bookmarks, range permissions, and move ranges could not be applied".to_string());
             acc.set_incomplete();
         }
         Compat::On => {
@@ -2791,7 +3345,7 @@ fn check_owned_ids(
 ) -> JoinCompletion {
     observation_contract! {
         rules: "ID-COMMENT-REF,REF-NOTE";
-        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.collapsed_names*2,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
+        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*2,access.project*1,field.collapsed_names*1,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -2803,11 +3357,11 @@ fn check_owned_ids(
     let mut completion = JoinCompletion::vacuous();
     for (index, owner) in owners.iter().enumerate() {
         let index = OwnerId(index);
-        // An unknown main can leave a typed or conventional document root outside
+        // An unknown or ambiguous main can leave a typed or conventional document root outside
         // the fallback scope. Its references were never joined, so vacuous success
         // would overclaim coverage even when its content type is absent.
         let unselected_root = matches!(owner, OwnerContext::Fallback)
-            && matches!(&pkg.main, Resolution::Unknown(_))
+            && matches!(&pkg.main, Resolution::Unknown(_) | Resolution::Ambiguous(_))
             && pkg.entries.iter().any(|e| {
                 !e.is_dir
                     && (is_main_typed(pkg, &e.name)
@@ -2819,10 +3373,16 @@ fn check_owned_ids(
             completion.skipped = true;
             continue;
         }
-        let source = supporting_part(pkg, owner.root(), kind, ct, acc);
+        let discovery_name = owner.root().map_or_else(|| "[Content_Types].xml".to_string(), rels_part_name);
+        if part_has_unexamined_duplicate(pkg, &discovery_name) {
+            completion.skipped = true;
+            acc.set_incomplete();
+            continue;
+        }
+        let source = owned_id_supporting_part(pkg, owner.root(), kind, ct, acc);
         let observed = match source {
             Resolution::One(entry) => {
-                if pkg.collapsed_names.contains(&entry.name) || discovery_unavailable(pkg, owner.root()) {
+                if part_has_unexamined_duplicate(pkg, &entry.name) || discovery_unavailable(pkg, owner.root()) {
                     completion.skipped = true;
                     continue;
                 }
@@ -2847,10 +3407,11 @@ fn check_owned_ids(
             if owner_map.owners(part.as_str()).contains(&index) {
                 // A mid-scan stop invalidates every contributed category. Never-loaded supporting
                 // parts contribute nothing; selected unreadable document roots were skipped above.
-                refs.append(references(&facts.facts));
+                let part_refs = references(&facts.facts);
+                refs.append(part_refs);
                 // The retained copy cannot establish all references from a competing record.
                 // Keep its positive facts, but decide join completeness from the duplicate group.
-                if pkg.collapsed_names.contains(&facts.name) {
+                if pkg.collapsed_names.contains(&facts.name) || (pkg.has_unexamined_duplicate(&facts.name) && !part_refs.prefix().is_empty()) {
                     refs.invalidate("duplicate story reference source");
                 }
             }
@@ -3019,7 +3580,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
 fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,lookup.entry_by_name*1";
+        collections: "field.rels*2,lookup.entry_by_name*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3027,12 +3588,12 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     }
 
     let want = rels_part_name(owner);
-    let Some(rp) = package::rels_part(pkg, &want) else {
+    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
         return Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner)));
     };
     let mut target: Option<&str> = None;
     for r in &rp.rels {
-        if r.external || r.role.kind() != Some(kind) {
+        if r.is_effective_external() || r.role.kind() != Some(kind) {
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
@@ -3051,6 +3612,63 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
         },
         None => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
     }
+}
+
+/// Detect when an owner has multiple loaded case spellings of its `.rels` part whose selection
+/// for `kind` disagrees across spellings (or is ambiguous in a later spelling). Scoped to
+/// note/comment reference joins in [`check_owned_ids`] so unrelated supporting-part consumers
+/// keep their existing resolution.
+fn competing_owner_rel_spellings(pkg: &Package, owner: &str, kind: &str) -> Option<&'static str> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*3";
+        scope: "loaded case spellings of one owner's relationships part for note/comment reference joins";
+        loss: "unloaded or unreadable spellings are handled separately by check_owned_ids and supporting_part";
+        fallback: "return an ambiguity reason when spellings disagree so the join is withheld; otherwise delegate to supporting_part";
+        package_loss: "independent";
+    }
+
+    let want = rels_part_name(owner);
+    let mut spellings = pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want));
+    let first = spellings.next()?;
+    let mut first_target: Option<&str> = None;
+    for t in first.rels.iter().filter(|r| !r.is_effective_external() && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
+        if first_target.is_some_and(|prev| !prev.eq_ignore_ascii_case(t)) {
+            return None;
+        }
+        first_target = Some(t);
+    }
+    for rp in spellings {
+        let mut body_target: Option<&str> = None;
+        for t in rp.rels.iter().filter(|r| !r.is_effective_external() && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
+            if body_target.is_some_and(|prev| !prev.eq_ignore_ascii_case(t)) {
+                return Some("distinct official targets compete");
+            }
+            body_target = Some(t);
+        }
+        let same = match (first_target, body_target) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        if !same {
+            return Some("competing relationships spellings select different targets");
+        }
+    }
+    None
+}
+
+/// Select an owner's supporting part for the note/comment reference joins in [`check_owned_ids`],
+/// withholding the join when loaded case spellings of the owner's `.rels` part disagree on `kind`.
+fn owned_id_supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &str, acc: &mut Acc) -> Resolution<&'a package::Entry> {
+    if let Some(owner_name) = owner
+        && let Some(reason) = competing_owner_rel_spellings(pkg, owner_name, kind)
+    {
+        acc.note(format!("ambiguous {kind} selection for {owner_name}: {reason}; dependent checks were skipped"));
+        acc.set_incomplete();
+        return Resolution::Ambiguous(reason);
+    }
+    supporting_part(pkg, owner, kind, ct, acc)
 }
 
 /// Resolve a role without recording coverage, including the explicit no-owner fallback.
@@ -3082,6 +3700,25 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
     selection
 }
 
+/// Whether `name` has an unexamined competing archive record: a reader-collapsed prefix
+/// duplicate, an unexamined raw-directory duplicate, or a suffix spelling beyond the entry cap.
+/// Shared by joins that consume a supporting part (`check_owned_ids`, `check_note_pr`, and
+/// `check_style_refs`) so all withhold on the same terms.
+fn part_has_unexamined_duplicate(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entry_index*1";
+        scope: "competing or unexamined archive records for one canonical part name";
+        loss: "reader-collapsed prefix duplicate, unexamined raw-directory duplicate, or entry-suffix spelling";
+        fallback: "return true so dependent absence joins withhold rather than judge one competing body";
+        package_loss: "independent";
+    }
+
+    pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        || pkg.has_unexamined_duplicate(name)
+        || pkg.indexed_parts(name).iter().any(|v| v.entry_index.is_none())
+}
+
 /// Whether the source that would discover an owner's supporting part could not be read, so the
 /// part's existence is unestablished rather than established-absent. In an established owner scope
 /// that source is the owner's `.rels`; in the no-owner fallback scope it is the content-type
@@ -3097,11 +3734,11 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
     }
 
     // An unexamined archive suffix may hold the target or its discovery declarations.
-    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
+    if pkg.entries_truncated || pkg.identity_incomplete {
         return true;
     }
     match owner {
-        Some(owner) => package::relationships_incomplete(pkg, owner),
+        Some(owner) => package::relationships_incomplete(pkg, owner) || pkg.has_unexamined_duplicate(&package::rels_part_name(owner)),
         None => {
             (match package::content_unavailable(pkg, "[Content_Types].xml") {
                 Resolution::One(unavailable) => unavailable,
@@ -3109,6 +3746,7 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
                 Resolution::Unknown(_) => true,
                 Resolution::Ambiguous(_) => true,
             }) || pkg.content_types.incomplete
+                || pkg.has_unexamined_duplicate("[Content_Types].xml")
         }
     }
 }
@@ -3123,16 +3761,18 @@ fn owner_index_map(pkg: &Package) -> PartGraph {
 fn ownership_discovery_complete(pkg: &Package) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.incomplete*2,field.rels*1,lookup.content_unavailable*1";
+        collections: "field.content_types*1,field.incomplete*2,field.rels*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    if pkg.has_unexamined_duplicate("[Content_Types].xml") || pkg.rels.iter().any(|rp| pkg.has_unexamined_duplicate(&rp.name)) {
+        return false;
+    }
     !pkg.entries_truncated
         && !pkg.identity_incomplete
-        && !pkg.directory_truncated
         && !pkg.content_types.incomplete
         && !(match package::content_unavailable(pkg, "[Content_Types].xml") {
             Resolution::One(unavailable) => unavailable,
@@ -3231,7 +3871,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 per_owner.push(
                     Observed::with_status(
                         ids,
-                        if c || discovery_unavailable(pkg, owner.root()) {
+                        if c || discovery_unavailable(pkg, owner.root()) || part_has_unexamined_duplicate(pkg, &entry.name) {
                             Completeness::Incomplete("style source or definition budget")
                         } else {
                             Completeness::Complete
@@ -4944,8 +5584,90 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
     Ok(())
 }
 
+/// Whether `rels_name` is a canonical OPC relationships part name: `_rels/.rels` or a
+/// part-relationships part whose derived owner round-trips through [`package::rels_part_name`].
+fn is_canonical_rels_name(rels_name: &str) -> bool {
+    rels_name.eq_ignore_ascii_case("_rels/.rels")
+        || rels_owner_name(rels_name).is_some_and(|owner| rels_name.eq_ignore_ascii_case(&package::rels_part_name(&owner)))
+}
+
+/// Collect lowercased internal `customXml` targets selected by reached, established
+/// relationships sources. Walks from `_rels/.rels` so unreached sources never confer a
+/// custom-XML role (preserving the rooted-edge requirement), and expands a part's sidecar
+/// `.rels` only when its owner exists in `pkg.entry_names` or discovery is incomplete
+/// (preserving #8244's owner-existence check and incomplete-discovery policy), without
+/// altering generic `pkg.reachable` for unrelated rules. When `_rels/.rels` itself was
+/// unexamined or unreadable, seeds the walk from all canonical relationships parts so a
+/// `customXml` target established through a readable `.rels` part keeps its DOCTYPE grading.
+///
+/// Leading slashes are stripped from each resolved target before lowercasing so percent-decoded
+/// spellings such as `/%2FcustomXml/item1.xml` (which resolve to `/customXml/item1.xml`) match
+/// stored entry names in `pkg.entry_names` and the lookup keys in [`classify_doctype_entry`]
+/// (`customXml/item1.xml` and `customXml/_rels/item1.xml.rels`), agreeing with [`part_reached`]
+/// and the ordinary relative target `../customXml/item1.xml`.
+fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entry_index*1,field.entry_names*1,field.rels*5,lookup.content_unavailable*1,type.HashMap*2,type.HashSet*2,type.Vec*3";
+        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification (target keys strip leading slashes to match part_reached and stored entry names); seeds from canonical relationships parts only when _rels/.rels itself was genuinely unexamined, unreadable, or lost to identity/suffix/duplicate loss";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent; when the root relationships source itself was unreadable, edges-incomplete, hidden by a reader-collapsed or unexamined duplicate, present in the unexamined suffix, or obscured by unreconciled identity loss, seed from canonical relationships parts";
+        package_loss: "independent";
+    }
+
+    let incomplete = discovery_incomplete(pkg);
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, rp) in pkg.rels.iter().enumerate() {
+        by_name.entry(rp.name.to_ascii_lowercase()).or_default().push(i);
+    }
+    let root_in_suffix = pkg.rels_in_entry_suffix("_rels/.rels") || pkg.indexed_parts("_rels/.rels").iter().any(|v| v.entry_index.is_none());
+    let root_unavailable = match package::content_unavailable(pkg, "_rels/.rels") {
+        Resolution::One(unavailable) => unavailable,
+        Resolution::Absent => false,
+        Resolution::Unknown(_) => pkg.identity_incomplete_for("_rels/.rels") || root_in_suffix,
+        Resolution::Ambiguous(_) => true,
+    };
+    let root_unexamined = root_unavailable
+        || root_in_suffix
+        || pkg.has_reader_collapsed_duplicate("_rels/.rels")
+        || pkg.has_unexamined_duplicate("_rels/.rels")
+        || by_name.get("_rels/.rels").is_some_and(|indices| indices.iter().any(|&i| pkg.rels[i].unreadable || pkg.rels[i].edges_incomplete));
+    let mut set = HashSet::new();
+    let mut pending: Vec<usize> = if root_unexamined {
+        let canonical: Vec<String> = by_name.keys().filter(|name| is_canonical_rels_name(name)).cloned().collect();
+        canonical.into_iter().filter_map(|key| by_name.remove(&key)).flatten().collect()
+    } else {
+        by_name.remove("_rels/.rels").unwrap_or_default()
+    };
+    while let Some(index) = pending.pop() {
+        let rp = &pkg.rels[index];
+        for r in &rp.rels {
+            if !r.is_effective_external()
+                && let Some(t) = &r.target_abs
+            {
+                // Strip leading slashes so percent-decoded targets like `/%2FcustomXml/item1.xml`
+                // (resolved to `/customXml/item1.xml`) align with `pkg.entry_names`,
+                // `classify_doctype_entry` keys, and `part_reached`.
+                let key = t.trim_start_matches('/').to_ascii_lowercase();
+                if r.role.kind() == Some("customXml") {
+                    set.insert(key.clone());
+                }
+                let next_rels = package::rels_part_name(t).to_ascii_lowercase();
+                if (incomplete || pkg.entry_names.contains(&key))
+                    && is_canonical_rels_name(&next_rels)
+                    && let Some(indices) = by_name.remove(&next_rels)
+                {
+                    pending.extend(indices);
+                }
+            }
+        }
+    }
+    set
+}
+
 /// Collect lowercased internal target paths for an official relationship kind from established
-/// relationships parts.
+/// relationships parts. Effectively external links (explicit or a DTD-defaulted external mode)
+/// never select a local target.
 fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
     observation_contract! {
         rules: "-";
@@ -4964,6 +5686,7 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
         }
         for r in &rp.rels {
             if r.role.kind() == Some(kind)
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 set.insert(t.to_ascii_lowercase());
@@ -4975,12 +5698,14 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
 
 /// Collect lowercased internal target paths for an official relationship kind from every
 /// relationships part, without the establishment gate [`relationship_targets`] applies.
+/// Effectively external links (explicit or a DTD-defaulted external mode) never select a local
+/// target.
 ///
 /// This mirrors the loader's `classified_xml_parts` exclusion (see `package.rs`), which
-/// collects `aFChunk` targets from all relationships parts, without a guard, and excludes a part
-/// from XML examination only when `exclusion_sound` and its other conditions hold (it is not an
-/// office document or role target, and it is a zip package). It exists
-/// solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
+/// collects internal `aFChunk` targets from all relationships parts, without an establishment
+/// guard, and excludes a part from XML examination only when `exclusion_sound` and its other
+/// conditions hold (it is not an office document or role target, and it is a zip package). It
+/// exists solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
 /// strength of an orphan relationships part must still receive its "contents were not
 /// examined" note, even though that relationships part is not established. The set feeds
 /// `check_dup_main`'s embedded determination, which controls both the coverage note and
@@ -5001,6 +5726,7 @@ fn relationship_targets_unfiltered(pkg: &Package, kind: &str) -> HashSet<String>
     for rp in &pkg.rels {
         for r in &rp.rels {
             if r.role.kind() == Some(kind)
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 set.insert(t.trim_start_matches('/').to_ascii_lowercase());
@@ -5050,6 +5776,15 @@ mod budget_tests {
 
     use super::*;
     use crate::{package, scan};
+
+    impl EntryConsumption {
+        pub(super) fn len(&self) -> usize {
+            self.direct_count + self.skipped_ids.len() + self.native_ids.len()
+        }
+        pub(super) fn is_empty(&self) -> bool {
+            self.direct_count == 0 && self.skipped_ids.is_empty() && self.native_ids.is_empty()
+        }
+    }
 
     /// Build an uncompressed in-memory zip archive with the specified entry names and payloads.
     fn tiny_zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -8933,6 +9668,53 @@ mod budget_tests {
         }
     }
 
+    /// PR #8303 round-2 item 1 (CodeRabbit 4765717021): native candidate loss applies only to
+    /// relationships bodies with a qualifying InkML target, regardless of case-spelling load order.
+    #[test]
+    fn cr8303_r2_item1_native_loss_applies_only_to_bodies_with_qualifying_ink_target() {
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:w14="{NS_W14}"><w:body><w:p><mc:AlternateContent><mc:Fallback><w14:contentPart r:id="rInk1"/><w14:contentPart r:id="rInk2"/></mc:Fallback></mc:AlternateContent></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/ink1.xml" ContentType="application/inkml+xml"/><Override PartName="/word/ink2.xml" ContentType="application/inkml+xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let ink_rels = rels(
+            r#"<Relationship Id="rInk1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="ink1.xml"/><Relationship Id="rInk2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="ink2.xml"/>"#,
+        );
+        let png_rels = rels(
+            r#"<Relationship Id="rPng" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="media/pic.png"/>"#,
+        );
+
+        for ink_first in [true, false] {
+            let mut entries = vec![
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc.clone()),
+                ("word/ink1.xml", b"<ink/>".to_vec()),
+                ("word/ink2.xml", b"<ink/>".to_vec()),
+                ("word/media/pic.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+            ];
+            if ink_first {
+                entries.push(("word/_rels/document.xml.rels", ink_rels.clone()));
+                entries.push(("WORD/_RELS/DOCUMENT.XML.RELS", png_rels.clone()));
+            } else {
+                entries.push(("WORD/_RELS/DOCUMENT.XML.RELS", png_rels.clone()));
+                entries.push(("word/_rels/document.xml.rels", ink_rels.clone()));
+            }
+            let report = validate_bytes_limited(&tiny_zip(&entries), Limits { facts: 1, ..Limits::default() });
+            let ct_mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+            assert_eq!(
+                ct_mismatches.len(),
+                1,
+                "ink_first={ink_first}: native loss must withhold InkML body while PNG body still draws CT-MISMATCH: {ct_mismatches:?}"
+            );
+            assert_eq!(ct_mismatches[0].part.as_deref(), Some("word/media/pic.png"), "ink_first={ink_first}: {:?}", ct_mismatches[0]);
+        }
+    }
+
     /// The #5982 exemption is per-owner: when the MAIN part's
     /// contentPart collection caps out, a different owner whose
     /// collection completed (here a header with no contentParts at
@@ -10116,13 +10898,33 @@ mod budget_tests {
             let pkg = package::load(&zip, &mut acc).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
             assert!(discovery_unavailable(&pkg, Some("word/document.xml")), "swap={swap}");
-            assert!(discovery_unavailable(&pkg, None), "swap={swap}");
+            // Under PR #8303's per-source duplicate inventory, duplicating only an owner's `.rels`
+            // does not taint the no-owner `[Content_Types].xml` discovery scope.
+            assert!(!discovery_unavailable(&pkg, None), "swap={swap}");
             assert!(!matches!(owner_rel_part(&pkg, "word/document.xml", "footnotes"), Resolution::Absent), "swap={swap}");
 
             let report = validate_bytes_limited(&zip, limits);
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
             assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "swap={swap}: {report:?}");
         }
+
+        // No-owner fallback scope (`owner = None`): duplicating `[Content_Types].xml` past the raw
+        // directory cap marks no-owner discovery unavailable.
+        let dup_ct = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct_main.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc_ref.clone()),
+                ("word/footnotes.xml", footnotes.clone()),
+                ("[Content_Xypes].xml", content_types()),
+            ]),
+            b"[Content_Xypes].xml",
+            b"[Content_Types].xml",
+        );
+        let mut ct_acc = Acc::with_limits(Limits { entries: 4, ..Limits::default() });
+        let ct_pkg = package::load(&dup_ct, &mut ct_acc).unwrap();
+        assert!(ct_pkg.directory_truncated && !ct_pkg.entries_truncated && !ct_pkg.identity_incomplete);
+        assert!(discovery_unavailable(&ct_pkg, None));
 
         // Glossary-owner conflicting `.rels` twins (no `_rels/.rels`, so story checks remain active even
         // when main/profile are unknown) must also withhold `REF-NOTE` in both orders.
@@ -10154,7 +10956,7 @@ mod budget_tests {
             let pkg = package::load(&zip, &mut acc).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "gloss swap={swap}");
             assert!(discovery_unavailable(&pkg, Some("word/glossary/document.xml")), "gloss swap={swap}");
-            assert!(discovery_unavailable(&pkg, None), "gloss swap={swap}");
+            assert!(!discovery_unavailable(&pkg, None), "gloss swap={swap}");
 
             let report = validate_bytes_limited(&zip, limits);
             assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "gloss swap={swap}: {report:?}");
@@ -10251,9 +11053,11 @@ mod budget_tests {
         }
     }
 
-    /// Issue #10756 (site 4): raw central-directory truncation must prevent `entry_point_profile` from
-    /// certifying `One(Transitional)` or `One(Strict)` when an unexamined `_rels/.rels` twin could
-    /// declare the opposing profile, and `check_document` must note the uncertain agreement.
+    /// Issue #10756 (site 4): an unexamined `_rels/.rels` twin past raw central-directory
+    /// truncation prevents direct `entry_point_profile` from certifying `One(Transitional)` (while
+    /// a lone visible Strict entry point still reports `One(Strict)`), marks `roots_ambiguous` so
+    /// `check_document` skips the profile query and story checks with the duplicate-root note (and
+    /// neither profile-specific note), and still registers the eight streaming scan rules.
     #[test]
     fn issue_10756_site4_entry_point_profile_directory_truncated() {
         let transitional_rels = package_rels();
@@ -10277,41 +11081,51 @@ mod budget_tests {
             let mut acc = Acc::with_limits(limits);
             let pkg = package::load(&zip, &mut acc).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            // Under PR #8303's finer duplicate-inventory rule, an unexamined duplicate `_rels/.rels`
+            // marks `roots_ambiguous = true`, so `check_document` skips the `entry_point_profile`
+            // block and story checks while reporting the duplicate `_rels/.rels` coverage note;
+            // direct `entry_point_profile(&pkg)` retains its per-order classification.
+            assert!(pkg.roots_ambiguous, "swap={swap}");
             let report = validate_bytes_limited(&zip, limits);
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("the package main is unproven because _rels/.rels is duplicated")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
+            assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+            assert!(report.checks_run.contains(&"XML-MALFORMED"), "swap={swap}: {:?}", report.checks_run);
+            for rule in [
+                "BOOKMARK-UNPAIRED",
+                "COMMENT-RANGE-UNPAIRED",
+                "PARAID-DUP",
+                "PARAID-VALUE",
+                "FLD-UNBALANCED",
+                "STRUCT-TC-NO-P",
+                "STRUCT-DELTEXT",
+                "STRUCT-MOVE-UNPAIRED",
+            ] {
+                assert!(report.checks_run.contains(&rule), "swap={swap} missing {rule}: {:?}", report.checks_run);
+            }
             if !swap {
-                // A lone visible Strict entry point stops document checks whichever way the unseen
-                // records complete (all Strict, or mixed), so the Strict stop is kept.
+                // A lone visible Strict entry point still reports One(Strict) when queried directly.
                 assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Strict)), "swap={swap}");
-                assert!(
-                    report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                assert!(
-                    !report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
             } else {
                 assert!(
                     matches!(package::entry_point_profile(&pkg), Resolution::Unknown(reason) if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN),
                     "swap={swap}: expected the uncertain-profile reason"
                 );
-                assert!(
-                    report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                assert!(
-                    !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
-                    "swap={swap}: {:?}",
-                    report.coverage_notes
-                );
-                // Story checks are skipped, yet the scan-emitted rules stay registered.
-                assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
-                assert!(report.checks_run.contains(&"BOOKMARK-UNPAIRED"), "swap={swap}: {:?}", report.checks_run);
             }
         }
 
@@ -10341,6 +11155,65 @@ mod budget_tests {
         let strict_report = validate_bytes_limited(&strict_zip, Limits::default());
         assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
         assert!(strict_report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{strict_report:?}");
+    }
+
+    /// Issue #10756 (site 4) reached-header regression: Strict-first, Transitional-last with
+    /// 20,000 distinct entries and a duplicate `_rels/.rels` at raw record 20,001, where the
+    /// document links a header carrying an unpaired bookmark. The streaming scan emits
+    /// `BOOKMARK-UNPAIRED` for the header and `checks_run` must list `BOOKMARK-UNPAIRED` (and the
+    /// other streaming scan rules) even though `roots_ambiguous` skips `check_story`.
+    #[test]
+    fn issue_10756_site4_duplicate_root_reached_header_registers_streaming_rules() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let transitional_rels = package_rels();
+        let strict_rels = rels(
+            r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+        );
+        let header_xml =
+            format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p><w:bookmarkStart w:id="0" w:name="unpaired"/></w:p></w:hdr>"#).into_bytes();
+        let doc_rels_hdr = rels(&format!(r#"<Relationship Id="rHdr" Type="{NS_R}/header" Target="header1.xml"/>"#));
+
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let write_file = |w: &mut zip::ZipWriter<Cursor<Vec<u8>>>, name: &str, data: &[u8]| {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+        };
+        write_file(&mut w, "[Content_Types].xml", &content_types_with_override("word/header1.xml", package::HEADER_CONTENT_TYPE));
+        write_file(&mut w, "_rels/.rels", &strict_rels);
+        write_file(&mut w, "word/document.xml", &document());
+        write_file(&mut w, "word/_rels/document.xml.rels", &doc_rels_hdr);
+        write_file(&mut w, "word/header1.xml", &header_xml);
+        // 5 files + 19,995 empty directories = 20,000 distinct entries; trailing duplicate `_rels/.rels` is record 20,001.
+        for i in 0..19_995 {
+            w.add_directory(format!("pad/d{i:05}/"), opts).unwrap();
+        }
+        write_file(&mut w, "_rels/.xels", &transitional_rels);
+        let zip = replace_same_len(&w.finish().unwrap().into_inner(), b"_rels/.xels", b"_rels/.rels");
+
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc).unwrap();
+        assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete);
+        assert!(pkg.roots_ambiguous);
+
+        let report = validate_bytes(&zip);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED" && f.part.as_deref() == Some("word/header1.xml")),
+            "expected BOOKMARK-UNPAIRED finding on reached header: {report:?}"
+        );
+        assert!(report.checks_run.contains(&"BOOKMARK-UNPAIRED"), "BOOKMARK-UNPAIRED must be listed in checks_run: {:?}", report.checks_run);
+        assert!(!report.checks_run.contains(&"REF-STYLE"), "{:?}", report.checks_run);
+        assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "{:?}", report.checks_run);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("the package main is unproven because _rels/.rels is duplicated")),
+            "{:?}",
+            report.coverage_notes
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{:?}", report.coverage_notes);
+        assert!(!report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)), "{:?}", report.coverage_notes);
     }
 
     /// Issue #10756 (site 4): withholding is a raw-directory gate; an entry-count cap alone keeps the
@@ -13095,6 +13968,326 @@ mod round8_fallback_contributor_tests {
         ] {
             let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
             assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
+        }
+    }
+}
+
+/// Fix-round-2 enumeration probes: owner selection, the owner graph, and the target
+/// content-type helper must all treat a DTD-defaulted External relationship as external.
+#[cfg(test)]
+mod cr8303_fix2_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    thread_local! {
+        static RELS_BINDINGS_CACHE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_rels_bindings_cache_build() {
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// A package whose main part declares a footnotes link and a customXml link, both carrying
+    /// the given TargetMode attribute text (empty = omitted, under an ATTLIST External default).
+    fn pkg_with_links(mode: &str) -> Package {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/><Override PartName="/word/data.xml" ContentType="text/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::FOOTNOTES_CONTENT_TYPE,
+        );
+        let root = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="main" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let links = format!(
+            r#"<Relationship Id="f" Type="{NS_R}/footnotes" Target="footnotes.xml"{mode}/><Relationship Id="c" Type="{NS_R}/customXml" Target="data.xml"{mode}/>"#
+        );
+        let doc_rels = if mode.is_empty() {
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>"#
+            )
+        } else {
+            format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>"#)
+        };
+        let doc = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+        let footnotes = format!(r#"<w:footnotes xmlns:w="{NS_W}"/>"#);
+        let bytes = zip_of(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", root.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/footnotes.xml", footnotes.as_bytes()),
+            ("word/data.xml", b"<data/>"),
+        ]);
+        let mut acc = Acc::default();
+        package::load(&bytes, &mut acc).unwrap()
+    }
+
+    #[test]
+    fn cr8303_fix2_owner_rel_part_skips_effectively_external_links() {
+        let internal = pkg_with_links(r#" TargetMode="Internal""#);
+        match owner_rel_part(&internal, "word/document.xml", "footnotes") {
+            Resolution::One(entry) => assert_eq!(entry.name, "word/footnotes.xml"),
+            _ => panic!("internal footnotes link must select the part"),
+        }
+        for (label, pkg) in [("explicit-external", pkg_with_links(r#" TargetMode="External""#)), ("dtd-defaulted-external", pkg_with_links(""))] {
+            let selection = owner_rel_part(&pkg, "word/document.xml", "footnotes");
+            assert!(!matches!(selection, Resolution::One(_)), "{label}: effectively external link must not select a local part");
+        }
+    }
+
+    #[test]
+    fn cr8303_fix2_owner_graph_does_not_traverse_effectively_external_links() {
+        let internal = pkg_with_links(r#" TargetMode="Internal""#);
+        let internal_graph = owner_index_map(&internal);
+        assert_eq!(part_owners(&internal_graph, "word/footnotes.xml"), vec![OwnerId(0)], "internal link must grant ownership");
+        for (label, pkg) in [("explicit-external", pkg_with_links(r#" TargetMode="External""#)), ("dtd-defaulted-external", pkg_with_links(""))] {
+            let graph = owner_index_map(&pkg);
+            let owners = part_owners(&graph, "word/footnotes.xml");
+            assert!(owners.is_empty(), "{label}: effectively external link must not grant ownership: {owners:?}");
+        }
+    }
+
+    #[test]
+    fn cr8303_fix2_rel_targets_content_type_requires_an_internal_relationship() {
+        let sees_text_xml = |pkg: &Package| {
+            let rp = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("word/_rels/document.xml.rels")).unwrap();
+            let rel = rp.rels.iter().find(|r| r.id.as_str() == "c").unwrap();
+            rel_targets_content_type(pkg, rel, "text/xml")
+        };
+        let internal = pkg_with_links(r#" TargetMode="Internal""#);
+        assert!(sees_text_xml(&internal), "internal link must see its target type");
+        for (label, pkg) in [("explicit-external", pkg_with_links(r#" TargetMode="External""#)), ("dtd-defaulted-external", pkg_with_links(""))] {
+            assert!(!sees_text_xml(&pkg), "{label}: an effectively external relationship is not internal");
+        }
+    }
+
+    /// PR #8303 fix round 2, finding 8: `retain_skipped_text_xml_refs` and `retain_native_ink_refs`
+    /// share a per-validation bindings cache keyed by lowercased `.rels` name, so each loaded
+    /// `.rels` body's `relationship_bindings` map is built at most once across many case-variant
+    /// XML owners and both retention passes, with identical observable findings and notes.
+    #[test]
+    fn fix2_finding8_retention_builds_each_rels_body_bindings_at_most_once() {
+        const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let owner_xml = format!(
+            r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:w14="{NS_W14}"><mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r><w:contentPart r:id="rT"/><w:contentPart r:id="rT2"/></w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent><w:p><w14:contentPart r:id="rI"/><w14:contentPart r:id="rI2"/></w:p></w:hdr>"#
+        )
+        .into_bytes();
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/text1.xml" ContentType="text/xml"/><Override PartName="/word/ink1.xml" ContentType="application/inkml+xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let rels_text = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rT" Type="{REL_NS}/customXml" Target="text1.xml"/><Relationship Id="rI" Type="{REL_NS}/customXml" Target="ink1.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let rels_png = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rT" Type="{REL_NS}/customXml" Target="media/pic.png"/><Relationship Id="rI" Type="{REL_NS}/customXml" Target="media/pic.png"/></Relationships>"#
+        )
+        .into_bytes();
+
+        let variant_name = |mask: usize| -> String {
+            let base = b"case";
+            let mut s = String::from("word/");
+            for (bit, &ch) in base.iter().enumerate() {
+                s.push(char::from(if (mask >> bit) & 1 == 1 { ch.to_ascii_uppercase() } else { ch }));
+            }
+            s.push_str(".xml");
+            s
+        };
+        let rels_variant_name = |mask: usize| -> String {
+            let base = b"case";
+            let mut s = String::from("word/_rels/");
+            for (bit, &ch) in base.iter().enumerate() {
+                s.push(char::from(if (mask >> bit) & 1 == 1 { ch.to_ascii_uppercase() } else { ch }));
+            }
+            s.push_str(".xml.rels");
+            s
+        };
+
+        let root_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let doc_xml = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let empty_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+
+        // 16 case-variant XML owners x 4 case-variant `.rels` bodies (2 exempting, 2 targeting PNG).
+        let mut owned_entries: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.clone()),
+            ("_rels/.rels".into(), root_rels.clone()),
+            ("word/document.xml".into(), doc_xml.clone()),
+            ("word/_rels/document.xml.rels".into(), empty_rels.clone()),
+            ("word/text1.xml".into(), b"<root/>".to_vec()),
+            ("word/ink1.xml".into(), br#"<ink xmlns="http://www.w3.org/2003/InkML"/>"#.to_vec()),
+            ("word/media/pic.png".into(), b"\x89PNG\r\n\x1a\n".to_vec()),
+        ];
+        for mask in 0..16 {
+            owned_entries.push((variant_name(mask), owner_xml.clone()));
+        }
+        for mask in 0..4 {
+            owned_entries.push((rels_variant_name(mask), if mask % 2 == 0 { rels_text.clone() } else { rels_png.clone() }));
+        }
+        let borrowed: Vec<(&str, &[u8])> = owned_entries.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let zip = zip_of(&borrowed);
+
+        // Uncapped run: each of the 4 `.rels` bodies is built exactly once (4, not 16 * 2 * 4 = 128).
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(0));
+        let report = validate_bytes(&zip);
+        let builds = RELS_BINDINGS_CACHE_BUILDS.with(std::cell::Cell::get);
+        assert_eq!(builds, 4, "each of the 4 case-variant .rels bodies must be built once, got {builds}");
+        let mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+        assert_eq!(mismatches.len(), 4, "expected CT-MISMATCH only for the 2 PNG bodies x 2 rels: {mismatches:?}");
+        assert!(mismatches.iter().all(|f| f.part.as_deref() == Some("word/media/pic.png")), "{mismatches:?}");
+
+        // Capped run (`facts: 1`): both retention passes still build each of the 4 bodies once and
+        // preserve the capped-exemption coverage notes.
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(0));
+        let capped_report = validate_bytes_limited(&zip, Limits { facts: 1, ..Limits::default() });
+        let capped_builds = RELS_BINDINGS_CACHE_BUILDS.with(std::cell::Cell::get);
+        assert_eq!(capped_builds, 4, "capped retention must still build each .rels body once, got {capped_builds}");
+        assert!(
+            capped_report.coverage_notes.iter().any(|n| n.contains("contentPart pairing exemptions")),
+            "capped retention must preserve exemption-loss note: {:?}",
+            capped_report.coverage_notes
+        );
+
+        // No-contentPart document: zero cache builds.
+        let plain_zip = zip_of(&[
+            ("[Content_Types].xml", ct.as_slice()),
+            ("_rels/.rels", root_rels.as_slice()),
+            ("word/document.xml", doc_xml.as_slice()),
+            ("word/_rels/document.xml.rels", empty_rels.as_slice()),
+        ]);
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(0));
+        let plain_report = validate_bytes(&plain_zip);
+        assert_eq!(plain_report.verdict, Verdict::Pass);
+        assert_eq!(RELS_BINDINGS_CACHE_BUILDS.with(std::cell::Cell::get), 0, "documents without contentPart refs must do 0 cache builds");
+    }
+
+    /// PR #8303 fix round 3: when `_rels/.rels` is absent from the examined prefix, genuine
+    /// identity loss (`pkg.identity_incomplete`) must preserve the `Unknown -> seed` fallback in
+    /// `established_custom_xml_targets`, whereas unrelated entry truncation alone (`entries_truncated`
+    /// with a complete suffix inventory proving `_rels/.rels` absent) must NOT seed.
+    #[test]
+    fn fix3_finding6_omitted_root_seeds_on_identity_incomplete_but_not_unrelated_truncation() {
+        const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/orphan.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE
+        )
+        .into_bytes();
+        let doc_xml = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let empty_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        let orphan_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let orphan_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rC" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let zip = zip_of(&[
+            ("[Content_Types].xml", ct.as_slice()),
+            ("word/document.xml", doc_xml.as_slice()),
+            ("word/_rels/document.xml.rels", empty_rels.as_slice()),
+            ("word/orphan.xml", orphan_xml.as_slice()),
+            ("word/_rels/orphan.xml.rels", orphan_rels.as_slice()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+
+        let mut acc = Acc::with_limits(Limits::default());
+        let mut pkg = package::load(&zip, &mut acc).expect("load package");
+        assert!(established_custom_xml_targets(&pkg).is_empty(), "absent root without loss must not seed");
+
+        // Unrelated entry truncation alone (suffix inventory proves `_rels/.rels` absent) must not seed.
+        pkg.entries_truncated = true;
+        assert!(established_custom_xml_targets(&pkg).is_empty(), "absent root with entries_truncated and empty suffix_rels must not seed");
+
+        // Genuine identity loss (`identity_incomplete`) preserves the Unknown -> seed fallback.
+        pkg.entries_truncated = false;
+        pkg.identity_incomplete = true;
+        assert!(
+            established_custom_xml_targets(&pkg).contains("customxml/item1.xml"),
+            "absent root under genuine identity_incomplete must preserve canonical sidecar seeding"
+        );
+    }
+
+    /// PR #8303 fix round 4: with `_rels/.rels` omitted, two fully read unrelated padding files
+    /// differing only by a leading slash (`pad/a.bin` and `/pad/a.bin`, 8 records total, in either
+    /// order) still set package-wide `pkg.identity_incomplete` for existing consumers via
+    /// `complete_slash_ambiguity`, but must NOT seed canonical sidecars in
+    /// `established_custom_xml_targets` — `customXml/item1.xml`'s `XML-DOCTYPE` must stay Warning.
+    #[test]
+    fn fix4_finding6_omitted_root_unrelated_reconciled_slash_pair_stays_warning() {
+        const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/orphan.xml" ContentType="{}"/><Override PartName="/customXml/item1.xml" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE
+        )
+        .into_bytes();
+        let doc_xml = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let empty_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        let orphan_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let orphan_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rC" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let item_xml = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+
+        for (label, first, second) in [("plain-then-slash", "pad/a.bin", "/pad/a.bin"), ("slash-then-plain", "/pad/a.bin", "pad/a.bin")] {
+            let zip = zip_of(&[
+                ("[Content_Types].xml", ct.as_slice()),
+                ("word/document.xml", doc_xml.as_slice()),
+                ("word/_rels/document.xml.rels", empty_rels.as_slice()),
+                ("word/orphan.xml", orphan_xml.as_slice()),
+                ("word/_rels/orphan.xml.rels", orphan_rels.as_slice()),
+                ("customXml/item1.xml", item_xml.as_slice()),
+                (first, b""),
+                (second, b""),
+            ]);
+
+            let mut acc = Acc::with_limits(Limits::default());
+            let mut pkg = package::load(&zip, &mut acc).expect("load package");
+            assert!(pkg.identity_incomplete, "{label}: package-wide identity_incomplete must remain set for existing consumers");
+            assert!(
+                !pkg.identity_incomplete_for("_rels/.rels"),
+                "{label}: reconciled unrelated slash collision must not mark _rels/.rels identity incomplete"
+            );
+            assert!(pkg.identity_incomplete_for("pad/a.bin"), "{label}: colliding part name itself remains identity incomplete");
+            assert!(
+                established_custom_xml_targets(&pkg).is_empty(),
+                "{label}: reconciled unrelated slash collision must not seed canonical sidecars"
+            );
+            // Fail-closed guard: truncation or a root-name collision still reports incomplete.
+            pkg.directory_truncated = true;
+            assert!(pkg.identity_incomplete_for("_rels/.rels"), "{label}: directory truncation must fail closed on identity_incomplete_for");
+            pkg.directory_truncated = false;
+            pkg.collapsed_names.insert("_RELS/.RELS".to_string());
+            assert!(pkg.identity_incomplete_for("_rels/.rels"), "{label}: root-name collision must fail closed on identity_incomplete_for");
+
+            let report = validate_bytes(&zip);
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{label}: expected PKG-DUP-ENTRY: {report:?}");
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: package still fails on PKG-DUP-ENTRY: {report:?}");
+            let f = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+                .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on customXml/item1.xml: {report:?}"));
+            assert_eq!(
+                (f.severity, f.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "{label}: 8-record unrelated slash pair must keep DOCTYPE Warning: {f:?}"
+            );
+            assert!(!f.message.contains("see corpus/EVIDENCE.md"), "{label}: must use UNMEASURED message: {f:?}");
         }
     }
 }

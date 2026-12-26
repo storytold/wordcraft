@@ -9,6 +9,7 @@ use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
 use crate::Acc;
+use crate::observed::{CompleteSet, Observed};
 use crate::resolution::Resolution;
 use crate::scan::ParseGuard;
 
@@ -87,6 +88,8 @@ pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxml
 /// One zip entry, held once for every check.
 pub(crate) struct Entry {
     pub name: String,
+    /// Zero-based reader entry offset (`0..zip.len()`).
+    pub offset: usize,
     /// `None` when the part is a directory, too large, or could not be decompressed.
     pub bytes: Option<Vec<u8>>,
     pub is_dir: bool,
@@ -109,6 +112,104 @@ struct ContentTypeEntry {
     is_xml: bool,
 }
 
+/// One stored spelling of a package part in the canonical case-insensitive name index.
+pub(crate) struct IndexedPart {
+    /// Stored entry name (leading `/` stripped).
+    pub name: String,
+    /// Zero-based reader entry offset (`0..zip.len()`).
+    pub offset: usize,
+    /// Index into [`Package::entries`], or `None` when the entry lies past `limits.entries`.
+    pub entry_index: Option<usize>,
+}
+
+/// Precomputed summary of distinct Override content types declared for one canonical part name.
+/// Maintained incrementally as Overrides are recorded so repeated relationship checks and
+/// exemption-qualification paths never copy or linearly scan the conflict set.
+#[derive(Default)]
+pub(crate) struct OverrideTypeSummary {
+    /// Whether any recorded Override for this part declares `text/xml` (ASCII case-insensitive).
+    pub has_text_xml: bool,
+    /// Whether any recorded Override for this part declares `application/inkml+xml` (ASCII case-insensitive).
+    pub has_ink_ml: bool,
+    /// Up to two lexicographically smallest distinct Override types (for O(1) non-customXml mismatch selection).
+    first_two: [Option<String>; 2],
+    /// Lexicographically smallest non-`application/xml` Override outside `text/xml` and `application/inkml+xml`.
+    first_direct_non_xml: Option<String>,
+    /// Lexicographically smallest ASCII case-insensitive `text/xml` Override spelling.
+    first_text_xml: Option<String>,
+    /// Lexicographically smallest ASCII case-insensitive `application/inkml+xml` Override spelling.
+    first_ink_ml: Option<String>,
+}
+
+impl OverrideTypeSummary {
+    /// Record one newly-inserted distinct Override content type string.
+    fn record(&mut self, value: &str) {
+        match (&self.first_two[0], &self.first_two[1]) {
+            (None, _) => self.first_two[0] = Some(value.to_string()),
+            (Some(a), None) => {
+                if value < a.as_str() {
+                    self.first_two[1] = self.first_two[0].take();
+                    self.first_two[0] = Some(value.to_string());
+                } else {
+                    self.first_two[1] = Some(value.to_string());
+                }
+            }
+            (Some(a), Some(b)) => {
+                if value < a.as_str() {
+                    self.first_two[1] = self.first_two[0].take();
+                    self.first_two[0] = Some(value.to_string());
+                } else if value < b.as_str() {
+                    self.first_two[1] = Some(value.to_string());
+                }
+            }
+        }
+        if value.eq_ignore_ascii_case("text/xml") {
+            self.has_text_xml = true;
+            if self.first_text_xml.as_deref().is_none_or(|cur| value < cur) {
+                self.first_text_xml = Some(value.to_string());
+            }
+        } else if value.eq_ignore_ascii_case("application/inkml+xml") {
+            self.has_ink_ml = true;
+            if self.first_ink_ml.as_deref().is_none_or(|cur| value < cur) {
+                self.first_ink_ml = Some(value.to_string());
+            }
+        } else if value != XML_CONTENT_TYPE && self.first_direct_non_xml.as_deref().is_none_or(|cur| value < cur) {
+            self.first_direct_non_xml = Some(value.to_string());
+        }
+    }
+
+    /// Whether at least two distinct Override content types were recorded for this part.
+    pub(crate) fn is_conflicting(&self) -> bool {
+        self.first_two[1].is_some()
+    }
+
+    /// Lexicographically smallest distinct Override type differing from `want`.
+    pub(crate) fn first_mismatch(&self, want: &str) -> Option<&str> {
+        let first = self.first_two[0].as_deref()?;
+        if first != want { Some(first) } else { self.first_two[1].as_deref() }
+    }
+
+    /// At most three deterministic per-tier mismatch representatives for `customXml` (excluding
+    /// `application/xml`), ordered lexicographically to match `BTreeSet` traversal order.
+    pub(crate) fn custom_xml_representatives(&self) -> ([Option<&str>; 3], usize) {
+        let mut out = [None; 3];
+        let mut len = 0usize;
+        for rep in [self.first_direct_non_xml.as_deref(), self.first_text_xml.as_deref(), self.first_ink_ml.as_deref()].into_iter().flatten() {
+            out[len] = Some(rep);
+            len += 1;
+        }
+        // Sort the at-most-3 present representatives lexicographically (insertion sort on <= 3 items).
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 && out[j] < out[j - 1] {
+                out.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        (out, len)
+    }
+}
+
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
 /// Recorded content-type values have their `type/subtype` essence lowercased once at parse time
 /// while preserving any `;...` parameter text verbatim.
@@ -119,6 +220,10 @@ pub(crate) struct ContentTypes {
     /// Every (normalized) value declared by an Override for a part name, including conflicting
     /// ones: a conflicted declaration may still carry a type a lookup asks for.
     override_values: HashMap<String, HashSet<String>>,
+    /// All distinct content types declared for each canonical Override part name.
+    override_types: HashMap<String, BTreeSet<String>>,
+    /// Precomputed per-part Override summaries for O(1) conflict-set queries.
+    override_summaries: HashMap<String, OverrideTypeSummary>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
     defaults: HashMap<String, ContentTypeEntry>,
@@ -222,6 +327,54 @@ impl ContentTypes {
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
         self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
     }
+
+    /// Precomputed summary for `part` when conflicting Override content types exist.
+    pub(crate) fn conflicting_override_summary(&self, part: &str) -> Option<&OverrideTypeSummary> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.override_summaries*1";
+            scope: "precomputed summary of conflicting Override content types for one canonical part name";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "presence-only lookup of conflicting Override summaries; never establishes absence";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        self.override_summaries.get(&part).filter(|summary| summary.is_conflicting())
+    }
+
+    /// Distinct Override content types declared for `part` when conflicting Override types exist.
+    pub(crate) fn conflicting_override_types(&self, part: &str) -> Option<&BTreeSet<String>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.override_types*1,type.BTreeSet*1";
+            scope: "conflicting Override content types declared for one canonical part name";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "presence-only lookup of conflicting Override types; never establishes absence";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        self.override_types.get(&part).filter(|types| types.len() > 1)
+    }
+
+    /// Part names whose Override declares `content_type` (case-insensitive), across all recorded
+    /// Override declarations (including those superseded by a later conflicting Override).
+    pub(crate) fn overrides_for<'a>(&'a self, content_type: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        observation_contract! {
+            rules: "-";
+            collections: "field.override_types*1";
+            scope: "declared Override part targets for a single content type across all recorded Override declarations";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "presence-only iteration over recorded Override targets; never establishes absence";
+            package_loss: "independent";
+        }
+
+        self.override_types
+            .iter()
+            .filter(move |(_, types)| types.iter().any(|ct| ct.eq_ignore_ascii_case(content_type)))
+            .map(|(part, _)| part.as_str())
+    }
 }
 
 /// Recognized relationship classification, parsed once when loading the declaration.
@@ -261,6 +414,20 @@ pub(crate) struct Rel {
     /// `None` for external targets. Matched against stored entry names, which are never decoded.
     pub target_spelled: Option<String>,
     pub external: bool,
+    /// True when the relationships part established a recognized
+    /// `<!ATTLIST Relationship TargetMode CDATA "External">` default applying to this
+    /// unprefixed `<Relationship>` element with no explicit `TargetMode` attribute.
+    pub dtd_defaulted_external: bool,
+    /// True when an omitted `TargetMode` attribute could not be settled as Internal or External
+    /// (for example due to an unmodeled DTD subset or parse uncertainty invalidating a DTD default).
+    pub mode_unresolved: bool,
+}
+
+impl Rel {
+    /// Whether this relationship is external either explicitly or via a recognized DTD default.
+    pub(crate) fn is_effective_external(&self) -> bool {
+        self.external || self.dtd_defaulted_external
+    }
 }
 
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
@@ -327,6 +494,12 @@ pub(crate) struct RelsPart {
     pub rels: Vec<Rel>,
     /// Later relationships were not examined, so missing IDs/kinds are unknown.
     pub incomplete: bool,
+    /// Unexamined markup or DTD defaults could still hide an internal relationship edge.
+    pub edges_incomplete: bool,
+    /// Declaration or XML parse budgets truncated this relationships part.
+    pub truncated: bool,
+    /// The relationships body could not be read or decoded, so none of its declarations were examined.
+    pub unreadable: bool,
     /// A negative package-wide target lookup requires a well-formed OPC container with no lost declarations.
     pub inventory_complete: bool,
 }
@@ -376,16 +549,32 @@ pub(crate) struct Package {
     pub entries: Vec<Entry>,
     /// Case-insensitive index of non-directory entries in `entries`, built once at load time.
     entry_index: HashMap<String, EntrySlot>,
+    /// Canonical case-insensitive index from lowercased part name to every stored case-variant
+    /// in prefix-then-suffix reader offset order (all loaded `entry_index: Some(_)` variants precede
+    /// any boundary-straddling `entry_index: None` suffix variants).
+    pub name_index: HashMap<String, Vec<IndexedPart>>,
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
     /// Lowercased view of `collapsed_names`, populated only when `collapsed_names` is non-empty.
     collapsed_names_lower: HashSet<String>,
+    /// Decoded, leading-slash-trimmed names whose exact reader key collapsed multiple records
+    /// in the zip reader (hiding at least one body).
+    reader_collapsed_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
+    settings_in_entry_suffix: bool,
+    /// Lowercased `.rels` entry names lying past `limits.entries` in the reader's name table.
+    suffix_rels: Option<CompleteSet<String>>,
+    /// Lowercased, leading-slash-trimmed names of every non-directory entry past `limits.entries`
+    /// in the reader's name table; `None` when that inventory cannot be proven complete.
+    suffix_names: Option<CompleteSet<String>>,
     pub rels: Vec<RelsPart>,
     /// Case-insensitive index of `rels` by part name, built once at load time.
     rels_index: HashMap<String, RelIndices>,
     pub main: Resolution<String>,
+    /// Main target established by a complete, unambiguous root relationships source,
+    /// even when the archive body budget prevents ordinary owner-dependent checks.
+    pub observed_main: Option<String>,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
@@ -394,17 +583,36 @@ pub(crate) struct Package {
     pub reachable: HashSet<String>,
     /// Leading-slash-trimmed view of `reachable`, populated only when any entry starts with `/`.
     pub reachable_trimmed: HashSet<String>,
+    /// Whether the rooted reachability walk met an open frontier from truncation, unexamined
+    /// duplicate records, or reader-collapsed relationship bodies.
+    pub reachability_truncated: bool,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
+    /// Whether XML part classification observed every relationship declaration and manifest
+    /// declaration that can classify a part as XML. False when entry discovery, any `.rels` part,
+    /// or `[Content_Types].xml` discovery was incomplete.
+    pub xml_parts_complete: bool,
     /// The archive declared more entries than the entry budget: the
     /// examined entry list is a prefix, so a part absent from
     /// `entries` is not proven absent from the archive.
     pub entries_truncated: bool,
+    /// The raw directory prefix ended before the declared record count.
+    pub directory_prefix_truncated: bool,
+    /// The raw zip central directory held more records than the entry budget and has unexamined
+    /// reader-collapsed duplicate records past the prefix (`dir.total != unique_count + reader_excess`),
+    /// counted on exact decoded names before leading-slash removal.
+    pub unexamined_reader_dups: bool,
+    /// Canonical keys with repeated reader records past the reporting prefix.
+    /// Unknown when suffix metadata could not be reconciled with the reader.
+    unexamined_duplicate_names: Option<SuffixDuplicates>,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
+    /// `identity_incomplete` was set solely by `complete_slash_ambiguity` on a complete,
+    /// exact-key-reconciled central directory with zero residual and no unnamed unreadable entry.
+    identity_reconciled_slash_only: bool,
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     pub directory_truncated: bool,
@@ -549,7 +757,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "access.missing*2,field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -590,11 +798,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 match name {
                     // A directory entry: never register it as a part (the readable path skips
                     // directories too, and the unreadable path must not invent one).
-                    Some(n) if n.ends_with('/') => entries.push(blank_entry(n, true)),
+                    Some(n) if n.ends_with('/') => entries.push(blank_entry(n, i, true)),
                     // Register the part as present-but-unchecked. Its content is marked unavailable,
                     // which is what makes every cross-part check that would conclude absence from it
                     // skip; the marker, not the mere registration, is the mechanism.
-                    Some(n) => entries.push(blank_entry(n, false)),
+                    Some(n) => entries.push(blank_entry(n, i, false)),
                     // `name_for_index` and `by_index` index the same table and the loop is bounded
                     // by `zip.len()`, so this should be unreachable. If it happens, an entry of
                     // unknown identity exists: it could be any part, so no absence conclusion is
@@ -606,20 +814,20 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         };
         let name = f.name().trim_start_matches('/').to_string();
         if f.is_dir() {
-            entries.push(blank_entry(name, true));
+            entries.push(blank_entry(name, i, true));
             continue;
         }
         let size = f.size();
         if size > limits.part_bytes {
             acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
             acc.set_incomplete();
-            entries.push(blank_entry(name, false));
+            entries.push(blank_entry(name, i, false));
             continue;
         }
         if total.saturating_add(size) > limits.total_bytes {
             acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
             acc.set_incomplete();
-            entries.push(blank_entry(name, false));
+            entries.push(blank_entry(name, i, false));
             continue;
         }
         let remaining_total = limits.total_bytes.saturating_sub(total);
@@ -630,17 +838,17 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, i, false));
             }
             Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
                 total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, i, false));
             }
             Ok(_) => {
                 total = total.saturating_add(buf.len() as u64);
-                entries.push(text_entry(name, buf));
+                entries.push(text_entry(name, i, buf));
             }
             Err(_) => {
                 // Count partially decompressed bytes from corrupt streams against the package
@@ -650,7 +858,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 // depended on it could not run. (This subsumes the old main-part special case.)
                 acc.note(format!("part {name} could not be decompressed and was not checked"));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, i, false));
             }
         }
     }
@@ -667,12 +875,26 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     }
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (mut collapsed_names, reader_collapsed_names, unexplained, reconciled_slash_only, unexamined_reader_dups) =
+        check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let identity_reconciled_slash_only = !unknown_unreadable && reconciled_slash_only;
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
     }
     check_case_collisions(cd.as_ref(), &entries, acc);
+    let name_index = build_name_index(&entries, &zip, limit, acc);
+    let directory_prefix_truncated = cd.as_ref().is_some_and(|dir| dir.truncated);
+    if directory_prefix_truncated {
+        // The reader can load both spellings even when the raw directory prefix
+        // misses one. Guard the same slash-normalized keys used by the checks.
+        let mut loaded_names = HashSet::new();
+        for entry in entries.iter().filter(|entry| !entry.is_dir) {
+            if !loaded_names.insert(entry.name.as_str()) {
+                collapsed_names.insert(entry.name.clone());
+            }
+        }
+    }
 
     let ct_at = entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
     acc.ran("PKG-NO-CONTENT-TYPES");
@@ -708,6 +930,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
 
+    // Use the reader's indexed name inventory: bodies outside the entry
+    // budget can still be classified by their effective manifest content type.
+    let settings_in_entry_suffix =
+        zip.file_names().skip(limit).any(|name| !name.ends_with(['/', '\\']) && content_types.of(name) == Some(SETTINGS_CONTENT_TYPE));
     let mut rels = load_rels(&entries, acc);
     align_targets_with_entries(&entries, &mut rels, !entries_truncated && !unknown_unreadable);
 
@@ -716,13 +942,18 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
     // role.
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let package_rels_present = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
-    let discovery_complete = !entries_truncated
-        && !unknown_unreadable
-        && !directory_truncated
-        && !package_rels_unavailable
-        && !package_rels.is_some_and(|rp| rp.incomplete);
-    let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
+    let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
+    let (xml_parts, xml_parts_complete) = classified_xml_parts(
+        &entries,
+        &content_types,
+        &rels,
+        &collapsed_names,
+        !entries_truncated && !unknown_unreadable,
+        unexamined_reader_dups,
+        discovery_complete,
+    );
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -732,25 +963,32 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         }
     }
 
+    let unexamined_duplicate_names = cd.as_ref().filter(|_| unexamined_reader_dups).and_then(|dir| suffix_duplicate_names(bytes, dir, &zip));
+    let root_has_unexamined_duplicate =
+        unexamined_reader_dups && unexamined_duplicate_names.as_ref().is_none_or(|names| !names.folded.missing(&"_rels/.rels".to_string()));
     acc.ran("PKG-NO-MAIN");
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
-    let main_ambiguous = package_rels_collapsed || competing_targets(package_rels, is_office_document_relationship);
-    let main_loss = match (package_rels_collapsed, main_ambiguous) {
-        (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
-        (false, true) => Some(
-            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
-        ),
-        (false, false) => None,
-    };
-    if let Some(note) = main_loss {
-        acc.note(note.to_string());
-        acc.set_incomplete();
-    }
+    let suffix_rels = suffix_rels_set(&zip, limit);
+    let suffix_names = suffix_names_set(&zip, limit);
+    let root_in_entry_suffix = suffix_rels.as_ref().is_none_or(|names| !names.missing(&"_rels/.rels".to_string()));
+    let root_variants = name_index.get("_rels/.rels").map_or(&[][..], Vec::as_slice);
+    let package_rels_duplicated =
+        package_rels_collapsed || root_has_unexamined_duplicate || (package_rels_present && root_in_entry_suffix) || root_variants.len() > 1;
+    let main_ambiguous = package_rels_duplicated || competing_targets(package_rels, is_office_document_relationship);
+    note_main_ambiguity(package_rels_duplicated, main_ambiguous, root_variants, acc);
     let main = package_rels
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
-    let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
+    let observed_main = main.clone().filter(|_| {
+        !unknown_unreadable
+            && !main_ambiguous
+            && !root_has_unexamined_duplicate
+            && !root_in_entry_suffix
+            && package_rels.is_some_and(|rp| !rp.incomplete)
+    });
+    let main_discovery_complete = discovery_complete && !(package_rels_present && main.is_none() && unexamined_reader_dups);
+    let main = main_selection(main, package_rels_duplicated, main_ambiguous, main_discovery_complete);
     if matches!(main, Resolution::Absent) {
         acc.add(&crate::PKG_NO_MAIN, None, no_main_message(package_rels));
     }
@@ -758,12 +996,107 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         Resolution::One(name) => Some(name.as_str()),
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
     };
+    let glossary = load_glossary(
+        &entries,
+        &content_types,
+        &rels,
+        main_name,
+        !entries_truncated && !unknown_unreadable && !directory_truncated,
+        main_ambiguous,
+        acc,
+    );
+    let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
+    let roots_ambiguous = main_ambiguous || glossary_ambiguous;
+    let entry_index = build_entry_index(&entries);
+    let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
+    let rels_index = build_rels_index(&rels);
+    let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
+    let (reachable, _, reachability_truncated, _) =
+        reachability(&rels, &reader_collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
+    let reachable_trimmed = build_reachable_trimmed(&reachable);
+    Some(Package {
+        entries,
+        entry_index,
+        name_index,
+        collapsed_names,
+        collapsed_names_lower,
+        reader_collapsed_names,
+        content_types,
+        content_types_present,
+        settings_in_entry_suffix,
+        suffix_rels,
+        suffix_names,
+        rels,
+        rels_index,
+        main,
+        observed_main,
+        glossary,
+        roots_ambiguous,
+        reachable,
+        reachable_trimmed,
+        reachability_truncated,
+        entry_names,
+        xml_parts,
+        xml_parts_complete,
+        entries_truncated,
+        directory_prefix_truncated,
+        unexamined_reader_dups,
+        unexamined_duplicate_names,
+        identity_incomplete: unknown_unreadable,
+        identity_reconciled_slash_only,
+        directory_truncated,
+    })
+}
+
+fn note_main_ambiguity(package_rels_duplicated: bool, main_ambiguous: bool, root_variants: &[IndexedPart], acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeSet*1,type.Vec*1";
+        scope: "canonical main-owner ambiguity and duplicate root-relationships reporting";
+        loss: "duplicate or competing _rels/.rels records";
+        fallback: "record owner-unresolved coverage note and mark Incomplete";
+        package_loss: "independent";
+    }
+
+    let main_loss = match (package_rels_duplicated, main_ambiguous) {
+        (true, _) => {
+            let distinct: BTreeSet<&str> = root_variants.iter().map(|v| v.name.as_str()).collect();
+            if distinct.len() > 1 {
+                let names: Vec<&str> = distinct.into_iter().collect();
+                Some(format!(
+                    "the package main is unproven because competing root relationships exist ({}); owner-dependent checks were skipped",
+                    names.join(", ")
+                ))
+            } else {
+                Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined".to_string())
+            }
+        }
+        (false, true) => Some(
+            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped"
+                .to_string(),
+        ),
+        (false, false) => None,
+    };
+    if let Some(note) = main_loss {
+        acc.note(note);
+        acc.set_incomplete();
+    }
+}
+
+fn load_glossary(
+    entries: &[Entry],
+    content_types: &ContentTypes,
+    rels: &[RelsPart],
+    main_name: Option<&str>,
+    entries_complete: bool,
+    main_ambiguous: bool,
+    acc: &mut Acc,
+) -> Resolution<String> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable && !directory_truncated)
+        glossary_part(entries, content_types, rels, main_name, entries_complete)
     };
-    let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
         acc.note(format!("ambiguous glossaryDocument selection: {reason}; owner-dependent document checks were skipped"));
         acc.set_incomplete();
@@ -773,33 +1106,199 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         ));
         acc.set_incomplete();
     }
-    let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let reachable = reachability(&rels, main_name);
-    let reachable_trimmed = build_reachable_trimmed(&reachable);
-    let entry_index = build_entry_index(&entries);
-    let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
-    let rels_index = build_rels_index(&rels);
-    let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
-    Some(Package {
-        entries,
-        entry_index,
-        collapsed_names,
-        collapsed_names_lower,
-        content_types,
-        content_types_present,
-        rels,
-        rels_index,
-        main,
-        glossary,
-        roots_ambiguous,
-        reachable,
-        reachable_trimmed,
-        entry_names,
-        xml_parts,
-        entries_truncated,
-        identity_incomplete: unknown_unreadable,
-        directory_truncated,
-    })
+    glossary
+}
+
+impl Package {
+    /// All stored case-variants recorded for `name` (case-insensitive, leading `/` stripped).
+    pub(crate) fn indexed_parts(&self, name: &str) -> &[IndexedPart] {
+        observation_contract! {
+            rules: "-";
+            collections: "field.name_index*1,type.Vec*1";
+            scope: "all stored case-variant spellings and offsets for one canonical part name";
+            loss: "entries beyond the body limit carry entry_index = None";
+            fallback: "callers evaluate the complete set and treat any entry_index = None as incomplete";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/').to_ascii_lowercase();
+        self.name_index.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `name` has no loaded entry body in `self.entries`, or has an unexamined suffix variant.
+    /// Relies on `build_name_index`'s prefix-then-suffix insertion order so checking the last variant
+    /// is O(1) regardless of how many case-variant spellings share the folded key.
+    fn has_unexamined_body(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1,field.entry_index*1";
+            scope: "one canonical part name against the loaded name index and the reader's complete suffix name inventory";
+            loss: "suffix inventory unavailable treated as potentially present";
+            fallback: "an absent name is missing, not omitted; an unknown inventory keeps the part potentially unexamined";
+            package_loss: "independent";
+        }
+
+        let parts = self.indexed_parts(name);
+        match parts.last() {
+            // No stored variant is indexed: the part is unexamined only when the reader's complete
+            // suffix name inventory (or its absence) cannot rule the name out.
+            None => self.suffix_names.as_ref().is_none_or(|names| !names.missing(&name.trim_start_matches('/').to_ascii_lowercase())),
+            Some(last) => {
+                #[cfg(test)]
+                crate::resolution_tests::record_name_index_variant_visit();
+                last.entry_index.is_none()
+            }
+        }
+    }
+
+    /// Whether any `.rels` entry matching `name` (case-insensitive) lies in the unexamined entry suffix.
+    pub(crate) fn rels_in_entry_suffix(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "lowercased .rels entry names beyond the entry body budget";
+            loss: "unknown suffix relationships inventory treated as potentially present";
+            fallback: "positive presence indicates an unexamined relationships part in the suffix";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/').to_ascii_lowercase();
+        self.suffix_rels.as_ref().is_none_or(|names| !names.missing(&key))
+    }
+
+    /// Whether the zip reader collapsed multiple archive records for `name` (case-insensitive,
+    /// leading `/` stripped) onto one exact reader key, hiding at least one body. Unlike
+    /// `collapsed_names`, a leading-slash pair whose distinct exact keys were both delivered by
+    /// the reader is not reported here.
+    pub(crate) fn has_reader_collapsed_duplicate(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.reader_collapsed_names*1";
+            scope: "exact-key reader-collapsed archive duplicates for one canonical part name";
+            loss: "zip reader collapsed identical decoded names onto one retained entry body";
+            fallback: "return true when at least one competing body was hidden by the reader";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/');
+        self.reader_collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(key))
+    }
+
+    /// Whether package-wide `identity_incomplete` could still conceal a part matching `name`
+    /// (case-insensitive, leading `/` stripped). Preserves `identity_incomplete` unchanged for
+    /// package-wide consumers, while distinguishing a complete, exact-key-reconciled slash
+    /// collision on unrelated names from an identity loss that could hide `name`.
+    pub(crate) fn identity_incomplete_for(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.collapsed_names*1";
+            scope: "part-scoped identity completeness distinguishing unreconciled identity loss from a fully reconciled slash collision on unrelated names";
+            loss: "unnamed unreadable entry, non-zero directory residual, truncation, or a collision matching this part name";
+            fallback: "return true whenever identity loss could conceal this part";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/');
+        self.identity_incomplete
+            && (!self.identity_reconciled_slash_only
+                || self.entries_truncated
+                || self.directory_truncated
+                || self.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(key)))
+    }
+
+    /// Whether an unexamined record can contribute a competing body for this part.
+    pub(crate) fn has_unexamined_duplicate(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "a single canonical source key in the raw directory suffix";
+            loss: "suffix metadata cannot be reconciled with the reader";
+            fallback: "treat an unreconciled suffix as possible competition";
+            package_loss: "independent";
+        }
+
+        self.unexamined_reader_dups && self.unexamined_duplicate_names.as_ref().is_none_or(|names| !names.folded.missing(&name.to_ascii_lowercase()))
+    }
+
+    /// XML consumption reads the selected facts for this exact stored spelling.
+    pub(crate) fn has_unexamined_scanned_duplicate(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "the exact stored spelling of the scanned XML source";
+            loss: "suffix metadata cannot be reconciled with the reader";
+            fallback: "treat an unreconciled suffix as possible competition";
+            package_loss: "independent";
+        }
+
+        self.unexamined_reader_dups && self.unexamined_duplicate_names.as_ref().is_none_or(|names| !names.exact.missing(&name.to_string()))
+    }
+}
+
+/// Whether archive entry truncation or unexamined reader-collapsed duplicates left settings-part
+/// discovery incomplete (without falsely flagging complete settings or settings-free packages).
+pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*4,field.entries*1,field.incomplete*3,field.reachable*2,field.rels*6";
+        scope: "package settings-part discovery sources under archive truncation or unexamined duplicates";
+        loss: "entry cap or unexamined reader-collapsed duplicates leaving settings discovery incomplete";
+        fallback: "report discovery incompleteness only when a missing discovery source or unexamined duplicate can supply or alter a settings part";
+        package_loss: "independent";
+    }
+
+    let observed_or_main = match &pkg.main {
+        Resolution::One(name) => Some(name.as_str()),
+        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => pkg.observed_main.as_deref(),
+    };
+    let body_loss = if pkg.entries_truncated {
+        if pkg.identity_incomplete {
+            return true;
+        }
+        pkg.settings_in_entry_suffix
+            || pkg.rels_in_entry_suffix("_rels/.rels")
+            || observed_or_main.is_some_and(|m| {
+                let want = rels_part_name(m);
+                pkg.rels_in_entry_suffix(&want) || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete)
+            })
+            || pkg.reachable.iter().any(|part| pkg.rels_in_entry_suffix(&rels_part_name(part)))
+            || pkg
+                .rels
+                .iter()
+                .any(|rp| rp.incomplete && crate::rels_owner_name(&rp.name).is_some_and(|owner| pkg.reachable.contains(&owner.to_ascii_lowercase())))
+            || pkg.rels.iter().any(|rp| {
+                rp.rels.iter().any(|r| {
+                    !r.is_effective_external()
+                        && r.role.kind() == Some("settings")
+                        && r.target_abs.as_deref().is_some_and(|t| pkg.has_unexamined_body(t))
+                })
+            })
+            || pkg.content_types.incomplete
+            || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| pkg.has_unexamined_body(part))
+    } else {
+        false
+    };
+    let dup_loss = if pkg.unexamined_reader_dups {
+        pkg.has_unexamined_duplicate("[Content_Types].xml")
+            || pkg.has_unexamined_duplicate("_rels/.rels")
+            || observed_or_main.is_some_and(|m| pkg.has_unexamined_duplicate(&rels_part_name(m)))
+            || pkg.rels.iter().any(|rp| {
+                pkg.has_unexamined_duplicate(&rp.name)
+                    || rp.rels.iter().any(|r| {
+                        !r.is_effective_external()
+                            && r.role.kind() == Some("settings")
+                            && r.target_abs.as_deref().is_some_and(|t| pkg.has_unexamined_duplicate(t))
+                    })
+            })
+            || pkg
+                .entries
+                .iter()
+                .any(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(SETTINGS_CONTENT_TYPE) && pkg.has_unexamined_duplicate(&e.name))
+            || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| pkg.has_unexamined_duplicate(part))
+    } else {
+        false
+    };
+    body_loss || dup_loss
 }
 
 fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambiguous: bool, discovery_complete: bool) -> Resolution<String> {
@@ -908,13 +1407,13 @@ pub(crate) fn glossary_part(
 
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
 /// unavailable (a directory has no content to be unavailable).
-fn blank_entry(name: String, is_dir: bool) -> Entry {
-    Entry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
+fn blank_entry(name: String, offset: usize, is_dir: bool) -> Entry {
+    Entry { name, offset, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
 }
 
 /// A file entry whose bytes are held: text parts are decoded once, strictly. A decode failure means
 /// the content is present but unreadable, so its text is unavailable to any consumer.
-fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
+fn text_entry(name: String, offset: usize, bytes: Vec<u8>) -> Entry {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -933,7 +1432,7 @@ fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
         (None, None)
     };
     let content_unavailable = decode_error.is_some();
-    Entry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
+    Entry { name, offset, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).
@@ -991,11 +1490,19 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 /// The single classification of XML parts (J4), used by loading, decoding and `check_xml`: a part
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
 /// relationship part, or a part reached through a recognised XML relationship role. Returns the
-/// lowercased names.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], discovery_complete: bool) -> HashSet<String> {
+/// lowercased names and whether both role-target and manifest discovery were complete.
+fn classified_xml_parts(
+    entries: &[Entry],
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    collapsed_names: &HashSet<String>,
+    entries_complete: bool,
+    unexamined_reader_dups: bool,
+    discovery_complete: bool,
+) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,field.incomplete*1,field.rels*1,type.HashSet*9";
+        collections: "field.bytes*1,field.incomplete*3,field.rels*1,type.HashSet*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1003,14 +1510,14 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
     }
 
     let mut role_targets: HashSet<String> = HashSet::new();
+    let has_collapsed_rels = collapsed_names.iter().any(|n| n.to_ascii_lowercase().ends_with(".rels") && rels_dir(n).is_some());
+    let mut role_targets_complete = entries_complete && !has_collapsed_rels && !(unexamined_reader_dups && !rels.is_empty());
     let mut alt_chunk_targets: HashSet<String> = HashSet::new();
     let mut office_document_targets: HashSet<String> = HashSet::new();
-    // An unreadable or partly examined relationships part, or an archive whose entries were not all
-    // examined (truncation, an unidentifiable unreadable entry, an unavailable `_rels/.rels`), leaves
-    // officeDocument and XML-role membership unknown, so no part may be excluded on the strength of
-    // not being the main document or not being an XML role target.
-    let exclusion_sound = discovery_complete && !rels.iter().any(|rp| rp.incomplete);
     for rp in rels {
+        if rp.incomplete {
+            role_targets_complete = false;
+        }
         for r in &rp.rels {
             if rp.name.eq_ignore_ascii_case("_rels/.rels")
                 && !r.external
@@ -1020,24 +1527,36 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
                 office_document_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
             if r.role.kind() == Some("aFChunk")
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 alt_chunk_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
             if is_xml_relationship_kind(&r.kind)
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
         }
     }
+    // An unreadable or partly examined relationships part, an archive whose entries were not all
+    // examined (truncation, an unidentifiable unreadable entry, an unavailable `_rels/.rels`), or
+    // incomplete role-target discovery (collapsed or unexamined duplicate `.rels` bodies) leaves
+    // officeDocument and XML-role membership unknown, so no part may be excluded on the strength of
+    // not being the main document or not being an XML role target.
+    let exclusion_sound = discovery_complete && role_targets_complete && !rels.iter().any(|rp| rp.incomplete);
     // The manifest is always XML-classified, independently of its own declarations (K1): an
     // Override-only manifest has no effective content type and no relationship role, so without
     // this it would never reach the XML scanner and an illegal reference or malformed syntax
     // inside it would go unreported.
     let mut set: HashSet<String> = HashSet::from(["[content_types].xml".to_string()]);
+    let mut manifest_entries = 0usize;
     for e in entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
+        if l == "[content_types].xml" {
+            manifest_entries += 1;
+        }
         // A whole package embedded through an altChunk is a zip whatever its `+xml` type says. A
         // part an XML relationship role also reaches (the officeDocument target among them) stays
         // XML-classified so `check_xml` still validates it, and so does every part while
@@ -1054,7 +1573,9 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
             set.insert(l);
         }
     }
-    set
+    let has_collapsed_manifest = collapsed_names.iter().any(|n| n.eq_ignore_ascii_case("[Content_Types].xml"));
+    let manifest_complete = !ct.incomplete && !has_collapsed_manifest && manifest_entries <= 1;
+    (set, role_targets_complete && manifest_complete)
 }
 
 /// Whether `bytes` begin with a zip local file header, the mark of an embedded package.
@@ -1074,6 +1595,31 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
     }
 
     pkg.xml_parts.contains(&name.to_ascii_lowercase())
+}
+
+/// Whether `name` is classified as XML, preserving role-target and manifest discovery loss on
+/// negative results. Positive classification (`One(true)`) survives loss; negative classification
+/// (`One(false)`) requires complete role-target and manifest (`[Content_Types].xml`) discovery,
+/// otherwise `Unknown`.
+pub(crate) fn xml_part_classified(pkg: &Package, name: &str) -> Resolution<bool> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.incomplete*1";
+        scope: "XML-part classification of one package part from the loaded classification set and discovery completeness";
+        loss: "incomplete XML role-target discovery or incomplete [Content_Types].xml discovery";
+        fallback: "retain positive XML classification; return Unknown instead of non-XML when role-target or manifest discovery is incomplete";
+        package_loss: "independent";
+    }
+
+    if is_xml_part(pkg, name) {
+        Resolution::One(true)
+    } else if pkg.content_types.incomplete || pkg.has_unexamined_duplicate("[Content_Types].xml") {
+        Resolution::Unknown("[Content_Types].xml declarations were not fully examined")
+    } else if !pkg.xml_parts_complete {
+        Resolution::Unknown("XML part classification was not fully examined")
+    } else {
+        Resolution::One(false)
+    }
 }
 
 /// Format an explanatory error message when the package lacks a valid main document part.
@@ -1105,10 +1651,19 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
 }
 
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
+/// Returns `(collapsed_names, reader_collapsed_names, unexplained, reconciled_slash_only, unexamined_reader_dups)`,
+/// where `collapsed_names` tracks leading-slash-trimmed OPC name ambiguity, `reader_collapsed_names`
+/// tracks leading-slash-trimmed names whose exact decoded reader key actually collapsed multiple
+/// records in the zip reader (hiding at least one body), and `reconciled_slash_only` is true when
+/// `unexplained` was triggered solely by `complete_slash_ambiguity` with zero directory residual.
+fn check_duplicate_entries(
+    dir: Option<&CentralDirectory>,
+    unique_count: usize,
+    acc: &mut Acc,
+) -> (HashSet<String>, HashSet<String>, bool, bool, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*1,field.entries*1,type.HashMap*4,type.HashSet*6,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1122,14 +1677,26 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         // The selection helper has already distinguished unparsed from disputed bytes in
         // its note. Neither path ran duplicate checking, so neither may claim a clean PASS.
         acc.set_incomplete();
-        return (HashSet::new(), false);
+        return (HashSet::new(), HashSet::new(), false, false, true);
     };
     acc.ran("PKG-DUP-ENTRY");
+    // Reader multiplicity (exact decoded names before leading-slash removal) and OPC package-name
+    // ambiguity (after leading-slash removal) are accounted separately so a prefix leading-slash
+    // pair cannot cancel an unexamined exact-name duplicate or fabricate a negative residual.
+    let mut reader_counts: HashMap<&str, usize> = HashMap::new();
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for n in &dir.decoded_names {
+        *reader_counts.entry(n.as_str()).or_default() += 1;
         *counts.entry(n.trim_start_matches('/')).or_default() += 1;
     }
-    let excess = counts.values().map(|c| c.saturating_sub(1) as u64).sum();
+    let reader_excess: u64 = reader_counts.values().map(|c| c.saturating_sub(1) as u64).sum();
+    let mut reader_collapsed_names = HashSet::new();
+    for (n, c) in &reader_counts {
+        if *c > 1 {
+            reader_collapsed_names.insert(n.trim_start_matches('/').to_string());
+        }
+    }
+    let complete_slash_ambiguity = !dir.truncated && counts.len() < reader_counts.len();
     let mut dups: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
     dups.sort_unstable();
     let mut collapsed_names = HashSet::new();
@@ -1138,7 +1705,11 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
         collapsed_names.insert(n.to_string());
     }
-    let unexplained = directory_residual(dir.total, unique_count, excess, dir.truncated).is_some_and(|n| n != 0);
+    // Preserve the existing complete-directory coverage for slash ambiguity.
+    // It is separate from the exact reader-count proof used for a capped directory.
+    let residual_nonzero = directory_residual(dir.total, unique_count, reader_excess, dir.truncated).is_some_and(|n| n != 0);
+    let unexplained = complete_slash_ambiguity || residual_nonzero;
+    let reconciled_slash_only = complete_slash_ambiguity && !residual_nonzero;
     if unexplained {
         acc.note(
             "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined".to_string(),
@@ -1158,7 +1729,8 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         ));
         acc.set_incomplete();
     }
-    (collapsed_names, unexplained)
+    let unexamined_reader_dups = dir.truncated && i128::from(dir.total) != unique_count as i128 + i128::from(reader_excess);
+    (collapsed_names, reader_collapsed_names, unexplained, reconciled_slash_only, unexamined_reader_dups)
 }
 
 /// A complete directory must account for every reader entry and decoded duplicate.
@@ -1324,6 +1896,7 @@ struct CentralDirectory<'a> {
     names: Vec<&'a [u8]>,
     /// Reader-equivalent decoded names, in the same bounded directory order.
     decoded_names: Vec<String>,
+    suffix_start: usize,
     /// The total raw record count the directory declares.
     total: u64,
     /// True when fewer than `total` records were examined because the entry budget stopped the
@@ -1433,26 +2006,75 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let mut decoded_names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut i = usize::try_from(cd_off).ok()?;
     for _ in 0..examined {
-        if u32_at(bytes, i)? != 0x0201_4B50 {
-            return None;
-        }
-        let name_len = usize::from(u16_at(bytes, i + 28)?);
-        let extra_len = usize::from(u16_at(bytes, i + 30)?);
-        let comment_len = usize::from(u16_at(bytes, i + 32)?);
-        let name = bytes.get(i + 46..i + 46 + name_len)?;
-        let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
-        let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
-        // Validate the name metadata against the reader before trusting this directory record.
-        decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
+        let (name, decoded, next) = central_record_name(bytes, i, cd_off)?;
+        decoded_names.push(decoded);
         names.push(name);
-        i = i.checked_add(46 + name_len + extra_len + comment_len)?;
-        bytes.get(..i)?;
+        i = next;
     }
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
     let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, total: count, truncated })
+    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, suffix_start: i, total: count, truncated })
+}
+
+/// Read one record's identity using the same decoder and metadata checks for both walks.
+fn central_record_name(bytes: &[u8], at: usize, directory_start: u64) -> Option<(&[u8], String, usize)> {
+    let header_end = at.checked_add(46)?;
+    let header = bytes.get(at..header_end)?;
+    if u32_at(header, 0)? != 0x0201_4B50 {
+        return None;
+    }
+    let name_end = header_end.checked_add(usize::from(u16_at(header, 28)?))?;
+    let extra_end = name_end.checked_add(usize::from(u16_at(header, 30)?))?;
+    let next = extra_end.checked_add(usize::from(u16_at(header, 32)?))?;
+    let name = bytes.get(header_end..name_end)?;
+    let extra = bytes.get(name_end..extra_end)?;
+    let comment = bytes.get(extra_end..next)?;
+    reader_accepts_central_record(header, extra, comment, directory_start)?;
+    let decoded = decode_zip_name(name, u16_at(header, 8)? & 0x800 != 0, extra)?;
+    Some((name, decoded, next))
+}
+
+struct SuffixDuplicates {
+    exact: CompleteSet<String>,
+    folded: CompleteSet<String>,
+}
+
+/// Attribute exact reader duplicates to the parts they can affect. Inspect only
+/// record metadata, within the same directory count bound as the prefix parser.
+/// The duplicate reporting budget and the entry body budget stay independent.
+fn suffix_duplicate_names(bytes: &[u8], dir: &CentralDirectory<'_>, zip: &zip::ZipArchive<Cursor<&[u8]>>) -> Option<SuffixDuplicates> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*2,field.decoded_names*2,type.HashSet*2,type.Observed*2";
+        scope: "exact reader-key multiplicity in the unexamined raw suffix";
+        loss: "directory metadata cannot be reconciled with the reader";
+        fallback: "unknown competing source identities; suppress dependent absence findings";
+        package_loss: "independent";
+    }
+
+    let mut seen = vec![false; zip.len()];
+    for name in &dir.decoded_names {
+        seen[zip.index_for_name(name)?] = true;
+    }
+    let mut duplicates = HashSet::new();
+    let mut folded = HashSet::new();
+    let mut at = dir.suffix_start;
+    for _ in dir.decoded_names.len() as u64..dir.total {
+        let (_, name, next) = central_record_name(bytes, at, dir.start)?;
+        let was_seen = &mut seen[zip.index_for_name(&name)?];
+        if *was_seen {
+            let name = name.trim_start_matches('/');
+            duplicates.insert(name.to_string());
+            folded.insert(name.to_ascii_lowercase());
+        }
+        *was_seen = true;
+        at = next;
+    }
+    if !seen.into_iter().all(|seen| seen) {
+        return None;
+    }
+    Some(SuffixDuplicates { exact: Observed::complete(duplicates).into_complete_set()?, folded: Observed::complete(folded).into_complete_set()? })
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.
@@ -1804,6 +2426,72 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
     }
 }
 
+/// Build one canonical case-insensitive name index across all loaded entries plus any suffix
+/// entries that collide with a loaded part, own a loaded `.rels` part, or are `.rels` parts.
+/// Any case-variant collision straddling `limit` is reported as `Incomplete` naming the collided
+/// spellings so it can never produce a clean Pass.
+fn build_name_index(entries: &[Entry], zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize, acc: &mut Acc) -> HashMap<String, Vec<IndexedPart>> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*1,access.missing*1,field.entry_index*2,type.BTreeSet*1,type.HashMap*3,type.HashSet*2,type.Observed*1,type.Vec*5";
+        scope: "canonical case-insensitive index of stored entry spellings and offsets across the prefix and boundary-straddling suffix";
+        loss: "entries beyond the entry body limit have entry_index = None";
+        fallback: "boundary-straddling case collisions record an Incomplete coverage note naming the collided spellings";
+        package_loss: "independent";
+    }
+
+    let mut index: HashMap<String, Vec<IndexedPart>> = HashMap::new();
+    let mut rels_owner_set: HashSet<String> = HashSet::new();
+    for (entry_index, e) in entries.iter().enumerate() {
+        if e.is_dir {
+            continue;
+        }
+        let key = e.name.to_ascii_lowercase();
+        if let Some(owner) = crate::rels_owner_name(&e.name) {
+            rels_owner_set.insert(owner);
+        }
+        index.entry(key).or_default().push(IndexedPart { name: e.name.clone(), offset: e.offset, entry_index: Some(entry_index) });
+    }
+    let rels_owners = Observed::complete(rels_owner_set).into_complete_set();
+    if zip.len() > limit {
+        for offset in limit..zip.len() {
+            let Some(raw) = zip.name_for_index(offset) else { continue };
+            let trimmed = raw.trim_start_matches('/');
+            if trimmed.ends_with(['/', '\\']) {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            let part = IndexedPart { name: trimmed.to_string(), offset, entry_index: None };
+            if let Some(variants) = index.get_mut(&key) {
+                variants.push(part);
+            } else if rels_owners.as_ref().is_none_or(|owners| !owners.missing(&key)) || key.ends_with(".rels") {
+                index.insert(key, vec![part]);
+            }
+        }
+    }
+    let mut straddling: Vec<Vec<String>> = Vec::new();
+    for variants in index.values() {
+        debug_assert!(
+            variants.windows(2).all(|w| w[0].entry_index.is_some() || w[1].entry_index.is_none()),
+            "name_index buckets must keep loaded prefix variants before suffix variants"
+        );
+        let has_prefix = variants.iter().any(|v| v.offset < limit);
+        let has_suffix = variants.iter().any(|v| v.offset >= limit);
+        if has_prefix && has_suffix {
+            let names: BTreeSet<&str> = variants.iter().map(|v| v.name.as_str()).collect();
+            if names.len() > 1 {
+                straddling.push(names.into_iter().map(str::to_string).collect());
+            }
+        }
+    }
+    straddling.sort();
+    for names in straddling {
+        acc.note(format!("case-colliding part names straddle the entry limit: {}; dependent checks were skipped", names.join(", ")));
+        acc.set_incomplete();
+    }
+    index
+}
+
 /// Parse all `.rels` relationship parts within the package entries up to configured resource limits.
 fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
     observation_contract! {
@@ -1827,7 +2515,15 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             // An unreadable declaration source disables relationship-dependent joins too.
             acc.note(format!("{} declarations could not be read; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
-            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, inventory_complete: false });
+            rels.push(RelsPart {
+                name: e.name.clone(),
+                rels: Vec::new(),
+                incomplete: true,
+                edges_incomplete: true,
+                truncated: false,
+                unreadable: true,
+                inventory_complete: false,
+            });
             continue;
         };
         let mut guard = ParseGuard::new(limits.events, limits.depth);
@@ -1835,7 +2531,7 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
         // declaration is that declaration. The expansion is a read-only view for this walk; the part's decoded
         // source (what the XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
         let expanded = crate::scan::expand_content_entities(text);
-        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
+        let (parsed, c, complete, edges_complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
         if c {
             acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
             acc.set_incomplete();
@@ -1849,7 +2545,15 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             acc.note(format!("{} declarations were not fully examined; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
         }
-        rels.push(RelsPart { name: e.name.clone(), rels: parsed, incomplete: !complete, inventory_complete });
+        rels.push(RelsPart {
+            name: e.name.clone(),
+            rels: parsed,
+            incomplete: !complete,
+            edges_incomplete: !edges_complete || c || guard.exhausted(),
+            truncated: c || guard.exhausted(),
+            unreadable: false,
+            inventory_complete,
+        });
     }
     rels
 }
@@ -1987,15 +2691,21 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1,field.entry_index*1,field.first*1";
+        collections: "field.entries*1";
         scope: "package entry identity and retained entry reference; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
         fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
         package_loss: "independent";
     }
 
-    let key = name.trim_start_matches('/').to_ascii_lowercase();
-    Resolution::discovered(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), !pkg.entries_truncated && !pkg.identity_incomplete)
+    #[cfg(test)]
+    crate::resolution_tests::record_entry_by_name_call();
+
+    let n = name.trim_start_matches('/');
+    Resolution::discovered(
+        pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
+        !pkg.entries_truncated && !pkg.identity_incomplete,
+    )
 }
 
 /// Whether the part at `name` is present in the package but its content could not be read. A
@@ -2022,48 +2732,118 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
     }
 }
 
-/// Compute the set of lowercased package part paths reachable from the package relationships root and main document.
-fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
+/// Lowercased, slash-trimmed names of every non-directory archive entry past `limit`.
+fn suffix_names_set(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
+        collections: "access.into_complete_set*1,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
+        scope: "lowercased entry names beyond the entry body budget";
+        loss: "none; built from the reader's complete decoded name table";
+        fallback: "positive presence indicates an unexamined entry in the suffix";
+        package_loss: "independent";
+    }
+
+    let names: HashSet<String> = zip
+        .file_names()
+        .skip(limit)
+        .filter_map(|name| {
+            let trimmed = name.trim_start_matches('/');
+            (!trimmed.ends_with(['/', '\\'])).then(|| trimmed.to_ascii_lowercase())
+        })
+        .collect();
+    Observed::complete(names).into_complete_set()
+}
+
+/// Lowercased `.rels` part names whose archive entries lie past `limit`.
+fn suffix_rels_set(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> Option<CompleteSet<String>> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*1,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
+        scope: "lowercased .rels entry names beyond the entry body budget";
+        loss: "none; built from the reader's complete decoded name table";
+        fallback: "positive presence indicates an unexamined relationships part in the suffix";
+        package_loss: "independent";
+    }
+
+    let names: HashSet<String> = zip
+        .file_names()
+        .skip(limit)
+        .filter_map(|name| {
+            let trimmed = name.trim_start_matches('/');
+            (!trimmed.ends_with(['/', '\\']) && trimmed.to_ascii_lowercase().ends_with(".rels")).then(|| trimmed.to_ascii_lowercase())
+        })
+        .collect();
+    Observed::complete(names).into_complete_set()
+}
+
+/// Compute the set of lowercased package paths reached by recorded root edges, together with
+/// whether the rooted walk met an open frontier from truncation or competing relationship records
+/// and `(peak_pending, peak_scheduling_keys)` bounds.
+fn reachability(
+    rels: &[RelsPart],
+    reader_collapsed_names: &HashSet<String>,
+    suffix_rels: Option<&CompleteSet<String>>,
+    unexamined_reader_dups: bool,
+    unexamined_duplicate_names: Option<&SuffixDuplicates>,
+) -> (HashSet<String>, HashSet<String>, bool, (usize, usize)) {
+    observation_contract! {
+        rules: "-";
+        collections: "access.missing*2,field.rels*1,type.CompleteSet*1,type.HashMap*2,type.HashSet*6,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let by_name: HashMap<String, usize> = rels.iter().enumerate().map(|(i, r)| (r.name.to_ascii_lowercase(), i)).collect();
-    let mut seen = HashSet::new();
-    seen.insert("[content_types].xml".to_string());
-    seen.insert("_rels/.rels".to_string());
-    let mut queue: Vec<String> = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
-        for r in &rp.rels {
-            if let Some(t) = &r.target_abs {
-                seen.insert(t.to_ascii_lowercase());
-                queue.push(t.clone());
-            }
-        }
+    let has_unexamined_dup =
+        |lower: &str| unexamined_reader_dups && unexamined_duplicate_names.is_none_or(|names| !names.folded.missing(&lower.to_string()));
+    let in_suffix = |lower: &str| suffix_rels.is_none_or(|names| !names.missing(&lower.to_string()));
+    let collapsed_lower: HashSet<String> = reader_collapsed_names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let is_reader_collapsed = |lower: &str| collapsed_lower.contains(lower);
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, r) in rels.iter().enumerate() {
+        by_name.entry(r.name.to_ascii_lowercase()).or_default().push(i);
     }
-    if let Some(m) = main {
-        queue.push(m.to_string());
-    }
-    while let Some(part) = queue.pop() {
-        if !visited.insert(part.to_ascii_lowercase()) {
-            continue;
+    let mut peak_scheduling_keys = by_name.len();
+    let mut seen = HashSet::from(["[content_types].xml".to_string(), "_rels/.rels".to_string()]);
+    let mut custom_xml = HashSet::new();
+    let mut truncated = in_suffix("_rels/.rels") || has_unexamined_dup("_rels/.rels") || is_reader_collapsed("_rels/.rels");
+    let mut pending: Vec<usize> = by_name.remove("_rels/.rels").unwrap_or_default();
+    let mut peak_pending = pending.len();
+    while let Some(index) = pending.pop() {
+        let rp = &rels[index];
+        let rp_lower = rp.name.to_ascii_lowercase();
+        if rp.edges_incomplete
+            || rp.truncated
+            || rp.unreadable
+            || in_suffix(&rp_lower)
+            || has_unexamined_dup(&rp_lower)
+            || is_reader_collapsed(&rp_lower)
+        {
+            truncated = true;
         }
-        if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
-            for r in &rels[*i].rels {
-                if let Some(t) = &r.target_abs {
-                    seen.insert(t.to_ascii_lowercase());
-                    queue.push(t.clone());
+        for rel in &rp.rels {
+            if !rel.is_effective_external()
+                && let Some(target) = &rel.target_abs
+            {
+                let key = target.to_ascii_lowercase();
+                if rel.role.kind() == Some("customXml") {
+                    custom_xml.insert(key.clone());
                 }
+                seen.insert(key);
+                let next_rels = rels_part_name(target).to_ascii_lowercase();
+                if !truncated && (in_suffix(&next_rels) || has_unexamined_dup(&next_rels) || is_reader_collapsed(&next_rels)) {
+                    truncated = true;
+                }
+                if let Some(indices) = by_name.remove(&next_rels) {
+                    pending.extend(indices);
+                    peak_pending = peak_pending.max(pending.len());
+                }
+                peak_scheduling_keys = peak_scheduling_keys.max(by_name.len());
             }
         }
     }
-    seen
+    (seen, custom_xml, truncated, (peak_pending, peak_scheduling_keys))
 }
 
 /// Rewrite each resolved internal target to the stored spelling of its entry when the entry
@@ -2297,7 +3077,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 
     let complete = !pkg.entries_truncated
         && !pkg.identity_incomplete
-        && !pkg.directory_truncated
+        && !pkg.has_unexamined_duplicate("_rels/.rels")
         && (match content_unavailable(pkg, "_rels/.rels") {
             Resolution::One(unavailable) => !unavailable,
             Resolution::Absent => true,
@@ -2310,7 +3090,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     };
     let mut transitional = false;
     let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
+    for r in rp.rels.iter().filter(|r| !r.is_effective_external() && is_office_document_relationship(&r.kind)) {
         if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
             strict = true;
         } else {
@@ -2319,7 +3099,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     }
     match (transitional, strict) {
         (true, true) => Resolution::Ambiguous("mixed Transitional/Strict entry points"),
-        (true, false) if pkg.directory_truncated && !pkg.entries_truncated => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
+        (true, false) if pkg.has_unexamined_duplicate("_rels/.rels") && !pkg.entries_truncated => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
         (true, false) => Resolution::One(EntryPointProfile::Transitional),
         // Either completion of a lone Strict entry point (all Strict, or mixed) stops document checks.
         (false, true) => Resolution::One(EntryPointProfile::Strict),
@@ -2463,17 +3243,32 @@ fn valid_xml_pi_target(target: &[u8]) -> bool {
     !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
+/// Outcome of walking the direct children of an OPC container, keeping later-edge loss separate
+/// from whether the DTD-defaulted mode of already-examined relationships remains intact.
+struct OpcChildrenStatus {
+    complete: bool,
+    edges_complete: bool,
+    retained_modes_valid: bool,
+    inventory_complete: bool,
+}
+
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
-/// Returns traversal completeness and whether the traversal can certify an OPC inventory.
-/// Other checks can still diagnose the declarations obtained from a source with inventory loss.
+/// Returns [`OpcChildrenStatus`]: general traversal completeness, whether internal relationship
+/// edge discovery is complete (keeping all structural, root, depth, and discarded-declaration
+/// guards, and opening the frontier on any unevaluated DTD over a body with a depth-1
+/// `Relationship` unless bounded parsing proves the DTD is solely literal
+/// `<!ATTLIST Relationship TargetMode CDATA "External">` / `'External'` declarations), whether
+/// already-examined declarations retain valid DTD-defaulted modes across a later budget stop,
+/// and whether the traversal can certify an OPC inventory. Other checks can still diagnose
+/// the declarations obtained from a source with loss.
 fn parse_opc_children(
     text: &str,
     container: &[u8],
     namespace: &[u8],
     guard: &mut ParseGuard,
-    mut visit: impl FnMut(&BytesStart) -> bool,
-) -> (bool, bool) {
+    mut visit: impl FnMut(&BytesStart, bool, bool) -> bool,
+) -> OpcChildrenStatus {
     observation_contract! {
         rules: "-";
         collections: "access.is_complete*1,parser.parse_doctype_entities*1,parser.parse_opc_children*1,type.Vec*1";
@@ -2496,29 +3291,73 @@ fn parse_opc_children(
     // internal entities (an ATTLIST default changes attributes without any reference), a reference to an entity
     // this walk does not expand, and an attribute value that uses one. Nothing absent from an unexamined part
     // is established.
-    let mut unknown_namespace = false;
+    let mut structural_loss = false;
+    let mut doctype_loss = false;
+    let mut dtd_edge_risk = false;
+    let mut saw_depth1_relationship = false;
+    let mut doctypes = 0usize;
+    let mut only_cdata_targetmode_external_defaults = true;
+    let mut doctype_targetmode_uncertain = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
+    let modes_valid = |structural_loss: bool,
+                       doctype_loss: bool,
+                       dtd_edge_risk: bool,
+                       roots: usize,
+                       valid_root: bool,
+                       saw_depth1_relationship: bool,
+                       only_external_defaults: bool| {
+        !structural_loss && !(doctype_loss && (dtd_edge_risk || roots != 1 || !valid_root || (saw_depth1_relationship && !only_external_defaults)))
+    };
     loop {
         if !guard.tick() {
-            return (false, false);
+            return OpcChildrenStatus {
+                complete: false,
+                edges_complete: false,
+                retained_modes_valid: modes_valid(
+                    structural_loss,
+                    doctype_loss,
+                    dtd_edge_risk,
+                    roots,
+                    valid_root,
+                    saw_depth1_relationship,
+                    only_cdata_targetmode_external_defaults,
+                ),
+                inventory_complete: false,
+            };
         }
-        let Ok(event) = reader.read_event_into(&mut buf) else { return (false, false) };
+        let event_offset = usize::try_from(reader.buffer_position()).ok();
+        let Ok(event) = reader.read_event_into(&mut buf) else {
+            return OpcChildrenStatus { complete: false, edges_complete: false, retained_modes_valid: false, inventory_complete: false };
+        };
         let opens = matches!(event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 if opens && !guard.enter() {
-                    return (false, false);
+                    return OpcChildrenStatus {
+                        complete: false,
+                        edges_complete: false,
+                        retained_modes_valid: modes_valid(
+                            structural_loss,
+                            doctype_loss,
+                            dtd_edge_risk,
+                            roots,
+                            valid_root,
+                            saw_depth1_relationship,
+                            only_cdata_targetmode_external_defaults,
+                        ),
+                        inventory_complete: false,
+                    };
                 }
                 let res = reader.resolver();
                 let ns = crate::xml::resolve_element(res, e.name()).0;
                 let local = e.local_name();
-                unknown_namespace |= references_unexpanded_entity(e.attributes_raw());
+                structural_loss |= references_unexpanded_entity(e.attributes_raw());
                 let recognized = matches!(&ns, ResolveResult::Bound(uri) if uri.as_ref() == namespace);
                 // Only the root and a depth-1 element with a declaration's own local name could be one the walk did
                 // not visit; an unresolved element of any other name is not a missing declaration.
-                unknown_namespace |= matches!(&ns, ResolveResult::Unknown(_))
+                structural_loss |= matches!(&ns, ResolveResult::Unknown(_))
                     && (depth == 0 || (depth == 1 && matches!(local.as_ref(), b"Relationship" | b"Override" | b"Default")));
                 if inventory_complete {
                     inventory_complete = !matches!(&ns, ResolveResult::Unknown(_))
@@ -2530,11 +3369,23 @@ fn parse_opc_children(
                     valid_root = recognized && local.as_ref() == container;
                 } else if valid_root && recognized {
                     if depth == 1 {
-                        inventory_complete &= visit(&e);
+                        if container == b"Relationships" && local.as_ref() == b"Relationship" {
+                            saw_depth1_relationship = true;
+                        }
+                        let default_targetmode_external = container == b"Relationships" && doctypes == 1 && only_cdata_targetmode_external_defaults;
+                        let doctype_mode_uncertain = container == b"Relationships" && doctype_targetmode_uncertain && !default_targetmode_external;
+                        let ok = visit(&e, default_targetmode_external, doctype_mode_uncertain);
+                        inventory_complete &= ok;
+                        dtd_edge_risk |= !ok;
                     } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
                         // A known declaration in the wrong location was discarded.
                         inventory_complete = false;
                     }
+                } else if depth == 1 && container == b"Relationships" && local.as_ref() == b"Relationship" {
+                    if valid_root {
+                        saw_depth1_relationship = true;
+                    }
+                    dtd_edge_risk = true;
                 }
                 depth += usize::from(opens);
             }
@@ -2547,7 +3398,7 @@ fn parse_opc_children(
             }
             Event::GeneralRef(e) => {
                 let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
-                unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
+                structural_loss |= !defined && !e.as_ref().starts_with(b"#");
                 inventory_complete &= depth > 0 && (defined || e.resolve_char_ref().is_ok_and(|c| c.is_some_and(craft_xml::is_xml_char)));
             }
             Event::CData(_) => inventory_complete &= depth > 0,
@@ -2563,9 +3414,33 @@ fn parse_opc_children(
             // that this walk does not traverse.
             Event::DocType(e) => {
                 inventory_complete = false;
-                unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                doctypes += 1;
+                doctype_loss |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                let single_prolog_doctype = doctypes == 1 && roots == 0 && depth == 0 && crate::scan::has_valid_doctype_opener_at(text, event_offset);
+                only_cdata_targetmode_external_defaults &=
+                    single_prolog_doctype && crate::scan::doctype_is_only_cdata_targetmode_external_defaults(e.as_ref(), 4096);
+                doctype_targetmode_uncertain |=
+                    !(single_prolog_doctype && crate::scan::doctype_forbids_external_targetmode_default(e.as_ref(), 4096));
             }
-            Event::Eof => return (depth == 0 && !unknown_namespace, depth == 0 && roots == 1 && valid_root && inventory_complete),
+            Event::Eof => {
+                let complete = depth == 0 && !structural_loss && !doctype_loss;
+                let edges_complete = depth == 0
+                    && modes_valid(
+                        structural_loss,
+                        doctype_loss,
+                        dtd_edge_risk,
+                        roots,
+                        valid_root,
+                        saw_depth1_relationship,
+                        only_cdata_targetmode_external_defaults,
+                    );
+                return OpcChildrenStatus {
+                    complete,
+                    edges_complete,
+                    retained_modes_valid: edges_complete,
+                    inventory_complete: depth == 0 && roots == 1 && valid_root && inventory_complete,
+                };
+            }
         }
         at_start = false;
         buf.clear();
@@ -2722,13 +3597,16 @@ struct PendingContentType {
 fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.default_values*1,field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_values*1,field.overrides*1";
+        collections: "field.default_values*1,field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_summaries*1,field.override_types*1,field.override_values*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    if pending.is_override && ct.override_types.entry(pending.key.clone()).or_default().insert(pending.entry.value.clone()) {
+        ct.override_summaries.entry(pending.key.clone()).or_default().record(&pending.entry.value);
+    }
     let (map, dups, values) = if pending.is_override {
         (&mut ct.overrides, &mut ct.dup_overrides, &mut ct.override_values)
     } else {
@@ -2960,7 +3838,7 @@ fn valid_quoted_char(c: char) -> bool {
 /// stopped further relationships from being recorded. The depth bound is tracked like every other
 /// parser (J1), so a deeply nested relationships part stops before a later (possibly dangling)
 /// relationship is read.
-fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec<Rel>, bool, bool, bool) {
+fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec<Rel>, bool, bool, bool, bool) {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_opc_children*1,parser.parse_rels*1,type.Vec*2";
@@ -2972,15 +3850,36 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec
 
     let mut rels = Vec::new();
     let mut capped = false;
-    let (complete, inventory_complete) =
-        parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e| {
-            push_rel(dir, e, &mut rels, cap, &mut capped)
-        });
-    (rels, capped, complete && !capped, inventory_complete)
+    let status = parse_opc_children(
+        text,
+        b"Relationships",
+        b"http://schemas.openxmlformats.org/package/2006/relationships",
+        guard,
+        |e, default_external, doctype_mode_uncertain| push_rel(dir, e, default_external, doctype_mode_uncertain, &mut rels, cap, &mut capped),
+    );
+    if !status.retained_modes_valid {
+        for rel in &mut rels {
+            if rel.dtd_defaulted_external {
+                rel.dtd_defaulted_external = false;
+                rel.mode_unresolved = true;
+            }
+        }
+    }
+    // A capped part has unrecorded declarations, so its inventory is incomplete even though
+    // every examined declaration was fully read.
+    (rels, capped, status.complete && !capped, status.edges_complete && !capped, status.inventory_complete && !capped)
 }
 
 /// Record one `<Relationship>` element, returning false when a declaration is lost or partial.
-fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> bool {
+fn push_rel(
+    dir: &str,
+    e: &BytesStart,
+    default_targetmode_external: bool,
+    doctype_mode_uncertain: bool,
+    rels: &mut Vec<Rel>,
+    cap: usize,
+    capped: &mut bool,
+) -> bool {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1,type.Vec*1";
@@ -2993,17 +3892,21 @@ fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: 
     if e.local_name().as_ref() != b"Relationship" {
         return true;
     }
-    let Some((rel, complete)) = parse_rel(dir, e) else { return false };
+    let Some((rel, complete)) = parse_rel(dir, e, default_targetmode_external, doctype_mode_uncertain) else { return false };
     if rels.len() >= cap {
+        // The declaration was fully examined; only its retention is refused, and `capped`
+        // already forces incomplete discovery in `parse_rels`. Returning false here would
+        // poison `dtd_edge_risk` and erase the established DTD-defaulted mode of every retained
+        // declaration, even though their modes were settled before the limit was reached.
         *capped = true;
-        return false;
+        return true;
     }
     rels.push(rel);
     complete
 }
 
 /// Parse attributes of a `<Relationship>` element into a [`Rel`] struct, resolving internal targets.
-fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
+fn parse_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, doctype_mode_uncertain: bool) -> Option<(Rel, bool)> {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1";
@@ -3025,12 +3928,19 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let explicit_mode = attr_plain(e, b"TargetMode");
+    let external = explicit_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let has_explicit_target_mode_or_err = e.attributes().any(|a| a.is_err() || a.is_ok_and(|a| a.key.as_ref() == b"TargetMode"));
+    let dtd_defaulted_external = default_targetmode_external && !has_explicit_target_mode_or_err && e.name().as_ref() == b"Relationship";
+    let mode_unresolved = doctype_mode_uncertain && !has_explicit_target_mode_or_err;
     let (target_abs, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
         Some((abs, spelled)) => (Some(abs), Some(spelled)),
         None => (None, None),
     };
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external }, complete))
+    Some((
+        Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external, dtd_defaulted_external, mode_unresolved },
+        complete,
+    ))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -3292,7 +4202,7 @@ mod tests {
     }
 
     fn aligned(names: &[&str], target: &str, entries_complete: bool) -> String {
-        let entries: Vec<Entry> = names.iter().map(|n| blank_entry((*n).to_string(), false)).collect();
+        let entries: Vec<Entry> = names.iter().enumerate().map(|(i, n)| blank_entry((*n).to_string(), i, false)).collect();
         let (target_abs, target_spelled) = resolve("word", target);
         let rel = Rel {
             id: crate::scan::RelId::from("rId1".to_string()),
@@ -3301,9 +4211,18 @@ mod tests {
             target_abs: Some(target_abs),
             target_spelled: Some(target_spelled),
             external: false,
+            dtd_defaulted_external: false,
+            mode_unresolved: false,
         };
-        let mut rels =
-            vec![RelsPart { name: "word/_rels/document.xml.rels".to_string(), rels: vec![rel], incomplete: false, inventory_complete: true }];
+        let mut rels = vec![RelsPart {
+            name: "word/_rels/document.xml.rels".to_string(),
+            rels: vec![rel],
+            incomplete: false,
+            edges_incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
         align_targets_with_entries(&entries, &mut rels, entries_complete);
         rels[0].rels[0].target_abs.clone().unwrap()
     }
@@ -3360,5 +4279,575 @@ mod tests {
         assert_eq!(aligned(&["word/media/a/b c.png", "word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         assert_eq!(aligned(&["word/media/café.png"], "media/caf%C3%A9.png", true), "word/media/café.png");
         assert_eq!(aligned(&["word/media/café image.png"], "media/caf%C3%A9%20image.png", true), "word/media/caf%C3%A9%20image.png");
+    }
+
+    /// PR #8303 item 2: repeated edges to the same target across multiple loaded case spellings
+    /// must schedule each folded `.rels` group once (bounding peak queue size by `rels.len()`)
+    /// while preserving per-edge target and `customXml` observations.
+    #[test]
+    fn cr8303_item2_reachability_schedules_each_folded_rels_group_once() {
+        let make_rel = |id: &str, kind: &str, target: &str| Rel {
+            id: id.into(),
+            role: RelationKind::parse(kind),
+            kind: kind.to_string(),
+            target_abs: Some(target.to_string()),
+            target_spelled: None,
+            external: false,
+            dtd_defaulted_external: false,
+            mode_unresolved: false,
+        };
+        let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let custom_xml = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
+        let header = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header";
+
+        // 16 repeated edges to the same target (including a later customXml edge and a root-cycle edge)
+        // with 4 loaded case spellings of its `.rels` part.
+        let mut root_rels = Vec::new();
+        for i in 0..15 {
+            root_rels.push(make_rel(&format!("r{i}"), office, "word/document.xml"));
+        }
+        root_rels.push(make_rel("rCx", custom_xml, "word/document.xml"));
+
+        let rels = vec![
+            RelsPart {
+                name: "_rels/.rels".to_string(),
+                rels: root_rels,
+                incomplete: false,
+                edges_incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            },
+            RelsPart {
+                name: "word/_rels/document.xml.rels".to_string(),
+                rels: vec![make_rel("rH1", header, "word/header1.xml"), make_rel("rSelf", office, "")],
+                incomplete: false,
+                edges_incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            },
+            RelsPart {
+                name: "word/_rels/DOCUMENT.XML.RELS".to_string(),
+                rels: vec![make_rel("rH2", header, "word/header2.xml")],
+                incomplete: false,
+                edges_incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            },
+            RelsPart {
+                name: "WORD/_rels/document.xml.rels".to_string(),
+                rels: Vec::new(),
+                incomplete: false,
+                edges_incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            },
+            RelsPart {
+                name: "Word/_Rels/Document.xml.rels".to_string(),
+                rels: Vec::new(),
+                incomplete: false,
+                edges_incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            },
+        ];
+        let empty_suffix = Observed::complete(HashSet::new()).into_complete_set();
+        let (seen, reached_custom_xml, truncated, (peak_pending, peak_scheduling_keys)) =
+            reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), false, None);
+
+        assert!(!truncated);
+        assert!(peak_pending <= rels.len(), "peak pending {peak_pending} exceeded rels.len() {}", rels.len());
+        assert!(peak_scheduling_keys <= rels.len(), "peak scheduling keys {peak_scheduling_keys} exceeded loaded rels {}", rels.len());
+        assert!(seen.contains("word/document.xml"));
+        assert!(seen.contains("word/header1.xml"));
+        assert!(seen.contains("word/header2.xml"));
+        assert!(reached_custom_xml.contains("word/document.xml"), "later customXml edge on already-scheduled group must still be recorded");
+    }
+
+    /// PR #8303 item 2 narrowing: one loaded root reaching many distinct leaf targets with no
+    /// loaded `.rels` bodies must not accumulate scheduling keys for group-less leaves, while
+    /// preserving suffix and unexamined-duplicate frontier checks for missing `.rels` groups.
+    #[test]
+    fn cr8303_item2_groupless_leaves_do_not_accumulate_scheduling_keys() {
+        let leaf_count = 256usize;
+        let image = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+        let root_rels: Vec<Rel> = (0..leaf_count)
+            .map(|i| Rel {
+                id: format!("r{i}").into(),
+                role: RelationKind::parse(image),
+                kind: image.to_string(),
+                target_abs: Some(format!("word/media/leaf{i}.png")),
+                target_spelled: None,
+                external: false,
+                dtd_defaulted_external: false,
+                mode_unresolved: false,
+            })
+            .collect();
+        let rels = vec![RelsPart {
+            name: "_rels/.rels".to_string(),
+            rels: root_rels,
+            incomplete: false,
+            edges_incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
+
+        // Complete empty suffix, no unexamined duplicates: scheduling keys stay bounded by the
+        // single loaded root group rather than growing with the 256 group-less leaves.
+        let empty_suffix = Observed::complete(HashSet::new()).into_complete_set();
+        let (seen, _, truncated, (peak_pending, peak_scheduling_keys)) = reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), false, None);
+        assert!(!truncated);
+        assert_eq!(seen.len(), leaf_count + 2);
+        assert!(peak_pending <= rels.len(), "peak pending {peak_pending} exceeded loaded rels {}", rels.len());
+        assert!(
+            peak_scheduling_keys <= rels.len(),
+            "group-less leaves must not grow scheduling keys: got {peak_scheduling_keys} for {} loaded rels",
+            rels.len()
+        );
+
+        // Missing `.rels` group present in suffix_rels must still open the frontier.
+        let suffix_hit = Observed::complete(HashSet::from(["word/media/_rels/leaf200.png.rels".to_string()])).into_complete_set();
+        let (_, _, suffix_truncated, (_, suffix_keys)) = reachability(&rels, &HashSet::new(), suffix_hit.as_ref(), false, None);
+        assert!(suffix_truncated, "missing group in suffix_rels must mark reachability truncated");
+        assert!(suffix_keys <= rels.len());
+
+        // Missing `.rels` group present in unexamined duplicates must still open the frontier.
+        let dup_hit = SuffixDuplicates {
+            exact: Observed::complete(HashSet::from(["word/media/_rels/leaf150.png.rels".to_string()])).into_complete_set().unwrap(),
+            folded: Observed::complete(HashSet::from(["word/media/_rels/leaf150.png.rels".to_string()])).into_complete_set().unwrap(),
+        };
+        let (_, _, dup_truncated, (_, dup_keys)) = reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), true, Some(&dup_hit));
+        assert!(dup_truncated, "missing group in unexamined duplicates must mark reachability truncated");
+        assert!(dup_keys <= rels.len());
+    }
+
+    /// PR #8303 CR perf: `reachability()` folds mixed-case `reader_collapsed_names` once before
+    /// the walk so lowercase lookups match mixed-case root and target `.rels` entries without
+    /// falsely matching unrelated names.
+    #[test]
+    fn cr8303_reachability_reader_collapsed_mixed_case_membership() {
+        let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let rels = vec![RelsPart {
+            name: "_rels/.rels".to_string(),
+            rels: vec![Rel {
+                id: "r1".into(),
+                role: RelationKind::parse(office),
+                kind: office.to_string(),
+                target_abs: Some("word/document.xml".to_string()),
+                target_spelled: None,
+                external: false,
+                dtd_defaulted_external: false,
+                mode_unresolved: false,
+            }],
+            incomplete: false,
+            edges_incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
+        let empty_suffix = Observed::complete(HashSet::new()).into_complete_set();
+
+        // Mixed-case root `.rels` stored in `reader_collapsed_names` matches lowercase `_rels/.rels`.
+        let root_collapsed = HashSet::from(["_RELS/.Rels".to_string()]);
+        let (_, _, root_truncated, _) = reachability(&rels, &root_collapsed, empty_suffix.as_ref(), false, None);
+        assert!(root_truncated, "mixed-case root .rels in reader_collapsed_names must mark reachability truncated");
+
+        // Mixed-case reached target `.rels` stored in `reader_collapsed_names` matches lowercase lookup.
+        let target_collapsed = HashSet::from(["Word/_RELS/Document.XML.Rels".to_string()]);
+        let (_, _, target_truncated, _) = reachability(&rels, &target_collapsed, empty_suffix.as_ref(), false, None);
+        assert!(target_truncated, "mixed-case target .rels in reader_collapsed_names must mark reachability truncated");
+
+        // Unrelated mixed-case entry in `reader_collapsed_names` must not mark reachability truncated.
+        let unrelated_collapsed = HashSet::from(["Word/_RELS/Other.XML.Rels".to_string()]);
+        let (_, _, unrelated_truncated, _) = reachability(&rels, &unrelated_collapsed, empty_suffix.as_ref(), false, None);
+        assert!(!unrelated_truncated, "unrelated mixed-case entry must not mark reachability truncated");
+    }
+
+    /// PR #8303 review 6210005610 finding 3: a suffix owner part whose name differs only in case
+    /// from a loaded `.rels` owner (and neither collides with a loaded part nor ends in `.rels`)
+    /// must be indexed in `name_index` with `entry_index: None`.
+    #[test]
+    fn cr8303_r3_finding3_suffix_owner_differing_in_case_from_loaded_rels_is_indexed() {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let zip_names = [
+            // Prefix entries (0..4): no owner parts loaded, only mixed/lower/upper `.rels` parts.
+            "[Content_Types].xml",
+            "Word/_RELS/MixedOwner.XML.rels",
+            "_RELS/RootOwner.XML.RELS",
+            "word/_rels/lowerowner.xml.rels",
+            // Suffix entries (4..8): owners in different case + one unrelated control.
+            "word/mixedowner.xml",
+            "rootowner.xml",
+            "WORD/LOWEROWNER.XML",
+            "word/unrelated.xml",
+        ];
+        for name in zip_names {
+            writer.start_file(name, opts).expect("start file");
+            writer.write_all(b"<r/>").expect("write file");
+        }
+        let bytes = writer.finish().expect("finish zip").into_inner();
+        let zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).expect("open zip");
+
+        let limit = 4;
+        let entries: Vec<Entry> = zip_names[..limit].iter().enumerate().map(|(i, name)| blank_entry((*name).to_string(), i, false)).collect();
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let index = build_name_index(&entries, &zip, limit, &mut acc);
+
+        for (key, expected_name, expected_offset) in [
+            ("word/mixedowner.xml", "word/mixedowner.xml", 4usize),
+            ("rootowner.xml", "rootowner.xml", 5usize),
+            ("word/lowerowner.xml", "WORD/LOWEROWNER.XML", 6usize),
+        ] {
+            let variants = index.get(key).unwrap_or_else(|| panic!("expected suffix owner {key} in name_index"));
+            assert_eq!(variants.len(), 1, "{key}: expected single suffix variant");
+            assert_eq!(variants[0].name, expected_name);
+            assert_eq!(variants[0].offset, expected_offset);
+            assert_eq!(variants[0].entry_index, None);
+        }
+
+        // Control: an unreferenced non-.rels suffix part that collides with nothing is not indexed.
+        assert!(!index.contains_key("word/unrelated.xml"), "unrelated suffix part should not be indexed");
+    }
+
+    /// Effectively external `aFChunk` links (explicit External or DTD-defaulted External) must
+    /// not qualify a local ZIP entry for `classified_xml_parts`'s embedded-package exclusion.
+    #[test]
+    fn classified_xml_parts_ignores_effectively_external_altchunk_targets() {
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/afchunk.docx" ContentType="{MAIN_CONTENT_TYPE}"/></Types>"#
+        );
+        assert!(!parse_content_types(&manifest, &mut ct, 64, &mut guard));
+        let entries = vec![Entry {
+            name: "word/afchunk.docx".to_string(),
+            offset: 0,
+            bytes: Some(b"PK\x03\x04embedded".to_vec()),
+            is_dir: false,
+            decoded: None,
+            decode_error: None,
+            content_unavailable: false,
+        }];
+        let afchunk = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk";
+        for (label, external, dtd_defaulted_external, target_abs, expect_excluded) in [
+            ("internal", false, false, Some("word/afchunk.docx"), true),
+            ("explicit External", true, false, None, false),
+            ("defaulted External", false, true, Some("word/afchunk.docx"), false),
+        ] {
+            let rels = vec![RelsPart {
+                name: "word/_rels/document.xml.rels".to_string(),
+                rels: vec![Rel {
+                    id: "rChunk".into(),
+                    role: RelationKind::parse(afchunk),
+                    kind: afchunk.to_string(),
+                    target_abs: target_abs.map(str::to_string),
+                    target_spelled: target_abs.map(str::to_string),
+                    external,
+                    dtd_defaulted_external,
+                    mode_unresolved: false,
+                }],
+                incomplete: false,
+                edges_incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            }];
+            let (xml_parts, complete) = classified_xml_parts(&entries, &ct, &rels, &HashSet::new(), true, false, true);
+            assert!(complete, "{label}");
+            assert_eq!(!xml_parts.contains("word/afchunk.docx"), expect_excluded, "{label}: xml_parts={xml_parts:?}");
+        }
+    }
+
+    fn build_two_override_package(
+        manifest_entries: &[(&str, &str)],
+        extra_defaults: &[(&str, &str)],
+        pad_count: usize,
+        tail_entries: &[(&str, &str)],
+    ) -> Vec<u8> {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>"#,
+        );
+        for (ext, ty) in extra_defaults {
+            ct.push_str(&format!(r#"<Default Extension="{ext}" ContentType="{ty}"/>"#));
+        }
+        ct.push_str(&format!(r#"<Override PartName="/word/document.xml" ContentType="{MAIN_CONTENT_TYPE}"/>"#));
+        ct.push_str(r#"<Override PartName="/customXml/item1.xml" ContentType="text/xml"/>"#);
+        for (part, ty) in manifest_entries {
+            ct.push_str(&format!(r#"<Override PartName="{part}" ContentType="{ty}"/>"#));
+        }
+        for i in 0..pad_count {
+            ct.push_str(&format!(r#"<Override PartName="/pad/p{i:05}.bin" ContentType="application/octet-stream"/>"#));
+        }
+        for (part, ty) in tail_entries {
+            ct.push_str(&format!(r#"<Override PartName="{part}" ContentType="{ty}"/>"#));
+        }
+        ct.push_str("</Types>");
+
+        let pkg_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p/></w:body></w:document>"#;
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+        let thing_body = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p><w:r><w:contentPart r:id="rIdCP"/></w:r></w:p></w:hdr>"#;
+        let thing_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdCP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../../customXml/item1.xml"/></Relationships>"#;
+        let item = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><root/>"#;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, body) in [
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", item.as_bytes()),
+        ] {
+            writer.start_file(name, opts).expect("start file");
+            writer.write_all(body).expect("write file");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    /// #8303 fix round 1: a non-XML Override recorded before the manifest entries cap must not
+    /// establish `xml_part_classified == One(false)` while manifest discovery is incomplete, because
+    /// a later unrecorded `application/xml` Override can classify the owner as XML. Withhold as
+    /// `Unknown` / `Incomplete` (no `CT-MISMATCH` Error), matching the plain Default-fallback shape.
+    #[test]
+    fn xml_part_classified_two_override_capped_manifest_withholds_ct_mismatch() {
+        let bin_ct = "application/vnd.example.binary";
+        let xml_ct = "application/xml";
+        let owner = "/word/embeddings/thing.bin";
+
+        // 2 Defaults + 2 base Overrides + 1 early owner Override + 19_995 padding Overrides = 20_000,
+        // placing the second (application/xml) Override past the default 20_000 manifest cap.
+        let repro_bytes = build_two_override_package(&[(owner, bin_ct)], &[], 19_995, &[(owner, xml_ct)]);
+        let pkg = load(&repro_bytes, &mut Acc::with_limits(crate::Limits::default())).expect("load repro");
+        assert!(!pkg.xml_parts_complete, "incomplete manifest must mark xml_parts_complete false");
+        assert!(pkg.content_types.incomplete);
+        assert_eq!(pkg.content_types.of("word/embeddings/thing.bin"), Some(bin_ct));
+        assert!(
+            matches!(xml_part_classified(&pkg, "word/embeddings/thing.bin"), Resolution::Unknown(_)),
+            "negative xml_part_classified must return Unknown on incomplete manifest"
+        );
+
+        let repro = crate::validate_bytes(&repro_bytes);
+        assert_eq!(repro.verdict, crate::Verdict::Incomplete, "repro must withhold as Incomplete: {repro:?}");
+        assert!(repro.findings.is_empty(), "repro must emit no CT-MISMATCH Error: {:?}", repro.findings);
+        assert!(
+            repro.coverage_notes.iter().any(|n| n.contains("declares more than 20000 entries")),
+            "expected manifest cap note: {:?}",
+            repro.coverage_notes
+        );
+        assert!(
+            repro.coverage_notes.iter().any(|n| n.contains("contentPart pairing absence was not checked")),
+            "expected contentPart withholding note: {:?}",
+            repro.coverage_notes
+        );
+
+        // Plain Default-fallback shape remains safe and withholds identically.
+        let default_fallback_bytes = build_two_override_package(&[], &[("bin", bin_ct)], 19_995, &[(owner, xml_ct)]);
+        let default_fallback = crate::validate_bytes(&default_fallback_bytes);
+        assert_eq!(default_fallback.verdict, crate::Verdict::Incomplete, "{default_fallback:?}");
+        assert!(default_fallback.findings.is_empty(), "{:?}", default_fallback.findings);
+        assert!(
+            default_fallback.coverage_notes.iter().any(|n| n.contains("contentPart pairing absence was not checked")),
+            "{:?}",
+            default_fallback.coverage_notes
+        );
+    }
+
+    /// #8303 fix round 1 controls: complete manifests (both XML and genuine non-XML) and an
+    /// `application/xml` Override placed before the manifest cap keep their exact behaviour.
+    #[test]
+    fn xml_part_classified_controls_complete_and_xml_override_before_cap() {
+        let bin_ct = "application/vnd.example.binary";
+        let xml_ct = "application/xml";
+        let owner = "/word/embeddings/thing.bin";
+
+        // Control 1a: exact two-Override package with complete manifest -> CT-DUP-OVERRIDE only, no CT-MISMATCH.
+        let repro_bytes = build_two_override_package(&[(owner, bin_ct)], &[], 19_995, &[(owner, xml_ct)]);
+        let complete_two = crate::validate_bytes_limited(&repro_bytes, crate::Limits { entries: 25_000, ..crate::Limits::default() });
+        assert!(complete_two.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "{:?}", complete_two.findings);
+        assert!(!complete_two.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", complete_two.findings);
+        assert!(complete_two.coverage_notes.is_empty(), "{:?}", complete_two.coverage_notes);
+
+        // Control 1b: single application/xml Override with complete manifest -> Pass, no findings.
+        let single_xml = crate::validate_bytes(&build_two_override_package(&[(owner, xml_ct)], &[], 0, &[]));
+        assert_eq!(single_xml.verdict, crate::Verdict::Pass, "{single_xml:?}");
+        assert!(single_xml.findings.is_empty(), "{:?}", single_xml.findings);
+
+        // Control 1c: single non-XML Override with complete manifest -> genuine CT-MISMATCH Error preserved.
+        let single_bin_bytes = build_two_override_package(&[(owner, bin_ct)], &[], 0, &[]);
+        let single_bin_pkg = load(&single_bin_bytes, &mut Acc::with_limits(crate::Limits::default())).expect("load complete non-xml");
+        assert!(matches!(xml_part_classified(&single_bin_pkg, "word/embeddings/thing.bin"), Resolution::One(false)));
+        let single_bin = crate::validate_bytes(&single_bin_bytes);
+        assert_eq!(single_bin.verdict, crate::Verdict::Fail, "{single_bin:?}");
+        assert!(single_bin.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", single_bin.findings);
+
+        // Control 2a: application/xml Override before the cap, non-XML past cap -> Incomplete, no findings, owner scanned.
+        let xml_before_cap_bytes = build_two_override_package(&[(owner, xml_ct)], &[], 19_995, &[(owner, bin_ct)]);
+        let xml_before_cap_pkg = load(&xml_before_cap_bytes, &mut Acc::with_limits(crate::Limits::default())).expect("load xml before cap");
+        assert!(matches!(xml_part_classified(&xml_before_cap_pkg, "word/embeddings/thing.bin"), Resolution::One(true)));
+        let xml_before_cap = crate::validate_bytes(&xml_before_cap_bytes);
+        assert_eq!(xml_before_cap.verdict, crate::Verdict::Incomplete, "{xml_before_cap:?}");
+        assert!(xml_before_cap.findings.is_empty(), "{:?}", xml_before_cap.findings);
+        assert!(
+            !xml_before_cap.coverage_notes.iter().any(|n| n.contains("contentPart pairing")),
+            "positively classified XML owner must be scanned rather than withheld: {:?}",
+            xml_before_cap.coverage_notes
+        );
+
+        // Control 2b: both Overrides before the cap (application/xml last) -> CT-DUP-OVERRIDE only, no CT-MISMATCH.
+        let both_before_cap = crate::validate_bytes(&build_two_override_package(&[(owner, bin_ct), (owner, xml_ct)], &[], 19_995, &[]));
+        assert!(both_before_cap.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "{:?}", both_before_cap.findings);
+        assert!(!both_before_cap.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", both_before_cap.findings);
+        assert!(!both_before_cap.coverage_notes.iter().any(|n| n.contains("contentPart pairing")), "{:?}", both_before_cap.coverage_notes);
+    }
+
+    /// #8303 fix round 1 edge cases: malformed and duplicate/case-colliding manifests also withhold
+    /// negative XML classification, while `classified_xml_parts`'s altChunk embedded-ZIP exclusion
+    /// remains manifest-independent.
+    #[test]
+    fn xml_part_classified_withholds_non_xml_on_malformed_or_duplicate_manifest_and_keeps_altchunk_exclusion() {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let bin_ct = "application/vnd.example.binary";
+        let xml_ct = "application/xml";
+        let pkg_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#;
+        let thing_body = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p><w:r><w:contentPart r:id="rIdCP"/></w:r></w:p></w:hdr>"#;
+        let thing_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdCP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../../customXml/item1.xml"/></Relationships>"#;
+        let ct_bin = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{MAIN_CONTENT_TYPE}"/><Override PartName="/customXml/item1.xml" ContentType="text/xml"/><Override PartName="/word/embeddings/thing.bin" ContentType="{bin_ct}"/></Types>"#
+        );
+        let ct_xml = ct_bin.replace(bin_ct, xml_ct);
+        let ct_malformed = ct_bin.replace("</Types>", "<Override");
+
+        let pack = |entries: &[(&str, &[u8])]| {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, body) in entries {
+                writer.start_file(*name, opts).expect("start file");
+                writer.write_all(body).expect("write file");
+            }
+            writer.finish().expect("finish zip").into_inner()
+        };
+
+        // 1. Malformed manifest truncated after early non-XML Override -> no CT-MISMATCH.
+        let malformed_zip = pack(&[
+            ("[Content_Types].xml", ct_malformed.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+        let malformed_report = crate::validate_bytes(&malformed_zip);
+        assert!(!malformed_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", malformed_report.findings);
+
+        // 2. Case-colliding manifests (first non-XML, second XML) -> no CT-MISMATCH, PKG-CASE-COLLISION kept.
+        let case_dup_zip = pack(&[
+            ("[Content_Types].xml", ct_bin.as_bytes()),
+            ("[content_types].xml", ct_xml.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+        let case_dup_report = crate::validate_bytes(&case_dup_zip);
+        assert!(case_dup_report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{:?}", case_dup_report.findings);
+        assert!(!case_dup_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", case_dup_report.findings);
+
+        // 3. Exact duplicate [Content_Types].xml in archive prefix (collapsed record) -> no CT-MISMATCH, PKG-DUP-ENTRY kept.
+        let mut exact_dup_zip = pack(&[
+            ("[Content_Types].xml", ct_bin.as_bytes()),
+            ("[Content_Types].xmx", ct_xml.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/embeddings/thing.bin", thing_body.as_bytes()),
+            ("word/embeddings/_rels/thing.bin.rels", thing_rels.as_bytes()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+        let needle = b"[Content_Types].xmx";
+        let repl = b"[Content_Types].xml";
+        let mut i = 0;
+        while i + needle.len() <= exact_dup_zip.len() {
+            if &exact_dup_zip[i..i + needle.len()] == needle {
+                exact_dup_zip[i..i + needle.len()].copy_from_slice(repl);
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        let exact_dup_report = crate::validate_bytes(&exact_dup_zip);
+        assert!(exact_dup_report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{:?}", exact_dup_report.findings);
+        assert!(!exact_dup_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", exact_dup_report.findings);
+
+        // 4. Direct check: incomplete manifest sets xml_parts_complete=false without disabling altChunk exclusion.
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/afchunk.docx" ContentType="{MAIN_CONTENT_TYPE}"/><Override PartName="/word/embeddings/thing.bin" ContentType="{bin_ct}"/></Types>"#
+        );
+        assert!(!parse_content_types(&manifest, &mut ct, 64, &mut guard));
+        ct.incomplete = true;
+        let entries = vec![
+            Entry {
+                name: "word/afchunk.docx".to_string(),
+                offset: 0,
+                bytes: Some(b"PK\x03\x04embedded".to_vec()),
+                is_dir: false,
+                decoded: None,
+                decode_error: None,
+                content_unavailable: false,
+            },
+            Entry {
+                name: "word/embeddings/thing.bin".to_string(),
+                offset: 1,
+                bytes: Some(thing_body.as_bytes().to_vec()),
+                is_dir: false,
+                decoded: None,
+                decode_error: None,
+                content_unavailable: false,
+            },
+        ];
+        let afchunk = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk";
+        let rels = vec![RelsPart {
+            name: "word/_rels/document.xml.rels".to_string(),
+            rels: vec![Rel {
+                id: "rChunk".into(),
+                role: RelationKind::parse(afchunk),
+                kind: afchunk.to_string(),
+                target_abs: Some("word/afchunk.docx".to_string()),
+                target_spelled: Some("word/afchunk.docx".to_string()),
+                external: false,
+                dtd_defaulted_external: false,
+                mode_unresolved: false,
+            }],
+            incomplete: false,
+            edges_incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
+        let (xml_parts, complete) = classified_xml_parts(&entries, &ct, &rels, &HashSet::new(), true, false, true);
+        assert!(!complete, "incomplete manifest must make classified_xml_parts complete=false");
+        assert!(!xml_parts.contains("word/afchunk.docx"), "altChunk embedded-ZIP exclusion must stay manifest-independent");
     }
 }

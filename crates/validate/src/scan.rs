@@ -1029,18 +1029,26 @@ fn reader_counted_bytes(text: &str) -> &[u8] {
     text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
 }
 
+/// XML 1.0 §2.8 production 28 requires the literal uppercase `<!DOCTYPE` keyword followed by
+/// XML whitespace (`S`). `quick_xml` accepts case-insensitive keywords and omits the separator
+/// check, delivering the same payload for malformed openers, so callers verifying a DOCTYPE
+/// declaration must check the original source at the event's byte offset.
+pub(crate) fn has_valid_doctype_opener_at(text: &str, offset: Option<usize>) -> bool {
+    let Some(bytes) = offset.and_then(|at| reader_counted_bytes(text).get(at..)) else {
+        return false;
+    };
+    matches!(bytes.strip_prefix(b"<!DOCTYPE"), Some([b' ' | b'\t' | b'\r' | b'\n', ..]))
+}
+
 /// Look for a declaration at its XML prolog position and identify its form for grading.
 pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
-    let counted = reader_counted_bytes(text);
     let mut reader = quick_xml::Reader::from_str(text);
     loop {
-        let offset = reader.buffer_position() as usize;
+        let offset = usize::try_from(reader.buffer_position()).ok();
         match reader.read_event() {
             Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_)) => {}
             Ok(Event::DocType(decl)) => {
-                // The reader accepts a case-insensitive keyword. XML requires the exact keyword
-                // followed by XML whitespace.
-                if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                if !has_valid_doctype_opener_at(text, offset) {
                     return None;
                 }
                 let form = std::str::from_utf8(&decl).map_or(DoctypeForm::Other, doctype_form);
@@ -5377,6 +5385,386 @@ fn plain_text_entities(decls: &BTreeMap<String, String>) -> BTreeMap<String, Str
         .collect()
 }
 
+/// Whether a DOCTYPE payload is strictly an internal subset consisting solely of literal
+/// `<!ATTLIST Relationship TargetMode CDATA "External">` (or `'External'`) declarations
+/// within the bounded classification budget `cap`. Any other declaration, external identifier,
+/// non-ordinary or non-`"External"` default, unclassified input, or exhausted budget returns `false`.
+pub(crate) fn doctype_is_only_cdata_targetmode_external_defaults(raw: &[u8], cap: usize) -> bool {
+    let Ok(decl) = std::str::from_utf8(raw) else { return false };
+    let decl = decl.trim_matches(xml_space);
+    let Some(root_end) = decl.find(|ch| xml_space(ch) || ch == '[') else { return false };
+    let root_name = &decl[..root_end];
+    if !craft_xml::is_name(root_name) {
+        return false;
+    }
+    let tail = decl[root_end..].trim_start_matches(xml_space);
+    let Some(mut subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+
+    let mut attdefs = 0usize;
+    loop {
+        subset = subset.trim_start_matches(xml_space);
+        if subset.is_empty() {
+            return attdefs > 0;
+        }
+        let Some(rest) = subset.strip_prefix("<!ATTLIST") else { return false };
+        let Some(rest) = strip_xml_space(rest) else { return false };
+        let Some(rest) = rest.strip_prefix("Relationship") else { return false };
+        let mut cur = rest;
+        let mut decl_attdefs = 0usize;
+        loop {
+            let after_ws = cur.trim_start_matches(xml_space);
+            if let Some(after_gt) = after_ws.strip_prefix('>') {
+                if decl_attdefs == 0 {
+                    return false;
+                }
+                subset = after_gt;
+                break;
+            }
+            if after_ws.len() == cur.len() || attdefs >= cap {
+                return false;
+            }
+            let Some(after_attr) = after_ws.strip_prefix("TargetMode") else { return false };
+            let Some(after_attr) = strip_xml_space(after_attr) else { return false };
+            let Some(after_type) = after_attr.strip_prefix("CDATA") else { return false };
+            let Some(after_type) = strip_xml_space(after_type) else { return false };
+            let Some((value, after_val)) = split_quoted_literal(after_type) else { return false };
+            if value != "External" {
+                return false;
+            }
+            attdefs += 1;
+            decl_attdefs += 1;
+            cur = after_val;
+        }
+    }
+}
+
+fn strip_xml_space(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start_matches(xml_space);
+    (trimmed.len() < s.len()).then_some(trimmed)
+}
+
+const MAX_DOCTYPE_CONTENT_MODEL_DEPTH: usize = 32;
+
+/// Whether a DOCTYPE payload is a bounded, purely internal subset (or subset-free DOCTYPE with no
+/// external identifier) whose declarations prove that no `TargetMode` default other than absent
+/// (OPC default: Internal) or literal `"Internal"` can be supplied for any `Relationship` (or
+/// prefixed `*:Relationship`) element.
+///
+/// Any external subset (`SYSTEM`/`PUBLIC`), parameter entity, non-internal entity, unrecognized
+/// or malformed declaration, unverified predefined-entity redeclaration, value-bearing namespace
+/// or qualified attribute default (`xmlns`, `xmlns:*`, or prefixed attribute), non-`"Internal"`
+/// `TargetMode` default on a `Relationship` element, or exhausted classification budget `cap`
+/// returns `false` so callers remain conservatively unresolved.
+pub(crate) fn doctype_forbids_external_targetmode_default(raw: &[u8], cap: usize) -> bool {
+    let Ok(decl) = std::str::from_utf8(raw) else { return false };
+    if !decl.chars().all(craft_xml::is_xml_char) {
+        return false;
+    }
+    let decl = decl.trim_matches(xml_space);
+    let root_end = decl.find(|ch| xml_space(ch) || ch == '[').unwrap_or(decl.len());
+    let root_name = &decl[..root_end];
+    if !is_xml_qname(root_name) {
+        return false;
+    }
+    let tail = decl[root_end..].trim_start_matches(xml_space);
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(mut subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+
+    let mut steps = 0usize;
+    loop {
+        subset = subset.trim_start_matches(xml_space);
+        if subset.is_empty() {
+            return true;
+        }
+        if steps >= cap {
+            return false;
+        }
+        steps += 1;
+        let next = if let Some(rest) = subset.strip_prefix("<!--") {
+            skip_doctype_comment(rest)
+        } else if let Some(rest) = subset.strip_prefix("<?") {
+            skip_doctype_pi(rest)
+        } else if let Some(rest) = subset.strip_prefix("<!ELEMENT") {
+            skip_doctype_element_decl(rest)
+        } else if let Some(rest) = subset.strip_prefix("<!ENTITY") {
+            skip_doctype_internal_entity_decl(rest)
+        } else if let Some(rest) = subset.strip_prefix("<!ATTLIST") {
+            skip_doctype_attlist_forbidding_external_targetmode(rest, &mut steps, cap)
+        } else {
+            None
+        };
+        let Some(rest) = next else { return false };
+        subset = rest;
+    }
+}
+
+fn is_xml_qname(s: &str) -> bool {
+    match s.split_once(':') {
+        Some((prefix, local)) => is_xml_ncname(prefix) && is_xml_ncname(local),
+        None => is_xml_ncname(s),
+    }
+}
+
+fn is_xml_nmtoken(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|ch| ch == ':' || is_ncname_char(ch))
+}
+
+fn split_xml_qname(s: &str, stop: impl Fn(char) -> bool) -> Option<(&str, &str)> {
+    let end = s.find(stop).unwrap_or(s.len());
+    let name = &s[..end];
+    is_xml_qname(name).then_some((name, &s[end..]))
+}
+
+fn decode_xml_char_ref(num: &str) -> Option<char> {
+    let (digits, radix) = match num.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (num, 10),
+    };
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok().and_then(char::from_u32).filter(|&ch| craft_xml::is_xml_char(ch))
+}
+
+fn valid_xml_char_ref(num: &str) -> bool {
+    decode_xml_char_ref(num).is_some()
+}
+
+/// Whether a predefined entity (`amp`, `lt`, `gt`, `apos`, `quot`) literal value constructs a
+/// canonical XML 1.0 §§4.5–4.6 replacement text denoting its prescribed character:
+/// `amp` and `lt` must expand (after initial character-reference substitution) to a character
+/// reference to `&` / `<`, while `gt`, `apos`, and `quot` may expand either to the literal
+/// character or to a character reference to it.
+fn valid_predefined_entity_value(name: &str, mut raw: &str) -> bool {
+    let mut buf = [0u8; 6];
+    let mut len = 0usize;
+    while !raw.is_empty() {
+        let (ch, rest) = if let Some(after_amp) = raw.strip_prefix('&') {
+            let Some((body, rest)) = after_amp.split_once(';') else {
+                return false;
+            };
+            let Some(ch) = body.strip_prefix('#').and_then(decode_xml_char_ref) else {
+                return false;
+            };
+            (ch, rest)
+        } else {
+            let mut chars = raw.chars();
+            let Some(ch) = chars.next() else {
+                break;
+            };
+            (ch, chars.as_str())
+        };
+        let Ok(byte) = u8::try_from(u32::from(ch)) else {
+            return false;
+        };
+        if !byte.is_ascii() {
+            return false;
+        }
+        let Some(slot) = buf.get_mut(len) else {
+            return false;
+        };
+        *slot = byte;
+        len += 1;
+        raw = rest;
+    }
+    match name {
+        "amp" => matches!(&buf[..len], b"&#38;" | b"&#x26;"),
+        "lt" => matches!(&buf[..len], b"&#60;" | b"&#x3c;" | b"&#x3C;"),
+        "gt" => matches!(&buf[..len], b">" | b"&#62;" | b"&#x3e;" | b"&#x3E;"),
+        "apos" => matches!(&buf[..len], b"'" | b"&#39;" | b"&#x27;"),
+        "quot" => matches!(&buf[..len], b"\"" | b"&#34;" | b"&#x22;"),
+        _ => true,
+    }
+}
+
+/// Whether every `&...` in a quoted DTD literal is a verified predefined XML entity or valid XML
+/// 1.0 numeric character reference; unterminated `&`, invalid character references, and unverified
+/// general entity references return `false`.
+fn valid_verified_dtd_refs(mut s: &str) -> bool {
+    while let Some(amp) = s.find('&') {
+        let Some((body, rest)) = s[amp + 1..].split_once(';') else {
+            return false;
+        };
+        let ok = if let Some(num) = body.strip_prefix('#') { valid_xml_char_ref(num) } else { matches!(body, "lt" | "gt" | "amp" | "apos" | "quot") };
+        if !ok {
+            return false;
+        }
+        s = rest;
+    }
+    true
+}
+
+fn skip_doctype_comment(rest: &str) -> Option<&str> {
+    let end = rest.find("-->")?;
+    let body = &rest[..end];
+    if body.find("--").is_some() || body.ends_with('-') {
+        return None;
+    }
+    rest.get(end + 3..)
+}
+
+fn skip_doctype_pi(rest: &str) -> Option<&str> {
+    let end = rest.find("?>")?;
+    let content = &rest[..end];
+    let target_end = content.find(xml_space).unwrap_or(content.len());
+    let target = &content[..target_end];
+    if !is_xml_ncname(target) || target.eq_ignore_ascii_case("xml") {
+        return None;
+    }
+    rest.get(end + 2..)
+}
+
+fn valid_mixed_content_model(spec: &str) -> bool {
+    let Some(rest) = spec.strip_prefix('(') else { return false };
+    let Some(rest) = rest.trim_start_matches(xml_space).strip_prefix("#PCDATA") else { return false };
+    let mut cur = rest.trim_start_matches(xml_space);
+    if let Some(after_close) = cur.strip_prefix(')') {
+        return matches!(after_close, "" | "*");
+    }
+    loop {
+        let Some(after_bar) = cur.strip_prefix('|') else { return false };
+        let Some((_, after_name)) = split_xml_qname(after_bar.trim_start_matches(xml_space), |ch| xml_space(ch) || matches!(ch, '|' | ')')) else {
+            return false;
+        };
+        cur = after_name.trim_start_matches(xml_space);
+        if let Some(after_close) = cur.strip_prefix(')') {
+            return after_close == "*";
+        }
+    }
+}
+
+fn consume_content_particle(s: &str, depth: usize) -> Option<&str> {
+    let rest = if s.starts_with('(') {
+        consume_content_group(s, depth)?
+    } else {
+        split_xml_qname(s, |ch| xml_space(ch) || matches!(ch, '(' | ')' | ',' | '|' | '?' | '*' | '+'))?.1
+    };
+    Some(rest.strip_prefix(['?', '*', '+']).unwrap_or(rest))
+}
+
+fn consume_content_group(s: &str, depth: usize) -> Option<&str> {
+    if depth >= MAX_DOCTYPE_CONTENT_MODEL_DEPTH {
+        return None;
+    }
+    let mut cur = consume_content_particle(s.strip_prefix('(')?.trim_start_matches(xml_space), depth + 1)?;
+    let mut sep: Option<u8> = None;
+    loop {
+        cur = cur.trim_start_matches(xml_space);
+        if let Some(after_close) = cur.strip_prefix(')') {
+            return Some(after_close);
+        }
+        let (next_sep, after_sep) = if let Some(rest) = cur.strip_prefix(',') { (b',', rest) } else { (b'|', cur.strip_prefix('|')?) };
+        if sep.is_some_and(|prev| prev != next_sep) {
+            return None;
+        }
+        sep = Some(next_sep);
+        cur = consume_content_particle(after_sep.trim_start_matches(xml_space), depth + 1)?;
+    }
+}
+
+fn valid_element_contentspec(spec: &str) -> bool {
+    if matches!(spec, "EMPTY" | "ANY") {
+        return true;
+    }
+    if let Some(inner) = spec.strip_prefix('(') {
+        if inner.trim_start_matches(xml_space).starts_with("#PCDATA") {
+            return valid_mixed_content_model(spec);
+        }
+        return consume_content_group(spec, 0).is_some_and(|rest| rest.strip_prefix(['?', '*', '+']).unwrap_or(rest).is_empty());
+    }
+    false
+}
+
+fn skip_doctype_element_decl(rest: &str) -> Option<&str> {
+    let rest = strip_xml_space(rest)?;
+    let (_, rest) = split_xml_qname(rest, xml_space)?;
+    let rest = strip_xml_space(rest)?;
+    let end = rest.find('>')?;
+    let spec = rest[..end].trim_end_matches(xml_space);
+    valid_element_contentspec(spec).then(|| &rest[end + 1..])
+}
+
+fn skip_doctype_internal_entity_decl(rest: &str) -> Option<&str> {
+    let rest = strip_xml_space(rest)?;
+    let name_end = rest.find(xml_space)?;
+    let name = &rest[..name_end];
+    if !is_xml_ncname(name) {
+        return None;
+    }
+    let rest = strip_xml_space(&rest[name_end..])?;
+    let (value, rest) = split_quoted_literal(rest)?;
+    if value.find('%').is_some() || !valid_verified_dtd_refs(value) {
+        return None;
+    }
+    if matches!(name, "amp" | "lt" | "gt" | "apos" | "quot") && !valid_predefined_entity_value(name, value) {
+        return None;
+    }
+    rest.trim_start_matches(xml_space).strip_prefix('>')
+}
+
+fn consume_pipe_group(s: &str, valid_member: impl Fn(&str) -> bool) -> Option<&str> {
+    let after_open = s.strip_prefix('(')?;
+    let close = after_open.find(')')?;
+    let body = &after_open[..close];
+    body.split('|').all(|member| valid_member(member.trim_matches(xml_space))).then(|| &after_open[close + 1..])
+}
+
+fn consume_doctype_att_type(s: &str) -> Option<&str> {
+    if s.starts_with('(') {
+        return consume_pipe_group(s, is_xml_nmtoken);
+    }
+    let end = s.find(xml_space)?;
+    let tok = &s[..end];
+    let rest = &s[end..];
+    if tok == "NOTATION" {
+        return consume_pipe_group(strip_xml_space(rest)?, is_xml_ncname);
+    }
+    matches!(tok, "CDATA" | "ID" | "IDREF" | "IDREFS" | "ENTITY" | "ENTITIES" | "NMTOKEN" | "NMTOKENS").then_some(rest)
+}
+
+fn consume_doctype_default_decl(s: &str) -> Option<(Option<&str>, &str)> {
+    if let Some(rest) = s.strip_prefix("#REQUIRED").or_else(|| s.strip_prefix("#IMPLIED")) {
+        return rest.starts_with(|ch| xml_space(ch) || ch == '>').then_some((None, rest));
+    }
+    let lit = if let Some(after_fixed) = s.strip_prefix("#FIXED") { strip_xml_space(after_fixed)? } else { s };
+    let (val, rest) = split_quoted_literal(lit)?;
+    (val.find('<').is_none() && valid_verified_dtd_refs(val)).then_some((Some(val), rest))
+}
+
+fn skip_doctype_attlist_forbidding_external_targetmode<'a>(rest: &'a str, steps: &mut usize, cap: usize) -> Option<&'a str> {
+    let rest = strip_xml_space(rest)?;
+    let (elem_name, mut cur) = split_xml_qname(rest, |ch| xml_space(ch) || ch == '>')?;
+    let applies_to_relationship = elem_name == "Relationship" || elem_name.ends_with(":Relationship");
+    loop {
+        let after_ws = cur.trim_start_matches(xml_space);
+        if let Some(after_gt) = after_ws.strip_prefix('>') {
+            return Some(after_gt);
+        }
+        if after_ws.len() == cur.len() || *steps >= cap {
+            return None;
+        }
+        *steps += 1;
+        let (attr_name, after_attr) = split_xml_qname(after_ws, xml_space)?;
+        let after_attr = strip_xml_space(after_attr)?;
+        let after_type = consume_doctype_att_type(after_attr)?;
+        let after_type = strip_xml_space(after_type)?;
+        let (default_val, after_default) = consume_doctype_default_decl(after_type)?;
+        if default_val.is_some() && (attr_name == "xmlns" || attr_name.find(':').is_some()) {
+            return None;
+        }
+        if applies_to_relationship && attr_name == "TargetMode" && default_val.is_some_and(|v| v != "Internal") {
+            return None;
+        }
+        cur = after_default;
+    }
+}
+
 /// Expand the internal general entities a part references in element CONTENT, so a part whose declarations are
 /// spelled through an entity (`<!ENTITY item '<Relationship .../>'>` ... `&item;`) is read as expat delivers it
 /// (used for legacy `.rels` loading and `scan_part`'s `rels_content_modelled` check).
@@ -7022,6 +7410,237 @@ mod tests {
         let found = next_named_entity_ref(&text, 0);
         assert_eq!(found, Some(("target", text.len())));
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "scanning took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn doctype_targetmode_external_exemption_parser_bounds_and_rejections() {
+        for accepted in [
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            "Relationships\n[\t<!ATTLIST\r\nRelationship\tTargetMode  CDATA\n'External' >\n]",
+            r#"Relationships[<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship TargetMode CDATA 'External'>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External" TargetMode CDATA 'External'>]"#,
+        ] {
+            assert!(doctype_is_only_cdata_targetmode_external_defaults(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
+
+        for rejected in [
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "Internal">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "external">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA " External ">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "Ext&#x65;rnal">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA #FIXED "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA #IMPLIED>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode NMTOKEN "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship Target NMTOKEN #IMPLIED>]"#,
+            r#"Relationships [<!ATTLIST Relationships TargetMode CDATA "External">]"#,
+            r#"Relationships SYSTEM "ext.dtd""#,
+            r#"Relationships SYSTEM "ext.dtd" [<!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships PUBLIC "-//W//D//EN" "ext.dtd" [<!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ELEMENT Relationships ANY>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ENTITY unused "x">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External" Target NMTOKEN #IMPLIED>]"#,
+            r#"Relationships [<!-- comment --><!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [<?pi data?><!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [%pe;]"#,
+            r#"Relationships []"#,
+            r#"Relationships [<!ATTLIST Relationship>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA"External">]"#,
+            "Relationships [\x0c<!ATTLIST Relationship TargetMode CDATA \"External\">]",
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External">] trailing ]"#,
+        ] {
+            assert!(!doctype_is_only_cdata_targetmode_external_defaults(rejected.as_bytes(), 16), "expected rejected: {rejected}");
+        }
+        assert!(!doctype_is_only_cdata_targetmode_external_defaults(&[0xFF, 0xFE], 16));
+
+        // Classification budget: 2 definitions fit within cap=2, 3 exhaust it.
+        let two = r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship TargetMode CDATA 'External'>]"#;
+        let three = r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship TargetMode CDATA 'External'><!ATTLIST Relationship TargetMode CDATA "External">]"#;
+        assert!(doctype_is_only_cdata_targetmode_external_defaults(two.as_bytes(), 2));
+        assert!(!doctype_is_only_cdata_targetmode_external_defaults(three.as_bytes(), 2));
+        assert!(!doctype_is_only_cdata_targetmode_external_defaults(two.as_bytes(), 0));
+    }
+
+    #[test]
+    fn doctype_forbids_external_targetmode_default_bounds_and_rejections() {
+        for accepted in [
+            "Relationships",
+            "Relationships []",
+            "Relationships [<!ELEMENT Relationships ANY>]",
+            "Relationships [<!ATTLIST Relationships value CDATA 'hello'>]",
+            "Relationships [<!ATTLIST Relationship TargetMode CDATA #IMPLIED>]",
+            "Relationships [<!ATTLIST Relationship TargetMode CDATA #REQUIRED>]",
+            "Relationships [<!ATTLIST Relationship TargetMode CDATA 'Internal'>]",
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA #FIXED "Internal">]"#,
+            "Relationships [<!ATTLIST Relationship TargetMode (Internal|External) 'Internal'>]",
+            r#"Relationships [<!-- note --><?pi data?><!ENTITY x "val"><!ELEMENT Relationships (Relationship*)>]"#,
+        ] {
+            assert!(doctype_forbids_external_targetmode_default(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
+
+        for rejected in [
+            r#"Relationships SYSTEM "ext.dtd""#,
+            r#"Relationships PUBLIC "-//W//D//EN" "ext.dtd""#,
+            r#"Relationships SYSTEM "ext.dtd" [<!ELEMENT Relationships ANY>]"#,
+            "Relationships [%pe;]",
+            r#"Relationships [<!ENTITY % pe "x">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [<!ELEMENT Relationships ANY><!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [<!ATTLIST r:Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "Ext&#x65;rnal">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA #FIXED "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode (Internal|External) "External">]"#,
+            r#"Relationships [<!ATTLIST Relationships value CDATA 'hello><!ATTLIST Relationship TargetMode CDATA 'External'>]"#,
+            "Relationships [<!ELEMENT Relationships ANY>] trailing ]",
+        ] {
+            assert!(!doctype_forbids_external_targetmode_default(rejected.as_bytes(), 16), "expected rejected: {rejected}");
+        }
+        assert!(!doctype_forbids_external_targetmode_default(&[0xFF, 0xFE], 16));
+        assert!(!doctype_forbids_external_targetmode_default(b"Relationships [<!ELEMENT Relationships ANY>]", 0));
+    }
+
+    #[test]
+    fn doctype_forbids_external_targetmode_default_rejects_malformed_declarations() {
+        // Valid grammar controls beyond the four round-2 controls.
+        for accepted in [
+            "Relationships [<!ELEMENT Relationships EMPTY>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA)>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA)*>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA | Relationship)*>]",
+            "Relationships [<!ELEMENT Relationships (a, (b | c+)?)*>]",
+            "Relationships [<!ATTLIST Relationships a (123 | -a.b) '123' b NOTATION (gif | png) #IMPLIED c CDATA 'a&#x20;&amp;b'>]",
+            r#"Relationships [<!----><?pi?><!ENTITY x "a &amp; &#x20; b">]"#,
+        ] {
+            assert!(doctype_forbids_external_targetmode_default(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
+
+        // All seven malformed cases from PR #8303 CR review round 2 plus grammar boundary cases.
+        for rejected in [
+            // Seven reviewer-reported malformed internal subsets:
+            "Relationships [<!ELEMENT Relationships GARBAGE>]",
+            "Relationships [<!ELEMENT Relationships (Relationship|)>]",
+            "Relationships [<!ATTLIST Relationship TargetMode (Internal||External) 'Internal'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&broken'>]",
+            "Relationships [<!ELEMENT Relationships ANY><??>]",
+            "Relationships [<!-- illegal ---><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY foo '%pe;'><!ELEMENT Relationships ANY>]",
+            // Additional element content-model malformations:
+            "Relationships [<!ELEMENT Relationships ANY extra>]",
+            "Relationships [<!ELEMENT Relationships ()>]",
+            "Relationships [<!ELEMENT Relationships (a, b | c)>]",
+            "Relationships [<!ELEMENT Relationships (a)**>]",
+            "Relationships [<!ELEMENT Relationships (a *)>]",
+            "Relationships [<!ELEMENT Relationships (a) *>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA | Relationship)>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA)+>]",
+            "Relationships [<!ELEMENT Relationships ((#PCDATA))>]",
+            // Additional ATTLIST / reference malformations:
+            "Relationships [<!ATTLIST Relationship TargetMode () 'Internal'>]",
+            "Relationships [<!ATTLIST Relationship TargetMode (Internal|) 'Internal'>]",
+            "Relationships [<!ATTLIST Relationship TargetMode (Internal External) 'Internal'>]",
+            "Relationships [<!ATTLIST Relationships a NOTATION (123) #IMPLIED>]",
+            "Relationships [<!ATTLIST Relationships a NOTATION (a:b) #IMPLIED>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&undef;'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&#0;'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&#xD800;'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&#X20;'>]",
+            "Relationships [<!ATTLIST Relationships a (x|y)'x'>]",
+            // Additional comment, PI, entity, QName, and XML Char malformations:
+            "Relationships [<!-- a -- b -->]",
+            "Relationships [<!-- a--->]",
+            "Relationships [<? pi?>]",
+            "Relationships [<?xml version='1.0'?>]",
+            "Relationships [<?a:b data?>]",
+            "Relationships [<?pi+data?>]",
+            "Relationships [<!ENTITY foo '100%'>]",
+            "Relationships [<!ENTITY foo '&broken'>]",
+            "Relationships [<!ENTITY foo '&undef;'>]",
+            "Relationships [<!ENTITY foo '&#0;'>]",
+            "Relationships [<!ENTITY a:b 'val'>]",
+            "Relationships [<!ENTITY foo 'val' extra>]",
+            "a:b:c [<!ELEMENT Relationships ANY>]",
+            "Relationships [<!ELEMENT a:b:c ANY>]",
+            "Relationships [<!-- \x00 -->]",
+        ] {
+            assert!(!doctype_forbids_external_targetmode_default(rejected.as_bytes(), 16), "expected rejected: {rejected}");
+        }
+
+        // Deeply nested element content groups beyond the bounded depth stay conservative.
+        let deep = format!("Relationships [<!ELEMENT Relationships {}a{}>]", "(".repeat(40), ")".repeat(40));
+        assert!(!doctype_forbids_external_targetmode_default(deep.as_bytes(), 16));
+    }
+
+    #[test]
+    fn doctype_forbids_external_targetmode_default_rejects_namespace_defaults_and_bad_predefined_entities() {
+        // Value-bearing xmlns, xmlns:*, and qualified (prefixed) attribute defaults must be
+        // conservatively rejected so the omitted-mode proof is withheld.
+        for rejected in [
+            "Relationships [<!ATTLIST Relationship xmlns CDATA 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationship xmlns CDATA ''>]",
+            "Relationships [<!ATTLIST Relationship xmlns CDATA #FIXED 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationships xmlns CDATA 'urn:q'>]",
+            "p:Relationships [<!ATTLIST p:Relationship xmlns:p CDATA 'urn:alt'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:xml CDATA 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:xmlns CDATA 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:p CDATA ''>]",
+            "Relationships [<!ATTLIST Relationship x:meta CDATA 'ok'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:a CDATA 'urn:a' xmlns:b CDATA 'urn:a' a:v CDATA 'a' b:v CDATA 'b'>]",
+            "Relationships [<!ATTLIST Relationships a:v CDATA 'a' b:v CDATA 'b'>]",
+            "Relationships [<!ATTLIST Relationship xml:space CDATA 'preserve'>]",
+            // Invalid predefined entity redeclarations (XML 1.0 §§4.5-4.6):
+            "Relationships [<!ENTITY amp '&#38;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#60;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '&#65;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY apos 'x'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY quot 'x'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&amp;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&#38;#038;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&#38;#38;#38;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '<'><!ELEMENT Relationships ANY>]",
+        ] {
+            assert!(!doctype_forbids_external_targetmode_default(rejected.as_bytes(), 16), "expected rejected: {rejected}");
+        }
+
+        // Valid predefined entity redeclarations, ordinary uses of predefined references, and
+        // non-value-bearing (#IMPLIED/#REQUIRED) attribute declarations remain accepted.
+        for accepted in [
+            "Relationships [<!ENTITY amp '&#38;#38;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&#x26;#x26;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#38;#60;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#38;#x3c;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#38;#x3C;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '&#62;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '>'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '&#38;#62;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY apos '&#39;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY quot '&#34;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ATTLIST Relationships a CDATA 'a&amp;b&lt;c&gt;&apos;&quot;'>]",
+            "Relationships [<!ENTITY other 'a&amp;b'>]",
+            "Relationships [<!ATTLIST Relationships xmlns CDATA #IMPLIED>]",
+            "Relationships [<!ATTLIST Relationship x:meta CDATA #IMPLIED>]",
+        ] {
+            assert!(doctype_forbids_external_targetmode_default(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
+    }
+
+    #[test]
+    fn has_valid_doctype_opener_at_enforces_exact_keyword_space_and_offset() {
+        for sep in [" ", "\t", "\n", "\r", "\r\n"] {
+            let text = format!("<!-- c --><!DOCTYPE{sep}Relationships>");
+            assert!(has_valid_doctype_opener_at(&text, Some(10)), "expected valid opener for separator {sep:?}");
+        }
+        assert!(!has_valid_doctype_opener_at("<!DOCTYPE Relationships>", None));
+        assert!(!has_valid_doctype_opener_at("<!DOCTYPE Relationships>", Some(99)));
+        for bad in [
+            "<!doctype Relationships>",
+            "<!DoCtYpE Relationships>",
+            "<!DOCTYPERelationships>",
+            "<!doctypeRelationships>",
+            "<!DOCTYPE\x0cRelationships>",
+            "<!DOCTYPE\u{00A0}Relationships>",
+            "<!DOCTYPE",
+        ] {
+            assert!(!has_valid_doctype_opener_at(bad, Some(0)), "expected rejected opener: {bad:?}");
+        }
     }
 
     #[test]
