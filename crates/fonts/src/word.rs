@@ -289,6 +289,87 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
     (resolved.substituted || one_em(line_metrics(&resolved.face), resolved.face.upem)).then_some(m)
 }
 
+/// The Office Arabic families below have Arabic letters of their own. A missing one takes a
+/// taller line than Times New Roman's fallback: its Times line scaled by [`ARABIC_LINE_SCALE`].
+/// The scale is a documented fallback choice of this crate, not a measurement of any
+/// proprietary application; the families are the Arabic fonts Office and Windows ship, named
+/// here only to identify them.
+pub const ARABIC_LINE_SCALE: f64 = 1.15;
+const ARABIC_LINE_FAMILIES: &[&str] = &[
+    "traditional arabic",
+    "simplified arabic",
+    "arabic typesetting",
+    "sakkal majalla",
+    "andalus",
+    "aldhabi",
+    "urdu typesetting",
+    "dubai",
+    "arial unicode ms",
+];
+
+/// Fonts that have Arabic letters and lines of their own. They keep the face's own line
+/// instead of the fallback.
+fn has_arabic_line_of_its_own(lower: &str) -> bool {
+    const FAMILIES: &[&str] = &[
+        "microsoft sans serif",
+        "tahoma",
+        "segoe ui",
+        "arial",
+        "times",
+        "times new roman",
+        "courier",
+        "courier new",
+        "consolas",
+        "calibri",
+        "symbol",
+        "wingdings",
+        "wingdings 2",
+        "wingdings 3",
+        "webdings",
+    ];
+    // Weight and width variants of those families. A name with any other word after the family
+    // ("Arial Custom Naskh") is another font: a family name is not a prefix test.
+    const VARIANTS: &[&str] =
+        &["narrow", "black", "light", "semilight", "semibold", "bold", "italic", "oblique", "regular", "cyr", "ce", "greek", "tur", "baltic"];
+    FAMILIES.iter().any(|f| {
+        lower.strip_prefix(f).is_some_and(|rest| {
+            let mut words = rest.split_whitespace();
+            rest.is_empty() || (rest.starts_with(' ') && words.all(|w| VARIANTS.contains(&w)))
+        })
+    })
+}
+
+/// Is `c` an Arabic-script letter, mark or digit (Arabic, Supplement, Extended-B and -A, presentation forms)?
+pub fn is_arabic_script(c: char) -> bool {
+    matches!(u32::from(c), 0x0600..=0x060B | 0x060D..=0x061A | 0x0620..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFC)
+}
+
+/// The (ascent, descent) in em for a line of Arabic-script text in the font `family` when it
+/// `missing` (not installed, or drawn as another font) and the line isn't the substitute's own.
+/// The fallback is Times New Roman's line (hhea 1825 / -443, gap 87 per 2048, 1.150 em): a
+/// Latin face whose Arabic letters are drawn by a substitute, however tall that substitute's
+/// line is, takes a Latin line rather than a Naskh one. The Office Arabic families of
+/// [`ARABIC_LINE_FAMILIES`] take that line scaled by [`ARABIC_LINE_SCALE`], split like Times
+/// New Roman's. Fonts with a metric twin (Arial, Times New Roman…), symbol fonts and
+/// [`has_arabic_line_of_its_own`] keep the face's own line.
+pub fn missing_arabic_line(family: &str, missing: bool) -> Option<(f64, f64)> {
+    if !missing {
+        return None;
+    }
+    let name = family.split(';').map(str::trim).find(|f| !f.is_empty())?;
+    let base = charset_base_family(name);
+    let lower = base.to_ascii_lowercase();
+    let (a, d) = hhea_line(1825, -443, 87);
+    let (a, d) = (a / 2048.0, d / 2048.0);
+    if ARABIC_LINE_FAMILIES.contains(&lower.as_str()) {
+        return Some((a * ARABIC_LINE_SCALE, d * ARABIC_LINE_SCALE));
+    }
+    if symbol_font_metrics(name).is_some() || metric_twins(base).next().is_some() || has_arabic_line_of_its_own(&lower) {
+        return None;
+    }
+    Some((a, d))
+}
+
 /// Is a line's (ascent, descent) one `upem` em tall?
 fn one_em((ascent, descent): (f64, f64), upem: f64) -> bool {
     upem > 0.0 && ((ascent + descent) / upem - 1.0).abs() < 0.005
@@ -1134,6 +1215,100 @@ mod tests {
         if symbol.substituted {
             assert_eq!(symbol_line("Symbol", &symbol), symbol_font_metrics("Symbol"));
         }
+    }
+
+    #[test]
+    fn a_missing_arabic_font_takes_times_new_romans_line() {
+        // Times New Roman's 1.150 em; a 1.08 line spacing turns it into 1.240 em between paragraphs.
+        let times = 2355.0 / 2048.0;
+        let total = |m: Option<(f64, f64)>| m.map(|(a, d)| a + d);
+        // Fonts without Arabic letters of their own take the same Latin fallback.
+        for family in [
+            "B Lotus",
+            "IRZar",
+            "Zz Invented Naskh 6803",
+            "Arial Custom Naskh 6803",
+            "Times Custom Naskh 6803",
+            "Tahoma Custom Naskh 6803",
+            "Segoe UI Custom Naskh 6803",
+            "Calibri Custom Naskh 6803",
+            "IranNastaliq",
+            "KFGQPC Uthman Taha Naskh",
+            "CTraditional Arabic",
+            "Verdana",
+            "Aptos",
+            "Sylfaen",
+            "Nirmala UI",
+        ] {
+            let t = total(missing_arabic_line(family, true)).unwrap_or(0.0);
+            assert!((t - times).abs() < 1e-9, "{family}: {t}");
+        }
+        // A font list is classed by its first font.
+        let t = total(missing_arabic_line("B Titr;Arial", true)).unwrap_or(0.0);
+        assert!((t - times).abs() < 1e-9, "{t}");
+        // Installed fonts keep their own line, a face drawn as another doesn't change that.
+        let bundled = resolve("Source Serif 4", false, false);
+        assert!(!bundled.substituted);
+        assert_eq!(missing_arabic_line("B Lotus", bundled.substituted), None);
+        let invented = resolve("Zz Invented Naskh 6803", false, false);
+        assert!(invented.substituted);
+        assert!(missing_arabic_line("Zz Invented Naskh 6803", invented.substituted).is_some());
+    }
+
+    #[test]
+    fn office_arabic_families_take_the_scaled_fallback_line() {
+        // The formula: Times New Roman's line, scaled by ARABIC_LINE_SCALE, ascent and descent
+        // in the same ratio as Times New Roman's own.
+        let (times_a, times_d) = missing_arabic_line("Zz Invented Naskh 6803", true).unwrap();
+        for family in [
+            "Traditional Arabic",
+            "Simplified Arabic",
+            "Arabic Typesetting",
+            "Sakkal Majalla",
+            "Andalus",
+            "Aldhabi",
+            "Urdu Typesetting",
+            "Dubai",
+            "Arial Unicode MS",
+        ] {
+            let (a, d) = missing_arabic_line(family, true).unwrap_or_default();
+            assert!(((a - times_a * ARABIC_LINE_SCALE).abs() < 1e-12) && ((d - times_d * ARABIC_LINE_SCALE).abs() < 1e-12), "{family}: ({a}, {d})");
+        }
+        // A family merely starting with a listed name is another font.
+        let (a, d) = missing_arabic_line("Simplified Arabic Fixed", true).unwrap();
+        assert!((a - times_a).abs() < 1e-12 && (d - times_d).abs() < 1e-12, "an unlisted variant takes the plain fallback");
+        // Fonts with Arabic letters and lines of their own, symbol fonts and fonts with a metric twin.
+        for family in [
+            "Arial",
+            "Arial Narrow",
+            "Times New Roman",
+            "Calibri",
+            "Symbol",
+            "Tahoma",
+            "Segoe UI",
+            "Segoe UI Light",
+            "Segoe UI Semibold",
+            "Calibri Light",
+            "Microsoft Sans Serif",
+            "Courier New",
+        ] {
+            assert_eq!(missing_arabic_line(family, true), None, "{family}");
+        }
+    }
+
+    #[test]
+    fn arabic_script_is_told_from_latin() {
+        assert!(is_arabic_script('ب') && is_arabic_script('پ') && is_arabic_script('\u{FEFB}') && is_arabic_script('\u{064E}'));
+        assert!(!is_arabic_script('a') && !is_arabic_script('א') && !is_arabic_script('1'));
+        // U+FEFF (byte order mark / zero width no-break space) ends the block but isn't Arabic.
+        assert!(!is_arabic_script('\u{FEFF}') && is_arabic_script('\u{FEFC}'));
+        // Arabic Extended-B (U+0870..U+089F) letters are Arabic too.
+        assert!(is_arabic_script('\u{0870}') && is_arabic_script('\u{089F}'));
+        // The Arabic comma, semicolon and question mark are Common-script punctuation, so a Latin run holding one stays Latin.
+        assert!(!is_arabic_script('\u{060C}') && !is_arabic_script('\u{061B}') && !is_arabic_script('\u{061F}'));
+        // The Arabic letter mark (a format control) and the triple dot punctuation mark are not letters either.
+        assert!(!is_arabic_script('\u{061C}') && !is_arabic_script('\u{061E}'));
+        assert!(is_arabic_script('\u{0621}') && is_arabic_script('\u{060D}'));
     }
 
     #[test]

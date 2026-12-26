@@ -152,6 +152,19 @@ impl<'a> Builder<'a> {
         self.env.numeral.map(c, dir)
     }
 
+    fn small_caps(rc: &ResolvedChar, cur: Option<SegKey>, c: char, mark: bool) -> bool {
+        // A mark is set like the character it belongs to, as for `complex`: in small capitals at
+        // that character's size, even when the run's font already draws the mark, so the two
+        // stay in one shaping run, can compose or position together, and match their cluster
+        // whole (#7865, #8571). Any other character: Small Caps draws lowercase letters, and
+        // the space and ideographic space, at the small-caps size, as Word does; a no-break
+        // space, digits and punctuation keep the full size (#7062).
+        match cur {
+            Some(k) if mark => k.small,
+            _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
+        }
+    }
+
     fn segment_keys(&self, input: SegmentInput<'_>) -> Vec<(usize, usize, SegKey)> {
         let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context } = input;
         let show = |c: char| sym.map_or(c, |m| m.show(self.db, c));
@@ -244,17 +257,14 @@ impl<'a> Builder<'a> {
                     (face, twin_for(face, dc))
                 }
             };
-            // A mark is set like the character it belongs to, as for `complex`: in small capitals at
-            // that character's size, even when the run's font already draws the mark, so the two
-            // stay in one shaping run, can compose or position together, and match their cluster
-            // whole (#7865, #8571). Any other character: Small Caps draws lowercase letters, and
-            // the space and ideographic space, at the small-caps size, as Word does; a no-break
-            // space, digits and punctuation keep the full size (#7062).
-            let small = match cur {
-                Some(k) if mark => k.small,
-                _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
+            // Font metrics follow the script of the shaped character. A combining mark keeps
+            // the base character's metrics, like it keeps the base character's face.
+            let arabic = match cur {
+                Some(k) if mark => k.arabic,
+                _ => sym.is_none() && wordcraft_fonts::word::is_arabic_script(dc),
             };
-            let key = SegKey { face, small, complex, rtl, twin_height };
+            let small = Self::small_caps(rc, cur, c, mark);
+            let key = SegKey { face, small, complex, arabic, rtl, twin_height };
             match cur {
                 Some(previous) if previous.same(&key) => {}
                 Some(previous) => {
@@ -271,11 +281,19 @@ impl<'a> Builder<'a> {
         segs
     }
 
-    /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps,
-    /// `twin_height` when a fallback char keeps a Times New Roman twin's line height).
+    /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps).
     pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, twin_height: bool) -> u32 {
-        let r = wordcraft_fonts::word::resolve_in(self.db, lookup_family_in(self.db, self.env.doc, &rc.font), rc.bold, rc.italic);
+        self.style_for(rc, face_override, small, false, twin_height)
+    }
+
+    /// [`Self::style`] for text that is `arabic` (Arabic-script letters): in a missing font it
+    /// takes the line height Word gives it ([`wordcraft_fonts::word::missing_arabic_line`]).
+    pub(super) fn style_for(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, arabic: bool, twin_height: bool) -> u32 {
+        let family = lookup_family_in(self.db, self.env.doc, &rc.font);
+        let r = wordcraft_fonts::word::resolve_in(self.db, family, rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
+        // A font isn't installed when it was substituted, or looked up as a missing roman font.
+        let arabic_line = if arabic { wordcraft_fonts::word::missing_arabic_line(&rc.font, r.substituted || family != rc.font) } else { None };
         let twin_height = twin_height && face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian();
         // The display list reads every run's format (link target, strike kind, underline colour,
         // baseline shift…) from its StyleRun, so runs share one only when their formats are equal.
@@ -286,6 +304,8 @@ impl<'a> Builder<'a> {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (face.id(), small, twin_height, &rc.font, rc.size.to_bits(), rc.bold, rc.italic, rc.color, rc.highlight, rc.shading).hash(&mut h);
             (rc.underline_color, rc.strike, rc.double_strike, &rc.link, rc.ins, rc.del, rc.hidden).hash(&mut h);
+            // The same format has another line height as Arabic text in a missing font.
+            arabic_line.is_some().hash(&mut h);
             h.finish()
         };
         let bucket = self.style_index.entry(key).or_default();
@@ -296,6 +316,7 @@ impl<'a> Builder<'a> {
                 && th == twin_height
                 && let Some(st) = self.styles.get(i as usize)
                 && st.face.id() == face.id()
+                && st.arabic_line == arabic_line.is_some()
                 && (Arc::ptr_eq(&st.rc, rc) || *st.rc == **rc)
             {
                 return i;
@@ -305,8 +326,8 @@ impl<'a> Builder<'a> {
         // (16 pt → 13, 14 → 11, 12 → 9.5, #7062).
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
-        // the height Word gives it.
-        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
+        // the height Word gives it; so does Arabic text in a font that isn't installed.
+        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r).or(arabic_line) {
             Some((a, d)) => (a * face.upem, d * face.upem),
             // A character Times New Roman's metric twin lacks that Times New Roman covers: Word
             // sets it in Times New Roman, so the line is as tall as the twin's, not the taller
@@ -337,6 +358,7 @@ impl<'a> Builder<'a> {
             rc: rc.clone(),
             ascent: (a * k) as f32,
             descent: (d * k) as f32,
+            arabic_line: arabic_line.is_some(),
             shift: rc.baseline_shift(),
         };
         // A `u32` index (like the glyph ranges) counts more distinct formats than a paragraph can
@@ -553,7 +575,7 @@ impl<'a> Builder<'a> {
             // looked up as a script font ([`lookup_script_family`]): `style` would look its font
             // up as a run font, in Calibri or a core font, which have no Arabic or Hebrew.
             let face = key.face.or(primary_cs.filter(|_| key.complex));
-            let si = self.style(rc, face, small, key.twin_height);
+            let si = self.style_for(rc, face, small, key.arabic, key.twin_height);
             let Some(st) = self.styles.get(si as usize).cloned() else { continue };
             let upper = rc.caps || small;
             // All Caps and Small Caps draw a letter's full capital, which can be several
