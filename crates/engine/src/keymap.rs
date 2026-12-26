@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn switching_shortcut_defaults_keeps_assignments_and_releases_old_mnemonics() {
-        let en = crate::cmd::registry();
+        let en = Arc::new(crate::cmd::registry());
         let es = en.for_desktop_shortcuts("es", false);
         let mut overrides = overrides_from_legacy(&es, &json!({"assigned": {"Mod+N": "format.italic"}}));
         switch_shortcut_defaults(&es, &en, &mut overrides);
