@@ -696,6 +696,50 @@ fn protecting_an_inactive_restore_target_cancels_even_without_a_text_edit() {
 }
 
 #[test]
+fn removing_a_new_password_before_the_next_tick_does_not_revive_a_restore() {
+    for reactivate in [false, true] {
+        let t = Temp::new();
+        let (mut s, target, id) = waiting_for_inactive_target(&t.0);
+        s.with_document(target, |s| {
+            s.run("file.encrypt", &json!({"password": "synthetic-password"})).unwrap();
+            s.run("file.encrypt", &json!({"password": null})).unwrap();
+        })
+        .unwrap();
+        if reactivate {
+            s.activate(target).unwrap();
+        }
+        settle(&mut s);
+        let result = s.run("file.recover", &json!({})).unwrap();
+        assert_eq!(result["busy"], false, "{result}");
+        assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+        assert!(s.recovery_documents().iter().any(|copy| copy.id == id));
+        assert!(s.with_document(target, |s| s.doc.plain_text(StoryRef::Body).is_empty()).unwrap());
+    }
+}
+
+#[test]
+fn cancelling_a_restore_does_not_hide_another_drafts_failed_copy() {
+    let t = Temp::new();
+    let (mut s, target, _) = waiting_for_inactive_target(&t.0);
+    s.run("text.insert", &json!({"text": "Other draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    s.close_document(target).unwrap();
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+    assert_eq!(result["warning"], warning);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+    s.doc.last_section.page_w = 612.0;
+    s.run("text.insert", &json!({"text": "!"})).unwrap();
+    save_now(&mut s);
+    let retry = s.run("file.recover", &json!({})).unwrap();
+    assert!(retry["warning"].is_null());
+    assert_eq!(retry["error"], result["error"]);
+}
+
+#[test]
 fn a_refresh_cannot_replace_the_result_of_a_restore_waiting_for_its_document() {
     let t = Temp::new();
     let (mut s, target, _) = waiting_for_inactive_target(&t.0);

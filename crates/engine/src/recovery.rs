@@ -137,7 +137,7 @@ impl Session {
     fn open_held_restore(&mut self, r: &mut Recovery) {
         let Some((_, request)) = &r.held else { return };
         let request = *request;
-        let can_replace = request.replace && self.recovery_target_matches(request.document, request.revision);
+        let can_replace = request.replace && self.recovery_target_matches(request.document, request.revision, request.password_revision);
         if can_replace && request.document != self.document_id() {
             return;
         }
@@ -250,8 +250,12 @@ impl Session {
                 if self.recovery_waiting_for_document() {
                     return Err(CmdError::Failed("Switch back to the document where you started recovery to finish restoring it.".into()));
                 }
-                let request =
-                    Request { document: self.document_id(), revision: self.rev(), replace: self.is_untouched_blank() && self.password.is_none() };
+                let request = Request {
+                    document: self.document_id(),
+                    revision: self.rev(),
+                    password_revision: self.password_rev(),
+                    replace: self.is_untouched_blank() && self.password.is_none(),
+                };
                 // Only listed copies: never one an open document keeps.
                 let listed = self.recovery_documents();
                 let known = |id: Option<&str>, what: &str| -> Result<String, CmdError> {

@@ -1165,6 +1165,7 @@ pub(crate) struct Event {
 pub(crate) struct Request {
     pub document: u64,
     pub revision: u64,
+    pub password_revision: u64,
     pub replace: bool,
 }
 /// One open document's recovery state: the record its copy is kept in, the revision that copy
@@ -1385,7 +1386,9 @@ impl Recovery {
         Ok(())
     }
     pub fn warning(&self) -> Option<&str> {
-        self.error.as_deref().or_else(|| self.failed_writes.values().next().map(String::as_str))
+        // A completed command has its own result. Keep an outstanding copy failure visible
+        // even if another document's restore was cancelled and no further work is due.
+        self.failed_writes.values().next().map(String::as_str).or(self.error.as_deref())
     }
     /// A command can consume the previous warning or put its own message here.
     /// Only replace an empty status or a warning we actually published.
