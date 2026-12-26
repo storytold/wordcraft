@@ -711,11 +711,15 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Find the control's own mark, skipping objects and the contents of nested controls. A
 /// tracked deletion or a link with the same glyph can precede the live mark. Prefer an unlinked
-/// live mark, then a linked one, then a tracked-deleted one.
-fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<(Pos, usize)> {
+/// live mark, then a linked one, then a tracked-deleted one. The second value lists the other
+/// tracked-deleted marks, which a toggle drops with the old mark's revisions.
+type CheckboxMark = ((Pos, usize), Vec<(Pos, usize)>);
+
+fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<CheckboxMark> {
     let start = r.content_start();
     let mut depth = 0usize;
-    let mut deleted = None;
+    let mut deleted = Vec::new();
+    let mut live = None;
     let mut linked = None;
     let mut single = None;
     let mut multiple = false;
@@ -746,17 +750,19 @@ fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<(P
                     }
                     let mark = (Pos { story: start.story, path: path.clone(), off: base + offset }, ch.len_utf8());
                     if props.del.is_some() {
-                        deleted.get_or_insert(mark);
+                        deleted.push(mark);
                     } else if props.link.is_some() {
                         linked.get_or_insert(mark);
                     } else {
-                        return Some(mark);
+                        live.get_or_insert(mark);
                     }
                 }
             }
         }
     }
-    linked.or(deleted).or(if multiple { None } else { single })
+    let chosen = live.or(linked).or_else(|| deleted.first().cloned()).or(if multiple { None } else { single })?;
+    deleted.retain(|(at, _)| *at != chosen.0);
+    Some((chosen, deleted))
 }
 
 fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<(), CmdError> {
@@ -767,7 +773,11 @@ fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<()
         return Err(locked(s, CANT_EDIT));
     }
     let (ch, font) = if now { (*checked_char, checked_font) } else { (*unchecked_char, unchecked_font) };
-    let mark = if r.control.showing_placeholder { None } else { checkbox_mark(s, r, [*checked_char, *unchecked_char]) };
+    let (mark, stale) = if r.control.showing_placeholder {
+        (None, Vec::new())
+    } else {
+        checkbox_mark(s, r, [*checked_char, *unchecked_char]).map_or((None, Vec::new()), |(mark, stale)| (Some(mark), stale))
+    };
     let mut props = if let Some((at, _)) = &mark {
         let para = s.doc.para_at(at).ok_or_else(|| CmdError::Failed("no paragraph at the check box".into()))?;
         // The new mark is live even when the one it replaces was a tracked deletion.
@@ -779,9 +789,17 @@ fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<()
         props.font = Some(font.clone());
     }
     if let Some((at, len)) = mark {
-        let para = s.doc.para_mut(at.story, &at.path)?;
-        para.delete(at.off, at.off + len)?;
-        para.insert_text(at.off, &ch.to_string(), &props)?;
+        // Replace the mark and drop the tracked-deleted ones, later positions first.
+        let mut edits: Vec<(Pos, usize, bool)> = stale.into_iter().map(|(p, n)| (p, n, false)).collect();
+        edits.push((at, len, true));
+        edits.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (at, len, replace) in edits {
+            let para = s.doc.para_mut(at.story, &at.path)?;
+            para.delete(at.off, at.off + len)?;
+            if replace {
+                para.insert_text(at.off, &ch.to_string(), &props)?;
+            }
+        }
     } else if r.is_empty() || r.control.showing_placeholder {
         set_content(s, r, &ch.to_string(), &props)?;
     } else {
