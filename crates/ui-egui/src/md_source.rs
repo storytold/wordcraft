@@ -17,6 +17,10 @@ use crate::WordApp;
 /// How often a text with edits reaches the document while it is being typed, in milliseconds, so
 /// crash recovery has them.
 const APPLY_EVERY_MS: f64 = 5000.0;
+/// Faster debounce when the side-by-side formatted preview is open (#8273).
+const PREVIEW_APPLY_MS: f64 = 250.0;
+/// Minimum width for side-by-side columns; narrower windows stack source above preview.
+const SPLIT_MIN_WIDTH: f32 = 720.0;
 
 /// The text the field held when the pass began, from the edit events that carry it.
 fn text_before_pass(events: &EditEvents<String>) -> Option<&String> {
@@ -27,15 +31,57 @@ fn text_before_pass(events: &EditEvents<String>) -> Option<&String> {
     })
 }
 
-/// Draw the pane in the place of the page.
+/// Identity for the Markdown Source text field, scoped per visit and window.
+fn source_field_id(app: &WordApp) -> egui::Id {
+    egui::Id::unique(("md-source", app.md_source_visit)).with(app.windows.shown())
+}
+
+/// Draw the Markdown Source editor, or a side-by-side split with the formatted preview (#8273).
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
+    let preview = app.session.md_source.as_ref().is_some_and(|src| src.preview);
+    if !preview {
+        show_editor(app, ui);
+        return;
+    }
+    let source_focused = ui.ctx().memory(|m| m.focused() == Some(source_field_id(app)));
+    let canvas_focused = app.canvas.focused(ui.ctx());
+    // Only intercept F6 / Shift+F6 between the two split panes so pressing F6 past the
+    // canvas (or Shift+F6 before the source) falls through to surrounding window panes.
+    if source_focused && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6)) {
+        app.canvas.focus_page(ui.ctx());
+    } else if canvas_focused
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6))
+        && let Some(src) = app.session.md_source.as_mut()
+    {
+        src.place_caret = true;
+    }
+    if ui.available_width() >= SPLIT_MIN_WIDTH {
+        ui.columns(2, |cols| {
+            show_editor(app, &mut cols[0]);
+            crate::canvas::show(app, &mut cols[1]);
+        });
+    } else {
+        let half = (ui.available_height() * 0.5).max(160.0);
+        ui.allocate_ui(egui::vec2(ui.available_width(), half), |ui| {
+            show_editor(app, ui);
+        });
+        crate::canvas::show(app, ui);
+    }
+}
+
+/// Draw the Markdown Source text pane.
+fn show_editor(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let now = monotonic_ms();
-    if app.session.md_source.as_ref().is_some_and(|src| src.is_pending() && now - src.applied_at_ms > APPLY_EVERY_MS) {
+    let apply_ms = if app.session.md_source.as_ref().is_some_and(|src| src.preview) { PREVIEW_APPLY_MS } else { APPLY_EVERY_MS };
+    if app.session.md_source.as_ref().is_some_and(|src| src.is_pending() && now - src.applied_at_ms > apply_ms) {
         wordcraft_engine::cmd::md_source::apply(&mut app.session);
         if let Some(src) = app.session.md_source.as_mut() {
             src.applied_at_ms = now;
         }
+    }
+    if let Some(src) = app.session.md_source.as_ref().filter(|src| src.is_pending()) {
+        request_repaint_after(&ctx, (apply_ms - (now - src.applied_at_ms)).max(0.0) / 1000.0);
     }
     let max = wordcraft_engine::cmd::md_source::MAX_SOURCE_BYTES;
     let mut changed = false;
@@ -49,6 +95,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             app.md_source_visit = app.md_source_visit.wrapping_add(1);
             entering = true;
         }
+        let field_id = egui::Id::unique(("md-source", app.md_source_visit)).with(app.windows.shown());
         if src.loses_content {
             Notice::new(
                 Tone::Neutral,
@@ -67,7 +114,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             .tab_inserts(true)
             .caret(Bind::bound(&mut src.caret))
             .sizing(Sizing::Fill)
-            .id_salt(("md-source", app.md_source_visit))
+            .id(field_id)
             .show(ui);
         // The field limits by characters and the engine's limit is in bytes, so the refusal is ours.
         if src.text.len() > max {
@@ -101,7 +148,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     }
     if changed {
         app.session.dirty = true;
-        request_repaint_after(&ctx, APPLY_EVERY_MS / 1000.0);
+        request_repaint_after(&ctx, apply_ms / 1000.0);
     }
 }
 
@@ -304,6 +351,24 @@ mod tests {
 
         assert!(!enabled(&h.ctx, "edit.undo"), "undo must be reset on reopening pane");
         assert!(h.state_mut().run("edit.undo", json!({})).is_err(), "the engine refuses Undo while the pane is open");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn side_by_side_preview_shows_source_and_updates_document() {
+        let dir = std::env::temp_dir().join(format!("wc_md_preview_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "# Title\n\nBody\n").unwrap();
+
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        a.run("view.markdownSourcePreview", json!({"value": true})).unwrap();
+
+        let mut h = harness(a);
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.query_by_label("Markdown Source").is_some(), "source editor is shown");
+        assert!(h.state_mut().run("format.bold", json!({})).is_err(), "formatted preview stays read-only");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
