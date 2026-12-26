@@ -187,11 +187,21 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
             BackstagePageCommand::Print => {}
         }
     }
-    // The page band, the window's move band, lies over the top of the window; the controls start below it. The side
-    // menu's back button clears it. The page's own margin (production's 30 pt over its title) already reaches below a
-    // title bar's height, so only what the band takes past that margin is cleared there.
-    let band = cx.shell().and_then(|shell| shell.page_band()).map_or(0.0, |band| band.rect.height());
-    let page_band = (band - craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::Page)).max(0.0);
+    // The page band, the window's move band, lies over the top of an app-framed window; on macOS (`Frame::Inset`) the
+    // back chevron shares the band beside the traffic lights (#222, #1873), while under an integrated frame it clears
+    // the band below. Under an OS-drawn frame (`Frame::Native`) the OS owns the title bar above the viewport.
+    let frame = craft::ui::runtime::windows::WindowHost::of(&ctx).frame();
+    let band_room = match frame {
+        craft::ui::shell::Frame::Native => None,
+        _ => cx.shell().and_then(|shell| shell.page_band()).filter(|room| room.rect.height() > 0.0),
+    };
+    let band_height = band_room.as_ref().map_or(0.0, |room| room.rect.height());
+    let band = BandRoom {
+        height: band_height,
+        start_inset: band_room.as_ref().map_or(0.0, |room| room.start),
+        inset: matches!(frame, craft::ui::shell::Frame::Inset(_)) && band_height > 0.0,
+    };
+    let page_band = (band.height - craft::ui::contract::pad_of(&Env::of(ui).tokens, Pad::Page)).max(0.0);
     let choice = MenuChoice::default();
     let current = app.ui.backstage_page.clone();
     let show_discord = app.ui.show_discord;
@@ -244,6 +254,13 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BandRoom {
+    height: f32,
+    start_inset: f32,
+    inset: bool,
+}
+
 // Keep the command's focus ring and hit square, but leave its surface clear in every state.
 // SideMenu would paint a hover band across the whole target, beyond the arrow's outline.
 const BACK: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.file-back", |tokens: &Tokens| {
@@ -268,18 +285,36 @@ impl Glyph for BackArrow {
     }
 }
 
-fn back_button(ui: &mut Ui) {
-    // Centre the hit square on the same leading column as Home. Its sides stay inert (#3041).
+fn back_button(ui: &mut Ui, band: BandRoom) {
+    // Centre the hit square on the same leading column as Home, except when the macOS traffic
+    // lights occupy the reading-start end of the top band (`band.inset && band.start_inset > 0.0`),
+    // where Back shifts past the lights inside `0..band.height` (#222, #1873, #7462). Its sides
+    // stay inert (#3041).
     let env = Env::of(ui);
     let pad = &env.tokens.space.pad;
     let icon = env.tokens.size.icon.lg;
-    let side = icon + 2.0 * pad.segment;
-    // The header contributes to the rail's intrinsic width. Claim only the icon column.
-    let width = icon + 2.0 * pad.roomy;
+    let full_side = icon + 2.0 * pad.segment;
+    let (top_space, side, after_space) = if band.inset {
+        let side = full_side.min(band.height);
+        let v_pad = ((band.height - side) * 0.5).max(0.0);
+        (v_pad, side, v_pad + pad.regular)
+    } else {
+        let top = if band.height > 0.0 { band.height } else { (pad.roomy - pad.segment).max(0.0) };
+        (top, full_side, 0.0)
+    };
+    // The header contributes to the rail's intrinsic width. Claim only the icon column (plus any
+    // traffic-lights offset when sharing the inset band).
+    let col_width = icon + 2.0 * pad.roomy;
+    let natural_hit_inset = ((col_width - side) * 0.5).max(0.0);
+    let lead_offset = if band.inset { (band.start_inset - natural_hit_inset).max(0.0) } else { 0.0 };
+    if top_space > 0.0 {
+        ui.add_space(top_space);
+    }
     let available = ui.available_rect_before_wrap();
-    let (_, mut row) = ui.allocate_space(egui::vec2(width, side));
+    let (_, mut row) = ui.allocate_space(egui::vec2(lead_offset + col_width, side));
     row.max.x = available.right();
-    let (column, _) = Flow::new(row, env.direction.is_rtl()).take_start(width);
+    let (_, rest) = Flow::new(row, env.direction.is_rtl()).take_start(lead_offset);
+    let (column, _) = rest.take_start(col_width);
     let hit = egui::Rect::from_center_size(column.center(), egui::Vec2::splat(side));
     let back = IconButton::command(IconSpec::glyph(&BackArrow), BackstagePageCommand::Back).variant(Variant::Custom(BACK)).show_at(ui, hit);
     if back.enabled() && back.hovered() {
@@ -287,12 +322,15 @@ fn back_button(ui: &mut Ui) {
         let ink = env.tokens.color.text.on_strong.with_alpha(if back.held { 46 } else { 26 });
         ui.painter().circle_filled(hit.center(), icon * 0.72, rgba_color(ink));
     }
+    if after_space > 0.0 {
+        ui.add_space(after_space);
+    }
 }
 
 /// The side menu: Back, one button per page (the page buttons are one inspected region, from which
 /// the keytips take their rects), then About and the community link unless the user turned the
 /// community button off, as the title bar's pill does.
-fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_discord: bool, choice: &MenuChoice) {
+fn side_menu(ui: &mut Ui, band: BandRoom, current: &str, has_document: bool, show_discord: bool, choice: &MenuChoice) {
     // At least the side menu's width and as tall as the window, About at its foot (production's 200 pt full-height
     // rail); its rows are the side menu place's (production's 38 pt rows of 14 pt names).
     let _ = Stack::new()
@@ -304,8 +342,7 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
         .gap(Gap::Tight)
         .scroll(Scroll::vertical())
         .header(move |ui, _| {
-            ui.add_space(band);
-            back_button(ui);
+            back_button(ui, band);
         })
         // The community link above About, both at the reading start, as production's bottom links: rows of the side
         // menu place too, so they read in the rail's white ink over the brand colour, not a panel button's dark ink.
