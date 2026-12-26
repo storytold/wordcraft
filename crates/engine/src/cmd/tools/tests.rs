@@ -12,6 +12,39 @@ fn compare_marks_changes() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "The dog sat.\nKeep this.\nNew line here.");
 }
 
+/// Inspect Document's Remove All is one undo step: one Undo brings back the comments, tracked
+/// changes, header and footer it removed, and one Redo removes them all again.
+#[test]
+fn inspect_remove_all_is_one_undo_step() {
+    let mut s = Session::new(Document::from_text("Body text"));
+    s.run("insert.header", &json!({"text": "Head"})).unwrap();
+    s.run("insert.footer", &json!({"text": "Foot"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("select.text", &json!({"text": "Body"})).unwrap();
+    s.run("review.newComment", &json!({"text": "Check"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " added"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": false})).unwrap();
+    let before = s.doc.clone();
+    let has_revision = |d: &Document| {
+        d.para_paths(StoryRef::Body).iter().any(|p| d.para(StoryRef::Body, p).is_some_and(|x| x.runs.iter().any(|r| r.props.ins.is_some())))
+    };
+    let has_hf = |d: &Document| d.last_section.headers.default.is_some() || d.last_section.footers.default.is_some();
+    assert!(!before.comments.is_empty() && has_revision(&before) && has_hf(&before));
+    let steps = s.undo_labels().len();
+
+    s.run("file.inspect", &json!({"remove": ["comments", "revisions", "headers"]})).unwrap();
+    let after = s.doc.clone();
+    assert!(after.comments.is_empty() && !has_revision(&after) && !has_hf(&after), "Remove All left content behind");
+    assert_eq!(s.undo_labels().len(), steps + 1, "undo steps added by Remove All: {:?}", s.undo_labels());
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc == before, "one Undo restores everything removed");
+    s.run("edit.redo", &json!({})).unwrap();
+    assert!(s.doc == after, "one Redo removes it all again");
+}
+
 /// Top-level body blocks that are empty paragraphs.
 fn empty_paras(s: &Session) -> usize {
     s.doc.body.iter().filter(|b| matches!(b.as_para(), Some(p) if p.is_empty())).count()
