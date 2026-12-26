@@ -71,6 +71,7 @@ fn a_fixed_table_without_a_width_takes_its_cells_widths_over_its_grid() {
     t.props.fixed = true;
     assert_ne!(t.grid, asked);
     let (got, _) = columns(t);
+    assert_eq!(got.len(), asked.len());
     assert!(got.iter().zip(asked).all(|(w, a)| (w - a).abs() < 0.01), "{got:?}");
 }
 
