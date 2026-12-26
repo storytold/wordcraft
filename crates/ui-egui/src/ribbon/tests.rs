@@ -1228,6 +1228,75 @@ fn paste_button_face_and_arrow_are_separate_buttons() {
     assert_eq!(body(&h), "Copy me pasted", "opening the menu pastes nothing");
 }
 
+/// When the system clipboard backend reports `Unavailable` (for example, GNOME Wayland Flatpak
+/// without data-control, #5217), Home › Paste falls back to `ViewportCommand::RequestPaste` and
+/// inserts the text delivered by the platform paste event.
+#[test]
+fn paste_button_falls_back_to_request_paste_when_clipboard_unavailable() {
+    use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
+    struct UnavailableClipboard;
+    impl ClipboardBackend for UnavailableClipboard {
+        fn write(&mut self, _flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+        fn read(&mut self, _mimes: &[&str], _limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+        fn read_image(&mut self, _limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+        fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+        fn has(&mut self, _mimes: &[&str]) -> bool {
+            false
+        }
+    }
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Copy me")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(UnavailableClipboard));
+    let mut h = app_harness_with(app, vec2(2560.0, 900.0), spec);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label(tl!("Paste"))).next().expect("a button named Paste").click();
+    let mut asked = false;
+    for _ in 0..3 {
+        crate::test_harness::frame(&mut h);
+        if h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            asked = true;
+            h.event(egui::Event::Paste(" pasted".into()));
+        }
+    }
+    crate::test_harness::frames(&mut h, 2);
+    assert!(asked, "unavailable clipboard falls back to RequestPaste");
+    let body = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(body, "Copy me pasted", "the answering paste event inserts its text");
+}
+
+/// Right-clicking Home › Paste offers Quick Access Toolbar membership for `edit.paste` without
+/// also opening the ribbon's background menu.
+#[test]
+fn paste_button_context_menu_offers_quick_access_toolbar() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Copy me")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let mut h = app_harness(app, vec2(2560.0, 900.0));
+    let at = h.get_by_role_and_label(egui::accesskit::Role::Button, tl!("Paste")).rect().center();
+    h.event(egui::Event::PointerMoved(at));
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE });
+    crate::test_harness::frames(&mut h, 1);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE });
+    crate::test_harness::frames(&mut h, 6);
+    assert_eq!(h.query_all(By::new().label(tl!("Add to Quick Access Toolbar"))).count(), 1, "Paste context menu offers Add to Quick Access Toolbar");
+    assert_eq!(
+        h.query_all(By::new().label(tl!("Customize the Ribbon…"))).count(),
+        1,
+        "the ribbon's own background menu does not open alongside Paste's menu"
+    );
+}
+
 #[test]
 fn table_styles_gallery_uses_large_landscape_thumbnails() {
     use egui::accesskit::Role;

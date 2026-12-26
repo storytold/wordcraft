@@ -324,6 +324,9 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         // Run `edit.paste` directly instead of `SplitButton::command`: linked to
         // `EditCommands::Paste`, the button routes through `ViewportCommand::RequestPaste` when
         // the page has focus, which silently does nothing on Windows 11 (#8849, #10315).
+        // When the system clipboard cannot be opened (e.g. GNOME Wayland Flatpak without
+        // data-control), fall back to `RequestPaste` so the platform paste event still inserts
+        // text via `keys::canvas::edit_command` (#5217).
         let paste_resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
         let mut paste = SplitButton::<u8>::body(tl!("Paste").to_string(), |ui, _| {
             crate::canvas::context_menu::paste_menu_item(app, ui);
@@ -350,9 +353,22 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         if !ui.is_sizing_pass() {
             crate::keytips::note_menu_button(ui.ctx(), paste_out.response.id, Some("edit.paste"));
         }
+        // `SplitButton::body` binds no command, so the ribbon's own context menu would omit the
+        // Quick Access Toolbar rows; hang the command menu from the button directly.
+        let paste_menu = craft::menu::RibbonMenuRequest::new(Some(CommandRef::new("edit.paste")), paste_out.response.rect.left_bottom());
+        Menu::context(tl!("Paste").to_string(), &paste_out.response).show(ui, |ui, _| crate::ribbon::command_menu(ui, app, &paste_menu));
         if paste_out.activated {
-            let _ = app.run("edit.paste", json!({}));
-            app.canvas.focus_page(ui.ctx());
+            let clip_unavailable = matches!(
+                craft::ui::runtime::commands::ClipboardHandle::of(ui.ctx()).read_text(),
+                Err(craft::platform::clipboard::ClipboardError::Unavailable)
+            );
+            if clip_unavailable {
+                app.canvas.focus_page(ui.ctx());
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            } else {
+                let _ = app.run("edit.paste", json!({}));
+                app.canvas.focus_page(ui.ctx());
+            }
             ui.ctx().request_repaint();
         }
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
