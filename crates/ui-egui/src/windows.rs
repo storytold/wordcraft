@@ -30,6 +30,7 @@
 use craft::host::target::WindowState;
 use craft::ui::contract::{BodyCx, Props as _, ShowContainer as _, SizeLimits};
 // PLAN: assumed `craft::ui::runtime::env::WindowKey` is the facade path of ui-contract's `runtime/env/shell.rs` `WindowKey`.
+use craft::host::target::WindowState;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::runtime::memory::SaveKey;
 use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
@@ -119,6 +120,8 @@ pub struct Windows {
     /// root entry must not jump to the saved place.
     // lean: once it closes no window saves its place; hand the key over (save-only) if users miss it.
     main_window: Option<WindowId>,
+    /// Whether the main window should be maximized once it appears (e.g. Windows `SW_SHOWMAXIMIZED`).
+    startup_maximize: bool,
     /// Documents whose window could not open: they get no new window, or every frame would retry.
     failed_open: Vec<u64>,
 }
@@ -136,6 +139,7 @@ impl Windows {
             arranged: arrange::State::default(),
             root_focused: false,
             main_window: None,
+            startup_maximize: false,
             failed_open: Vec::new(),
         }
     }
@@ -229,6 +233,12 @@ impl Windows {
 }
 
 impl WordApp {
+    /// Maximizes the main window once it opens (used on Windows when launched with `SW_SHOWMAXIMIZED`).
+    pub fn with_startup_maximized(mut self, maximized: bool) -> Self {
+        self.windows.startup_maximize = maximized;
+        self
+    }
+
     /// How many windows are open.
     pub fn window_count(&self) -> usize {
         if self.windows.native { self.windows.list.len() } else { 1 }
@@ -619,6 +629,14 @@ impl WordApp {
         // visible root (X11) the root window draws the root entry itself.
         let windowless = windowless_root(&ctx);
         if !windowless {
+            if self.windows.startup_maximize
+                && let Some(facts) = WindowHost::of(&ctx).facts(ViewportId::ROOT)
+            {
+                if facts.state != WindowState::Maximized {
+                    WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::SetMaximized(true));
+                }
+                self.windows.startup_maximize = false;
+            }
             let raise_root = self.windows.list.get_mut(root).is_some_and(|w| std::mem::take(&mut w.raise));
             if raise_root {
                 WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Focus);
@@ -677,6 +695,20 @@ impl WordApp {
             }
             if out.focus_gained {
                 self.windows.list.focus(id);
+            }
+            if main
+                && self.windows.startup_maximize
+                && let Some(viewport) = self.windows.viewport_of(&ctx, id)
+            {
+                let host = WindowHost::of(&ctx);
+                if let Some(facts) = host.facts(viewport) {
+                    if facts.state != WindowState::Maximized {
+                        host.act(viewport, WindowAction::SetMaximized(true));
+                    }
+                    self.windows.startup_maximize = false;
+                } else {
+                    host.act(viewport, WindowAction::SetMaximized(true));
+                }
             }
             if out.close_requested.is_some() {
                 // Asked to close without ever drawing: the window could not be opened.

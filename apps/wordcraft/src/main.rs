@@ -677,6 +677,20 @@ fn run_with_visible_root_fallback(
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
 /// geometry, opens requested documents or the Start screen, starts the control server when
 /// asked, and runs the eframe event loop.
+/// Whether Windows launched the process with `STARTF_USESHOWWINDOW` and `SW_SHOWMAXIMIZED`
+/// (e.g. a `.lnk` shortcut set to Run = Maximized, #11464).
+fn startup_maximized() -> bool {
+    #[cfg(windows)]
+    {
+        let si = winsafe::GetStartupInfo();
+        si.dwFlags.has(winsafe::co::STARTF::USESHOWWINDOW) && si.wShowWindow() == winsafe::co::SW::SHOWMAXIMIZED
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn main() -> eframe::Result {
     // Windows: the print helper is a copy of this program that runs one job in its own process.
     // It reads only its own job folder, so it runs before the launch profile is parsed: a Nightly
@@ -827,6 +841,7 @@ fn main() -> eframe::Result {
         Some(_) => wordcraft_ui_egui::os_window::app_id().to_string(),
         None => std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty()).unwrap_or_else(|| wordcraft_ui_egui::os_window::APP_ID.to_string()),
     };
+    let start_maximized = startup_maximized();
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(wordcraft_ui_egui::os_window::name_for(wordcraft_ui_egui::os_window::identity()))
@@ -836,7 +851,8 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true)
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
-            .with_title_shown(false),
+            .with_title_shown(false)
+            .with_maximized(start_maximized),
         ..Default::default()
     };
     if let Some(icon) = app_icon() {
@@ -982,7 +998,7 @@ fn main() -> eframe::Result {
             let ctx = ctx.clone();
             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
         }
-        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
+        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone()).with_startup_maximized(start_maximized);
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
