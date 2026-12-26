@@ -23,34 +23,39 @@ mod grid;
 mod justify;
 mod lines;
 mod model;
+mod object_text;
 mod paragraph;
 mod proof;
 mod tabs;
 
-pub use bidi::{bidi_levels, visual_order};
+pub use bidi::{bidi_levels, isolate_levels, visual_order};
 #[cfg(test)]
 pub(crate) use builder::is_times_twin;
-pub(crate) use builder::{cluster_face, draws_all, left_out};
+pub use builder::left_out;
+pub(crate) use builder::{cluster_face, draws_all};
 #[cfg(test)]
 use chars::{MISSING_ROMAN_FONT, lookup_family};
 #[cfg(test)]
 use chars::{MISSING_SANS_FONT, lookup_script_family};
 pub(crate) use chars::{caps_char, push_caps};
-pub use chars::{draws_something, east_asian_substitute_face, reported_font_name, substitute_face};
+pub use chars::{context_digit_dirs, draws_something, east_asian_substitute_face, is_mark, reported_font_name, substitute_face};
 #[cfg(test)]
 pub(crate) use chars::{ligature_features, remap_range, thai_run_face};
 pub use grid::{Exclusion, Grid, is_east_asian};
 #[cfg(test)]
 use lines::break_lines;
 pub(crate) use lines::{block_spans, takes_room};
-pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl};
+pub use model::{
+    CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, SymbolRun, VisCl,
+};
+pub use object_text::{ObjectEnv, ObjectText, draws_check_box, object_texts};
 #[cfg(test)]
 pub(crate) use paragraph::glue_objects;
-pub use paragraph::layout_para;
 #[cfg(test)]
 pub(crate) use paragraph::layout_para_in;
 #[cfg(test)]
 pub(crate) use paragraph::word_widths;
+pub use paragraph::{drop_cap_format, layout_para, shaping_pieces};
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
 /// The East Asian family requested by layout for this run, before installed-font substitution.

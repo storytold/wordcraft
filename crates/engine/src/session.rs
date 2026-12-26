@@ -253,9 +253,15 @@ pub struct Session {
     /// Custom keyboard shortcuts (`tools.customizeKeyboard`) over the registry's keys; the front
     /// end saves them too. Read with [`Session::keymap`].
     keymap: craft_keymap::Overrides,
-    /// The Accessibility checker's findings and the `(document_id, rev)` they were made for, so
-    /// the pane reading them every frame runs the checker only after a change.
-    findings: Option<((u64, u64), Vec<Value>)>,
+    /// The Accessibility checker's findings and the `(document_id, rev)`, way of showing the
+    /// document and font generation ([`wordcraft_fonts::FontDb::generation`]) they were made for,
+    /// so the pane reading them every frame runs the checker only after a change.
+    findings: Option<((u64, u64, crate::cmd::accessibility::Shown, u64), Vec<Value>)>,
+    /// The paragraph cache and layouts the Accessibility checker lays the document out in pages
+    /// with in a view other than Print Layout ([`Session::checker_pages`]), and the document
+    /// (`document_id`) and font generation they are for: kept apart from the view's, so neither
+    /// evicts the other, and invalidated with it ([`Session::relayout`]).
+    checker_layout: Option<((u64, u64), LayoutCache, LayoutSlots)>,
     /// Custom ribbon and Quick Access Toolbar (`tools.customizeRibbon`); the front end saves it too.
     pub ribbon: crate::RibbonLayout,
     /// The language new blank documents (and opened plain text) are written in, a BCP 47 tag;
@@ -323,14 +329,51 @@ impl Session {
     }
 
     /// The Accessibility checker's findings for the open document as it is now
-    /// ([`crate::cmd::accessibility::check`]). The checker runs again only when the document
-    /// changed: an edit bumps [`Session::rev`], a replacement changes [`Session::document_id`].
+    /// ([`crate::cmd::accessibility::check_shown`]). The checker runs again only when the document
+    /// changed: an edit bumps [`Session::rev`], a replacement changes [`Session::document_id`]; or
+    /// when the document is shown another way: digits (File › Options › Numeral), which can change
+    /// the size they are drawn at, field codes (View › Field Codes), drawn in place of results,
+    /// hidden text shown, tracked deletions left out (no markup, revisions in balloons), or the
+    /// file name FILENAME fields show; or when fonts are added or removed. Those are what the
+    /// pages the checker may read ([`Session::accessibility_check`]) are laid out by, too.
     pub fn accessibility_findings(&mut self) -> &[Value] {
-        let stamp = (self.document_id, self.rev);
+        let shown = self.accessibility_shown();
+        // Fonts added or removed change what layout draws (which face a symbol font's text is
+        // shown in, how wide text is), and so what the checker reads: the font database the
+        // layout and the checker both use counts those changes.
+        let stamp = (self.document_id, self.rev, shown, wordcraft_fonts::FontDb::global().generation());
         if self.findings.as_ref().is_none_or(|(made_for, _)| *made_for != stamp) {
-            self.findings = Some((stamp, crate::cmd::accessibility::check(&self.doc)));
+            let findings = self.accessibility_check(&stamp.2);
+            self.findings = Some((stamp, findings));
         }
         self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
+    }
+
+    /// The Accessibility checker's findings for the document shown as `shown` says
+    /// ([`crate::cmd::accessibility::check_laid_out`]). A field whose text depends on the page
+    /// (page numbers and counts, a header's STYLEREF heading) shows what each page gives it, so
+    /// the checker then reads the document laid out in pages, as Print Layout lays it out, with
+    /// the tracked deletions `shown` leaves out left out ([`Session::checker_pages`]).
+    pub(crate) fn accessibility_check(&mut self, shown: &crate::cmd::accessibility::Shown) -> Vec<Value> {
+        let pages = wordcraft_layout::fields::shows_page_text(&self.doc).then(|| self.checker_pages(shown));
+        crate::cmd::accessibility::check_laid_out(&self.doc, shown, pages.as_deref().map(|l| l.pages.as_slice()))
+    }
+
+    /// How the document is shown, as the Accessibility checker reads it: as [`Session::layout`]
+    /// lays it out.
+    pub(crate) fn accessibility_shown(&self) -> crate::cmd::accessibility::Shown {
+        let (filename, filepath) = self.resolved_filenames();
+        let revisions = self.revision_layout_options();
+        crate::cmd::accessibility::Shown {
+            numeral: self.view.numeral.resolve(crate::locale::system_locale()),
+            field_codes: self.view.field_codes,
+            show_hidden: self.shows_hidden(),
+            hide_deleted: revisions.hide_deleted,
+            hide_marked: revisions.hide_marked,
+            deletions_in_balloons: revisions.deletions_in_balloons,
+            filename: filename.into(),
+            filepath: filepath.into(),
+        }
     }
 
     /// Update `page_hint` and, when editing a header or footer, keep `hf_section` aligned

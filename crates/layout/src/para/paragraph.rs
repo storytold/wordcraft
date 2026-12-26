@@ -5,12 +5,13 @@ use super::grid::{auto_space, snap_chars};
 use super::justify::hyphenation_points;
 use super::lines::break_lines;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, StyleRun, undrawable_bullet};
+use super::object_text::{FieldShows, field_code_format, field_shows, note_mark, note_mark_format, ruby_format};
 use super::proof::{ProofRun, is_list_item, proof_issues};
 use wordcraft_fonts::ShapeContext;
 
 use super::{
-    Arc, COLUMN_BREAK, CharProps, Document, FIELD_SHADING, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase, ParaLayout,
-    Paragraph, ResolvedChar, ResolvedPara, TabLeader, field_code_text, field_text_on, reference_link,
+    Arc, COLUMN_BREAK, CharProps, Document, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase, ParaLayout, Paragraph,
+    ResolvedChar, ResolvedPara, TabLeader, field_text_on, reference_link,
 };
 
 /// A run's formatting resolved in the paragraph's style and table.
@@ -99,6 +100,47 @@ struct Shaped<'a> {
 
 fn is_special(c: char) -> bool {
     matches!(c, '\t' | LINE_BREAK | PAGE_BREAK | COLUMN_BREAK | OBJ | '\r')
+}
+
+/// The pieces of `p`'s text the visible run `range` is shaped in, as [`Shaped::visible_run`]
+/// cuts it: a drop cap letter apart (`true`: drawn in [`drop_cap_format`]), then the text
+/// between tabs, breaks and objects. `rp` is the paragraph's resolved formatting, its table
+/// style's included. Each piece is shaped on its own, so which of its characters are complex
+/// script, and which digits Numeral › Context shows as Hindi, is decided within the piece (the
+/// accessibility checker's large text).
+pub fn shaping_pieces(p: &Paragraph, rp: &ResolvedPara, range: std::ops::Range<usize>) -> Vec<(std::ops::Range<usize>, bool)> {
+    let Some(text) = p.text.get(range.clone()) else { return Vec::new() };
+    let mut seg = drop_cap_char(p, rp).filter(|c| range.start == 0 && text.starts_with(*c)).map_or(0, char::len_utf8);
+    let mut pieces = Vec::new();
+    pieces.push((range.start..range.start + seg, true));
+    for (i, c) in text.char_indices() {
+        if i < seg || !is_special(c) {
+            continue;
+        }
+        pieces.push((range.start + seg..range.start + i, false));
+        seg = i + c.len_utf8();
+    }
+    pieces.push((range.start + seg..range.end, false));
+    pieces.retain(|(r, _)| !r.is_empty());
+    pieces
+}
+
+/// The formatting a drop cap letter of a run formatted `rc` is drawn in, in a paragraph
+/// formatted `rp`: as tall as the lines it drops through, in the drop cap's font when it has one.
+pub fn drop_cap_format(rc: &ResolvedChar, rp: &ResolvedPara) -> ResolvedChar {
+    let line_h = (rc.size * 1.2).max(1.0);
+    let lines = rp.drop_cap as f32;
+    // Capital height is ~0.7 em: the letter's cap spans from line 1's caps to line N's baseline.
+    let mut big = rc.clone();
+    // `clamp` would panic here when the text itself is larger than 1000 pt.
+    big.size = (((lines - 1.0) * line_h + rc.size * 0.7) / 0.7).min(1000.0).max(rc.size);
+    if let Some(f) = &rp.drop_cap_font {
+        big.font = f.clone();
+        big.font_cs = f.clone();
+        big.font_ea = Some(f.clone());
+        big.font_ea_theme = None;
+    }
+    big
 }
 
 /// The paragraph's formatting: its style's, the table's and the list level's indents.
@@ -311,18 +353,7 @@ impl<'a> Shaped<'a> {
         let rp = cx.rp;
         let Some(c) = cx.drop_first.filter(|_| start == 0) else { return 0 };
         let Some(first) = text.get(..c.len_utf8()) else { return 0 };
-        let line_h = (rc.size * 1.2).max(1.0);
-        let lines = rp.drop_cap as f32;
-        // Capital height is ~0.7 em: the letter's cap spans from line 1's caps to line N's baseline.
-        let mut big = (**rc).clone();
-        // `clamp` would panic here when the text itself is larger than 1000 pt.
-        big.size = (((lines - 1.0) * line_h + rc.size * 0.7) / 0.7).min(1000.0).max(rc.size);
-        if let Some(f) = &rp.drop_cap_font {
-            big.font = f.clone();
-            big.font_cs = f.clone();
-            big.font_ea = Some(f.clone());
-            big.font_ea_theme = None;
-        }
+        let big = drop_cap_format(rc, rp);
         let before = self.b.clusters.len();
         self.b.shape(first, 0, &Arc::new(big), None);
         let w: f32 = self.b.clusters.get(before..).map(|c| c.iter().map(|c| c.adv).sum()).unwrap_or(0.0);
@@ -442,26 +473,14 @@ impl<'a> Shaped<'a> {
 
     /// A field: a legacy form field, its code in braces, or its result.
     fn field(&mut self, cx: &Cx, (k, o): (usize, &InlineObject), slot: Slot, rc: &Arc<ResolvedChar>) {
-        let InlineObject::Field { instr, result, code, locked, .. } = o else { return };
-        let env = cx.env;
-        let form = if env.field_codes != *code { None } else { o.legacy_form() };
-        if let Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { size, .. }) = form {
-            self.check_box((k, slot), rc, size);
-        } else if let Some(text) = form.as_ref().and_then(|f| f.shown_text()) {
-            // A drop-down shows its selected entry, whatever result was saved.
-            self.b.shape_atomic(text, slot.start, slot.end, rc);
-        } else if env.field_codes != *code {
-            // The code in braces on grey, like Word's field shading.
-            let mut shaded = (**rc).clone();
-            if shaded.highlight.is_none() && shaded.shading.is_none() {
-                shaded.shading = Some(FIELD_SHADING);
-            }
-            self.b.shape_atomic(&field_code_text(instr), slot.start, slot.end, &Arc::new(shaded));
-        } else if *locked && crate::fields::field_name(instr) == "PAGEREF" {
-            // A locked page reference keeps its result, as Word prints and exports it.
-            self.b.shape_atomic(result, slot.start, slot.end, &linked(rc, instr));
-        } else {
-            self.field_result(cx, (instr, result), slot, rc);
+        let InlineObject::Field { instr, result, .. } = o else { return };
+        match field_shows(o, cx.env.field_codes) {
+            Some(FieldShows::CheckBox(size)) => self.check_box((k, slot), rc, size),
+            Some(FieldShows::Entry(text)) => self.b.shape_atomic(&text, slot.start, slot.end, rc),
+            Some(FieldShows::Code(text)) => self.b.shape_atomic(&text, slot.start, slot.end, &Arc::new(field_code_format(rc))),
+            Some(FieldShows::Locked(text)) => self.b.shape_atomic(text, slot.start, slot.end, &linked(rc, instr)),
+            Some(FieldShows::Result) => self.field_result(cx, (instr, result), slot, rc),
+            None => {}
         }
     }
 
@@ -490,19 +509,8 @@ impl<'a> Shaped<'a> {
 
     /// A footnote or endnote reference: its mark, raised.
     fn note_ref(&mut self, cx: &Cx, (kind, id, custom): (NoteKind, u32, &str), slot: Slot, rc: &Arc<ResolvedChar>) {
-        let doc = cx.env.doc;
-        let num = if custom.is_empty() {
-            let fmt = match kind {
-                NoteKind::Footnote => doc.settings.footnote_format,
-                NoteKind::Endnote => doc.settings.endnote_format,
-            };
-            cx.env.fields.note_mark(id, fmt)
-        } else {
-            custom.into()
-        };
-        let mut sup = (**rc).clone();
-        sup.vert_align = wordcraft_doc::props::VertAlign::Superscript;
-        self.b.shape_atomic(&num, slot.start, slot.end, &Arc::new(sup));
+        let num = note_mark(cx.env.doc, cx.env.fields, (kind, id, custom));
+        self.b.shape_atomic(&num, slot.start, slot.end, &Arc::new(note_mark_format(rc)));
         self.notes.push((self.b.clusters.len().saturating_sub(1), id));
     }
 
@@ -520,10 +528,7 @@ impl<'a> Shaped<'a> {
 
     fn ruby(&mut self, cx: &Cx, o: &InlineObject, slot: Slot, (rc, props): (&Arc<ResolvedChar>, &CharProps)) {
         let InlineObject::Ruby { base, ruby, align, size, raise, props: ruby_props, .. } = o else { return };
-        let mut rr = (*cx.res.char(&props.clone().overlaid(ruby_props))).clone();
-        let size = if size.is_finite() { size.clamp(1.0, 1584.0) } else { rc.size * 0.5 };
-        (rr.size, rr.size_cs, rr.position) = (size, size, 0.0);
-        rr.vert_align = wordcraft_doc::props::VertAlign::Baseline;
+        let rr = ruby_format((*cx.res.char(&props.clone().overlaid(ruby_props))).clone(), rc, *size);
         let raise = if raise.is_finite() { raise.clamp(0.0, 1584.0) } else { rc.size };
         if let Some(r) = self.b.ruby(base, ruby, *align, raise, (slot.start, slot.end), (rc, &Arc::new(rr))) {
             self.rubies.push(r);

@@ -87,6 +87,44 @@ impl MItem {
             MItem::ScreenOnly(i) => i.shift(dx, dy),
         }
     }
+
+    /// Whether glyphs are drawn bold: emboldened, in a bold face (normal text in a bold font
+    /// that has one), or as a mathematical bold letter or digit (a bold math style maps to
+    /// those, U+1D400 on). Text that draws nothing doesn't count. Anything else is not bold.
+    pub fn drawn_bold(&self) -> bool {
+        let MItem::Glyphs { face, synth_bold, text, .. } = self else { return false };
+        let mut drawn = text.chars().filter(|c| crate::para::draws_something(*c)).peekable();
+        *synth_bold || face.get().weight >= 600.0 || (drawn.peek().is_some() && drawn.all(is_math_bold))
+    }
+}
+
+/// A mathematical bold letter or digit (Mathematical Alphanumeric Symbols, U+1D400–1D7FF): bold,
+/// bold italic, bold script, bold Fraktur, sans-serif bold and bold italic, and their Greek and
+/// digits.
+fn is_math_bold(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x1D400..=0x1D433 // bold
+            | 0x1D468..=0x1D49B // bold italic
+            | 0x1D4D0..=0x1D503 // bold script
+            | 0x1D56C..=0x1D59F // bold Fraktur
+            | 0x1D5D4..=0x1D607 // sans-serif bold
+            | 0x1D63C..=0x1D66F // sans-serif bold italic
+            | 0x1D6A8..=0x1D6E1 // bold Greek
+            | 0x1D71C..=0x1D7C9 // bold italic Greek, sans-serif bold and bold italic Greek
+            | 0x1D7CA..=0x1D7CB // bold digamma
+            | 0x1D7CE..=0x1D7D7 // bold digits
+            | 0x1D7EC..=0x1D7F5 // sans-serif bold digits
+    )
+}
+
+/// The colour an equation in a run formatted `rc` is drawn in, where its own runs give none:
+/// the run's, and black for automatic colour.
+pub fn equation_color(rc: &ResolvedChar) -> Rgb {
+    match rc.color {
+        TextColor::Rgb(c) => c,
+        TextColor::Auto => Rgb::BLACK,
+    }
 }
 
 /// A caret position inside an equation, where it is drawn: `x`, the baseline `y` (up from the
@@ -219,10 +257,7 @@ pub fn layout_equation(
         &math.nodes
     };
     let (face, table) = wordcraft_fonts::math::resolve_math("Cambria Math");
-    let color = match rc.color {
-        TextColor::Rgb(c) => c,
-        TextColor::Auto => Rgb::BLACK,
-    };
+    let color = equation_color(rc);
     let base = rc.draw_size().clamp(1.0, 1638.0);
     let mut cx = Ctx {
         face,

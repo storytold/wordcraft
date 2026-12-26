@@ -180,6 +180,7 @@ impl Session {
             system_region: Default::default(),
             keymap: craft_keymap::Overrides::default(),
             findings: None,
+            checker_layout: None,
             ribbon: crate::RibbonLayout::default(),
             editing_lang: None,
             read_aloud: Default::default(),

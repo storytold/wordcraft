@@ -2171,6 +2171,53 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
     CellText { para, chr }
 }
 
+/// What the table style gives the cells of one table, as [`layout_table_rows`] lays them out:
+/// the text formatting of their paragraphs and the shading behind them. The style and the grid's
+/// width are resolved once, for all the cells.
+pub struct CellStyle<'a> {
+    t: &'a Table,
+    style: Option<TableStyleProps>,
+    ncols: usize,
+}
+
+impl<'a> CellStyle<'a> {
+    pub fn new(doc: &wordcraft_doc::Document, t: &'a Table) -> Self {
+        let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+        // Counting the grid's width walks every row: only a styled table needs it.
+        let ncols = if style.is_some() { grid_cols(t).max(1) } else { 0 };
+        CellStyle { t, style, ncols }
+    }
+
+    /// The table these cells are in.
+    pub fn table(&self) -> &'a Table {
+        self.t
+    }
+
+    /// The style and the parts of it cell `ci` of row `ri` is in; `None` when the table has no
+    /// style, or no such cell.
+    fn region(&self, ri: usize, ci: usize) -> Option<(&TableStyleProps, Region)> {
+        let style = self.style.as_ref()?;
+        let row = self.t.rows.get(ri)?;
+        let span = row.cells.get(ci)?.span();
+        let g = row.first_grid() + row.cells.iter().take(ci).map(|c| c.span()).sum::<usize>();
+        Some((style, region_of(self.t, Some(style), ri, g, span, self.ncols)))
+    }
+
+    /// The text formatting of the paragraphs of cell `ci` of row `ri`: the style parts of the
+    /// cell's place in the grid ([`region_text`]). `None` when the table has no style, or no
+    /// such cell.
+    pub fn text(&self, ri: usize, ci: usize) -> Option<CellText> {
+        self.region(ri, ci).map(|(st, region)| region_text(st, region))
+    }
+
+    /// The shading layout paints cell `ci` of row `ri` with: its own, else its style parts' fill
+    /// ([`region_look`]).
+    pub fn fill(&self, ri: usize, ci: usize) -> Option<Rgb> {
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        cell.props.shading.or_else(|| self.region(ri, ci).and_then(|(st, region)| region_look(st, region).fill))
+    }
+}
+
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
 /// longest line. A cell spanning columns shares what they lack between them; nested tables count
 /// with their own. `None` when every cell is empty.

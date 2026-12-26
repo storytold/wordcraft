@@ -26,6 +26,12 @@ pub(super) fn strong_rtl(c: char) -> Option<bool> {
     }
 }
 
+/// The bidi levels of text laid out on its own (a field result, `Builder::shape_atomic`): an
+/// isolate whose direction is its first strong letter's, else the text's around it (`around_rtl`).
+pub fn isolate_levels(text: &str, around_rtl: bool) -> Vec<u8> {
+    bidi_levels(text, text.chars().find_map(strong_rtl).unwrap_or(around_rtl))
+}
+
 /// Bidi embedding levels per byte of `text` (UAX #9 rules up to I2), or empty when the
 /// paragraph is left to right and has no right-to-left characters.
 pub fn bidi_levels(text: &str, rtl_para: bool) -> Vec<u8> {

@@ -6,7 +6,7 @@ use super::{Arc, CharProps, Document, FaceRef, FieldCtx, Level, NumFormat, Numer
 /// glyphs, or none, at their codes, so each character is drawn as its Unicode equivalent
 /// ([`wordcraft_doc::symbol_fonts`]) from a face that has it. The text itself is unchanged.
 #[derive(Clone, Copy)]
-pub(super) struct SymbolRun<'a> {
+pub struct SymbolRun<'a> {
     family: &'a str,
     /// The symbol font itself is installed (`face` is it).
     installed: bool,
@@ -14,12 +14,23 @@ pub(super) struct SymbolRun<'a> {
 }
 
 impl<'a> SymbolRun<'a> {
-    pub(super) fn of(family: &'a str, r: &wordcraft_fonts::word::Resolved) -> Option<Self> {
+    /// The run set in `family`, resolved as `r` (installed when `r` is not a substitute).
+    pub fn of(family: &'a str, r: &wordcraft_fonts::word::Resolved) -> Option<Self> {
         wordcraft_doc::symbol_fonts::is_symbol_font(family).then_some(SymbolRun { family, installed: !r.substituted, face: r.face })
     }
 
+    /// How layout shows the text of a run formatted `rc` in `doc`: its font looked up and resolved
+    /// as the paragraph builder does; `None` when the font isn't a symbol font.
+    pub fn of_run(doc: &Document, rc: &'a ResolvedChar) -> Option<Self> {
+        if !wordcraft_doc::symbol_fonts::is_symbol_font(&rc.font) {
+            return None;
+        }
+        let family = super::chars::lookup_family(doc, &rc.font);
+        Self::of(&rc.font, &wordcraft_fonts::word::resolve(family, rc.bold, rc.italic))
+    }
+
     /// The character drawn for `c`.
-    pub(super) fn show(&self, db: &wordcraft_fonts::FontDb, c: char) -> char {
+    pub fn show(&self, db: &wordcraft_fonts::FontDb, c: char) -> char {
         if self.installed {
             if self.face.covers(c) {
                 return c;
