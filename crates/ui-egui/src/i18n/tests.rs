@@ -358,15 +358,24 @@ fn the_languages_offered_are_the_embedded_ones_of_the_list() {
     assert!(Lang::from_code("pseudo").is_none(), "the pseudo locale is never a setting");
 }
 
-/// The web build embeds no face for the Indian scripts, so it must not start in one of them by itself.
+/// The web build embeds no face for Arabic, Korean or the Indian scripts, so it must not start in one
+/// of them by itself: the next preferred language is used.
 #[test]
-fn a_language_whose_indian_script_has_no_face_does_not_start_by_itself() {
-    for code in ["hi", "bn", "mr", "te", "ml", "or"] {
-        assert!(!script_is_embedded(code, &[]), "{code}");
+fn a_language_whose_script_has_no_face_does_not_start_by_itself() {
+    let drawn = |code: &str| script_is_embedded(code, &[]);
+    for code in ["ar", "ko", "hi", "bn", "mr", "te", "ml", "or"] {
+        assert!(!drawn(code), "{code}");
     }
     for code in ["en", "ja", "fr"] {
-        assert!(script_is_embedded(code, &[]), "{code}");
+        assert!(drawn(code), "{code}");
     }
+    if CRAFT_I18N.is_empty() {
+        return;
+    }
+    let pick = |tags: &[&str]| first_supported_that(tags.iter().copied(), drawn).map(Lang::code);
+    assert_eq!(pick(&["hi-IN", "ko-KR", "fr-FR", "ja-JP"]), Some("fr"));
+    assert_eq!(pick(&["bn-BD"]), None);
+    assert_eq!(pick(&["xx-XX", "ar-EG", "ja-JP"]), Some("ja"), "an unsupported language is still passed over");
 }
 
 /// The flatpak manifest builds with the craft-i18n commit `craft-i18n.rev` pins (CI and releases

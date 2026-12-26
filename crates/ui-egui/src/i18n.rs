@@ -327,20 +327,26 @@ fn detect_system_lang() -> Lang {
         return l;
     }
     let tags: Vec<String> = sys_locale::get_locales().take(16).collect();
-    let drawn = tags.iter().map(String::as_str).filter(|tag| lang_from_tag(tag).is_none_or(|l| starts_by_itself(l.code())));
-    first_supported(drawn).unwrap_or(Lang::EN)
+    first_supported_that(tags.iter().map(String::as_str), starts_by_itself).unwrap_or(Lang::EN)
 }
 
-/// Whether the system language may pick `code` on this build. The web build embeds no face for the
-/// Indian scripts and can't read installed fonts, so there these languages would start as boxes:
-/// they stay a choice in Options, and the next preferred language is used instead.
+/// [`first_supported`], passing over the languages whose code `may_start` refuses.
+fn first_supported_that<'a>(tags: impl IntoIterator<Item = &'a str>, may_start: impl Fn(&str) -> bool) -> Option<Lang> {
+    first_supported(tags.into_iter().filter(|tag| lang_from_tag(tag).is_none_or(|l| may_start(l.code()))))
+}
+
+/// Whether the system language may pick `code` on this build. The web build embeds no face for
+/// Arabic, Korean or the Indian scripts and can't read installed fonts, so there these languages
+/// would start as boxes: they stay a choice in Options, and the next preferred language is used instead.
 fn starts_by_itself(code: &str) -> bool {
     !cfg!(target_arch = "wasm32") || script_is_embedded(code, crate::app::fonts::CRAFT_FONTS)
 }
 
-/// Whether `faces` draw `code`'s Indian script; true for a language in any other script.
+/// Whether `faces` draw `code`'s script; true for a language in a script not listed here.
 fn script_is_embedded(code: &str, faces: &[craft::ui::fonts::EmbeddedFace]) -> bool {
     let script = match code {
+        "ar" => "Arab",
+        "ko" => "Kore",
         "hi" | "mr" => "Deva",
         "bn" => "Beng",
         "te" => "Telu",
