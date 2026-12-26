@@ -516,6 +516,8 @@ Editing|Navigation|Document Start|caret.docStart
 Editing|Navigation|Document End|caret.docEnd
 Editing|Navigation|Page Up|caret.pageUp
 Editing|Navigation|Page Down|caret.pageDown
+Editing|Navigation|Previous Heading|caret.previousHeading
+Editing|Navigation|Next Heading|caret.nextHeading
 Editing|Navigation|Go Back|edit.goBack
 Editing|Selection|Select Word|select.word
 Editing|Selection|Select Sentence|select.sentence

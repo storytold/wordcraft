@@ -51,6 +51,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("caret.pageUp", "Page Up", "Navigation", |s, v| page(s, v, -1)).key("PageUp").params(EXTEND).pure(),
         CommandSpec::new("caret.pageDown", "Page Down", "Navigation", |s, v| page(s, v, 1)).key("PageDown").params(EXTEND).pure(),
+        CommandSpec::new("caret.previousHeading", "Previous Heading", "Navigation", |s, _| heading(s, false)).pure(),
+        CommandSpec::new("caret.nextHeading", "Next Heading", "Navigation", |s, _| heading(s, true)).pure(),
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
             .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
             .pure(),
@@ -77,6 +79,43 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"end"?: bool (default false: collapse to the start; true: to the end)}"#)
         .pure(),
     ]
+}
+
+/// Move to the next outline heading in the document body. From inside a heading, Previous/Next
+/// means the strictly preceding/following heading. Only resolved levels 0–8 qualify, as in the
+/// Navigation pane; non-body locations and document edges are no-ops.
+fn heading(s: &mut Session, next: bool) -> CmdResult {
+    let from = &s.sel.focus;
+    if from.story != StoryRef::Body {
+        return sel_result(s);
+    }
+    let hidden_in_outline = (s.view.mode == ViewMode::Outline).then(|| {
+        let levels = wordcraft_layout::outline::levels(&s.doc);
+        wordcraft_layout::outline::hidden(&levels, &s.view.outline.view())
+    });
+    let is_heading = |path: &Path| {
+        if hidden_in_outline.as_ref().is_some_and(|hidden| match path.0.as_slice() {
+            [block] => hidden.get(*block as usize) != Some(&false),
+            _ => true,
+        }) {
+            return false;
+        }
+        s.doc.para(StoryRef::Body, path).is_some_and(|para| {
+            let props = s.doc.styles.resolve_para(&para.props);
+            props.outline_level.is_some_and(|level| level < 9) && !props.style.starts_with("TOC") && !para.plain_text().trim().is_empty()
+        })
+    };
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let path = if next {
+        paths.into_iter().find(|path| path > &from.path && is_heading(path))
+    } else {
+        paths.into_iter().rev().find(|path| path < &from.path && is_heading(path))
+    };
+    if let Some(path) = path {
+        s.goal_x = None;
+        apply(s, Pos::new(StoryRef::Body, path, 0), false);
+    }
+    sel_result(s)
 }
 
 fn extend(v: &Value) -> bool {
@@ -713,4 +752,82 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     }
     let _ = StoryRef::Body;
     Err(CmdError::Failed(format!("`{needle}` not found")))
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+    use wordcraft_doc::Document;
+
+    #[test]
+    fn heading_navigation_uses_body_outline_levels_without_changing_document() {
+        let mut s = Session::new(Document::from_text("Intro\nFirst\nContents\nSecond\nEnd"));
+        s.doc.styles.styles.push(wordcraft_doc::styles::Style {
+            id: "CustomSection".into(),
+            name: "Custom Section".into(),
+            based_on: Some("Heading2".into()),
+            ..Default::default()
+        });
+        assert!(s.doc.styles.get("Heading2").is_some_and(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph));
+        assert!(s.doc.styles.get("CustomSection").is_some_and(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph));
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).expect("custom heading fixture paragraph").props.style = Some("CustomSection".into());
+        let toc = s.doc.para_mut(StoryRef::Body, &Path::top(2)).expect("TOC fixture paragraph");
+        toc.props.outline_level = Some(2);
+        toc.props.style = Some("TOC1".into());
+        s.doc.para_mut(StoryRef::Body, &Path::top(3)).expect("direct-outline fixture paragraph").props.outline_level = Some(8);
+        s.doc.para_mut(StoryRef::Body, &Path::top(4)).expect("body-text fixture paragraph").props.outline_level = Some(9);
+        let rev = s.rev();
+        s.sel = Selection::caret(Pos::body(0, 0));
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(3, 0));
+        s.sel = Selection::caret(Pos::body(3, 4));
+        assert!(s.run("caret.previousHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(1, 0), "Previous from within a heading excludes that paragraph");
+        s.sel = Selection::caret(Pos::body(1, 4));
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(3, 0), "Next from within a heading excludes that paragraph and TOC entry");
+        s.sel = Selection::caret(Pos::body(3, 0));
+        assert!(s.run("caret.nextHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(3, 0), "the final heading is a no-op boundary");
+        assert!(s.run("caret.previousHeading", &Value::Null).is_ok());
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+        assert_eq!(s.rev(), rev, "navigation does not change document bytes or revision");
+    }
+
+    #[test]
+    fn heading_commands_are_assignable_in_qat_and_custom_keyboard() {
+        let mut s = Session::new(Document::new());
+        for (id, key) in [("caret.previousHeading", "Mod+Alt+Shift+J"), ("caret.nextHeading", "Mod+Alt+Shift+K")] {
+            assert!(s.registry.get(id).is_some(), "{id} is in the native command registry");
+            let qat = s.run("tools.customizeRibbon", &serde_json::json!({"qatAdd": id}));
+            assert!(qat.is_ok(), "{id} can be added to QAT");
+            assert!(qat.is_ok_and(|value| value["qat"].as_array().is_some_and(|items| items.contains(&serde_json::json!(id)))));
+            assert!(s.run("tools.customizeKeyboard", &serde_json::json!({"assign": {"command": id, "key": key}})).is_ok());
+            let assignment = s.run("tools.customizeKeyboard", &serde_json::json!({"key": key}));
+            assert!(assignment.is_ok_and(|value| value["assignedTo"] == id), "{key} dispatches {id}");
+        }
+    }
+
+    #[test]
+    fn outline_heading_navigation_skips_collapsed_targets_in_both_directions() {
+        let mut s = Session::new(Document::from_text("One\na\nTwo\nb\nThree\nc"));
+        for (block, style) in [(0, "Heading1"), (2, "Heading2"), (4, "Heading1")] {
+            s.doc.para_mut(StoryRef::Body, &Path::top(block)).expect("outline fixture heading").props.style = Some(style.into());
+        }
+        assert!(s.run("view.outline", &Value::Null).is_ok());
+        s.sel = Selection::caret(Pos::body(0, 0));
+        // Outline collapses the deepest open subheading before collapsing its parent.
+        s.run("outline.collapse", &Value::Null).expect("collapse child heading");
+        s.run("outline.collapse", &Value::Null).expect("collapse parent heading");
+        let outline = s.view.outline.view();
+        assert!(outline.collapsed.contains(&0), "the parent hides its child heading");
+        for (command, block) in [("caret.nextHeading", 4), ("caret.previousHeading", 0)] {
+            let result = s.run(command, &Value::Null).expect("run heading navigation");
+            assert_eq!(s.sel.focus, Pos::body(block, 0), "{command} skips the hidden heading");
+            assert_eq!(result["focus"], crate::cmd::pos_json(&s.sel.focus), "{command} reports the settled caret");
+            assert_eq!(s.view.outline.view(), outline, "{command} preserves collapse state");
+        }
+    }
 }
