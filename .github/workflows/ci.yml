@@ -1,10 +1,13 @@
 name: CI
 
 # Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+# suite's shared gate workflow in craft-common-actions. Every night the gate builds everything from
+# source: the check on the workspace crates it keeps between runs (`cache-workspace-crates`).
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "41 5 * * *"
   pull_request:
   workflow_dispatch:
 
@@ -18,6 +21,11 @@ concurrency:
 
 jobs:
   gate:
+    # `cache-replace` needs `actions: write` to delete cache entries. The gate's jobs that run a pull
+    # request's code set `contents: read` themselves.
+    permissions:
+      contents: read
+      actions: write
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -26,3 +34,53 @@ jobs:
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
         libgtk-3-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+      # The cache also keeps the compiled workspace crates, so a pull request compiles only the
+      # crates its changes reach. Each run on main saves a new entry and deletes the one it replaced:
+      # the repository's caches share 10 GB, and GitHub evicts entries that runs still need.
+      cache-workspace-crates: true
+      cache-replace: true
+      # These depend on nearly every crate, so almost every change links their tests again anyway.
+      cache-drop-executables: wordcraft wordcraft-cli wordcraft-ui-egui wordcraft-web
+      # Test binaries without debug info, as in printing.yml: a smaller entry and faster links.
+      # Panics keep their file:line; backtraces lose function names.
+      dev-strip: true
+      cold-build: ${{ github.event_name == 'schedule' }}
+
+  # A failed nightly build saves nothing, so pull requests go on with the entry it was meant to check.
+  # This opens an issue, comments on it while the build keeps failing, and closes it when it passes.
+  nightly-issue:
+    name: nightly build issue
+    needs: gate
+    if: ${{ always() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.gate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="CI: the nightly build from source fails on main"
+          number=$(gh issue list --state open --limit 100 --search "in:title \"$title\"" --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+          if [ "$RESULT" = success ]; then
+            [ -z "$number" ] || gh issue close "$number" --comment "Passes again at ${GITHUB_SHA::9}: $RUN_URL"
+            exit 0
+          fi
+          body="The nightly build from source ended with \`$RESULT\` at ${GITHUB_SHA::9}: $RUN_URL
+
+          It is the check on the compiled crates that the gate keeps between runs. Until it passes, pull requests and main go on with a cache that no build from source has confirmed. If the code is at fault, fix it; if only the cache is, bump \`cache-version\` in \`.github/workflows/ci.yml\`."
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Fails again (\`$RESULT\`) at ${GITHUB_SHA::9}: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

@@ -4,6 +4,7 @@
 //! invoked through `std::process::Command`.
 
 mod assets;
+mod cache_units;
 mod docx_corpus;
 mod ico;
 mod layers;
@@ -14,6 +15,7 @@ mod visual_diff;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -28,8 +30,8 @@ commands:
                   strings each language has no translation for (never a failure)
   language        the build embeds English Language data plus only what CRAFT_PROOF_EMBED names (`en`: English
                   only), or by default the carry-over locales (de, pl, pt, it, ru) until Language packs ship
-  ci              fmt --check, clippy -D warnings, test, i18n-report, language, doctest, assets,
-                  layers, wasm
+  ci              fmt --check, clippy -D warnings, test (with the interface audit and its report),
+                  language, doctest, assets, layers, wasm; prints how long each step took
                   (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
@@ -55,7 +57,7 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("layers") => cmd_layers(),
         Some("wasm") => cmd_wasm(),
-        Some("test") => cmd_test().and_then(|()| cmd_i18n_report()).and_then(|()| cmd_doctest()),
+        Some("test") => cmd_test().and_then(|()| cmd_doctest()),
         Some("i18n-report") => cmd_i18n_report(),
         Some("language") => cmd_language(),
         Some("ci") => cmd_ci(),
@@ -192,20 +194,14 @@ fn cmd_wasm() -> Result<(), String> {
     if set.is_empty() {
         return Err("no wasm-safe crates found in the workspace metadata".into());
     }
-    let mut c = cargo();
-    c.args(["check", "--target", "wasm32-unknown-unknown", "--keep-going"]);
-    for pkg in &set {
-        c.args(["-p", pkg]);
-    }
-    run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going -p {}", set.join(" -p ")))?;
+    let mut args = vec!["check", "--target", "wasm32-unknown-unknown", "--keep-going"];
+    args.extend(set.iter().flat_map(|pkg| ["-p", pkg]));
+    cache_units::run(&args, &format!("cargo check --target wasm32-unknown-unknown --keep-going -p {}", set.join(" -p ")))?;
     let test_set = wasm_test_set(&set);
     if !test_set.is_empty() {
-        let mut t = cargo();
-        t.args(["check", "--target", "wasm32-unknown-unknown", "--tests", "--keep-going"]);
-        for pkg in &test_set {
-            t.args(["-p", pkg]);
-        }
-        run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
+        let mut args = vec!["check", "--target", "wasm32-unknown-unknown", "--tests", "--keep-going"];
+        args.extend(test_set.iter().flat_map(|pkg| ["-p", pkg]));
+        cache_units::run(&args, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
     }
     println!("\n{}", wasm_summary(&set, &test_set));
     Ok(())
@@ -219,12 +215,30 @@ fn nextest_available() -> bool {
     cargo().args(["nextest", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// The interface audit, which `cmd_i18n_report` runs on its own so its report is printed.
+/// The interface audit. The `ci` nextest profile prints its report from the run of every test; `cargo
+/// test` hides a passing test's output, so there it runs on its own.
 const I18N_AUDIT: &str = "i18n::audit::untranslated_interface_text";
 const I18N_AUDIT_FILTER: &str = "package(wordcraft-ui-egui) & test(=i18n::audit::untranslated_interface_text)";
 
+/// Every test. One run for all of them keeps every core busy during the audit, which takes minutes.
 fn cmd_test() -> Result<(), String> {
-    test_run(&["-E", &format!("not ({I18N_AUDIT_FILTER})")], &["--skip", I18N_AUDIT])
+    test_run(&["--profile", "ci"], &["--skip", I18N_AUDIT])?;
+    if nextest_available() { check_audit_ran() } else { cmd_i18n_report() }
+}
+
+/// Fails when no test matches `I18N_AUDIT_FILTER`. The `ci` profile's override for the audit matches nothing
+/// after a rename, without a word from nextest, and the missing-translation report would be gone.
+fn check_audit_ran() -> Result<(), String> {
+    // CI turns colours on, whose codes would split the name in the output.
+    let list = ["nextest", "list", "--color", "never", "--message-format", "oneline", "-E", I18N_AUDIT_FILTER];
+    let out = cargo().args(list).args(TEST_TARGETS).stderr(Stdio::inherit()).output();
+    let out = out.map_err(|e| format!("cargo nextest list: {e}"))?;
+    if out.status.success() && String::from_utf8_lossy(&out.stdout).contains(I18N_AUDIT) {
+        return Ok(());
+    }
+    Err(format!(
+        "no test is named {I18N_AUDIT}: after a rename, update I18N_AUDIT and I18N_AUDIT_FILTER in xtask/src/main.rs and .config/nextest.toml"
+    ))
 }
 
 /// The test `cmd_language` runs.
@@ -246,22 +260,35 @@ fn cmd_i18n_report() -> Result<(), String> {
 /// A test run over `TEST_TARGETS`, with nextest arguments or, without nextest, libtest arguments.
 /// Every run builds the same targets, so a second run reuses the first one's build.
 fn test_run(nextest: &[&str], libtest: &[&str]) -> Result<(), String> {
-    let mut c = cargo();
     if nextest_available() {
-        c.args(["nextest", "run"]).args(TEST_TARGETS).args(nextest);
-        run(c, &format!("cargo nextest run {} {}", TEST_TARGETS.join(" "), nextest.join(" ")))
+        let args = [&["nextest", "run"][..], &TEST_TARGETS, nextest].concat();
+        cache_units::run(&args, &format!("cargo nextest run {} {}", TEST_TARGETS.join(" "), nextest.join(" ")))
     } else {
         eprintln!("note: cargo-nextest is not installed, running cargo test (cargo install cargo-nextest --locked)");
-        c.arg("test").args(TEST_TARGETS).arg("--").args(libtest);
-        run(c, &format!("cargo test {} -- {}", TEST_TARGETS.join(" "), libtest.join(" ")))
+        let args = [&["test"][..], &TEST_TARGETS, &["--"], libtest].concat();
+        cache_units::run(&args, &format!("cargo test {} -- {}", TEST_TARGETS.join(" "), libtest.join(" ")))
     }
 }
 
 /// nextest does not run doctests.
 fn cmd_doctest() -> Result<(), String> {
-    let mut c = cargo();
-    c.args(["test", "--workspace", "--doc"]);
-    run(c, "cargo test --workspace --doc")
+    cache_units::run(&["test", "--workspace", "--doc"], "cargo test --workspace --doc")
+}
+
+/// A line per finished step with its time, as a Markdown table for the job summary.
+fn timing_table(done: &[(&str, Duration)]) -> String {
+    let rows: String = done.iter().map(|(name, t)| format!("| {name} | {} |\n", t.as_secs())).collect();
+    format!("| `cargo xtask ci` step | seconds |\n|---|---:|\n{rows}")
+}
+
+/// Adds the step times to the GitHub job summary, when there is one. Failing to write it fails nothing.
+fn write_job_summary(done: &[(&str, Duration)]) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty()) else { return };
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| writeln!(f, "{}", timing_table(done)));
+    if let Err(e) = written {
+        eprintln!("note: could not write the job summary: {e}");
+    }
 }
 
 fn cmd_ci() -> Result<(), String> {
@@ -278,36 +305,40 @@ fn cmd_ci() -> Result<(), String> {
         (
             "clippy",
             Box::new(|| {
-                let mut c = cargo();
-                c.args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
-                run(c, "cargo clippy --workspace --all-targets -- -D warnings")
+                let args = ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"];
+                cache_units::run(&args, "cargo clippy --workspace --all-targets -- -D warnings")
             }),
         ),
         ("test", Box::new(cmd_test)),
-        ("i18n-report", Box::new(cmd_i18n_report)),
         ("language", Box::new(cmd_language)),
         ("doctest", Box::new(cmd_doctest)),
         ("assets", Box::new(|| assets::run(&root()))),
         ("layers", Box::new(cmd_layers)),
         ("wasm", Box::new(cmd_wasm)),
     ];
-    let mut done = Vec::new();
+    cache_units::record_xtask()?;
+    let mut done: Vec<(&str, Duration)> = Vec::new();
     for (name, f) in &steps {
         eprintln!("\n=== ci: {name} ===");
-        if let Err(e) = f() {
+        let start = Instant::now();
+        let result = f();
+        done.push((name, start.elapsed()));
+        if let Err(e) = result {
+            write_job_summary(&done);
             println!("\nCI summary:");
-            for d in &done {
-                println!("  ok    {d}");
+            for (d, t) in &done[..done.len() - 1] {
+                println!("  ok    {d} ({} s)", t.as_secs());
             }
             println!("  FAIL  {name}: {e}");
-            for (n, _) in steps.iter().skip(done.len() + 1) {
+            for (n, _) in steps.iter().skip(done.len()) {
                 println!("  skip  {n}");
             }
             return Err(format!("ci failed at `{name}`"));
         }
-        done.push(*name);
     }
-    println!("\nCI summary: all {} steps passed ({})", done.len(), done.join(", "));
+    write_job_summary(&done);
+    let times: Vec<String> = done.iter().map(|(d, t)| format!("{d} {} s", t.as_secs())).collect();
+    println!("\nCI summary: all {} steps passed ({})", done.len(), times.join(", "));
     Ok(())
 }
 
@@ -580,6 +611,24 @@ Tests that use a corpus skip cleanly when it is absent.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_step_has_a_row_with_its_time_in_order() {
+        let done = [("fmt", Duration::from_secs(6)), ("test", Duration::from_millis(61_900))];
+        let table = timing_table(&done);
+        let row = |name: &str, seconds: &str| table.lines().position(|l| l.contains(name) && l.contains(seconds));
+        let (fmt, test) = (row("fmt", "6"), row("test", "61"));
+        assert!(fmt.is_some() && fmt < test, "{table}");
+    }
+
+    /// `cmd_test` relies on the `ci` profile to print the audit's report: a renamed test or a changed
+    /// filter would drop it without a failure.
+    #[test]
+    fn the_ci_profile_prints_the_audit() {
+        let config = std::fs::read_to_string(root().join(".config/nextest.toml")).unwrap();
+        let (_, profile) = config.split_once("[[profile.ci.overrides]]").expect("a ci override");
+        assert!(profile.contains(I18N_AUDIT_FILTER) && profile.contains("success-output = \"immediate\""), "{profile}");
+    }
 
     #[test]
     fn wasm_summary_lists_only_crates_with_checked_test_targets() {
