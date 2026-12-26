@@ -1837,6 +1837,22 @@ mod tests {
         assert!(table_lb_before >= min_full_span, "expected pre-drain address span >= {min_full_span} B, got {table_lb_before} B");
         let survivors = keep_extreme_claims(&cache, claims, drop);
 
+        // The surviving span is asserted at the instant of draining, before any intervening
+        // insertion: deleting only interior entries preserves both endpoints, so the two
+        // survivors span the full pre-drain span. (An intervening insertion can rehash the set
+        // in place and move the survivors closer together while the allocation stays charged,
+        // so the span is not a valid post-validation invariant.)
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.in_flight.len(), 2);
+            let surviving_span = in_flight_addr_span_bytes(&state.in_flight);
+            assert_eq!(surviving_span, table_lb_before, "expected surviving address span to preserve the full pre-drain span");
+            assert!(
+                surviving_span >= min_full_span,
+                "expected surviving address span >= {min_full_span} B (448 × size_of::<Identity>()), got {surviving_span} B"
+            );
+        }
+
         // 2. Validate a package with a 2,052,096-byte XML namespace in `customXml/big.xml` while
         //    holding the two surviving claims.
         let zip = stored_zip_with_big_custom_xml(2_052_096);
@@ -1845,16 +1861,11 @@ mod tests {
         assert_eq!(serde_json::to_string(&cached_report).unwrap(), serde_json::to_string(&plain_report).unwrap());
 
         // 3. Check the independent address-distance allocation bound while the two claims are live.
-        let (table_lb, _, _, _) = assert_live_bounds(&cache, "after validate_bytes_with_cache with 2 live claims");
+        assert_live_bounds(&cache, "after validate_bytes_with_cache with 2 live claims");
         {
             let state = cache.state.lock().unwrap();
             assert_eq!(state.in_flight.len(), 2);
             assert!(state.in_flight_buckets >= 512, "conservative bucket charge must not shrink: {}", state.in_flight_buckets);
-            assert_eq!(table_lb, table_lb_before, "expected surviving address span to preserve the full pre-drain span");
-            assert!(
-                table_lb >= min_full_span,
-                "expected surviving address span >= {min_full_span} B (448 × size_of::<Identity>()), got {table_lb} B"
-            );
             assert!(state.stats.bypassed >= 1, "oversized reservation must bypass while 512-bucket table is live: {:?}", state.stats);
         }
 
