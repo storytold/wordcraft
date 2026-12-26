@@ -353,6 +353,7 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
+    super::references::refresh_template_fields(&mut doc);
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {
         s.set_document(doc);
     } else {
