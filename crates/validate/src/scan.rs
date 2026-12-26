@@ -5435,7 +5435,7 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     };
     let mut out = String::from(counted.get(..start)?);
     // Work bound: total bytes walked including intermediates, not just output size.
-    let work_limit = text.len().saturating_mul(2).saturating_add(8192);
+    let work_limit = counted.len().saturating_mul(2).saturating_add(8192);
     let mut work_done = out.len();
     expand_into(counted.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
     if out.starts_with('\u{feff}') {
@@ -7729,6 +7729,44 @@ mod tests {
         // A literal U+FEFF immediately after a bare DOCTYPE also must not be handed back as a
         // leading U+FEFF that parse_rels would silently strip as a BOM.
         assert_eq!(expand_content_entities(&format!("{doctype}\u{feff}{body}")), None);
+    }
+
+    #[test]
+    fn expand_content_entities_budget_ignores_reader_stripped_leading_bom() {
+        let rel = r#"<Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/note.png"/>"#;
+        let payload = " ".repeat(1060);
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY a "{payload}"><!ENTITY r '{rel}'>]>"#);
+        let refs = "&a;".repeat(5);
+
+        for (label, prolog) in [("bare", ""), ("xml decl", r#"<?xml version="1.0" encoding="UTF-8"?>"#), ("leading lf", "\n")] {
+            let make_xml = |pad_body: usize| {
+                let pad = " ".repeat(pad_body);
+                format!(
+                    r#"{prolog}{doctype}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{pad}{refs}&r;</Relationships>"#
+                )
+            };
+            // Exact counted-view work margin at pad_body=0:
+            // W_0 = start + S + 2*5*payload.len() + 2*rel.len(); work_limit_0 = 2*L + 8192.
+            // Each byte of pad_body increases S by 1, W_0 by 1, and work_limit_0 by 2,
+            // decreasing (W_0 - work_limit_0) by exactly 1.
+            let zero_pad = make_xml(0);
+            let work_limit_at_zero = zero_pad.len() * 2 + 8192;
+            let body_len_at_zero = zero_pad.len() - prolog.len() - doctype.len();
+            let work_done_at_zero = prolog.len() + body_len_at_zero + 2 * 5 * payload.len() + 2 * rel.len();
+            let margin_at_zero = isize::try_from(work_done_at_zero).unwrap() - isize::try_from(work_limit_at_zero).unwrap();
+            assert!(margin_at_zero >= 7, "{label}: margin_at_zero={margin_at_zero}");
+
+            // Check exact boundary (delta = 0: within budget) and delta = +1..=+7 (over budget,
+            // spanning both the +3 net slack at base and the full +6 raw text.len() budget drift).
+            for delta in [-1isize, 0, 1, 2, 3, 4, 5, 6, 7] {
+                let pad_body = usize::try_from(margin_at_zero - delta).unwrap();
+                let xml = make_xml(pad_body);
+                let plain = expand_content_entities(&xml);
+                let bom2 = expand_content_entities(&format!("\u{feff}{xml}"));
+                assert_eq!(plain.is_some(), delta <= 0, "{label} delta={delta} plain");
+                assert_eq!(bom2, plain, "{label} delta={delta} leading U+FEFF must match plain");
+            }
+        }
     }
 
     #[test]
