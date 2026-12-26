@@ -5791,8 +5791,6 @@ fn pdf_link_to_duplicate_bookmark_skips_undrawn_cell() {
 /// The paragraph with the first of two bookmarks begins on a page that is left out, and ends on the exported one.
 #[test]
 fn pdf_link_goes_to_the_duplicate_bookmark_whose_own_line_is_exported() {
-    use hayro_syntax::object::{Array, Dict, MaybeRef, Object, String as PdfString};
-
     let mut split = Paragraph::with_text(&"This paragraph goes on. ".repeat(150), CharProps::default());
     let mut target = Paragraph::with_text("The target", CharProps::default());
     for (p, own) in [(&mut split, "begins_before"), (&mut target, "own_line")] {
@@ -5800,24 +5798,66 @@ fn pdf_link_goes_to_the_duplicate_bookmark_whose_own_line_is_exported() {
             p.insert_object(0, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
         }
     }
+    let mut d = Document::new();
+    d.body = vec![para_block(split), para_block(target)];
+    let [dup, before, own] = second_page_link_heights(d, ["#dup", "#begins_before", "#own_line"]);
+    assert_eq!(dup, own, "the second one is on the exported page");
+    assert!(before > own, "a name that is there once goes to the rest of its paragraph");
+}
+
+/// Unlike a continued paragraph, a repeated table header shows the bookmark's own line again.
+#[test]
+fn pdf_link_to_duplicate_bookmark_in_repeated_table_header() {
+    let mut header = Paragraph::with_text("First\nSecond", CharProps::default());
+    let mut body = Paragraph::with_text("Body", CharProps::default());
+    for (p, at, own) in [(&mut header, "First\n".len(), "header"), (&mut body, 0, "body")] {
+        for name in ["dup", own] {
+            p.insert_object(at, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+        }
+    }
+    header.insert_object(0, InlineObject::BookmarkStart { name: "top".into() }, &CharProps::default()).unwrap();
+    // One body row per column. In two columns the header repeats at a different height
+    // on the first page too, because the paragraph above it is only in the first column.
+    let [header, body] = [header, body].map(para_block);
+    for columns in [1, 2] {
+        let mut table = Table::new(columns + 2, 1, 400.0 / columns as f32);
+        table.rows[0].props.header = true;
+        table.rows[0].cells[0].blocks = vec![header.clone()];
+        table.rows[columns + 1].cells[0].blocks = vec![body.clone()];
+        for row in &mut table.rows[1..] {
+            row.props.height = Some(360.0);
+            row.props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+        }
+        let mut d = Document::new();
+        d.last_section.columns.count = columns as u32;
+        d.body = vec![para_block(Paragraph::with_text("Before", CharProps::default())), Arc::new(Block::Table(table))];
+        let [dup, folded, top, header, body] = second_page_link_heights(d, ["#dup", "#DUP", "#top", "#header", "#body"]);
+        assert_eq!(dup, header, "the repeated header comes before the body row");
+        assert_eq!(folded, header);
+        assert!(top > header && header > body, "the bookmark is on the header's second line");
+    }
+}
+
+fn second_page_link_heights<const N: usize>(mut d: Document, targets: [&str; N]) -> [f64; N] {
+    use hayro_syntax::object::{Array, Dict, MaybeRef, Object, String as PdfString};
+
     let mut links = Paragraph::new();
-    for name in ["#dup", "#begins_before", "#own_line"] {
+    for name in targets {
         links.insert_text(links.len(), name, &CharProps { link: Some(name.into()), ..Default::default() }).unwrap();
     }
-    let mut d = Document::new();
-    d.body = [split, target, links].into_iter().map(para_block).collect();
+    d.body.push(para_block(links));
     let all = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
-    assert_eq!(all.pages().len(), 2, "the first paragraph is on both pages");
+    assert_eq!(all.pages().len(), 2);
     let second = export(&d, &PdfOptions { pages: Some(vec![1]), compress: false, ..Default::default() }).unwrap();
     let pdf = hayro_syntax::Pdf::new(second).unwrap();
+    assert_eq!(pdf.pages().len(), 1);
     let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("the links are on the exported page");
-    let height = |target: &str| {
+    targets.map(|target| {
         let link = annotations.iter::<Dict>().find(|a| a.get::<PdfString>(b"Contents").is_some_and(|c| c.as_ref() == target.as_bytes()));
         let dest = link.and_then(|a| a.get::<Array>(b"Dest")).unwrap_or_else(|| panic!("{target} has a destination"));
         // [page /XYZ x y zoom]
+        assert_eq!(dest.raw_iter().next().unwrap().as_obj_ref().map(Into::into), pdf.pages()[0].raw().obj_id());
         let Some(MaybeRef::NotRef(Object::Number(y))) = dest.raw_iter().nth(3) else { panic!("{target} has a height") };
         y.as_f64()
-    };
-    assert_eq!(height("#dup"), height("#own_line"), "the second one is on the exported page");
-    assert!(height("#begins_before") > height("#own_line"), "a name that is there once goes to the rest of its paragraph");
+    })
 }
