@@ -2872,6 +2872,44 @@ fn web_downloads_that_drop_content_leave_the_document_unsaved() {
     }
 }
 
+/// #12145: a plain Save or Save As in the browser to a format that doesn't keep everything
+/// (.pdf, .txt…) is a lossy export, so it keeps the document's revision, modified time, last
+/// editor and zoom both before and after settling, and the next real .docx save increments from
+/// the original revision rather than counting the export as a save.
+#[test]
+fn web_lossy_save_without_copy_preserves_save_stamps() {
+    let (mut a, saves) = web_picker_app();
+    a.session.doc.core.modified = "2024-01-02T03:04:05Z".into();
+    a.session.doc.core.revision = 7;
+    a.session.doc.core.last_modified_by = "Previous editor".into();
+    a.run("view.zoom", json!({"value": 125})).unwrap();
+    let before = a.session.doc.core.clone();
+    let zoom = a.session.doc.settings.zoom;
+
+    for (cmd, name) in [("file.saveAs", "export.pdf"), ("file.save", "export.txt")] {
+        a.execute(cmd, json!({"path": name})).unwrap();
+        assert!(a.session.dirty, "{name} leaves the document unsaved");
+        assert_eq!(a.session.doc.core, before, "{name} changed save metadata immediately");
+        assert_eq!(a.session.doc.settings.zoom, zoom, "{name} changed zoom immediately");
+        saves.finish(saves.last(), Ended::Saved);
+        a.settle_saves();
+        assert_eq!(a.session.doc.core, before, "{name} changed save metadata after settling");
+        assert_eq!(a.session.doc.settings.zoom, zoom, "{name} changed zoom after settling");
+    }
+
+    // A failing lossy export after a later real save must not roll back the real save's stamps.
+    a.execute("file.saveAs", json!({"path": "later-fails.pdf"})).unwrap();
+    let lossy = saves.last();
+    a.execute("file.save", json!({"path": "novel.docx"})).unwrap();
+    assert_eq!(a.session.doc.core.revision, before.revision + 1);
+    assert_ne!(a.session.doc.core.modified, before.modified);
+    let real_stamps = a.session.doc.core.clone();
+    saves.finish(saves.last(), Ended::Saved);
+    saves.finish(lossy, Ended::Failed("blocked".into()));
+    a.settle_saves();
+    assert_eq!(a.session.doc.core, real_stamps, "settling a failed lossy save kept the real save's stamps");
+}
+
 /// Web inside a page that keeps the files: the app with `host_save` recording each file it
 /// is handed (name, Save As, size).
 fn host_app(fail: bool) -> (WordApp, HostSaves) {
