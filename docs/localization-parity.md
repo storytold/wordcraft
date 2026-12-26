@@ -1,5 +1,7 @@
 # Localization parity with Microsoft Word
 
+> **Empty Recent list** · 2026-12-16 · File › Home and File › Open share the WordCraft catalog entry for “Documents you open will show up here.” Both pages expose the translated message to assistive technology (#10815).
+
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-09 · **Change:** trivial (craft-i18n.rev at 02f5956: Hindi shared catalog, 889 rows such as File, Home, Bold and Undo, craft-i18n#678; 233 more Hindi WordCraft rows, craft-i18n#668); previously trivial (RFC-0011 cutover confirmation (#7861): documented release `CRAFT_I18N_DIR`/`CRAFT_I18N_REQUIRED=1` enforcement and recorded the measured binary and web sizes for English and the carry-over packs); previously minor (Hindi interface: `hi` in the language list, `hi-IN` system locales, Devanagari interface face, catalog in storytold/craft-i18n); previously minor (Bosnian interface: `bs` in the language list, `bs-BA` system locales, catalog in storytold/craft-i18n); previously trivial (Arabic: the Home tab's Styles gallery reads from the right, its arrows at the left (#5566); readiness unchanged); previously trivial (table sort and formulas read the Panamanian balboa's `B/.` around a number (`B/. 1,250.50`, `1,250.50 B/.`), as Word does, matched only at the ends of the text so `1/.5` stays a fraction); previously trivial (Arabic: the dialogs of the mirrored Arabic interface read right to left: label-and-field rows, tables (list columns, the Models table), tile galleries and the Add/Remove arrows follow the reading direction, through one `rtl::Table` helper that draws exactly as before in English; no ranked gap closed, readiness estimates unchanged); previously minor (Options › Language redesign: Your languages, Add a language…, Set as default; the Dictionaries folder moved from Proofing); previously trivial (Language packs: the missing-pack bar works on a fresh install and counts the caret's language); previously trivial (Language lists: every installed and available Language pack's language can be chosen in Set Proofing Language, installed ones in Review › Language and the status bar; craft-i18n.rev at 9d6d54d: region names and the Language (Region) template in 35 locales, craft-i18n#145); previously trivial (craft-i18n.rev at cde4900: rows for Options › Language, the missing-pack bar and 28 Language pack language names in 35 locales, craft-i18n#136); previously trivial (craft-proof pin: French elision suggestions first, ca-ES-valencia reads the ca-valencia pack); previously minor (Arabic `ar` interface: craft-i18n catalog, mirrored shell, font fallback, #1195; 28 languages); previously trivial (Language packs: language-packs-2 is published and pinned: 75 packs, adding Danish, German (Germany, Austria, Switzerland), Esperanto, Estonian, Persian, Croatian, Hungarian, Norwegian (Bokmål, Nynorsk), Dutch and Swedish (Sweden, Finland)); previously trivial (Language packs: language-packs-1 is published and pinned, 61 packs; the language requests it covers); previously minor (Language packs: languages beyond English install their spelling dictionary and hyphenation as a pack from File › Options › Language or the missing-pack bar; the default build embeds English Language data only) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
 
 Interface languages, script support and proofing per language. How translation works (adding a
@@ -255,18 +257,19 @@ choice still wins; its Automatic entry follows the region again.
 Where the region comes from:
 - **File › Options › Advanced › Region** (saved; agents: `file.options {"region": "pl-PL"}`, `auto`
   returns to the system's);
-- else `WORDCRAFT_REGION` or `LC_ALL`;
-- else, on Unix, each convention from its own locale: numbers from `LC_NUMERIC` (else `LANG`),
-  paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
-- else the platform's preferred locale: the macOS preferred locale (`en-PL`), the browser's
-  language on the web, and on Windows the home location (Settings › Time & language › Region)
-  with the display language. Word follows Windows' regional format instead, so an en-US format
-  set by someone living in Germany gives A4 and a decimal comma here; reading the regional format
-  needs Win32 calls that are `unsafe` in Rust, which WordCraft forbids.
+- else `WORDCRAFT_REGION`;
+- else, on Linux and the BSDs (and for the command line and headless agent sessions on every
+  platform), `LC_ALL`, then each convention from its own locale: numbers from `LC_NUMERIC` (else
+  `LANG`), paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
+- else the platform's own region: in the window, on Windows the regional format (Settings › Time &
+  language › Region), on macOS the current locale (its Region setting), on the web the browser's
+  language; the command line and headless agent sessions take the platform's preferred locale.
 
-Runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is set, so
-agents and screenshots give the same result on every machine. The decimal separator belongs to
-the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
+Window runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is
+set, so screenshots give the same result on every machine. When the platform's region is used, the
+decimal mark of the Windows or macOS regional format (customised or not) is the one lengths are written
+with, in the window and in headless sessions alike (#11597, #11602). Otherwise the decimal separator
+belongs to the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
 where CLDR says otherwise (`de-CH`), and English, whose `en-XX` locales follow the territory, uses a
 comma in decimal-comma territories (`en-DE`, `en-PL`). Other decimal-point languages keep the point
 in any territory (`ja-PL` is `2.54 cm`), as CLDR's fallback to the language gives.
@@ -289,6 +292,7 @@ WordCraft keeps 2,54 cm).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-16 | trivial | Added a Swedish regression for the empty Recent message on Home and Open. No catalog changes (#10815). |
 | 2026-12-09 | trivial | `craft-i18n.rev` at 02f5956: Hindi gets the shared catalog (`locales/hi/common.tsv`, 889 rows: File, Home, Bold, Undo and the other menu words shared across the apps, craft-i18n#678) and 233 more WordCraft rows (craft-i18n#668); 71 WordCraft rows moved to the shared catalog, leaving 2,962 |
 | 2026-12-05 | trivial | RFC-0011 cutover confirmation (#7861): confirmed releases (`release.yml`, `nightly-unsigned.yml`, `checkout-craft-i18n`, Flatpak manifest) set `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`, and recorded the native release and `.wasm` size impact (raw, gzip-9, zstd) of English and the carry-over packs at `craft-i18n.rev` `217f413` |
 | 2026-12-01 | minor | Hindi interface (`hi`, Devanagari): listed in `LANGUAGES`, `hi-IN` system locales, saved preference and bundled-font tests; catalog in storytold/craft-i18n (`locales/hi/wordcraft.tsv`), `craft-i18n.rev` at 217f413; no Hindi proofing |

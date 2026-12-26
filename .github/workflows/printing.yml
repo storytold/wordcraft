@@ -9,6 +9,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   push:
@@ -18,6 +19,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   workflow_dispatch:
@@ -25,9 +27,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR branch cancels its older run. On main the running one finishes, because only
+# a finished gate leg saves the dependency cache; of the runs waiting behind it, the newest is kept.
 concurrency:
   group: printing-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The print host and UI tests on Windows and macOS, through the suite's shared gate: it checks out
@@ -39,14 +43,18 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["windows-latest","macos-latest"]'
-      timeout-minutes: 90
+      # A Windows gate leg without a cache can take over 90 minutes, and a leg that times out saves none.
+      timeout-minutes: 120
       # The catalogs include CJK interface languages, so the UI tests need the suite's fonts, as in
       # the gate (same commit as ci.yml and release.yml).
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: c1db6d1a8ed772191241c3d185e2104be84d8691
       # No nextest: the tests run with cargo test, as before.
       tools: ""
       # Its own cache, apart from ci.yml's gate, which builds the whole workspace.
       cache-version: v1-printing
+      # The lint legs keep no cache: their entries (2.3 GB) do not fit the repository's 10 GB cache
+      # budget beside the gate legs'. A cold lint leg is still shorter than its gate leg.
+      lint-cache: false
       # Test binaries without debug info: they link faster and shrink to about a third, and panics
       # keep their file:line.
       dev-strip: true
@@ -58,4 +66,8 @@ jobs:
         if [ "$RUNNER_OS" = macOS ]; then
           cargo check -p wordcraft-web --target wasm32-unknown-unknown --locked
         fi
-      command: cargo test -p wordcraft -p wordcraft-ui-egui --locked
+      command: |
+        cargo test -p wordcraft -p wordcraft-ui-egui --locked
+        if [ "$RUNNER_OS" = Windows ]; then
+          cargo test -p wordcraft-engine --lib --locked -- file_access::tests
+        fi

@@ -78,6 +78,7 @@ fn round18_entry_lookup_truth_table() {
             check_rels(&pkg, &xml, &mut acc);
             assert!(!acc.finish().findings.iter().any(|f| f.rule == "REL-DANGLING"));
             pkg.entries.retain(|e| !e.name.eq_ignore_ascii_case("word/Header.XML"));
+            pkg.rebuild_entry_index();
             let mut acc = Acc::with_limits(Limits::default());
             let xml = check_xml(&pkg, &mut acc);
             check_rels(&pkg, &xml, &mut acc);
@@ -121,6 +122,7 @@ fn round18_content_availability_sites() {
                 }
                 "absent" | "unknown" => {
                     pkg.entries.retain(|e| e.name != "[Content_Types].xml");
+                    pkg.rebuild_entry_index();
                     pkg.content_types_present = false;
                     pkg.entries_truncated = state == "unknown";
                     pkg.content_types.incomplete = state == "unknown";
@@ -207,6 +209,7 @@ fn round18_typed_finding_display_polarity() {
         let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
         if state != "found" {
             pkg.entries.retain(|e| e.name != "word/Mixed.XML");
+            pkg.rebuild_entry_index();
         }
         pkg.entries_truncated = state == "unknown";
         let mut acc = Acc::with_limits(Limits::default());
@@ -337,6 +340,54 @@ fn failed_decompression_counts_partial_bytes_against_total_budget() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("total limit")), "expected total budget enforcement after partial read: {report:?}");
 }
 
+#[test]
+fn conflicted_singleton_declaration_establishes_no_source() {
+    // A part whose selecting declaration carries two disagreeing values
+    // establishes no source, in either declaration order: singleton
+    // discovery must not let the last-wins map pick one.
+    for overrides in [
+        vec![("/word/a.xml", "application/xml"), ("/word/a.xml", CT_STYLES), ("/word/b.xml", CT_STYLES), ("/word/b.xml", "application/xml")],
+        vec![("/word/a.xml", CT_STYLES), ("/word/a.xml", "application/xml"), ("/word/b.xml", "application/xml"), ("/word/b.xml", CT_STYLES)],
+    ] {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", common::content_types_xml(&[], &overrides));
+        d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
+        d.set("word/b.xml", format!(r#"<w:styles {NS}/>"#));
+        let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)), "{overrides:?}");
+    }
+}
+
+#[test]
+fn established_singleton_alone_resolves_one() {
+    // One established candidate and no other candidate of any kind: the
+    // singleton is established.
+    let mut d = Doc::minimal();
+    d.set("[Content_Types].xml", common::content_types_xml(&[], &[("/word/a.xml", CT_STYLES)]));
+    d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::One(e) if e.name == "word/a.xml"));
+}
+
+#[test]
+fn established_singleton_is_not_unique_against_a_conflicted_competitor() {
+    // One established candidate plus a distinct possible candidate: the
+    // established part is not established as the singleton. The conflicted
+    // declaration may still select the type, and a package relationship
+    // may select that part (the DOCX reader follows the relationship), so
+    // type-based discovery withholds rather than checking the established
+    // part as if it were the document's source.
+    let mut d = Doc::minimal();
+    d.set(
+        "[Content_Types].xml",
+        common::content_types_xml(&[], &[("/word/a.xml", CT_STYLES), ("/word/b.xml", "application/xml"), ("/word/b.xml", CT_STYLES)]),
+    );
+    d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
+    d.set("word/b.xml", format!(r#"<w:styles {NS}/>"#));
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)));
+}
+
 /// PR #10695 review: an embedded altChunk package is excluded from XML classification only when
 /// package-level discovery is complete. A truncated archive keeps it XML-classified (a zip in an
 /// XML-typed part is reported as malformed), while the complete archive keeps the exemption.
@@ -355,4 +406,82 @@ fn altchunk_exemption_requires_complete_package_discovery() {
     assert!(!malformed(&complete), "{complete:?}");
     let truncated = validate_bytes_limited(&d.build(), Limits { entries: cap, ..Limits::default() });
     assert!(malformed(&truncated), "{truncated:?}");
+}
+
+/// Issue #10722: an aFChunk target whose bytes were skipped (over the per-part limit) cannot be shown
+/// to be a second main document, so it is not reported as one; the run is Incomplete and names the part.
+/// A main-typed part reached by another relationship is still reported when its bytes are skipped.
+#[test]
+fn skipped_altchunk_target_is_not_a_second_main_document() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let embedded = Doc::minimal().build();
+    let build = |rel_type: &str| {
+        let mut d = Doc::minimal();
+        d.set("word/document.xml", common::document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+        d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/{rel_type}" Target="afchunk.docx"/>"#));
+        d.add_with_override("word/afchunk.docx", common::CT_MAIN, embedded.clone());
+        d.build()
+    };
+    let limits = Limits { part_bytes: embedded.len() as u64 - 1, ..Limits::default() };
+    let dup = |r: &Report| r.findings.iter().any(|f| f.rule == "CT-DUP-MAIN");
+
+    // Control: loaded with the default limits, the embedded package keeps its exemption.
+    let loaded = validate_bytes(&build("aFChunk"));
+    assert!(!dup(&loaded), "{loaded:?}");
+
+    let skipped = validate_bytes_limited(&build("aFChunk"), limits);
+    assert!(!dup(&skipped), "{skipped:?}");
+    assert_eq!(skipped.verdict, Verdict::Incomplete, "{skipped:?}");
+    assert!(skipped.coverage_notes.iter().any(|n| n.contains("word/afchunk.docx")), "{skipped:?}");
+
+    // Control: the same skipped part reached by a relationship that is not aFChunk is still a second main.
+    let other = validate_bytes_limited(&build("subDocument"), limits);
+    assert!(dup(&other), "{other:?}");
+}
+
+/// Issue #10764: package indexes preserve first-entry lookup, uniqueness, live `.rels`
+/// incompleteness across case twins, and leading-slash reachability.
+#[test]
+fn package_indexes_preserve_case_twin_and_leading_slash_semantics() {
+    let mut d = Doc::minimal();
+    let chart_body = r#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#;
+    let empty_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+    let bad_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Broken"#;
+    d.set_doc_rels(
+        r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="/%2Fword/charts/chart1.xml"/>"#,
+    );
+    d.add_with_override("word/charts/chart1.xml", common::CT_CHART, chart_body);
+    d.add_with_override("word/charts/CHART1.xml", common::CT_CHART, chart_body);
+    d.set("word/charts/_rels/chart1.xml.rels", empty_rels);
+    d.set("WORD/charts/_rels/chart1.xml.rels", empty_rels);
+    d.add_with_override("word/charts/chart2.xml", common::CT_CHART, chart_body);
+    let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+
+    // Entry index preserves first-wins spelling while marking the case-twin pair non-unique.
+    assert!(matches!(canonical_entry(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(name) if name == "word/charts/chart1.xml"));
+    assert!(matches!(entry_by_name(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(entry) if entry.name == "word/charts/chart1.xml"));
+    assert!(!package::has_unique_entry(&pkg, "word/charts/chart1.xml"));
+    assert!(!has_unique_rels_owner(&pkg, "word/charts/chart1.xml"));
+    assert!(package::has_unique_entry(&pkg, "/WORD/charts/chart2.xml"));
+    assert!(has_unique_rels_owner(&pkg, "word/charts/chart2.xml"));
+
+    // Rels index returns the first declaration and reads `incomplete` live on every case twin.
+    assert_eq!(package::rels_part(&pkg, "WORD/charts/_rels/chart1.xml.rels").map(|rp| rp.name.as_str()), Some("word/charts/_rels/chart1.xml.rels"));
+    assert!(!package::relationships_incomplete(&pkg, "word/charts/chart1.xml"));
+    pkg.rels.iter_mut().find(|rp| rp.name == "WORD/charts/_rels/chart1.xml.rels").unwrap().incomplete = true;
+    assert!(package::relationships_incomplete(&pkg, "word/charts/chart1.xml"));
+
+    // Malformed second case twin is also observed at load time.
+    d.set("WORD/charts/_rels/chart1.xml.rels", bad_rels);
+    let pkg_bad = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert_eq!(
+        package::rels_part(&pkg_bad, "word/charts/_rels/chart1.xml.rels").map(|rp| rp.name.as_str()),
+        Some("word/charts/_rels/chart1.xml.rels")
+    );
+    assert!(package::relationships_incomplete(&pkg_bad, "word/charts/chart1.xml"));
+
+    // Reachability handles leading-slash spellings without linear scans and rejects orphans.
+    assert!(part_reached(&pkg, "word/charts/chart1.xml"));
+    assert!(part_reached(&pkg, "/WORD/charts/chart1.xml"));
+    assert!(!part_reached(&pkg, "word/charts/chart2.xml"));
 }
