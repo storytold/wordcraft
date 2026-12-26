@@ -196,10 +196,19 @@ def recognize(sources):
 
 def top_fn_spans(source, target=None):
     """Return top-level function body byte spans and macro-expanded fn names from syn."""
-    data = recognizer_request(['fn_spans', source])
+    request = ['fn_spans', source] if target is None else ['fn_spans', source, target]
+    return read_fn_spans(request)
+
+
+def read_fn_spans(request):
+    data = recognizer_request(request)
+    flag = data.get('incomplete')
+    if not isinstance(flag, bool):
+        raise ValueError('recognizer fn_spans response lacks a completeness flag')
     return (
         tuple((name, open_byte, close_byte) for name, open_byte, close_byte in data['fns']),
         tuple(data['macro_fns']),
+        flag,
     )
 
 
