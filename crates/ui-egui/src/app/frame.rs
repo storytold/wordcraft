@@ -39,12 +39,21 @@ impl WordApp {
         self.status = Some(Status { text, until: monotonic_ms() + ms, tone });
     }
 
-    /// Temporary command feedback takes precedence over a recovery warning.
+    /// The primary message reported by ui.inspect, independent of the comment editor.
     pub(crate) fn status_message(&self) -> Option<StatusMessage> {
+        self.status_bar_messages().0
+    }
+
+    /// Temporary feedback takes the whole message area. Otherwise the recovery
+    /// warning and a paused comment draft each keep their own status item.
+    pub(crate) fn status_bar_messages(&self) -> (Option<StatusMessage>, Option<StatusMessage>) {
         if let Some(s) = self.status.as_ref().filter(|s| monotonic_ms() < s.until) {
-            return Some(StatusMessage::new(s.text.clone()).tone(s.tone));
+            return (Some(StatusMessage::new(s.text.clone()).tone(s.tone)), None);
         }
-        self.session.recovery_error().map(|warning| StatusMessage::new(tl!(warning).to_string()).tone(Tone::Bad))
+        let recovery = self.session.recovery_error().map(|warning| StatusMessage::new(tl!(warning).to_string()).tone(Tone::Bad));
+        let draft = panes::resolved_comment_draft(self)
+            .map(|_| StatusMessage::new(tl!("Comment edits paused. Reopen the comment with the draft.").to_owned()));
+        (recovery, draft)
     }
 
     /// Document title for the title bar (and the suggested file name). An untitled document is

@@ -540,11 +540,10 @@ impl WordApp {
         Some(h.finish())
     }
 
-    /// Version stamp for `AppShell`'s `status` slot (`None` while a transient status message,
-    /// kept comment-draft notice, or key tips are active, so those frames run live).
+    /// Keep the status slot live for temporary feedback, either lasting notice or key tips.
     pub(crate) fn status_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
-        if status_bar::status_bar_message(self).is_some() || self.keytips_active {
+        if self.keytips_active || !matches!(self.status_bar_messages(), (None, None)) {
             return None;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
