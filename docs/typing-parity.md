@@ -374,9 +374,11 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   into the first cell. ⌘Z right after brings the characters back. More than 63 columns stay
   text ¹ (`plus_and_hyphen_line_becomes_a_table`).
 - Set left- and first-indent with tabs and backspaces (`tools.autocorrect {"tabIndent": true}`,
-  off by default): Tab before the first line of a paragraph with text indents its first line by
-  one default tab stop, and Tab before any other line, after a line break or where the text
-  wraps, indents the whole paragraph. A second Tab before an indented or hanging first line
+  off by default): Tab before an unindented first line of a paragraph with text aligns it with
+  the nearest forward indent or tab stop in the preceding paragraph (#5330). This WordCraft
+  behavior uses the same writing direction, excludes list items, bar tabs and section boundaries,
+  and falls back to one default tab stop. Tab before any other line, after a line break or where
+  the text wraps, indents the whole paragraph. A second Tab before an indented or hanging first line
   indents the whole paragraph. Backspace at the start takes the first-line indent back, then the
   paragraph's own left indent one tab stop at a time. An empty paragraph and Tab inside a line
   still take a tab character. While formatting is limited to the document's styles, Tab and
