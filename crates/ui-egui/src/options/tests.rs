@@ -278,6 +278,31 @@ fn autosave_option_retick_keeps_the_switch_approval_of_an_opened_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #6238: turning AutoSave off through the Options row survives `prefs()`/`apply_prefs` into a
+/// fresh app, as a restart would; settings written before the choice was saved keep it on.
+#[test]
+fn autosave_preference_survives_a_restart() {
+    let mut a = app();
+    assert!(a.autosave, "AutoSave is on by default");
+    with_model(&mut a, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    assert!(!a.autosave, "the Options row turns AutoSave off in-memory");
+    assert!(!a.session.autosave, "the Options row turns the session's AutoSave off");
+    let saved = a.prefs();
+    assert!(!saved.autosave, "the saved prefs carry the choice");
+    let mut restarted = app();
+    restarted.apply_prefs(saved);
+    assert!(!restarted.autosave, "AutoSave is still off after applying the saved prefs");
+    assert!(!restarted.session.autosave, "the session's AutoSave is still off after applying the saved prefs");
+    let old: Prefs = serde_json::from_str("{}").unwrap();
+    assert!(old.autosave, "settings without the choice keep AutoSave on");
+    let mut b = app();
+    // Prove the direction, not just that the default stays on.
+    with_model(&mut b, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    assert!(!b.autosave, "the fresh app starts with AutoSave turned off for this case");
+    b.apply_prefs(old);
+    assert!(b.autosave && b.session.autosave, "old settings start with AutoSave on");
+}
+
 /// One table over the Choice rows and the document's privacy options.
 #[test]
 fn save_privacy_checkboxes_set_the_privacy_options() {
