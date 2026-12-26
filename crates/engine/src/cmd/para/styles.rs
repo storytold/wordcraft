@@ -432,6 +432,56 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
     })
 }
 
+/// Resolve the new parent before editing. The formatting chain stops after 32 styles,
+/// but a longer chain in an imported file must not hide a cycle.
+fn change_parent(s: &mut Session, id: &str, value: &Value) -> Result<bool, CmdError> {
+    let sheet = &s.doc.styles;
+    let style = sheet.get(id).ok_or_else(|| CmdError::Params("no such style".into()))?;
+    if !matches!(style.kind, StyleKind::Paragraph | StyleKind::Character) {
+        return Err(CmdError::Params("basedOn requires a paragraph or character style".into()));
+    }
+    let parent = match value {
+        Value::Null => None,
+        Value::String(name) => {
+            let base = sheet.find(name).ok_or_else(|| CmdError::Params(format!("no style `{name}`")))?;
+            if base.kind != style.kind {
+                return Err(CmdError::Params("basedOn must name a style of the same kind".into()));
+            }
+            let mut parents = std::collections::HashMap::new();
+            for st in &sheet.styles {
+                parents.entry(st.id.as_str()).or_insert(st.based_on.as_deref());
+            }
+            let mut current = Some(base.id.as_str());
+            let mut seen = std::collections::HashSet::from([id]);
+            while let Some(key) = current {
+                if !seen.insert(key) {
+                    return Err(CmdError::Params("basedOn would create a style cycle".into()));
+                }
+                current = parents.get(key).copied().flatten();
+            }
+            Some(base.id.clone())
+        }
+        _ => return Err(CmdError::Params("basedOn must be a style name, id or null".into())),
+    };
+    if style.based_on == parent {
+        return Ok(false);
+    }
+    // A change of parent has no tracked form (`w:basedOn`), so a reviewer couldn't reject it.
+    if s.doc.settings.protection.as_deref() == Some("trackedChanges") {
+        return Err(CmdError::Disabled("styles.modify: stop protection before changing a style's parent".into()));
+    }
+    let st = Arc::make_mut(&mut s.doc.styles).get_mut(id).ok_or_else(|| CmdError::Params("no such style".into()))?;
+    st.based_on = parent;
+    // The inherited list goes with the parent; the style keeps its own level for the next one.
+    if st.based_on.is_none()
+        && st.numbering_from_base
+        && let Some(n) = st.para.numbering.take()
+    {
+        st.unlisted_level = Some(n.level);
+    }
+    Ok(true)
+}
+
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
@@ -449,6 +499,11 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
             crate::cmd::table_style::check_normal_table_name(s, n, Some(&id))?;
         }
     }
+    // Resolve spacing and complex-script overrides against the new parent in this same edit.
+    let mut numbering_changed = match v.get("basedOn") {
+        Some(value) => change_parent(s, &id, value)?,
+        None => false,
+    };
     // The space before/after given in points wins over the style's spacing in lines, its own or
     // inherited, unless the lines are given too: as for a paragraph, `w:beforeLines="0"`.
     let cancel = para.as_ref().map(|pp| {
@@ -474,7 +529,6 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
         }
         st.chr.overlay(&c);
     }
-    let mut numbering_changed = false;
     if let Some(pp) = para {
         if pp.numbering.is_some() {
             st.numbering_from_base = false;

@@ -5544,6 +5544,215 @@ fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     assert!(st.para_change.is_none() && st.chr_change.is_none());
 }
 
+#[test]
+fn modify_style_parent_updates_inheritance_and_can_clear_it() {
+    let mut s = s();
+    run(&mut s, "styles.create", json!({"name":"Inset", "fromSelection":false}));
+    run(&mut s, "styles.modify", json!({"style":"Heading1", "para":{"indentLeft":32.0, "spaceBeforeLines":1.0}}));
+    run(&mut s, "styles.modify", json!({"style":"Inset", "basedOn":"Heading 1", "para":{"spaceBefore":6.0}}));
+    let props = s.doc.styles.para_style_props("Inset").0;
+    assert_eq!(props.indent_left, Some(32.0));
+    assert_eq!(props.space_before_lines, Some(0.0));
+    run(&mut s, "styles.modify", json!({"style":"Inset", "basedOn":null}));
+    assert_ne!(s.doc.styles.para_style_props("Inset").0.indent_left, Some(32.0));
+    assert!(s.undo());
+    assert_eq!(s.doc.styles.get("Inset").unwrap().based_on.as_deref(), Some("Heading1"));
+
+    let emphasis = wordcraft_doc::CharProps { style: Some("Emphasis".into()), ..Default::default() };
+    run(&mut s, "styles.modify", json!({"style":"Emphasis", "basedOn":"Strong"}));
+    assert!(s.doc.styles.resolve_char(None, &emphasis).bold);
+    run(&mut s, "styles.modify", json!({"style":"Emphasis", "basedOn":null}));
+    assert!(!s.doc.styles.resolve_char(None, &emphasis).bold);
+}
+
+#[test]
+fn modify_style_parent_refuses_cycles_and_invalid_parents_before_other_edits() {
+    let mut s = s();
+    // A descendant beyond the formatting lookup depth still closes a cycle.
+    let mut child = String::from("Heading1");
+    for i in 0..40 {
+        let id = format!("Child{i}");
+        Arc::make_mut(&mut s.doc.styles).upsert(wordcraft_doc::styles::Style { id: id.clone(), based_on: Some(child), ..Default::default() });
+        child = id;
+    }
+    let before = s.doc.styles.clone();
+    for parent in [json!("Heading 1"), json!("Child0"), json!(child), json!("Strong"), json!("Missing"), json!(42)] {
+        assert!(s.run("styles.modify", &json!({"style":"Heading1", "basedOn":parent, "name":"Changed"})).is_err(), "{parent}");
+        assert_eq!(s.doc.styles.get("Heading1"), before.get("Heading1"));
+    }
+}
+
+#[test]
+fn modify_style_parent_keeps_the_list_level_across_parents_without_a_list() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let mut s = s();
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(Style { id: "A".into(), para: listed(1, 0), ..Default::default() });
+        sheet.upsert(Style { id: "B".into(), ..Default::default() });
+        sheet.upsert(Style { id: "C".into(), para: listed(2, 0), ..Default::default() });
+        sheet.upsert(Style { id: "Derived".into(), based_on: Some("A".into()), para: listed(1, 1), numbering_from_base: true, ..Default::default() });
+    }
+    for parent in [json!("B"), json!(null)] {
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, None);
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"C"}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 2, level: 1 }));
+    }
+}
+
+#[test]
+fn rejecting_a_tracked_parent_change_keeps_the_inherited_list_consistent_with_the_parent() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let mut s = s();
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(Style { id: "A".into(), para: listed(1, 0), ..Default::default() });
+        sheet.upsert(Style { id: "B".into(), ..Default::default() });
+        sheet.upsert(Style { id: "Derived".into(), based_on: Some("A".into()), para: listed(1, 1), numbering_from_base: true, ..Default::default() });
+    }
+    for parent in [json!(null), json!("B")] {
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent, "para":{"spaceAfter":6.0}}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, None);
+        run(&mut s, "review.rejectAll", json!({}));
+        let d = s.doc.styles.get("Derived").unwrap();
+        // The parent stays changed, so the style gets no list from it; its own level is kept.
+        assert_eq!(d.para.numbering, None);
+        assert_eq!(d.unlisted_level, Some(1));
+        assert_eq!(d.para.space_after, None, "the formatting edit is still rejected");
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"A"}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 1, level: 1 }));
+    }
+}
+
+#[test]
+fn rejecting_a_tracked_parent_change_with_an_explicit_list_takes_the_list_from_the_parent_again() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    // The explicit list comes with the parent change, or in a second tracked edit after it.
+    for (parent, second_edit) in [(json!(null), false), (json!("B"), false), (json!(null), true)] {
+        let mut s = s();
+        {
+            let sheet = Arc::make_mut(&mut s.doc.styles);
+            sheet.upsert(Style { id: "A".into(), para: listed(1, 0), ..Default::default() });
+            sheet.upsert(Style { id: "B".into(), ..Default::default() });
+            sheet.upsert(Style {
+                id: "Derived".into(),
+                based_on: Some("A".into()),
+                para: listed(1, 1),
+                numbering_from_base: true,
+                ..Default::default()
+            });
+        }
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        let own_list = json!({"numbering": {"num": 2, "level": 0}});
+        if second_edit {
+            run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent, "para":{"spaceAfter":6.0}}));
+            run(&mut s, "styles.modify", json!({"style":"Derived", "para":own_list}));
+        } else {
+            run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent, "para":own_list}));
+        }
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        let d = s.doc.styles.get("Derived").unwrap();
+        assert_eq!(d.para.numbering, Some(NumRef { num: 2, level: 0 }));
+        assert!(!d.numbering_from_base);
+        run(&mut s, "review.rejectAll", json!({}));
+        let d = s.doc.styles.get("Derived").unwrap();
+        assert!(d.numbering_from_base, "the list is the parent's again");
+        assert_eq!(d.para.numbering, None);
+        assert_eq!(d.unlisted_level, Some(1));
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"A"}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 1, level: 1 }));
+    }
+}
+
+#[test]
+fn rejecting_a_tracked_move_to_a_parent_with_a_list_keeps_the_level_the_style_had() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let mut s = s();
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(Style { id: "B".into(), ..Default::default() });
+        sheet.upsert(Style { id: "C".into(), para: listed(2, 0), ..Default::default() });
+        sheet.upsert(Style {
+            id: "Derived".into(),
+            based_on: Some("B".into()),
+            numbering_from_base: true,
+            unlisted_level: Some(1),
+            ..Default::default()
+        });
+    }
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"C", "para":{"spaceAfter":6.0}}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 2, level: 1 }));
+    run(&mut s, "review.rejectAll", json!({}));
+    let d = s.doc.styles.get("Derived").unwrap();
+    assert_eq!(d.para.space_after, None, "the formatting edit is still rejected");
+    assert!(d.numbering_from_base);
+    assert_eq!(d.para.numbering, Some(NumRef { num: 2, level: 1 }));
+    // The list still follows the parent.
+    run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"B"}));
+    let d = s.doc.styles.get("Derived").unwrap();
+    assert_eq!((d.para.numbering, d.unlisted_level), (None, Some(1)));
+}
+
+#[test]
+fn rejecting_a_tracked_parent_change_that_continues_the_authors_earlier_edit_keeps_the_level() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let mut s = s();
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(Style { id: "A".into(), para: listed(1, 0), ..Default::default() });
+        sheet.upsert(Style { id: "B".into(), ..Default::default() });
+        sheet.upsert(Style { id: "Derived".into(), based_on: Some("A".into()), para: listed(1, 1), numbering_from_base: true, ..Default::default() });
+    }
+    // Detached without tracking: no list, the level kept.
+    run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":null}));
+    assert_eq!(s.doc.styles.get("Derived").unwrap().unlisted_level, Some(1));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "styles.modify", json!({"style":"Derived", "para":{"spaceBefore":3.0}}));
+    run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"A", "para":{"spaceAfter":6.0}}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 1, level: 1 }));
+    run(&mut s, "review.rejectAll", json!({}));
+    let d = s.doc.styles.get("Derived").unwrap();
+    assert_eq!((d.para.space_before, d.para.space_after), (None, None), "the formatting edits are rejected");
+    assert!(d.numbering_from_base);
+    assert_eq!(d.para.numbering, Some(NumRef { num: 1, level: 1 }));
+    // The list still follows the parent, at the style's own level.
+    run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"B"}));
+    let d = s.doc.styles.get("Derived").unwrap();
+    assert_eq!((d.para.numbering, d.unlisted_level), (None, Some(1)));
+}
+
+#[test]
+fn modify_style_parent_is_refused_under_tracked_changes_protection() {
+    let mut s = s();
+    run(&mut s, "review.restrict", json!({"mode":"trackedChanges"}));
+    let before = s.doc.styles.clone();
+    for parent in [json!("Strong"), json!("Emphasis")] {
+        let style = if parent == "Strong" { "Emphasis" } else { "Strong" };
+        assert!(s.run("styles.modify", &json!({"style":style, "basedOn":parent, "chr":{"italic":true}})).is_err());
+    }
+    assert_eq!(s.doc.styles, before);
+    // Sending the parent a style already has changes nothing, so the rest of the edit goes through.
+    let parent = before.get("Strong").unwrap().based_on.clone();
+    run(&mut s, "styles.modify", json!({"style":"Strong", "basedOn":parent, "chr":{"italic":true}}));
+    assert!(s.doc.styles.get("Strong").unwrap().chr_change.is_some());
+}
+
 /// #5841: Giving a style an explicit list via `styles.modify` or `list.define` clears `numbering_from_base`.
 #[test]
 fn setting_style_numbering_clears_numbering_from_base() {
