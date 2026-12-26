@@ -369,12 +369,11 @@ impl Exporter<'_> {
             | LineStyle::ThickThinLargeGap
             | LineStyle::ThinThickThinLargeGap => {
                 if let Some(bands) = style.bands() {
-                    let (dx, dy) = (x1 - x0, y1 - y0);
-                    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-                    let (ux, uy) = (-dy / len, dx / len);
+                    let (ux, uy) = LineStyle::band_normal(f64::from(x1 - x0), f64::from(y1 - y0));
                     for &(off, thick) in bands {
                         s.set_stroke(Some(stroke(w * thick, None, LineCap::Butt)));
-                        seg(s, ux * w * off, uy * w * off);
+                        let d = w * off;
+                        seg(s, ux as f32 * d, uy as f32 * d);
                     }
                 }
             }

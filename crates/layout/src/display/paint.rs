@@ -156,10 +156,9 @@ impl Stroke {
     /// Parallel lines of a multi-line border: `(offset, thickness)` in multiples of the border's
     /// base width, or `None` for single-path strokes.
     ///
-    /// Positive `offset` shifts along the left-hand normal `(-dy, dx)` — downward for a
-    /// left-to-right horizontal line and leftward for a top-to-bottom vertical line. Negative
-    /// offsets therefore sit above (or right of) the centre line, so `ThickThin*` draws the thick
-    /// stroke on top and the thin stroke below on a left-to-right horizontal rule.
+    /// Use [`Self::band_normal`] to turn `offset` into a page-space vector: negative offsets sit
+    /// above a horizontal line and to the left of a vertical one, so `ThickThin*` draws the thick
+    /// stroke on top (or left) and the thin stroke below (or right).
     pub fn bands(self) -> Option<&'static [(f32, f32)]> {
         const DOUBLE: &[(f32, f32)] = &[(-0.9, 0.6), (0.9, 0.6)];
         const TRIPLE: &[(f32, f32)] = &[(-1.8, 0.6), (0.0, 0.6), (1.8, 0.6)];
@@ -189,5 +188,16 @@ impl Stroke {
                 None
             }
         }
+    }
+
+    /// Unit normal for offsetting [`Self::bands`] in Y-down page coordinates.
+    ///
+    /// Always points downward for horizontal rules and rightward for vertical rules regardless of
+    /// segment direction, so negative offsets sit above a horizontal line and to the left of a
+    /// vertical line.
+    pub fn band_normal(dx: f64, dy: f64) -> (f64, f64) {
+        let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+        let (ux, uy) = (-dy / len, dx / len);
+        if ux < 0.0 || (ux == 0.0 && uy < 0.0) { (-ux, -uy) } else { (ux, uy) }
     }
 }

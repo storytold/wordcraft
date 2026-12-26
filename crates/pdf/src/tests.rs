@@ -1158,6 +1158,24 @@ fn compound_borders_export_distinct_bands() {
     };
     assert!(span(BorderStyle::ThickThinSmallGap) < span(BorderStyle::ThickThinMediumGap));
     assert!(span(BorderStyle::ThickThinMediumGap) < span(BorderStyle::ThickThinLargeGap));
+
+    // Vertical borders read left to right regardless of top-to-bottom drawing direction.
+    let vert = |style: BorderStyle| -> Vec<(kurbo::Point, kurbo::Point, f64)> {
+        let mut p = Paragraph::with_text("Letterhead", CharProps::default());
+        p.props.borders = Some(Borders { left: Some(Border { style, width: 3.0, color: None, space: 1.0 }), ..Default::default() });
+        let mut d = Document::new();
+        d.body = vec![para_block(p)];
+        let bytes = export(&d, &PdfOptions { tagged: false, ..Default::default() }).unwrap();
+        let mut segs: Vec<_> = stroked_segments(&bytes).into_iter().filter(|(a, b, _)| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() > 1.0).collect();
+        segs.sort_by(|l, r| l.0.x.total_cmp(&r.0.x));
+        segs
+    };
+    let v_tt = vert(BorderStyle::ThickThinSmallGap);
+    assert_eq!(v_tt.len(), 2, "{v_tt:?}");
+    assert!(v_tt[0].2 > v_tt[1].2, "thick left then thin right: {v_tt:?}");
+    let v_tth = vert(BorderStyle::ThinThickSmallGap);
+    assert_eq!(v_tth.len(), 2, "{v_tth:?}");
+    assert!(v_tth[0].2 < v_tth[1].2, "thin left then thick right: {v_tth:?}");
 }
 
 #[test]
