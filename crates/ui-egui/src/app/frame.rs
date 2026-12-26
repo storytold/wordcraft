@@ -23,10 +23,18 @@ impl WordApp {
         let msg = i18n::fmt(crate::tl!("Couldn't open {path}: {error}"), &[("path", &craft::i18n::path(path, dir)), ("error", error)]);
         self.post_status(msg.clone(), STATUS_MS, Tone::Bad);
         if self.ui.backstage {
-            // File has no status bar: its Home and Open pages show the error, until File closes.
+            // File has no status bar: its pages show the error, until File closes.
             self.backstage_state.open_error = Some(msg.clone());
         }
         msg
+    }
+
+    /// How much longer the status bar shows why a file wouldn't open; `None` when it shows no such message.
+    pub fn open_failure_time_left(&self) -> Option<std::time::Duration> {
+        // Only [`Self::report_open_failure`] posts a bad status.
+        let s = self.status.as_ref().filter(|s| s.tone == Tone::Bad)?;
+        let left = s.until - monotonic_ms();
+        (left > 0.0).then(|| std::time::Duration::from_secs_f64(left / 1000.0))
     }
 
     /// Sets a temporary status message in the bottom status bar.

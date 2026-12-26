@@ -130,6 +130,18 @@ fn a_refused_file_is_told_on_the_start_screen() {
     assert_eq!(h.state().backstage_state.open_error, None);
 }
 
+/// #3684: the refusal is told on whichever page is open, which stays.
+#[test]
+fn a_refused_file_is_told_on_the_open_page() {
+    for page in ["new", "open", "options", "info"] {
+        let mut h = file_page(new_app(), page);
+        let msg = h.state_mut().report_open_failure("film.mp4", "the file is larger than 200 MB");
+        h.run_steps(2);
+        assert_eq!(h.state().ui.backstage_page, page);
+        h.get_by_label(msg.as_str());
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_fixture() -> (WordApp, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!(

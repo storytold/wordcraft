@@ -221,12 +221,12 @@ impl eframe::App for WebShell {
         }
         self.app.logic(ctx);
         // Told once the others of the drop are open: a document that opens clears the status line.
-        if self.dropping.is_idle()
-            && let Some((names, why)) = drop_budget::refusal(&std::mem::take(&mut self.refused))
-        {
-            self.app.report_open_failure(&names, why);
-            if self.app.ui.backstage {
-                self.app.ui.backstage_page = "home".into();
+        if self.dropping.is_idle() && !self.refused.is_empty() {
+            // That line holds one message: why another file wouldn't open keeps it until its time is up.
+            if let Some(left) = self.app.open_failure_time_left() {
+                ctx.request_repaint_after(left);
+            } else if let Some((names, why)) = drop_budget::refusal(&std::mem::take(&mut self.refused)) {
+                self.app.report_open_failure(&names, why);
             }
         }
         if let Some(author) = &self.author {
@@ -250,8 +250,8 @@ impl eframe::App for WebShell {
                 }
             };
             let sender = self.sender.clone();
+            let wake = waker(ctx);
             wasm_bindgen_futures::spawn_local(async move {
-                let _room = room;
                 match f.bytes_async().await {
                     Ok(bytes) => {
                         let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)), handle: None };
@@ -259,6 +259,9 @@ impl eframe::App for WebShell {
                     }
                     Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
                 }
+                // A read that failed queues nothing, so ask for the frame that may name the refused files.
+                drop(room);
+                wake();
             });
         }
         embed::before_input(ctx, |out| self.app.frame_input(out));

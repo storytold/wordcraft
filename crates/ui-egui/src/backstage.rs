@@ -100,7 +100,7 @@ pub(crate) struct PersonalListing {
 /// template listing and the New page's search text.
 #[derive(Default)]
 pub(crate) struct BackstageState {
-    /// Why the last attempt to open a recent document failed.
+    /// Why the last attempt to open a file failed: a recent document, or one reported while File was open.
     pub(crate) open_error: Option<String>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
@@ -224,6 +224,12 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
     // listing, so the next visit reads the folder again (a stale listing is re-read by New).
     if page != "new" {
         app.backstage_state.personal = None;
+    }
+    // Home and Open show why a file wouldn't open in their own place; the other pages show it on top.
+    if matches!(page, "new" | "saveAs" | "info" | "recover" | "print" | "export" | "options")
+        && let Some(error) = &app.backstage_state.open_error
+    {
+        error_line(ui, error);
     }
     match page {
         "home" => home::home(ui, app),

@@ -48,8 +48,8 @@ impl Drop for Room {
 /// Most refused files a message names.
 const MAX_NAMED: usize = 3;
 
-/// What the user is told of the files of one drop that were `refused`, each with why: their names, the first few of
-/// many, and a reason that holds for all. There is one line for it, so they share it.
+/// What the user is told of the files that were `refused` since the last such message, each with why: their names, the
+/// first few of many, and a reason that holds for all. There is one line for it, so they share it.
 pub(crate) fn refusal(refused: &[(String, &'static str)]) -> Option<(String, &'static str)> {
     let (_, first) = refused.first()?;
     let mut names = refused.iter().take(MAX_NAMED).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
