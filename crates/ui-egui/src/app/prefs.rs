@@ -31,6 +31,7 @@ impl WordApp {
     /// Restore preferences saved by [`WordApp::prefs`].
     pub fn apply_prefs(&mut self, ui: Prefs) {
         self.ui = ui;
+        self.ui.paper_presets.retain(crate::prefs::PaperPreset::valid);
         self.ui.backstage = false;
         // Word opens on Home every launch, so the tab the settings hold is not restored. Going File
         // and back to the editor within the run still returns to the tab that was showing.
@@ -180,6 +181,7 @@ impl WordApp {
         self.ui.font_picker.recent = recent_fonts_from(merged.font_picker.recent.iter().map(String::as_str));
         self.ui.font_picker.favorites = merged.font_picker.favorites;
         self.ui.caption_labels = merged.caption_labels;
+        self.ui.paper_presets = merged.paper_presets.into_iter().filter(crate::prefs::PaperPreset::valid).collect();
         let (ours, theirs) = (&mut self.session.prefs.autocorrect, merged.editing.autocorrect);
         ours.entries = theirs.entries;
         ours.removed = theirs.removed;

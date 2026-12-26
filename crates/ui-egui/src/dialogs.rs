@@ -22,6 +22,7 @@ mod macros;
 mod mailings;
 pub(crate) mod merge_dialogs;
 mod page_setup;
+pub(crate) mod paper_presets;
 mod paragraph;
 mod paste_special;
 mod phonetic;
@@ -71,6 +72,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "defineList" | "trackChangesOptions" => dialogs_lists::open(app, name, params, parent),
         "dateTime" | "columns" | "symbol" | "specialCharacters" | "field" | "insertSmartArt" | "changeChartType" | "insertChart" | "chartData"
         | "dropCap" => dialogs_insert::open(app, name, params, parent),
+        "paperPresets" => Some(paper_presets::open(app, parent)),
         "pageSetup" => page_setup::open(app, name, params, parent),
         "link" => link::open(app, name, params, parent),
         "bookmark" | "icons" => bookmarks::open(app, name, params, parent),

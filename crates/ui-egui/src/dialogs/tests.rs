@@ -3802,3 +3802,24 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
+
+#[test]
+fn paper_preset_saves_the_current_size_without_editing_the_document() {
+    let mut h = app_harness(app_with("Page"));
+    h.state_mut().run("layout.size", json!({"width":335,"height":560})).unwrap();
+    let before = h.state().session.undo_labels();
+    let id = open_named(&mut h, "paperPresets", json!({}));
+    h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Manage Paper Sizes");
+    set_field(&mut h, "paperPresets", "name", json!("Flyer"));
+    confirm(&mut h, id);
+    assert!(!is_open(h.state(), "paperPresets"));
+    assert_eq!(h.state().session.undo_labels(), before);
+    let list = h.state_mut().run("ui.paperPresets", json!({})).unwrap();
+    assert_eq!(list, json!([{"name":"Flyer","width":335.0,"height":560.0}]));
+    let id = open_named(&mut h, "paperPresets", json!({}));
+    set_field(&mut h, "paperPresets", "name", json!("flyer"));
+    confirm(&mut h, id);
+    assert!(is_open(h.state(), "paperPresets"), "a duplicate name keeps the form open");
+    cancel(&mut h, id);
+    assert_eq!(h.state_mut().run("ui.paperPresets", json!({})).unwrap(), list);
+}

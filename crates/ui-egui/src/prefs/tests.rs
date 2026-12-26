@@ -400,3 +400,30 @@ fn lists_keep_the_entries_another_process_added() {
     assert_eq!(open(&dir).lock().get().ink_pens, merged);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn paper_presets_merge_and_a_stale_dialog_cannot_replace_a_newer_size() {
+    let dir = store_dir("paper-presets");
+    let mut a = app().with_settings(open(&dir));
+    let mut b = app().with_settings(open(&dir));
+    let flyer = json!({"name":"Flyer", "width":310.0,"height":530.0});
+    let card = json!({"name":"Card", "width":300.0,"height":300.0});
+    let edited = json!({"name":"Wide flyer", "width":360.0,"height":540.0});
+    let command = "ui.paperPresets";
+    a.run(command, json!({"save":flyer})).unwrap();
+    b.run(command, json!({"save":card})).unwrap();
+    assert!(a.run(command, json!({"save":{"name":"flyer","width":330,"height":550}})).is_err());
+    assert!(a.run(command, json!({"save":{"name":"A4","width":330,"height":550}})).is_err());
+    assert!(a.run(command, json!({"save":{"name":"Invalid","width":0,"height":550}})).is_err());
+    a.run(command, json!({"save":edited,"original":flyer})).unwrap();
+    assert!(a.run(command, json!({"remove":flyer})).is_err());
+    let saved = app().with_settings(open(&dir)).run(command, json!({})).unwrap();
+    assert_eq!(saved.as_array().unwrap().len(), 2);
+    for size in [&edited, &card] {
+        assert!(saved.as_array().unwrap().contains(size));
+    }
+    a.run(command, json!({"remove":edited})).unwrap();
+    let mut reopened = app().with_settings(open(&dir));
+    assert_eq!(reopened.run(command, json!({})).unwrap(), json!([card]));
+    std::fs::remove_dir_all(dir).unwrap();
+}

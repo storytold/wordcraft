@@ -959,6 +959,7 @@ impl WordApp {
                 }
                 json!({"quickAccessToolbar": self.ui.quick_access_toolbar})
             }
+            "ui.paperPresets" => return Some(dialogs::paper_presets::command(self, p)),
             "ui.keytips" => {
                 if let Some(v) = p.get("value") {
                     let Some(enabled) = v.as_bool() else { return Some(Err("`value` must be a boolean".into())) };

@@ -190,14 +190,26 @@ pub(crate) fn size_menu(ui: &mut Ui, app: &mut WordApp) {
     // The current paper size is checked.
     let x = wordcraft_engine::cmd::page::sect(&app.session);
     let current = wordcraft_geom::paper_name(x.page_w, x.page_h);
+    let label = |name: &str, w, h| {
+        let (width, height) = (app.session.format_length(w), app.session.format_length(h));
+        crate::i18n::fmt(tl!("{paper}   {width} × {height}"), &[("paper", name), ("width", &width), ("height", &height)])
+    };
+    let matches = |a: f32, b: f32| (a - x.page_w).abs() < 0.01 && (b - x.page_h).abs() < 0.01;
+    for size in &app.ui.paper_presets {
+        let (w, h) = (size.width, size.height);
+        MenuItem::command(CommandRef::with_params("layout.size", json!({"width":w,"height":h})))
+            .label(label(&size.name, w, h))
+            .check(matches(w, h) || matches(h, w))
+            .show(ui);
+    }
+    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name":"paperPresets"}))).label(tl!("Manage Paper Sizes…")).show(ui);
+    Divider::horizontal().show(ui);
     for (n, w, h) in wordcraft_geom::PAPER_SIZES {
         // Paper names are the industry's (Letter, A4, B5 (JIS)) and stay as they are; the
         // envelopes say what they are. Sizes in the measurement unit, written the region's
         // way (`21 cm × 29,7 cm`, #838).
         let name = if n.starts_with("Envelope ") { tl!(n) } else { n };
-        let (width, height) = (app.session.format_length(*w), app.session.format_length(*h));
-        let label = crate::i18n::fmt(tl!("{paper}   {width} × {height}"), &[("paper", name), ("width", &width), ("height", &height)]);
-        MenuItem::command(CommandRef::with_params("layout.size", json!({"name": n}))).label(label).check(current == Some(*n)).show(ui);
+        MenuItem::command(CommandRef::with_params("layout.size", json!({"name": n}))).label(label(name, *w, *h)).check(current == Some(*n)).show(ui);
     }
     Divider::horizontal().show(ui);
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageSetup"}))).label(tl!(crate::dialogs::PAPER_LABELS.more)).show(ui);

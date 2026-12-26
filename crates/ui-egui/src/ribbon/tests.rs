@@ -466,6 +466,20 @@ fn page_setup_menus_mark_the_current_setting() {
     }
 }
 
+#[test]
+fn paper_preset_picked_from_size_keeps_landscape() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    app.run("layout.orientation", json!({"value":"landscape"})).unwrap();
+    app.run("ui.paperPresets", json!({"save":{"name":"Flyer","width":310,"height":540}})).unwrap();
+    let mut h = tab_harness(app, "Layout");
+    click_button(&mut h, "Size");
+    click_row(&mut h, "Flyer");
+    let page = wordcraft_engine::cmd::page::sect(&h.state().session);
+    assert_eq!((page.page_w, page.page_h), (540.0, 310.0));
+    click_button(&mut h, "Size");
+    assert!(checked(&h).iter().any(|label| label.contains("Flyer")));
+}
+
 /// The Language menu's built-in short list, as `language_checks` takes it.
 fn short() -> Vec<(String, String)> {
     PROOFING_LANGUAGES.iter().map(|(t, n)| ((*t).to_string(), (*n).to_string())).collect()

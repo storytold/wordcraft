@@ -23,6 +23,28 @@ impl PartialEq for Shortcuts {
     }
 }
 
+/// A user-named paper size in points. Orientation belongs to the section.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PaperPreset {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PaperPreset {
+    pub(crate) fn valid(&self) -> bool {
+        use wordcraft_engine::cmd::page::{MAX_PAGE_SIDE, MIN_PAGE_SIDE};
+        let range = MIN_PAGE_SIDE..=MAX_PAGE_SIDE;
+        range.contains(&self.width)
+            && range.contains(&self.height)
+            && !self.name.is_empty()
+            && self.name == self.name.trim()
+            && self.name.chars().count() <= 64
+            && !self.name.chars().any(char::is_control)
+            && wordcraft_geom::paper_by_name(&self.name).is_none()
+    }
+}
+
 /// UI state that persists between runs (and that agents can read and set).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -41,6 +63,7 @@ pub struct Prefs {
     /// Ribbon › Quick Access Toolbar) brings it back. Kept between runs.
     pub quick_access_toolbar: bool,
     pub recent: Vec<String>,
+    pub paper_presets: Vec<PaperPreset>,
     /// Symbols inserted from the Symbol dialog, most recent first (#321).
     pub recent_symbols: Vec<dialogs_insert::RecentSymbol>,
     /// Saved choices in Insert > Date & Time: format picture.
@@ -206,6 +229,7 @@ impl Default for Prefs {
             ribbon_collapsed: false,
             quick_access_toolbar: true,
             recent: Vec::new(),
+            paper_presets: Vec::new(),
             recent_symbols: Vec::new(),
             date_time_format: String::new(),
             date_time_language: String::new(),
@@ -281,7 +305,7 @@ impl Settings for Prefs {
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
-            ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },
+            ["ribbon", "tabs"] | ["paperPresets"] => MergeRule::Entries { key: entry_name },
             ["editing", "autocorrect", "removed" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
             | ["fontPicker", "favorites"]
             | ["ribbon", "qat"]
@@ -312,8 +336,8 @@ fn replaced_text(v: &toml_edit::Value) -> Option<String> {
     Some(first.unwrap_or(v).to_string().trim().to_string())
 }
 
-/// A ribbon tab by its name, ignoring case as the ribbon does.
-fn tab_name(v: &toml_edit::Value) -> Option<String> {
+/// A ribbon tab or paper size by its name, ignoring case.
+fn entry_name(v: &toml_edit::Value) -> Option<String> {
     let name = v.as_inline_table().and_then(|t| t.get("name")).and_then(|n| n.as_str());
     Some(name.map_or_else(|| v.to_string().trim().to_string(), str::to_lowercase))
 }

@@ -182,6 +182,13 @@ matching `ui.accessTree` control plus an optional `x`, `y` offset (default `0`),
 
 Modifiers are `shift`, `alt`, `command` (⌘ on macOS, Ctrl elsewhere) and `ctrl` (the Control key on macOS), each `true` or `false`.
 
+Use `ui.paperPresets` with `{}` to list saved sizes. Each entry has a `name`, `width` and
+`height` in points. Send `{"save":{"name":"Flyer","width":310,"height":530}}` to add one.
+For an edit include the complete previous entry as `original` alongside `save`. To delete,
+send the entry as `remove`. Changes return the updated list. Apply a size with `layout.size`
+using its width and height alone. The section keeps its orientation. The corresponding
+`ui.dialog` name is `paperPresets`.
+
 Any other method name is treated as a command id: `{"method": "format.bold"}` works.
 
 **Task pane docking.** `ui.paneDock` and `view.stylesPaneDock` use **physical** `left` / `right`
