@@ -415,18 +415,22 @@ fn preset(s: &mut Session, v: &Value) -> CmdResult {
     let mut inherited = super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
     linked.append(&mut inherited);
     touch_styles(s, &linked)?;
-    super::para::fmt(s, &|pp| {
+    let (story, blank_paths, list_paths) = super::para::partition_list_paths(s);
+    super::para::clear_skipped_blanks(s, story, &blank_paths)?;
+    for path in list_paths {
+        let para = s.doc.para_mut(story, &path)?;
         // A heading keeps its style and level; any other paragraph (Normal, Quote, Title…)
         // becomes the first level's heading, Heading 1. The number comes from the style.
-        if !pp.style.as_ref().is_some_and(|st| linked.contains(st)) {
-            pp.style = linked.first().cloned();
+        if !para.props.style.as_ref().is_some_and(|st| linked.contains(st)) {
+            para.props.style = linked.first().cloned();
         }
-        pp.numbering = None;
-        pp.indent_left = None;
-        pp.indent_first = None;
-        pp.indent_left_chars = None;
-        pp.indent_first_chars = None;
-    })?;
+        para.props.numbering = None;
+        para.props.indent_left = None;
+        para.props.indent_first = None;
+        para.props.indent_left_chars = None;
+        para.props.indent_first_chars = None;
+        para.touch();
+    }
     let mut r = sel_result(s)?;
     r["num"] = json!(num);
     Ok(r)
@@ -734,5 +738,40 @@ mod tests {
         for n in 1..=9 {
             assert_eq!(s.doc.styles.get(&format!("Heading{n}")).and_then(|st| st.para.numbering), None, "Heading{n}");
         }
+    }
+
+    /// #12153: heading-linked Multilevel List presets follow "Skip blank paragraphs": blank lines
+    /// selected alongside text stay unnumbered and keep out of Heading 1, any earlier list marker
+    /// on a skipped blank is cleared, and a selection of only blanks or option-off still numbers.
+    #[test]
+    fn a_heading_preset_skips_blank_paragraphs_among_selected_text() {
+        let mut s = doc(&[("Intro", "Normal"), ("", "Normal"), ("Scope", "Normal")], 0, 2);
+        s.run("list.multilevelPreset", &json!({"preset": "headings"})).unwrap();
+        assert_eq!(numbered(&mut s), [n(Some("1"), "Heading1"), n(None, "Normal"), n(Some("2"), "Heading1")]);
+
+        // Turning the option off includes the blank paragraph as a numbered Heading 1.
+        let mut s = doc(&[("Intro", "Normal"), ("", "Normal"), ("Scope", "Normal")], 0, 2);
+        s.run("file.options", &json!({"skipBlankListParagraphs": false})).unwrap();
+        s.run("list.multilevelPreset", &json!({"preset": "headings"})).unwrap();
+        assert_eq!(numbered(&mut s), [n(Some("1"), "Heading1"), n(Some("2"), "Heading1"), n(Some("3"), "Heading1")]);
+
+        // Switching from a list that numbered the blank clears the old marker off the skipped blank.
+        let mut s = doc(&[("Intro", "Normal"), ("", "Normal"), ("Scope", "Normal")], 0, 2);
+        s.run("file.options", &json!({"skipBlankListParagraphs": false})).unwrap();
+        s.run("para.bullets", &json!({})).unwrap();
+        s.run("file.options", &json!({"skipBlankListParagraphs": true})).unwrap();
+        s.run("list.multilevelPreset", &json!({"preset": "headings"})).unwrap();
+        assert_eq!(numbered(&mut s), [n(Some("1"), "Heading1"), n(None, "Normal"), n(Some("2"), "Heading1")]);
+
+        // A selection of only blank paragraphs, or a caret in one, still gets the preset.
+        let mut s = doc(&[("", "Normal"), ("", "Normal"), ("end", "Normal")], 0, 2);
+        s.run("select.range", &json!({"anchor": wordcraft_doc::Pos::body(0, 0), "focus": wordcraft_doc::Pos::body(2, 0)})).unwrap();
+        s.run("list.multilevelPreset", &json!({"preset": "headings"})).unwrap();
+        assert_eq!(numbered(&mut s), [n(Some("1"), "Heading1"), n(Some("2"), "Heading1"), n(None, "Normal")]);
+
+        let mut s = doc(&[("", "Normal")], 0, 0);
+        s.sel = crate::Selection::caret(wordcraft_doc::Pos::body(0, 0));
+        s.run("list.multilevelPreset", &json!({"preset": "headings"})).unwrap();
+        assert_eq!(numbered(&mut s), [n(Some("1"), "Heading1")]);
     }
 }
