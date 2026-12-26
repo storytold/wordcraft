@@ -1660,6 +1660,31 @@ fn widows_empty_a_cell(cells: &CellItems<'_>, splits: &[Vec<usize>], limit: f32)
     })
 }
 
+/// Which of the items of cell `c` go on whole with their paragraph: its shading comes just before
+/// its lines and its borders just after them (`push_para`). Only the cell's own paragraphs: what
+/// follows a nested cell's last lines are that cell's borders.
+fn moves_with_para(items: &[Placed], splits: &[usize], c: &CellPart) -> Vec<bool> {
+    let Some(Placed::Cell { table, .. }) = items.last() else { return vec![false; items.len()] };
+    let moved = |k: usize| {
+        let it = items.get(k)?;
+        let (para, l0, ..) = text_lines(it)?;
+        let own = matches!(it, Placed::Lines { path, .. } if path.0.len() == table.0.len() + 3);
+        (own && splits.get(k) == Some(&l0)).then_some(para)
+    };
+    let mut borders = false;
+    let with_para = items.iter().enumerate().map(|(k, it)| {
+        if !matches!(it, Placed::Rule { .. }) {
+            borders = moved(k).is_some();
+        }
+        c.content.contains(&(c.items.start + k))
+            && match it {
+                Placed::Fill { color, .. } => moved(k + 1).is_some_and(|para| para.rp.shading == Some(*color)),
+                _ => borders,
+            }
+    });
+    with_para.collect()
+}
+
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f32>) -> Option<(RowLayout, RowLayout)> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
@@ -1802,14 +1827,17 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f3
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
         let mut content = start..start;
-        for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
+        let with_para = moves_with_para(items, splits, c);
+        for ((index, (it, &split)), &with_para) in (c.items.start..).zip(items.iter().zip(splits)).zip(&with_para) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
+            let from = if with_para { f32::NEG_INFINITY } else { cut };
+            let geo_shift = |bottom: f32| if with_para { shift } else { geo_shift(bottom, shift) };
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
                 && background(it)
             {
-                let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom()));
                 a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
                 b.extend(below.map(|r| {
                     let mut pictures = pictures.clone();
@@ -1875,12 +1903,12 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f3
                 // Shading and cell areas: the part above the cut stays, the rest moves up with the
                 // continuation (a nested table's cell below the cut moves whole).
                 Placed::Fill { rect, color } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                    let (above, below) = split_rect(*rect, from, geo_shift(rect.bottom()));
                     a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
                     b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
                 }
                 Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom()));
                     let cell_at =
                         |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
                     a.extend(above.map(cell_at));
@@ -1895,18 +1923,18 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f3
                         } else if *y0 >= row.height - 0.01 {
                             a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
                             b.push(Placed::Rule { x0: *x0, y0: y0 - rest, x1: *x1, y1: y1 - rest, border: *border });
-                        } else if *y0 <= cut {
+                        } else if *y0 <= from {
                             a.push(it.clone());
                         } else {
                             b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
                         }
                     } else {
                         let (t, bt) = (y0.min(*y1), y0.max(*y1));
-                        if t < cut {
+                        if t < from {
                             a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
                         }
-                        if bt > cut {
-                            let shift = geo_shift(bt, shift);
+                        if bt > from {
+                            let shift = geo_shift(bt);
                             b.push(Placed::Rule { x0: *x0, y0: (t - shift).max(0.0), x1: *x1, y1: bt - shift, border: *border });
                         }
                     }

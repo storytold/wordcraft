@@ -1,5 +1,6 @@
 //! Keep lines together and keep with next inside the cells of a row that splits across pages.
 use crate::*;
+use wordcraft_doc::props::{Border, BorderStyle, Borders};
 use wordcraft_doc::{Block, Table, para_block};
 
 /// The page of each line of cell 0 (paragraph, line) and of cell 1's only line, for a row pushed
@@ -151,4 +152,46 @@ fn a_kept_caption_goes_over_with_a_table_whose_kept_paragraph_is_taller_than_a_p
     let l = assert_no_line_lost(&d, "a caption above a table");
     let starts = |block: u32| l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if path.0[0] == block)));
     assert_eq!((starts(1), starts(2)), (Some(1), Some(1)));
+}
+
+#[test]
+fn a_kept_paragraph_takes_its_shading_and_borders_along() {
+    let shade = wordcraft_doc::props::Rgb(1, 2, 3);
+    let side = Some(Border { style: BorderStyle::Single, width: 3.0, color: None, space: 1.0 });
+    let boxed = |p: &mut Paragraph| {
+        p.props.keep_lines = Some(true);
+        p.props.shading = Some(shade);
+        p.props.borders = Some(Borders { top: side, bottom: side, left: side, right: side, ..Default::default() });
+    };
+    // Room for the first paragraph and two lines of the boxed one.
+    let l = assert_no_line_lost(&row_doc(580.0, vec![vec![lines(1, |_| {}), lines(4, boxed)]]), "a boxed paragraph");
+    let of_box = |it: &&Placed| match it {
+        Placed::Fill { color, .. } => *color == shade,
+        Placed::Rule { border, .. } => border.width == 3.0,
+        _ => false,
+    };
+    assert_eq!(l.pages[0].items.iter().filter(of_box).count(), 0, "nothing of the box stays behind");
+    let (top, bottom) = l.pages[1]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { path, para, l0, l1, y, .. } if path.0[0] == 1 => Some((*y, item_bottom(*y, para, *l0, *l1)?)),
+            _ => None,
+        })
+        .expect("the boxed paragraph's lines");
+    let spans: Vec<_> = l.pages[1].items.iter().filter(of_box).map(Placed::vertical_span).collect();
+    assert_eq!(spans.len(), 5, "its shading and four borders");
+    assert!(spans[0].0 <= top && spans[0].1 >= bottom, "the shading {:?} covers the lines {top}..{bottom}", spans[0]);
+}
+
+#[test]
+fn a_nested_cells_borders_stay_beside_the_text_left_when_its_last_paragraph_moves_on() {
+    let side = Some(Border { style: BorderStyle::Single, width: 3.0, color: None, space: 0.0 });
+    let mut nested = Table::new(1, 1, 200.0);
+    nested.props.borders = Some(Borders { left: side, right: side, ..Default::default() });
+    // Room for the first paragraph and one line of the second, which widow control moves on whole.
+    nested.rows[0].cells[0].blocks = vec![lines(1, |_| {}), lines(4, |_| {})];
+    let l = layout(&row_doc(600.0, vec![vec![Arc::new(Block::Table(nested)), lines(1, |_| {})]]), &mut LayoutCache::new(), &LayoutOptions::default());
+    let sides = |p: &Page| p.items.iter().filter(|it| matches!(it, Placed::Rule { border, .. } if border.width == 3.0)).count();
+    assert_eq!((sides(&l.pages[0]), sides(&l.pages[1])), (2, 2));
 }
