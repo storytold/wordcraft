@@ -22,6 +22,34 @@ pub(crate) enum ContextAsk {
     AtCaret,
 }
 
+/// Cached `open_with::openable` verdict for the embedded file shown in the open context menu (#11441).
+#[derive(Clone)]
+pub(crate) struct ContextOpenable {
+    name: String,
+    bytes: std::sync::Arc<Vec<u8>>,
+    openable: bool,
+}
+
+fn embedded_openable_with(
+    canvas: &mut crate::canvas::CanvasState,
+    file: &wordcraft_engine::cmd::objects::EmbeddedFile,
+    check: impl FnOnce(&str, &[u8]) -> bool,
+) -> bool {
+    if let Some(cached) = &canvas.context_openable
+        && cached.name == file.name
+        && std::sync::Arc::ptr_eq(&cached.bytes, &file.bytes)
+    {
+        return cached.openable;
+    }
+    let openable = check(&file.name, &file.bytes);
+    canvas.context_openable = Some(ContextOpenable { name: file.name.clone(), bytes: std::sync::Arc::clone(&file.bytes), openable });
+    openable
+}
+
+fn embedded_openable(canvas: &mut crate::canvas::CanvasState, file: &wordcraft_engine::cmd::objects::EmbeddedFile) -> bool {
+    embedded_openable_with(canvas, file, crate::open_with::openable)
+}
+
 /// The spelling suggestions and synonyms the context menu offers for the selection or the word
 /// at the caret, or with `clicked` ([`clicked_in_selection`]) for the word there.
 pub(super) fn context_suggestions(app: &mut WordApp, clicked: Option<Pos>) {
@@ -167,6 +195,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     if !open || app.modal_open() {
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
+        app.canvas.context_openable = None;
         return;
     }
     let at = app.canvas.context_menu_at.unwrap_or(opener.rect.left_top());
@@ -211,6 +240,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     app.canvas.context_menu_open = open;
     if !open {
         app.canvas.context_menu_at = None;
+        app.canvas.context_openable = None;
     }
 }
 
@@ -366,7 +396,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         // A picture that shows an embedded object: open the file it holds in an app the user
         // picks, where this system has a chooser and the file is a document, or save it (#8823).
         if let Ok(file) = wordcraft_engine::cmd::objects::embedded_file(&app.session) {
-            if crate::open_with::AVAILABLE && crate::open_with::openable(&file.name, &file.bytes) {
+            if crate::open_with::AVAILABLE && embedded_openable(&mut app.canvas, &file) {
                 item(app, ui, "Open Embedded File With…", "ui.openEmbeddedWith", json!({}));
             }
             item(app, ui, "Save Embedded File As…", "object.saveEmbedded", json!({}));
@@ -512,5 +542,48 @@ mod tests {
         s.column = None;
         s.sel = Selection { anchor: Pos::new(story, Path(vec![t_idx, 0, 0, 0]), 0), focus: Pos::new(story, Path(vec![t_idx, 1, 2, 0]), 0) };
         assert_eq!(table_pick(&s), TablePick::Cells, "cross-cell text selection");
+    }
+
+    #[test]
+    fn embedded_openable_caches_verdict_per_arc_and_name() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wordcraft_engine::cmd::objects::EmbeddedFile;
+
+        let mut payload = b"PK\x03\x04 [Content_Types].xml ".to_vec();
+        payload.resize(4 * 1024 * 1024, b'x');
+        let bytes = Arc::new(payload);
+        let file = EmbeddedFile { part: "word/embeddings/book.xlsx".into(), name: "book.xlsx".into(), bytes: Arc::clone(&bytes) };
+
+        let mut canvas = crate::canvas::CanvasState::default();
+        let scans = AtomicUsize::new(0);
+        let check = |name: &str, data: &[u8]| {
+            scans.fetch_add(1, Ordering::Relaxed);
+            crate::open_with::openable(name, data)
+        };
+
+        assert!(embedded_openable_with(&mut canvas, &file, check));
+        assert_eq!(scans.load(Ordering::Relaxed), 1);
+
+        // Repeated frames with the same Arc and name reuse the cached verdict without rescanning.
+        for _ in 0..100 {
+            assert!(embedded_openable_with(&mut canvas, &file, check));
+        }
+        assert_eq!(scans.load(Ordering::Relaxed), 1);
+
+        // A different name or a different Arc invalidates the cache.
+        let renamed = EmbeddedFile { part: file.part.clone(), name: "book.bin".into(), bytes: Arc::clone(&bytes) };
+        assert!(!embedded_openable_with(&mut canvas, &renamed, check));
+        assert_eq!(scans.load(Ordering::Relaxed), 2);
+
+        let other_bytes = Arc::new(b"PK\x03\x04 [Content_Types].xml ".to_vec());
+        let other = EmbeddedFile { part: file.part.clone(), name: "book.xlsx".into(), bytes: other_bytes };
+        assert!(embedded_openable_with(&mut canvas, &other, check));
+        assert_eq!(scans.load(Ordering::Relaxed), 3);
+
+        // Clearing on menu close forces a fresh check next time.
+        canvas.context_openable = None;
+        assert!(embedded_openable_with(&mut canvas, &file, check));
+        assert_eq!(scans.load(Ordering::Relaxed), 4);
     }
 }
