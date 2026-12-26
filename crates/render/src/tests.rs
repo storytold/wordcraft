@@ -2404,9 +2404,9 @@ fn dashed_outline_has_gaps() {
         line_dash::LineDash,
         para::{Anchor, Float, InlineObject, Wrap},
     };
-    let image = |dash| {
+    let image = |kind, dash| {
         let shape = InlineObject::Shape {
-            kind: ShapeKind::Rectangle,
+            kind,
             w: 70.0,
             h: 28.0,
             fill: None,
@@ -2425,11 +2425,18 @@ fn dashed_outline_has_gaps() {
         let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
         render_page(&d, &l.pages[0], 4.0, &RenderOptions::default())
     };
-    let solid = image(LineDash::Solid);
-    let dashed = image(LineDash::Dash);
-    assert!(solid.pixel(422, 400)[1] < 80);
-    assert_eq!(dashed.pixel(422, 400), [255, 255, 255, 255]);
-    assert!(dashed.pixel(406, 400)[1] < 80);
+    // Word's dashes start where the outline does: a rectangle's at the bottom left, along the
+    // bottom (read from the PDFs it exports).
+    let solid = image(ShapeKind::Rectangle, LineDash::Solid);
+    let dashed = image(ShapeKind::Rectangle, LineDash::Dash);
+    assert!(solid.pixel(422, 512)[1] < 80);
+    assert_eq!(dashed.pixel(422, 512), [255, 255, 255, 255]);
+    assert!(dashed.pixel(406, 512)[1] < 80);
+    // An ellipse's at the left, over the top: a dash above the start, a gap (the last) below it.
+    let ellipse = image(ShapeKind::Ellipse, LineDash::Dash);
+    assert!(ellipse.pixel(400, 452)[1] < 80);
+    assert!(image(ShapeKind::Ellipse, LineDash::Solid).pixel(400, 462)[1] < 80);
+    assert_eq!(ellipse.pixel(400, 462), [255, 255, 255, 255]);
 }
 
 /// Distinguish flat, square and round endpoints for both preset lines and connector paths.

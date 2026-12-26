@@ -689,6 +689,50 @@ fn text_mapping_handles_ligatures_and_extras() {
     assert!(squash(&extract_text(&bytes)[0]).contains("office affine"));
 }
 
+/// An outline's dashes start where its path does, so the paths start where Word's do in the PDFs
+/// it exports: a rectangle's at the bottom left, running along the bottom, a rounded one's below
+/// its top left corner and an ellipse's at the left, both running up and over the top.
+#[test]
+fn dashes_start_where_words_do() {
+    use wordcraft_doc::{
+        connector::ShapeExtra,
+        line_dash::LineDash,
+        para::{Anchor, Float, Wrap},
+    };
+    // Where the dashed outline of an 80 × 40 pt shape at (100, 100) starts and its first segment ends.
+    let ends = |kind| {
+        let shape = InlineObject::Shape {
+            kind,
+            w: 80.0,
+            h: 40.0,
+            fill: None,
+            stroke: Some(wordcraft_doc::props::Rgb::BLACK),
+            stroke_width: 1.0,
+            float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 100.0, y: 100.0, ..Default::default() },
+            story: None,
+            freeform: None,
+            effects: Default::default(),
+            extra: ShapeExtra { dash: LineDash::Dash, ..Default::default() },
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, shape, &Default::default()).unwrap();
+        let mut d = Document::new();
+        d.body = vec![para_block(p)];
+        let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        let path: Vec<_> = raw.split_once("]0 d").expect("a dash pattern").1.split_ascii_whitespace().collect();
+        let point_before = |ops: &[&str]| {
+            let at = path.iter().position(|t| ops.contains(t)).expect("a path operator");
+            (path[at - 2].parse::<f32>().unwrap(), path[at - 1].parse::<f32>().unwrap())
+        };
+        (point_before(&["m"]), point_before(&["l", "c"]))
+    };
+    assert_eq!(ends(ShapeKind::Rectangle), ((100.0, 140.0), (180.0, 140.0)));
+    assert_eq!(ends(ShapeKind::Ellipse), ((100.0, 120.0), (140.0, 100.0)));
+    let (start, next) = ends(ShapeKind::RoundedRectangle);
+    assert!(start.0 == 100.0 && next.1 == 100.0 && start.1 > next.1 && next.0 > start.0, "{start:?} {next:?}");
+}
+
 #[test]
 fn shapes_have_paths() {
     let r = Rect::new(0.0, 0.0, 10.0, 10.0);
