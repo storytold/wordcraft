@@ -211,10 +211,10 @@ impl WordApp {
         Ok(true)
     }
 
-    /// A copy (File › Export, #6131) writes its bytes with fresh save stamps; the document's own
-    /// are then put back, so its next Save still goes to the original file.
-    fn restore_copy_stamps(&mut self, as_copy: bool, stamps: &SaveStamps) {
-        if as_copy {
+    /// A copy or lossy export (File › Export, #6131, #12145) writes its bytes with fresh save
+    /// stamps; the document's own are then put back, so its next Save still goes to the original file.
+    fn restore_copy_stamps(&mut self, restore: bool, stamps: &SaveStamps) {
+        if restore {
             let (zoom, by, created, modified, revision) = stamps;
             (
                 self.session.doc.settings.zoom,
@@ -378,21 +378,20 @@ impl WordApp {
                     return Err(error);
                 }
             };
-            self.restore_copy_stamps(as_copy, &before_stamp);
+            self.restore_copy_stamps(!marked_saved, &before_stamp);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
-            // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
-            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
-                (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
-                    Box::new(move |session: &mut wordcraft_engine::Session| {
-                        (
-                            session.doc.settings.zoom,
-                            session.doc.core.last_modified_by,
-                            session.doc.core.created,
-                            session.doc.core.modified,
-                            session.doc.core.revision,
-                        ) = before_stamp;
-                    }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
-                });
+            // A copy or lossy export already restored its stamps above, so settling it leaves the document's own stamps alone.
+            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> = marked_saved.then(|| {
+                Box::new(move |session: &mut wordcraft_engine::Session| {
+                    (
+                        session.doc.settings.zoom,
+                        session.doc.core.last_modified_by,
+                        session.doc.core.created,
+                        session.doc.core.modified,
+                        session.doc.core.revision,
+                    ) = before_stamp;
+                }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
+            });
             // Save As tells the host page the document is now this file, which it only is when the
             // save marks it saved. A Save under a name the page never sent (an untitled document,
             // an imported .doc saved as .docx) is a new file too, never an overwrite.
