@@ -7735,6 +7735,7 @@ fn hidden_drawings_are_neither_drawn_nor_take_room() {
     // A group draws its members but a hidden one.
     let mut d = Document::from_text("");
     let member = |hidden: bool, x: f32| wordcraft_doc::para::GroupChild {
+        link: None,
         x,
         y: 0.0,
         obj: picture(50.0, 50.0, wordcraft_doc::para::Float { hidden, ..Default::default() }),
@@ -7793,8 +7794,8 @@ fn a_grouped_text_box_is_text_to_a_click() {
         ch_w: 200.0,
         ch_h: 100.0,
         children: vec![
-            wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: shape(wordcraft_doc::para::ShapeKind::Rectangle, 200.0, 30.0, None) },
-            wordcraft_doc::para::GroupChild { x: 0.0, y: 40.0, obj: shape(wordcraft_doc::para::ShapeKind::TextBox, 200.0, 60.0, Some(id)) },
+            wordcraft_doc::para::GroupChild::new(0.0, 0.0, shape(wordcraft_doc::para::ShapeKind::Rectangle, 200.0, 30.0, None)),
+            wordcraft_doc::para::GroupChild::new(0.0, 40.0, shape(wordcraft_doc::para::ShapeKind::TextBox, 200.0, 60.0, Some(id))),
         ],
         canvas: None,
     };
@@ -9827,7 +9828,7 @@ fn a_groups_members_fill_it_past_4000_pt() {
     use wordcraft_doc::para::{GroupChild, RelSize, SizeFrom};
     let mut d = Document::from_text("One");
     let float = wordcraft_doc::para::Float { rel_h: Some(RelSize { from: SizeFrom::Page, pct: 600_000 }), ..page_float(0.0, 0.0) };
-    let member = GroupChild { x: 0.0, y: 0.0, obj: rect_shape(100.0, 100.0, Default::default()) };
+    let member = GroupChild::new(0.0, 0.0, rect_shape(100.0, 100.0, Default::default()));
     let g = InlineObject::Group { w: 100.0, h: 100.0, float, ch_w: 100.0, ch_h: 100.0, children: vec![member], canvas: None };
     d.insert_object(&Pos::body(0, 3), g, &Default::default()).unwrap();
     let want = d.last_section.page_h * 6.0;
@@ -15187,7 +15188,7 @@ fn rotated_group_turns_its_members_and_their_shadows() {
         float,
         ch_w: 120.0,
         ch_h: 40.0,
-        children: vec![GroupChild { x: 0.0, y: 0.0, obj: member(false, 0.0) }, GroupChild { x: 60.0, y: 0.0, obj: member(true, 10.0) }],
+        children: vec![GroupChild::new(0.0, 0.0, member(false, 0.0)), GroupChild::new(60.0, 0.0, member(true, 10.0))],
         canvas: None,
     };
     let mut d = Document::from_text("Text under the group.");
@@ -16278,7 +16279,7 @@ fn rotated_canvas_draws_its_clipped_members_inside_the_turn() {
         float,
         ch_w: 200.0,
         ch_h: 100.0,
-        children: vec![GroupChild { x: 20.0, y: 30.0, obj: member.clone() }],
+        children: vec![GroupChild::new(20.0, 30.0, member.clone())],
         canvas: Some(CanvasStyle { fill: Some(Fill::solid(wordcraft_doc::props::Rgb(0xF0, 0xF4, 0xFF))), stroke: None, stroke_width: 0.0 }),
     };
     // Turned draws: (turn, background rect, clip rect, member rect and its own turn).
@@ -20905,7 +20906,7 @@ fn ink_member_of_a_group_draws_its_fallback_picture() {
         float: Float::default(),
         ch_w: 200.0,
         ch_h: 100.0,
-        children: vec![GroupChild { x: 20.0, y: 30.0, obj: ink }],
+        children: vec![GroupChild::new(20.0, 30.0, ink)],
         canvas: None,
     };
     let mut d = Document::from_text("Text by the group.");
@@ -24343,7 +24344,7 @@ fn page_end_trimming_does_not_cut_a_floating_canvas_clip_in_a_table_row() {
         float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 40.0, ..Default::default() },
         ch_w: 80.0,
         ch_h: 120.0,
-        children: vec![GroupChild { x: 10.0, y: 10.0, obj: member }],
+        children: vec![GroupChild::new(10.0, 10.0, member)],
         canvas: Some(CanvasStyle { fill: Some(Fill::solid(Rgb(0xF0, 0xF4, 0xFF))), stroke: None, stroke_width: 0.0 }),
     };
     let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {last_row}"), Default::default());

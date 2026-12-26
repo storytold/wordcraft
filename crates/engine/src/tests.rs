@@ -18782,7 +18782,7 @@ fn nested_group_text_box_survives_mutating_session_commands() {
         float: Default::default(),
         ch_w: 100.0,
         ch_h: 100.0,
-        children: vec![GroupChild { x: 0.0, y: 0.0, obj }],
+        children: vec![GroupChild::new(0.0, 0.0, obj)],
         canvas: None,
     };
     d.insert_object(&Pos::body(0, 0), group(group(shape)), &CharProps::default()).unwrap();

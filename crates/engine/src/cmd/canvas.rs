@@ -153,7 +153,7 @@ pub fn add_member(s: &mut Session, obj: InlineObject) -> Result<Option<usize>, C
     let step = 12.0 * (n % 6) as f32;
     let x = ((cw - ow) / 2.0 + step).clamp(0.0, (cw - ow).max(0.0));
     let y = ((ch - oh) / 2.0 + step).clamp(0.0, (ch - oh).max(0.0));
-    edit_canvas(s, &pos, |_, _, children| children.push(GroupChild { x, y, obj: obj.clone() }))?;
+    edit_canvas(s, &pos, |_, _, children| children.push(GroupChild::new(x, y, obj)))?;
     Ok(Some(n))
 }
 

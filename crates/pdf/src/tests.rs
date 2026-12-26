@@ -1060,9 +1060,9 @@ fn flat_lines_in_a_group_are_drawn() {
     let paths = |d: &Document| count_glyphs_and_paths(&export(d, &PdfOptions { tagged: false, ..Default::default() }).unwrap()).1;
     let empty = paths(&doc(Vec::new()));
     let flat = paths(&doc(vec![
-        GroupChild { x: 10.0, y: 50.0, obj: line(280.0, 0.0) },
-        GroupChild { x: 150.0, y: 0.0, obj: line(0.0, 100.0) },
-        GroupChild { x: 20.0, y: 20.0, obj: line(0.0, 0.0) },
+        GroupChild::new(10.0, 50.0, line(280.0, 0.0)),
+        GroupChild::new(150.0, 0.0, line(0.0, 100.0)),
+        GroupChild::new(20.0, 20.0, line(0.0, 0.0)),
     ]));
     assert_eq!(flat, empty + 2, "the horizontal and the vertical line, not the one without length");
 }
@@ -2017,8 +2017,8 @@ fn rotated_group_tags_each_picture_on_its_own() {
         ch_w: 160.0,
         ch_h: 70.0,
         children: vec![
-            GroupChild { x: 0.0, y: 0.0, obj: picture("A decorative border", decorative) },
-            GroupChild { x: 90.0, y: 0.0, obj: picture("A red square", Float::default()) },
+            GroupChild::new(0.0, 0.0, picture("A decorative border", decorative)),
+            GroupChild::new(90.0, 0.0, picture("A red square", Float::default())),
         ],
         canvas: None,
     };

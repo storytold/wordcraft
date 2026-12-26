@@ -1285,11 +1285,11 @@ fn pasted_box_copies_count_the_objects_they_copy() {
     assert!((1..64).contains(&added), "{added}");
     assert!(copied <= MAX_PASTED_BOX_BYTES, "{copied}");
     // Nested group members and equations count too.
-    let member = |obj| crate::para::GroupChild { x: 0.0, y: 0.0, obj };
+    let member = |obj| crate::para::GroupChild { x: 0.0, y: 0.0, obj, link: Some("l".repeat(5000)) };
     let deep = InlineObject::Opaque { format: String::new(), xml: "y".repeat(5000), text: String::new() };
     let inner = InlineObject::Group { w: 1.0, h: 1.0, float: Default::default(), ch_w: 1.0, ch_h: 1.0, children: vec![member(deep)], canvas: None };
     let outer = InlineObject::Group { w: 1.0, h: 1.0, float: Default::default(), ch_w: 1.0, ch_h: 1.0, children: vec![member(inner)], canvas: None };
-    assert!(object_cost(&outer) >= 5000);
+    assert!(object_cost(&outer) >= 15_000);
     let eq = InlineObject::Equation {
         linear: String::new(),
         display: false,
@@ -1955,6 +1955,7 @@ fn media_of_blocks_collects_graphic_and_group_images() {
         ch_h: 50.0,
         canvas: None,
         children: vec![crate::para::GroupChild {
+            link: None,
             x: 0.0,
             y: 0.0,
             obj: InlineObject::Image {
