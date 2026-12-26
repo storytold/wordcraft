@@ -25,6 +25,18 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
     Some(doc.styles.table_style(table.props.style.as_deref()?)?.para)
 }
 
+/// The paragraph at `path` with `props`, resolved as layout does: with the paragraph formatting of
+/// its innermost table's style (none outside a table), so a table style's spacing is seen.
+pub fn resolve_at(
+    doc: &wordcraft_doc::Document,
+    story: wordcraft_doc::StoryRef,
+    path: &wordcraft_doc::Path,
+    props: &ParaProps,
+) -> wordcraft_doc::resolve::ResolvedPara {
+    let table = table_style_para(doc, story, path);
+    doc.styles.resolve_para_in(props, table.as_ref())
+}
+
 /// After setting the space before/after in points in the selected paragraphs: keep spacing in
 /// lines (each paragraph's own or inherited, from its style or its table's style) from winning
 /// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
