@@ -557,7 +557,6 @@ insert.inkEquation|no|window|drawn with a pen or pointer
 draw.inkToMath|no|os|handwriting recognition service
 review.translate|no|os|online translation service
 review.blockAuthors|no|os|co-authoring service
-view.readLayout|no|window|Read Mode window layout
 ";
 
 /// One feature's RFC-0052 `headless:` value and, for `no`/`partial`, its `reach:` and reason.
@@ -751,5 +750,6 @@ mod tests {
         let reg = crate::cmd::registry();
         assert!(reg.get("view.readColumnWidth").is_some(), "Column Width counts as live");
         assert!(reg.get("view.readPageColor").is_some(), "Page Color counts as live");
+        assert!(reg.get("view.readLayout").is_some(), "Layout counts as live");
     }
 }
