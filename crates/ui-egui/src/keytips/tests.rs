@@ -779,6 +779,52 @@ fn smart_art_add_shape_keytip_preserves_the_selected_insertion_point() {
     assert_eq!(items.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["A", "", "B"]);
 }
 
+#[test]
+fn smart_art_add_shape_keytip_cache_tracks_text_pane_selection() {
+    let mut a = app();
+    a.run("insert.smartArt", serde_json::json!({"items": ["A", "B"]})).unwrap();
+    a.smart_art_item = Some(0);
+    a.run("ui.tab", serde_json::json!({"tab": "SmartArt Design"})).unwrap();
+    let mut h = harness(a);
+    crate::test_harness::frames(&mut h, 3); // Populate the real cache on SmartArt Design.
+
+    // Move the Text Pane selection while keeping the same tab active; sync must refresh Add Shape.
+    h.state_mut().smart_art_item = Some(1);
+    crate::test_harness::frame(&mut h);
+
+    let reserved = reserved_letters(h.state());
+    let folder = craft::i18n::Folder::new("en");
+    let controls = KeytipCache::build_tab_controls(h.state(), "SmartArt Design");
+    let labels: Vec<(&str, Option<&str>)> = controls.iter().map(|c| (c.label, c.letters)).collect();
+    let badges = craft::keymap::mnemonic::assign_keytips(&labels, &reserved, &folder);
+    let add_shape_badge = controls
+        .iter()
+        .zip(badges)
+        .find(|(control, _)| control.command.id == "smartArt.addShape")
+        .map(|(_, badge)| badge)
+        .expect("Add Shape keytip");
+
+    h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+    crate::test_harness::frame(&mut h);
+    for ch in add_shape_badge.chars() {
+        let name = ch.to_ascii_uppercase().to_string();
+        let key = egui::Key::from_name(&name).unwrap();
+        h.input_mut().events.extend([
+            key_event(key, true, egui::Modifiers::NONE),
+            egui::Event::Text(ch.to_ascii_lowercase().to_string()),
+        ]);
+        crate::test_harness::frame(&mut h);
+    }
+    crate::test_harness::frames(&mut h, 3);
+
+    let items = wordcraft_engine::cmd::smart_art::selected_smart_art(&h.state().session).expect("selected SmartArt");
+    assert_eq!(
+        items.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+        ["A", "B", ""],
+        "the Add Shape keytip follows the newly focused Text Pane row"
+    );
+}
+
 /// #4981: the Backstage closed while its badges show (the back chevron, a mouse Save)
 /// ends them. The next letter is typed, and never picks a page with the Backstage gone: C used
 /// to close the document and S to save it.
