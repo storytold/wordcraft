@@ -2480,6 +2480,41 @@ fn ime_equation_is_unavailable_with_a_stable_session_context() {
     assert!(committed.surrounding_text.available().is_none());
 }
 
+/// The quick math button uses the active equation caret and leaves keyboard work in the canvas;
+/// one Undo restores the complete prior equation.
+#[test]
+fn quick_math_fraction_inserts_at_the_active_equation_and_undoes_once() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("insert.equation", json!({"linear": "x+y"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..8 {
+        h.app_frame();
+    }
+    let before = h.state_mut().run("equation.get", json!({})).unwrap()["linear"].as_str().unwrap_or_default().to_string();
+    assert!(before.contains("x+y"));
+    assert!(h.query_by_label("Quick integral").is_some());
+    assert!(h.query_by_label("Quick symbols").is_some());
+    h.get_by_role_and_label(Role::Button, "Quick fraction").click();
+    h.app_frame();
+    assert!(h.state().session.math.is_some(), "the equation edit session remains active");
+    assert!(h.state().canvas.focused(&h.ctx), "keyboard focus returns to the canvas");
+    let after = h.state_mut().run("equation.get", json!({})).unwrap()["linear"].as_str().unwrap_or_default().to_string();
+    assert_ne!(after, before, "the template was inserted");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let undone = h.state_mut().run("equation.get", json!({})).unwrap()["linear"].as_str().unwrap_or_default().to_string();
+    assert_eq!(undone, before, "one Undo restores the exact equation");
+}
+
 /// A transformed equation commit (build-up or Math AutoCorrect) is `Other`: the engine's
 /// per-command outcome marks it transformed even though the revision moved and content
 /// changed. The equation really built up; no InputMethod receipt is fabricated.

@@ -40,6 +40,7 @@ pub(crate) mod context_menu;
 pub(crate) use context_menu::issue_heading;
 mod cursor;
 mod equation_frame;
+mod equation_toolbar;
 mod geometry;
 mod gridlines;
 mod hf_boundary;
@@ -237,6 +238,8 @@ pub struct CanvasState {
     /// show text (`mini_toolbar::put_away`). It comes back when the selection changes, on a press
     /// in the document, or when the user selects with a command, also the same text.
     pub mini_dismissed: Option<wordcraft_engine::Selection>,
+    /// Math editing session whose quick toolbar was dismissed with Escape or an outside press.
+    pub(crate) math_toolbar_dismissed: Option<u64>,
     /// Crop mode (Picture Format › Crop) is on for the picture here (`crop`).
     pub(crate) crop: Option<wordcraft_doc::Pos>,
     /// An ink stroke being drawn with a pen (Draw tab).
@@ -534,6 +537,7 @@ impl Default for CanvasState {
             context_menu_at: None,
             mini_anchor: None,
             mini_dismissed: None,
+            math_toolbar_dismissed: None,
             crop: None,
             ink: None,
             erasing: None,
@@ -992,6 +996,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
             strip_click = equation_frame::show(app, ui, layout, body);
+            equation_toolbar::show(app, ui, layout, body);
             crate::crop::show(app, ui, layout, body);
             crate::objects::show(app, ui, layout, body);
             // Shown after the selection areas: across controls the later one is on top of a press, and a border
