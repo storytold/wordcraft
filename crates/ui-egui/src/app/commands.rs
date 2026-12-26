@@ -109,9 +109,19 @@ impl WordApp {
         };
         let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
+        // A selection the user makes brings back a mini toolbar that was put away, also over the same text (Ctrl+A in a
+        // document that holds the match alone, Shift+End on a match that ends its line).
+        if id.starts_with("select.") || (id.starts_with("caret.") && params.get("extend").and_then(Value::as_bool) == Some(true)) {
+            self.canvas.mini_dismissed = None;
+        }
         let previous = std::mem::replace(&mut self.user_origin, true);
+        // Find goes to a match to show it, from the dialog, the ribbon or a shortcut alike.
+        let searched = matches!(id, "edit.find" | "edit.findNext" | "edit.findPrevious" | "edit.replace").then(|| self.session.sel.clone());
         let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
+        if let Some(before) = searched {
+            crate::mini_toolbar::put_away_if_moved(self, &before);
+        }
         if empty_comment
             && let Ok(v) = &r
             && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())

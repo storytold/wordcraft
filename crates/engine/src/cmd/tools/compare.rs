@@ -8,7 +8,7 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Parameters for `review.compare`.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one; refused under enforced tracked-changes protection), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
 
 /// Parameters for `review.combine`.
 pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
@@ -57,7 +57,8 @@ struct DiffCtx<'a> {
 /// character level, so the comparison table stays small.
 const MAX_CHAR_DIFF: usize = 2000;
 
-/// Compare the current document (original, or `original` from a file) with a revised one:
+/// Compare the current document (original, or `original` from a file) with a revised one.
+/// An original under enforced tracked-changes protection is refused. Otherwise,
 /// pre-existing tracked deletions in both inputs are accepted before diffing, and the result shows
 /// the differences as tracked insertions, deletions and formatting changes, labelled with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
 /// headers and footers, text boxes) are accepted and listed in the result; tables and fields are
@@ -95,8 +96,11 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     if !matches!(show_in, "original" | "revised" | "new") {
         return Err(CmdError::Params("`showIn` is \"original\", \"revised\" or \"new\"".into()));
     }
-    if let Some(path) = p::str(v, "original") {
-        let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
+    let original = p::str(v, "original").map(|path| crate::io::open_path(std::path::Path::new(path))).transpose().map_err(CmdError::Failed)?;
+    if accept_deletions {
+        crate::cmd::protect::check_compare_original(original.as_ref().unwrap_or(&s.doc))?;
+    }
+    if let Some(doc) = original {
         s.doc = doc;
         s.doc.ensure_nonempty();
         s.note_body_replaced();

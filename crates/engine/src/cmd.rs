@@ -248,6 +248,14 @@ pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
     text::delete_text_selection_effect(s).map(|e| e.at)
 }
 
+/// A new inline run takes the surrounding formatting, but never its revision
+/// history. Track the insertion itself, as for typed text (#11824).
+fn mark_inline_insertion(s: &mut Session, props: &mut CharProps) {
+    props.del = None;
+    props.fmt_change = None;
+    props.ins = s.doc.settings.track_changes.then(|| new_revision(s, RevisionKind::Insert));
+}
+
 /// A revision record for the current author.
 pub fn new_revision(s: &mut Session, kind: RevisionKind) -> u32 {
     let date = now_iso();

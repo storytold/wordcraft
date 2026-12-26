@@ -1105,6 +1105,48 @@ fn dragging_a_selection_past_the_viewport_edge_auto_scrolls() {
     assert!(!a.session.sel.is_collapsed(), "the drag left a selection");
 }
 
+/// #12059: the balloon's checkmark and Resolve act on the same discussion, including its
+/// replies. The document carries that state even when the card is no longer selected.
+#[test]
+fn balloon_checkmark_resolves_and_reopens_a_discussion() {
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Draft proposal"})).unwrap();
+    a.run("select.text", json!({"text": "Draft"})).unwrap();
+    let root = a.run("review.newComment", json!({"text": "Check the title"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let reply = a.run("review.reply", json!({"id": root, "text": "Checked"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.run("select.text", json!({"text": "proposal"})).unwrap();
+    let other = a.run("review.newComment", json!({"text": "Check the date"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.session.view.comments_pane = false;
+    canvas::select_balloon(&mut a, root);
+    let mut h = harness(a);
+    h.run_steps(5);
+    h.get_by_label("Mark with checkmark").click();
+    h.run_steps(3);
+    let doc = &h.state().session.doc;
+    assert!(doc.comments[&root].resolved && doc.comments[&reply].resolved, "the checkmark resolves the discussion");
+    assert!(!doc.comments[&other].resolved, "the other discussion stays open");
+    h.get_by_label("Remove checkmark");
+
+    let dir = scratch("balloon-checkmark");
+    let path = json!({"path": dir.join("review.docx")});
+    h.state_mut().run("file.save", path.clone()).unwrap();
+    let mut reopened = app();
+    reopened.session.run("file.open", &path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let saved = &reopened.session.doc.comments;
+    assert!(saved[&root].resolved && saved[&reply].resolved && !saved[&other].resolved);
+
+    canvas::deselect_balloon(h.state_mut());
+    h.run_steps(3);
+    assert!(h.query_by_label("Remove checkmark").is_none(), "the collapsed card has no active button");
+    canvas::select_balloon(h.state_mut(), root);
+    h.run_steps(3);
+    h.get_by_label("Remove checkmark").click();
+    h.run_steps(3);
+    assert!(h.state().session.doc.comments.values().all(|c| !c.resolved));
+    h.get_by_label("Mark with checkmark");
+}
+
 /// #1013: a press inside the selected comment's balloon (to move the caret in its text) left
 /// the balloon, because the canvas under it also "contained" the pointer.
 #[test]
