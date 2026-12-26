@@ -1,7 +1,7 @@
 use super::bidi::visual_order;
 use super::builder::Builder;
 use super::lines::takes_room;
-use super::model::{ClKind, StyleRun};
+use super::model::{ClKind, Cluster, StyleRun};
 use super::{Arc, CharProps, Document, WrapText};
 use std::cmp::Ordering;
 
@@ -184,7 +184,9 @@ pub(super) fn border_room(b: &mut Builder<'_>, dropped: usize) -> Vec<(usize, f3
     let mut rooms: Vec<(usize, f32, f32)> = Vec::new();
     for (border, first, last) in groups {
         let room = char_border_room(&border);
-        let own: Vec<usize> = (first..=last).filter(|k| b.clusters.get(*k).is_some_and(takes_room)).collect();
+        // A break ending a line isn't part of the text the line aligns.
+        let text = |c: &Cluster| takes_room(c) && !matches!(c.kind, ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
+        let own: Vec<usize> = (first..=last).filter(|k| b.clusters.get(*k).is_some_and(text)).collect();
         let levels: Vec<u8> = own.iter().map(|k| b.clusters.get(*k).and_then(|c| b.levels.get(c.start)).copied().unwrap_or(0)).collect();
         let order = visual_order(&levels);
         let end = |i: Option<&usize>| i.and_then(|i| own.get(*i)).copied().unwrap_or(first);

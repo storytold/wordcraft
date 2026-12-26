@@ -3,8 +3,8 @@
 use crate::display::{DisplayOptions, Draw, page_display};
 use crate::{DocLayout, Document, LayoutCache, LayoutOptions, Path, Placed, Rect, Rgb, StoryRef, layout};
 use wordcraft_doc::Pos;
-use wordcraft_doc::para::InlineObject;
-use wordcraft_doc::props::{Border, BorderStyle, LineSpacing};
+use wordcraft_doc::para::{InlineObject, LINE_BREAK};
+use wordcraft_doc::props::{Align, Border, BorderStyle, LineSpacing};
 
 const WIDTH: f32 = 1.5;
 
@@ -288,5 +288,23 @@ fn the_lines_of_a_compound_character_border_are_clear_of_the_letters() {
         assert!(left - reach > x(4) - 0.01 && right + reach < x(7) + 0.01, "{style:?} beside the letters around it");
         assert!(left + reach < first.0 + 0.01 && right - reach > last.0 + last.1 - 0.01, "{style:?} beside its own letters");
         assert!(around.y - reach > top - 0.01 && around.bottom() + reach < bottom + 0.01, "{style:?} in its line");
+    }
+}
+
+#[test]
+fn a_break_in_a_character_border_takes_none_of_its_room() {
+    // The border's room is beside the last letter, inside the margin the text is aligned to.
+    for align in [Align::Left, Align::Right] {
+        let around = |to: usize| {
+            let mut d = bordered("One two", 0..3, Border::single(WIDTH));
+            let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            p.props.align = Some(align);
+            p.insert_text(3, &LINE_BREAK.to_string(), &Default::default()).unwrap();
+            d.format_range(&Pos::body(0, 0), &Pos::body(0, to), &|c| c.border = Some(Border::single(WIDTH))).unwrap();
+            let (para, lines) = boxes(&d);
+            assert!(lines[0].1[0].right() + WIDTH / 2.0 < para.lines[0].right + 0.01, "{align:?}: {:?}", lines[0].1);
+            lines[0].1[0]
+        };
+        assert_eq!(around(4), around(3), "{align:?}");
     }
 }
