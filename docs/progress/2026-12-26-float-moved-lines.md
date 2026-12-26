@@ -1,0 +1,1 @@
+- 2026-12-26 · Text that a floating table or object moves down starts where Word starts it: with its space before, below a top-and-bottom object that leaves no room for the space after, and with only the objects placed from its line moving along. An empty section-closing paragraph right after a table takes its line, as in Word 2013 and later.
