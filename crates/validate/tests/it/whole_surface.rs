@@ -101,8 +101,7 @@ fn unique_custom_properties_keep_duplicate_error() {
 #[test]
 fn absent_custom_properties_are_complete_and_inapplicable() {
     both_orders(Doc::minimal(), |r| {
-        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
-        assert!(r.coverage_notes.is_empty(), "{r:?}");
+        crate::assert_header_withheld_clean(r);
         assert!(r.checks_run.contains(&"PROP-DUP-NAME"), "{r:?}");
     });
 }
@@ -196,9 +195,8 @@ fn incomplete_graph_memberships_cannot_prove_unused_comment() {
 #[test]
 fn complete_graph_keeps_shared_comment_reference() {
     both_orders(graph_fanout(5, false), |r| {
-        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        crate::assert_header_withheld_clean(r);
         assert!(r.findings.is_empty(), "{r:?}");
-        assert!(r.coverage_notes.is_empty(), "{r:?}");
     });
 }
 
@@ -226,7 +224,7 @@ fn unowned_header(reached: bool) -> Doc {
 #[test]
 fn established_unowned_references_have_out_of_scope_coverage() {
     both_orders(unowned_header(false), |r| {
-        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        crate::assert_header_withheld_no_errors(r);
         assert!(r.findings.is_empty(), "{r:?}");
         assert_eq!(r.coverage_notes.iter().filter(|n| n.contains("out of scope") && n.contains("1 established-unowned")).count(), 1, "{r:?}");
     });

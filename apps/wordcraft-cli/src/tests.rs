@@ -274,29 +274,60 @@ fn every_file_opening_subcommand_reaches_the_open_with_a_non_unicode_name_but_no
     }
 }
 
-/// `validate`: PASS is 0; FAIL, INCOMPLETE and a file that can't be read are 1 (RFC-0018 rule 1.2); usage is 2.
+/// `validate` B4 exit-status matrix:
+/// - `0` only for complete success (`Verdict::Pass`, verified via `validate_exit_code`)
+/// - `1` for real failure (`Verdict::Fail`, even with required header withholdings)
+/// - `2` for required withholding / incomplete with no error (`Verdict::Incomplete`)
+/// - `3` for invocation, usage, or I/O failure.
 #[test]
-fn validate_exits_0_for_pass_1_for_anything_else_and_2_for_usage() {
+fn validate_exits_0_for_pass_1_for_fail_2_for_incomplete_and_3_for_usage_or_io() {
+    // 0: complete success (only `Verdict::Pass` maps to exit 0).
+    assert_eq!(validate_exit_code(wordcraft_validate::Verdict::Pass), 0);
+    assert_eq!(validate_exit_code(wordcraft_validate::Verdict::Fail), 1);
+    assert_eq!(validate_exit_code(wordcraft_validate::Verdict::Incomplete), 2);
+
     let dir = script_dir("validate-exit");
     let good = dir.join("good.docx");
     run(&args(&["run", "--template", "sample", "--save", &good.to_string_lossy()])).unwrap();
     let good = good.to_string_lossy().into_owned();
-    let (code, out, _) = exec(&["validate", &good]);
-    assert_eq!((code, out.lines().next()), (0, Some("PASS")));
-    let (code, out, _) = exec(&["validate", "--json", &good]);
-    assert_eq!(code, 0);
-    assert!(out.contains("\"verdict\""), "{out}");
+    // 2: unmeasured clean document has required Sol B header withholdings -> INCOMPLETE, exit 2 (never 0).
+    let (code, out, err) = exec(&["validate", &good]);
+    assert_eq!((code, out.lines().next(), err.as_str()), (2, Some("INCOMPLETE"), ""), "{out}");
+    assert!(out.contains("PKG-ZIP-VERSION-NEEDED withheld"), "{out}");
+    assert!(out.contains("PKG-DUP-ENTRY withheld"), "{out}");
+    assert!(out.contains("PKG-CASE-COLLISION withheld"), "{out}");
+    let (code, out, err) = exec(&["validate", "--json", &good]);
+    assert_eq!((code, err.as_str()), (2, ""), "{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["verdict"], "Incomplete");
+    assert_eq!(parsed["header_withholdings"].as_array().map(Vec::len), Some(3));
+
+    // 1: non-ZIP failure (Corrupt) -> FAIL, exit 1.
     let broken = dir.join("broken.docx");
     std::fs::write(&broken, b"not a zip").unwrap();
     let (code, out, _) = exec(&["validate".to_string(), broken.to_string_lossy().into_owned()]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.starts_with("FAIL") || out.starts_with("INCOMPLETE"), "{out}");
-    let (code, _, err) = exec(&["validate", "/definitely/not/there.docx"]);
-    assert_eq!(code, 1);
+    assert_eq!((code, out.lines().next()), (1, Some("FAIL")), "{out}");
+
+    // 1: real D5 failure alongside required header withholdings -> FAIL wins over INCOMPLETE, exit 1.
+    let bad_zip = validate_fixture_zip(&[("word/undeclared.bin", b"x")]);
+    let bad_file = dir.join("d5-fail.docx");
+    std::fs::write(&bad_file, bad_zip).unwrap();
+    let (code, out, _) = exec(&["validate".to_string(), bad_file.to_string_lossy().into_owned()]);
+    assert_eq!((code, out.lines().next()), (1, Some("FAIL")), "{out}");
+    assert!(out.contains("CT-UNDECLARED"), "{out}");
+    assert!(out.contains("PKG-ZIP-VERSION-NEEDED withheld"), "{out}");
+
+    // 3: I/O failure (missing file).
+    let (code, out, err) = exec(&["validate", "/definitely/not/there.docx"]);
+    assert_eq!((code, out.as_str()), (3, ""), "{err}");
     assert!(err.starts_with("error: /definitely/not/there.docx:"), "{err}");
-    usage(&["validate"]);
-    usage(&["validate", &good, &good]);
-    usage(&["validate", &good, "--bogus"]);
+
+    // 3: `validate` invocation/usage errors (distinct from INCOMPLETE's exit 2).
+    for argv in [vec!["validate"], vec!["validate", &good, &good], vec!["validate", &good, "--bogus"]] {
+        let (code, out, err) = exec(&argv);
+        assert_eq!((code, out.as_str()), (3, ""), "{argv:?}: {err}");
+        assert!(!err.is_empty(), "{argv:?}");
+    }
 }
 
 #[test]
@@ -913,7 +944,8 @@ fn validate_accepts_a_file_name_that_is_not_unicode() {
     let path = PathBuf::from(OsString::from_vec(name));
     std::fs::write(&path, bytes).unwrap();
     let raw = vec![OsString::from("validate"), path.into_os_string()];
-    assert_eq!(run(&raw), Ok(()), "a non-Unicode path validates and reports PASS");
+    let (code, out, err) = exec(&raw);
+    assert_eq!((code, out.lines().next(), err.as_str()), (2, Some("INCOMPLETE"), ""), "a non-Unicode path validates and reports INCOMPLETE");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -974,6 +1006,24 @@ fn human_report_escapes_document_controlled_text() {
     // its own JSON escape.
     let json = serde_json::to_string(&report).unwrap();
     assert!(json.contains("\\u001b"), "{json}");
+}
+
+/// B4: when `coverage_notes` is truncated by its note cap, `render_validate_report` still emits
+/// every named header withholding from `report.header_withholdings`.
+#[test]
+fn validate_human_report_preserves_header_withholdings_when_coverage_notes_truncated() {
+    let zip = validate_fixture_zip(&[]);
+    let mut report = wordcraft_validate::validate_bytes(&zip);
+    assert_eq!(report.verdict, wordcraft_validate::Verdict::Incomplete);
+    assert_eq!(report.header_withholdings.len(), 3);
+    // Simulate a filled coverage-note buffer that retained only the truncation marker.
+    report.coverage_notes = vec!["coverage-note budget exhausted; additional explanations omitted".to_string()];
+    let human = render_validate_report(&report);
+    assert!(human.starts_with("INCOMPLETE\n"), "{human}");
+    assert!(human.contains("note: coverage-note budget exhausted; additional explanations omitted\n"), "{human}");
+    assert!(human.contains("note: PKG-ZIP-VERSION-NEEDED withheld: outside measured #8233 scope, directory unestablished\n"), "{human}");
+    assert!(human.contains("note: PKG-DUP-ENTRY withheld: outside measured #8233 scope, directory unestablished\n"), "{human}");
+    assert!(human.contains("note: PKG-CASE-COLLISION withheld: outside measured #8233 scope, directory unestablished\n"), "{human}");
 }
 
 #[test]

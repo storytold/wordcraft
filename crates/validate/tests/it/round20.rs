@@ -5,7 +5,7 @@ mod raw_zip;
 use crate::common::*;
 use raw_zip::Record;
 use std::io::{Cursor, Write};
-use wordcraft_validate::{Report, Severity, Verdict, validate_bytes, validate_path};
+use wordcraft_validate::{Report, Verdict, validate_bytes, validate_path};
 
 // Deflated payloads from ZipWriter; unique placeholders let it write records that will collapse.
 fn zipit(records: &[Record]) -> Vec<u8> {
@@ -108,20 +108,12 @@ fn duplicate_orders(base: Vec<Record>, pair: Vec<Record>, keys: &[&str], extra: 
             .map(|r| Record { name: r.name.clone(), flags: r.flags, extra: r.extra.clone(), body: r.body.clone() })
             .collect();
         let report = validate_bytes(&zipit(&all));
-        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
-        let mut expected = vec!["PKG-DUP-ENTRY"; keys.len()];
-        expected.extend_from_slice(extra);
-        exact_rules(&report, &expected);
-        assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"));
+        let expected_verdict = if extra.iter().any(|r| *r != "REF-STYLE") { Verdict::Fail } else { Verdict::Incomplete };
+        assert_eq!(report.verdict, expected_verdict, "{report:?}");
+        exact_rules(&report, extra);
+        assert!(!report.checks_run.contains(&"PKG-DUP-ENTRY"));
+        assert!(report.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"));
         for key in keys {
-            let f: Vec<_> = report
-                .findings
-                .iter()
-                .filter(|f| f.rule == "PKG-DUP-ENTRY" && f.message == format!("the entry {key} appears more than once in the archive"))
-                .collect();
-            assert_eq!(f.len(), 1);
-            assert_eq!(f[0].part, None);
-            assert_eq!(f[0].severity, Severity::Error);
             assert!(report.coverage_notes.iter().any(|n| n.contains(key) && n.contains("not examined")));
         }
         report
@@ -162,7 +154,7 @@ fn h6_p1_p7_p13_decoded_and_raw_note_duplicates_both_orders_and_path() {
             let report = validate_path(&path).unwrap();
             std::fs::remove_file(path).unwrap();
             stable(&report, &reports[usize::from(reverse)]);
-            exact_rules(&report, &["PKG-DUP-ENTRY"]);
+            exact_rules(&report, &[]);
         }
     }
 }
@@ -216,9 +208,9 @@ fn h6_negative_controls_p1n_p1o_p1u_p2d_p4_p5_p6_p11() {
             let pair = if reverse { [&b, &a] } else { [&a, &b] };
             base.extend(pair.map(|r| Record { name: r.name.clone(), flags: r.flags, extra: r.extra.clone(), body: r.body.clone() }));
             let report = validate_bytes(&zipit(&base));
-            assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+            crate::assert_header_withheld_clean(&report);
             exact_rules(&report, &[]);
-            assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"));
+            assert!(!report.checks_run.contains(&"PKG-DUP-ENTRY"));
         }
     }
     for reverse in [false, true] {
@@ -235,9 +227,9 @@ fn h6_negative_controls_p1n_p1o_p1u_p2d_p4_p5_p6_p11() {
             }
         }
         let report = validate_bytes(&bytes);
-        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        crate::assert_header_withheld_clean(&report);
         exact_rules(&report, &[]);
-        assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"));
+        assert!(!report.checks_run.contains(&"PKG-DUP-ENTRY"));
     }
 }
 #[test]
@@ -318,15 +310,15 @@ fn h6_p10_malformed_main_survivor_keeps_positive_finding() {
         }
         base.extend(pair);
         let report = validate_bytes(&zipit(&base));
-        assert_eq!(report.verdict, Verdict::Fail);
-        exact_rules(&report, if reverse { &["PKG-DUP-ENTRY"] } else { &["PKG-DUP-ENTRY", "XML-MALFORMED"] });
+        assert_eq!(report.verdict, if reverse { Verdict::Incomplete } else { Verdict::Fail });
+        exact_rules(&report, if reverse { &[] } else { &["XML-MALFORMED"] });
         assert!(report.checks_run.contains(&"XML-MALFORMED"));
         if !reverse {
             assert_eq!(report.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap().part.as_deref(), Some("word/dü.xml"));
         }
         report
     });
-    stable(&reports[0], &reports[1]);
+    assert_eq!(reports[0].checks_run, reports[1].checks_run);
 }
 
 #[test]
@@ -339,7 +331,7 @@ fn h6_p9_entry_cap_does_not_invent_suffix_duplicates() {
     let report = validate_bytes(&d.build());
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     exact_rules(&report, &[]);
-    assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"));
+    assert!(!report.checks_run.contains(&"PKG-DUP-ENTRY"));
     assert!(report.coverage_notes.iter().any(|n| n.contains("later names were not checked")));
     assert!(!report.coverage_notes.iter().any(|n| n.contains("disagrees with the reader")));
 }

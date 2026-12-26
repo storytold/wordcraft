@@ -813,6 +813,174 @@
         ]
       },
       "type": "xml.rs::AttrValue"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "enum": [
+          {
+            "fields": [],
+            "variant": "R1"
+          },
+          {
+            "fields": [],
+            "variant": "R2"
+          },
+          {
+            "fields": [],
+            "variant": "R3"
+          },
+          {
+            "fields": [],
+            "variant": "R4"
+          },
+          {
+            "fields": [],
+            "variant": "R5"
+          },
+          {
+            "fields": [],
+            "variant": "R6"
+          }
+        ]
+      },
+      "type": "sol_b.rs::RowId"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "enum": [
+          {
+            "fields": [
+              {
+                "attributes": [],
+                "name": null,
+                "type": "& 'static str"
+              }
+            ],
+            "variant": "Refused"
+          },
+          {
+            "fields": [
+              {
+                "attributes": [],
+                "name": null,
+                "type": "& 'static str"
+              }
+            ],
+            "variant": "Clean"
+          }
+        ]
+      },
+      "type": "sol_b.rs::VersionOutcome"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "enum": [
+          {
+            "fields": [
+              {
+                "attributes": [],
+                "name": null,
+                "type": "VersionOutcome"
+              }
+            ],
+            "variant": "Certified"
+          },
+          {
+            "fields": [
+              {
+                "attributes": [],
+                "name": null,
+                "type": "& 'static str"
+              }
+            ],
+            "variant": "Withheld"
+          }
+        ]
+      },
+      "type": "sol_b.rs::RowStatus"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "struct": [
+          {
+            "attributes": [],
+            "name": "id",
+            "type": "RowId"
+          },
+          {
+            "attributes": [],
+            "name": "sha256",
+            "type": "Option < [u8 ; 32] >"
+          },
+          {
+            "attributes": [],
+            "name": "byte_len",
+            "type": "Option < usize >"
+          },
+          {
+            "attributes": [],
+            "name": "status",
+            "type": "RowStatus"
+          }
+        ]
+      },
+      "type": "sol_b.rs::SolBRow"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "struct": [
+          {
+            "attributes": [],
+            "name": "rule",
+            "type": "& 'static str"
+          },
+          {
+            "attributes": [],
+            "name": "row",
+            "type": "Option < & 'static str >"
+          },
+          {
+            "attributes": [],
+            "name": "reason",
+            "type": "& 'static str"
+          }
+        ]
+      },
+      "type": "sol_b.rs::HeaderWithholding"
+    },
+    {
+      "derive": "serde::Serialize",
+      "generics": "",
+      "shape": {
+        "struct": [
+          {
+            "attributes": [],
+            "name": "rule",
+            "type": "& 'static str"
+          },
+          {
+            "attributes": [],
+            "name": "row",
+            "type": "Option < & 'static str >"
+          },
+          {
+            "attributes": [],
+            "name": "reason",
+            "type": "& 'static str"
+          }
+        ]
+      },
+      "type": "sol_b.rs::HeaderWithholding"
     }
   ]
 }

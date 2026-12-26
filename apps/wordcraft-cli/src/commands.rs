@@ -302,6 +302,13 @@ fn render_validate_report(report: &wordcraft_validate::Report) -> String {
     for note in &report.coverage_notes {
         out.push_str(&format!("note: {}\n", escape_report_text(note)));
     }
+    // Preserve named header withholdings even when `coverage_notes` hit its truncation cap (B4).
+    for withheld in &report.header_withholdings {
+        let line = wordcraft_validate::format_header_withholding(withheld);
+        if !report.coverage_notes.iter().any(|n| n == &line) {
+            out.push_str(&format!("note: {}\n", escape_report_text(&line)));
+        }
+    }
     out
 }
 
@@ -932,11 +939,21 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     Ok(())
 }
 
-/// `validate`: 0 for PASS, 1 for any other verdict or a file that can't be read (RFC-0018 rule 1.2 has no other code;
-/// the verdict is in the report).
+/// B4 exit-status mapping for `validate`:
+/// `0` only for complete success (`PASS`), `1` for a real failure (`FAIL`, even with gaps),
+/// `2` for a required withholding with no error (`INCOMPLETE`). Invocation/I/O errors exit `3`.
+fn validate_exit_code(verdict: wordcraft_validate::Verdict) -> u8 {
+    match verdict {
+        wordcraft_validate::Verdict::Pass => 0,
+        wordcraft_validate::Verdict::Fail => 1,
+        wordcraft_validate::Verdict::Incomplete => 2,
+    }
+}
+
+/// `validate`: 0 for PASS, 1 for FAIL, 2 for INCOMPLETE, 3 for invocation/I/O failure (B4 ruling).
 fn validate(a: ValidateArgs, io: &mut Io) -> Result<u8> {
     let report =
-        wordcraft_validate::validate_path(&a.file).map_err(|e| CliError::Failed(escape_text(&format!("{}: {e}", a.file.display()), false)))?;
+        wordcraft_validate::validate_path(&a.file).map_err(|e| CliError::ValidateIo(escape_text(&format!("{}: {e}", a.file.display()), false)))?;
     let written = if a.json {
         let json = serde_json::to_string_pretty(&report).unwrap_or_default();
         write_stdout(io, |o| writeln!(o, "{json}"))
@@ -946,12 +963,9 @@ fn validate(a: ValidateArgs, io: &mut Io) -> Result<u8> {
     match written {
         // A reader closing early must not turn a FAIL or INCOMPLETE verdict into PASS.
         Ok(()) | Err(CliError::StdoutClosed) => {}
-        Err(error) => return Err(error),
+        Err(error) => return Err(CliError::ValidateIo(error.to_string())),
     }
-    Ok(match report.verdict {
-        wordcraft_validate::Verdict::Pass => 0,
-        wordcraft_validate::Verdict::Fail | wordcraft_validate::Verdict::Incomplete => 1,
-    })
+    Ok(validate_exit_code(report.verdict))
 }
 
 #[cfg(test)]

@@ -24,8 +24,6 @@ const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custo
 /// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
-    "PKG-DUP-ENTRY",
-    "PKG-CASE-COLLISION",
     "PKG-NO-CONTENT-TYPES",
     "PKG-NO-MAIN",
     "XML-DOCTYPE",
@@ -111,7 +109,7 @@ fn assert_clean(report: &Report) {
 #[test]
 fn minimal_document_passes_with_every_check_run() {
     let report = validate(&Doc::minimal());
-    assert_eq!(report.verdict, Verdict::Pass);
+    crate::assert_header_withheld_clean(&report);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     assert_eq!(report.checks_run, ALL_CHECKS);
 }
@@ -151,7 +149,7 @@ fn rich_document_passes() {
         r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    crate::assert_header_withheld_clean(&report);
     assert_clean(&report);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -216,8 +214,11 @@ fn pkg_dup_entry() {
     d.set("word/dB.xml", b"<b/>".to_vec());
     let zip = replace_all(&d.build(), b"word/dB.xml", b"word/dA.xml");
     let report = validate_bytes(&zip);
-    assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-DUP-ENTRY", None);
+    // Sol B priced surrender: unmeasured PKG-DUP-ENTRY is withheld instead of graded.
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(!has(&report, "PKG-DUP-ENTRY"), "{report:?}");
+    assert!(report.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for word/dA.xml")), "{report:?}");
 }
 
 /// Two byte-distinct legacy-encoded entry names that map to the same UTF-8 replacement character must not trigger `PKG-DUP-ENTRY`.
@@ -236,7 +237,7 @@ fn legacy_encoded_distinct_names_do_not_fire_pkg_dup_entry() {
     );
 }
 
-/// Two identical legacy-encoded entry names must trigger `PKG-DUP-ENTRY`.
+/// Two identical legacy-encoded entry names keep D5 duplicate-record bookkeeping while PKG-DUP-ENTRY withholds under Sol B.
 #[test]
 fn legacy_encoded_duplicate_names_fire_pkg_dup_entry() {
     let mut d = Doc::minimal();
@@ -245,18 +246,21 @@ fn legacy_encoded_duplicate_names_fire_pkg_dup_entry() {
     let zip = replace_all(&d.build(), b"word/dA.xml", b"word/d\x80.xml");
     let zip = replace_all(&zip, b"word/dB.xml", b"word/d\x80.xml");
     let report = validate_bytes(&zip);
-    assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-DUP-ENTRY", None);
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(!has(&report, "PKG-DUP-ENTRY"), "{report:?}");
+    assert!(report.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for ")), "{report:?}");
 }
 
-/// Part names differing only by ASCII case trigger `PKG-CASE-COLLISION`.
+/// Under Sol B, unmeasured `PKG-CASE-COLLISION` grades disappear and withhold instead.
 #[test]
 fn case_variant_duplicate_document_part() {
     let mut d = Doc::minimal();
     d.set("Word/document.xml", document_xml(r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-CASE-COLLISION", None);
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(!has(&report, "PKG-CASE-COLLISION"), "{report:?}");
+    assert!(report.header_withholdings.iter().any(|w| w.rule == "PKG-CASE-COLLISION"), "{report:?}");
 }
 
 /// §2 canary: an archive the zip reader accepts but the raw central-directory parser rejects must be
@@ -282,8 +286,12 @@ fn pkg_case_collision() {
     d.set("word/media/Image.png", b"\x89PNG".to_vec());
     d.set("word/media/image.png", b"\x89PNG".to_vec());
     let report = validate(&d);
+    // Sol B priced surrender: unmeasured PKG-CASE-COLLISION is withheld instead of graded
+    // (CT-UNDECLARED on the undeclared .png parts still makes the overall verdict Fail per B4).
     assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-CASE-COLLISION", None);
+    assert!(!has(&report, "PKG-CASE-COLLISION"), "{report:?}");
+    assert!(report.header_withholdings.iter().any(|w| w.rule == "PKG-CASE-COLLISION"), "{report:?}");
+    assert_finding(&report, "CT-UNDECLARED", Some("word/media/Image.png"));
 }
 
 #[test]
@@ -338,7 +346,7 @@ fn main_typed_as(main_ct: &str) -> Report {
 fn ct_main_type_accepts_template() {
     let report = main_typed_as(CT_TEMPLATE_MAIN);
     assert!(!has(&report, "CT-MAIN-TYPE"), "{:?}", report.findings);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_clean(&report);
 }
 
@@ -347,7 +355,7 @@ fn ct_main_type_accepts_template() {
 fn ct_main_type_accepts_macro_enabled_document() {
     let report = main_typed_as(CT_MACRO_MAIN);
     assert!(!has(&report, "CT-MAIN-TYPE"), "{:?}", report.findings);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_clean(&report);
 }
 
@@ -356,7 +364,7 @@ fn ct_main_type_accepts_macro_enabled_document() {
 fn ct_main_type_accepts_macro_enabled_template() {
     let report = main_typed_as(CT_MACRO_TEMPLATE_MAIN);
     assert!(!has(&report, "CT-MAIN-TYPE"), "{:?}", report.findings);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_clean(&report);
 }
 
@@ -420,7 +428,7 @@ fn xml_doctype_main_part_distinguishes_measured_forms() {
         (r#"<!DOCTYPE w:document [<!ENTITY ok "x">]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA #IMPLIED>]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE w:document SYSTEM 'wordcraft-test.dtd'>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
-        ("<!DOCTYPE\tw:document>", "hello", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+        ("<!DOCTYPE\tw:document>", "hello", Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
     ] {
         let body = format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
         doc.set("word/document.xml", with_doctype(document_xml(&body), declaration));
@@ -474,7 +482,7 @@ fn xml_doctype_relationships_and_other_xml_parts_distinguish_evidence() {
     let unprobed_part = "customXml/data.dat";
     doc.add_with_override(unprobed_part, "application/xml", "<!DOCTYPE data><data/>");
     let report = validate(&doc);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     let finding = assert_finding(&report, "XML-DOCTYPE", Some(unprobed_part));
     assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
 
@@ -550,13 +558,18 @@ fn xml_doctype_in_footnotes_relationships_warns() {
     doc.set("word/media/note.png", b"\x89PNG\r\n\x1a\n".to_vec());
     let rel =
         r#"<Relationship Id="rImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/note.png"/>"#;
-    for (declaration, verdict) in [
-        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Verdict::Pass),
-        (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#, Verdict::Incomplete),
+    for (declaration, expect_attlist_incomplete) in [
+        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, false),
+        (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#, true),
     ] {
         doc.set(part, with_doctype(rels_xml(rel), declaration));
         let report = validate(&doc);
-        assert_eq!(report.verdict, verdict, "{report:?}");
+        if expect_attlist_incomplete {
+            assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
+        } else {
+            crate::assert_header_withheld_clean(&report);
+        }
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
         assert_eq!(report.findings.len(), 1, "{report:?}");
@@ -578,7 +591,7 @@ fn xml_doctype_internal_entity_in_diagram_definitions_warns() {
             format!(r#"<!DOCTYPE dgm:{root} [<!ENTITY greeting "hello">]><dgm:{root} xmlns:dgm="{ns}"/>"#),
         );
         let report = validate(&doc);
-        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
         assert_eq!(report.findings.len(), 1, "{report:?}");
@@ -618,7 +631,7 @@ fn xml_doctype_attlist_in_diagram_layout_warns() {
         r#"<!DOCTYPE dgm:layoutDef [<!ATTLIST dgm:layoutDef name CDATA "sample">]><dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>"#,
     );
     let report = validate(&doc);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
     assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     assert_eq!(report.findings.len(), 1, "{report:?}");
@@ -634,7 +647,7 @@ fn xml_doctype_external_identifier_in_diagram_layout_warns() {
         r#"<!DOCTYPE dgm:layoutDef SYSTEM "test.dtd"><dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>"#,
     );
     let report = validate(&doc);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
     assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     assert_eq!(serde_json::to_value(finding).unwrap()["evidence"], "ByConstruction");
@@ -649,7 +662,7 @@ fn xml_doctype_external_identifier_in_xhtml_altchunk_warns() {
     doc.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="../{part}"/>"#));
     doc.add_with_override(part, "application/xhtml+xml", r#"<!DOCTYPE html PUBLIC "-//Example//DTD Test//EN" "test.dtd"><html><body/></html>"#);
     let report = validate(&doc);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
     assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     assert_eq!(report.findings.len(), 1, "{report:?}");
@@ -691,7 +704,7 @@ fn xml_doctype_batch1_part_roles_grade_error_observed_in_attlist_and_external() 
         for (declaration, verdict, severity, evidence) in [
             (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
             (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
-            (format!("<!DOCTYPE {root}>"), Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+            (format!("<!DOCTYPE {root}>"), Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
         ] {
             let mut doc = Doc::minimal();
             doc.add_with_override(part, content_type, format!("{declaration}{xml}"));
@@ -716,7 +729,7 @@ fn xml_doctype_batch1_part_roles_grade_error_observed_in_attlist_and_external() 
     for (declaration, verdict, severity, evidence) in [
         (r#"<!DOCTYPE item [<!ATTLIST item probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE item SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
-        ("<!DOCTYPE item>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+        ("<!DOCTYPE item>", Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
     ] {
         let mut doc = Doc::minimal();
         doc.set_doc_rels(&format!(r#"<Relationship Id="rCx" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/>"#));
@@ -752,7 +765,7 @@ fn xml_doctype_batch2a_part_roles_grade_error_observed_in_attlist_and_external()
         for (declaration, verdict, severity, evidence) in [
             (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
             (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
-            (format!("<!DOCTYPE {root}>"), Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+            (format!("<!DOCTYPE {root}>"), Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
         ] {
             let mut doc = Doc::minimal();
             doc.add_with_override(part, content_type, format!("{declaration}{xml}"));
@@ -807,7 +820,7 @@ fn xml_doctype_batch2b_diagram_data_grades_error_observed_while_definitions_warn
     for (declaration, verdict, severity, evidence) in [
         (r#"<!DOCTYPE dgm:dataModel [<!ATTLIST dgm:dataModel probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE dgm:dataModel SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
-        ("<!DOCTYPE dgm:dataModel>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+        ("<!DOCTYPE dgm:dataModel>", Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
     ] {
         let mut doc = Doc::minimal();
         doc.add_with_override(data_part, data_ct, format!(r#"{declaration}<dgm:dataModel xmlns:dgm="{ns}"/>"#));
@@ -831,7 +844,7 @@ fn xml_doctype_batch2b_diagram_data_grades_error_observed_while_definitions_warn
             format!(r#"<!DOCTYPE dgm:{root} SYSTEM "wordcraft-test.dtd"><dgm:{root} xmlns:dgm="{ns}"/>"#),
         );
         let report = validate(&doc);
-        assert_eq!(report.verdict, Verdict::Pass, "{part}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{part}: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{part}");
     }
@@ -849,7 +862,7 @@ fn xml_doctype_batch2a_story_owner_rels_grade_error_observed_in_attlist_and_exte
         for (declaration, verdict, severity, evidence) in [
             (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
             (r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
-            ("<!DOCTYPE Relationships>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+            ("<!DOCTYPE Relationships>", Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
         ] {
             let mut doc = Doc::minimal();
             doc.add_with_override(owner, owner_ct, owner_xml.clone());
@@ -999,7 +1012,7 @@ fn xml_doctype_ambiguous_rels_owner_grades_warning_by_construction() {
         doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
         let zip = replace_all(&doc.build(), b"word/header2.xml", b"word/header1.xml");
         let report = validate_bytes(&zip);
-        assert_finding(&report, "PKG-DUP-ENTRY", None);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for word/header1.xml")), "{report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "duplicate entry: {declaration}");
     }
@@ -1056,7 +1069,7 @@ fn xml_doctype_classificationlabels_external_public_warns_while_system_errors() 
         );
         doc.set("_rels/.rels", pkg_rels.clone());
         let report = validate(&doc);
-        assert_eq!(report.verdict, Verdict::Pass, "{part} PUBLIC: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{part} PUBLIC: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
@@ -1109,7 +1122,7 @@ fn xml_doctype_webextension_external_public_warns_while_system_errors() {
         );
         link_webext(&mut doc);
         let report = validate(&doc);
-        assert_eq!(report.verdict, Verdict::Pass, "{part} PUBLIC: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{part} PUBLIC: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
@@ -1291,7 +1304,7 @@ fn xml_doctype_requires_readable_declaration_evidence() {
     let lookalikes = "<!-- <!DOCTYPE w:document> --><?test <!DOCTYPE w:document>?>";
     doc.set("word/document.xml", with_doctype(xml, lookalikes));
     let report = validate(&doc);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(report.findings.is_empty(), "{report:?}");
 
     for declaration in [lookalikes, "<!DOCTYPE w:document>"] {
@@ -1347,7 +1360,7 @@ fn xml_malformed_unreferenced_is_a_warning_and_verdict_stays_pass() {
     let mut d = Doc::minimal();
     d.set("word/junk.xml", b"<junk>".to_vec());
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "XML-MALFORMED", Some("word/junk.xml"));
     assert_eq!(f.severity, Severity::Warning);
     assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed);
@@ -1398,7 +1411,7 @@ fn utf16_document_part_is_valid() {
     let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?><w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
     d.set("word/document.xml", utf16_le_with_bom(&xml));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(!has(&report, "XML-INVALID-CHAR"));
     assert!(!has(&report, "XML-MALFORMED"), "{:?}", report.findings);
 }
@@ -1798,10 +1811,10 @@ fn ct_dup_main_unreferenced_extra_part() {
     let mut d = Doc::minimal();
     d.add_with_override("word/extra.xml", CT_MAIN, format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}"><w:body/></w:document>"#));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert!(!has(&report, "CT-DUP-MAIN"));
     assert_eq!(
-        report.coverage_notes,
+        crate::non_header_notes(&report),
         [
             "CT-DUP-MAIN: word/extra.xml also carries the main document content type; the package officeDocument relationship selects word/document.xml"
         ]
@@ -2021,14 +2034,15 @@ fn ct_dup_main_default_counts_parts_but_excludes_the_manifest() {
     let types = String::from_utf8(content_types_xml(&[], &[])).unwrap().replace("application/xml", CT_MAIN);
     d.set("[Content_Types].xml", types);
     let single = validate(&d);
-    assert_eq!(single.verdict, Verdict::Pass);
-    assert!(single.findings.is_empty() && single.coverage_notes.is_empty());
+    crate::assert_header_withheld_clean(&single);
+    assert!(single.findings.is_empty());
     d.set("word/extra.xml", document_xml("<w:p/>"));
     let extra = validate(&d);
-    assert_eq!(extra.verdict, Verdict::Pass);
+    crate::assert_header_withheld_no_errors(&extra);
     assert!(extra.findings.is_empty());
-    assert_eq!(extra.coverage_notes.len(), 1);
-    assert!(extra.coverage_notes[0].starts_with("CT-DUP-MAIN: word/extra.xml "));
+    let extra_notes = crate::non_header_notes(&extra);
+    assert_eq!(extra_notes.len(), 1);
+    assert!(extra_notes[0].starts_with("CT-DUP-MAIN: word/extra.xml "));
     assert_eq!(single.checks_run, ALL_CHECKS);
     assert_eq!(extra.checks_run, ALL_CHECKS);
 }
@@ -2289,7 +2303,7 @@ fn id_docpr_dup_is_a_warning() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><wp:docPr id="1" name="a"/></w:r><w:r><wp:docPr id="1" name="b"/></w:r></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "ID-DOCPR-DUP", Some("word/document.xml"));
     assert_eq!(f.severity, Severity::Warning);
 }
@@ -2299,7 +2313,7 @@ fn id_bookmark_dup_is_a_warning() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:bookmarkStart w:id="1" w:name="a"/><w:bookmarkEnd w:id="1"/><w:bookmarkStart w:id="1" w:name="b"/></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "ID-BOOKMARK-DUP", Some("word/document.xml"));
     assert_eq!(f.severity, Severity::Warning);
 }
@@ -2318,7 +2332,7 @@ fn bookmark_unpaired_in_comments() {
     let mut d = Doc::minimal();
     d.add_linked("word/comments.xml", CT_COMMENTS, comments(r#"<w:comment w:id="1"><w:p><w:bookmarkStart w:id="7" w:name="bm"/></w:p></w:comment>"#));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "BOOKMARK-UNPAIRED", Some("word/comments.xml"));
     assert_eq!(f.severity, Severity::Warning);
     assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
@@ -2341,7 +2355,7 @@ fn id_revision_dup_is_a_warning() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:ins w:id="1"><w:r><w:t>a</w:t></w:r></w:ins><w:ins w:id="1"><w:r><w:t>b</w:t></w:r></w:ins></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "ID-REVISION-DUP", Some("word/document.xml"));
     assert_eq!(f.severity, Severity::Warning);
 }
@@ -2442,7 +2456,7 @@ fn correct_header_reference_does_not_fire() {
     );
     d.set_document(r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(!has(&report, "REF-HEADER"), "{:?}", report.findings);
 }
 
@@ -2459,7 +2473,7 @@ fn ref_style_is_a_warning() {
     );
     d.set_document(r#"<w:p><w:pPr><w:pStyle w:val="Missing"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "REF-STYLE", Some("word/document.xml"));
     assert_eq!(f.severity, Severity::Warning);
 }
@@ -2479,7 +2493,7 @@ fn num_dangling() {
     );
     d.set_document(r#"<w:p><w:pPr><w:numPr><w:numId w:val="5"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_finding(&report, "NUM-DANGLING", Some("word/document.xml"));
 }
 
@@ -2497,7 +2511,7 @@ fn num_dangling_definition_side() {
         r#"<Relationship Id="rN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_finding(&report, "NUM-DANGLING", Some("word/numbering.xml"));
 }
 
@@ -2686,7 +2700,7 @@ fn style_num_id_is_checked() {
         r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_finding(&report, "NUM-DANGLING", Some("word/styles.xml"));
 }
 
@@ -2728,7 +2742,7 @@ fn commentex_link() {
         r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/><Relationship Id="rCE" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/commentsExtended" Target="commentsExtended.xml"/>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "COMMENTEX-LINK", Some("word/commentsExtended.xml"));
     assert!(f.evidence == wordcraft_validate::Evidence::Inferred);
     assert!(report.checks_run.contains(&"COMMENTEX-LINK"), "the rule runs when commentsExtended.xml exists");
@@ -2784,7 +2798,7 @@ fn commentex_durable_id_without_counterpart() {
         r#"<Relationship Id="rCI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/commentsIds" Target="commentsIds.xml"/>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_finding(&report, "COMMENTEX-LINK", Some("word/commentsIds.xml"));
 }
 
@@ -2995,7 +3009,7 @@ fn fld_word_accepted_spellings() {
             let chars: String = sequence.iter().map(|value| format!(r#"<w:fldChar w:fldCharType="{value}"/>"#)).collect();
             d.set_document(&format!("<w:p><w:r>{chars}</w:r></w:p>"));
             let report = validate(&d);
-            if report.verdict != Verdict::Pass {
+            if report.verdict != Verdict::Incomplete || !report.findings.is_empty() || !crate::non_header_notes(&report).is_empty() {
                 failures.push(format!("{sequence:?}: {report:?}"));
             }
         }
@@ -4639,7 +4653,7 @@ fn alternate_content_cell_is_not_flagged() {
         r#"<w:tbl><w:tr><w:tc><mc:AlternateContent><mc:Choice Requires="w"><w:p/></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent></w:tc></w:tr></w:tbl>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(!has(&report, "STRUCT-TC-NO-P"), "a cell whose content is in mc:Choice must not be flagged: {:?}", report.findings);
     assert!(
         report.coverage_notes.iter().any(|n| n.contains("AlternateContent")),
@@ -4664,7 +4678,7 @@ fn struct_deltext_is_a_warning() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:del w:id="1"><w:r><w:t>x</w:t></w:r></w:del></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "STRUCT-DELTEXT", Some("word/document.xml"));
     assert_eq!(f.severity, Severity::Warning);
 }
@@ -4674,7 +4688,7 @@ fn struct_deltext_outside_del_is_a_warning() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><w:delText>x</w:delText></w:r></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "STRUCT-DELTEXT", Some("word/document.xml"));
     assert_eq!(f.severity, Severity::Warning);
 }
@@ -4684,7 +4698,7 @@ fn struct_move_unpaired_is_a_warning() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:moveFromRangeStart w:id="1" w:name="A"/></w:p>"#);
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "STRUCT-MOVE-UNPAIRED", Some("word/document.xml"));
     assert_eq!(f.severity, Severity::Warning);
 }
@@ -4696,7 +4710,7 @@ fn move_name_mismatch_fires() {
         r#"<w:p><w:moveFromRangeStart w:id="1" w:name="A"/><w:moveFromRangeEnd w:id="1"/><w:moveToRangeStart w:id="2" w:name="B"/><w:moveToRangeEnd w:id="2"/></w:p>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     assert_finding(&report, "STRUCT-MOVE-UNPAIRED", Some("word/document.xml"));
 }
 
@@ -4752,7 +4766,7 @@ fn unattached_schema_notes(report: &Report) -> impl Iterator<Item = &str> {
 #[test]
 fn custom_xml_schema_unattached() {
     let report = validate(&custom_xml_schema_doc(false));
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert_clean(&report);
     assert!(!has(&report, "CUSTOMXML-SCHEMA"), "{report:?}");
     assert!(report.checks_run.contains(&"CUSTOMXML-SCHEMA"), "{report:?}");
@@ -4765,7 +4779,7 @@ fn custom_xml_schema_unattached() {
 #[test]
 fn custom_xml_schema_attached_does_not_fire() {
     let report = validate(&custom_xml_schema_doc(true));
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(!has(&report, "CUSTOMXML-SCHEMA"), "{report:?}");
     assert!(unattached_schema_notes(&report).next().is_none(), "{report:?}");
 }
@@ -4796,7 +4810,7 @@ fn unused_media_magic_warns() {
         r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!(f.severity, Severity::Warning);
     assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
@@ -4853,7 +4867,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
         r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.jpg"/>"#,
     );
     let report = validate(&unused_jpg);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.jpg"));
     assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
 
@@ -4911,7 +4925,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
         r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
     );
     let report = validate(&unused_gif_png);
-    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.verdict, Verdict::Incomplete);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
 }
@@ -5084,9 +5098,9 @@ fn unreadable_entry_after_a_duplicate_keeps_its_own_identity() {
     let bytes = replace_all(&d.build(), b"word/style0.xml", b"word/styles.xml");
     let zip = claim_entry_method(&bytes, "word/comments.xml", 12); // BZIP2: unsupported here
     let report = validate_bytes(&zip);
-    // The PKG-DUP-ENTRY Error makes this run FAIL, not PASS; the point is where the unreadable
-    // entry's identity lands, not the verdict.
-    assert_eq!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+    // PKG-DUP-ENTRY is withheld under Sol B, and NUM-DANGLING is a Warning; the verdict is
+    // Incomplete from the header withholdings and the unreadable comments entry.
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(
         report.coverage_notes.iter().any(|n| n.contains("word/comments.xml")),
         "the coverage note must name the part that actually failed: {:?}",
@@ -5333,7 +5347,7 @@ fn commentex_hex_identifiers_join_despite_case() {
         r#"<Relationship Id="rCE" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/commentsExtended" Target="commentsExtended.xml"/>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(!has(&report, "COMMENTEX-LINK"), "hex identifiers that differ only in case must join: {:?}", report.findings);
 }
 
@@ -5376,7 +5390,7 @@ fn del_close_inside_alternate_content_does_not_suppress_later_finding() {
     ));
     let report = validate(&d);
     assert_finding(&report, "STRUCT-DELTEXT", Some("word/document.xml"));
-    assert_eq!(report.verdict, Verdict::Pass, "a surviving late finding must be a warning-only run: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "a surviving late finding must be a warning-only run: {:?}", report.findings);
 }
 
 #[test]
@@ -5390,7 +5404,7 @@ fn utf16_styles_numbering_reference_is_checked() {
         r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert_finding(&report, "NUM-DANGLING", Some("word/styles.xml"));
 }
 
@@ -5664,7 +5678,7 @@ fn glossary_doc(gloss_styles_first: bool) -> Doc {
 fn main_styles_are_used_regardless_of_glossary_styles_order() {
     for gloss_first in [true, false] {
         let report = validate(&glossary_doc(gloss_first));
-        assert_eq!(report.verdict, Verdict::Pass, "order {gloss_first}: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "order {gloss_first}: {:?}", report.findings);
         assert_finding(&report, "NUM-DANGLING", Some("word/stylesMain.xml"));
         assert!(
             !report.findings.iter().any(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/stylesGloss.xml")),
@@ -5704,7 +5718,7 @@ fn renamed_item_props_part_gets_schema_note() {
     );
     d.add_with_override("word/settings.xml", CT_SETTINGS, format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{W_NS}"/>"#));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(unattached_schema_notes(&report).any(|note| note.starts_with("custom XML part customXml/props.xml ")), "{report:?}");
 }
 
@@ -5770,7 +5784,7 @@ fn owner_scoped_numbering_references_fire_at_their_own_part() {
             d.entries.reverse();
         }
         let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Pass, "reverse {reverse}: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "reverse {reverse}: {:?}", report.findings);
         assert_finding(&report, "NUM-DANGLING", Some("word/document.xml"));
         assert_finding(&report, "NUM-DANGLING", Some("word/glossary.xml"));
     }
@@ -5811,7 +5825,7 @@ fn owner_scoped_style_references_fire_at_their_own_part() {
             d.entries.reverse();
         }
         let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Pass, "reverse {reverse}: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "reverse {reverse}: {:?}", report.findings);
         assert_finding(&report, "REF-STYLE", Some("word/document.xml"));
         assert_finding(&report, "REF-STYLE", Some("word/glossary.xml"));
     }
@@ -5851,7 +5865,7 @@ fn missing_owner_relationship_does_not_widen_the_scope() {
             d.entries.reverse();
         }
         let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Pass, "reverse {reverse}: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "reverse {reverse}: {:?}", report.findings);
         assert!(
             !report.findings.iter().any(|f| f.rule == "REF-STYLE" && f.part.as_deref() == Some("word/document.xml")),
             "reverse {reverse}: a main reference must not widen into a by-content-type styles part: {:?}",
@@ -5886,7 +5900,7 @@ fn skipped_alternate_content_style_num_id_does_not_fire() {
         r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     let findings: Vec<&Finding> = report.findings.iter().filter(|f| f.rule == "NUM-DANGLING").collect();
     assert_eq!(findings.len(), 1, "the skipped branch must not fire: {:?}", report.findings);
     assert_finding(&report, "NUM-DANGLING", Some("word/styles.xml"));
@@ -5939,7 +5953,7 @@ fn blip_link_to_external_image_relationship_does_not_fire() {
     );
     d.set("word/document.xml", doc.into_bytes());
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "a genuine external link is legitimate: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "a genuine external link is legitimate: {:?}", report.findings);
     assert!(!has(&report, "REL-TYPED"), "a genuine external link is legitimate: {:?}", report.findings);
 }
 
@@ -5993,7 +6007,7 @@ fn styles_part_named_without_xml_is_decoded_by_content_type() {
         ),
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert_finding(&report, "NUM-DANGLING", Some("word/styles.dat"));
 }
 
@@ -6009,7 +6023,7 @@ fn custom_xml_props_part_named_without_xml_is_decoded_by_content_type() {
     );
     d.add_with_override("word/settings.xml", CT_SETTINGS, format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{W_NS}"/>"#));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(unattached_schema_notes(&report).any(|note| note.starts_with("custom XML part customXml/props.dat ")), "{report:?}");
 }
 
@@ -6147,7 +6161,7 @@ fn comments_ids_finding_keeps_its_own_part() {
         ),
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     let links: Vec<&Finding> = report.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
     assert_eq!(links.len(), 1, "the unmatched durableId must fire once, at its own part: {:?}", report.findings);
     assert_eq!(links[0].part.as_deref(), Some("word/commentsIdsGloss.xml"));
@@ -6298,7 +6312,7 @@ fn foreign_namespace_alternate_content_close_does_not_break_suppression() {
         r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(
         !report.findings.iter().any(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")),
         "a foreign-namespace same-name close must not unbalance suppression: {:?}",
@@ -6322,7 +6336,7 @@ fn skipped_nested_num_does_not_clear_active_outer_reference() {
         r#"<Relationship Id="rN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(
         !report.findings.iter().any(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/numbering.xml")),
         "the skipped nested w:num must not erase the active outer w:abstractNumId: {:?}",
@@ -6408,7 +6422,7 @@ fn style_dup_id_fires_once_case_folded() {
         r#"<w:style w:type="paragraph" w:styleId="Dup"><w:name w:val="One"/></w:style><w:style w:type="paragraph" w:styleId="DUP"><w:name w:val="Two"/></w:style><w:style w:type="paragraph" w:styleId="Dup"><w:name w:val="Three"/></w:style>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     let f = assert_finding(&report, "STYLE-DUP-ID", Some("word/styles.xml"));
     assert_eq!(f.severity, Severity::Warning);
     assert_eq!(report.findings.iter().filter(|x| x.rule == "STYLE-DUP-ID").count(), 1);
@@ -6444,7 +6458,7 @@ fn style_reserved_names_with_their_types_are_clean() {
         r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/></w:style><w:style w:type="numbering" w:styleId="NoList"><w:name w:val="No List"/></w:style><w:style w:type="table" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:tblPr><w:tblCellMar/></w:tblPr></w:style><w:style w:type="character" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font"/></w:style><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     for rule in ["STYLE-DUP-ID", "STYLE-DUP-NAME", "STYLE-RESERVED-NAME", "STYLE-RESERVED-ID", "STYLE-COUNT", "STYLE-ID-LENGTH"] {
         assert!(!has(&report, rule), "{rule} fired: {:?}", report.findings);
     }
@@ -6508,7 +6522,7 @@ fn font_dup_name_case_variants_warn() {
         r#"<Relationship Id="rF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     let f = assert_finding(&report, "FONT-DUP-NAME", Some("word/fontTable.xml"));
     assert_eq!(f.severity, Severity::Warning);
     assert_eq!(report.findings.iter().filter(|x| x.rule == "FONT-DUP-NAME").count(), 1);
@@ -6694,7 +6708,7 @@ fn ct_mismatch_skipped_contentpart_is_exemption_only() {
             let report = validate(&d);
             assert!(!has(&report, "CT-MISMATCH"), "{ct}, {element}: {:?}", report.findings);
             assert!(!has(&report, "CONTENTPART-TYPE"), "{ct}, {element}: {:?}", report.findings);
-            assert_eq!(report.verdict, Verdict::Pass, "{ct}, {element}: {:?}", report.findings);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{ct}, {element}: {:?}", report.findings);
             assert!(report.coverage_notes.iter().any(|n| n.contains("AlternateContent")), "{:?}", report.coverage_notes);
         }
     }
@@ -6736,7 +6750,7 @@ fn ct_mismatch_active_and_skipped_contentparts_are_both_exempt() {
         "text/xml",
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{:?}", report.findings);
     assert!(!has(&report, "CT-MISMATCH"), "{:?}", report.findings);
     assert!(!has(&report, "CONTENTPART-TYPE"), "{:?}", report.findings);
 }
@@ -6767,7 +6781,7 @@ fn ct_mismatch_native_ink_contentpart_is_exemption_only() {
             let report = validate(&d);
             assert!(!has(&report, "CT-MISMATCH"), "skipped={skipped}, {element}: {:?}", report.findings);
             assert!(!has(&report, "CONTENTPART-TYPE"), "{:?}", report.findings);
-            assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{:?}", report.findings);
         }
     }
 }
@@ -6837,9 +6851,12 @@ fn fredapps_2_office_document_uri() {
         let report = validate_bytes(&d.build());
         assert_eq!(has(&report, "PKG-NO-MAIN"), !valid, "{kind}: {report:?}");
         if valid {
-            let expected =
-                if kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" { Verdict::Incomplete } else { Verdict::Pass };
-            assert_eq!(report.verdict, expected, "{report:?}");
+            if kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
+                assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+                assert!(report.coverage_notes.iter().any(|n| n.contains("Strict")), "{report:?}");
+            } else {
+                crate::assert_header_withheld_clean(&report);
+            }
         }
     }
 }
@@ -6901,7 +6918,7 @@ fn fredapps_4_decimal_joins() {
             [("1", "01"), ("+0001", "1"), ("-01", "-1"), ("-0", "+000"), ("999999999999999999999999999999", "+0999999999999999999999999999999")]
         {
             let report = validate_bytes(&fredapps_id_doc(kind, ct, def, reference, None).build());
-            assert_eq!(report.verdict, Verdict::Pass, "{kind} {def}/{reference}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "{kind} {def}/{reference}: {report:?}");
             assert!(!report.coverage_notes.iter().any(|n| n.contains("never referenced")), "{report:?}");
         }
     }
@@ -6942,7 +6959,7 @@ fn fredapps_owner_doc(kind: &str, ct: &str, main_id: &str, gloss_id: &str) -> Do
 fn fredapps_5_owner_duplicates() {
     for (kind, ct) in [("footnote", CT_FOOTNOTES), ("endnote", CT_ENDNOTES), ("comment", CT_COMMENTS)] {
         let report = validate_bytes(&fredapps_owner_doc(kind, ct, "1", "1").build());
-        assert_eq!(report.verdict, Verdict::Pass, "{kind}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{kind}: {report:?}");
     }
 }
 
@@ -7011,7 +7028,7 @@ fn fredapps_3_prefixed_opc_declarations() {
         d.set(name, xml);
     }
     let report = validate_bytes(&d.build());
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
 }
 
 /// Finding 5: an unreadable glossary definition cannot suppress a proven missing main ID.
@@ -7046,7 +7063,7 @@ fn fredapps_5_unreferenced_comments_are_scoped() {
     let mut d = fredapps_owner_doc("comment", CT_COMMENTS, "1", "1");
     d.set_document("<w:p/>");
     let report = validate_bytes(&d.build());
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(report.coverage_notes.iter().any(|n| n.contains("in word/comments.xml is never referenced")), "{report:?}");
     assert!(!report.coverage_notes.iter().any(|n| n.contains("in word/gloss-comments.xml is never referenced")), "{report:?}");
 }
@@ -7209,7 +7226,7 @@ fn round2_established_header_ownership() {
     let mut d = round2_unknown_owner_doc(false);
     let rels = String::from_utf8(d.get("word/_rels/glossary.xml.rels").to_vec()).unwrap();
     d.set("word/_rels/glossary.xml.rels", rels.replace("</Relationships>", r#"<Relationship Id="rH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="gloss-header.xml"/></Relationships>"#));
-    assert_eq!(validate_bytes(&d.build()).verdict, Verdict::Pass);
+    assert_eq!(validate_bytes(&d.build()).verdict, Verdict::Incomplete);
     d.set("word/gloss-header.xml", format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:commentReference w:id="2"/></w:r></w:p></w:hdr>"#));
     let report = validate_bytes(&d.build());
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
@@ -7223,7 +7240,7 @@ fn round2_owner_note_listings_satisfied() {
         let mut d = round2_note_pr_doc(kind, ct, false, false);
         d.set("word/settings.xml", format!(r#"<w:settings xmlns:w="{W_NS}"><w:{kind}Pr><w:{kind} w:id="-1"/></w:{kind}Pr></w:settings>"#));
         let report = validate_bytes(&d.build());
-        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
         assert!(!has(&report, "NOTE-PR-LISTING") && !has(&report, "NOTE-PR-DANGLING"), "{report:?}");
     }
 }
@@ -7289,7 +7306,7 @@ fn round3_shared_story(kind: &str, ct: &str, rule: &str) {
             format!(r#"<w:{kind}s xmlns:w="{W_NS}"><w:{kind} w:id="1"><w:p/></w:{kind}></w:{kind}s>"#),
         );
         let satisfied = validate_bytes(&d.build());
-        assert_eq!(satisfied.verdict, Verdict::Pass, "{satisfied:?}");
+        assert_eq!(satisfied.verdict, Verdict::Incomplete, "{satisfied:?}");
         assert!(!has(&satisfied, rule), "{satisfied:?}");
     }
 }
@@ -7363,7 +7380,7 @@ fn round3_unknown_comments_threading() {
         r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#;
     d.set_doc_rels(&format!("{ext}{comments}"));
     let complete = validate_bytes(&d.build());
-    assert_eq!(complete.verdict, Verdict::Pass, "{complete:?}");
+    assert_eq!(complete.verdict, Verdict::Incomplete, "{complete:?}");
     assert!(!has(&complete, "COMMENTEX-LINK"), "{complete:?}");
     let partial_rels = String::from_utf8(rels_xml(ext)).unwrap().replace("</Relationships>", "<Relationship");
     d.set("word/_rels/document.xml.rels", partial_rels);
@@ -7434,7 +7451,7 @@ fn round4_shared_special_note_joins() {
         let mut d = round2_note_pr_doc(kind, ct, true, false);
         d.set(&format!("word/gloss-{kind}s.xml"), format!(r#"<w:{kind}s xmlns:w="{W_NS}"/>"#));
         let single = validate_bytes(&d.build());
-        assert_eq!(single.verdict, Verdict::Pass, "{single:?}");
+        assert_eq!(single.verdict, Verdict::Incomplete, "{single:?}");
         assert!(!has(&single, "NOTE-PR-LISTING"), "{single:?}");
         let rels = d.entries.iter().find(|(n, _)| n == "word/_rels/glossary.xml.rels").unwrap().1.clone();
         let rels = String::from_utf8(rels).unwrap().replace(&format!("gloss-{kind}s.xml"), "shared-placeholder.xml");
@@ -7447,7 +7464,7 @@ fn round4_shared_special_note_joins() {
         assert_finding(&shared, "NOTE-PR-LISTING", Some(&format!("word/{kind}s.xml")));
         d.set("word/gloss-settings.xml", format!(r#"<w:settings xmlns:w="{W_NS}"><w:{kind}Pr><w:{kind} w:id="-1"/></w:{kind}Pr></w:settings>"#));
         let satisfied = validate_bytes(&d.build());
-        assert_eq!(satisfied.verdict, Verdict::Pass, "{satisfied:?}");
+        assert_eq!(satisfied.verdict, Verdict::Incomplete, "{satisfied:?}");
         assert!(!has(&satisfied, "NOTE-PR-LISTING") && !has(&satisfied, "NOTE-PR-DANGLING"), "{satisfied:?}");
     }
 }
@@ -7458,14 +7475,14 @@ fn round4_shared_unreferenced_comments() {
     let mut d = fredapps_owner_doc("comment", CT_COMMENTS, "1", "1");
     d.set_document("<w:p/>");
     let single = validate_bytes(&d.build());
-    assert_eq!(single.verdict, Verdict::Pass, "{single:?}");
+    assert_eq!(single.verdict, Verdict::Incomplete, "{single:?}");
     assert!(single.coverage_notes.iter().any(|n| n.contains("id 1 in word/comments.xml is never referenced")), "{single:?}");
     // Sharing selects the same source for both owners; a second distinct target is ambiguous.
     let glossary_rels = String::from_utf8(d.get("word/_rels/glossary.xml.rels").to_vec()).unwrap();
     d.set("word/_rels/glossary.xml.rels", glossary_rels.replace("gloss-comments.xml", "comments.xml"));
     d.remove("word/gloss-comments.xml");
     let shared = validate_bytes(&d.build());
-    assert_eq!(shared.verdict, Verdict::Pass, "{shared:?}");
+    assert_eq!(shared.verdict, Verdict::Incomplete, "{shared:?}");
     assert!(!shared.coverage_notes.iter().any(|n| n.contains("never referenced")), "{shared:?}");
     // Without that second context's reference, the shared definition really is unreferenced.
     d.set("word/glossary.xml", format!(r#"<w:glossaryDocument xmlns:w="{W_NS}"><w:docParts/></w:glossaryDocument>"#));
@@ -7487,16 +7504,16 @@ fn round4_shared_vocabulary(kind: &str, ct: &str, rule: &str, defs: &str, refere
         d.add_with_override("word/shared-header.xml", CT_HEADER, format!(r#"<w:hdr xmlns:w="{W_NS}">{reference}</w:hdr>"#));
         round3_add_rel(&mut d, good_owner, "rH", "header", "shared-header.xml");
         let single = validate_bytes(&d.build());
-        assert_eq!(single.verdict, Verdict::Pass, "{single:?}");
+        assert_eq!(single.verdict, Verdict::Incomplete, "{single:?}");
         assert!(!has(&single, rule), "{single:?}");
         round3_add_rel(&mut d, bad_owner, "rH", "header", "shared-header.xml");
         let shared = validate_bytes(&d.build());
-        assert_eq!(shared.verdict, Verdict::Pass, "the vocabulary rule is a warning: {shared:?}");
+        assert_eq!(shared.verdict, Verdict::Incomplete, "the vocabulary rule is a warning: {shared:?}");
         assert_eq!(shared.findings.iter().filter(|f| f.rule == rule).count(), 1, "{kind}, reverse {reverse}: {shared:?}");
         assert_finding(&shared, rule, Some("word/shared-header.xml"));
         d.set(&format!("word/bad-{kind}.xml"), defs.to_string());
         let satisfied = validate_bytes(&d.build());
-        assert_eq!(satisfied.verdict, Verdict::Pass, "{satisfied:?}");
+        assert_eq!(satisfied.verdict, Verdict::Incomplete, "{satisfied:?}");
         assert!(!has(&satisfied, rule), "{satisfied:?}");
     }
 }
@@ -7558,7 +7575,7 @@ fn round4_shared_comment_threading() {
     let rels = rels.replace("shared-placeholder.xml", "comments.xml");
     d.set("word/_rels/glossary.xml.rels", rels);
     let shared = validate_bytes(&d.build());
-    assert_eq!(shared.verdict, Verdict::Pass, "{shared:?}");
+    assert_eq!(shared.verdict, Verdict::Incomplete, "{shared:?}");
     assert!(!has(&shared, "COMMENTEX-LINK"), "{shared:?}");
     d.set(
         "word/gloss-commentsExtended.xml",
@@ -7584,19 +7601,19 @@ fn round4_shared_custom_xml() {
     d.set("word/_rels/shared-header.xml.rels", rels_xml(r#"<Relationship Id="rX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item.xml"/>"#));
     round3_add_rel(&mut d, "document", "rH", "header", "shared-header.xml");
     let single = validate_bytes(&d.build());
-    assert_eq!(single.verdict, Verdict::Pass, "{single:?}");
+    assert_eq!(single.verdict, Verdict::Incomplete, "{single:?}");
     assert!(!has(&single, "CUSTOMXML-SCHEMA"), "{single:?}");
     assert!(unattached_schema_notes(&single).next().is_none(), "{single:?}");
     round3_add_rel(&mut d, "glossary", "rH", "header", "shared-header.xml");
     let shared = validate_bytes(&d.build());
-    assert_eq!(shared.verdict, Verdict::Pass, "{shared:?}");
+    assert_eq!(shared.verdict, Verdict::Incomplete, "{shared:?}");
     assert_eq!(
         unattached_schema_notes(&shared).collect::<Vec<_>>(),
         ["custom XML part customXml/itemProps.xml declares schema urn:shared, which is not attached in settings.xml"]
     );
     d.set("word/gloss-settings.xml", format!(r#"<w:settings xmlns:w="{W_NS}"><w:attachedSchema w:val="urn:shared"/></w:settings>"#));
     let satisfied = validate_bytes(&d.build());
-    assert_eq!(satisfied.verdict, Verdict::Pass, "{satisfied:?}");
+    assert_eq!(satisfied.verdict, Verdict::Incomplete, "{satisfied:?}");
     assert!(!has(&satisfied, "CUSTOMXML-SCHEMA"), "{satisfied:?}");
     assert!(unattached_schema_notes(&satisfied).next().is_none(), "{satisfied:?}");
 }
@@ -7657,7 +7674,7 @@ fn round6_custom_types_do_not_create_false_content_mismatches() {
         d.set_doc_rels(&format!(r#"<Relationship Id="vendor" Type="https://vendor.example/rels/{kind}" Target="vendor.dat"/>"#));
         let report = validate(&d);
         eprintln!("custom {kind}: {report:?}");
-        if report.verdict != Verdict::Pass || !report.findings.is_empty() {
+        if report.verdict != Verdict::Incomplete || !report.findings.is_empty() || !crate::non_header_notes(&report).is_empty() {
             rejected.push(kind);
         }
     }
@@ -7684,7 +7701,7 @@ fn round6_strict_profile_is_incomplete() {
 #[test]
 fn round6_transitional_profile_still_passes() {
     let report = validate(&Doc::minimal());
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(!report.coverage_notes.iter().any(|n| n.contains("Strict")));
 }
 
@@ -7961,7 +7978,7 @@ fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence()
             wordcraft_validate::Evidence::ByConstruction,
             true,
         ),
-        (r#"<!DOCTYPE w:hdr [<!ENTITY unused "x">]>"#, Verdict::Pass, Severity::Warning, wordcraft_validate::Evidence::ByConstruction, false),
+        (r#"<!DOCTYPE w:hdr [<!ENTITY unused "x">]>"#, Verdict::Incomplete, Severity::Warning, wordcraft_validate::Evidence::ByConstruction, false),
     ] {
         let mut d = Doc::minimal();
         d.set("[Content_Types].xml", ct.clone());
@@ -7974,7 +7991,7 @@ fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence()
         let report = validate(&d);
         assert_eq!(report.verdict, want_verdict, "{doctype}: {report:?}");
         assert_eq!(report.findings.len(), 1, "{doctype}: {report:?}");
-        assert!(report.coverage_notes.is_empty(), "{doctype}: {report:?}");
+        assert!(crate::non_header_notes(&report).is_empty(), "{doctype}: {report:?}");
         let f = assert_finding(&report, "XML-DOCTYPE", Some("word/diagrams/layout1.xml"));
         assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
         assert_eq!(f.message.ends_with("; see corpus/EVIDENCE.md for measured outcomes"), want_suffix, "{doctype}: {}", f.message);
@@ -8122,7 +8139,7 @@ fn dml_coordinate_arc_radii_inside_alternate_content() {
         (r#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#.into(), true),
     ] {
         let report = geometry_report(&geometry, alternate);
-        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{:?}", report.findings);
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
 }
@@ -8138,7 +8155,7 @@ fn dml_coordinate_checks_sibling_geometry_attributes() {
         <a:arcTo wR="10" hR="10" stAng="8.5" swAng="3cd4"></a:arcTo></a:path></a:pathLst>
         </a:custGeom>"#;
     let report = geometry_report(geometry, false);
-    assert_eq!(report.verdict, Verdict::Pass, "unmeasured sibling attributes must not fail: {:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "unmeasured sibling attributes must not fail: {:?}", report.findings);
     let invalid = [
         "ahXY attribute minX",
         "pos attribute x",
@@ -8159,7 +8176,7 @@ fn dml_coordinate_checks_sibling_geometry_attributes() {
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{attr}: {finding:?}");
     }
     let report = geometry_report(&geometry.replace(".5", ""), false);
-    assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{:?}", report.findings);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
@@ -8210,7 +8227,7 @@ fn dml_coordinate_unmeasured_arc_radii_lexical_classes_warn_without_observed_fai
             </a:path></a:pathLst></a:custGeom>"#
         );
         let report = geometry_report(&geometry, true);
-        assert_eq!(report.verdict, Verdict::Pass, "{raw:?}: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{raw:?}: {:?}", report.findings);
         let findings: Vec<_> = report.findings.iter().filter(|finding| finding.rule == "DML-COORDINATE").collect();
         assert_eq!(findings.len(), 2, "{raw:?}: {findings:?}");
         for attr in ["wR", "hR"] {
@@ -8235,7 +8252,7 @@ fn dml_coordinate_unmeasured_arc_radii_lexical_classes_warn_without_observed_fai
         </a:path></a:pathLst></a:custGeom>"#,
     ] {
         let report = geometry_report(geometry, true);
-        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{:?}", report.findings);
         assert!(
             !report.findings.iter().any(|f| f.rule == "DML-COORDINATE" && (f.severity == Severity::Error || f.evidence == Evidence::Observed)),
             "{:?}",
@@ -8321,7 +8338,7 @@ fn dml_coordinate_doctype_entity_spellings_emit_warning_with_raw_text() {
     let mut tolerated_doc = Doc::minimal();
     tolerated_doc.set("word/diagrams/layout1.xml", diagram);
     let tolerated_report = validate(&tolerated_doc);
-    assert_eq!(tolerated_report.verdict, Verdict::Pass, "{:?}", tolerated_report.findings);
+    assert_eq!(tolerated_report.verdict, Verdict::Incomplete, "{:?}", tolerated_report.findings);
     let diag_dml: Vec<_> = tolerated_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
     assert_eq!(diag_dml.len(), 1, "{diag_dml:?}");
     assert_eq!((diag_dml[0].severity, diag_dml[0].evidence), (Severity::Warning, Evidence::MsDocumented));
@@ -8362,7 +8379,7 @@ fn dml_coordinate_integer_schema_bounds_warn_without_failing() {
         <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
     </a:path></a:pathLst></a:custGeom>"#;
     let repro_report = geometry_report(repro, false);
-    assert_eq!(repro_report.verdict, Verdict::Pass, "{:?}", repro_report.findings);
+    assert_eq!(repro_report.verdict, Verdict::Incomplete, "{:?}", repro_report.findings);
     let repro_dml: Vec<_> = repro_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
     assert_eq!(repro_dml.len(), 1, "{repro_dml:?}");
     assert_eq!((repro_dml[0].severity, repro_dml[0].evidence), (Severity::Warning, Evidence::MsDocumented));
@@ -8385,7 +8402,7 @@ fn dml_coordinate_integer_schema_bounds_warn_without_failing() {
         </a:path></a:pathLst>
     </a:custGeom>"#;
     let valid_report = geometry_report(valid_bounds, false);
-    assert_eq!(valid_report.verdict, Verdict::Pass, "{:?}", valid_report.findings);
+    assert_eq!(valid_report.verdict, Verdict::Incomplete, "{:?}", valid_report.findings);
     assert!(valid_report.findings.is_empty(), "in-range values must stay Valid: {:?}", valid_report.findings);
 
     // Out-of-range integers per schema type emit Warning / MsDocumented and never Fail:
@@ -8400,7 +8417,7 @@ fn dml_coordinate_integer_schema_bounds_warn_without_failing() {
         </a:path></a:pathLst>
     </a:custGeom>"#;
     let oor_report = geometry_report(out_of_range, true);
-    assert_eq!(oor_report.verdict, Verdict::Pass, "out-of-range integers must never Fail: {:?}", oor_report.findings);
+    assert_eq!(oor_report.verdict, Verdict::Incomplete, "out-of-range integers must never Fail: {:?}", oor_report.findings);
     let expected = [
         ("cxn attribute ang", "\"2147483648\""),
         ("path attribute w", "\"-1\""),
@@ -8560,7 +8577,7 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 ),
             ),
         ],
-        Verdict::Pass,
+        Verdict::Incomplete,
         Severity::Warning,
         Evidence::Observed,
     );
@@ -8728,7 +8745,7 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 ),
             ),
         ],
-        Verdict::Pass,
+        Verdict::Incomplete,
         Severity::Warning,
         Evidence::MsDocumented,
     );
@@ -8817,7 +8834,7 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
     strict_parts_doc.set("word/charts/chart1.xml", strict_chart);
     strict_parts_doc.set("word/header1.xml", strict_hdr);
     let strict_parts_report = validate(&strict_parts_doc);
-    assert_eq!(strict_parts_report.verdict, Verdict::Pass, "{:?}", strict_parts_report.findings);
+    assert_eq!(strict_parts_report.verdict, Verdict::Incomplete, "{:?}", strict_parts_report.findings);
     let strict_dml: Vec<_> = strict_parts_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
     assert_eq!(strict_dml.len(), 5, "{strict_dml:?}");
     assert!(strict_dml.iter().all(|f| f.severity == Severity::Warning), "Strict parts must never Error: {strict_dml:?}");
@@ -8877,7 +8894,7 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
     strict_doc_scanned.set("word/main.xml", document_xml("<w:p/>"));
     strict_doc_scanned.set("word/document.xml", strict_doc_xml);
     let strict_scanned_report = validate(&strict_doc_scanned);
-    assert_eq!(strict_scanned_report.verdict, Verdict::Pass, "{strict_scanned_report:?}");
+    assert_eq!(strict_scanned_report.verdict, Verdict::Incomplete, "{strict_scanned_report:?}");
     assert!(!strict_scanned_report.findings.iter().any(|f| f.severity == Severity::Error), "{:?}", strict_scanned_report.findings);
     let strict_doc_dml: Vec<_> =
         strict_scanned_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
@@ -8944,7 +8961,7 @@ fn dml_coordinate_signature_8_corpus_shape_fails_and_integer_twin_passes() {
     assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{dml:?}");
 
     let passing = build("407");
-    assert_eq!(passing.verdict, Verdict::Pass, "{:?}", passing.findings);
+    assert_eq!(passing.verdict, Verdict::Incomplete, "{:?}", passing.findings);
     assert!(passing.findings.is_empty(), "{:?}", passing.findings);
 }
 
@@ -9476,7 +9493,7 @@ fn alternate_content_coverage_note_names_skipping_checks() {
         r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:r><w:t>a</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>b</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
     );
     let report = validate(&doc);
-    assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{:?}", report.findings);
     let expected = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
     assert!(
         report.coverage_notes.iter().any(|note| note == expected),
@@ -9515,7 +9532,7 @@ fn dml_coordinate_fallback_finding_and_alternate_content_note_agree() {
     // Calibration fixture 29 (fractional DML geometry in mc:Fallback behind a supported mc:Choice)
     // likewise emits DML-COORDINATE findings alongside the scoped coverage note.
     let fixture_report = validate_bytes(include_bytes!("../../corpus/calibration/29-dml-fallback-fractional.docx"));
-    assert_eq!(fixture_report.verdict, Verdict::Pass, "{:?}", fixture_report.findings);
+    assert_eq!(fixture_report.verdict, Verdict::Incomplete, "{:?}", fixture_report.findings);
     let fixture_dml: Vec<_> =
         fixture_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
     assert_eq!(fixture_dml.len(), 2, "{fixture_dml:?}");

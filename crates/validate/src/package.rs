@@ -543,9 +543,9 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
 }
 
-/// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
-/// other problem becomes a finding or a coverage note.
+/// Load a zip into the package model for D5 container/document checks.
+/// Returns `None` only when the input is not a readable zip (after `PKG-NOT-ZIP` or a password note)
+/// or when internal reader-identity checks detect a directory disagreement.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
@@ -667,12 +667,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     }
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained) = collect_collapsed_names(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
     }
-    check_case_collisions(cd.as_ref(), &entries, acc);
 
     let ct_at = entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
     acc.ran("PKG-NO-CONTENT-TYPES");
@@ -1096,18 +1095,13 @@ fn no_main_message(package_rels: Option<&RelsPart>) -> String {
     }
 }
 
-/// Strip leading ASCII slash bytes (`/`) from a raw entry name.
-fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
-    while let Some(rest) = b.strip_prefix(b"/") {
-        b = rest;
-    }
-    b
-}
-
-/// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
+/// Track raw central-directory duplicate names strictly as internal D5 reader-identity bookkeeping
+/// (never emitting header grades: `PKG-DUP-ENTRY` is withheld by Sol B). Retaining collapsed names
+/// and residual/truncation flags keeps downstream absence checks (`REF-NOTE`, `PKG-NO-MAIN`, etc.)
+/// from manufacturing false findings when the `zip` reader collapses duplicate names.
+fn collect_collapsed_names(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
     observation_contract! {
-        rules: "PKG-DUP-ENTRY";
+        rules: "-";
         collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -1116,15 +1110,11 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
     }
 
     // The zip reader collapses duplicate names into one entry, so the central directory itself is
-    // read to see every stored name (a package may legally list the same name twice). The parse is
-    // bounded by the entry budget, exactly as the entry loop is.
+    // inspected for D5 downstream safety only. Header grading (`PKG-DUP-ENTRY`) is withheld by Sol B.
     let Some(dir) = dir else {
-        // The selection helper has already distinguished unparsed from disputed bytes in
-        // its note. Neither path ran duplicate checking, so neither may claim a clean PASS.
         acc.set_incomplete();
         return (HashSet::new(), false);
     };
-    acc.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for n in &dir.decoded_names {
         *counts.entry(n.trim_start_matches('/')).or_default() += 1;
@@ -1134,7 +1124,6 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
     dups.sort_unstable();
     let mut collapsed_names = HashSet::new();
     for n in dups {
-        acc.add(&crate::PKG_DUP_ENTRY, None, format!("the entry {n} appears more than once in the archive"));
         acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
         collapsed_names.insert(n.to_string());
     }
@@ -1145,15 +1134,9 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         );
         acc.set_incomplete();
     }
-    // The raw directory holds more records than the budget allowed the parse to examine. The
-    // unexamined records' names (and so any duplicate among them) are unknown, so duplicate
-    // checking did not cover the whole directory: mark it incomplete rather than let a truncated
-    // scan return a clean PASS. This is where the loader's deduplicated `zip.len()` check cannot
-    // see the truncation: a directory whose duplicates deduplicate to the entry budget passes that
-    // check while raw records remain.
     if dir.truncated {
         acc.note(format!(
-            "the zip central directory holds {} records, more than the {} examined; duplicate entry checking stopped early and later names were not checked",
+            "the zip central directory holds {} records, more than the {} examined; duplicate-entry tracking stopped early and later names were not checked",
             dir.total, acc.limits.entries
         ));
         acc.set_incomplete();
@@ -1315,13 +1298,11 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 
 /// The parsed zip central directory: the raw records examined within the entry budget, and
 /// whether the budget stopped the parse before the last raw record.
-struct CentralDirectory<'a> {
+struct CentralDirectory {
     /// Absolute byte offset actually used by the bounded parser (archive offset zero).
     start: u64,
     /// The selected footer's disk and count fields are consistent.
     consistent: bool,
-    /// The raw entry names examined, in stored order, including duplicate names.
-    names: Vec<&'a [u8]>,
     /// Reader-equivalent decoded names, in the same bounded directory order.
     decoded_names: Vec<String>,
     /// The total raw record count the directory declares.
@@ -1332,12 +1313,7 @@ struct CentralDirectory<'a> {
 }
 
 /// Reject disputed directory identities before deriving duplicates or absence from them.
-fn reader_checked_directory<'a>(
-    bytes: &'a [u8],
-    zip: &zip::ZipArchive<Cursor<&[u8]>>,
-    limit: usize,
-    acc: &mut Acc,
-) -> (Option<CentralDirectory<'a>>, bool) {
+fn reader_checked_directory(bytes: &[u8], zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize, acc: &mut Acc) -> (Option<CentralDirectory>, bool) {
     let selection = find_eocd(bytes);
     let cd = selection.as_ref().and_then(|selected| central_directory(bytes, limit, selected));
     let reader_matches = cd.as_ref().is_some_and(|dir| dir.consistent && directory_matches_reader(dir, zip));
@@ -1410,10 +1386,10 @@ fn directory_matches_reader(dir: &CentralDirectory, zip: &zip::ZipArchive<Cursor
 /// decodes non-flagged names as CP437 (never lossy UTF-8), flagged names as lossy UTF-8,
 /// and applies Unicode Path overrides exactly as the reader does. Records past the entry budget
 /// remain unexamined and report INCOMPLETE rather than claiming coverage.
-fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection) -> Option<CentralDirectory<'a>> {
+fn central_directory(bytes: &[u8], limit: usize, selected: &EocdSelection) -> Option<CentralDirectory> {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; reader-rejected central record; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1429,7 +1405,6 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let limit = u64::try_from(limit).unwrap_or(u64::MAX);
     let truncated = count > limit;
     let examined = count.min(limit);
-    let mut names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut decoded_names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut i = usize::try_from(cd_off).ok()?;
     for _ in 0..examined {
@@ -1445,14 +1420,13 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
         // Validate the name metadata against the reader before trusting this directory record.
         decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
-        names.push(name);
         i = i.checked_add(46 + name_len + extra_len + comment_len)?;
         bytes.get(..i)?;
     }
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
-    let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, total: count, truncated })
+    let consistent = directory.footer_consistent && (truncated || u64::try_from(decoded_names.len()).ok()? == count);
+    Some(CentralDirectory { start: cd_off, consistent, decoded_names, total: count, truncated })
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.
@@ -1744,64 +1718,6 @@ fn find_eocd(bytes: &[u8]) -> Option<EocdSelection> {
         }
     }
     if exact_end { selected } else { None }
-}
-
-/// Check for package entries that differ only by ASCII case and report `PKG-CASE-COLLISION` findings.
-///
-/// Groups the raw central-directory names, folding ASCII case on the bytes,
-/// so legacy-encoded names are compared as stored. When the central
-/// directory cannot be parsed, falls back to the zip reader's entry list
-/// (whose names the reader decoded) rather than not checking at all; the
-/// run is already INCOMPLETE in that case via the duplicate check.
-fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc: &mut Acc) {
-    observation_contract! {
-        rules: "PKG-CASE-COLLISION";
-        collections: "field.decoded_names*1,field.names*1,type.HashMap*4,type.Vec*4";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "independent";
-    }
-
-    acc.ran("PKG-CASE-COLLISION");
-    let mut collisions: Vec<Vec<String>> = match dir {
-        Some(dir) => {
-            let mut groups: HashMap<String, Vec<(&str, &[u8])>> = HashMap::new();
-            for (&raw, decoded) in dir.names.iter().zip(&dir.decoded_names) {
-                let decoded_trimmed = decoded.trim_start_matches('/');
-                if decoded_trimmed.ends_with('/') {
-                    continue;
-                }
-                groups.entry(decoded_trimmed.to_ascii_lowercase()).or_default().push((decoded_trimmed, trim_leading_slash(raw)));
-            }
-            groups
-                .into_values()
-                .filter_map(|mut v| {
-                    v.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
-                    v.dedup_by(|a, b| a.0 == b.0);
-                    (v.len() > 1).then(|| v.into_iter().map(|(_, raw)| String::from_utf8_lossy(raw).into_owned()).collect())
-                })
-                .collect()
-        }
-        None => {
-            let mut groups: HashMap<String, Vec<&str>> = HashMap::new();
-            for e in entries.iter().filter(|e| !e.is_dir) {
-                groups.entry(e.name.to_ascii_lowercase()).or_default().push(e.name.as_str());
-            }
-            groups
-                .into_values()
-                .filter_map(|mut v| {
-                    v.sort_unstable();
-                    v.dedup();
-                    (v.len() > 1).then(|| v.into_iter().map(str::to_string).collect())
-                })
-                .collect()
-        }
-    };
-    collisions.sort();
-    for v in collisions {
-        acc.add(&crate::PKG_CASE_COLLISION, None, format!("part names differ only by ASCII case: {}", v.join(", ")));
-    }
 }
 
 /// Parse all `.rels` relationship parts within the package entries up to configured resource limits.

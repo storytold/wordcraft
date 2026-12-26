@@ -7,11 +7,14 @@ use std::path::PathBuf;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
-/// The end of every subcommand's `--help`.
-const EXIT_STATUS: &str = "Exit status:\n  0  success\n  1  the command failed (for `convert --strict` and `render --strict`, a refusal; for `validate`, a verdict other than PASS)\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
+/// The end of every subcommand's `--help` except `validate` (which follows the B4 exit-status ruling).
+const EXIT_STATUS: &str = "Exit status:\n  0  success\n  1  the command failed (for `convert --strict` and `render --strict`, a refusal)\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
+
+/// `validate` follows the #8233 B4 exit-status ruling so required withholdings never collapse into PASS or FAIL.
+const VALIDATE_EXIT_STATUS: &str = "Exit status:\n  0  PASS (complete validation with no Corrupt or Error findings)\n  1  FAIL (at least one Corrupt or Error finding, even with withholdings)\n  2  INCOMPLETE (required withholding or unexamined check, with no Corrupt or Error finding)\n  3  invocation, usage, or I/O failure\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
 
 /// The top-level `--help` ends with the environment and the exit status.
-const TOP_NOTES: &str = "A password-protected Word file is opened with --password PASS, --password-file PATH or the WORDCRAFT_PASSWORD environment variable; a password given on the command line is readable by every other process, so the other two are better. A file opened with a password is written with it again, as the app does. Exports that cannot carry a password (pdf, html, txt) stay plain.\n\nPaper: documents created here, and HTML, Markdown and text files (which give no page size), use the system region's paper (A4, or Letter in the US and other Letter regions), read from LC_ALL / LC_PAPER / LANG or the platform. Set WORDCRAFT_REGION=en-US (or another tag) for the same output on every machine.\n\nEnvironment:\n  WORDCRAFT_PASSWORD  the password of a protected Word file, when neither --password nor --password-file is given\n  WORDCRAFT_REGION    the paper and region to use instead of the system's (a tag such as en-US)\n\nExit status:\n  0  success\n  1  the command failed (for `convert --strict` and `render --strict`, a refusal; for `validate`, a verdict other than PASS)\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
+const TOP_NOTES: &str = "A password-protected Word file is opened with --password PASS, --password-file PATH or the WORDCRAFT_PASSWORD environment variable; a password given on the command line is readable by every other process, so the other two are better. A file opened with a password is written with it again, as the app does. Exports that cannot carry a password (pdf, html, txt) stay plain.\n\nPaper: documents created here, and HTML, Markdown and text files (which give no page size), use the system region's paper (A4, or Letter in the US and other Letter regions), read from LC_ALL / LC_PAPER / LANG or the platform. Set WORDCRAFT_REGION=en-US (or another tag) for the same output on every machine.\n\nEnvironment:\n  WORDCRAFT_PASSWORD  the password of a protected Word file, when neither --password nor --password-file is given\n  WORDCRAFT_REGION    the paper and region to use instead of the system's (a tag such as en-US)\n\nExit status:\n  0  success (for `validate`, PASS)\n  1  the command failed (for `convert --strict` and `render --strict`, a refusal; for `validate`, FAIL)\n  2  usage error (for `validate`, INCOMPLETE)\n  3  for `validate`, invocation, usage, or I/O failure\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
 
 /// WordCraft from the command line: convert, inspect, render, run commands, validate, serve MCP
 #[derive(Parser, Debug)]
@@ -64,9 +67,10 @@ pub(crate) enum Command {
     Parity(ParityArgs),
     /// Structural integrity check
     ///
-    /// Exit 0 for PASS; 1 for FAIL, INCOMPLETE or a file that can't be read (the verdict is the first line of the report,
-    /// and `verdict` in `--json`).
-    #[command(after_help = EXIT_STATUS)]
+    /// Exit 0 for PASS, 1 for FAIL (even with withholdings), 2 for INCOMPLETE (required withholding
+    /// with no error), and 3 for invocation/I/O failures (the verdict is the first line of the
+    /// report, and `verdict` in `--json`).
+    #[command(after_help = VALIDATE_EXIT_STATUS)]
     Validate(ValidateArgs),
     /// MCP server on stdio, through the open WordCraft window or a headless session
     ///

@@ -13,7 +13,7 @@ use std::ops::Deref;
 
 use serde::{Serialize, ser::SerializeStruct};
 
-use crate::{Evidence, Finding, Limits, Severity, Verdict, contracts_generated};
+use crate::{Evidence, Finding, HeaderWithholding, Limits, Severity, Verdict, contracts_generated, sol_b};
 
 /// The result of validating one document.
 ///
@@ -31,6 +31,8 @@ pub struct Report {
     /// Informational notes about skipped checks and observations from completed checks,
     /// such as unattached custom XML schemas.
     pub coverage_notes: Vec<String>,
+    /// Named header-rule withholdings preserved independently of `coverage_notes` capacity.
+    pub header_withholdings: Vec<HeaderWithholding>,
     /// Every rule id that executed, in the documented order.
     pub checks_run: Vec<&'static str>,
 }
@@ -54,7 +56,7 @@ impl fmt::Debug for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         observation_contract! {
             rules: "-";
-            collections: "field.checks_run*1,field.coverage_notes*1,field.findings*1";
+            collections: "field.checks_run*1,field.coverage_notes*1,field.findings*1,field.header_withholdings*1";
             scope: "finalized validation report";
             loss: "no additional collection or loss";
             fallback: "preserve all finalized fields";
@@ -65,6 +67,7 @@ impl fmt::Debug for Report {
             .field("verdict", &self.verdict)
             .field("findings", &self.findings)
             .field("coverage_notes", &self.coverage_notes)
+            .field("header_withholdings", &self.header_withholdings)
             .field("checks_run", &self.checks_run)
             .finish()
     }
@@ -74,17 +77,18 @@ impl Serialize for Report {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         observation_contract! {
             rules: "-";
-            collections: "field.checks_run*1,field.coverage_notes*1,field.findings*1";
+            collections: "field.checks_run*1,field.coverage_notes*1,field.findings*1,field.header_withholdings*1";
             scope: "finalized validation report";
             loss: "no additional collection or loss";
             fallback: "preserve all finalized fields";
             package_loss: "independent";
         }
 
-        let mut report = serializer.serialize_struct("Report", 4)?;
+        let mut report = serializer.serialize_struct("Report", 5)?;
         report.serialize_field("verdict", &self.verdict)?;
         report.serialize_field("findings", &self.findings)?;
         report.serialize_field("coverage_notes", &self.coverage_notes)?;
+        report.serialize_field("header_withholdings", &self.header_withholdings)?;
         report.serialize_field("checks_run", &self.checks_run)?;
         report.end()
     }
@@ -195,11 +199,10 @@ pub(crate) const XML_DOCTYPE_ID: &str = "XML-DOCTYPE";
 
 /// `PKG-NOT-ZIP`: the input is not a readable zip archive.
 pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
-/// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
-/// corruption banner.
-pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::ByConstruction };
-/// `PKG-CASE-COLLISION`: two part names differ only by ASCII case. Observed: view-only banner.
-pub(crate) const PKG_CASE_COLLISION: RuleSpec = RuleSpec { id: "PKG-CASE-COLLISION", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `PKG-ZIP-VERSION-NEEDED`: exact-byte Sol B closed-table rule for `#8233`. Only a row that
+/// passes offline Step 0 certification emits this finding; every other input is withheld.
+pub(crate) const PKG_ZIP_VERSION_NEEDED: RuleSpec =
+    RuleSpec { id: "PKG-ZIP-VERSION-NEEDED", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `PKG-NO-CONTENT-TYPES`: `[Content_Types].xml` is missing.
 pub(crate) const PKG_NO_CONTENT_TYPES: RuleSpec =
     RuleSpec { id: "PKG-NO-CONTENT-TYPES", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
@@ -405,12 +408,11 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 58 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
-    &PKG_DUP_ENTRY,
-    &PKG_CASE_COLLISION,
+    &PKG_ZIP_VERSION_NEEDED,
     &PKG_NO_CONTENT_TYPES,
     &PKG_NO_MAIN,
     &CT_UNDECLARED,
@@ -824,6 +826,7 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
 pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
+    header_withholdings: Vec<HeaderWithholding>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
     /// Whether the reachability incomplete-source list summary has already been noted.
@@ -1062,6 +1065,25 @@ impl Acc {
         self.coverage.push(message);
     }
 
+    /// Record a required header-rule withholding, keeping its structured reason even if the
+    /// coverage-note budget fills up and marking the run [`Verdict::Incomplete`] when no error fires.
+    pub(crate) fn withhold_header(&mut self, rule: &'static str, row: Option<&'static str>, reason: &'static str) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.header_withholdings*1";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        let entry = HeaderWithholding { rule, row, reason };
+        let note = sol_b::format_header_withholding(&entry);
+        self.header_withholdings.push(entry);
+        self.note(note);
+        self.set_incomplete();
+    }
+
     /// Record a coverage note only if an identical note has not already been recorded.
     pub(crate) fn note_once(&mut self, message: String) {
         observation_contract! {
@@ -1096,7 +1118,7 @@ impl Acc {
     pub(crate) fn finish(mut self) -> Report {
         observation_contract! {
             rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.incomplete*1";
+            collections: "field.checks*1,field.coverage*1,field.findings*3,field.header_withholdings*1,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1120,6 +1142,7 @@ impl Acc {
             verdict,
             findings_view: ReportFindings { findings: Findings(self.findings) },
             coverage_notes: self.coverage,
+            header_withholdings: self.header_withholdings,
             checks_run: self.checks,
         }
     }
