@@ -371,7 +371,13 @@ fn resolved_offset(s: &Session, end: &Pos, resolution: Resolution<'_>) -> usize 
 
 /// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
 /// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
-fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
+pub(in crate::cmd) fn remap_after_middle_paragraph(
+    s: &mut Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    prefix_len: usize,
+    offsets: &mut [usize; 2],
+) {
     let depth = path.parent().len();
     for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(offsets) {
         if end.story != story || !end.path.0.starts_with(path.parent()) {
@@ -1070,6 +1076,58 @@ fn revision_span(p: &Paragraph, off: usize) -> Option<std::ops::Range<usize>> {
     Some(start..end)
 }
 
+/// Only the text that will go, not the whole selection: keeping a revision doesn't edit the
+/// field's text. A removed paragraph mark joins two paragraphs in the same container.
+fn collect_removals(
+    s: &Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    (from, to): (usize, usize),
+    mark: bool,
+    removes: impl Fn(&wordcraft_doc::CharProps) -> bool,
+    out: &mut Vec<(Pos, Pos)>,
+) {
+    let Some(p) = s.doc.para(story, path) else { return };
+    let at = |off| Pos::new(story, path.clone(), off);
+    for (run, c) in p.run_ranges() {
+        let (a, b) = (run.start.max(from), run.end.min(to));
+        if a < b && removes(c) {
+            out.push((at(a), at(b)));
+        }
+    }
+    if mark && removes(&p.mark) && crate::cmd::has_next_para(s, story, path) {
+        out.push((at(p.len()), Pos::new(story, path.with_last(path.last() + 1), 0)));
+    }
+}
+
+fn check_removals(s: &mut Session, mut removed: Vec<(Pos, Pos)>, moves: &std::collections::BTreeSet<String>, accept: bool) -> Result<(), CmdError> {
+    // Resolving even part of a move reaches its other end, possibly in another story.
+    if !moves.is_empty() {
+        let moved = |c: &wordcraft_doc::CharProps| s.doc.move_name(if accept { c.del } else { c.ins }).is_some_and(|name| moves.contains(name));
+        for story in std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().copied().map(StoryRef::Part)) {
+            for path in s.doc.para_paths(story) {
+                collect_removals(s, story, &path, (0, usize::MAX), true, moved, &mut removed);
+            }
+        }
+    }
+    // A whole control may span several runs: deleting both markers and everything between
+    // them checks the deletion lock, not the lock on editing the contents.
+    removed.sort_unstable();
+    removed.dedup_by(|(a, b), (_, end)| {
+        if a > end {
+            return false;
+        }
+        if b > end {
+            *end = b.clone();
+        }
+        true
+    });
+    for batch in removed.chunk_by(|a, b| a.0.story == b.0.story) {
+        crate::cmd::controls::check_run_deletions(s, batch[0].0.story, batch)?;
+    }
+    Ok(())
+}
+
 fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // The style change Next / Previous Change selected: that one alone. A caret put at the
     // document start any other way resolves no style change.
@@ -1089,16 +1147,20 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             return if next { select_next_unresolved(s) } else { sel_result(s) };
         }
     }
+    // The pieces of a block (cells that aren't one run of the text, or a column selection).
+    let block = crate::cmd::format::column_rows(s);
     let (a, b) = s.sel.ordered();
+    // A block can run between two occurrences of the same position in a repeated heading.
+    let is_block = block.is_some();
+    let ranged = is_block || a != b;
     // Capture this before text revisions are resolved: accepting a deletion or rejecting an
-    // insertion can change the body's end position.
-    let whole_body = a != b && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
+    // insertion can change the body's end position. A block can share the body's corners without covering it.
+    let whole_body = !is_block && ranged && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
     // A caret right before a tracked paragraph mark (and no tracked text around it): that mark.
     let mut caret_mark = None;
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
-    let ranged = a != b;
-    let (a, b) = if a == b {
+    let (a, b) = if !ranged {
         // The change at the caret: the run around it, else the paragraph mark right after it,
         // else the paragraph's formatting, else the table cell's.
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
@@ -1124,24 +1186,52 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     } else {
         (a, b)
     };
-    // Moves with an end in the range: their other ends go with them.
-    let (moves, move_revisions) = crate::cmd::moves::selected_moves(s, &a, &b, caret_mark.as_ref());
-    let resolution = if accept { Resolution::AcceptSelection(&move_revisions) } else { Resolution::Reject };
-    for path in s.doc.paths_between(&a, &b).into_iter().rev() {
-        let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
-        let from = if path == a.path { a.off } else { 0 };
-        let to = if path == b.path { b.off } else { len };
-        // A paragraph's mark is in the selection when the selection goes on past it.
-        let mark = path != b.path || caret_mark.as_ref() == Some(&path);
-        let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
-        if ranged {
-            resolve_cell(s, a.story, &path, accept)?;
+    // The ranges to resolve, each with the paragraph whose mark it takes although it ends there: the
+    // one at the caret, and in a block of cells every one but the last, as in a row.
+    let ranges: Vec<(Pos, Pos, Option<wordcraft_doc::Path>)> = match block {
+        None => vec![(a, b, caret_mark)],
+        Some(pieces) => {
+            let marks = if s.cell_range().is_some() { pieces.len().saturating_sub(1) } else { 0 };
+            // The block ends here, as its text may get shorter.
+            s.column = None;
+            pieces.into_iter().enumerate().map(|(i, (a, b))| (a, b.clone(), (i < marks).then_some(b.path))).collect()
         }
+    };
+    // Moves with an end in a range: their other ends go with them.
+    let (mut moves, mut move_revisions) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for (a, b, end) in &ranges {
+        let (names, revisions) = crate::cmd::moves::selected_moves(s, a, b, end.as_ref());
+        moves.extend(names);
+        move_revisions.extend(revisions);
+    }
+    let resolution = if accept { Resolution::AcceptSelection(&move_revisions) } else { Resolution::Reject };
+    // Check the entire batch against the original document before resolving any of it.
+    let removes = |c: &wordcraft_doc::CharProps| resolution.removes(c.ins.is_some(), c.del);
+    let (mut paras, mut removed) = (Vec::new(), Vec::new());
+    for (a, b, end) in &ranges {
+        for path in s.doc.paths_between(a, b) {
+            let from = if path == a.path { a.off } else { 0 };
+            let to = if path == b.path { b.off } else { s.doc.para(a.story, &path).map_or(0, Paragraph::len) };
+            let mark = path != b.path || end.as_ref() == Some(&path);
+            // A block takes the last empty cell's paragraph formatting, but not its mark.
+            let props = is_block || (ranged && (mark || to > from)) || caret_props.as_ref() == Some(&path);
+            collect_removals(s, a.story, &path, (from, to), mark, removes, &mut removed);
+            paras.push((a.story, path, (from, to), (mark, props)));
+        }
+    }
+    check_removals(s, removed, &moves, accept)?;
+    for (story, path, text, flags) in paras.into_iter().rev() {
+        let _ = resolve_para(s, story, &path, text, flags, resolution)?;
+        if ranged {
+            resolve_cell(s, story, &path, accept)?;
+        }
+    }
+    // Only the linked ends can remove text or paragraph marks before the first piece.
+    if let Some((start, ..)) = ranges.into_iter().next() {
+        s.sel = Selection::caret(start);
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
-    s.sel = Selection::caret(a);
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }

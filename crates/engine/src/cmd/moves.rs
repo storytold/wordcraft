@@ -139,6 +139,11 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
             for (a, b, ins, del) in ranges.into_iter().rev() {
                 if (del && accept) || (ins && !accept) {
                     para.delete(a, b)?;
+                    for end in [&mut s.sel.anchor, &mut s.sel.focus] {
+                        if end.story == st && end.path == path {
+                            end.off -= end.off.min(b).saturating_sub(a);
+                        }
+                    }
                 } else {
                     para.format(a, b, &|c| {
                         if ins {
@@ -154,7 +159,10 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
                 continue;
             }
             // A moved paragraph mark that goes away joins the next paragraph to this one.
+            let prefix_len = para.len();
             if ((mark_del && accept) || (mark_ins && !accept)) && super::join_next_para(s, st, &path)? {
+                let mut offsets = [s.sel.anchor.off, s.sel.focus.off];
+                super::review::remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
                 continue;
             }
             let para = s.doc.para_mut(st, &path)?;

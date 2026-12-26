@@ -8,6 +8,7 @@
 //! of their paragraphs: edits and formatting go cell by cell; table commands take the cells.
 //! Extending the selection from one cell into another (Shift+arrows, Shift+click, a drag) makes
 //! such cells, as in Word (`table::extend_selection`).
+//! Accept and Reject resolve the tracked changes in the pieces and leave a caret at the first one.
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
@@ -218,6 +219,8 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             s.prefs.paste_adjusts_spacing = adjusts;
             r
         }
+        // Accept and Reject go through the pieces themselves. A block without text is a caret for them.
+        "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext" if super::format::column_rows(s).is_some() => run(s, v),
         _ if mutates => {
             let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
             s.sel = Selection::caret(at);
