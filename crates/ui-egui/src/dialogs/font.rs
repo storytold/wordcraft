@@ -452,6 +452,14 @@ fn tick(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
     }
 }
 
+/// The kerning field's accessible name and its visible suffix.
+fn kerning_labels() -> (String, String) {
+    (
+        crate::i18n::tc("kerningThreshold", "Points and above").to_string(),
+        tl!("Points and above").to_string(),
+    )
+}
+
 impl WordForm for FontForm {
     fn key(&self) -> &'static str {
         "font"
@@ -506,12 +514,13 @@ impl WordForm for FontForm {
                     self.kern = Some(now);
                 }
                 Row::new().show(ui, |ui, _| {
-                    NumberField::new(Label::from(tl!("Points and above")), Bind::bound(&mut self.kern_at))
+                    let (field_label, suffix) = kerning_labels();
+                    NumberField::new(Label::from(field_label), Bind::bound(&mut self.kern_at))
                         .unit_kind(UnitKind::Points)
                         .range(1.0..=1638.0)
                         .enabled(on)
                         .show(ui);
-                    Text::new(Label::from(tl!("Points and above"))).enabled(on).show(ui);
+                    Text::new(Label::from(suffix)).enabled(on).show(ui);
                 });
             });
         });
@@ -634,6 +643,39 @@ pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kerning_labels_keep_context_and_fallback() {
+        let ctx = egui::Context::default();
+
+        // A catalog with the dedicated field name, as in craft-i18n #830.
+        crate::i18n::fixture_host(
+            &ctx,
+            "x-fixture",
+            "\tPoints and above\tlub więcej\nkerningThreshold\tPoints and above\tMinimalny rozmiar czcionki dla kerningu\n",
+        );
+
+        let (field, suffix) = kerning_labels();
+        assert_eq!(field, "Minimalny rozmiar czcionki dla kerningu");
+        assert_eq!(suffix, "lub więcej");
+
+        // Older catalogs have only the unqualified translation.
+        crate::i18n::fixture_host(
+            &ctx,
+            "x-fixture-old",
+            "\tPoints and above\tpkt i więcej\n",
+        );
+
+        let (field, suffix) = kerning_labels();
+        assert_eq!(field, "pkt i więcej");
+        assert_eq!(suffix, "pkt i więcej");
+
+        crate::i18n::apply_language(crate::i18n::Lang::EN);
+
+        let (field, suffix) = kerning_labels();
+        assert_eq!(field, "Points and above");
+        assert_eq!(suffix, "Points and above");
+    }
 
     #[test]
     fn sync_notes_preserves_initial_localized_name_mapping_when_font_db_changes() {
