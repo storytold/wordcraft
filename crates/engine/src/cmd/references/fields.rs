@@ -679,6 +679,17 @@ fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool)
                 let text = match name.as_str() {
                     "DATE" | "TIME" if !from_template => current_date_text(doc, p, k, instr, &name),
                     "CREATEDATE" if from_template => current_date_text(doc, p, k, instr, &name),
+                    "DOCPROPERTY" if from_template => {
+                        let Some(property) = doc_property_arg(instr) else { continue };
+                        if !matches!(
+                            property.to_ascii_lowercase().as_str(),
+                            "author" | "creator" | "title" | "subject" | "keywords" | "comments" | "description"
+                        ) {
+                            continue;
+                        }
+                        let Some(value) = doc_property(doc, &doc.core, &property).filter(|v| !v.is_empty()) else { continue };
+                        value
+                    }
                     "TITLE" | "SUBJECT" | "AUTHOR" | "KEYWORDS" | "COMMENTS" if from_template => {
                         let value = summary_property(&doc.core, &name);
                         if value.is_empty() || new_property_value(instr).is_some() {
@@ -695,8 +706,9 @@ fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool)
             }
             let Ok(para) = doc.para_mut(story, &path) else { continue };
             for (k, r) in updates {
-                if let Some(InlineObject::Field { result, .. }) = para.objects.get_mut(k) {
+                if let Some(InlineObject::Field { result, dirty, .. }) = para.objects.get_mut(k) {
                     *result = r;
+                    *dirty = false;
                 }
             }
             para.touch();

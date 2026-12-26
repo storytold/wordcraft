@@ -371,13 +371,14 @@ mod tests {
         doc.core.creator = "Ada".into();
         doc.core.subject = "Lab report".into();
         let add = |p: &mut Paragraph, instr: &str, result: &str, locked: bool| {
-            let field = InlineObject::Field { instr: instr.into(), result: result.into(), locked, dirty: false, code: false, form: String::new() };
+            let field = InlineObject::Field { instr: instr.into(), result: result.into(), locked, dirty: true, code: false, form: String::new() };
             p.insert_object(p.len(), field, &CharProps::default()).unwrap();
         };
         let body = doc.para_paths(StoryRef::Body).remove(0);
         let p = doc.para_mut(StoryRef::Body, &body).unwrap();
         add(p, r#"CREATEDATE \@ "yyyy""#, "2019", false);
         add(p, "AUTHOR", "", false);
+        add(p, r"DOCPROPERTY Author \* Upper", "Stale", false);
         add(p, r#"SUBJECT "Draft""#, "Kept", false);
         let mut header = Paragraph::new();
         add(&mut header, r"SUBJECT \* Upper", "", false);
@@ -391,12 +392,14 @@ mod tests {
         let mut s = Session::new(Document::new());
         let params = json!({"path": path.to_string_lossy()});
         s.run("file.newFromTemplate", &params).unwrap();
-        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}AdaKept", crate::cmd::insert::format_date("yyyy")));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}AdaADAKept", crate::cmd::insert::format_date("yyyy")));
+        let paragraph = s.doc.para(StoryRef::Body, &body).unwrap();
+        assert!(paragraph.objects.iter().take(3).all(|o| matches!(o, InlineObject::Field { dirty: false, .. })));
         assert_eq!(s.doc.core.subject, doc.core.subject);
         assert_eq!(s.doc.plain_text(StoryRef::Part(s.doc.last_section.headers.default.unwrap())), "LAB REPORTSignedLast saveUntitled");
 
         s.run("file.open", &params).unwrap();
-        assert_eq!(s.doc.plain_text(StoryRef::Body), "2019Kept");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "2019StaleKept");
         let _ = std::fs::remove_dir_all(&d);
     }
 
