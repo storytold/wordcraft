@@ -209,6 +209,15 @@ impl ListKind {
     }
 }
 
+impl Level {
+    /// Whether the level gives its items neither a label nor a place: what a file leaves behind for a level it
+    /// doesn't define (a list with only its first level). A level linked to a style, or numbered "None" on
+    /// purpose, is defined.
+    pub fn is_blank(&self) -> bool {
+        self.format == NumFormat::Decimal && self.text.is_empty() && self.indent == 0.0 && self.hanging == 0.0 && self.style.is_none()
+    }
+}
+
 /// The bullet a level of a plain bulleted list shows: • ○ ▪ repeating (`level` is zero-based).
 pub fn default_bullet(level: usize) -> char {
     ['•', '○', '▪'][level % 3]
@@ -329,13 +338,65 @@ impl Numbering {
         Some(nid)
     }
     /// Find an existing list whose first level matches `kind`, so consecutive bullet clicks reuse it.
+    /// A list that doesn't define every level is passed over: its items would lose their label
+    /// when they move down a level.
     pub fn find_kind(&self, kind: ListKind) -> Option<u32> {
         let want = levels_for(kind);
         let first = want.first()?;
         self.nums
             .iter()
-            .find(|n| self.abstract_of(n.id).and_then(|a| a.levels.first()).is_some_and(|l| l.format == first.format && l.text == first.text))
+            .find(|n| {
+                self.level(n.id, 0).is_some_and(|l| l.format == first.format && l.text == first.text)
+                    && (1..want.len()).all(|i| self.level(n.id, i as u8).is_some_and(|l| !l.is_blank()))
+            })
             .map(|n| n.id)
+    }
+
+    /// Whether items at `level` of list `num` have no definition to show them by.
+    pub fn lacks_level(&self, num: u32, level: u8) -> bool {
+        level < 9 && self.abstract_of(num).is_some() && self.level(num, level).is_none_or(Level::is_blank)
+    }
+
+    /// Define `level` of list `num` when the list leaves it out, so an item moved there keeps a label
+    /// and steps in from the level above. It carries on the nearest defined level above: bullets
+    /// under a bullet, numbers under a number. Other lists sharing the definition keep their levels
+    /// as they are: this list then gets the level as its own. Their numbers can still change, as
+    /// lists sharing a definition share its counters. `false` when there was nothing to define.
+    pub fn define_missing_level(&mut self, num: u32, level: u8) -> bool {
+        if !self.lacks_level(num, level) {
+            return false;
+        }
+        let above = (0..level).rev().find_map(|i| self.level(num, i).filter(|l| !l.is_blank()).map(|l| (i, l.clone())));
+        let kind = match &above {
+            Some((_, l)) if l.format == NumFormat::Bullet => ListKind::Bullet,
+            _ => ListKind::Numbered,
+        };
+        let Some(mut new) = levels_for(kind).into_iter().nth(usize::from(level)) else { return false };
+        if let Some((i, l)) = &above {
+            new.indent = l.indent + 36.0 * f32::from(level - i);
+            new.hanging = l.hanging;
+        }
+        let shared = self.num(num).is_some_and(|n| self.nums.iter().any(|x| x.id != num && x.abstract_id == n.abstract_id));
+        let Some(n) = self.nums.iter_mut().find(|n| n.id == num) else { return false };
+        // The list's own definition of the level wins over the shared one, so that is the one to fill.
+        if let Some((_, l)) = n.level_overrides.iter_mut().find(|(i, _)| *i == level) {
+            *l = new;
+            return true;
+        }
+        if shared {
+            n.level_overrides.push((level, new));
+            return true;
+        }
+        let aid = n.abstract_id;
+        let Some(a) = self.abstracts.iter_mut().find(|a| a.id == aid) else { return false };
+        let at = usize::from(level);
+        while a.levels.len() <= at {
+            a.levels.push(Level { text: String::new(), indent: 0.0, hanging: 0.0, ..Level::default() });
+        }
+        if let Some(l) = a.levels.get_mut(at) {
+            *l = new;
+        }
+        true
     }
 }
 
@@ -972,6 +1033,83 @@ mod tests {
         let b = n.add_list(ListKind::Bullet);
         assert_eq!(c.next_label(&n, b, 0).unwrap().0, "•");
         assert_eq!(n.find_kind(ListKind::Bullet), Some(b));
+    }
+
+    /// A list that defines only its first level, as many files have: the reader leaves the others blank.
+    fn first_level_only(kind: ListKind) -> Numbering {
+        let blank = Level { text: String::new(), indent: 0.0, hanging: 0.0, ..Level::default() };
+        let mut levels = vec![blank; 9];
+        levels[0] = levels_for(kind).swap_remove(0);
+        let mut n = Numbering::default();
+        n.try_add_levels(None, levels).unwrap();
+        n
+    }
+
+    #[test]
+    fn a_list_with_undefined_levels_is_not_reused_for_new_bullets() {
+        let mut n = first_level_only(ListKind::Bullet);
+        assert_eq!(n.find_kind(ListKind::Bullet), None);
+        let full = n.add_list(ListKind::Bullet);
+        assert_eq!(n.find_kind(ListKind::Bullet), Some(full));
+        // Nor is a list whose definition simply stops after its first level.
+        let mut short = Numbering::default();
+        short.try_add_levels(None, levels_for(ListKind::Bullet)[..1].to_vec()).unwrap();
+        assert_eq!(short.find_kind(ListKind::Bullet), None);
+    }
+
+    #[test]
+    fn a_missing_level_carries_on_the_level_above() {
+        let mut n = first_level_only(ListKind::Bullet);
+        let num = n.nums[0].id;
+        n.abstracts[0].levels[0].indent = 50.0;
+        n.abstracts[0].levels[0].hanging = 14.0;
+        assert!(n.define_missing_level(num, 2), "level 2 is skipped over");
+        let l = n.level(num, 2).unwrap();
+        assert_eq!((l.format, l.text.as_str(), l.indent, l.hanging), (NumFormat::Bullet, "▪", 122.0, 14.0));
+        assert!(n.lacks_level(num, 1), "only the level asked for");
+        assert!(!n.define_missing_level(num, 2), "defined now");
+        assert!(!n.define_missing_level(num, 0) && !n.define_missing_level(num, 9) && !n.define_missing_level(99, 1));
+
+        let mut n = first_level_only(ListKind::Numbered);
+        let num = n.nums[0].id;
+        assert!(n.define_missing_level(num, 1));
+        let l = n.level(num, 1).unwrap();
+        assert_eq!((l.format, l.text.as_str(), l.indent), (NumFormat::LowerLetter, "%2.", 72.0));
+
+        // A definition that stops short grows, and a list's own blank level is filled in place.
+        let mut n = Numbering::default();
+        let num = n.try_add_levels(None, levels_for(ListKind::Bullet)[..1].to_vec()).unwrap();
+        assert!(n.define_missing_level(num, 2));
+        assert_eq!((n.abstracts[0].levels.len(), n.abstracts[0].levels[1].is_blank()), (3, true));
+        n.nums[0].level_overrides.push((2, Level { text: String::new(), indent: 0.0, hanging: 0.0, ..Level::default() }));
+        assert!(n.define_missing_level(num, 2));
+        assert_eq!(n.nums[0].level_overrides[0].1.text, "▪");
+
+        // No hanging indent above, none below.
+        let mut n = first_level_only(ListKind::Bullet);
+        n.abstracts[0].levels[0].hanging = 0.0;
+        let num = n.nums[0].id;
+        assert!(n.define_missing_level(num, 1));
+        assert_eq!(n.level(num, 1).unwrap().hanging, 0.0);
+
+        // Two lists on one definition: each carries on its own first level.
+        let mut n = first_level_only(ListKind::Numbered);
+        let (first, abstract_id) = (n.nums[0].id, n.nums[0].abstract_id);
+        let second = first + 1;
+        let bullet = levels_for(ListKind::Bullet).swap_remove(0);
+        n.nums.push(Num { id: second, abstract_id, level_overrides: vec![(0, bullet)], ..Default::default() });
+        assert!(n.define_missing_level(second, 1));
+        assert_eq!(n.level(second, 1).unwrap().text, "○");
+        assert!(n.lacks_level(first, 1), "the other list is left alone");
+        assert!(n.define_missing_level(first, 1));
+        assert_eq!((n.level(first, 1).unwrap().text.as_str(), n.level(second, 1).unwrap().text.as_str()), ("%2.", "○"));
+
+        // "None" numbering and a level linked to a style are the author's choice.
+        let mut n = first_level_only(ListKind::Numbered);
+        let num = n.nums[0].id;
+        n.abstracts[0].levels[1].format = NumFormat::None;
+        n.abstracts[0].levels[2].style = Some("Heading3".into());
+        assert!(!n.define_missing_level(num, 1) && !n.define_missing_level(num, 2));
     }
 
     #[test]
