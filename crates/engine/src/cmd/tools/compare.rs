@@ -1261,6 +1261,35 @@ fn linked_headers(s: &OriginalSection, before: (HeaderSet, HeaderSet)) -> (Heade
     (link(s.named.0, s.shown.0, before.0), link(s.named.1, s.shown.1, before.1))
 }
 
+/// Tracks the headers and footers already emitted into `out` and the index of the last original
+/// block whose section break did not reach `out` (so a break that moved down onto an inserted or
+/// following paragraph keeps that original section's headers and footers instead of the next one's).
+struct HeaderRelinker<'a> {
+    sections: &'a [OriginalSection],
+    result: ResultHeaders,
+    dropped_break: Option<usize>,
+}
+
+impl<'a> HeaderRelinker<'a> {
+    fn new(sections: &'a [OriginalSection]) -> Self {
+        Self { sections, result: ResultHeaders::default(), dropped_break: None }
+    }
+
+    fn apply(&mut self, p: &mut Paragraph, from_original: bool, at: usize, out: &[Arc<Block>]) {
+        if let Some(sect) = p.section.as_deref_mut() {
+            let at = if from_original {
+                self.dropped_break = None;
+                at
+            } else {
+                self.dropped_break.take().unwrap_or(at)
+            };
+            use_original_headers(sect, self.sections, at, self.result.after(out));
+        } else if from_original {
+            self.dropped_break = Some(at);
+        }
+    }
+}
+
 /// Keeps the final section, whose properties are `doc.last_section` and are the original's, showing
 /// the original's headers and footers: one it inherits would show an earlier section's or none
 /// when the break that defines it is gone from `out` (the revised document dropped it from an edited paragraph).
@@ -1284,7 +1313,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
     let has_break = |b: &Arc<Block>| b.as_para().is_some_and(|p| p.section.is_some());
     let has_breaks = old.iter().any(has_break) || new.iter().any(has_break);
     let sections = if has_breaks { original_sections(old, &doc.last_section) } else { Vec::new() };
-    let mut result_headers = ResultHeaders::default();
+    let mut relinker = HeaderRelinker::new(&sections);
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while k < ops.len() {
         match ops.get(k) {
@@ -1300,18 +1329,14 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         if !(ctx.plain_revised && p == *pa) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
-                        if let Some(sect) = p.section.as_deref_mut() {
-                            use_original_headers(sect, &sections, i, result_headers.after(&out));
-                        }
+                        relinker.apply(&mut p, pa.section.is_some(), i, &out);
                         out.push(para_block(p));
                     } else {
                         let mut p = pb.clone();
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
-                        if let Some(sect) = p.section.as_deref_mut() {
-                            use_original_headers(sect, &sections, i, result_headers.after(&out));
-                        }
+                        relinker.apply(&mut p, pa.section.is_some(), i, &out);
                         if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
@@ -1358,9 +1383,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
                             let mut p = word_diff(doc, pa, pb, ctx);
                             // A break it keeps may inherit from a break that is gone, as a deleted one may.
-                            if let Some(sect) = p.section.as_deref_mut() {
-                                use_original_headers(sect, &sections, i + x, result_headers.after(&out));
-                            }
+                            relinker.apply(&mut p, pa.section.is_some(), i + x, &out);
                             out.push(para_block(p));
                         }
                         _ => {
@@ -1373,10 +1396,8 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 // A deleted break is the original's own, but the break that defines
                                 // what it inherits may be gone from the result (its paragraph was
                                 // edited), and Reject All would bring it back showing another header.
-                                if let Block::Para(p) = &mut blk
-                                    && let Some(sect) = p.section.as_deref_mut()
-                                {
-                                    use_original_headers(sect, &sections, i + x, result_headers.after(&out));
+                                if let Block::Para(p) = &mut blk {
+                                    relinker.apply(p, p.section.is_some(), i + x, &out);
                                 }
                                 out.push(Arc::new(blk));
                             }
@@ -1389,10 +1410,8 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                     }
                                     c.ins = Some(ctx.ins);
                                 });
-                                if let Block::Para(p) = &mut blk
-                                    && let Some(sect) = p.section.as_deref_mut()
-                                {
-                                    use_original_headers(sect, &sections, at, result_headers.after(&out));
+                                if let Block::Para(p) = &mut blk {
+                                    relinker.apply(p, false, at, &out);
                                 }
                                 out.push(Arc::new(blk));
                             }

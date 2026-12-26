@@ -4602,6 +4602,51 @@ fn compare_section_breaks_keep_inheriting_the_originals_headers() {
     assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break deleted, rejected");
 }
 
+/// #5837: adding a paragraph at the end of a section (or splitting its last paragraph) moves that
+/// section's break onto the second paragraph, so it must still keep that section's header rather
+/// than taking the next section's.
+#[test]
+fn compare_section_breaks_keep_headers_when_moved_at_section_end() {
+    use wordcraft_doc::PartKind::{Footer, Header};
+    let build = |text: &str, break_at: usize, footer: bool| {
+        let mut d = Document::from_text(text);
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(break_at)).unwrap().section = Some(Box::default());
+        let last = d.body.len() - 1;
+        for (i, &block) in [break_at, last].iter().enumerate() {
+            let h = d.add_part(Header, vec![para_block(Paragraph::with_text(&format!("Header {i}"), CharProps::default()))]);
+            if footer && i == 0 {
+                let f = d.add_part(Footer, vec![para_block(Paragraph::with_text("Footer", CharProps::default()))]);
+                d.section_mut(block).footers.default = Some(f);
+            }
+            d.section_mut(block).headers.default = Some(h);
+        }
+        d
+    };
+    let headers = |s: &Session| -> Vec<Option<String>> {
+        s.doc
+            .sections()
+            .iter()
+            .map(|(_, sect)| sect.headers.default.filter(|id| s.doc.parts.contains_key(id)).map(|id| s.doc.plain_text(StoryRef::Part(id))))
+            .collect()
+    };
+    let expected: Vec<Option<String>> = ["Header 0", "Header 1"].into_iter().map(|h| Some(h.to_string())).collect();
+    let tmp = TempTestDir::new("wc-compare-moved-section-break");
+    let path = tmp.path("revised.docx");
+
+    for (label, orig_text, orig_break, rev_text, rev_break) in [
+        ("added at section end", "A\nB\nC", 1, "A\nB\nNew\nC", 2),
+        ("split last paragraph", "A\nB first half B second half\nC", 1, "A\nB first half\nB second half\nC", 2),
+        ("moved onto following matched paragraph", "A\nB\nC\nD", 1, "A\nB\nC\nD", 2),
+    ] {
+        crate::io::save_path(&path, &build(rev_text, rev_break, true)).unwrap();
+        let mut s = Session::new(build(orig_text, orig_break, false));
+        s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(headers(&s), expected, "{label}: compared");
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(headers(&s), expected, "{label}: accepted");
+    }
+}
+
 /// #11097: editing the paragraph that ends a section keeps its break, header and page setup.
 #[test]
 fn compare_keeps_the_section_break_of_an_edited_paragraph() {
