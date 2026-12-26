@@ -22,6 +22,7 @@ use wordcraft_engine::Session;
 use wordcraft_ui_egui::prefs::Prefs;
 use wordcraft_ui_egui::{Services, WordApp};
 
+mod caret_line;
 mod font_store;
 mod local_font_status;
 const CANVAS_ID: &str = "wordcraft_canvas";
@@ -153,7 +154,8 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    let live = live_region().map_err(|_| log::warn!("could not create the document live region")).ok();
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, live, line: caret_line::CaretLine::default() }))
                 }),
             )
             .await;
@@ -203,6 +205,33 @@ struct WebShell {
     settings: SharedSettings<Prefs>,
     /// Set when a host page named the user: its name is not kept in the stored preferences.
     author: Option<crate::prefs::HostAuthor>,
+    live: Option<web_sys::Element>,
+    line: caret_line::CaretLine,
+}
+
+/// Create the region empty before publishing any text. Add it at runtime so pages
+/// embedding the canvas directly need no changes to their HTML.
+fn live_region() -> Result<web_sys::Element, wasm_bindgen::JsValue> {
+    let document = web_sys::window().and_then(|w| w.document()).ok_or(wasm_bindgen::JsValue::NULL)?;
+    let region = document.create_element("div")?;
+    region.set_attribute("role", "status")?;
+    region.set_attribute("aria-live", "polite")?;
+    region.set_attribute("aria-atomic", "true")?;
+    region.set_attribute("dir", "auto")?;
+    region.set_attribute(
+        "style",
+        "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;pointer-events:none",
+    )?;
+    document.body().ok_or(wasm_bindgen::JsValue::NULL)?.append_child(&region)?;
+    Ok(region)
+}
+
+impl Drop for WebShell {
+    fn drop(&mut self) {
+        if let Some(region) = &self.live {
+            region.remove();
+        }
+    }
 }
 
 impl eframe::App for WebShell {
@@ -245,6 +274,19 @@ impl eframe::App for WebShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // No `embed::before_ui`: it fits and routes a native window, and the page's canvas is neither.
         self.app.ui(ui);
+        let ctx = ui.ctx();
+        if let Some(region) = &self.live
+            && !ctx.will_discard()
+        {
+            let focused = ctx.input(|i| i.focused)
+                && self.app.has_document()
+                && !self.app.ui.backstage
+                && !self.app.dialog_host.shows_modal()
+                && self.app.canvas.focused(ctx);
+            if let Some(text) = self.line.update(&mut self.app.session, focused) {
+                region.set_text_content(Some(&text));
+            }
+        }
     }
 }
 
