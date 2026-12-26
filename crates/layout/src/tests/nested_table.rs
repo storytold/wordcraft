@@ -113,20 +113,21 @@ fn nested(d: &mut Document) -> &mut Table {
     nested
 }
 
-/// Characterization, unverified in Word: a floating table nested in a cell (`w:tblpPr`, no
-/// horizontal alignment) still moves out by its first cell's margin before mode 15.
+/// A floating table nested in a cell (`w:tblpPr`, no horizontal alignment) keeps its edge at its
+/// offset too, so its margin insets its text (Word's PDFs of the docxide-pdf
+/// `wide-nested-float-edge-wide-m14-*` fixtures).
 #[test]
-fn a_floating_nested_table_still_moves_out_by_its_margin() {
+fn a_floating_nested_table_keeps_its_edge_at_its_offset() {
     let mut d = document(1);
     nested(&mut d).props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() });
     let inset = inset(&d);
-    assert!(inset.abs() < 0.01, "inner text {inset}pt in");
+    assert!((inset - MARGIN).abs() < 0.01, "inner text {inset}pt in");
 }
 
-/// The reading view fits a floating nested table to its cell by the old outdent too: with a 20 pt
-/// indent and a 10.8 pt margin it gives up 9.2 pt of a 300 pt cell, not the whole indent.
+/// The reading view fits a floating nested table to its cell the same way: with a 20 pt indent it
+/// gives up 20 pt of a 300 pt cell, whatever its margin.
 #[test]
-fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
+fn the_reading_view_fits_a_floating_nested_table_by_its_indent() {
     let mut d = Document::new();
     d.settings.compat_mode = Some(14);
     let mut inner = table(300.0, MARGIN, vec![para_block(Paragraph::with_text("Inner", Default::default()))]);
@@ -139,7 +140,7 @@ fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
     let widths: Vec<f32> =
         l.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(rect.w) } else { None }).collect();
     let nested = widths.iter().copied().fold(f32::MAX, f32::min);
-    assert!(widths.len() >= 2 && (nested - (300.0 - (20.0 - MARGIN))).abs() < 0.01, "cell widths {widths:?}");
+    assert!(widths.len() >= 2 && (nested - (300.0 - 20.0)).abs() < 0.01, "cell widths {widths:?}");
 }
 
 /// Right-aligned in its cell, a floating table from Word 2013 layout ends the same room short of the

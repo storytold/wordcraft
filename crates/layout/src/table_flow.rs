@@ -312,7 +312,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
         // so the edge sits a cell margin further out (and the indent further); from it the edge,
         // half its border in.
-        let place = table::FloatPlace::of(ctx, t);
+        let place = table::FloatPlace::of(ctx, t, false);
         let h: f32 = tl.rows.iter().map(|r| r.height).sum();
         if h <= pb.uncapped_bottom() - pb.top + 0.01 {
             place_floating_table(ctx, pb, &tl, &f, place, block, body_top);

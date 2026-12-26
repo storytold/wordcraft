@@ -453,8 +453,9 @@ pub(crate) struct FloatPlace {
 }
 
 impl FloatPlace {
-    pub(crate) fn of(ctx: &Ctx, t: &Table) -> Self {
-        let (shift, overhang) = (float_offset_shift(ctx, t), float_overhang(ctx, t));
+    /// `in_cell`: the table is nested in a table cell.
+    pub(crate) fn of(ctx: &Ctx, t: &Table, in_cell: bool) -> Self {
+        let (shift, overhang) = (float_offset_shift(ctx, t, in_cell), float_overhang(ctx, t));
         let modern = ctx.doc.settings.effective_compat_mode() >= 15;
         Self { shift, overhang, modern, insets: if modern && !t.props.bidi_visual { (-shift, overhang) } else { (0.0, 0.0) } }
     }
@@ -492,8 +493,11 @@ fn float_overhang(ctx: &Ctx, t: &Table) -> f32 {
 /// 2013 layout: Word moves it by neither a cell margin nor the indent nor a border (#8517). From
 /// it Word moves it by the `w:left` borders of its first row's first and last cells, as XML names
 /// them (the first cell's is drawn on the table's right). It moves it out by half the last cell's,
-/// and in by 0.72 pt when the first cell has none (#8949).
-fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
+/// and in by 0.72 pt when the first cell has none (#8949). Nested in a cell, a left-to-right one
+/// has its edge at the offset in every mode, as a nested table in the text has it at the cell's
+/// text (docxide-pdf's `wide-nested-float-edge-*` fixtures); before Word 2013 layout its indent
+/// still adds, not checked in Word.
+fn float_offset_shift(ctx: &Ctx, t: &Table, in_cell: bool) -> f32 {
     let style = table_style(ctx, t);
     if t.props.bidi_visual {
         if ctx.doc.settings.effective_compat_mode() < 15 {
@@ -504,10 +508,11 @@ fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
         let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { FLOAT_BARE_SIDE };
         return first_row_left_border(t, &borders, last) / 2.0 - start;
     }
-    if ctx.doc.settings.effective_compat_mode() < 15 {
-        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
+    let indent = if ctx.doc.settings.effective_compat_mode() < 15 { t.props.indent.unwrap_or(0.0) } else { 0.0 };
+    if ctx.doc.settings.effective_compat_mode() < 15 && !in_cell {
+        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - indent
     } else {
-        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
+        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0 - indent
     }
 }
 
@@ -807,9 +812,9 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // How far in from the start margin the table's edge sits when it is start-aligned.
     // Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
     // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
-    // documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
-    // its margin.
-    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || (in_cell && t.props.float.is_none()) {
+    // documents in mode 12), floating or not ([`float_offset_shift`]). Before mode 15 a table
+    // outside cells moves out by its margin.
+    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || in_cell {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
         // by that half. Word moves a right-to-left table in by half its first row's last cell's
         // `w:left` border too, drawn between that cell and the one before it (#8949, measured in

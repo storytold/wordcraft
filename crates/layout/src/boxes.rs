@@ -161,7 +161,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
     let (tx, ty) = match t.props.float {
         Some(float) => {
-            let place = table::FloatPlace::of(ctx, t);
+            let place = table::FloatPlace::of(ctx, t, in_cell);
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, place, float_tables);
             exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table { overhang: place.overhang }));
             float_tables.push(area);
