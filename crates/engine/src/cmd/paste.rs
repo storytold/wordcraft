@@ -195,7 +195,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "formatted" => {
             let mut f = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
             let revs = Arc::clone(&s.clipboard_revisions);
-            prepare_clipboard_fragment(s, &mut f, &revs)?;
+            prepare_clipboard_fragment(s, &mut f, &revs, false)?;
             f
         }
         "html" => {
@@ -358,7 +358,7 @@ impl Pasted {
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let (pasted, _) = clipboard_content(s, v)?;
+    let (pasted, _) = clipboard_content(s, v, false)?;
     // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
     // clipboard pastes nothing, so it stays.
     s.forget_carried();
@@ -442,24 +442,68 @@ fn remap_fragment_revisions(doc: &mut Document, frag: &mut Fragment, src_revs: &
     }
 }
 
+/// Make a copied fragment ready for this document: its radio forms, and, when it comes from another
+/// open document, its revision references (`source_revisions` holds the records they point at).
+/// `merging`: the paste is a Merge Formatting one (see [`merge_formatting_from`]).
+///
+/// References the paste overwrites anyway (a tracked paste's own insertion, a Merge Formatting
+/// paste's formatting changes) are dropped before the records are imported, so the destination's
+/// revision table gets no entries nothing points at.
 pub(crate) fn prepare_clipboard_fragment(
     s: &mut Session,
     f: &mut Fragment,
     source_revisions: &BTreeMap<u32, wordcraft_doc::Revision>,
+    merging: bool,
 ) -> Result<(), CmdError> {
     s.remap_pasted_radio_forms(f)?;
     if f.source.is_some_and(|src| src != s.document_id()) {
+        if s.doc.settings.track_changes {
+            overwrite_tracked_refs(f, None);
+        }
+        if merging {
+            drop_merged_refs(f);
+        }
         remap_fragment_revisions(&mut s.doc, f, source_revisions);
     }
     Ok(())
 }
 
-fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
+/// What a tracked paste does to the pasted text: every run becomes an insertion by `ins` with no
+/// formatting change of its own, and the paragraph marks carry no insertion or deletion. Text
+/// deleted in the source stays deleted.
+fn overwrite_tracked_refs(frag: &mut Fragment, ins: Option<u32>) {
+    for b in &mut frag.blocks {
+        each_para(b, 0, &mut |p| {
+            for run in &mut p.runs {
+                run.props.ins = ins;
+                run.props.fmt_change = None;
+            }
+            p.mark.ins = None;
+            p.mark.del = None;
+        });
+    }
+}
+
+/// The tracked formatting and numbering changes Merge Formatting leaves out of the pasted text (it
+/// takes the paragraph's properties and the runs' formatting from where it lands).
+fn drop_merged_refs(frag: &mut Fragment) {
+    for b in &mut frag.blocks {
+        each_para(b, 0, &mut |p| {
+            for run in &mut p.runs {
+                run.props.fmt_change = None;
+            }
+            p.props.fmt_change = None;
+            p.props.num_change = None;
+        });
+    }
+}
+
+fn clipboard_content(s: &mut Session, v: &Value, merging: bool) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(mut f) = s.clipboard.clone()
     {
         let revs = Arc::clone(&s.clipboard_revisions);
-        prepare_clipboard_fragment(s, &mut f, &revs)?;
+        prepare_clipboard_fragment(s, &mut f, &revs, merging)?;
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
         return Ok((Pasted::Fragment(f), styles));
     }
@@ -480,7 +524,7 @@ pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> 
 }
 
 pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    let (pasted, source_styles) = clipboard_content(s, v)?;
+    let (pasted, source_styles) = clipboard_content(s, v, true)?;
     s.forget_carried();
     let mut fragment = pasted.into_fragment();
     merge_formatting_from(s, &mut fragment, &source_styles);
@@ -874,17 +918,8 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
             None => super::new_revision(s, wordcraft_doc::RevisionKind::Insert),
         };
         rid = Some(r);
-        for b in &mut frag.blocks {
-            each_para(b, 0, &mut |p| {
-                for run in &mut p.runs {
-                    // Text deleted in the source stays deleted: inserted, then deleted.
-                    run.props.ins = Some(r);
-                    run.props.fmt_change = None;
-                }
-                p.mark.ins = None;
-                p.mark.del = None;
-            });
-        }
+        // Text deleted in the source stays deleted: inserted, then deleted.
+        overwrite_tracked_refs(&mut frag, Some(r));
     }
     if space {
         super::paste_text_in(s, " ", rid)?;

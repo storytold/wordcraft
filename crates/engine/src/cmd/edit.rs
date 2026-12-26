@@ -491,7 +491,7 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
 fn paste_clip(s: &mut Session, mut item: ClipItem) -> CmdResult {
-    super::paste::prepare_clipboard_fragment(s, &mut item.fragment, &item.revisions)?;
+    super::paste::prepare_clipboard_fragment(s, &mut item.fragment, &item.revisions, false)?;
     s.forget_carried();
     insert_pasted(s, super::paste::Pasted::Fragment(item.fragment))
 }
@@ -508,7 +508,7 @@ fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let multiple = all.len() > 1;
     for (i, mut item) in all.into_iter().enumerate() {
         if multiple {
-            super::paste::prepare_clipboard_fragment(s, &mut item.fragment, &item.revisions)?;
+            super::paste::prepare_clipboard_fragment(s, &mut item.fragment, &item.revisions, false)?;
             // Insert each item at the end of the last one. Cell paste can overwrite a
             // previous item or insert rows ahead of it. Only the first item meets the text
             // already there (and gets the space it may need); the rest follow each other as copied.
