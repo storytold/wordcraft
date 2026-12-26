@@ -3281,6 +3281,166 @@ fn word_delete_and_typing_over_follower_reconnect_chain() {
     }
 }
 
+/// Typing, deleting a sentence back, or pasting over a column selection splices a removed
+/// follower out of its chain (#11354).
+#[test]
+fn column_replacement_reconnects_linked_text_box() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    for (command, args) in [("text.insert", json!({"text": "x"})), ("text.deleteSentenceBack", json!({})), ("edit.paste", json!({"text": "x"}))] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        let start = Pos::body(1, 0);
+        let end = Pos::body(1, obj);
+        let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+        s.sel = sel.clone();
+        s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+        s.run(command, &args).unwrap();
+        assert!(!s.doc.parts.contains_key(&b), "{command}");
+        assert!(s.doc.parts.contains_key(&a), "{command}");
+        assert!(s.doc.parts[&a].body.next.is_none(), "{command}");
+        assert!(s.doc.text_box_chains().is_empty(), "{command}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{command}");
+    }
+}
+
+/// Copying a linked box's anchor and pasting it over the same column selection preserves A -> B' -> C.
+#[test]
+fn column_paste_of_copied_linked_box_preserves_chain() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(1, obj)})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let c = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("shape.link", &json!({"target": 2})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+
+    let start = Pos::body(1, 0);
+    let end = Pos::body(1, obj);
+    let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+    s.sel = sel.clone();
+    s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+    let copied = s.run("edit.copy", &json!({})).unwrap();
+    let text = copied["text"].as_str().unwrap().to_owned();
+    s.run("edit.paste", &json!({"text": text})).unwrap();
+
+    let chains = s.doc.text_box_chains();
+    assert_eq!(chains.len(), 1, "expected a single A -> B' -> C chain: {chains:?}");
+    assert_eq!(chains[0].len(), 3, "expected A -> B' -> C: {chains:?}");
+    assert_eq!(chains[0][0], a);
+    assert_eq!(chains[0][2], c);
+    let b_prime = chains[0][1];
+    assert_eq!(s.doc.parts[&a].body.next, Some(b_prime));
+    assert_eq!(s.doc.parts[&b_prime].body.next, Some(c));
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+}
+
+/// Typing over a column-selected linked box that triggers AutoFormat repairs the link before
+/// AutoFormat captures its intermediate undo snapshot.
+#[test]
+fn column_autoformat_typing_repairs_intermediate_undo_link() {
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, obj)})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "*"})).unwrap();
+    let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+
+    let start = Pos::body(1, 1);
+    let end = Pos::body(1, 1 + obj);
+    let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+    s.sel = sel.clone();
+    s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    assert!(!s.doc.parts.contains_key(&b));
+    assert!(s.doc.parts[&a].body.next.is_none());
+
+    // First undo reverts the AutoFormat bullet conversion to the typed "* " state, which must
+    // also have A's link cleared (not pointing at removed follower B).
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.parts[&a].body.next.is_none(), "intermediate AutoFormat undo snapshot kept stale link to B");
+    assert!(s.doc.text_box_chains().is_empty(), "intermediate AutoFormat undo snapshot kept stale chain");
+    let mut pruned = s.doc.clone();
+    pruned.prune_text_boxes();
+    assert!(!pruned.parts.contains_key(&b), "intermediate AutoFormat undo snapshot retained removed follower B after pruning");
+
+    // Second undo restores the original A -> B chain.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+}
+
+/// Pasting plain text or a copied table over whole selected cells (both disjoint cell columns
+/// and stream-contiguous whole tables, including Clipboard-pane and text-only paste variants)
+/// splices a removed follower out of its chain (#11354).
+#[test]
+fn column_cell_paste_reconnects_linked_text_box() {
+    for (select_cmd, paste_cmd, paste_table) in [
+        ("table.selectColumn", "edit.paste", false),
+        ("table.selectColumn", "edit.paste", true),
+        ("table.selectTable", "edit.paste", false),
+        ("table.selectTable", "edit.paste", true),
+        ("table.selectTable", "edit.pasteClipboardItem", true),
+        ("table.selectTable", "edit.pasteText", false),
+        ("table.selectTable", "edit.pasteMerge", false),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        let path = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.depth() > 0).unwrap();
+        let pos = Pos { story: StoryRef::Body, path, off: 0 };
+        s.run("caret.set", &json!({"pos": pos})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+
+        let args = if paste_table {
+            let last_para = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() == 0).unwrap();
+            s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: last_para, off: 0 }})).unwrap();
+            s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+            let second_cell = s.doc.para_paths(StoryRef::Body).into_iter().rfind(|p| p.depth() > 0).unwrap();
+            s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: second_cell, off: 0 }})).unwrap();
+            s.run("text.insert", &json!({"text": "clean"})).unwrap();
+            s.run("table.selectTable", &json!({})).unwrap();
+            let text = s.run("edit.copy", &json!({})).unwrap()["text"].as_str().unwrap().to_owned();
+            if paste_cmd == "edit.pasteClipboardItem" { json!({"index": 0}) } else { json!({"text": text}) }
+        } else {
+            json!({"text": "x"})
+        };
+
+        s.run("select.objects", &json!({"index": 1})).unwrap();
+        s.run(select_cmd, &json!({})).unwrap();
+        assert!(s.cell_range().is_some(), "{select_cmd} {paste_cmd}");
+        assert_eq!(s.column_segments().is_some(), select_cmd == "table.selectColumn", "{select_cmd} {paste_cmd}");
+        s.run(paste_cmd, &args).unwrap();
+        assert!(!s.doc.parts.contains_key(&b), "{select_cmd} {paste_cmd} paste_table={paste_table}");
+        assert!(s.doc.parts[&a].body.next.is_none(), "{select_cmd} {paste_cmd} paste_table={paste_table}");
+        assert!(s.doc.text_box_chains().is_empty(), "{select_cmd} {paste_cmd} paste_table={paste_table}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{select_cmd} {paste_cmd} paste_table={paste_table}");
+    }
+}
+
 /// Three linked boxes A → B → C, each in a paragraph of its own, then an unlinked box D; the
 /// boxes' stories in that order.
 fn chain_and_spare_box() -> (Session, [u32; 4]) {

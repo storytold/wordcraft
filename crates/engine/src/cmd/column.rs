@@ -178,6 +178,21 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     {
         return r;
     }
+    // Paste can lay a copied table over whole selected cells (whether the cell rectangle is a
+    // single stream run like a whole table/row or a disjoint column of cells). Let `edit.paste`
+    // (and any other mutating paste over a stream cell selection) inspect the selection before
+    // deleting, then repair any removed linked text-box anchors after the paste succeeds (#11354).
+    if s.cell_range().is_some() && (id == "edit.paste" || (s.column_segments().is_none() && id.starts_with("edit.paste") && id != "edit.pasteFormat"))
+    {
+        let before = super::anchored_text_boxes_before_delete(s);
+        let r = run(s, v);
+        if r.is_ok()
+            && let Some(before) = before
+        {
+            super::repair_deleted_text_boxes(s, &before);
+        }
+        return r;
+    }
     let Some(segs) = s.column_segments().map(<[(Pos, Pos)]>::to_vec) else { return run(s, v) };
     let cells = s.cell_range().is_some();
     match id {
@@ -186,9 +201,6 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if cells && (id.starts_with("table.") || matches!(id, "text.tab" | "text.backTab")) => run(s, v),
         // Copy and Cut of whole cells take a table of them (#1744).
         "edit.copy" | "edit.cut" if cells => run(s, v),
-        // Paste can lay a copied table over the selected cells. Let it inspect the selection
-        // before the ordinary column replacement deletes it.
-        "edit.paste" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
             let r = copy(s, &segs)?;
@@ -196,11 +208,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             Ok(r)
         }
         "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
-            let before = super::anchored_text_boxes_before_delete(s);
-            delete(s, &segs)?;
-            if let Some(before) = before {
-                super::repair_deleted_text_boxes(s, &before);
-            }
+            delete_and_repair(s, &segs)?;
             super::sel_result(s)
         }
         "format.clear" => per_row(s, |s, _| super::format::clear(s, true), v, &segs),
@@ -208,14 +216,27 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" || marks_block => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
+            let is_paste = id.starts_with("edit.paste");
             // A paste that replaces a block of words keeps what is around them, as it does for
             // an ordinary selection (#6931): the text is gone once deleted, so decide first.
-            let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
-            delete(s, &segs)?;
+            let replaces_word = is_paste && super::paste::block_starts_with_word(s, &segs);
+            let before = if is_paste {
+                let before = super::anchored_text_boxes_before_delete(s);
+                delete(s, &segs)?;
+                before
+            } else {
+                delete_and_repair(s, &segs)?;
+                None
+            };
             let adjusts = s.prefs.paste_adjusts_spacing;
             s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
             let r = run(s, v);
             s.prefs.paste_adjusts_spacing = adjusts;
+            if r.is_ok()
+                && let Some(before) = before
+            {
+                super::repair_deleted_text_boxes(s, &before);
+            }
             r
         }
         _ if mutates => {
@@ -266,6 +287,17 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     // fragment and keeps its formatting and links.
     let text = f.clipboard_text();
     super::edit::copy_result(s, f, text)
+}
+
+/// Delete each row's piece (bottom up, so earlier positions stay valid), leave the caret at
+/// the block's top-left corner, and splice surviving linked text boxes past any removed followers.
+fn delete_and_repair(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
+    let before = super::anchored_text_boxes_before_delete(s);
+    delete(s, segs)?;
+    if let Some(before) = before {
+        super::repair_deleted_text_boxes(s, &before);
+    }
+    Ok(())
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at
