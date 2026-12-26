@@ -12,6 +12,9 @@ pub enum CliError {
     /// A strict export refused (exit 1): the report's lines, then its JSON line, ready for stderr.
     #[error("{0}")]
     Strict(String),
+    /// An I/O or invocation error during `validate` (B4 ruling: exit 3).
+    #[error("{0}")]
+    ValidateIo(String),
     /// Whoever read stdout closed it (`wordcraft-cli commands --json | head`): nobody is left to write to, so a quiet
     /// exit 0 (`validate` keeps its verdict's status).
     #[error("stdout closed")]

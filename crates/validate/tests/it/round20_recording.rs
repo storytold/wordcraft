@@ -205,7 +205,8 @@ fn n1_p9_vacuous_main_does_not_launder_skipped_glossary() {
 fn n1_p10_minimal_vacuous_scopes_record_each_join_once() {
     orders(Doc::minimal(), unchanged, |r| {
         // validate.rs:117 separately pins the exact ALL_CHECKS order and membership.
-        exact(r, Verdict::Pass, &[], &["REF-NOTE", "ID-COMMENT-REF", "REL-REF-MISSING"], &[]);
+        crate::assert_header_withheld_clean(r);
+        exact(r, Verdict::Incomplete, &[], &["REF-NOTE", "ID-COMMENT-REF", "REL-REF-MISSING"], &[]);
     });
 }
 #[test]
