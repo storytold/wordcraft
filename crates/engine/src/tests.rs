@@ -6665,7 +6665,10 @@ fn imported_range_toc_is_refreshed_in_place() {
         assert!(refreshed.starts_with("Before.\n"), "{refreshed}");
         assert_eq!(refreshed.matches("Alpha\t").count(), 1, "{refreshed}");
         assert_eq!(refreshed.matches("Beta\t").count(), 1, "{refreshed}");
-        assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "now the engine's TOC");
+        // No heading above took the field, so it is still a range, around the new entries: a
+        // paragraph of its own for the field would show as a blank line above them.
+        assert!(refreshed.starts_with("Before.\nAlpha\t"), "{refreshed}");
+        assert_eq!(s.doc.field_ranges(StoryRef::Body).iter().filter(|r| r.instr.starts_with("TOC")).count(), 1, "still a range field");
         for command in ["references.updateToc", "references.updateFields", "references.toc"] {
             run(&mut s, command, json!({}));
             assert_eq!(text(&s), refreshed, "{command} refreshes the same TOC");
@@ -6730,6 +6733,665 @@ fn toc_menu_offers_update_field_after_save_and_reopen() {
         let bytes = wordcraft_docx::write(&s.doc).unwrap();
         s = Session::new(wordcraft_docx::read(&bytes).unwrap());
         check(&mut s, &format!("after reopen {round}"));
+    }
+}
+
+/// A TOC read as a range field under a title that isn't a TOC heading (no content control; the
+/// field opens in the first entry and ends alone in the paragraph after the last, as Word lays
+/// it out) is still that after Update Field: no empty paragraph between the title and the first
+/// entry, in the session or in the saved file, which gains no content control; the paragraph
+/// after the entries stays; and Remove Table of Contents still finds it. Update, save and reopen
+/// again change nothing.
+#[test]
+fn update_field_leaves_no_empty_paragraph_above_a_range_toc_under_a_plain_title() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = format!(
+        "{}{}{}<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>{}{}{}",
+        p("SectionTitle", &t("Contents")),
+        p("TOC1", &format!("{begin}{}", t("Old entry\t9"))),
+        p("TOC1", &t("Another old entry\t9")),
+        p("Heading1", &t("Harbour")),
+        p("Normal", &t("Text.")),
+        p("Heading1", &t("Lighthouse")),
+    );
+    let styles = [
+        style_xml("SectionTitle", "Section Title", "", "<w:b/>"),
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOC1", "toc 1", "", ""),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    let paras = |s: &Session| -> Vec<(Option<String>, String)> {
+        s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| (p.props.style.clone(), p.plain_text())).collect()
+    };
+    let check = |s: &Session, what: &str| {
+        let got = paras(s);
+        let starts: Vec<(Option<&str>, &str)> = got.iter().map(|(st, t)| (st.as_deref(), t.split('\t').next().unwrap_or(""))).collect();
+        let want =
+            [(Some("SectionTitle"), "Contents"), (Some("TOC1"), "Harbour"), (Some("TOC1"), "Lighthouse"), (None, ""), (Some("Heading1"), "Harbour")];
+        assert_eq!(starts.get(..5), Some(&want[..]), "{what}");
+    };
+    for round in 0..3 {
+        run(&mut s, "references.updateFields", json!({}));
+        check(&s, &format!("update {round}"));
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        let xml = String::from_utf8(
+            craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 })
+                .unwrap()
+                .read("word/document.xml", 16 << 20)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!xml.contains("<w:sdt>"), "round {round}: the file had no content control: {xml}");
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        check(&s, &format!("reopen {round}"));
+    }
+    run(&mut s, "references.removeToc", json!({}));
+    let left = paras(&s);
+    assert!(left.iter().all(|(st, _)| st.as_deref() != Some("TOC1")), "{left:?}");
+    assert_eq!(left.first().map(|(_, t)| t.as_str()), Some("Contents"), "the title is the document's: {left:?}");
+}
+
+/// Remove Table of Contents takes a range TOC's field and nothing else: text before the field's
+/// start in its paragraph, text after its end in the paragraph that closes it, and a paragraph
+/// after the field that merely has an entry's style are the document's, and stay.
+#[test]
+fn remove_toc_keeps_the_text_around_a_range_toc() {
+    use wordcraft_doc::InlineObject;
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    for (before, after) in [("Important notice: ", ""), ("", " trailing words"), ("Important notice: ", " trailing words"), ("", "")] {
+        let body = [
+            p("Normal", &t("Opening.")),
+            p("TOC1", &format!("{}{begin}{}", if before.is_empty() { String::new() } else { t(before) }, t("Old entry\t9"))),
+            p("TOC1", &t("Another old entry\t9")),
+            p("Normal", &format!("{end}{}", if after.is_empty() { String::new() } else { t(after) })),
+            p("TOC1", &t("Styled as an entry")),
+            p("Heading1", &t("Harbour")),
+            p("Normal", &t("Text.")),
+        ]
+        .concat();
+        let what = format!("before {before:?}, after {after:?}");
+        let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+        let paragraphs = s.doc.body.len();
+        run(&mut s, "references.removeToc", json!({}));
+        let left = text(&s);
+        assert!(!left.contains("old entry") && !left.contains("Old entry"), "{what}: the entries go: {left}");
+        assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "{what}: the field goes: {left}");
+        let fields =
+            s.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| &p.objects).filter(|o| matches!(o, InlineObject::Field { .. })).count();
+        assert_eq!(fields, 0, "{what}: no field is left in its place: {left}");
+        for kept in ["Opening.", before, after, "Styled as an entry", "Harbour", "Text."] {
+            assert_eq!(left.matches(kept).count().min(1), 1, "{what}: {kept:?} is the document's: {left}");
+        }
+        assert!(s.doc.body.len() < paragraphs, "{what}: the entries' paragraphs go: {left}");
+        // Nothing is left for a second Remove, and a save and reopen has the same text.
+        run(&mut s, "references.removeToc", json!({}));
+        assert_eq!(text(&s), left, "{what}: a second Remove changes nothing");
+        let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        assert_eq!(text(&reopened), left, "{what}: saved as shown");
+    }
+}
+
+/// Update Field on a range TOC whose closing paragraph (the one holding only the field's end)
+/// starts a new page: the entries carry the pages their headings are on with that paragraph
+/// back in place, as literal text and as `PAGEREF` results, and a second update, and one after
+/// a save and reopen, change nothing.
+#[test]
+fn range_toc_page_numbers_count_the_page_break_in_its_closing_paragraph() {
+    use wordcraft_doc::{InlineObject, Path};
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let styles = [
+        style_xml("SectionTitle", "Section Title", "", "<w:b/>"),
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOC1", "toc 1", "", ""),
+    ]
+    .concat();
+    for switches in [r#"\o "1-3""#, r#"\o "1-3" \h \z \u"#] {
+        let begin = format!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC {switches} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#
+        );
+        let body = [
+            p("SectionTitle", &t("Contents")),
+            p("TOC1", &format!("{begin}{}", t("Old entry\t9"))),
+            r#"<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#.to_string(),
+            p("Heading1", &t("Harbour")),
+            p("Normal", &t("Text.")),
+            p("Heading1", &t("Lighthouse")),
+        ]
+        .concat();
+        let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+        // Each entry's heading text, the page it gives, and the page its heading is on.
+        let entries = |s: &mut Session| -> Vec<(String, String, String)> {
+            let headings: Vec<(String, usize)> = s
+                .doc
+                .body
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_para().filter(|p| p.props.style.as_deref() == Some("Heading1"))?.plain_text(), i)))
+                .collect();
+            let pages: Vec<(String, String)> = headings
+                .into_iter()
+                .map(|(name, i)| (name, crate::cmd::references::page_label(s, &Pos { story: StoryRef::Body, path: Path::top(i), off: 0 })))
+                .collect();
+            let page_of = |name: &str| pages.iter().find(|(heading, _)| heading.contains(name)).map(|(_, page)| page.clone());
+            s.doc
+                .body
+                .iter()
+                .filter_map(|b| b.as_para())
+                .filter(|p| p.props.style.as_deref() == Some("TOC1"))
+                .map(|p| {
+                    let plain = p.plain_text();
+                    let name = plain.split('\t').next().unwrap_or("").trim_matches(wordcraft_doc::para::OBJ).to_string();
+                    let shown = p
+                        .objects
+                        .iter()
+                        .find_map(|o| match o {
+                            InlineObject::Field { instr, result, .. } if instr.starts_with("PAGEREF") => Some(result.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| plain.rsplit('\t').next().unwrap_or("").trim_matches(wordcraft_doc::para::OBJ).to_string());
+                    let on = page_of(&name).unwrap_or_default();
+                    (name, shown, on)
+                })
+                .collect()
+        };
+        let mut first = None;
+        for round in 0..3 {
+            run(&mut s, "references.updateFields", json!({}));
+            let got = entries(&mut s);
+            assert_eq!(got.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>(), ["Harbour", "Lighthouse"], "{switches}, round {round}");
+            for (name, shown, on) in &got {
+                assert_eq!(shown, on, "{switches}, round {round}: {name} is on page {on}");
+            }
+            let closing = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.objects.iter().any(|o| matches!(o, InlineObject::FieldEnd)));
+            assert!(
+                closing.is_some_and(|p| p.props.page_break_before == Some(true)),
+                "{switches}, round {round}: the closing paragraph keeps its break"
+            );
+            let shape = (text(&s), s.doc.body.len());
+            assert_eq!(first.get_or_insert_with(|| shape.clone()), &shape, "{switches}, round {round}: the same table again");
+            s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+            assert_eq!(entries(&mut s), got, "{switches}, round {round}: reopened as saved");
+        }
+        // The break is what puts the headings on a later page than the table's.
+        let l = s.page_layout();
+        assert!(l.pages.len() > 1, "{switches}: the closing paragraph starts a page");
+    }
+}
+
+/// The paragraphs of a TOC held as a range field, as Word lays one out: a title styled `title`,
+/// two entries with the field opening in the first (after `before`, with `first_ppr` in its
+/// properties), and the paragraph the field ends in (`closing_ppr` its properties, `after` its
+/// text past the end).
+fn range_toc_paragraphs(title: &str, first_ppr: &str, before: &str, closing_ppr: &str, after: &str) -> [String; 4] {
+    let t = |s: &str| if s.is_empty() { String::new() } else { format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#) };
+    let p = |ppr: &str, inner: &str| format!("<w:p><w:pPr>{ppr}</w:pPr>{inner}</w:p>");
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    [
+        p(&format!(r#"<w:pStyle w:val="{title}"/>"#), &t("Contents")),
+        p(&format!(r#"<w:pStyle w:val="TOC1"/>{first_ppr}"#), &format!("{}{begin}{}", t(before), t("Old entry\t9"))),
+        p(r#"<w:pStyle w:val="TOC1"/>"#, &t("Another old entry\t9")),
+        p(closing_ppr, &format!("{end}{}", t(after))),
+    ]
+}
+
+/// A session on `toc` (the paragraphs of [`range_toc_paragraphs`], wrapped or not) above two
+/// headings with text between them.
+fn range_toc_session(toc: &str) -> Session {
+    let p = |st: &str, text: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#);
+    let styles = [
+        style_xml("SectionTitle", "Section Title", "", "<w:b/>"),
+        style_xml("TOCHeading", "TOC Heading", "", ""),
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOC1", "toc 1", "", ""),
+        style_xml("TOCFirst", "TOC First", "<w:pageBreakBefore/>", ""),
+    ]
+    .concat();
+    let body = [toc, &p("Heading1", "Harbour"), &p("Normal", "Text."), &p("Heading1", "Lighthouse")].concat();
+    Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap())
+}
+
+/// Remove Table of Contents on a range TOC whose closing paragraph (the one the field ends in)
+/// starts a page: that paragraph is the document's, so it stays, with its page break and its
+/// own formatting, and the text below is still on a later page than the title. Text before
+/// the field stays in a paragraph of its own above the break.
+#[test]
+fn remove_toc_keeps_the_page_break_of_a_range_tocs_closing_paragraph() {
+    use wordcraft_doc::Path;
+    for (title, before, after) in [
+        ("SectionTitle", "", ""),
+        ("TOCHeading", "", ""),
+        ("SectionTitle", "Important notice: ", ""),
+        ("SectionTitle", "", "trailing words"),
+        ("SectionTitle", "Important notice: ", "trailing words"),
+    ] {
+        let what = format!("{title}, before {before:?}, after {after:?}");
+        let opening = r#"<w:p><w:r><w:t>Opening.</w:t></w:r></w:p>"#;
+        let mut s = range_toc_session(&[opening, &range_toc_paragraphs(title, "", before, "<w:pageBreakBefore/>", after).concat()].concat());
+        run(&mut s, "references.removeToc", json!({}));
+        let left = text(&s);
+        assert!(!left.contains("ld entry"), "{what}: the entries go: {left}");
+        assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "{what}: the field goes: {left}");
+        let harbour = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Harbour")).unwrap();
+        let closing = s.doc.body.get(harbour - 1).and_then(|b| b.as_para()).unwrap();
+        assert_eq!(closing.plain_text(), after, "{what}: the closing paragraph is above the heading: {left}");
+        assert_eq!(closing.props.page_break_before, Some(true), "{what}: it still starts a page: {left}");
+        assert_ne!(closing.props.style.as_deref(), Some("TOC1"), "{what}: it isn't an entry: {left}");
+        if !before.is_empty() {
+            let above = s.doc.body.get(harbour - 2).and_then(|b| b.as_para()).unwrap();
+            assert_eq!(above.plain_text(), before, "{what}: the text before the field is above the break: {left}");
+        }
+        let page = |s: &mut Session, i: usize| crate::cmd::references::page_label(s, &Pos { story: StoryRef::Body, path: Path::top(i), off: 0 });
+        assert_ne!(page(&mut s, harbour), page(&mut s, 0), "{what}: the heading is on a later page than the document's start");
+        let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        assert_eq!(text(&reopened), left, "{what}: saved as shown");
+    }
+}
+
+/// Update Field on a range TOC whose first entry starts a page (a page break before, set on
+/// the paragraph or in the style only that entry had): the new first entry starts that page
+/// too, with no empty paragraph between the title and it, and so it stays through more updates
+/// and a save and reopen.
+#[test]
+fn update_field_keeps_the_page_break_of_a_range_tocs_first_entry() {
+    use wordcraft_doc::Path;
+    let direct = range_toc_paragraphs("SectionTitle", "<w:pageBreakBefore/>", "", "", "").concat();
+    let styled = range_toc_paragraphs("SectionTitle", "", "", "", "").concat().replacen(r#"w:val="TOC1""#, r#"w:val="TOCFirst""#, 1);
+    for (what, toc) in [("on the paragraph", direct), ("in its style", styled)] {
+        let mut s = range_toc_session(&toc);
+        for round in 0..3 {
+            run(&mut s, "references.updateFields", json!({}));
+            let first = s.doc.body.get(1).and_then(|b| b.as_para()).unwrap();
+            assert_eq!(first.props.style.as_deref(), Some("TOC1"), "{what}, round {round}: the first entry follows the title: {}", text(&s));
+            assert!(first.plain_text().contains("Harbour"), "{what}, round {round}: {}", text(&s));
+            assert_eq!(first.props.page_break_before, Some(true), "{what}, round {round}: the first entry starts a page");
+            let breaks = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.page_break_before == Some(true)).count();
+            assert_eq!(breaks, 1, "{what}, round {round}: only the first entry does: {}", text(&s));
+            let page = |s: &mut Session, i: usize| crate::cmd::references::page_label(s, &Pos { story: StoryRef::Body, path: Path::top(i), off: 0 });
+            assert_ne!(page(&mut s, 1), page(&mut s, 0), "{what}, round {round}: the table is on the page after its title");
+            s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        }
+    }
+}
+
+/// A content control around a range TOC, or one that starts above it and ends among its
+/// entries, keeps both its markers through Remove Table of Contents and through Update Field:
+/// the document, saved and reopened, still has that one control, and no entry of the old table.
+#[test]
+fn range_toc_edits_keep_the_control_around_it_whole() {
+    use wordcraft_doc::InlineObject;
+    let sdt = |inner: &str| format!(r#"<w:sdt><w:sdtPr><w:id w:val="77"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#);
+    for title in ["SectionTitle", "TOCHeading"] {
+        let [heading, first, second, closing] = range_toc_paragraphs(title, "", "", "", "");
+        let layouts = [
+            ("around the title and the table", sdt(&[heading.as_str(), &first, &second, &closing].concat())),
+            ("from the title into the first entry", [sdt(&[heading.as_str(), &first].concat()), second.clone(), closing.clone()].concat()),
+        ];
+        for (layout, toc) in &layouts {
+            for command in ["references.removeToc", "references.updateFields"] {
+                let what = format!("{title}, a control {layout}, {command}");
+                let mut s = range_toc_session(toc);
+                assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1, "{what}: read with its control");
+                // Again on the document as saved: the control is there for the next update too.
+                for round in 0..3 {
+                    run(&mut s, command, json!({}));
+                    assert!(!text(&s).contains("ld entry"), "{what}, round {round}: the old entries go: {}", text(&s));
+                    s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+                    let markers = |want: fn(&InlineObject) -> bool| {
+                        s.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| &p.objects).filter(|o| want(o)).count()
+                    };
+                    let starts = markers(|o| matches!(o, InlineObject::ControlStart { .. }));
+                    let ends = markers(|o| matches!(o, InlineObject::ControlEnd));
+                    assert_eq!((starts, ends), (1, 1), "{what}, round {round}: one control, with both its markers: {}", text(&s));
+                    assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1, "{what}, round {round}: {}", text(&s));
+                    assert!(text(&s).contains("Contents"), "{what}, round {round}: the control's title stays: {}", text(&s));
+                }
+            }
+        }
+    }
+}
+
+/// A range TOC in a content control whose content is locked can't be removed, as its text
+/// can't be deleted: the command is refused and the document is as it was. So it is when the
+/// control only reaches from the title into the first entry, under a TOC heading too (which
+/// would go with the table).
+#[test]
+fn remove_toc_is_refused_in_a_control_with_locked_content() {
+    let sdt = |inner: &str| {
+        format!(r#"<w:sdt><w:sdtPr><w:id w:val="77"/><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#)
+    };
+    for title in ["SectionTitle", "TOCHeading"] {
+        let [heading, first, second, closing] = range_toc_paragraphs(title, "", "", "", "");
+        let layouts = [
+            ("around the title and the table", sdt(&[heading.as_str(), &first, &second, &closing].concat())),
+            ("from the title into the first entry", [sdt(&[heading.as_str(), &first].concat()), second.clone(), closing.clone()].concat()),
+        ];
+        for (layout, locked) in &layouts {
+            for track_changes in [false, true] {
+                let what = format!("{title}, a control {layout}, track changes {track_changes}");
+                let mut s = range_toc_session(locked);
+                s.doc.settings.track_changes = track_changes;
+                let before = text(&s);
+                assert!(s.run("references.removeToc", &json!({})).is_err(), "{what}: refused");
+                assert_eq!(text(&s), before, "{what}: nothing changed");
+                assert!(s.doc.revisions.is_empty(), "{what}: no revision");
+                assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "{what}: the field stays");
+            }
+        }
+    }
+}
+
+/// Remove Table of Contents on a range TOC with a table among its entries respects the locks of
+/// the content controls kept on that table, its rows and its cells, as it does those of controls
+/// around text. Without Track Changes the table goes, and its controls with it: one that can't
+/// be deleted refuses the command, and so does one that reaches out of the TOC, which would be
+/// left with one end. Under Track Changes the command is refused whatever the lock.
+#[test]
+fn remove_toc_respects_the_locks_of_controls_kept_on_a_table() {
+    use wordcraft_doc::{ControlLock, InlineObject, Paragraph, Table};
+    let sdt = |lock: ControlLock, inner: &str| {
+        let lock = lock.ooxml().map(|v| format!(r#"<w:lock w:val="{v}"/>"#)).unwrap_or_default();
+        format!(r#"<w:sdt><w:sdtPr><w:id w:val="77"/>{lock}</w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#)
+    };
+    let cell = |inner: &str| format!(r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>{inner}</w:tc>"#);
+    let row = |cells: &str| format!("<w:tr>{cells}</w:tr>");
+    let tbl = |rows: &str| format!(r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{rows}</w:tbl>"#);
+    let words = r#"<w:p><w:r><w:t>Cell text</w:t></w:r></w:p>"#;
+    let tail = r#"<w:p><w:r><w:t>Tail</w:t></w:r></w:p>"#;
+    let [heading, first, second, closing] = range_toc_paragraphs("SectionTitle", "", "", "", "");
+    // The locks of the controls that open on a table, a row or a cell, or in a body paragraph.
+    fn locks(s: &Session) -> Vec<ControlLock> {
+        let on = |t: &Table| -> Vec<ControlLock> {
+            let rows = t.rows.iter().flat_map(|r| r.controls.open.iter().chain(r.cells.iter().flat_map(|c| &c.controls.open)));
+            t.controls.open.iter().chain(rows).map(|c| c.lock).collect()
+        };
+        let within = |p: &Paragraph| -> Vec<ControlLock> {
+            let lock = |o: &InlineObject| match o {
+                InlineObject::ControlStart { control } => Some(control.lock),
+                _ => None,
+            };
+            p.objects.iter().filter_map(lock).collect()
+        };
+        s.doc.body.iter().flat_map(|b| b.as_table().map(on).or_else(|| b.as_para().map(within)).unwrap_or_default()).collect()
+    }
+    for lock in [ControlLock::Unlocked, ControlLock::SdtLocked, ControlLock::ContentLocked, ControlLock::SdtContentLocked] {
+        let plain = tbl(&row(&cell(words)));
+        // Each with whether the control is whole in the TOC.
+        let layouts = [
+            ("around the table", true, [heading.as_str(), &first, &sdt(lock, &plain), &second, &closing].concat()),
+            ("around a row", true, [heading.as_str(), &first, &tbl(&sdt(lock, &row(&cell(words)))), &second, &closing].concat()),
+            ("around a cell", true, [heading.as_str(), &first, &tbl(&row(&sdt(lock, &cell(words)))), &second, &closing].concat()),
+            (
+                "from the first entry to the table",
+                false,
+                [heading.as_str(), &sdt(lock, &[first.as_str(), &plain].concat()), &second, &closing].concat(),
+            ),
+            (
+                "from the table to past the TOC",
+                false,
+                [heading.as_str(), &first, &second, &sdt(lock, &[plain.as_str(), &closing, tail].concat())].concat(),
+            ),
+        ];
+        for (layout, whole, toc) in &layouts {
+            for track_changes in [false, true] {
+                let what = format!("{lock:?}, a control {layout}, track changes {track_changes}");
+                let mut s = range_toc_session(toc);
+                s.doc.settings.track_changes = track_changes;
+                let (before, kept) = (text(&s), locks(&s));
+                assert_eq!(kept, [lock], "{what}: read with its control");
+                let refused = track_changes || !whole || !lock.can_delete();
+                if refused {
+                    assert!(s.run("references.removeToc", &json!({})).is_err(), "{what}: refused");
+                    assert_eq!((text(&s), locks(&s)), (before, kept), "{what}: nothing changed");
+                    assert!(s.doc.revisions.is_empty(), "{what}: no revision");
+                    assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "{what}: the field stays");
+                    continue;
+                }
+                run(&mut s, "references.removeToc", json!({}));
+                assert!(!text(&s).contains("ld entry") && !text(&s).contains("Cell text"), "{what}: the table goes with the entries: {}", text(&s));
+                assert!(s.doc.revisions.is_empty(), "{what}: no revision");
+                assert!(!s.doc.has_unbalanced_field_ranges(), "{what}: the field goes whole");
+                assert!(!s.doc.has_unbalanced_controls(), "{what}: no control is left with one end");
+            }
+        }
+    }
+}
+
+/// A content control that can't be deleted, around a range TOC and its title, lets Remove Table
+/// of Contents take the table out of it (its content can be edited) and stays whole: with both
+/// its markers and its lock, also in the saved file.
+#[test]
+fn remove_toc_empties_a_control_that_cant_be_deleted_and_keeps_it() {
+    use wordcraft_doc::ControlLock;
+    let toc = format!(
+        r#"<w:sdt><w:sdtPr><w:id w:val="77"/><w:lock w:val="sdtLocked"/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>"#,
+        range_toc_paragraphs("SectionTitle", "", "", "", "").concat()
+    );
+    let mut s = range_toc_session(&toc);
+    run(&mut s, "references.removeToc", json!({}));
+    for saved in [false, true] {
+        if saved {
+            s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        }
+        let what = format!("saved {saved}: {}", text(&s));
+        assert!(!text(&s).contains("ld entry") && text(&s).contains("Contents"), "the table goes, the title stays; {what}");
+        let controls = s.doc.control_ranges(StoryRef::Body);
+        assert_eq!(controls.iter().map(|c| c.control.lock).collect::<Vec<_>>(), [ControlLock::SdtLocked], "the control stays, locked; {what}");
+        assert!(!s.doc.has_unbalanced_controls(), "with both its markers; {what}");
+    }
+}
+
+/// Remove Table of Contents on a range TOC whose closing paragraph ends a section keeps that
+/// section break: it is on the mark after the field's end, so it is the document's. Under a TOC
+/// heading too, where the table goes with its heading.
+#[test]
+fn remove_toc_keeps_the_section_break_of_a_range_tocs_closing_paragraph() {
+    let sect = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:cols w:num="2"/></w:sectPr>"#;
+    let breaks = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).filter_map(|p| p.section.clone()).collect::<Vec<_>>();
+    for title in ["TOCHeading", "SectionTitle"] {
+        let what = title;
+        let mut s = range_toc_session(&range_toc_paragraphs(title, "", "", sect, "").concat());
+        let before = breaks(&s);
+        assert_eq!(before.len(), 1, "{what}: read with its section break");
+        run(&mut s, "references.removeToc", json!({}));
+        assert!(!text(&s).contains("ld entry"), "{what}: the entries go: {}", text(&s));
+        assert_eq!(breaks(&s), before, "{what}: the section break stays: {}", text(&s));
+        let harbour = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Harbour")).unwrap();
+        assert!(
+            s.doc.body.get(harbour - 1).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some()),
+            "{what}: right above the text after the table"
+        );
+    }
+}
+
+/// Remove Table of Contents on a range TOC that has a section break among its entries and whose
+/// closing paragraph ends a section too: the entries' break goes with them, and the closing one
+/// stays once, right above the text after the table. Where that paragraph also starts a page it
+/// still does, so the text below stays on its page.
+#[test]
+fn remove_toc_keeps_the_closing_section_break_once_and_its_page_break() {
+    let sect = |cols: u8| format!(r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:cols w:num="{cols}"/></w:sectPr>"#);
+    let ended = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).count();
+    for title in ["TOCHeading", "SectionTitle"] {
+        for (among, page_break) in [(true, false), (false, true), (true, true)] {
+            let what = format!("{title}, a section break among the entries {among}, a page break before the closing paragraph {page_break}");
+            let closing_ppr = [if page_break { "<w:pageBreakBefore/>" } else { "" }, &sect(2)].concat();
+            let [heading, first, second, closing] = range_toc_paragraphs(title, "", "", &closing_ppr, "");
+            let second = if among { second.replacen("<w:pPr>", &format!("<w:pPr>{}", sect(3)), 1) } else { second };
+            let mut s = range_toc_session(&[heading, first, second, closing].concat());
+            let blocks = s.doc.body.len();
+            assert_eq!(ended(&s), 1 + usize::from(among), "{what}: read with its section breaks");
+            run(&mut s, "references.removeToc", json!({}));
+            let left = text(&s);
+            assert!(!left.contains("ld entry"), "{what}: the entries go: {left}");
+            assert_eq!(ended(&s), 1, "{what}: one section break is left: {left}");
+            let harbour = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Harbour")).unwrap();
+            let above = s.doc.body.get(harbour - 1).and_then(|b| b.as_para()).unwrap();
+            assert!(above.section.is_some() && above.is_empty(), "{what}: on the emptied closing paragraph, right above the text: {left}");
+            assert_eq!(above.props.page_break_before == Some(true), page_break, "{what}: which starts a page as it did: {left}");
+            assert_ne!(above.props.style.as_deref(), Some("TOC1"), "{what}: and isn't an entry: {left}");
+            // The title, or nothing where the heading went with the table, is all that is above it.
+            assert_eq!(harbour, if title == "TOCHeading" { 1 } else { 2 }, "{what}: no other paragraph is left: {left}");
+            assert!(s.doc.body.len() < blocks, "{what}: {left}");
+            let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+            assert_eq!((text(&reopened), ended(&reopened)), (left, 1), "{what}: saved as shown");
+        }
+    }
+}
+
+/// Remove Table of Contents on a range TOC under a blank paragraph that ends a section: the
+/// break is the document's and stays, with the text above it. Under the table's own heading the
+/// blank paragraph and its break go with the heading, as they do for the engine's TOC (#4041).
+#[test]
+fn remove_toc_keeps_the_section_break_above_a_range_toc() {
+    let ended = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).count();
+    let opening = r#"<w:p><w:r><w:t>Opening.</w:t></w:r></w:p>"#;
+    let blank = r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:cols w:num="2"/></w:sectPr></w:pPr></w:p>"#;
+    let [heading, first, second, closing] = range_toc_paragraphs("TOCHeading", "", "", "", "");
+    for (what, titled, toc) in [
+        ("under text", false, [opening, blank, &first, &second, &closing].concat()),
+        ("under its heading", true, [opening, &heading, blank, &first, &second, &closing].concat()),
+    ] {
+        let mut s = range_toc_session(&toc);
+        assert_eq!(ended(&s), 1, "{what}: read with its section break");
+        run(&mut s, "references.removeToc", json!({}));
+        let left = text(&s);
+        assert!(!left.contains("ld entry") && !left.contains("Contents"), "{what}: the table goes: {left}");
+        assert!(left.contains("Opening."), "{what}: the text above stays: {left}");
+        assert_eq!(ended(&s), usize::from(!titled), "{what}: {left}");
+        let harbour = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Harbour")).unwrap();
+        assert_eq!(harbour, if titled { 1 } else { 2 }, "{what}: no other paragraph is left: {left}");
+    }
+}
+
+/// Remove Table of Contents on a range TOC with a table among its entries leaves every content
+/// control with both its ends, and a control around the TOC with all it held. A control with one
+/// end on that table and the other in a paragraph would be left with one end when the table
+/// goes: the command is refused, and the document is as it was.
+#[test]
+fn remove_toc_leaves_no_control_with_one_end_when_a_table_goes() {
+    use wordcraft_doc::ControlLock;
+    let sdt = |lock: ControlLock, inner: &str| {
+        let lock = lock.ooxml().map(|v| format!(r#"<w:lock w:val="{v}"/>"#)).unwrap_or_default();
+        format!(r#"<w:sdt><w:sdtPr><w:id w:val="77"/>{lock}</w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#)
+    };
+    let table = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Cell text</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    let tail = r#"<w:p><w:r><w:t>Tail</w:t></w:r></w:p>"#;
+    for after in ["", "trailing words"] {
+        let [heading, first, second, closing] = range_toc_paragraphs("SectionTitle", "", "", "", after);
+        let free = ControlLock::Unlocked;
+        // Each with the controls around text it is read with.
+        let layouts = [
+            (
+                "from a table to the entry after it, in a control that can't be deleted",
+                1,
+                sdt(ControlLock::SdtLocked, &[heading.as_str(), &first, &sdt(free, &[table, second.as_str()].concat()), &closing, tail].concat()),
+            ),
+            (
+                "from the first entry to a table",
+                0,
+                [heading.as_str(), &sdt(free, &[first.as_str(), table].concat()), &second, &closing, tail].concat(),
+            ),
+            ("from a table to past the TOC", 0, [heading.as_str(), &first, &second, &sdt(free, &[table, closing.as_str(), tail].concat())].concat()),
+        ];
+        for (layout, around, toc) in &layouts {
+            let what = format!("a control {layout}, text after the field {after:?}");
+            let mut s = range_toc_session(toc);
+            let held = |s: &Session| s.doc.control_ranges(StoryRef::Body).iter().map(|c| s.doc.control_text(c)).collect::<Vec<_>>();
+            let before = (text(&s), held(&s));
+            assert_eq!(before.1.len(), *around, "{what}: read with its controls");
+            assert!(!s.doc.has_unbalanced_controls(), "{what}: read whole");
+            assert!(s.run("references.removeToc", &json!({})).is_err(), "{what}: refused: {}", text(&s));
+            assert_eq!((text(&s), held(&s)), before, "{what}: nothing changed");
+            assert!(!s.doc.has_unbalanced_controls(), "{what}: every control has both its ends");
+            assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "{what}: the field stays");
+        }
+    }
+}
+
+/// Remove Table of Contents on a range TOC under two TOC headings takes the one right above it,
+/// as it does for any range TOC, and leaves the one further up: that is the document's.
+#[test]
+fn remove_toc_takes_only_the_heading_right_above_a_range_toc() {
+    let front = r#"<w:p><w:pPr><w:pStyle w:val="TOCHeading"/></w:pPr><w:r><w:t>Front matter</w:t></w:r></w:p>"#;
+    let mut s = range_toc_session(&[front, &range_toc_paragraphs("TOCHeading", "", "", "", "").concat()].concat());
+    run(&mut s, "references.removeToc", json!({}));
+    let left = text(&s);
+    assert!(!left.contains("ld entry") && !left.contains("Contents"), "the table and its heading go: {left}");
+    assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "the field goes: {left}");
+    assert!(left.contains("Front matter"), "the heading above them stays: {left}");
+}
+
+/// A range TOC in one paragraph: `before`, the field with `result`, and `after`.
+fn one_paragraph_range_toc(before: &str, result: &str, after: &str) -> String {
+    let t = |s: &str| if s.is_empty() { String::new() } else { format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#) };
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>{}{begin}{result}{end}{}</w:p>"#, t(before), t(after))
+}
+
+/// Under Track Changes, Remove Table of Contents refuses a range TOC and changes nothing: no
+/// text goes, no revision is made, the field keeps both its markers and Track Changes stays on.
+/// The error names Track Changes, so the user knows what to turn off. With it off, the same
+/// table is removed. So for a TOC in one paragraph, one over several paragraphs under a plain
+/// title or a TOC heading, and one Update Field has rebuilt.
+#[test]
+fn remove_toc_is_refused_under_track_changes_and_changes_nothing() {
+    let cases = [
+        ("in one paragraph", one_paragraph_range_toc("Important notice: ", r#"<w:r><w:t>Old entry 9</w:t></w:r>"#, " trailing words"), false),
+        ("over several paragraphs", range_toc_paragraphs("SectionTitle", "", "", "", "").concat(), false),
+        ("under a TOC heading", range_toc_paragraphs("TOCHeading", "", "", "", "").concat(), false),
+        ("updated", range_toc_paragraphs("SectionTitle", "", "", "", "").concat(), true),
+    ];
+    for (what, toc, update) in &cases {
+        let mut s = range_toc_session(toc);
+        if *update {
+            run(&mut s, "references.updateFields", json!({}));
+        }
+        assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "{what}: a range TOC");
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        let (body, revisions) = (s.doc.body.clone(), s.doc.revisions.len());
+        let refused = s.run("references.removeToc", &json!({})).expect_err(what).to_string();
+        assert!(refused.contains("Track Changes"), "{what}: the error says why: {refused}");
+        assert!(s.doc.body == body, "{what}: nothing changed: {}", text(&s));
+        assert_eq!(s.doc.revisions.len(), revisions, "{what}: no revision");
+        assert!(s.doc.settings.track_changes, "{what}: Track Changes stays on");
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        run(&mut s, "references.removeToc", json!({}));
+        let left = text(&s);
+        assert!(!left.contains("ntry") && left.contains("Harbour"), "{what}, Track Changes off: only the table goes: {left}");
+        assert!(s.doc.field_ranges(StoryRef::Body).is_empty() && !s.doc.has_unbalanced_field_ranges(), "{what}: with its field: {left}");
+        assert_eq!(s.doc.revisions.len(), revisions, "{what}: and no revision");
+    }
+}
+
+/// A range TOC a reviewer is still to accept or reject as deleted (it was selected and deleted
+/// under Track Changes) is left as it is by Remove Table of Contents, Update Field and Update
+/// Table: none of them changes the document.
+#[test]
+fn a_range_toc_marked_deleted_is_left_alone() {
+    let mut s = range_toc_session(&one_paragraph_range_toc("Important notice: ", r#"<w:r><w:t>Old entry 9</w:t></w:r>"#, " trailing words"));
+    let original = text(&s);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let field = s.doc.field_ranges(StoryRef::Body).remove(0);
+    let end = Pos { off: field.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..field.end.clone() };
+    s.sel = crate::Selection { anchor: field.start.clone(), focus: end };
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(text(&s), original, "the table is still in the document, marked deleted");
+    assert!(s.doc.para_at(&field.start).is_some_and(|p| p.props_of_char(field.start.off).del.is_some()), "its field too");
+    let marked = s.doc.body.clone();
+    for command in ["references.removeToc", "references.updateFields", "references.updateToc"] {
+        run(&mut s, command, json!({}));
+        assert!(s.doc.body == marked, "{command} leaves the deleted table alone: {}", text(&s));
     }
 }
 
@@ -7295,7 +7957,8 @@ fn imported_dirty_toc_updates_in_place_and_clears() {
     for entry in ["Alpha\t", "Beta\t", "Gamma\t"] {
         assert_eq!(t.matches(entry).count(), 1, "{t}");
     }
-    assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "now the engine's TOC");
+    // No heading above took the field: it is still a range, around the computed entries.
+    assert_eq!(toc_dirty(&s.doc), Some(false), "the range around the computed entries is not dirty");
     let updated = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
     assert_eq!(toc_dirty(&updated), Some(false), "the computed TOC no longer asks Word to refresh it");
     // Undo brings the dirty imported field back.
