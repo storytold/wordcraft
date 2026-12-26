@@ -8,7 +8,7 @@ use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
-use crate::boxes::BoxContext;
+use crate::boxes::{BoxContext, border_room};
 use crate::para::{CellText, ClKind, ParaLayout};
 use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 
@@ -1660,6 +1660,16 @@ fn widows_empty_a_cell(cells: &CellItems<'_>, splits: &[Vec<usize>], limit: f32)
     })
 }
 
+/// The room the top border of `para`, its lines at `y`, takes above them: none when `next`, the item
+/// after its lines, isn't that border (`push_para`), as in a box begun by the paragraph before.
+fn top_border_room(para: &ParaLayout, y: f32, next: Option<&Placed>) -> f32 {
+    let top = para.rp.borders.and_then(|b| b.top);
+    match next {
+        Some(Placed::Rule { y0, y1, border, .. }) if y0 == y1 && *y0 < y && Some(*border) == top => border_room(top),
+        _ => 0.0,
+    }
+}
+
 /// Which of the items of cell `c` go on whole with their paragraph: its shading comes just before
 /// its lines and its borders just after them (`push_para`). Only the cell's own paragraphs: what
 /// follows a nested cell's last lines are that cell's borders.
@@ -1749,7 +1759,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f3
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
     for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
-        for (it, &split) in items.iter().zip(splits) {
+        for (k, (it, &split)) in items.iter().zip(splits).enumerate() {
             if background(it) {
                 continue;
             }
@@ -1771,7 +1781,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f3
                         (split < *l1).then(|| {
                             let Some(l) = para.lines.get(split) else { return *y };
                             runs_over(y + l.top - base, y + l.top - base + l.height);
-                            y + l.top - base
+                            y + l.top - base - if split == *l0 { top_border_room(para, *y, items.get(k + 1)) } else { 0.0 }
                         })
                     }
                     Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. } => {

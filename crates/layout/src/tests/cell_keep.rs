@@ -195,3 +195,23 @@ fn a_nested_cells_borders_stay_beside_the_text_left_when_its_last_paragraph_move
     let sides = |p: &Page| p.items.iter().filter(|it| matches!(it, Placed::Rule { border, .. } if border.width == 3.0)).count();
     assert_eq!((sides(&l.pages[0]), sides(&l.pages[1])), (2, 2));
 }
+
+#[test]
+fn a_box_starting_a_continued_cell_stays_inside_it() {
+    let edge = Some(Border { style: BorderStyle::Single, width: 3.0, color: None, space: 10.0 });
+    let boxed = |p: &mut Paragraph| {
+        p.props.keep_lines = Some(true);
+        p.props.borders = Some(Borders { top: edge, bottom: edge, left: edge, right: edge, ..Default::default() });
+    };
+    // The page ends in the boxed paragraph, or right above it.
+    for above in [570.0, 622.0] {
+        let l = assert_no_line_lost(&row_doc(above, vec![vec![lines(1, |_| {}), lines(4, boxed)]]), "a boxed paragraph");
+        let page = &l.pages[1];
+        let cell = page.items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).expect("the cell");
+        for it in &page.items {
+            let Placed::Rule { border, .. } = it else { continue };
+            let (top, bottom) = it.vertical_span();
+            assert!(border.width != 3.0 || (top >= cell.y && bottom <= cell.bottom()), "{above}: a border at {top}..{bottom}, the cell {cell:?}");
+        }
+    }
+}

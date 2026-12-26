@@ -803,7 +803,7 @@ pub(crate) fn joined(doc: &Document, blocks: &Blocks, i: usize, j: Option<usize>
 
 /// The room a paragraph's top or bottom border takes in the text flow: its distance from the
 /// text plus its width (Word).
-fn border_room(b: Option<Border>) -> f32 {
+pub(crate) fn border_room(b: Option<Border>) -> f32 {
     b.filter(Border::is_visible).map_or(0.0, |b| {
         let extent = b.space + b.width;
         if extent.is_finite() { extent.max(0.0) } else { 0.0 }
