@@ -175,6 +175,28 @@ with a warning, the default output includes one warning on stderr. With `--print
 paragraphs keeps its original text despite a supplied display label. Use the MCP server
 for framed JSON responses.
 
+### Previewing mail merge messages in an external client
+
+After `mailings.recipients` and any filtering or sorting, request one plain-text draft at a
+time. This example uses the second record in the resulting list.
+
+```json
+{"command":"mailings.emailDraft","params":{"toField":"Email","subject":"Event update","record":2}}
+```
+
+Omit `record` for the current record. The result contains `record`, `skipped: false`, `to`,
+`subject` and `body`. A matching SKIPIF returns only `record` and `skipped: true`. The client
+can display the draft for confirmation and pass the fields separately to its compose API.
+WordCraft leaves the preview and document alone. It never sends mail or adds attachments.
+
+- Name one recipient column, matching its header without regard to ASCII case. Use one
+  bare address with letters, digits, dots, underscores, plus or minus in the local part
+  and a dotted ASCII domain. Supply a single-line subject of up to 998 UTF-8 bytes.
+- The body uses the main document’s text paragraphs and merge fields. Paragraphs are
+  separated by a newline. Headers, footers and text formatting are excluded. The command
+  refuses tables, non-merge objects, hidden or deleted text, rules that would advance to
+  another recipient and drafts exceeding 1 MiB of expanded body text.
+
 ### AutoCorrect in headless typing
 
 New `wordcraft-cli run` and headless MCP sessions start with AutoCorrect enabled. A single space
