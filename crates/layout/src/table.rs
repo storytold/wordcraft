@@ -2284,7 +2284,9 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
             // A nested table: its fixed width, else its columns' but at least its preferred width
             // (its own, else its grid's when it has preferred widths at all).
             Block::Table(nt) if depth < 8 => {
-                let grid = if is_automatic(nt) { 0.0 } else { nt.grid.iter().filter(|w| w.is_finite()).map(|w| w.max(0.0)).sum() };
+                let cells = stale_grid_widths(nt, &nt.grid);
+                let grid = cells.as_ref().unwrap_or(&nt.grid);
+                let grid = if is_automatic(nt) { 0.0 } else { grid.iter().filter(|w| w.is_finite()).map(|w| w.max(0.0)).sum() };
                 let width = nt.props.width.filter(|w| w.is_finite()).unwrap_or(grid).clamp(0.0, UNBOUNDED);
                 if nt.props.fixed && width > 0.0 {
                     (width, width)
@@ -2353,7 +2355,8 @@ fn is_automatic(t: &Table) -> bool {
         && t.rows.iter().all(|r| r.cells.iter().all(|c| c.props.width.is_none() && c.props.width_pct.is_none()))
 }
 
-/// Consistent cell boundaries replace a stale grid without changing its total width.
+/// Consistent cell boundaries replace a stale grid without changing its total width
+/// ([`stale_grid_widths`] has the tables whose rows change that too).
 /// Every boundary must be declared; missing or conflicting preferences keep the grid.
 fn apply_cell_widths(t: &Table, grid: &mut [f32]) {
     if let Some(widths) = stale_grid_widths(t, grid) {
@@ -2429,12 +2432,17 @@ fn rounded_pct_total(row: &Row, columns: usize) -> Option<f32> {
 /// An autofit table whose width matches its complete point-width rows but not its grid takes the
 /// rows. Because `preferred_grid` fills in equal shares of `avail` when `tblGrid` is missing or
 /// has the wrong column count, this also covers tables with no usable grid whose width differs
-/// from `avail`: they take their column widths from the cells instead of equal shares.
+/// from `avail`: they take their column widths from the cells instead of equal shares. A fixed table
+/// without a width of its own is as wide as its rows ask, whatever its grid says.
 fn stale_grid_widths(t: &Table, grid: &[f32]) -> Option<Vec<f32>> {
     const WIDTH_EPSILON: f32 = 0.5;
     const EDGE_EPSILON: f32 = 0.01;
-    let width = t.props.width.filter(|w| w.is_finite() && (w - grid.iter().sum::<f32>()).abs() > WIDTH_EPSILON)?;
-    if t.props.fixed || t.props.width_pct.is_some() || t.rows.is_empty() {
+    let width = t.props.width.filter(|w| w.is_finite());
+    let stale = match width {
+        Some(w) => !t.props.fixed && (w - grid.iter().sum::<f32>()).abs() > WIDTH_EPSILON,
+        None => t.props.fixed,
+    };
+    if !stale || t.props.width_pct.is_some() || t.rows.is_empty() {
         return None;
     }
     let mut edges = vec![None; grid.len() + 1];
@@ -2457,7 +2465,8 @@ fn stale_grid_widths(t: &Table, grid: &[f32]) -> Option<Vec<f32>> {
             return None;
         }
     }
-    if (edges[grid.len()]? - width).abs() > WIDTH_EPSILON {
+    let total = edges[grid.len()]?;
+    if width.is_some_and(|w| (total - w).abs() > WIDTH_EPSILON) {
         return None;
     }
     let widths: Option<Vec<f32>> = edges.windows(2).map(|pair| Some(pair[1]? - pair[0]?)).collect();
