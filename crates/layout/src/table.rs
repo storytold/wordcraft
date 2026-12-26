@@ -484,10 +484,8 @@ fn float_overhang(ctx: &Ctx, t: &Table) -> f32 {
     if t.props.bidi_visual {
         return 0.0;
     }
-    let row = t.rows.first();
-    let own = row.and_then(|r| r.cells.last()).and_then(|c| c.props.borders.and_then(|b| b.right));
-    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(|b| b.right);
-    let width = visible_width(own.or(exception).or(table_borders(t, table_style(ctx, t).as_ref()).right));
+    let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+    let width = visible_width(cell_borders(ctx.doc, t, 0, last).right);
     if width > 0.0 { width / 2.0 } else { FLOAT_BARE_SIDE }
 }
 
