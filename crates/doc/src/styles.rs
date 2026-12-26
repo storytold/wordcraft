@@ -66,8 +66,9 @@ pub struct Style {
     /// `numbering_from_base` style (`para.numbering` is then unset); the next list takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlisted_level: Option<u8>,
-    /// The old side of the style's paragraph change named only a level; rejecting keeps that
-    /// list inherited from the based-on style, while an explicit old list stays explicit.
+    /// The old side of the style's paragraph change took its list from the based-on style (it
+    /// named only a level); rejecting keeps that list inherited from the style's parent then, while
+    /// an explicit old list stays explicit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub old_numbering_from_base: bool,
     /// Table style: conditional formatting for header row, banding etc.

@@ -5595,6 +5595,81 @@ fn rejecting_a_tracked_parent_change_keeps_the_inherited_list_consistent_with_th
 }
 
 #[test]
+fn rejecting_a_tracked_parent_change_with_an_explicit_list_takes_the_list_from_the_parent_again() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    // The explicit list comes with the parent change, or in a second tracked edit after it.
+    for (parent, second_edit) in [(json!(null), false), (json!("B"), false), (json!(null), true)] {
+        let mut s = s();
+        {
+            let sheet = Arc::make_mut(&mut s.doc.styles);
+            sheet.upsert(Style { id: "A".into(), para: listed(1, 0), ..Default::default() });
+            sheet.upsert(Style { id: "B".into(), ..Default::default() });
+            sheet.upsert(Style {
+                id: "Derived".into(),
+                based_on: Some("A".into()),
+                para: listed(1, 1),
+                numbering_from_base: true,
+                ..Default::default()
+            });
+        }
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        let own_list = json!({"numbering": {"num": 2, "level": 0}});
+        if second_edit {
+            run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent, "para":{"spaceAfter":6.0}}));
+            run(&mut s, "styles.modify", json!({"style":"Derived", "para":own_list}));
+        } else {
+            run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent, "para":own_list}));
+        }
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        let d = s.doc.styles.get("Derived").unwrap();
+        assert_eq!(d.para.numbering, Some(NumRef { num: 2, level: 0 }));
+        assert!(!d.numbering_from_base);
+        run(&mut s, "review.rejectAll", json!({}));
+        let d = s.doc.styles.get("Derived").unwrap();
+        assert!(d.numbering_from_base, "the list is the parent's again");
+        assert_eq!(d.para.numbering, None);
+        assert_eq!(d.unlisted_level, Some(1));
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"A"}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 1, level: 1 }));
+    }
+}
+
+#[test]
+fn rejecting_a_tracked_move_to_a_parent_with_a_list_keeps_the_level_the_style_had() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let mut s = s();
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(Style { id: "B".into(), ..Default::default() });
+        sheet.upsert(Style { id: "C".into(), para: listed(2, 0), ..Default::default() });
+        sheet.upsert(Style {
+            id: "Derived".into(),
+            based_on: Some("B".into()),
+            numbering_from_base: true,
+            unlisted_level: Some(1),
+            ..Default::default()
+        });
+    }
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"C", "para":{"spaceAfter":6.0}}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 2, level: 1 }));
+    run(&mut s, "review.rejectAll", json!({}));
+    let d = s.doc.styles.get("Derived").unwrap();
+    assert_eq!(d.para.space_after, None, "the formatting edit is still rejected");
+    assert!(d.numbering_from_base);
+    assert_eq!(d.para.numbering, Some(NumRef { num: 2, level: 1 }));
+    // The list still follows the parent.
+    run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"B"}));
+    let d = s.doc.styles.get("Derived").unwrap();
+    assert_eq!((d.para.numbering, d.unlisted_level), (None, Some(1)));
+}
+
+#[test]
 fn modify_style_parent_is_refused_under_tracked_changes_protection() {
     let mut s = s();
     run(&mut s, "review.restrict", json!({"mode":"trackedChanges"}));

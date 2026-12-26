@@ -200,7 +200,22 @@ impl Recorder<'_> {
             if let Some(rev) = prior_style_rid {
                 self.rid = Some(rev);
             }
-            if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
+            // A list taken from the parent follows the parent: when both sides take it, a
+            // difference between them is no edit of this style, and the old state must not pin
+            // the list the style had under another parent.
+            let (mut fb, fa) = (b.para.formatting(), a.para.formatting());
+            if b.numbering_from_base && a.numbering_from_base {
+                fb.numbering = fa.numbering;
+            }
+            let continues_own = b.para_change.as_ref().is_some_and(|ch| self.own(ch.rev));
+            if let Some(Replacement(want)) = self.change_values(fb, fa, &b.para_change, &a.para_change) {
+                // The old side took its list from the parent: rejecting must take it from the
+                // parent the style has then, as a change of parent has no tracked form.
+                if want.is_none() {
+                    a.old_numbering_from_base = false;
+                } else if !continues_own {
+                    a.old_numbering_from_base = b.numbering_from_base;
+                }
                 a.para_change = want;
             }
             if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
@@ -547,10 +562,20 @@ pub fn resolve_cell(c: &mut Cell, accept: bool) {
     }
 }
 
+/// Resolve a style's paragraph change, already taken from it. Rejecting puts the old properties
+/// back; when their list came from the parent, the style takes its list from its parent again.
+fn resolve_style_para(st: &mut Style, ch: PropChange<ParaProps>, accept: bool) {
+    let inherited = std::mem::take(&mut st.old_numbering_from_base);
+    if !accept {
+        st.para = ch.old;
+        st.numbering_from_base |= inherited;
+    }
+}
+
 /// Accept or reject a style definition change.
 pub fn resolve_style(st: &mut Style, accept: bool) {
-    if let Some(ch) = st.para_change.take().filter(|_| !accept) {
-        st.para = ch.old;
+    if let Some(ch) = st.para_change.take() {
+        resolve_style_para(st, *ch, accept);
     }
     if let Some(ch) = st.chr_change.take().filter(|_| !accept) {
         st.chr = ch.old;
@@ -560,8 +585,8 @@ pub fn resolve_style(st: &mut Style, accept: bool) {
 /// Accept or reject one revision's property changes in a style definition (in a file the paragraph
 /// and run properties can carry different revisions).
 pub fn resolve_style_rev(st: &mut Style, rev: u32, accept: bool) {
-    if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
-        st.para = ch.old;
+    if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev) {
+        resolve_style_para(st, *ch, accept);
     }
     if let Some(ch) = st.chr_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
         st.chr = ch.old;
