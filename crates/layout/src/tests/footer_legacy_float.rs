@@ -181,3 +181,99 @@ fn mode_14_footer_text_ignores_a_logo_with_square_tight_or_through_wrap() {
         assert!(footer_lines(&modern).iter().all(|(x, _)| *x > footer_lines(&l)[0].0 + 59.5), "{wrap:?}: mode 15 lines {:?}", footer_lines(&modern));
     }
 }
+
+#[test]
+fn legacy_footer_page_or_margin_object_set_above_the_text_takes_room() {
+    let plain = line(14, None);
+    let text_top = footer_lines(&plain)[0].1;
+    // Default `margin_top` is 72 pt, so `Margin` at 708 pt lands at 780 pt down the page, and
+    // `BottomMargin` with `margin_bottom = 20 pt` at -50 pt lands at 771.89 pt.
+    for (what, float, above) in [
+        ("page, 780 pt", Float { v_rel: Anchor::Page, ..tb(780.0) }, 0.0),
+        ("page, 780 pt, 14.4 pt distance", Float { v_rel: Anchor::Page, dist_top: 14.4, ..tb(780.0) }, 14.4),
+        ("margin, 708 pt", Float { v_rel: Anchor::Margin, ..tb(708.0) }, 0.0),
+        ("bottom margin, -50 pt", Float { v_rel: Anchor::BottomMargin, ..tb(-50.0) }, 0.0),
+    ] {
+        let l = line(14, Some(float));
+        assert_same_lines(&l, &plain, what);
+        let r = footer_shape(&l);
+        assert!(r.y < text_top, "{what}: object at {}", r.y);
+        assert!(body_bottom(&l) <= r.y - above + 0.5, "{what}: body ends at {}, object at {}", body_bottom(&l), r.y);
+        assert!(body_bottom(&l) < body_bottom(&plain) - 0.5, "{what}: body ends at {}", body_bottom(&l));
+    }
+}
+
+#[test]
+fn page_anchored_footer_table_does_not_advance_body_list_counters() {
+    use crate::Arc;
+    use wordcraft_doc::props::{NumRef, TableFloat};
+    use wordcraft_doc::{Block, ListKind, Table};
+
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nSecond");
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    for i in 0..2 {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+    }
+    let mut p = Paragraph::with_text("Footer item", Default::default());
+    p.props.numbering = Some(NumRef { num, level: 0 });
+    let mut t = Table::new(1, 1, 200.0);
+    t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 760.0, ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![para_block(p)];
+    let id = d.add_part(PartKind::Footer, vec![Arc::new(Block::Table(t))]);
+    d.last_section.footers.default = Some(id);
+    let l = lay(&d);
+    let labels: Vec<&str> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { story: StoryRef::Body, para, l0: 0, .. } => para.label.as_ref().map(|label| label.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["1.", "2."]);
+}
+
+#[test]
+fn footer_equation_does_not_shift_body_equation_numbers() {
+    use crate::Arc;
+    use crate::math::MItem;
+    use wordcraft_doc::math::{Math, parse_linear};
+    use wordcraft_doc::props::TableFloat;
+    use wordcraft_doc::{Block, InlineObject, Table};
+
+    let eq_para = || {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Equation { linear: "a=b#".into(), display: true, math: Math { nodes: parse_linear("a=b#"), ..Default::default() } },
+            &Default::default(),
+        )
+        .unwrap();
+        p
+    };
+
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    d.body.push(para_block(eq_para()));
+    let mut t = Table::new(1, 1, 200.0);
+    t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 760.0, ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![para_block(eq_para())];
+    let id = d.add_part(PartKind::Footer, vec![para_block(eq_para()), Arc::new(Block::Table(t))]);
+    d.last_section.footers.default = Some(id);
+    let l = lay(&d);
+    let numbers: Vec<String> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { story: StoryRef::Body, para, l0: 0, .. } => Some(para),
+            _ => None,
+        })
+        .flat_map(|para| para.maths.iter())
+        .filter_map(|(_, m)| {
+            let all: String = m.items.iter().filter_map(|it| if let MItem::Glyphs { text, .. } = it { Some(text.as_str()) } else { None }).collect();
+            all.rfind('(').map(|at| all[at..].to_string())
+        })
+        .collect();
+    assert_eq!(numbers, ["(1)"]);
+}
