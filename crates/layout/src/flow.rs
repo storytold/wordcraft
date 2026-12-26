@@ -133,7 +133,8 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     }
     let initial_width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
-    let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+    let sect = Arc::clone(&pb.sect);
+    let page = PageFrame { sect: &sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
     // Each layout after the first counts its automatic equation numbers from where the first did.
     let eq_start = ctx.eq_count;
@@ -241,9 +242,10 @@ fn in_page_frame(ctx: &Ctx, p: &Paragraph) -> bool {
 fn flow_frame_column(ctx: &Ctx, pb: &PageBuilder, fr: &TextFrame, float: &Float) -> Option<FrameColumn> {
     let w = fr.w.map(|w| w.clamp(1.0, 1584.0));
     // Both kinds of page: the paragraph may move on to the next one.
+    let sect: &wordcraft_doc::section::SectionProps = &pb.sect;
     let x = (fr.x.abs() >= 0.01 || float.h_align.is_some()).then(|| {
         [1, 2].map(|number| {
-            let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
+            let page = PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
             float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, w.unwrap_or_else(|| pb.col_w()), 0.0, float).x
         })
     });
@@ -1008,7 +1010,7 @@ impl<'a> Flow<'a> {
         self.space_here = 0.0;
         // Pictures, shapes and text boxes in these lines (web view: floats placed by this piece).
         let at = ObjFrame {
-            page: Some(PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
+            page: Some(PageFrame { sect: &pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
             col: (x, self.width),
             para_y: if pb.web { y } else { self.anchor_y },
             table_chr: None,
@@ -1449,7 +1451,7 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
     let mut items = Vec::new();
     push_para(&mut items, (StoryRef::Body, &[block as u32]), &pl, (0, l1), (x, y), width, edges);
     let at = ObjFrame {
-        page: Some(PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
+        page: Some(PageFrame { sect: &pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
         col: (x, width),
         para_y: y,
         table_chr: None,
@@ -1788,7 +1790,7 @@ fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room
 /// (where [`chain_room`] ends the chain before it). A paragraph in a frame placed at its page position
 /// is not in the chain ([`chain_room`] passes over it), and its page break before starts no page:
 /// the one before that frame counts.
-fn chain_starts_at(ctx: &Ctx, block: usize) -> bool {
+pub(crate) fn chain_starts_at(ctx: &Ctx, block: usize) -> bool {
     let body = &ctx.doc.body;
     // A frame placed at its page position starts no page, whatever its page break before says.
     let starts_page =

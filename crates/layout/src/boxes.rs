@@ -849,7 +849,7 @@ impl Edges {
 /// Where a paragraph whose mark is hidden ends (#3986). Word shows it on one line with the next
 /// paragraph: that one's text goes on from where this one's ends, beside it on its last line.
 /// Paragraphs that show nothing (an empty one with a hidden mark, say) pass the place on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Joint {
     /// The block that goes on from here.
     pub(crate) next: usize,
