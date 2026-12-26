@@ -1145,3 +1145,18 @@ fn a_box_no_taller_than_its_margins_shows_its_text_beside_a_picture() {
     let text = found.iter().find(|(drawing, _)| !drawing).expect("the text");
     assert!(text.1.is_none_or(|clip| clip.w > 0.0 && clip.h > 0.0), "{text:?}");
 }
+
+/// A press beside a turned text box, where the box would be unturned, misses its cut-off picture.
+#[test]
+fn a_press_beside_a_turned_text_box_misses_its_cut_off_picture() {
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    let float = wordcraft_doc::para::Float { rot: 90.0, ..super::page_float(200.0, 200.0) };
+    let id = text_box_with(&mut d, 0, "", 144.0, 72.0, TextBody::default(), float);
+    d.parts.get_mut(&id).unwrap().blocks = vec![para_with("", super::picture(400.0, 40.0, Default::default()))];
+    let l = lay(&d);
+    let r = frame_of(&l, id);
+    let story_at = |x: f32| l.object_at(0, x, r.y + 20.0, 4.0).map(|o| o.story);
+    assert_eq!(story_at(r.x + r.w / 2.0), Some(StoryRef::Part(id)), "the picture");
+    assert_eq!(story_at(r.x + 15.0), None);
+}

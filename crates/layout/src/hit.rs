@@ -562,10 +562,12 @@ impl DocLayout {
             if o.floating() || [&p.items, &p.header, &p.footer].into_iter().flatten().any(whole) {
                 return true;
             }
-            let frame = crate::display::box_of(&frames, id, o.rect.x, o.rect.y).and_then(|k| frames.get(k));
-            let (b, pt) = (o.bounds(), Point::new(x, y));
+            let Some((_, r, spin)) = crate::display::box_of(&frames, id, o.rect.x, o.rect.y).and_then(|k| frames.get(k)) else { return true };
+            let b = o.bounds();
             let fits = |r: Rect| r.contains(Point::new(b.x, b.y)) && r.contains(Point::new(b.right(), b.bottom()));
-            frame.is_none_or(|(_, r, _)| fits(r.expand(0.01)) || r.expand(-edge).contains(pt))
+            // A turned box shows its picture turned with it.
+            let (px, py) = spin.unapply(r.x + r.w / 2.0, r.y + r.h / 2.0, x, y);
+            fits(r.expand(0.01)) || r.expand(-edge).contains(Point::new(px, py))
         });
         let text_here = match story {
             StoryRef::Body => text_at(p, page, x, y).is_some(),
