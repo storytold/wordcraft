@@ -102,11 +102,25 @@ pub(crate) struct Entry {
 }
 
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
-/// `;...` parameters preserved verbatim) and whether its essence denotes XML (`+xml`, `text/xml`,
-/// or `application/xml`), computed once at parse time.
-struct ContentTypeEntry {
+/// `;...` parameters preserved verbatim), the byte length of the lowercased `type/subtype`
+/// essence (excluding any whitespace or `;...` suffix), and whether its essence denotes XML
+/// (`+xml`, `text/xml`, or `application/xml`), all computed once at parse time.
+pub(crate) struct ContentTypeEntry {
     value: String,
+    essence_len: usize,
     is_xml: bool,
+}
+
+impl ContentTypeEntry {
+    /// The full normalized content-type string (`type/subtype` lowercased, parameters preserved).
+    pub(crate) fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// The precomputed lowercased `type/subtype` essence, excluding any whitespace or `;...` suffix.
+    pub(crate) fn essence(&self) -> &str {
+        &self.value[..self.essence_len]
+    }
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -132,7 +146,7 @@ pub(crate) struct ContentTypes {
 
 impl ContentTypes {
     /// Shared effective-entry lookup: Override by part name, else Default by extension when complete.
-    fn entry(&self, part: &str) -> Option<&ContentTypeEntry> {
+    pub fn entry(&self, part: &str) -> Option<&ContentTypeEntry> {
         observation_contract! {
             rules: "-";
             collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
@@ -2851,7 +2865,7 @@ fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
 }
 
 /// Validate an OPC `ST_ContentType` value, lowercase its `type/subtype` essence while preserving
-/// any `;...` parameter text verbatim, and precompute whether the essence denotes XML.
+/// any `;...` parameter text verbatim, and precompute its essence length and XML classification.
 fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     let (media_raw, params_raw) = match raw.find(';') {
         Some(semi) => (&raw[..semi], Some(&raw[semi..])),
@@ -2863,6 +2877,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
         return None;
     }
     let is_xml = is_xml_media_type(ty, subtype);
+    let essence_len = media.len();
     let value = if let Some(params) = params_raw {
         if !valid_media_params(params) {
             return None;
@@ -2874,7 +2889,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     } else {
         media_raw.to_ascii_lowercase()
     };
-    Some(ContentTypeEntry { value, is_xml })
+    Some(ContentTypeEntry { value, essence_len, is_xml })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.

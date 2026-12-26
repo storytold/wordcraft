@@ -3514,7 +3514,10 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "CT-MISMATCH",
         variant: "default",
-        basis: Basis::Spec { citation: "ECMA-376-1 §11.3, §15.2 (15 unprobed fixed-relationship rows)", tolerated_probes: &[] },
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 §11.3, §15.2 (13 remaining unprobed fixed-relationship rows; application/xml rows customXml and bibliography measured: Word for Mac 16.118.1 opened every parameter-bearing shape clean with census identical to the exact controls; record: word-oracles measurements/11657-essence/RESULTS-mac.md (word-oracles main 8c2b8b13a, 2026-12-26))",
+            tolerated_probes: &[],
+        },
     },
     ProvenanceEntry {
         rule: "ID-COMMENT-DUP",
