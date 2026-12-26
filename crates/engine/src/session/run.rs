@@ -318,6 +318,7 @@ impl Session {
         if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
             result = Err(e);
         }
+        self.leave_removed_section(before_doc.as_ref(), &mut result);
         match &result {
             Ok(_) => self.finish_success(SuccessContext {
                 id,
@@ -400,6 +401,35 @@ impl Session {
             }
         }
         result
+    }
+
+    /// Merging sections can leave the old story in the parts table with no owner.
+    /// A page disappearing alone does not end header editing (#10854). Check the
+    /// command's existing snapshot instead of paginating either version.
+    fn leave_removed_section(&mut self, snapshot: Option<&RunSnapshot>, result: &mut crate::CmdResult) {
+        use crate::cmd::page::hf_owner;
+        let (Ok(reply), Some((before, sel, ..))) = (&*result, snapshot) else { return };
+        let StoryRef::Part(part) = sel.focus.story else { return };
+        if self.sel.focus.story != sel.focus.story || !self.in_header_footer() {
+            return;
+        }
+        // Ordinary typing in a header leaves all body blocks shared.
+        if before.body.len() == self.doc.body.len() && before.body.iter().zip(&self.doc.body).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
+            return;
+        }
+        let old = before.sections();
+        let new = self.doc.sections();
+        if new.len() >= old.len() || hf_owner(&old, part).is_none() || hf_owner(&new, part).is_some() {
+            return;
+        }
+        // Keep the standard selection reply in sync with the editor. Other command
+        // payloads, such as a count, are independent of the returned selection.
+        let reports_selection = crate::cmd::sel_result(self).is_ok_and(|sel| &sel == reply);
+        self.sel = self.hf_return.take().unwrap_or_else(|| Selection::caret(self.doc.start_of(StoryRef::Body)));
+        self.clamp_selection();
+        if reports_selection {
+            *result = crate::cmd::sel_result(self);
+        }
     }
 
     /// Restore the previous Repeat target and discard macro steps for an edit that rolled back.

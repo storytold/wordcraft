@@ -18562,6 +18562,69 @@ fn sectioned_revision(delete: bool) -> Session {
     s
 }
 
+/// #10854: the section is gone, even though its story still exists in the parts table.
+#[test]
+fn section_shrink_returns_to_the_body_when_the_edited_part_loses_its_owner() {
+    use wordcraft_doc::PartKind;
+    for (delete, cmd) in [(false, "review.rejectAll"), (true, "review.acceptAll")] {
+        for (edit, kind) in [("insert.editHeader", PartKind::Header), ("insert.editFooter", PartKind::Footer)] {
+            let mut s = sectioned_revision(delete);
+            let first = s.doc.add_part(kind, wordcraft_doc::Document::from_text("First").body);
+            let last = s.doc.add_part(kind, wordcraft_doc::Document::from_text("Last").body);
+            if kind == PartKind::Header {
+                s.doc.section_mut(0).headers.default = Some(first);
+                s.doc.last_section.headers.default = Some(last);
+            } else {
+                s.doc.section_mut(0).footers.default = Some(first);
+                s.doc.last_section.footers.default = Some(last);
+            }
+            run(&mut s, "select.text", json!({"text":"Intro"}));
+            let back = s.sel.clone();
+            run(&mut s, edit, json!({"page":0}));
+            assert_eq!(s.sel.focus.story, StoryRef::Part(first));
+            let reply = run(&mut s, cmd, json!({}));
+            assert_eq!(s.sel, back, "{edit} then {cmd}");
+            assert_eq!(reply, cmd::sel_result(&s).unwrap());
+            assert!(s.hf_return.is_none() && s.hf_section.is_none());
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.sel.focus.story, StoryRef::Part(first));
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.sel, back);
+        }
+    }
+}
+
+/// A hidden default or even header stays open. Also cover a visible header that is
+/// inherited by the following section when the break is removed.
+#[test]
+fn section_shrink_keeps_the_edited_header_if_it_is_still_owned() {
+    for (delete, cmd) in [(false, "review.rejectAll"), (true, "review.acceptAll")] {
+        for (title_page, even) in [(true, false), (false, true), (false, false)] {
+            let mut s = sectioned_revision(delete);
+            let head = s.doc.add_part(wordcraft_doc::PartKind::Header, wordcraft_doc::Document::from_text("Header").body);
+            s.doc.settings.even_odd_headers = even;
+            s.doc.last_section.title_page = title_page;
+            let sec = s.doc.section_mut(0);
+            sec.title_page = title_page;
+            if even {
+                sec.headers.even = Some(head);
+            } else {
+                sec.headers.default = Some(head);
+            }
+            s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![1])).unwrap().props.page_break_before = Some(true);
+            s.touch();
+            run(&mut s, "insert.editHeader", json!({"page":1}));
+            assert_eq!(s.sel.focus.story, StoryRef::Part(head));
+            let pages = s.layout().pages.len();
+            run(&mut s, cmd, json!({}));
+            let layout = s.layout();
+            assert!(layout.pages.len() < pages);
+            assert_eq!(layout.pages.iter().any(|page| page.header_story == Some(head)), !title_page && !even);
+            assert_eq!(s.sel.focus.story, StoryRef::Part(head));
+        }
+    }
+}
+
 #[test]
 fn resolving_away_an_empty_paragraph_with_a_section_break_keeps_the_next_paragraphs_properties() {
     // #5667: the resolved paragraph was left empty but kept for its section break, so the next

@@ -238,6 +238,14 @@ pub(crate) fn section_uses_hf_part(sections: &[(usize, &SectionProps)], sec: usi
     .contains(&Some(id))
 }
 
+/// The first section that owns this header or footer, including a variant no page
+/// currently displays. A linked section inherits the part from one of these owners.
+pub(crate) fn hf_owner(sections: &[(usize, &SectionProps)], id: u32) -> Option<usize> {
+    sections.iter().position(|(_, sp)| {
+        [sp.headers.default, sp.headers.first, sp.headers.even, sp.footers.default, sp.footers.first, sp.footers.even].contains(&Some(id))
+    })
+}
+
 /// Resolve the section index associated with a header, footer, or note part `id`.
 pub(crate) fn section_of_part(s: &Session, id: u32) -> usize {
     let sections = s.doc.sections();
@@ -269,10 +277,8 @@ pub(crate) fn section_of_part(s: &Session, id: u32) -> usize {
             }
         }
     }
-    for (i, (_, sp)) in sections.iter().enumerate() {
-        if [sp.headers.default, sp.headers.first, sp.headers.even, sp.footers.default, sp.footers.first, sp.footers.even].contains(&Some(id)) {
-            return i;
-        }
+    if let Some(i) = hf_owner(&sections, id) {
+        return i;
     }
     for (bi, block) in s.doc.body.iter().enumerate() {
         if let wordcraft_doc::Block::Para(p) = &**block {
