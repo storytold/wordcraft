@@ -110,8 +110,8 @@ impl WordApp {
         let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
         // A selection the user makes brings back a mini toolbar that was put away, also over the same text (Ctrl+A in a
-        // document that holds the match alone).
-        if id.starts_with("select.") {
+        // document that holds the match alone, Shift+End on a match that ends its line).
+        if id.starts_with("select.") || (id.starts_with("caret.") && params.get("extend").and_then(Value::as_bool) == Some(true)) {
             self.canvas.mini_dismissed = None;
         }
         let previous = std::mem::replace(&mut self.user_origin, true);

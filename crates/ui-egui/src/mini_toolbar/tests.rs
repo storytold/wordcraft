@@ -753,6 +753,22 @@ fn a_find_match_gets_no_bar_until_the_next_selection() {
     assert!(!bar_shown(&h), "no bar over F3's match");
 }
 
+/// The search box goes to the first match itself; picking that match's row selects the same text, still to show it.
+#[test]
+fn a_result_row_over_the_selected_match_brings_up_no_bar() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().session.view.nav_pane = true;
+    h.state_mut().nav_search_focus = true;
+    steps(&mut h);
+    h.event(egui::Event::Text("lazy".into()));
+    steps(&mut h);
+    let found = h.state().session.sel.clone();
+    let row = h.query_all_by_label_contains("the lazy dog").map(|n| n.rect()).find(|r| r.right() < canvas(&h).left()).expect("a result row");
+    click_at(&mut h, row.center());
+    assert_eq!(h.state().session.sel, found, "the row is the match already selected");
+    assert!(!bar_shown(&h), "no bar over it");
+}
+
 /// Closing Find and Replace leaves its match selected, and Replace the next one: no bar over either.
 #[test]
 fn a_match_of_the_find_dialog_gets_no_bar_when_the_dialog_closes() {
@@ -779,6 +795,21 @@ fn select_all_brings_the_bar_back_over_a_match_that_is_everything() {
     h.state_mut().run("select.all", json!({})).unwrap();
     steps(&mut h);
     assert_eq!(h.state().session.selected_text(), "lazy");
+    assert!(bar_shown(&h), "the same text, selected by the user");
+}
+
+/// Shift+End on a match that ends its line selects the same text, and is the user's own selection.
+#[test]
+fn a_keyboard_selection_of_the_same_match_brings_the_bar_back() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("The lazy dog")), Default::default());
+    a.run("edit.find", json!({"text": "dog"})).unwrap();
+    let mut h = bar_over_app(a);
+    h.state_mut().canvas.focus_pending = true;
+    steps(&mut h);
+    assert!(!bar_shown(&h), "no bar over the match");
+    let found = h.state().session.sel.clone();
+    press_key(&mut h, egui::Key::End, egui::Modifiers::SHIFT);
+    assert_eq!(h.state().session.sel, found, "the line ends with the match");
     assert!(bar_shown(&h), "the same text, selected by the user");
 }
 

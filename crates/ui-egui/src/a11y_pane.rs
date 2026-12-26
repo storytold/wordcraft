@@ -90,9 +90,10 @@ pub fn accessibility(app: &mut WordApp, ui: &mut Ui) {
 /// Select the object an issue is about, or put the caret where it is, and give the document focus.
 fn go_to(app: &mut WordApp, ctx: &egui::Context, issue: &Value) {
     if let Some(sel) = issue.get("select").filter(|s| s.is_object()) {
-        let before = app.session.sel.clone();
-        let _ = app.run("select.range", sel.clone());
-        crate::mini_toolbar::put_away_if_moved(app, &before);
+        // Also when the text is selected already: the same issue picked again.
+        if app.run("select.range", sel.clone()).is_ok() {
+            crate::mini_toolbar::put_away(app);
+        }
     } else if let Some(pos) = issue.get("pos").filter(|p| p.is_object()) {
         let _ = app.run("caret.set", json!({"pos": pos}));
     }
@@ -181,9 +182,12 @@ mod tests {
     #[test]
     fn going_to_an_issue_brings_up_no_mini_toolbar() {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Some text")), crate::Services::default());
-        go_to(&mut app, &egui::Context::default(), &json!({"select": {"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}}));
-        assert_eq!(app.session.selected_text(), "Some");
-        assert!(!crate::mini_toolbar::visible(&app));
+        let issue = json!({"select": {"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}});
+        for pick in ["first", "again"] {
+            go_to(&mut app, &egui::Context::default(), &issue);
+            assert_eq!(app.session.selected_text(), "Some");
+            assert!(!crate::mini_toolbar::visible(&app), "picked {pick}");
+        }
     }
 
     #[test]

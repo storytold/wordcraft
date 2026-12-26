@@ -105,11 +105,16 @@ pub fn visible(app: &WordApp) -> bool {
     !app.session.sel.is_collapsed()
 }
 
-/// Keeps the bar away from the current selection when it is no longer `before`: Find and the accessibility
-/// checker select text to show it, not to format it (#5017). The next selection gets the bar as usual.
+/// Keeps the bar away from the current selection: Find and the accessibility checker select text to show it,
+/// not to format it (#5017). The next selection gets the bar as usual.
+pub(crate) fn put_away(app: &mut WordApp) {
+    app.canvas.mini_dismissed = Some(app.session.sel.clone());
+}
+
+/// [`put_away`] for a search, which leaves the selection at `before` when it finds nothing to go to.
 pub(crate) fn put_away_if_moved(app: &mut WordApp, before: &wordcraft_engine::Selection) {
     if app.session.sel != *before {
-        app.canvas.mini_dismissed = Some(app.session.sel.clone());
+        put_away(app);
     }
 }
 
