@@ -7,9 +7,10 @@
 //! on steps of 0.12 pt (1/600 inch) instead; which Word to follow is open (#6992).
 //!
 //! The layout stays exact; only what is drawn moves, by about half a point at most (a table row's
-//! horizontal borders by half their width as well). Turned text (a cell's or text box's text
-//! direction), WordArt bent to a shape, pictures and shapes, and borders that aren't one solid line
-//! are drawn where the layout has them.
+//! horizontal borders by half their width as well, a tab leader's glyphs by less than the distance
+//! between two of them). Turned text (a cell's or text box's text direction), WordArt bent to a
+//! shape, pictures and shapes, and borders that aren't one solid line are drawn where the layout
+//! has them.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -34,6 +35,12 @@ fn round_advance(v: f32) -> f32 {
 /// A line's thickness: whole steps, at least one.
 fn whole(v: f32) -> f32 {
     round(v).max(1.0 / GRID)
+}
+
+/// How far apart a tab leader's glyphs stand, given their advance: in Word's PDFs all of them are
+/// that far apart, however long the leader; it isn't put back to its place as text is.
+pub(super) fn leader_pitch(advance: f32) -> f32 {
+    round_advance(advance).max(1.0)
 }
 
 fn floor(v: f32) -> f32 {

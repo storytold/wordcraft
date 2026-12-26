@@ -66,6 +66,33 @@ fn rounded_advances_do_not_add_up() {
     }
 }
 
+/// The dots of a tab leader stand equally far apart along its whole length, as in Word's PDFs:
+/// their distance is rounded once, unlike that of dots typed as text, and never made up for.
+#[test]
+fn a_leaders_dots_are_evenly_spaced() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::new();
+    d.body = [9.0, 10.3, 11.0, 13.0]
+        .into_iter()
+        .map(|size| {
+            let mut p = Paragraph::with_text("Chapter\t12", CharProps { size: Some(size), ..Default::default() });
+            p.props.tabs = Some(vec![TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Dot }]);
+            para_block(p)
+        })
+        .collect();
+    let [plain, printed] = runs(&d);
+    let leaders: Vec<_> = plain.iter().zip(&printed).filter(|(a, _)| a.len() > 50).collect();
+    assert_eq!(leaders.len(), 4);
+    let mut moved = 0;
+    for (a, b) in leaders {
+        let step = b[1].1 - b[0].1;
+        assert!(on_grid(b[0].1) && on_grid(b[0].2) && on_grid(step), "{b:?}");
+        assert!(b.windows(2).all(|w| (w[1].1 - w[0].1 - step).abs() < 0.01), "{b:?}");
+        moved += usize::from((a[1].1 - a[0].1 - step).abs() > 0.01);
+    }
+    assert!(moved > 1, "the layout's own pitch is off the grid");
+}
+
 /// What is drawn around and between the letters moves with its own line's text, however far that is
 /// from the baseline: character borders, fraction bars, raised letters and outlined ones.
 #[test]

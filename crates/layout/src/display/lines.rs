@@ -83,7 +83,7 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
         draw_label_and_hyphen(&ctx, out);
         draw_glyph_runs(&ctx, out);
         proofing_marks(&ctx, out);
-        tab_leaders(&ctx, out);
+        tab_leaders(&ctx, grid, out);
         inline_objects(&ctx, out);
         enclosures(&ctx, out);
         draw_rubies(&ctx, out);
@@ -892,13 +892,14 @@ fn proofing_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
-fn tab_leaders(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+fn tab_leaders(ctx: &LineContext<'_, '_, '_>, grid: bool, out: &mut Vec<Draw>) {
     for (k, leader) in &ctx.line.leaders {
         let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(*k), ctx.line.cl_left(*k), ctx.line.cl_right(*k)) else { continue };
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
         let Some(ch) = leader.char() else { continue };
         let gid = style.face.glyph_for(ch);
-        let advance = leader_pitch(style.face.advance(gid) as f32, style.face.upem as f32, style.size);
+        let (units, upem) = (style.face.advance(gid) as f32, style.face.upem as f32);
+        let advance = if grid { super::print_grid::leader_pitch(units * style.size / upem.max(1.0)) } else { leader_pitch(units, upem, style.size) };
         let glyphs = leader_xs(ctx.x + left, ctx.x + right, advance).into_iter().map(|gx| (gid, gx, ctx.base)).collect();
         out.push(Draw::Glyphs {
             face: style.face,
