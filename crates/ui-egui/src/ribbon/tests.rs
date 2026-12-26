@@ -594,6 +594,15 @@ fn language_names_resolve_aliases_and_tags() {
     assert!(c.extra.is_some() && !c.listed.contains(&true));
 }
 
+/// #7073: Help offers a direct route to the current shortcut list and its customization.
+#[test]
+fn help_opens_the_keyboard_shortcut_list() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());
+    let mut h = tab_harness(app, "Help");
+    click_button(&mut h, "Customize Keyboard");
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("customizeKeyboard")));
+}
+
 /// #1110: the strip's drawn buttons have names for screen readers: Share, and the "»" that
 /// holds the tabs that don't fit ("More tabs", not a glyph).
 #[test]

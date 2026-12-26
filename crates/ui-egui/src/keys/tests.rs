@@ -159,6 +159,67 @@ fn holder_of(h: &H, text: &str) -> Option<craft::keymap::CommandRef> {
     craft::ui::runtime::commands::holder(&h.ctx, &craft::keymap::Chord::parse(text).unwrap())
 }
 
+/// #7073: switching interface language changes the defaults on the page and in Customize
+/// Keyboard together. Explicit user bindings survive both switches.
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
+#[test]
+fn spanish_shortcuts_follow_the_interface_and_keep_user_bindings() {
+    use craft::host::target::Os;
+    use craft::keymap::CommandRef;
+    if !crate::i18n::catalogs_embedded() {
+        return;
+    }
+    let mut h = alt_frame_app();
+    craft::ui::testing::windows::set_os(&h.ctx, Os::Windows);
+    run(&mut h, "ui.language", json!({"value": "es"}));
+    crate::test_harness::frame(&mut h);
+    for (key, id) in [
+        ("Mod+G", "file.save"),
+        ("Mod+S", "format.underline"),
+        ("Mod+N", "format.bold"),
+        ("Mod+K", "format.italic"),
+        ("Mod+A", "file.open"),
+        ("Mod+C", "edit.copy"),
+        ("Mod+E", "para.alignLeft"),
+        ("Mod+D", "para.alignRight"),
+        ("Mod+T", "para.alignCenter"),
+        ("Mod+J", "para.justify"),
+        ("F3", "edit.findNext"),
+        ("Mod+U", "file.new"),
+        ("Mod+Alt+A", "select.all"),
+        ("Mod+Alt+K", "insert.link"),
+        ("Mod+Alt+U", "format.fontDialog"),
+        ("Mod+Alt+B", "para.hangingIndent"),
+    ] {
+        assert_eq!(holder_of(&h, key), Some(CommandRef::new(id)), "{key}");
+        assert_eq!(run(&mut h, "tools.customizeKeyboard", json!({"key": key}))["assignedTo"], id);
+    }
+    let search = run(&mut h, "tools.search", json!({"query": "file.save"}));
+    assert!(search["matches"][0]["shortcut"].as_str().unwrap().starts_with("Mod+G"));
+    let (key, held) = craft::keymap::Chord::parse("Mod+N").unwrap().to_egui_input(Os::Windows);
+    mods_frame(&mut h, held, vec![key_event(key, true, held)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(key, false, Modifiers::NONE)]);
+    assert!(is_bold(&mut h), "Ctrl+N formats the insertion point");
+    run(&mut h, "tools.customizeKeyboard", json!({"assign": {"command": "format.italic", "key": "Mod+N"}}));
+    crate::test_harness::frame(&mut h);
+    assert_eq!(holder_of(&h, "Mod+N"), Some(CommandRef::new("format.italic")));
+    run(&mut h, "ui.language", json!({"value": "en"}));
+    crate::test_harness::frame(&mut h);
+    assert_eq!(holder_of(&h, "Mod+N"), Some(CommandRef::new("format.italic")));
+    assert_eq!(holder_of(&h, "Mod+S"), Some(CommandRef::new("file.save")));
+    assert_eq!(holder_of(&h, "Mod+K"), Some(CommandRef::new("insert.link")));
+    assert_eq!(holder_of(&h, "Mod+I"), Some(CommandRef::new("format.italic")));
+    run(&mut h, "tools.customizeKeyboard", json!({"reset": true}));
+    crate::test_harness::frame(&mut h);
+    assert_eq!(holder_of(&h, "Mod+N"), Some(CommandRef::new("file.new")));
+    run(&mut h, "ui.language", json!({"value": "es"}));
+    craft::ui::testing::windows::set_os(&h.ctx, Os::Mac);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(holder_of(&h, "Mod+S"), Some(CommandRef::new("file.save")));
+    assert_eq!(holder_of(&h, "Mod+N"), Some(CommandRef::new("file.new")));
+    crate::i18n::apply_language(crate::i18n::Lang::EN);
+}
+
 /// #1678 and shell-w6's verdict: an assignment becomes an override that takes the chord from its
 /// default holder; Ctrl+F1 gives way to a binding, Alt+Q does not (off macOS); interface chords
 /// are per platform. The window's platform is set, so both run on every host.
