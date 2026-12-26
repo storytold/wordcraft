@@ -200,10 +200,14 @@ pub(super) fn align(draws: &mut [Draw], objects: Range<usize>, para: &ParaLayout
 }
 
 /// Put a run's glyphs one after another by their rounded advances. One that would end too far
-/// from its place in the layout goes back to that place first.
+/// from its place in the layout goes back to that place first, and so does the run itself.
 fn run(glyphs: &mut [(u32, f32, f32)], advance: impl Fn(u32) -> f32, size: f32, row: &mut Row) {
     let Some(&(_, start, _)) = glyphs.first() else { return };
-    let begin = row.place(start);
+    let mut begin = row.place(start);
+    // A run follows the one before it, unless the rounding of many has added up.
+    if (begin - start).abs() * GRID > DRIFT {
+        begin = round(start);
+    }
     let (mut at, mut end) = (begin, start);
     for i in 0..glyphs.len() {
         let next = glyphs.get(i + 1).map(|n| n.1);

@@ -66,6 +66,26 @@ fn rounded_advances_do_not_add_up() {
     }
 }
 
+/// Nor does the rounding of each run's width add up over a line of many runs: one that would start
+/// too far from its place goes back to it.
+#[test]
+fn rounded_runs_do_not_add_up() {
+    let mut p = Paragraph::with_text("", Default::default());
+    for i in 0..40 {
+        let color = Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(i, 0, 0)));
+        p.insert_text(p.len(), "n", &CharProps { size: Some(12.0), color, ..Default::default() }).unwrap();
+    }
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+    let [plain, printed] = runs(&d);
+    assert_eq!((plain.len(), printed.len()), (40, 40));
+    let added = plain[1][0].1 - plain[0][0].1 - (printed[1][0].1 - printed[0][0].1);
+    assert!(added.abs() * 40.0 > 2.0, "{added} a run");
+    for (a, b) in plain.iter().flatten().zip(printed.iter().flatten()) {
+        assert!(on_grid(b.1) && (a.1 - b.1).abs() <= 0.51, "{a:?} drawn at {b:?}");
+    }
+}
+
 /// The dots of a tab leader stand equally far apart along its whole length, as in Word's PDFs:
 /// their distance is rounded once, unlike that of dots typed as text, and never made up for.
 #[test]
