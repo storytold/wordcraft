@@ -56,6 +56,7 @@ fn a_split_row_keeps_a_cells_lines_and_paragraphs_together_from_word_2013() {
     assert!(!splits_after(1, 15, keep_lines), "the paragraph goes on whole");
     assert!(splits_after(2, 15, keep_lines), "the row still splits between paragraphs");
     assert!(!splits_after(2, 15, keep_next), "the paragraph goes on with the next");
+    assert!(splits_after(1, 15, keep_next), "one that doesn't fit breaks, as in the body");
     assert!(splits_after(1, 14, keep_lines) && splits_after(2, 14, keep_next), "older layouts split anywhere");
 }
 

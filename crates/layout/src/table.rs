@@ -1578,10 +1578,11 @@ pub fn split_row_keeping_cells(row: &RowLayout, cut: f32, keeps: Option<f32>) ->
 
 /// Keep lines together and keep with next in a cell (`items`) of a row split across pages: a
 /// paragraph that does not fit whole goes on whole, and so does one kept with a paragraph that
-/// goes on whole. As in the body, what needs more room than a whole `page` gives the cell breaks
-/// where the page ends. Returns whether the cell is left with nothing, for the row to move on (as
-/// Word does, measured in compatibility mode 15). With `stays` the row has nowhere to move to: the
-/// cell's lines then split where they fall, so that something of it always stays.
+/// goes on whole, if it fits here itself (else it breaks, its last lines going on with the next).
+/// As in the body, what needs more room than a whole `page` gives the cell breaks where the page
+/// ends. Returns whether the cell is left with nothing, for the row to move on (as Word does,
+/// measured in compatibility mode 15). With `stays` the row has nowhere to move to: the cell's
+/// lines then split where they fall, so that something of it always stays.
 fn keep_paras(items: &[Placed], splits: &mut [usize], depth: usize, page: f32, stays: bool) -> bool {
     struct Own<'a> {
         n: u32,
@@ -1618,7 +1619,7 @@ fn keep_paras(items: &[Placed], splits: &mut [usize], depth: usize, page: f32, s
         }
         let mut moved = false;
         for p in chain.iter_mut().rev() {
-            if moved && p.lines.0 == 0 {
+            if moved && p.lines.0 == 0 && *p.split == p.lines.1 {
                 *p.split = 0;
             }
             moved = *p.split == 0;
