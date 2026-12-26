@@ -145,8 +145,8 @@ pub(crate) enum AfterPick {
 /// What to do once Save As has written the document.
 pub(crate) enum AfterSave {
     Nothing,
-    /// The AutoSave switch asked for the save: turn AutoSave on.
-    AutoSave,
+    /// Only enable AutoSave if no explicit Off choice superseded this request, including during the picker.
+    AutoSave(u64),
     /// "Save changes?" answered Save: the command it held back (New, Open, Close…) lives in
     /// `closing` and runs once the document is safely written and is still the one asked about.
     Closing,
@@ -632,8 +632,8 @@ impl WordApp {
                 }
                 Ok(json!({"saved": saved}))
             }
-            AfterSave::AutoSave => {
-                if saved {
+            AfterSave::AutoSave(revision) => {
+                if saved && revision == self.autosave_off_revision {
                     self.autosave_choice = None;
                     self.autosave = true;
                     self.session.autosave = true;

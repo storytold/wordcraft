@@ -212,7 +212,6 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
 
 #[cfg(target_os = "linux")]
 struct SaveFormatLoss {
-    autosave_off_revision: u64,
     after: crate::file_dialogs::AfterSave,
     document: u64,
     revision: u64,
@@ -240,7 +239,6 @@ pub(crate) fn open_save_format_loss(
     }
     let closing = matches!(after, crate::file_dialogs::AfterSave::Closing);
     let prompt = prompt.tag(SaveFormatLoss {
-        autosave_off_revision: app.autosave_off_revision,
         after,
         document: app.session.document_id(),
         revision: app.session.rev(),
@@ -313,13 +311,7 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
         } else {
             None
         };
-        let after = match pending.after {
-            crate::file_dialogs::AfterSave::AutoSave if app.autosave_off_revision != pending.autosave_off_revision => {
-                crate::file_dialogs::AfterSave::Nothing
-            }
-            after => after,
-        };
-        let _ = app.finish_save_as(after, result);
+        let _ = app.finish_save_as(pending.after, result);
     } else if owns_close {
         let _ = app.continue_after_save(None, false);
     }

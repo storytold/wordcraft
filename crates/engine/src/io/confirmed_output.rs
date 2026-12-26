@@ -43,7 +43,7 @@ mod native {
     // Exchange changes ctime. Compare the pinned regular file's contents as well,
     // so a same-length edit with a restored mtime cannot pass as the old version.
     // Never read through a selected symlink or reopen a mutable public name.
-    fn fingerprint(handle: &File, info: &fs::Metadata) -> io::Result<Option<[u8; 32]>> {
+    fn fingerprint(handle: &File, info: &fs::Metadata, marker: Option<&mut Option<safe_save::FileFingerprint>>) -> io::Result<Option<[u8; 32]>> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
         if !info.is_file() {
@@ -52,20 +52,30 @@ mod native {
         if info.len() > crate::recovery::MAX_IN_PLACE_BACKUP_BYTES {
             return Err(io::Error::other("The existing file is too large to verify for replacement. Choose a new name."));
         }
-        let mut file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?.take(info.len() + 1);
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 16384];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
+        // Hash the very same bytes used for the recovery marker. A second
+        // open could otherwise mark an intervening edit as safe to prune.
+        struct Reader {
+            input: io::Take<File>,
+            hash: Sha256,
         }
-        if file.limit() != 1 {
+        impl Read for Reader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = self.input.read(buffer)?;
+                self.hash.update(&buffer[..count]);
+                Ok(count)
+            }
+        }
+        let input = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?.take(info.len() + 1);
+        let mut reader = Reader { input, hash: Sha256::new() };
+        if let Some(marker) = marker {
+            *marker = Some(safe_save::confirmed_backup_marker(&mut reader, info)?);
+        } else {
+            io::copy(&mut reader, &mut io::sink())?;
+        }
+        if reader.input.limit() != 1 {
             return Err(io::Error::other("The confirmed output file changed"));
         }
-        Ok(Some(hash.finalize().into()))
+        Ok(Some(reader.hash.finalize().into()))
     }
     pub(super) struct Captured {
         directory: File,
@@ -98,13 +108,8 @@ mod native {
                 if info.is_file() {
                     crate::file_access::check_read(&path.to_string_lossy()).map_err(io::Error::other)?;
                 }
-                let content = fingerprint(&handle, &info)?;
-                let marker = if info.is_file() {
-                    let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
-                    Some(safe_save::confirmed_backup_marker(file, &info)?)
-                } else {
-                    None
-                };
+                let mut marker = None;
+                let content = fingerprint(&handle, &info, Some(&mut marker))?;
                 Some(CapturedEntry { facts: EntryFacts::from(&info), handle, content, marker })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -205,7 +210,7 @@ mod native {
                 let after_exchange = displaced.changed;
                 displaced.changed = old.facts.changed;
                 displaced == old.facts
-                    && fingerprint(&old.handle, &meta).is_ok_and(|content| content == old.content)
+                    && fingerprint(&old.handle, &meta, None).is_ok_and(|content| content == old.content)
                     && fs::symlink_metadata(stage).is_ok_and(|current| {
                         displaced.changed = after_exchange;
                         EntryFacts::from(&current) == displaced
@@ -220,7 +225,9 @@ mod native {
         }
         // A writer can keep the original descriptor across the exchange. An edit
         // during selection is a conflict, not an ordinary cleanup failure.
-        if !matches() || !selected() || !matches() {
+        // Verify the displaced content once, after selection, then recheck
+        // the public entry in case it changed during that potentially long read.
+        if !selected() || !matches() || !owns(target, owned) {
             // Selection checks may have raced a replacement. Do not move
             // a known successor out of the public name during rollback.
             if !owns(target, owned) {

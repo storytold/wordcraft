@@ -465,7 +465,7 @@ fn a_failed_autosave_switch_save_as_says_so_and_leaves_autosave_off() {
     typed(&mut a);
     assert!(matches!(a.autosave_block(), Some(crate::AutoSaveBlock::Unsaved)), "a new document blocks AutoSave until saved");
     assert!(!a.autosaves(), "blocked: AutoSave isn't covering the document yet");
-    a.save_as(AfterSave::AutoSave);
+    a.save_as(AfterSave::AutoSave(a.autosave_off_revision));
     answer(&files, Some(&bogus.to_string_lossy()));
     let r = a.poll_file_dialog().unwrap().unwrap();
     assert_eq!(r["saved"], false, "the write failed");
@@ -1873,13 +1873,40 @@ fn standalone_format_prompt_replacing_close_keeps_its_own_answer() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn explicit_autosave_off_while_picker_is_open_wins() {
+    for name in ["direct.docx", "converted.odt"] {
+        let dir = scratch(name);
+        let path = dir.join(name);
+        let (mut app, files) = async_app();
+        typed(&mut app);
+        app.save_as(AfterSave::AutoSave(app.autosave_off_revision));
+        app.run("file.autosave", json!({"value": false})).unwrap();
+        answer(&files, path.to_str());
+        let result = app.poll_file_dialog().unwrap().unwrap();
+        if name.ends_with(".odt") {
+            assert_eq!(result["pending"], "saveFormatLoss");
+            let id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+            let context = egui::Context::default();
+            app.dialog_host.confirm_by_id(&context, id);
+            crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        }
+        assert!(path.exists());
+        assert!(!app.autosave && !app.session.autosave);
+        assert_eq!(app.autosave_choice, Some(false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn explicit_autosave_off_while_format_warning_is_open_wins() {
     let dir = scratch("format-autosave-off");
     let path = dir.join("converted.odt");
     let (mut app, _) = async_app();
     typed(&mut app);
     let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
-    let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::AutoSave, output, false);
+    let after = AfterSave::AutoSave(app.autosave_off_revision);
+    let id = crate::dialogs::prompts::open_save_format_loss(&mut app, after, output, false);
     app.run("file.autosave", json!({"value": false})).unwrap();
     let context = egui::Context::default();
     app.dialog_host.confirm_by_id(&context, id);

@@ -196,6 +196,7 @@ impl WordApp {
             quit_requested: _,
             quit_recheck: _,
             autosave: _,
+            autosave_off_revision: _, // Explicit Off applies across all windows.
             zotero: _,
             ctx: _,
             read_aloud_error: _,
@@ -209,7 +210,6 @@ impl WordApp {
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
             autosave_choice: _,
-            autosave_off_revision: _,
             read_from: _,
             parked: _,
             // Per window.

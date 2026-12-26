@@ -602,7 +602,7 @@ fn fingerprint_reader(file: &mut impl Read, meta: &fs::Metadata) -> io::Result<F
 // Capture the retention marker before the exchange. Never treat a late write
 // through a previously opened descriptor as a disposable, unchanged backup.
 #[cfg(target_os = "linux")]
-pub(super) fn confirmed_backup_marker(file: File, meta: &fs::Metadata) -> io::Result<FileFingerprint> {
+pub(super) fn confirmed_backup_marker(file: impl Read, meta: &fs::Metadata) -> io::Result<FileFingerprint> {
     let fp = fingerprint_reader(&mut file.take(meta.len() + 1), meta)?;
     if fp.len != meta.len() {
         return Err(io::Error::other("The confirmed output file changed"));
