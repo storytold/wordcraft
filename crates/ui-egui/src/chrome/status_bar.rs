@@ -9,10 +9,11 @@ use craft::theme::ControlSize;
 use craft::theme::variant::Variant;
 use craft::ui::bars::{Bar, BarKind, StatusMessage};
 use craft::ui::buttons::{Button, ButtonOutput, IconButton, ToggleButton};
-use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{AfterInk, Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::runtime::env::with_env;
 use craft::ui::value_drag::{Slider, SliderScale};
 use egui::Ui;
 use serde_json::json;
@@ -45,7 +46,16 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         })
         .show(ui, |ui, _| {
             if let Ok(mut a) = app.try_borrow_mut() {
-                page.set(Some(readouts(&mut a, ui)));
+                // The readouts are secondary text, as v0.19.1 drew them (#8811): craft's ghost button takes the muted ink
+                // where it passes text contrast.
+                let rect = with_env(
+                    ui,
+                    |o| {
+                        o.values.set(AfterInk::Muted);
+                    },
+                    |ui| readouts(&mut a, ui),
+                );
+                page.set(Some(rect));
             }
         });
     if let (Some((page, whole)), Some(group), Ok(mut a)) = (page.get(), group.get(), app.try_borrow_mut()) {
