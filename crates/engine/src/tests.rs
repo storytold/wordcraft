@@ -11466,6 +11466,68 @@ fn html_and_rtf_exports_keep_a_docx_charts_appearance_in_place() {
 }
 
 #[test]
+fn grouped_chart_exports_as_one_picture_with_its_sibling_in_place() {
+    use wordcraft_doc::para::{GroupChild, InlineObject};
+    let mut chart = s();
+    run(
+        &mut chart,
+        "insert.chart",
+        json!({
+            "type": "column", "title": "Quarterly units", "width": 160, "height": 100, "legend": "none",
+            "data": {"categories": ["A", "B", "C"], "series": [{"name": "Units", "values": [2, 7, 4]}]}
+        }),
+    );
+    let mut doc = wordcraft_doc::Document::from_text("Before group\n\nAfter group");
+    let mut object = chart.doc.para_at(&Pos::body(0, 0)).unwrap().objects[0].clone();
+    object.set_alt_text("Quarterly units chart");
+    let pink = image::Rgba([233, 8, 182, 255]);
+    let png = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8, 8, pink));
+    let mut data = std::io::Cursor::new(Vec::new());
+    png.write_to(&mut data, image::ImageFormat::Png).unwrap();
+    let media = doc.add_media(data.into_inner(), "png");
+    let sibling = InlineObject::Image {
+        media,
+        w: 20.0,
+        h: 20.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let group = InlineObject::Group {
+        w: 220.0,
+        h: 120.0,
+        ch_w: 220.0,
+        ch_h: 120.0,
+        float: Default::default(),
+        canvas: None,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj: object }, GroupChild { x: 180.0, y: 25.0, obj: sibling }],
+    };
+    let path = wordcraft_doc::Path::top(1);
+    doc.para_mut(StoryRef::Body, &path).unwrap().insert_object(0, group, &Default::default()).unwrap();
+    for name in ["group.html", "group.rtf"] {
+        let bytes = crate::io::save_bytes(name, &doc).unwrap();
+        let back = crate::io::open_bytes(name, &bytes).unwrap();
+        let images: Vec<_> =
+            back.body.iter().filter_map(|b| b.as_para()).flat_map(|p| &p.objects).filter(|o| matches!(o, InlineObject::Image { .. })).collect();
+        let [InlineObject::Image { media, w, h, alt, .. }] = images.as_slice() else { panic!("{name}: a grouped chart must export as one picture") };
+        assert!((w - 220.0).abs() < 1.0 && (h - 120.0).abs() < 1.0, "{name}: preserve the group frame");
+        if name.ends_with("html") {
+            assert_eq!(alt, "Quarterly units chart");
+        }
+        let image = image::load_from_memory(&back.media[media]).unwrap().to_rgba8();
+        let (pw, ph) = image.dimensions();
+        assert_eq!(*image.get_pixel(pw * 19 / 22, ph * 7 / 24), pink, "{name}: the sibling is still to the right of the chart");
+        assert!(
+            image.enumerate_pixels().any(|(x, _, p)| x < pw * 2 / 3 && p[3] == 255 && p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 30),
+            "{name}: chart pixels survive"
+        );
+        assert!(matches!(doc.para(StoryRef::Body, &path).unwrap().objects[0], InlineObject::Group { .. }));
+    }
+}
+
+#[test]
 fn redrawing_a_chart_keeps_the_chart_as_read() {
     // A chart read from a file keeps its original (`source`) through drawing it again (when it
     // opens or is resized): saving writes that back while the chart is unchanged.
