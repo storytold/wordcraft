@@ -21,6 +21,8 @@ pub struct Resolved {
     pub substituted: bool,
     /// Core family whose requested candidate required substitution, if any.
     pub substituted_core: Option<&'static str>,
+    /// The line of the missing East Asian font the face stands in for ([`east_asian_line`]).
+    pub east_asian_line: Option<(f64, f64)>,
 }
 
 /// Substitutes to try, in order, for a family that isn't installed. Open fonts that are
@@ -289,8 +291,8 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
     (resolved.substituted || one_em(line_metrics(&resolved.face), resolved.face.upem)).then_some(m)
 }
 
-/// The (ascent, descent) in em of the line Word gives an East Asian font that isn't installed here
-/// (`resolved` is a substitute): Word makes the line of such a font 1.3 times its own ascent and
+/// The (ascent, descent) in em of the line Word gives the East Asian font `family` where it isn't
+/// installed ([`Resolved::east_asian_line`]): Word makes the line of such a font 1.3 times its own ascent and
 /// descent, half of the extra above and half below. Measured in Word's PDFs: SimSun 12 pt fills one
 /// 15.6 pt grid line with its baseline 12.15 pt down, Microsoft YaHei 12 pt needs two, and lines in
 /// Arial Unicode MS, which also has the East Asian scripts, are 1.742 em apart; Yu Mincho 10.5 pt
@@ -304,11 +306,8 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
 ///
 /// Only for fonts that aren't installed: an installed one keeps the line of its own metrics, without
 /// the 1.3 (#2713).
-pub fn east_asian_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
-    if !resolved.substituted {
-        return None;
-    }
-    let (ascent, descent) = family.split(';').find_map(|f| match f.trim().to_lowercase().as_str() {
+fn east_asian_line(family: &str) -> Option<(f64, f64)> {
+    let (ascent, descent) = match family.trim().to_lowercase().as_str() {
         "arial unicode ms" => Some((1.069, 0.271)),
         "simsun"
         | "宋体"
@@ -344,7 +343,7 @@ pub fn east_asian_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> 
         "meiryo ui" => Some((1.060, 0.210)),
         "dengxian" | "等线" => Some((0.810, 0.232)),
         _ => None,
-    })?;
+    }?;
     let extra = 0.15 * (ascent + descent);
     Some((ascent + extra, descent + extra))
 }
@@ -764,7 +763,13 @@ fn candidate_has_family(db: &FontDb, local_families: Option<&std::collections::H
     hit
 }
 
-type FamilyResolution = (String, bool, Option<&'static str>);
+/// The family that draws the text, whether it's a substitute, and for the candidate it stands in for
+/// its core family and its East Asian line.
+type FamilyResolution = (String, bool, Option<&'static str>, Option<(f64, f64)>);
+
+fn stand_in(substitute: &str, candidate: &str) -> FamilyResolution {
+    (substitute.to_string(), true, core_metric_font(candidate), east_asian_line(candidate))
+}
 
 /// Memoize the chosen family with the core candidate responsible for any substitution.
 fn remember_list_resolution(db: &FontDb, generation: u64, key: (u64, usize), family: &str, result: FamilyResolution) -> FamilyResolution {
@@ -786,11 +791,11 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
     if !family.contains(';') {
         let base = if family.trim().eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(family) };
         return if db.has_family(family) {
-            (family.to_string(), false, None)
+            (family.to_string(), false, None, None)
         } else if base != family && db.has_family(base) {
-            (base.to_string(), false, None)
+            (base.to_string(), false, None, None)
         } else {
-            (substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY).to_string(), true, core_metric_font(base))
+            stand_in(substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY), base)
         };
     }
 
@@ -816,7 +821,7 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
 fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &mut usize) -> bool) -> FamilyResolution {
     let candidates: Vec<&str> = family.split(';').map(str::trim).filter(|s| !s.is_empty() && s.len() <= FAMILY_KEY_MAX).collect();
     if candidates.is_empty() {
-        return (crate::FALLBACK_FAMILY.to_string(), true, None);
+        return (crate::FALLBACK_FAMILY.to_string(), true, None, None);
     }
 
     let mut direct_probes = MAX_DIRECT_CANDIDATE_PROBES;
@@ -825,10 +830,10 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
     for &cand in &candidates {
         let base = if cand.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(cand) };
         if has_family(cand, &mut direct_probes) {
-            return (cand.to_string(), false, None);
+            return (cand.to_string(), false, None, None);
         }
         if base != cand && has_family(base, &mut direct_probes) {
-            return (base.to_string(), false, None);
+            return (base.to_string(), false, None, None);
         }
     }
 
@@ -839,11 +844,11 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
         if is_thai_family(base)
             && let Some(sub) = substitute(db, base)
         {
-            return (sub.to_string(), true, core_metric_font(base));
+            return stand_in(sub, base);
         }
         let mut twin_probes = MAX_DIRECT_CANDIDATE_PROBES;
         if let Some(twin) = metric_twins(base).find(|t| has_family(t, &mut twin_probes)) {
-            return (twin.to_string(), true, core_metric_font(base));
+            return stand_in(twin, base);
         }
     }
 
@@ -854,7 +859,7 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
         if (named || is_thai_family(base) || subs != SANS)
             && let Some(sub) = substitute(db, base)
         {
-            return (sub.to_string(), true, core_metric_font(base));
+            return stand_in(sub, base);
         }
     }
 
@@ -862,12 +867,11 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
     if let Some(&first) = candidates.first() {
         let base = if first.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(first) };
         if let Some(sub) = substitute(db, base) {
-            return (sub.to_string(), true, core_metric_font(base));
+            return stand_in(sub, base);
         }
     }
 
-    let core = candidates.first().and_then(|candidate| core_metric_font(candidate));
-    (crate::FALLBACK_FAMILY.to_string(), true, core)
+    stand_in(crate::FALLBACK_FAMILY, candidates.first().copied().unwrap_or_default())
 }
 
 /// Resolve `family` with bold/italic against `db`. Uses the global memoisation cache when
@@ -932,13 +936,14 @@ pub fn resolve(family: &str, bold: bool, italic: bool) -> Resolved {
 }
 
 pub(crate) fn resolve_with_db(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
-    let (fam, substituted, substituted_core) = resolve_family(db, family);
+    let (fam, substituted, substituted_core, east_asian_line) = resolve_family(db, family);
     let face = db.face(&fam, style_name(bold, italic));
     Resolved {
         synth_bold: bold && face.weight < 600.0,
         synth_italic: italic && !face.italic,
         substituted,
         substituted_core,
+        east_asian_line,
         face: FaceRef::of(&face),
     }
 }
@@ -1394,22 +1399,34 @@ mod tests {
         db.remove_document_fonts(&["Arial", "Liberation Sans", "Helvetica", "Arimo", "Cambria", "Caladea"]);
 
         let choose = |name| resolve_fallback_list(&db, name, |candidate, _| db.has_family(candidate));
-        let (exact_alternative, substituted, core) = choose("Arial;Source Sans 3");
+        let (exact_alternative, substituted, core, _) = choose("Arial;Source Sans 3");
         assert!(!substituted);
         assert_eq!(core, None);
-        let (non_metric, substituted, core) = choose("Arial;WordCraft Nonexistent");
+        let (non_metric, substituted, core, _) = choose("Arial;WordCraft Nonexistent");
         assert!(substituted && !metric_compatible("Arial", &non_metric));
         assert_eq!(core, Some("Arial"));
         assert_eq!(non_metric, exact_alternative, "the same face is an exact alternative or a substitute");
 
         assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Caladea".to_owned())]), 1);
-        let (twin, substituted, core) = choose("Arial;Cambria");
+        let (twin, substituted, core, _) = choose("Arial;Cambria");
         assert!(substituted);
         assert_eq!(core, Some("Cambria"), "a later metric twin wins over an earlier nonmetric fallback");
         assert!(metric_compatible("Cambria", &twin));
 
         assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Arial".to_owned())]), 1);
-        assert_eq!(choose("Arial;Source Sans 3"), ("Arial".into(), false, None));
+        assert_eq!(choose("Arial;Source Sans 3"), ("Arial".into(), false, None, None));
+    }
+
+    #[test]
+    fn a_fallback_list_takes_the_east_asian_line_of_the_candidate_that_draws_it() {
+        let db = FontDb::test_fonts();
+        let line = |family: &str| resolve_in(&db, family, false, false).east_asian_line;
+        let yahei = line("Microsoft YaHei");
+        assert!(yahei.is_some());
+        assert_eq!(line("Microsoft YaHei;WordCraft Nonexistent"), yahei);
+        for drawn_as_another in ["Arial;Microsoft YaHei", "Microsoft YaHei;Arial", "Microsoft YaHei;Inter"] {
+            assert_eq!(line(drawn_as_another), None, "{drawn_as_another}");
+        }
     }
 
     /// Semicolon-separated fallback lists resolve to the first installed family, or to a

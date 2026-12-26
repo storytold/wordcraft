@@ -315,7 +315,7 @@ impl<'a> Builder<'a> {
             // standing in for the font doesn't, installed or not.
             let alternate = self.env.doc.settings.font_alt_names.iter().any(|(f, alt)| f.eq_ignore_ascii_case(font) && alt.trim() == family);
             let font = if alternate { family } else { font };
-            wordcraft_fonts::word::east_asian_line(font, &wordcraft_fonts::word::resolve_in(self.db, font, rc.bold, rc.italic))
+            wordcraft_fonts::word::resolve_in(self.db, font, rc.bold, rc.italic).east_asian_line
         };
         let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r).or_else(east_asian_line) {
             Some((a, d)) => (a * face.upem, d * face.upem),
