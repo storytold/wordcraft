@@ -623,7 +623,9 @@ impl FontDb {
     }
 
     /// Load the desktop profile's fonts for this process only. Leave the storage folder unset
-    /// and keep no deletion paths, so adding or removing a face cannot change the profile.
+    /// and keep no deletion paths, so adding or removing a face cannot change the profile. Only
+    /// regular files are read; a symbolic link to a font, a folder that can't be read and an entry
+    /// that can't be examined are returned among the skipped files with the reason.
     pub fn load_session_fonts(&self, dir: &Path) -> (Vec<UserFont>, Vec<(String, String)>) {
         self.read_user_fonts(dir, false)
     }
@@ -631,14 +633,50 @@ impl FontDb {
     fn read_user_fonts(&self, dir: &Path, persistent: bool) -> (Vec<UserFont>, Vec<(String, String)>) {
         let mut loaded = Vec::new();
         let mut skipped = Vec::new();
-        let Ok(rd) = std::fs::read_dir(dir) else { return (loaded, skipped) };
-        let mut paths: Vec<PathBuf> = rd
-            .flatten()
-            .filter(|e| persistent || e.file_type().is_ok_and(|t| t.is_file()))
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .filter(|p| p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| STORED_EXTS.contains(&e.to_ascii_lowercase().as_str())))
-            .collect();
+        let stored_ext =
+            |p: &Path| p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| STORED_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            // A missing folder is normal for the persistent store (made when the first font is
+            // stored); a session read is told to load a folder that exists, so say why it failed.
+            Err(e) if !persistent => {
+                skipped.push((dir.display().to_string(), e.to_string()));
+                return (loaded, skipped);
+            }
+            Err(_) => return (loaded, skipped),
+        };
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            let e = match entry {
+                Ok(e) => e,
+                Err(e) if !persistent => {
+                    skipped.push((dir.display().to_string(), e.to_string()));
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let p = e.path();
+            if !persistent {
+                // Only regular files: a link in the profile could point anywhere. Report a
+                // font-named entry that is left out, rather than dropping it silently.
+                let name = e.file_name().to_string_lossy().to_string();
+                match e.file_type() {
+                    Ok(t) if t.is_file() => {}
+                    Ok(t) if t.is_symlink() && stored_ext(&p) => {
+                        skipped.push((name, "a symbolic link isn't loaded".to_string()));
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(err) => {
+                        skipped.push((name, err.to_string()));
+                        continue;
+                    }
+                }
+            }
+            if p.is_file() && stored_ext(&p) {
+                paths.push(p);
+            }
+        }
         paths.sort();
         for p in paths {
             let file = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

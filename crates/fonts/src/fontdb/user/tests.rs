@@ -558,3 +558,28 @@ fn a_woff2_collection_font_listing_a_table_twice_is_refused() {
     let file = woff2_collection(3, &[vec![0, 1, 2], vec![0, 1, 2]]);
     assert_ne!(decode_font_file(&file), Err(UserFontError::BadWebFont(BAD_COLLECTION.into())));
 }
+
+#[test]
+fn a_session_load_reports_what_it_leaves_out() {
+    let dir = temp_dir("session");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Userfont-Regular.ttf"), renamed("SourceSans3-Regular.ttf", FAMILY)).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("Userfont-Regular.ttf"), dir.join("linked.ttf")).unwrap();
+    let db = db();
+    let (loaded, skipped) = db.load_session_fonts(&dir);
+    assert_eq!(loaded.len(), 1, "{skipped:?}");
+    assert!(db.user_fonts().iter().all(|f| f.path.is_none()), "no deletion path is kept");
+    #[cfg(unix)]
+    assert_eq!(skipped.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>(), ["linked.ttf"]);
+    #[cfg(not(unix))]
+    assert!(skipped.is_empty());
+
+    // A folder that can't be read is reported, not taken as an empty one.
+    let not_a_folder = dir.join("Userfont-Regular.ttf");
+    let (loaded, skipped) = super::super::FontDb::with_font_dirs(vec![]).load_session_fonts(&not_a_folder);
+    assert!(loaded.is_empty());
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, not_a_folder.display().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+}

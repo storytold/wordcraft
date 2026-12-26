@@ -18,7 +18,8 @@ fn dir(name: &str) -> PathBuf {
 
 fn convert(input: &Path, output: &Path, strict: bool) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"));
-    cmd.arg("convert").arg(input).arg(output);
+    // The test's own font checks read no profile fonts.
+    cmd.env("WORDCRAFT_NO_PREFS", "1").arg("convert").arg(input).arg(output);
     if strict {
         cmd.arg("--strict");
     }

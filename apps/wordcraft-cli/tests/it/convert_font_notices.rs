@@ -7,7 +7,15 @@ use wordcraft_doc::{Document, Paragraph, para_block};
 const NOTE: &str = "lines and pages may not match Word's";
 
 fn convert(input: &Path, output: &Path, flags: &[&str]) -> String {
-    let run = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("convert").arg(input).arg(output).args(flags).output().unwrap();
+    // The expected substitution is chosen in this process, which reads no profile fonts.
+    let run = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .env("WORDCRAFT_NO_PREFS", "1")
+        .arg("convert")
+        .arg(input)
+        .arg(output)
+        .args(flags)
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "{output:?}: {stderr}");
     assert!(output.is_file(), "{output:?}");
@@ -103,8 +111,14 @@ fn conversion_font_notes_follow_the_output_format_and_pages() {
     assert!(!stderr.contains(NOTE), "{stderr}");
 
     let invalid = dir.join("invalid.pdf");
-    let run =
-        Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("convert").arg(&input).arg(&invalid).args(["--format", "wordml2003"]).output().unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .env("WORDCRAFT_NO_PREFS", "1")
+        .arg("convert")
+        .arg(&input)
+        .arg(&invalid)
+        .args(["--format", "wordml2003"])
+        .output()
+        .unwrap();
     assert!(!run.status.success());
     assert!(!invalid.exists());
     let stderr = String::from_utf8_lossy(&run.stderr);
