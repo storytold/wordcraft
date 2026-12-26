@@ -419,6 +419,27 @@ fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
     assert!(h.query_by_label("All Fonts").is_none(), "dropdown closes on arrow click toggle");
 }
 
+#[test]
+fn a_family_row_preserves_the_selections_emphasis() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
+    app.ui.language = "en".into();
+    app.ui.mini_toolbar = false;
+    app.font_catalog = Some(fixed_catalog());
+    app.run("select.text", json!({"text": "Sample"})).unwrap();
+    app.run("format.bold", json!({"value": true})).unwrap();
+    app.run("format.italic", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Fonts").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TreeItem, "Inter").click();
+    h.run_steps(4);
+    let state = h.state_mut().run("format.state", json!({})).unwrap();
+    assert_eq!(state["font"], "Inter");
+    assert_eq!(state["bold"], true);
+    assert_eq!(state["italic"], true);
+}
+
 /// #10513: Inter Regular, Bold and Italic share a family name. Picking a row must set the
 /// face on the selection, including when the preceding row used the same family.
 #[test]

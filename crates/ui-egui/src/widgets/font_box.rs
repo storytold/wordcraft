@@ -120,6 +120,34 @@ pub(crate) fn picked_font_params(out: &FontPickerOutput) -> Option<serde_json::V
     })
 }
 
+/// The picker also reports the first face for a family-row click. Only an explicit
+/// style row previews that style. Remember the lead across the press and release.
+pub(crate) fn distinguish_family_pick(out: &mut FontPickerOutput, catalog: &Catalog) {
+    use craft::behavior::Preview;
+    let response = &out.edit.response;
+    let id = response.id.with("font_style_lead");
+    let lead = response.ctx.data_mut(|data| {
+        let previous = data.get_temp::<(String, String)>(id);
+        if let Preview::Shows(family) = &out.preview
+            && let Some(style) = &out.preview_style
+        {
+            data.insert_temp(id, (family.clone(), style.clone()));
+        } else if out.picked.is_some() || !matches!(out.preview, Preview::Unchanged) {
+            data.remove::<(String, String)>(id);
+        }
+        previous
+    });
+    let (Some(family), Some(style)) = (&out.picked, &out.picked_style) else { return };
+    if out.preview_style.as_ref() == Some(style) || lead.as_ref().is_some_and(|(f, s)| f == family && s == style) {
+        return;
+    }
+    let faces = catalog.styles(family);
+    let first = faces.iter().find(|face| !face.is_hidden()).or_else(|| faces.first());
+    if first.is_some_and(|face| face.style == *style) {
+        out.picked_style = None;
+    }
+}
+
 /// A pick from an expanded family's style rows commits the family alone: name the picked face
 /// instead ([`picked_face_name`]), in `family` and in the output's pick, so Light sets the light
 /// face rather than the family's regular one (#8340).
@@ -138,6 +166,7 @@ pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family:
     let catalog = app.font_catalog();
     // PLAN: assumed `UiState::font_picker: FontPickerSettings`, replacing `recent_fonts` (app-hub).
     let mut out = font_picker(label, family, &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).show(ui);
+    distinguish_family_pick(&mut out, &catalog);
     // The family binding may be a given value, which cannot be written; the pick carries the named face.
     name_picked_face(&mut out, &mut String::new(), &catalog);
     if let Some(command) = out.action.and_then(action_command) {

@@ -46,6 +46,8 @@ pub(crate) struct FontForm {
     pub size: Option<f64>,
     pub bold: bool,
     pub italic: bool,
+    #[serde(skip)]
+    face_picked: bool,
     pub underline: bool,
     pub strike: bool,
     pub sup: bool,
@@ -433,6 +435,7 @@ fn font_row(
     };
     let actions = [Label::from(tl!("Add Font…")), Label::from(tl!("Load System Installed Fonts…"))];
     let mut out = font_picker(label, Bind::bound(family), catalog, Bind::bound(settings), &actions, shown_as).show(ui);
+    crate::widgets::font_box::distinguish_family_pick(&mut out, catalog);
     crate::widgets::font_box::name_picked_face(&mut out, family, catalog);
     match out.action {
         Some(0) => asks.push(Asks::Run("font.add".into(), json!({}))),
@@ -481,12 +484,14 @@ impl WordForm for FontForm {
                     )
                 {
                     (self.bold, self.italic) = emphasis;
+                    self.face_picked = true;
                 }
                 let latin = if self.asian { tl!("Latin text font:") } else { tl!("Font:") };
                 if let Some(emphasis) =
                     font_row(ui, Label::from(latin), &mut self.font, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks)
                 {
                     (self.bold, self.italic) = emphasis;
+                    self.face_picked = true;
                 }
                 Text::new(Label::from(tl!("Size:"))).show(ui);
                 NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0).show(ui);
@@ -580,6 +585,10 @@ impl WordForm for FontForm {
             return Vec::new();
         }
         let mut changed: serde_json::Map<String, Value> = self.props().into_iter().filter(|(k, v)| self.start.get(k) != Some(v)).collect();
+        if self.face_picked {
+            changed.insert("bold".into(), json!(self.bold));
+            changed.insert("italic".into(), json!(self.italic));
+        }
         // A changed Latin font also sets the complex-script one (Persian and Arabic text).
         if let Some(f) = changed.get("font").cloned() {
             changed.insert("fontCs".into(), f);

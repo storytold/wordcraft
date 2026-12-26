@@ -300,6 +300,7 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
                 let mut out =
                     crate::widgets::font_picker(label(tl!("Font:")), Bind::bound(&mut form.font), catalog, Bind::bound(settings), &actions, None)
                         .show(ui);
+                crate::widgets::font_box::distinguish_family_pick(&mut out, catalog);
                 crate::widgets::font_box::name_picked_face(&mut out, &mut form.font, catalog);
                 if let Some(emphasis) = crate::widgets::font_box::face_emphasis(&out) {
                     (form.bold, form.italic) = emphasis;
