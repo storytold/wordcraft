@@ -23249,6 +23249,36 @@ fn an_empty_mark_alone_in_a_continuous_section_keeps_its_line() {
     assert!(gap(true) > gap(false) + 30.0, "alone in its section: {}, after text: {}", gap(true), gap(false));
 }
 
+/// An empty mark hidden through its character style, alone in its section, is no paragraph to the
+/// text around it, as one hidden directly: the contextual space above it stays.
+#[test]
+fn an_empty_mark_hidden_by_its_style_leaves_the_space_above_it() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let gap = |hide: &dyn Fn(&mut Paragraph)| {
+        let mut d = Document::from_text("Start\n\nEnd");
+        Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+            id: "Gone".into(),
+            name: "Gone".into(),
+            kind: wordcraft_doc::StyleKind::Character,
+            chr: wordcraft_doc::props::CharProps { hidden: Some(true), ..Default::default() },
+            ..Default::default()
+        });
+        for i in 0..2 {
+            let section = SectionProps { start: SectionStart::Continuous, ..Default::default() };
+            d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().section = Some(Box::new(section));
+        }
+        let start = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        (start.props.space_after, start.props.contextual_spacing) = (Some(30.0), Some(true));
+        hide(d.para_mut(StoryRef::Body, &Path::top(1)).unwrap());
+        d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.style = Some("Heading1".into());
+        d.last_section.start = SectionStart::Continuous;
+        let l = lay(&d);
+        l.caret(&Pos::body(2, 0)).unwrap().top - l.caret(&Pos::body(0, 0)).unwrap().top
+    };
+    let (direct, styled) = (gap(&|p| p.mark.hidden = Some(true)), gap(&|p| p.mark.style = Some("Gone".into())));
+    assert!(direct > 30.0 && (styled - direct).abs() < 0.01, "hidden directly {direct}, by its style {styled}");
+}
+
 /// An empty list paragraph closing a continuous section takes no room, but as a list item it still
 /// takes the automatic space after off the item above, and as a same-style paragraph its
 /// contextual spacing: the next paragraph sits a line below the last item (#3976). Measured in

@@ -138,6 +138,10 @@ fn section_marks(doc: &Document, opts: &LayoutOptions, sections: &[(usize, &Sect
         .map(|w| w[0].0)
         .filter(|end| doc.body.get(*end).and_then(|b| b.as_para()).is_some_and(|p| p.text.is_empty()))
         .partition(|end| {
+            let hidden = |p: &Paragraph| !opts.show_hidden && doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden;
+            if doc.body.get(*end).and_then(|b| b.as_para()).is_some_and(hidden) {
+                return false;
+            }
             // Only a mark after its section's text is quiet; one alone in its section keeps its line,
             // and a run of them stacks at the page bottom (Word, #3907, docxide-pdf `case94`).
             end.checked_sub(1).and_then(|i| doc.body.get(i)).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some())
