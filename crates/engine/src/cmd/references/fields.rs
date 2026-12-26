@@ -208,7 +208,7 @@ fn seq_results(doc: &wordcraft_doc::Document) -> Vec<FieldResult> {
     let mut count = SeqCount::default();
     for path in doc.para_paths(StoryRef::Body) {
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
-        if let Some(l) = heading_style_level(p)
+        if let Some(l) = heading_style_level(&doc.styles, p)
             && let Some(k) = (l as usize).checked_sub(1)
             && let Some(n) = count.headings.get_mut(k)
         {
