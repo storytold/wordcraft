@@ -15,11 +15,14 @@ use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Props as _,
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole};
-use egui::{Color32, CornerRadius, Rect, Response, Ui, pos2, vec2};
-use wordcraft_doc::props::TextDirection;
-use wordcraft_doc::{Document, Path};
+use egui::{Color32, CornerRadius, Pos2, Rect, Response, Ui, pos2, vec2};
+use wordcraft_doc::props::{Rgb, TextDirection};
+use wordcraft_doc::{Document, Path, StoryRef};
 use wordcraft_engine::cmd::{inspector, style_markers as engine};
-use wordcraft_geom::Rect as PageRect;
+use wordcraft_geom::{Rect as PageRect, Spin};
+use wordcraft_layout::ParaLayout;
+use wordcraft_layout::display::ItemDisplay;
+use wordcraft_layout::para::Line;
 
 use super::{DocLayout, Page, Placed, Pos, WordApp, page_doc};
 
@@ -34,16 +37,37 @@ pub(in crate::canvas) struct ParaMark {
     pub number: Option<usize>,
     /// Only the page's margin lies left of the paragraph, so the style's name may show there.
     pub in_margin: bool,
+    pub story: StoryRef,
+    /// Where the text to the left of the paragraph ends, if there is any: the marker stays right of it.
+    pub room: Option<f32>,
+    pub spin: Turned,
+}
+
+/// The turn of the text box a mark is in, with the point it turns about.
+pub(in crate::canvas) type Turned = Option<(f32, f32, Spin)>;
+
+/// A marked area: `rect`, turned with its text box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::canvas) struct Area {
+    pub rect: PageRect,
+    pub spin: Turned,
+}
+
+/// Text with a character style.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::canvas) struct CharMark {
+    pub area: Area,
+    pub style: String,
+    pub number: Option<usize>,
 }
 
 /// The marks of one page, in page points.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::canvas) struct PageMarks {
     pub paras: Vec<ParaMark>,
-    /// Text with a character style, with the style's number.
-    pub chars: Vec<(PageRect, Option<usize>)>,
+    pub chars: Vec<CharMark>,
     /// Text and paragraphs with direct formatting.
-    pub direct: Vec<PageRect>,
+    pub direct: Vec<Area>,
 }
 
 /// What is marked: the styles, direct formatting.
@@ -75,65 +99,143 @@ fn in_first_cells(path: &Path) -> bool {
     path.0.iter().skip(2).step_by(3).all(|cell| *cell == 0)
 }
 
+/// A line item's place on its page.
+struct Piece<'a> {
+    laid: &'a ParaLayout,
+    lines: &'a [Line],
+    /// The item's first and last line in the paragraph's.
+    l0: usize,
+    l1: usize,
+    x: f32,
+    y: f32,
+    turn: TextDirection,
+    /// The cell area it is cut off at.
+    clip: Option<PageRect>,
+    spin: Turned,
+}
+
+impl<'a> Piece<'a> {
+    fn of(shown: &ItemDisplay<'_>, it: &'a Placed) -> Option<Piece<'a>> {
+        let Placed::Lines { para: laid, l0, l1, x, y, turn, .. } = it else { return None };
+        let lines = laid.lines.get(*l0..*l1).filter(|l| !l.is_empty())?;
+        let (clip, frame) = shown.line_frame(it);
+        let spin = frame.map(|(r, spin)| (r.x + r.w / 2.0, r.y + r.h / 2.0, spin));
+        Some(Piece { laid, lines, l0: *l0, l1: *l1, x: *x, y: *y, turn: *turn, clip, spin })
+    }
+
+    /// The part of `r`, in the lines' own frame, that shows on the page.
+    fn on_page(&self, r: PageRect) -> Option<PageRect> {
+        let r = wordcraft_layout::turn_rect(self.turn, self.x, self.y, r);
+        let Some(c) = self.clip else { return Some(r) };
+        let (x, y) = (r.x.max(c.x), r.y.max(c.y));
+        let (w, h) = (r.right().min(c.right()) - x, r.bottom().min(c.bottom()) - y);
+        (w > 0.0 && h > 0.0).then(|| PageRect::new(x, y, w, h))
+    }
+
+    fn area(&self, r: PageRect) -> Option<Area> {
+        self.on_page(r).map(|rect| Area { rect, spin: self.spin })
+    }
+
+    /// Line `l`'s text.
+    fn line(&self, l: &Line) -> PageRect {
+        PageRect::new(l.left, l.top - self.lines[0].top, (l.right - l.left).max(0.0), l.height)
+    }
+
+    /// The areas of a byte range of the paragraph; of an empty one, which stands for the paragraph
+    /// mark ([`engine::ranges`]), the mark's.
+    fn areas(&self, range: &std::ops::Range<usize>) -> Vec<Area> {
+        if range.is_empty() {
+            return self.mark().into_iter().collect();
+        }
+        let mut out = Vec::new();
+        for (li, l) in self.lines.iter().enumerate() {
+            let (from, to) = (range.start.max(l.start), range.end.min(l.stop));
+            if from >= to {
+                continue;
+            }
+            let spans = self.laid.x_spans(self.l0 + li, from, to).into_iter().filter(|(x0, x1)| x1 > x0);
+            out.extend(spans.filter_map(|(x0, x1)| self.area(PageRect { x: x0, w: x1 - x0, ..self.line(l) })));
+        }
+        out
+    }
+
+    /// The area of the paragraph mark, when the paragraph ends here.
+    fn mark(&self) -> Option<Area> {
+        let last = self.lines.last().filter(|_| self.l1 == self.laid.lines.len())?;
+        let (x, w) = last.mark_box();
+        self.area(PageRect { x, w, ..self.line(last) })
+    }
+}
+
 /// The marks of `page`, laid out from `doc`.
 pub(in crate::canvas) fn page_marks(doc: &Document, page: &Page, shown: Shown) -> PageMarks {
     let numbers = engine::numbers(&doc.styles);
+    let display = ItemDisplay::new(doc, page);
     let mut out = PageMarks::default();
+    // Each line of text on the page: what a paragraph's marker must not cover.
+    let mut text: Vec<(StoryRef, Turned, PageRect)> = Vec::new();
     for it in page.items.iter().chain(&page.header).chain(&page.footer) {
-        let Placed::Lines { story, path, para: laid, l0, l1, x, y, turn } = it else { continue };
+        let Placed::Lines { story, path, x, turn, .. } = it else { continue };
         let Some(para) = doc.para(*story, path) else { continue };
-        let Some(lines) = laid.lines.get(*l0..*l1).filter(|l| !l.is_empty()) else { continue };
-        let first_top = lines[0].top;
-        let height = lines.iter().map(|l| l.top + l.height - first_top).fold(0.0, f32::max);
-        let left = lines.iter().map(|l| l.left).fold(f32::INFINITY, f32::min);
-        let right = lines.iter().map(|l| l.right).fold(f32::NEG_INFINITY, f32::max);
-        if ![*x, *y, height, left, right].iter().all(|v| v.is_finite()) {
+        let Some(at) = Piece::of(&display, it) else { continue };
+        let height = at.lines.iter().map(|l| l.top + l.height - at.lines[0].top).fold(0.0, f32::max);
+        let left = at.lines.iter().map(|l| l.left).fold(f32::INFINITY, f32::min);
+        let right = at.lines.iter().map(|l| l.right).fold(f32::NEG_INFINITY, f32::max);
+        if ![at.x, at.y, height, left, right].iter().all(|v| v.is_finite()) {
             continue;
         }
         let style = engine::para_style(&para.props);
-        let on_page = |r: PageRect| wordcraft_layout::turn_rect(*turn, *x, *y, r);
-        // The rects of a byte range on the lines placed here.
-        let rects = |range: std::ops::Range<usize>, out: &mut dyn FnMut(PageRect)| {
-            for (li, l) in lines.iter().enumerate() {
-                let (from, to) = (range.start.max(l.start), range.end.min(l.stop));
-                if from >= to {
-                    continue;
-                }
-                for (x0, x1) in laid.x_spans(l0 + li, from, to) {
-                    if x1 > x0 {
-                        out(on_page(PageRect::new(x0, l.top - first_top, x1 - x0, l.height)));
-                    }
-                }
-            }
-        };
         if shown.styles {
+            text.extend(at.lines.iter().filter_map(|l| Some((*story, at.spin, at.on_page(at.line(l)).filter(|r| r.w > 0.0)?))));
             if *turn == TextDirection::Horizontal && in_first_cells(path) {
-                let label = laid.label.as_ref().filter(|_| *l0 == 0).map_or(left, |l| l.x);
-                let edge = x + left.min(label);
-                out.paras.push(ParaMark {
-                    left: edge,
-                    top: *y,
-                    bottom: y + height,
-                    style: style.to_string(),
-                    number: numbers.get(style).copied(),
-                    in_margin: path.0.len() == 1 && *x <= page.body.x + 1.0,
-                });
+                let label = at.laid.label.as_ref().filter(|_| at.l0 == 0).map_or(left, |l| l.x);
+                let (top, bottom) = at.clip.map_or((at.y, at.y + height), |c| (at.y.max(c.y), (at.y + height).min(c.bottom())));
+                if bottom > top {
+                    out.paras.push(ParaMark {
+                        left: x + left.min(label),
+                        top,
+                        bottom,
+                        style: style.to_string(),
+                        number: numbers.get(style).copied(),
+                        in_margin: path.0.len() == 1 && *x <= page.body.x + 1.0,
+                        story: *story,
+                        room: None,
+                        spin: at.spin,
+                    });
+                }
             }
             for (range, id) in engine::ranges(para, |c| c.style.clone()) {
                 let number = numbers.get(id.as_str()).copied();
-                rects(range, &mut |r| out.chars.push((r, number)));
+                out.chars.extend(at.areas(&range).into_iter().map(|area| CharMark { area, style: id.clone(), number }));
             }
         }
         if shown.direct {
             if engine::para_is_direct(&doc.styles, &para.props) {
-                out.direct.push(on_page(PageRect::new(left, 0.0, (right - left).max(0.0), height)));
+                out.direct.extend(at.area(PageRect::new(left, 0.0, (right - left).max(0.0), height)));
             }
             for (range, ()) in engine::ranges(para, |c| engine::chars_are_direct(&doc.styles, style, c).then_some(())) {
-                rects(range, &mut |r| out.direct.push(r));
+                out.direct.extend(at.areas(&range));
             }
         }
     }
+    for m in &mut out.paras {
+        m.room = room(m, &text);
+    }
     out
+}
+
+/// How far right the text beside `m` reaches, on its left: the text column before its own, or text
+/// that wraps round its text box. The lines above and below it may touch it.
+fn room(m: &ParaMark, text: &[(StoryRef, Turned, PageRect)]) -> Option<f32> {
+    const TOUCH: f32 = 1.0;
+    text.iter()
+        .filter(|(story, spin, r)| {
+            // Another story's text that goes on under the paragraph is behind its text box.
+            let beside = r.x < m.left - TOUCH && (*story == m.story || r.right() <= m.left + TOUCH);
+            *spin == m.spin && beside && r.y < m.bottom - TOUCH && r.bottom() > m.top + TOUCH
+        })
+        .map(|(.., r)| r.right().min(m.left))
+        .reduce(f32::max)
 }
 
 /// The marks of page `at` of `layout`, worked out once per layout.
@@ -212,7 +314,8 @@ pub(in crate::canvas) fn shades(series: &[Rgba; 8], ground: Rgba) -> [Rgba; COLO
             return near;
         }
         let near = near.to_oklch();
-        Oklch { l: near.l + away, c: base.c, h: hue }.to_rgba()
+        // On a mid-tone ground a colour can lie on the side with less room, and the step takes it back.
+        ensure_contrast(Oklch { l: near.l + away, c: base.c, h: hue }.to_rgba(), ground, least)
     })
 }
 
@@ -249,12 +352,25 @@ pub(super) fn tip(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32
     let para = doc.para_at(pos)?;
     let at = wordcraft_geom::Point::new(x, y);
     // The caret falls between characters: the one under the point is on either side of it.
-    let (off, _) =
+    let char_at =
         [(pos.off, para.next_boundary(pos.off)), (para.prev_boundary(pos.off), pos.off)].into_iter().filter(|(a, b)| a < b).find(|&(a, b)| {
             let (from, to) = (Pos { off: a, ..pos.clone() }, Pos { off: b, ..pos.clone() });
             layout.selection_rects(doc, &from, &to, page).into_iter().any(|(pi, r)| pi == page && r.contains(at))
-        })?;
-    let props = para.props_of_char(off);
+        });
+    let props = match char_at {
+        Some((off, _)) => para.props_of_char(off),
+        // Or the paragraph mark, all there is of an empty paragraph.
+        None if pos.off == para.len() => {
+            let page = layout.pages.get(page)?;
+            let display = ItemDisplay::new(doc, page);
+            let on_mark = |it: &Placed| {
+                matches!(it, Placed::Lines { story, path, .. } if *story == pos.story && *path == pos.path)
+                    && Piece::of(&display, it).and_then(|p| p.mark()).is_some_and(|m| m.rect.contains(at))
+            };
+            page.items.iter().chain(&page.header).chain(&page.footer).any(on_mark).then_some(&para.mark)?
+        }
+        None => return None,
+    };
     let style = engine::para_style(&para.props);
     let mut lines = Vec::new();
     if shown.styles {
@@ -273,12 +389,30 @@ pub(super) fn tip(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// The turn of a mark's text box, about a point on screen.
+type ScreenTurn = Option<(Pos2, Spin)>;
+
+fn turned(turn: ScreenTurn, p: Pos2) -> Pos2 {
+    turn.map_or(p, |(c, spin)| spin.apply(c.x, c.y, p.x, p.y).into())
+}
+
+/// The corners of `r` once turned, clockwise from its top left.
+fn corners(turn: ScreenTurn, r: Rect) -> [Pos2; 4] {
+    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|p| turned(turn, p))
+}
+
+fn shape(turn: ScreenTurn, r: Rect, corner: CornerRadius) -> PaintShape {
+    if turn.is_some() { PaintShape::Polygon(corners(turn, r).to_vec()) } else { PaintShape::Rect(r, corner) }
+}
+
 /// A paragraph's marker on screen.
 struct ScreenPara {
     /// Where the paragraph starts and its height.
     edge: Rect,
-    /// The left edge of the room the badge has.
-    room: f32,
+    /// Where the text to the left of the paragraph ends.
+    room: Option<f32>,
+    page: Rect,
+    turn: ScreenTurn,
     number: Option<usize>,
     color: Option<DataColor>,
     name: Option<String>,
@@ -294,7 +428,6 @@ pub(in crate::canvas) struct StyleMarkersStyle {
     radius: f32,
     badge: StyleColor,
     ink: StyleColor,
-    direct: StyleColor,
 }
 
 /// The markers of the visible pages.
@@ -304,13 +437,20 @@ struct StyleMarkers<'a> {
     #[common]
     common: Common,
     paras: &'a [ScreenPara],
-    chars: &'a [(Rect, Option<DataColor>)],
-    direct: &'a [Rect],
+    chars: &'a [(Rect, ScreenTurn, Option<DataColor>)],
+    direct: &'a [(Rect, ScreenTurn)],
+    direct_color: DataColor,
 }
 
 impl<'a> StyleMarkers<'a> {
-    fn new(label: impl Into<Label>, paras: &'a [ScreenPara], chars: &'a [(Rect, Option<DataColor>)], direct: &'a [Rect]) -> Self {
-        StyleMarkers { common: Common::new(), paras, chars, direct }.label(label)
+    fn new(
+        label: impl Into<Label>,
+        paras: &'a [ScreenPara],
+        chars: &'a [(Rect, ScreenTurn, Option<DataColor>)],
+        direct: &'a [(Rect, ScreenTurn)],
+        direct_color: DataColor,
+    ) -> Self {
+        StyleMarkers { common: Common::new(), paras, chars, direct, direct_color }.label(label)
     }
 }
 
@@ -333,7 +473,6 @@ impl Component for StyleMarkers<'_> {
             radius: t.shape.radius.sm,
             badge: cx.color(t.color.surface.raised),
             ink: cx.color(t.color.text.normal),
-            direct: cx.color(t.color.accent.solid),
         }
     }
 
@@ -346,18 +485,22 @@ impl Component for StyleMarkers<'_> {
         let style = cx.style;
         let corner = CornerRadius::from(style.radius);
         let color = |own: Option<DataColor>| own.unwrap_or(DataColor::new(style.ink.egui()));
-        for r in self.direct {
-            let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-            draw.dashed(&corners, draw.dashes(), StrokeWidth::Thin, style.direct);
+        for (r, turn) in self.direct {
+            let [a, b, c, d] = corners(*turn, *r);
+            draw.dashed(&[a, b, c, d, a], draw.dashes(), StrokeWidth::Thin, self.direct_color);
         }
-        for (r, own) in self.chars {
-            draw.stroke(&PaintShape::Rect(*r, corner), StrokeWidth::Medium, color(*own));
+        for (r, turn, own) in self.chars {
+            draw.stroke(&shape(*turn, *r, corner), StrokeWidth::Medium, color(*own));
         }
         for p in self.paras {
             let color = color(p.color);
             let right = p.edge.left() - style.gap;
             let bar = Rect::from_min_max(pos2(right - style.gap, p.edge.top()), pos2(right, p.edge.bottom()));
-            draw.data_fill(&PaintShape::Rect(bar, CornerRadius::ZERO), color);
+            // In columns with hardly a gap there is no place for a marker that wouldn't cover text.
+            if p.room.is_some_and(|room| bar.left() < room) {
+                continue;
+            }
+            draw.data_fill(&shape(p.turn, bar, CornerRadius::ZERO), color);
             // The number with the name, else the number alone, else only the bar: whatever fits beside
             // the paragraph without covering the ones above and below it.
             let number = p.number.map(|n| n.to_string());
@@ -365,11 +508,15 @@ impl Component for StyleMarkers<'_> {
             for text in [full, number].into_iter().flatten() {
                 let run = TextRun::new(text).role(TypeRole::Caption).color(style.ink);
                 let size = draw.layout(&run, f32::INFINITY).galley.size() + vec2(2.0 * style.pad, 0.0);
-                let min = pos2(bar.left() - style.gap - size.x, p.edge.top());
-                if min.x < p.room || size.y > p.edge.height() {
+                // The badge stays upright beside turned text: `room_for` is what it takes along and
+                // across the paragraph.
+                let room_for = p.turn.map_or(size, |(_, spin)| spin.extent(size.x, size.y).into());
+                let place = Rect::from_min_size(pos2(bar.left() - style.gap - room_for.x, p.edge.top()), room_for);
+                let badge = Rect::from_center_size(turned(p.turn, place.center()), size);
+                let on_page = badge.left() >= p.page.left() && (p.turn.is_none() || p.page.contains_rect(badge));
+                if !on_page || p.room.is_some_and(|room| place.left() < room) || place.height() > p.edge.height() {
                     continue;
                 }
-                let badge = Rect::from_min_size(min, size);
                 draw.fill(&PaintShape::Rect(badge, corner), style.badge);
                 draw.stroke(&PaintShape::Rect(badge, corner), StrokeWidth::Thin, color);
                 draw.text(badge.shrink2(vec2(style.pad, 0.0)), &run);
@@ -390,29 +537,42 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, body
     let mut names: Vec<String> = Vec::new();
     let show_names = app.session.view.style_marker_names;
     let used = shown.styles.then(|| styles_in_use(app));
-    let palette = palette(&Env::of(ui).tokens.color.data.series, Rgba::from(super::paper_color(app)));
+    // The paper as drawn, with the document's page color.
+    let Rgb(r, g, b) = super::page_render_options(app, false).paper_of(page_doc(app));
+    let paper = Rgba::from(Color32::from_rgb(r, g, b));
+    let accent = ensure_contrast(Env::of(ui).tokens.color.accent.solid, paper, non_text_contrast_min(Contrast::Standard));
+    let direct_color = DataColor::new(Color32::from_rgb(accent.0[0], accent.0[1], accent.0[2]));
+    let palette = palette(&Env::of(ui).tokens.color.data.series, paper);
     let color = |number: Option<usize>| Some(palette[used.as_ref()?.place(number?)]);
     for placed in body.pages {
         let Some(marks) = cached(app, layout, shown, placed.page) else { continue };
         let doc = page_doc(app);
         let at = |x: f32, y: f32| placed.to_screen(Point::new(f64::from(x), f64::from(y)));
         let rect = |r: &PageRect| Rect::from_two_pos(at(r.x, r.y), at(r.x + r.w, r.y + r.h));
+        let turn = |spin: Turned| spin.map(|(x, y, spin)| (at(x, y), spin));
+        let size = layout.pages.get(placed.page).map_or((0.0, 0.0), |p| (p.w, p.h));
+        let sheet = Rect::from_two_pos(at(0.0, 0.0), at(size.0, size.1));
+        for id in marks.paras.iter().map(|m| &m.style).chain(marks.chars.iter().map(|m| &m.style)) {
+            let name = name_of(doc, id);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         for m in &marks.paras {
             let name = name_of(doc, &m.style);
-            if !names.contains(&name) {
-                names.push(name.clone());
-            }
             let edge = Rect::from_min_max(at(m.left, m.top), at(m.left, m.bottom));
             paras.push(ScreenPara {
                 edge,
-                room: at(0.0, 0.0).x,
+                room: m.room.map(|x| at(x, m.top).x),
+                page: sheet,
+                turn: turn(m.spin),
                 number: m.number,
                 color: color(m.number),
                 name: (show_names && m.in_margin).then_some(name),
             });
         }
-        chars.extend(marks.chars.iter().map(|(r, n)| (rect(r), color(*n))));
-        direct.extend(marks.direct.iter().map(rect));
+        chars.extend(marks.chars.iter().map(|m| (rect(&m.area.rect), turn(m.area.spin), color(m.number))));
+        direct.extend(marks.direct.iter().map(|a| (rect(&a.rect), turn(a.spin))));
     }
     if paras.is_empty() && chars.is_empty() && direct.is_empty() {
         return;
@@ -421,5 +581,5 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, body
     if !names.is_empty() {
         label = format!("{label}: {}", names.join(", "));
     }
-    StyleMarkers::new(label, &paras, &chars, &direct).show_at(ui, body.rect);
+    StyleMarkers::new(label, &paras, &chars, &direct, direct_color).show_at(ui, body.rect);
 }

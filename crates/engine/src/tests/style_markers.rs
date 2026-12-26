@@ -72,3 +72,37 @@ fn the_report_tells_direct_formatting_from_the_styles_own() {
     assert_eq!(r["direct"], json!({"paragraphs": 1, "textRanges": 1}), "bold and bold italic side by side are one place");
     assert_eq!(s.rev(), rev);
 }
+
+/// An empty paragraph's formatting is on its mark: it counts as in use and as direct formatting.
+#[test]
+fn an_empty_paragraphs_mark_counts() {
+    let mut s = s();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.charStyle", json!({"style": "Emphasis"}));
+    run(&mut s, "format.size", json!({"size": 20}));
+    let r = run(&mut s, "styles.markerList", json!({}));
+    assert!(r["styles"].as_array().unwrap().iter().any(|st| st["style"] == "Emphasis"), "{r}");
+    assert_eq!(r["direct"], json!({"paragraphs": 0, "textRanges": 1}));
+}
+
+/// Over paragraphs of different styles, the formatting shown with the current style is that
+/// style's paragraph's, whichever way the selection was made.
+#[test]
+fn the_current_style_and_its_direct_formatting_are_one_paragraphs() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Plain"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "Title"}));
+    run(&mut s, "para.heading1", json!({}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)}));
+    run(&mut s, "format.italic", json!({"value": true}));
+    run(&mut s, "para.alignCenter", json!({}));
+    for (anchor, focus, formatted) in [(Pos::body(0, 0), Pos::body(1, 5), false), (Pos::body(1, 5), Pos::body(0, 0), true)] {
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        let shown = crate::cmd::inspector::inspect_shown_style(&s);
+        assert_eq!(shown["paragraph"]["style"], crate::cmd::format::state(&s)["style"]);
+        for level in ["paragraph", "character"] {
+            assert_eq!(!shown[level]["direct"].as_array().unwrap().is_empty(), formatted, "{level}: {shown}");
+        }
+    }
+}

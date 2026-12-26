@@ -1031,6 +1031,12 @@ fn selection_east_asian_font<'a>(doc: &'a Document, runs: &'a [ResolvedChar]) ->
     (Some(first), named)
 }
 
+/// Where the paragraph style shown for the selection is read: its focus. A selected text box shows
+/// its own (first) paragraph's style, like its text's formatting.
+pub(super) fn style_position(s: &Session) -> Pos {
+    selected_text_box(s).map_or_else(|| s.sel.focus.clone(), |(a, _)| a)
+}
+
 fn compute_state(s: &Session) -> Value {
     let all = resolved(s);
     let first = all.first().cloned();
@@ -1039,8 +1045,7 @@ fn compute_state(s: &Session) -> Value {
         let v0 = f(r);
         if all.iter().all(|r| f(r) == v0) { v0 } else { Value::Null }
     };
-    // A selected text box shows its own (first) paragraph's style, like its text's formatting.
-    let at = selected_text_box(s).map_or_else(|| s.sel.focus.clone(), |(a, _)| a);
+    let at = style_position(s);
     let style = s.doc.para_at(&at).and_then(|p| p.props.style.clone()).unwrap_or_else(|| "Normal".into());
     let style_name = s.doc.styles.get(&style).map(|st| st.name.clone()).unwrap_or(style.clone());
     let font = same(&|r| json!(r.font));

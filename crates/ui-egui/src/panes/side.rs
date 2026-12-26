@@ -82,7 +82,7 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .map(crate::i18n::style_name)
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
     // "Subtitle + East Asian font: Times New Roman": the style, then what was formatted by hand on top of it.
-    let direct = super::inspector::direct_at_caret(app);
+    let direct = super::inspector::direct_on_current_style(app);
     let current = if direct.is_empty() { current_name } else { format!("{current_name} + {}", direct.join(", ")) };
     Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current)])).show(ui);
     Row::new().wrap(true).show(ui, |ui, _| {

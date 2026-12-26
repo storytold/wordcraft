@@ -78,6 +78,15 @@ impl<'a> ItemDisplay<'a> {
         ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
     }
 
+    /// How the page shows the line item `it`: the cell area it is cut off at, and the turned text
+    /// box it is in, as the box's unturned frame and how the text turns about its centre. The cut is
+    /// made before the turn.
+    pub fn line_frame(&self, it: &Placed) -> (Option<Rect>, Option<(Rect, Spin)>) {
+        let clip = if let Placed::Lines { story, path, .. } = it { cell_clip(&self.clips, *story, &path.0) } else { None };
+        let turned = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)).map(|(_, rect, spin)| (*rect, *spin));
+        (clip, turned)
+    }
+
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
     /// (and, for a line in a clipped cell, the cell's clip).
     pub fn draws(&self, it: &Placed, opts: &DisplayOptions) -> Vec<Draw> {
@@ -102,9 +111,9 @@ impl<'a> ItemDisplay<'a> {
         }
         stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
-        if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
+        if let (_, Some((rect, spin))) = self.line_frame(it) {
             let mut turned = Vec::new();
-            spun(*spin, *rect, std::mem::take(&mut out), &mut turned);
+            spun(spin, rect, std::mem::take(&mut out), &mut turned);
             out = turned;
         }
         body_change_bars(self.doc, self.page, items, opts, ba, &mut out);

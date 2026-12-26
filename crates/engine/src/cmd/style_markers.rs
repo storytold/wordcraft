@@ -83,10 +83,13 @@ pub fn chars_are_direct(styles: &StyleSheet, para: &str, props: &CharProps) -> b
     own != plain && styles.resolve_char(Some(para), &own) != styles.resolve_char(Some(para), &plain)
 }
 
-/// The byte ranges of `para` that `key` gives a value, neighbouring runs of equal value joined.
+/// The byte ranges of `para` that `key` gives a value, neighbouring runs of equal value joined. The
+/// paragraph mark comes last: joined to the text before it, or, when that has another value (or there
+/// is no text), as an empty range at the paragraph's end.
 pub fn ranges<K: PartialEq>(para: &Paragraph, key: impl Fn(&CharProps) -> Option<K>) -> Vec<(std::ops::Range<usize>, K)> {
     let mut out: Vec<(std::ops::Range<usize>, K)> = Vec::new();
-    for (range, props) in para.run_ranges().filter(|(r, _)| !r.is_empty()) {
+    let mark = (para.len()..para.len(), &para.mark);
+    for (range, props) in para.run_ranges().filter(|(r, _)| !r.is_empty()).chain([mark]) {
         let Some(value) = key(props) else { continue };
         match out.last_mut() {
             Some((last, v)) if last.end == range.start && *v == value => last.end = range.end,

@@ -103,13 +103,35 @@ pub fn direct_chars(styles: &StyleSheet, pstyle: &str, cp: &CharProps) -> Vec<Va
 
 /// What the Style Inspector shows, as JSON.
 pub fn inspect(s: &Session) -> Value {
-    let pp = para_props(s);
-    let pstyle = pp.style.clone().unwrap_or_else(|| "Normal".into());
-    let pdiff = direct_para(&s.doc.styles, &pp);
+    levels(s, &para_props(s), &char_props(s))
+}
 
-    let cp = char_props(s);
+/// [`inspect`] where [`super::format::state`] reads the paragraph style, so that style and this
+/// formatting are always the same paragraph's: a selection's focus, not its start.
+pub fn inspect_shown_style(s: &Session) -> Value {
+    let at = super::format::style_position(s);
+    let Some(para) = s.doc.para_at(&at) else { return inspect(s) };
+    let chars = if at != s.sel.focus {
+        // A selected text box: its first character.
+        para.props_of_char(at.off).clone()
+    } else if s.sel.focus == s.sel.anchor {
+        s.caret_props()
+    } else if s.sel.focus < s.sel.anchor {
+        para.props_of_char(at.off).clone()
+    } else {
+        // The selection's last character.
+        para.props_at(at.off).clone()
+    };
+    levels(s, &para.props, &chars)
+}
+
+/// The paragraph and character levels of text with these props.
+fn levels(s: &Session, pp: &ParaProps, cp: &CharProps) -> Value {
+    let pstyle = pp.style.clone().unwrap_or_else(|| "Normal".into());
+    let pdiff = direct_para(&s.doc.styles, pp);
+
     let cstyle = cp.style.clone();
-    let cdiff = direct_chars(&s.doc.styles, &pstyle, &cp);
+    let cdiff = direct_chars(&s.doc.styles, &pstyle, cp);
 
     json!({
         "paragraph": {

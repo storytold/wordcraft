@@ -84,10 +84,10 @@ fn level_row(ui: &mut Ui, caption: &str, value: &str, none: bool, tip: &str, not
     clicked
 }
 
-/// The paragraph and character formatting applied by hand at the caret, as text. A command that sets bold,
+/// The paragraph and character formatting applied by hand where the current style is read, as text. A command that sets bold,
 /// italic, the size or the font for complex scripts along with the rest is named once.
-pub(super) fn direct_at_caret(app: &WordApp) -> Vec<String> {
-    let r = wordcraft_engine::cmd::inspector::inspect(&app.session);
+pub(super) fn direct_on_current_style(app: &WordApp) -> Vec<String> {
+    let r = wordcraft_engine::cmd::inspector::inspect_shown_style(&app.session);
     [&r["paragraph"], &r["character"]].into_iter().flat_map(|level| direct_list(&without_twins(&level["direct"]))).collect()
 }
 
