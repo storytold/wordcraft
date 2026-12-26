@@ -11457,6 +11457,55 @@ fn scatter_marker_commands_keep_unset_and_explicit_markers_distinct_in_docx() {
     assert_eq!(saved_markers(&s), [Some(true), Some(false)]);
 }
 
+/// A form opened on one chart submits only to that chart: automation selecting another chart,
+/// or an intervening edit to the opening chart, makes the stale submission refuse.
+#[test]
+fn chart_axis_and_series_forms_bind_to_the_chart_they_opened_on() {
+    let mut s = s();
+    run(&mut s, "insert.chart", json!({"type": "line"}));
+    // Mark A so the two sample charts differ, then insert B after it in the same paragraph.
+    run(&mut s, "chart.axis", json!({"min": 5}));
+    let select_at = |s: &mut Session, off: usize| {
+        let end = wordcraft_doc::Pos::body(0, off + wordcraft_doc::para::OBJ.len_utf8());
+        s.sel = crate::doc_state::Selection { anchor: end.clone(), focus: end };
+    };
+    select_at(&mut s, 0);
+    run(&mut s, "insert.chart", json!({"type": "column"}));
+    // The second insert leaves B selected; open both forms on it, then go back to A.
+    let b_axis = crate::cmd::chart::selected_chart(&s).unwrap();
+    let pos_a = wordcraft_doc::Pos::body(0, 0);
+    let pos_b = wordcraft_doc::Pos::body(0, wordcraft_doc::para::OBJ.len_utf8());
+    let select = |s: &mut Session, pos: &wordcraft_doc::Pos| {
+        let end = wordcraft_doc::Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() };
+        s.sel = crate::doc_state::Selection { anchor: end.clone(), focus: end };
+    };
+    select(&mut s, &pos_a);
+    assert_eq!(crate::cmd::chart::selected_chart(&s).unwrap().val_axis.min, Some(5.0), "sanity: A is the marked chart");
+    assert_eq!(b_axis.val_axis.min, None, "sanity: B is the other chart");
+    // Automation moves the selection to B while A's forms are open.
+    select(&mut s, &pos_b);
+    let a_before = first_chart(&s.doc).unwrap();
+    let b_before = crate::cmd::chart::selected_chart(&s).unwrap();
+    assert!(s.run("chart.axis", &json!({"min": 42, "chart": crate::cmd::pos_json(&pos_a), "chart_revision": 0})).is_err());
+    assert!(s.run("chart.series", &json!({"index": 0, "fill": "FF0000", "chart": crate::cmd::pos_json(&pos_a), "chart_revision": 0})).is_err());
+    assert_eq!(first_chart(&s.doc).unwrap(), a_before, "A is untouched by a stale submission while B is selected");
+    assert_eq!(*crate::cmd::chart::selected_chart(&s).unwrap(), *b_before, "B is untouched too");
+    // An intervening edit to the opening chart makes its own submission stale too.
+    let revision = crate::cmd::chart::chart_revision(&s, &pos_a).unwrap();
+    run(&mut s, "chart.axis", json!({"min": 1, "chart": crate::cmd::pos_json(&pos_a), "chart_revision": revision}));
+    assert_eq!(first_chart(&s.doc).unwrap().val_axis.min, Some(1.0), "the bound submission edited A, not the selected B");
+    let after_first = first_chart(&s.doc).unwrap();
+    assert!(
+        s.run("chart.axis", &json!({"min": 99, "chart": crate::cmd::pos_json(&pos_a), "chart_revision": revision})).is_err(),
+        "the first submission moved the chart past the opening revision"
+    );
+    assert_eq!(first_chart(&s.doc).unwrap(), after_first, "the stale submission did not overwrite the intervening edit");
+    // Without a binding the commands keep addressing the selected chart.
+    select(&mut s, &pos_a);
+    run(&mut s, "chart.axis", json!({"min": 7}));
+    assert_eq!(first_chart(&s.doc).unwrap().val_axis.min, Some(7.0));
+}
+
 #[test]
 fn chart_format_commands_refuse_a_value_they_cannot_read() {
     let mut s = s();

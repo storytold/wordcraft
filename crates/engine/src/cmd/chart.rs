@@ -136,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("chart.axis", "Format Axis", "Chart Design › Current Selection › Format Axis", |s, v| {
             let side = side(v)?;
             let axis = axis_of(v)?;
-            edit(s, move |c| {
+            edit_bound(s, v, move |c| {
                 if c.kind.is_round() {
                     return Err(CmdError::Params("pie and doughnut charts have no axes".into()));
                 }
@@ -207,8 +207,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some(Value::String(code)) => Some(Some(code)),
                 Some(_) => return Err(CmdError::Params("`format`: a number format string or null to use the chart default".into())),
             };
-            edit(s, move |c| {
-                if c.kind.is_round() && (v.get("fill").is_some() || v.get("line").is_some()) {
+            let fill_or_line = v.get("fill").is_some() || v.get("line").is_some();
+            edit_bound(s, v, move |c| {
+                if c.kind.is_round() && fill_or_line {
                     return Err(CmdError::Params("series fill and line are unavailable for pie and doughnut charts".into()));
                 }
                 if !has_line_markers(c.kind) && (set.markers.is_some() || smooth.is_some()) {
@@ -412,6 +413,42 @@ fn insert(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Change the selected chart's model with `f`, then draw it again at its size.
 fn edit(s: &mut Session, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> CmdResult {
+    edit_bound(s, &Value::Null, f)
+}
+
+/// Like [`edit`], but a submission that carries the chart and revision its form opened on
+/// (`chart` and `chart_revision`) edits only that chart, and only while it is unchanged. A
+/// selection moved elsewhere, or an intervening edit to the opening chart, refuses instead of
+/// editing the wrong chart or overwriting the edit. Commands without a binding keep addressing
+/// the selected chart.
+fn edit_bound(s: &mut Session, v: &Value, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> CmdResult {
+    let bound = v.get("chart").and_then(super::parse_pos);
+    if let Some(bound) = bound {
+        let revision =
+            v.get("chart_revision").and_then(Value::as_u64).ok_or_else(|| CmdError::Params("`chart_revision` is required with `chart`".into()))?;
+        let Some(para) = s.doc.para_at(&bound) else { return Err(CmdError::Disabled("the chart the form opened on is gone".into())) };
+        let Some(InlineObject::Graphic { graphic, .. }) = para.object_at(bound.off) else {
+            return Err(CmdError::Disabled("the chart the form opened on is gone".into()));
+        };
+        let Some(spec) = graphic.chart.as_deref() else { return Err(CmdError::Disabled("this chart can't be edited".into())) };
+        if chart_revision_of(spec) != revision {
+            return Err(CmdError::Disabled("the chart changed since the form opened; reopen the form".into()));
+        }
+        let (w, h) = match para.object_at(bound.off) {
+            Some(InlineObject::Graphic { w, h, .. }) => (*w, *h),
+            _ => return Err(CmdError::Disabled("the chart the form opened on is gone".into())),
+        };
+        let mut spec = spec.clone();
+        f(&mut spec)?;
+        let next = Arc::new(chart_graphic(spec, &s.doc.settings.theme_colors, w, h));
+        let out = json!({"chart": next.chart.as_deref()});
+        let para = s.doc.para_mut(bound.story, &bound.path)?;
+        if let Some(InlineObject::Graphic { graphic, .. }) = para.object_at_mut(bound.off) {
+            *graphic = next;
+        }
+        para.touch();
+        return Ok(out);
+    }
     let (pos, obj) = selected(s).ok_or_else(|| CmdError::Disabled("select a chart first".into()))?;
     let InlineObject::Graphic { w, h, graphic, .. } = obj else { return Err(CmdError::Disabled("select a chart first".into())) };
     let mut spec = graphic.chart.as_deref().cloned().ok_or_else(|| CmdError::Disabled("this chart can't be edited".into()))?;
@@ -424,6 +461,23 @@ fn edit(s: &mut Session, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> 
     }
     para.touch();
     Ok(out)
+}
+
+/// The revision of the chart at `pos`: its model, serialised, as a fingerprint. Any change to
+/// the chart moves it, so a form's opening revision goes stale on any intervening edit.
+pub fn chart_revision(s: &Session, pos: &wordcraft_doc::Pos) -> Option<u64> {
+    let para = s.doc.para_at(pos)?;
+    let InlineObject::Graphic { graphic, .. } = para.object_at(pos.off)? else { return None };
+    graphic.chart.as_deref().map(chart_revision_of)
+}
+
+/// The revision of a chart model: a stable hash of its serialised form.
+fn chart_revision_of(spec: &ChartSpec) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_string(spec).map(|text| text.hash(&mut hasher)).unwrap_or(());
+    hasher.finish()
 }
 
 /// Draw the chart of `o` again at its current size (after a resize, or when it opens), if it
