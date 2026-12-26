@@ -36,7 +36,8 @@ pub(crate) use select::{edit_obj, has_shape_or_canvas};
 #[cfg(test)]
 use select::{has_group, holds_ink, obj_size, with_obj};
 pub use select::{
-    has_picture_format_target, min_size, object_selection, picked_objects, selected, selected_all, selected_or_text_box, target_objects,
+    has_picture_format_target, min_size, movable_cell_shape, object_selection, picked_objects, selected, selected_all, selected_or_text_box,
+    target_objects,
 };
 #[cfg(test)]
 use shape::can_link;

@@ -13,6 +13,103 @@ fn object_area(s: &mut Session) -> wordcraft_layout::hit::ObjectHit {
     s.layout().find_object(0, |o| o.text_box.is_none()).unwrap()
 }
 
+/// #10789: move an annotation onto an inline picture without moving its anchor out of the cell.
+#[test]
+fn a_floating_shape_moves_over_a_picture_in_its_table_cell() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    let data = crate::cmd::insert::base64_encode(&png(80, 60));
+    s.run("insert.picture", &json!({"data": data, "width": 120})).unwrap();
+    let picture = selected(&s).unwrap().0;
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 30, "height": 20})).unwrap();
+    s.run("arrange.wrap", &json!({"wrap": "inFrontOfText"})).unwrap();
+    let shape = selected(&s).unwrap().0;
+    assert!(shape.path.cell().is_some() && shape.path == picture.path);
+    let layout = s.layout();
+    let p = layout.object(&picture, 0).unwrap().rect;
+    let before = layout.object(&shape, 0).unwrap().rect;
+    let (x, y) = (p.x + p.w / 2.0, p.y + p.h / 2.0);
+    s.run("arrange.bounds", &json!({"x": x, "y": y, "page": 0})).unwrap();
+    assert_eq!(selected(&s).unwrap().0, shape);
+    let check = |s: &mut Session| {
+        let layout = s.layout();
+        let image = layout.object(&picture, 0).unwrap().rect;
+        let moved = layout.object(&shape, 0).unwrap();
+        assert_eq!(image, p, "the image stays put");
+        assert_eq!(moved.wrap, Wrap::InFrontOfText);
+        assert!(image.contains(wordcraft_geom::Point::new(moved.rect.x, moved.rect.y)), "the shape overlaps the image");
+        assert!((moved.rect.x - x).abs() < 0.5 && (moved.rect.y - y).abs() < 0.5, "the drop follows the page coordinates");
+    };
+    check(&mut s);
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    check(&mut Session::new(back));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.layout().object(&shape, 0).unwrap().rect, before);
+}
+
+#[test]
+fn cell_shape_drag_and_resize_follow_the_page_in_both_vertical_directions() {
+    for direction in ["down", "up"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        s.run("table.properties", &json!({"rowHeight": 180, "rowHeightRule": "exact"})).unwrap();
+        s.run("table.textDirection", &json!({"value": direction})).unwrap();
+        s.run("insert.shape", &json!({"kind": "ellipse", "width": 30, "height": 20})).unwrap();
+        s.run("arrange.wrap", &json!({"wrap": "inFrontOfText"})).unwrap();
+        let before = object_area(&mut s);
+        let x = before.origin.x + if direction == "down" { -90.0 } else { 40.0 };
+        let y = before.origin.y + if direction == "down" { 40.0 } else { -90.0 };
+        s.run("arrange.bounds", &json!({"x": x, "y": y})).unwrap();
+        let moved = object_area(&mut s).rect;
+        assert!((moved.x - x).abs() < 0.5 && (moved.y - y).abs() < 0.5, "{direction}: {moved:?}");
+        s.run("arrange.bounds", &json!({"x": x, "y": y, "width": moved.w + 15.0, "height": moved.h + 5.0})).unwrap();
+        let resized = object_area(&mut s).rect;
+        assert!((resized.x - x).abs() < 0.5 && (resized.y - y).abs() < 0.5);
+        assert!(resized.w - moved.w > resized.h - moved.h && resized.h > moved.h);
+    }
+}
+
+#[test]
+fn moving_a_cell_shape_accounts_for_the_shift_of_aligned_content() {
+    for align in ["center", "bottom"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        s.run("table.properties", &json!({"rowHeight": 200, "rowHeightRule": "exact"})).unwrap();
+        let data = crate::cmd::insert::base64_encode(&png(80, 60));
+        s.run("insert.picture", &json!({"data": data, "width": 120})).unwrap();
+        let picture = selected(&s).unwrap().0;
+        s.run("insert.shape", &json!({"kind": "ellipse", "width": 30, "height": 20})).unwrap();
+        s.run("arrange.wrap", &json!({"wrap": "inFrontOfText"})).unwrap();
+        let shape = selected(&s).unwrap().0;
+        let origin = s.layout().object(&shape, 0).unwrap().origin;
+        s.run("arrange.bounds", &json!({"x": origin.x, "y": origin.y + 100.0})).unwrap();
+        s.run("table.properties", &json!({"valign": align})).unwrap();
+        let image = s.layout().object(&picture, 0).unwrap().rect;
+        let y = image.y + image.h / 2.0;
+        s.run("arrange.bounds", &json!({"x": image.x, "y": y})).unwrap();
+        let moved = s.layout().object(&shape, 0).unwrap();
+        assert!((moved.rect.y - y).abs() < 0.5, "{align}: {moved:?}");
+    }
+}
+
+#[test]
+fn a_repeated_cell_shape_cannot_be_dragged_to_another_occurrence() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows": 50, "cols": 1})).unwrap();
+    s.run("table.properties", &json!({"headerRow": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 20, "height": 15})).unwrap();
+    s.run("arrange.wrap", &json!({"wrap": "inFrontOfText"})).unwrap();
+    let shape = selected(&s).unwrap().0;
+    let layout = s.layout();
+    let first = layout.object(&shape, 0).unwrap();
+    let repeat = layout.object(&shape, 1).unwrap();
+    assert_ne!(first.page, repeat.page);
+    s.page_hint = first.page;
+    let params = json!({"page": repeat.page, "x": repeat.rect.x + 10.0, "y": repeat.rect.y});
+    assert!(s.run("arrange.bounds", &params).is_err());
+    assert_eq!(s.layout().object(&shape, first.page).unwrap().rect, first.rect);
+}
+
 /// #4250: a shape dragged into the middle of a page that only continues a long paragraph
 /// stays there, as in Word: anchored at the line beside it, it's drawn on that page, not
 /// thrown back to the page the paragraph starts on. One undo step puts it back.

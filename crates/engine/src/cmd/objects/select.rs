@@ -37,7 +37,7 @@ pub(super) fn has_floating(s: &Session) -> Option<&'static str> {
 }
 
 /// Stories whose objects can be moved, resized and arranged: the body and headers/footers.
-/// Objects in table cells (deeper paths), notes and text boxes stay where their text is.
+/// Objects in table cells keep their text anchor.
 pub(super) fn movable_story(s: &Session, story: StoryRef) -> bool {
     match story {
         StoryRef::Body => true,
@@ -45,6 +45,13 @@ pub(super) fn movable_story(s: &Session, story: StoryRef) -> bool {
             s.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
         }
     }
+}
+
+/// An annotation can move over a picture without changing the cell's text flow (#10789).
+pub fn movable_cell_shape(pos: &Pos, obj: &InlineObject) -> bool {
+    pos.story == StoryRef::Body
+        && pos.path.cell().is_some()
+        && matches!(obj, InlineObject::Shape { story: None, float, .. } if float.wrap == Wrap::InFrontOfText)
 }
 
 /// Charts and diagrams are not written back on save yet, so their size, position and wrapping stay
