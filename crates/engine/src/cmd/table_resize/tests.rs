@@ -661,3 +661,91 @@ fn triple_click_selects_a_cell_only_on_its_last_paragraph() {
         assert_eq!(moved, !last, "last paragraph {last}: the column moves only without a cell selection");
     }
 }
+
+/// Dragging a selected cell's left border to the right splits a grid column, so the cell starts
+/// at a new grid column: it is still the cell selected (not its left neighbour), so the next
+/// command acts on it.
+#[test]
+fn a_selected_cell_stays_selected_when_its_border_splits_a_column() {
+    let mut s = table_session(3, 3);
+    select_one_cell(&mut s, "cell", 1, 1);
+    let b = cell_rect(&mut s, 1, 1);
+    let y = b.y + b.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b.x, "y": y, "toX": b.x + 20.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 4, "{:?}", t.grid);
+    let range = s.cell_range().expect("still a cell selected").clone();
+    assert_eq!(range.cells(&t), vec![(1, 1)], "{range:?}");
+}
+
+/// A row that leaves the table's last grid column empty (`w:gridAfter`) still leaves the rest
+/// of the table empty when a selected cell's border in another row splits that column.
+#[test]
+fn a_row_with_empty_last_columns_keeps_them_when_a_selected_border_moves() {
+    let mut s = table_session(2, 3);
+    let i = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(&mut s.doc.body[i]) else { panic!("no table") };
+    t.grid = vec![100.0; 3];
+    t.rows[0].cells.pop();
+    t.rows[0].props.grid_after = 1;
+    crate::cmd::table::sync_cell_widths(t);
+    s.touch();
+    let (a, b) = (cell_rect(&mut s, 0, 1), cell_rect(&mut s, 1, 1));
+    select_one_cell(&mut s, "cell", 1, 1);
+    let y = b.y + b.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b.right(), "y": y, "toX": b.right() + 50.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 4, "{:?}", t.grid);
+    assert_eq!(t.rows[0].props.grid_after, 2, "the first row still ends where it did, with the table's last two columns empty");
+    let a1 = cell_rect(&mut s, 0, 1);
+    assert!((a1.x - a.x).abs() < 0.5 && (a1.w - a.w).abs() < 0.5, "{a:?} → {a1:?}");
+}
+
+/// A selected last cell's right border dragged in moves the table's end in with it: the grid
+/// gets no empty column past the cells, so the table's borders can still be dragged after.
+#[test]
+fn a_selected_last_cells_border_dragged_in_moves_the_tables_end() {
+    let mut s = table_session(1, 3);
+    select_one_cell(&mut s, "cell", 0, 2);
+    let b = cell_rect(&mut s, 0, 2);
+    let y = b.y + b.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b.right(), "y": y, "toX": b.right() - 20.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 3, "{:?}", t.grid);
+    assert_eq!(t.cols(), 3);
+    let b1 = cell_rect(&mut s, 0, 2);
+    assert!((b1.w - (b.w - 20.0)).abs() < 0.5, "{b:?} → {b1:?}");
+    // The table is still a resize target: its right border moves again.
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b1.right(), "y": y, "toX": b1.right() - 10.0, "toY": y})).unwrap();
+    let b2 = cell_rect(&mut s, 0, 2);
+    assert!((b2.w - (b1.w - 10.0)).abs() < 0.5, "{b1:?} → {b2:?}");
+}
+
+/// Cells whose borders no longer line up once a selected border moves: the first row has cells
+/// 0-100 (A) and 100-200 (B), the second 0-150 (C) and 150-200 (D), and B, C and D are selected.
+/// C's right border dragged to 90 leaves no grid columns that pick just B, C and D; the selection
+/// doesn't take in A, which wasn't selected: C, now out of line with the rest, drops out.
+#[test]
+fn a_selection_that_no_longer_lines_up_takes_in_no_other_cell() {
+    let mut s = table_session(2, 3);
+    let i = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(&mut s.doc.body[i]) else { panic!("no table") };
+    t.grid = vec![100.0, 50.0, 50.0];
+    t.rows[0].cells.pop();
+    t.rows[0].cells[1].props.span = 2;
+    t.rows[1].cells.pop();
+    t.rows[1].cells[0].props.span = 2;
+    crate::cmd::table::sync_cell_widths(t);
+    s.touch();
+    let tp = wordcraft_doc::Path(vec![u32::try_from(i).unwrap()]);
+    crate::cmd::table::select_range(&mut s, wordcraft_doc::StoryRef::Body, &tp, (0, 1), (1, 2)).unwrap();
+    let t = first_table(&s);
+    assert_eq!(s.cell_range().unwrap().cells(&t), vec![(0, 1), (1, 0), (1, 1)]);
+    let d = cell_rect(&mut s, 1, 1);
+    let y = d.y + d.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": d.x, "y": y, "toX": d.x - 60.0, "toY": y})).unwrap();
+    let t = first_table(&s);
+    assert_eq!(t.grid.len(), 3, "{:?}", t.grid);
+    let range = s.cell_range().expect("still whole cells").clone();
+    assert_eq!(range.cells(&t), vec![(0, 1), (1, 1)], "{range:?}");
+}
