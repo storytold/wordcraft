@@ -50,12 +50,14 @@ fn floor(v: f32) -> f32 {
 }
 
 /// A line of text: its baseline in the layout and as drawn, and the same for the places along it
-/// already settled (its start, its glyphs, where its runs end), in order along the line: a line can
+/// already settled (its start, where its runs start and end), in order along the line: a line can
 /// hold any number of runs, and each draw looks its place up.
 struct Row {
     base: f32,
     drawn: f32,
     places: BTreeMap<i32, (f32, f32)>,
+    /// How far each letter moves along the line, by where it starts in the layout.
+    letters: BTreeMap<i32, f32>,
 }
 
 impl Row {
@@ -85,8 +87,8 @@ impl Row {
 
     /// How far a mark centred at `x` moves: with the letter it is on.
     fn with_letter(&self, x: f32) -> (f32, f32) {
-        let letter = self.places.range(..=Self::key(x)).next_back();
-        (letter.map_or(0.0, |(_, (at, drawn))| drawn - at), self.drawn - self.base)
+        let letter = self.letters.range(..=Self::key(x)).next_back();
+        (letter.map_or(0.0, |(_, by)| *by), self.drawn - self.base)
     }
 
     /// Something at `y` keeps its distance from the baseline, in whole steps.
@@ -125,16 +127,30 @@ pub(super) fn align(draws: &mut [Draw], objects: Range<usize>, para: &ParaLayout
         Align::Right if from > l.left => Some(floor(x + from)),
         _ => None,
     };
-    let mut row = Row { base: top + l.baseline - l.top, drawn: baseline(para, i, top), places: BTreeMap::new() };
+    let mut row = Row { base: top + l.baseline - l.top, drawn: baseline(para, i, top), places: BTreeMap::new(), letters: BTreeMap::new() };
     if let Some(s) = start {
         row.settle(x + from, s);
     }
     // The glyphs first: what is drawn around them starts and ends where they do.
-    for d in draws.iter_mut() {
-        if let Draw::Glyphs { face, size, glyphs, x_scale, .. } = d {
-            let em = face.upem.max(1.0) as f32;
-            let metrics = face.unscaled_metrics();
-            run(glyphs, |gid| metrics.advance(gid) as f32 * *size * *x_scale / em, *size, &mut row);
+    for (k, d) in draws.iter_mut().enumerate() {
+        match d {
+            Draw::Glyphs { face, size, glyphs, x_scale, .. } => {
+                let em = face.upem.max(1.0) as f32;
+                let metrics = face.unscaled_metrics();
+                run(glyphs, |gid| metrics.advance(gid) as f32 * *size * *x_scale / em, *size, &mut row);
+            }
+            // An emphasis mark, or the shape around an enclosed character: after the text it is
+            // on, but before the readings above that, whose letters it doesn't go with.
+            Draw::Shape { rect, .. } if !objects.contains(&k) => {
+                let (dx, dy) = row.with_letter(rect.x + rect.w / 2.0);
+                (rect.x, rect.y) = (rect.x + dx, rect.y + dy);
+            }
+            Draw::Path { segs, .. } if !objects.contains(&k) => {
+                let Some(&PathSeg::Move(x, _)) = segs.first() else { continue };
+                let by = row.with_letter(x);
+                segs.iter_mut().for_each(|s| *s = super::objects::moved(*s, by));
+            }
+            _ => {}
         }
     }
     let mut shape = None;
@@ -159,17 +175,7 @@ pub(super) fn align(draws: &mut [Draw], objects: Range<usize>, para: &ParaLayout
                 *x1 = *x0;
                 (*y0, *y1) = (row.y(*y0), row.y(*y1));
             }
-            Some(Draw::Shape { rect, .. }) if objects.contains(&k) => shape = Some(*rect),
-            // An emphasis mark, or the shape around an enclosed character.
-            Some(Draw::Shape { rect, .. }) => {
-                let (dx, dy) = row.with_letter(rect.x + rect.w / 2.0);
-                (rect.x, rect.y) = (rect.x + dx, rect.y + dy);
-            }
-            Some(Draw::Path { segs, .. }) if !objects.contains(&k) => {
-                let Some(&PathSeg::Move(x, _)) = segs.first() else { continue };
-                let by = row.with_letter(x);
-                segs.iter_mut().for_each(|s| *s = super::objects::moved(*s, by));
-            }
+            Some(Draw::Shape { rect, .. }) => shape = Some(*rect),
             // The X of a ticked check box stays in its frame.
             Some(Draw::Line { x0, y0, x1, y1, .. })
                 if shape.is_some_and(|r: Rect| (x0.min(*x1), x0.max(*x1), *y0, *y1) == (r.x, r.right(), r.y, r.bottom())) => {}
@@ -209,7 +215,10 @@ fn run(glyphs: &mut [(u32, f32, f32)], advance: impl Fn(u32) -> f32, size: f32, 
             at = round(ideal);
         }
         end = g.1 + step;
-        row.settle(g.1, at);
+        // An accent, which has no width, is part of the letter it is on.
+        if own > 0.0 {
+            row.letters.insert(Row::key(g.1), at - g.1);
+        }
         *g = (g.0, at, round(g.2 + row.drawn - row.base));
         // Past a gap wider than the letters (a tab) the text starts afresh.
         at = if (step - own).abs() > size { round(ideal + step) } else { at + round_advance(step) };

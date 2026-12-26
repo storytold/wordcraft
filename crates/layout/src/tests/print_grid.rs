@@ -93,17 +93,38 @@ fn a_leaders_dots_are_evenly_spaced() {
     assert!(moved > 1, "the layout's own pitch is off the grid");
 }
 
-/// An emphasis mark, and the circle around an enclosed character, move as their letter does.
+/// An emphasis mark, and the circle around an enclosed character, move as their letter does, not as
+/// an accent on it or a letter of the reading above it.
 #[test]
 fn marks_on_letters_move_with_them() {
     use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
     use wordcraft_doc::graphic::PathSeg;
     use wordcraft_doc::props::EmphasisMark;
     crate::test_fonts();
-    for mark in [EmphasisMark::Dot, EmphasisMark::Comma, EmphasisMark::None] {
-        let look = CharProps { size: Some(12.0), emphasis: Some(mark), ..Default::default() };
-        let mut p = Paragraph::with_text(&"n".repeat(40), look.clone());
-        if mark == EmphasisMark::None {
+    let own = wordcraft_fonts::word::resolve("Inter", false, false).face;
+    let (dot, comma, none) = (EmphasisMark::Dot, EmphasisMark::Comma, EmphasisMark::None);
+    for (case, mark, base) in
+        [("dots", dot, "n"), ("commas", comma, "n"), ("accents", dot, "n\u{308}"), ("readings", dot, "n"), ("enclosed", none, "A")]
+    {
+        let look = CharProps { size: Some(12.0), emphasis: Some(mark), font: Some("Inter".into()), ..Default::default() };
+        let mut p = Paragraph::with_text(&base.repeat(40), look.clone());
+        if case == "readings" {
+            p = Paragraph::with_text("", look.clone());
+            for _ in 0..20 {
+                let reading = wordcraft_doc::para::InlineObject::Ruby {
+                    base: base.into(),
+                    ruby: "wide".into(),
+                    align: wordcraft_doc::para::RubyAlign::Left,
+                    size: 6.0,
+                    raise: 12.0,
+                    base_size: 12.0,
+                    lang: String::new(),
+                    props: Default::default(),
+                };
+                p.insert_object(p.len(), reading, &look).unwrap();
+            }
+        }
+        if case == "enclosed" {
             p = Paragraph::with_text("Enclosed: ", look.clone());
             for _ in 0..20 {
                 let e = Enclosure { shape: EncloseShape::Circle, style: EncloseStyle::Shrink, text: "A".into() };
@@ -128,7 +149,8 @@ fn marks_on_letters_move_with_them() {
         for pair in plain.iter().zip(&printed) {
             match pair {
                 (Draw::Glyphs { glyphs: a, .. }, Draw::Glyphs { glyphs: b, .. }) => {
-                    letters.extend(a.iter().zip(b).map(|(a, b)| (a.1, b.1 - a.1, b.2 - a.2)));
+                    let letter = own.glyph_for(base.chars().find(char::is_ascii).unwrap());
+                    letters.extend(a.iter().zip(b).filter(|(a, _)| a.0 == letter).map(|(a, b)| (a.1, b.1 - a.1, b.2 - a.2)));
                 }
                 (Draw::Shape { rect: a, .. }, Draw::Shape { rect: b, .. }) => marks.push((a.x + a.w / 2.0, b.x - a.x, b.y - a.y)),
                 (Draw::Path { segs: a, .. }, Draw::Path { segs: b, .. }) => {
@@ -142,10 +164,11 @@ fn marks_on_letters_move_with_them() {
                 _ => panic!("{pair:?}"),
             }
         }
-        assert!(marks.len() >= 20 && letters.iter().any(|(_, x, _)| x.abs() > 0.2), "{mark:?}: {letters:?}");
+        letters.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(marks.len() >= 20 && letters.iter().any(|(_, x, _)| x.abs() > 0.1), "{case}: {} marks, {letters:?}", marks.len());
         for (at, x, y) in marks {
             let letter = letters.iter().rfind(|l| l.0 <= at).unwrap();
-            assert!((x - letter.1).abs() < 0.01 && (y - letter.2).abs() <= 0.13, "{mark:?} at {at} moved by {x}, {y}; its letter {letter:?}");
+            assert!((x - letter.1).abs() < 0.01 && (y - letter.2).abs() <= 0.13, "{case}: mark at {at} moved by {x}, {y}; its letter {letter:?}");
         }
     }
 }
