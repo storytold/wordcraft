@@ -13,6 +13,7 @@ use crate::{Session, cmd};
 
 mod bidi;
 mod clear_formatting;
+mod clipboard_line_grid;
 mod documents;
 mod find_apostrophes;
 mod find_paragraphs;
