@@ -1,6 +1,6 @@
 //! Workspace tooling: `cargo xtask <command>`.
 //!
-//! Pure Rust (std + serde_json). External tools (`cargo`, `curl`, `tar`) are
+//! Pure Rust (std + serde_json + sha2). External tools (`cargo`, `curl`, `tar`) are
 //! invoked through `std::process::Command`.
 
 mod assets;
@@ -12,6 +12,8 @@ mod stats;
 mod version;
 mod visual_diff;
 
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -313,10 +315,25 @@ fn cmd_ci() -> Result<(), String> {
 
 const PNGSUITE_URL: &str = "http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz";
 /// The real archive is 68 KB, 178 entries and 256 KB expanded; the site has no HTTPS, so what
-/// arrives is bounded instead of trusted: compressed size, entries, and expanded bytes.
+/// arrives is bounded (compressed size, entries, expanded bytes) and must match `PNGSUITE_SHA256`.
 const PNGSUITE_MAX_ARCHIVE: u64 = 1 << 20;
 const PNGSUITE_MAX_ENTRIES: usize = 1000;
 const PNGSUITE_MAX_EXTRACTED: u64 = 16 << 20;
+/// SHA-256 of the PngSuite-2017jul19.tgz published at `PNGSUITE_URL` (the host does not serve https).
+const PNGSUITE_SHA256: &str = "0294b244c95a8342c01b00010cf34abdcabc7c6a34fd0fe1bd963917537bfdc8";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).as_slice().iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
+}
+
+/// Refuses `bytes` unless their SHA-256, in lowercase hex, is `expected`.
+fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
+    let sha = sha256_hex(bytes);
+    if sha == expected { Ok(()) } else { Err(format!("SHA-256 is {sha}, expected {expected}")) }
+}
 
 /// Makes every directory under `dir` (and `dir`) owner-writable, so a read-only directory that tar
 /// restored from the archive doesn't stop the removal of the tree.
@@ -514,12 +531,19 @@ Tests that use a corpus skip cleanly when it is absent.
         Err(why)
     };
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--max-filesize"]).arg(PNGSUITE_MAX_ARCHIVE.to_string()).arg("-o").arg(&tgz).arg(PNGSUITE_URL);
+    curl.args(["-fsSL", "--max-time", "120", "--max-filesize"]).arg(PNGSUITE_MAX_ARCHIVE.to_string()).arg("-o").arg(&tgz).arg(PNGSUITE_URL);
     if let Err(e) = run(curl, &format!("curl {PNGSUITE_URL}")) {
         return refuse(e);
     }
     if std::fs::metadata(&tgz).map_or(true, |m| m.len() > PNGSUITE_MAX_ARCHIVE) {
         return refuse(format!("the PngSuite download is larger than {PNGSUITE_MAX_ARCHIVE} bytes"));
+    }
+    let bytes = match std::fs::read(&tgz) {
+        Ok(b) => b,
+        Err(e) => return refuse(format!("read {}: {e}", tgz.display())),
+    };
+    if let Err(e) = verify_sha256(&bytes, PNGSUITE_SHA256) {
+        return refuse(format!("the PngSuite download doesn't match the pinned archive ({e}); nothing was extracted"));
     }
     let names = match tar_listing(&tgz, false) {
         Ok(l) => l,
@@ -675,6 +699,15 @@ mod corpus_tests {
         assert!(merge_tree(&src, &dst).is_err());
         assert_eq!(std::fs::read(dst.join("clash")).unwrap(), b"file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_bytes_with_the_pinned_digest_pass() {
+        // The published SHA-256 test vector for "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(verify_sha256(b"abc", abc), Ok(()));
+        assert!(verify_sha256(b"abd", abc).is_err());
+        assert!(verify_sha256(b"abc", PNGSUITE_SHA256).is_err());
     }
 
     #[test]
