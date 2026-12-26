@@ -78,7 +78,8 @@ impl Exporter<'_> {
                     fallback.get_or_insert_with(|| place(*y));
                     continue;
                 };
-                if c.page == pi {
+                // A paragraph can span columns on one page. Use the left edge of the piece with the caret.
+                if c.page == pi && (*l0..*l1).contains(&para.line_of(pos.off)) {
                     return Some(place(c.top));
                 }
                 if let Some((line, offset)) = original

@@ -2480,6 +2480,44 @@ fn bookmark_destination_is_the_page_of_its_start() {
 }
 
 #[test]
+fn pdf_link_to_a_bookmark_after_a_column_break_uses_its_column() {
+    use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object};
+    use wordcraft_doc::Pos;
+
+    let mut p = Paragraph::with_text("\u{e}Second column\nThe target", CharProps::default());
+    p.insert_text(0, "Jump", &CharProps { link: Some("#target".into()), ..Default::default() }).unwrap();
+    let at = p.text.find("target").unwrap();
+    p.insert_object(at, InlineObject::BookmarkStart { name: "target".into() }, &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.last_section.columns.count = 2;
+    d.body = vec![para_block(p)];
+
+    let (bytes, lay) = export_and_layout(&d, &PdfOptions::default()).unwrap();
+    let [page] = lay.pages.as_slice() else { panic!("both columns should fit on one page") };
+    let first = lay.caret(&Pos::body(0, 0)).unwrap();
+    let caret = lay.caret(&Pos::body(0, at)).unwrap();
+    let column = page.body.x + d.last_section.column_boxes()[1].0;
+    assert!(first.x < column && column < caret.x && first.top < caret.top, "the bookmark is inside column two, below its first line");
+
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let raw = pdf.pages()[0].raw();
+    let annotations = raw.get::<Array>(b"Annots").unwrap();
+    let link = annotations.iter::<Dict>().next().unwrap();
+    assert!(link.get::<Name>(b"Subtype").is_some_and(|n| n.as_str() == "Link"));
+    let dest = link.get::<Array>(b"Dest").unwrap();
+    let mut parts = dest.raw_iter();
+    assert_eq!(parts.next().unwrap().as_obj_ref().map(Into::into), raw.obj_id());
+    assert!(matches!(parts.next(), Some(MaybeRef::NotRef(Object::Name(n))) if n.as_str() == "XYZ"));
+    let mut coordinate = || match parts.next() {
+        Some(MaybeRef::NotRef(Object::Number(n))) => n.as_f64() as f32,
+        _ => panic!("expected a destination coordinate"),
+    };
+    let (x, y) = (coordinate(), coordinate());
+    assert!((y - (page.h - caret.top)).abs() < 0.01, "the link should reach the bookmark's line");
+    assert!((x - column).abs() < 0.01, "destination x {x} should be at the column edge {column}");
+}
+
+#[test]
 fn only_web_and_mail_links_become_uri_actions() {
     // A script, file, data or UNC target exports as plain text, as in the other exporters (#3717).
     let links = [
