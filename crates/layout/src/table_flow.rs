@@ -312,15 +312,15 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
         // so the edge sits a cell margin further out (and the indent further); from it the edge,
         // half its border in.
-        let legacy = table::float_offset_shift(ctx, t);
+        let place = table::FloatPlace::of(ctx, t, false);
         let h: f32 = tl.rows.iter().map(|r| r.height).sum();
         if h <= pb.uncapped_bottom() - pb.top + 0.01 {
-            place_floating_table(ctx, pb, &tl, &f, legacy, block, body_top);
+            place_floating_table(ctx, pb, &tl, &f, place, block, body_top);
             return;
         }
         // Too tall for a page: Word lets it run across pages like a table in the text, from its
         // own left edge.
-        tl.x = float_table_x(pb, tl.width, &f, legacy, ctx.mirror) - pb.col_x();
+        tl.x = float_table_x(pb, tl.width, &f, place, ctx.mirror) - pb.col_x();
     }
     // Its own space above (ODT), not at the top of a page.
     if !pb.at_top() {
@@ -688,7 +688,15 @@ fn table_space(space: Option<f32>) -> f32 {
 
 /// Place floating table `tl` (`w:tblpPr`): at its own position, which takes no room in the text
 /// flow; the text after it wraps around it.
-fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLayout, f: &TableFloat, legacy: f32, block: usize, body_top: f32) {
+fn place_floating_table(
+    ctx: &mut Ctx,
+    pb: &mut PageBuilder,
+    tl: &table::TableLayout,
+    f: &TableFloat,
+    place: table::FloatPlace,
+    block: usize,
+    body_top: f32,
+) {
     let h: f32 = tl.rows.iter().map(|r| r.height).sum::<f32>().clamp(0.0, 100_000.0);
     let w = tl.width.clamp(1.0, 100_000.0);
     let [dl, dt, dr, db] = f.dist_from_text();
@@ -701,17 +709,11 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             Anchor::Margin => (s.margin_top.abs(), s.text_height()),
             _ => (pb.y, 0.0),
         };
-        let x = float_table_x(pb, w, f, legacy, ctx.mirror);
+        let x = float_table_x(pb, w, f, place, ctx.mirror);
         let mut obstacles = if f.overlap { Vec::new() } else { header_table_areas(ctx, pb) };
         obstacles.extend_from_slice(&pb.float_tables);
         // Moved below another, it keeps its distance from the text's edge, half its border in.
-        let r = clear_of_float_tables(
-            Rect::new(x, align_in(v_area, f.y, h, f.v_align), w, h),
-            f,
-            ctx.doc.settings.effective_compat_mode() >= 15,
-            h_area.0 - legacy,
-            &obstacles,
-        );
+        let r = clear_of_float_tables(Rect::new(x, align_in(v_area, f.y, h, f.v_align), w, h), f, place.modern, h_area.0 - place.shift, &obstacles);
         // Like Word, a table that doesn't fit below the text before it moves to the next page with
         // its anchor: one placed relative to the paragraph when it would run off the page, one
         // placed on the page or margin when it would also cover the text already on the page.
@@ -738,7 +740,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             pg.float_tables.push(Path::top(block));
         }
         let area = r.inset(-dl, -dt, -dr, -db);
-        pb.excl.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+        pb.excl.push((area, false, None, WrapText::BothSides, AreaKind::Table { overhang: place.overhang }));
         pb.float_tables.push(area);
         return;
     }
@@ -790,12 +792,10 @@ fn float_table_h_area(pb: &PageBuilder, f: &TableFloat, mirror: bool) -> (f32, f
     }
 }
 
-/// A floating table's left edge on the page (`legacy`: how far left of an offset its edge stands,
-/// [`table::float_offset_shift`]).
-fn float_table_x(pb: &PageBuilder, w: f32, f: &TableFloat, legacy: f32, mirror: bool) -> f32 {
+/// A floating table's left edge on the page.
+fn float_table_x(pb: &PageBuilder, w: f32, f: &TableFloat, place: table::FloatPlace, mirror: bool) -> f32 {
     let align = PageFrame::h_align(Some(&page_frame(pb, mirror)), f.h_align);
-    let x = align_in(float_table_h_area(pb, f, mirror), f.x, w, align);
-    if f.h_align.is_none() { x - legacy } else { x }
+    place.x(float_table_h_area(pb, f, mirror), f.x, w, align)
 }
 
 /// Limit extra fit checks for complex contours, independently of the rectangular fallback.

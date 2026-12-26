@@ -183,14 +183,14 @@ pub(crate) fn align_in((start, extent): (f32, f32), offset: f32, size: f32, alig
 pub(crate) type WrapArea = (Rect, bool, Option<Arc<contour::Contour>>, WrapText, AreaKind);
 
 /// What a [`WrapArea`] keeps text clear of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum AreaKind {
     /// A floating picture, shape, text box or chart wrapped Square or Top and Bottom.
     Object,
     /// A floating object wrapped Tight or Through, with or without an outline.
     Tight,
-    /// A floating table.
-    Table,
+    /// A floating table, and how far past its area's right side text starts (`FloatPlace::overhang`).
+    Table { overhang: f32 },
     /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`).
     Joint,
 }
@@ -324,9 +324,10 @@ pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: 
             top_bottom: *tb,
             contour: c.clone(),
             side: *side,
-            table: *kind == AreaKind::Table,
+            table: matches!(kind, AreaKind::Table { .. }),
             tight: *kind == AreaKind::Tight,
             joint: *kind == AreaKind::Joint,
+            overhang: (0.0, if let AreaKind::Table { overhang } = kind { *overhang } else { 0.0 }),
         })
         // Top-and-Bottom areas ending within the paragraph's applied space before can still take
         // room, with that space laid out again below them (#7143). Any ending at or above it

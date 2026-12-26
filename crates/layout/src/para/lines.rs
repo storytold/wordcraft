@@ -179,6 +179,7 @@ fn mirrored_exclusions(exclusions: &[Exclusion], width: f32) -> Vec<Exclusion> {
             left: width - e.right,
             right: width - e.left,
             contour: e.contour.as_ref().map(|c| Arc::new(c.mirrored(e.right - e.left))),
+            overhang: (e.overhang.1, e.overhang.0),
             // Mirrored, the object's left side is the line's right.
             side: match e.side {
                 WrapText::Left => WrapText::Right,
@@ -1478,7 +1479,7 @@ fn tight_row_start(exclusions: &[Exclusion], (top, h, table_h): (f32, f32, f32),
         .iter()
         .filter(|e| !e.top_bottom && e.side != WrapText::Left && e.right <= lo && e.intersects_row(top, h, table_h, f32::NEG_INFINITY, lo))
         .filter_map(|e| match &e.contour {
-            None => Some(e.right),
+            None => Some(e.right + e.overhang.1),
             Some(c) => c.occupied(top - e.top, top + h - e.top).into_iter().map(|(_, b)| b + e.left).reduce(f32::max),
         })
         .reduce(f32::max)
@@ -1603,7 +1604,10 @@ fn wrap_spans(
             // remains the edge of an interior gap, even if it is entirely under an indent.
             let measure_left = if ml == 0.0 && a == span_lo { column_left } else { a };
             let measure_right = if mr == 0.0 && b == span_hi { column_right } else { b };
-            let (left, right) = (a.max(lo), b.min(hi));
+            // A table's overhang moves text, not a block or the edge the minimum is measured from.
+            let text = layout_2013.is_some();
+            let left = here.iter().filter(|e| text && e.right <= a).map(|e| e.right + e.overhang.1).fold(a.max(lo), f32::max);
+            let right = here.iter().filter(|e| text && e.left >= b).map(|e| e.left - e.overhang.0).fold(b.min(hi), f32::min);
             let fits = right > left || (layout_2013.is_none() && right == left);
             (fits && measure_right - measure_left >= ml.max(mr)).then_some((left, right))
         })
@@ -1632,6 +1636,7 @@ mod tests {
             table,
             tight,
             joint: false,
+            overhang: (0.0, 0.0),
         }
     }
 
@@ -1648,6 +1653,8 @@ mod tests {
         for current in [true, false] {
             assert!(fits(area(50.0, false, false), 18.0, current) && !fits(area(50.0, false, false), 17.9, current));
             assert!(fits(area(50.0, true, false), 20.0, current) && !fits(area(50.0, true, false), 19.9, current));
+            let table = Exclusion { overhang: (0.0, 0.7), ..area(50.0, true, false) };
+            assert!(fits(table.clone(), 20.0, current) && !fits(table, 19.9, current), "the overhang is no part of the gap");
         }
         assert!(fits(area(50.0, false, true), 18.0, true) && !fits(area(50.0, false, true), 17.9, true));
         assert!(fits(Exclusion { joint: true, ..area(50.0, false, false) }, 20.0, true));

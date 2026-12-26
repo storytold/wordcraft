@@ -3,7 +3,7 @@
 //! text one left cell margin further in; only the outer table moves out by its margin.
 
 use crate::{Arc, Block, Document, LayoutCache, LayoutOptions, Placed, StoryRef, layout};
-use wordcraft_doc::para::{Anchor, InlineObject, ShapeKind};
+use wordcraft_doc::para::{Anchor, FloatAlign, InlineObject, ShapeKind};
 use wordcraft_doc::props::{Border, Borders, TableFloat};
 use wordcraft_doc::{Paragraph, PartKind, Pos, Table, para_block};
 
@@ -113,20 +113,21 @@ fn nested(d: &mut Document) -> &mut Table {
     nested
 }
 
-/// Characterization, unverified in Word: a floating table nested in a cell (`w:tblpPr`, no
-/// horizontal alignment) still moves out by its first cell's margin before mode 15.
+/// A floating table nested in a cell (`w:tblpPr`, no horizontal alignment) keeps its edge at its
+/// offset too, so its margin insets its text (Word's PDFs of the docxide-pdf
+/// `wide-nested-float-edge-wide-m14-*` fixtures).
 #[test]
-fn a_floating_nested_table_still_moves_out_by_its_margin() {
+fn a_floating_nested_table_keeps_its_edge_at_its_offset() {
     let mut d = document(1);
     nested(&mut d).props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() });
     let inset = inset(&d);
-    assert!(inset.abs() < 0.01, "inner text {inset}pt in");
+    assert!((inset - MARGIN).abs() < 0.01, "inner text {inset}pt in");
 }
 
-/// The reading view fits a floating nested table to its cell by the old outdent too: with a 20 pt
-/// indent and a 10.8 pt margin it gives up 9.2 pt of a 300 pt cell, not the whole indent.
+/// The reading view fits a floating nested table to its cell the same way: with a 20 pt indent it
+/// gives up 20 pt of a 300 pt cell, whatever its margin.
 #[test]
-fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
+fn the_reading_view_fits_a_floating_nested_table_by_its_indent() {
     let mut d = Document::new();
     d.settings.compat_mode = Some(14);
     let mut inner = table(300.0, MARGIN, vec![para_block(Paragraph::with_text("Inner", Default::default()))]);
@@ -139,7 +140,25 @@ fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
     let widths: Vec<f32> =
         l.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(rect.w) } else { None }).collect();
     let nested = widths.iter().copied().fold(f32::MAX, f32::min);
-    assert!(widths.len() >= 2 && (nested - (300.0 - (20.0 - MARGIN))).abs() < 0.01, "cell widths {widths:?}");
+    assert!(widths.len() >= 2 && (nested - (300.0 - 20.0)).abs() < 0.01, "cell widths {widths:?}");
+}
+
+/// Right-aligned in its cell, a floating table from Word 2013 layout ends the same room short of the
+/// cell's text edge that text beside it keeps (Word's PDFs of the docxide-pdf
+/// `nested-float-align-m15-right-*` fixtures); before it, at that edge.
+#[test]
+fn a_right_aligned_floating_nested_table_ends_short_of_its_cells_text_edge_in_mode_15() {
+    let start = |mode: u32| {
+        let mut d = document(1);
+        d.settings.compat_mode = Some(mode);
+        let float = TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, h_align: Some(FloatAlign::End), ..Default::default() };
+        nested(&mut d).props.float = Some(float);
+        inset(&d) - MARGIN
+    };
+    // A 300 pt table in the 400 pt cell.
+    let (old, new) = (start(12), start(15));
+    assert!((old - 100.0).abs() < 0.01, "mode 12: {old}pt in");
+    assert!(new < old - 0.5 && new > old - 1.0, "mode 15: {new}pt in, mode 12: {old}pt");
 }
 
 /// Mode 15 never moved a table out, nested or not: each level's margin insets its text.
@@ -231,4 +250,55 @@ fn a_nested_tables_own_margins_leave_its_edge() {
     t.rows[0].cells[0].props.margins = Some([0.0, 15.0, 0.0, 15.0]);
     let line = line_in(&d);
     assert!((line - 0.75).abs() < 0.01, "line {line}pt in");
+}
+
+/// Word keeps a floating table nested in a cell inside the cell's outer edges, like a picture: an
+/// offset stops there, and a table wider than the cell starts at its left edge (Word's PDFs of the
+/// docxide-pdf `negative-x-nested-*` and `wide-nested-float-edge-*` fixtures).
+#[test]
+fn a_floating_nested_table_stays_inside_its_cells_edges() {
+    for mode in [12, 15] {
+        let edges = |width: f32, x: f32| {
+            let mut d = document(1);
+            d.settings.compat_mode = Some(mode);
+            let Some(Block::Table(outer)) = d.body.first_mut().map(Arc::make_mut) else { panic!("outer table") };
+            outer.props.cell_margins = Some([0.0, 5.0, 0.0, 5.0]);
+            let inner = nested(&mut d);
+            inner.props.width = Some(width);
+            inner.grid = vec![width];
+            inner.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x, ..Default::default() });
+            let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+            let cells: Vec<(f32, f32)> =
+                l.pages[0].items.iter().filter_map(|i| if let Placed::Cell { rect, .. } = i { Some((rect.x, rect.right())) } else { None }).collect();
+            let [(l0, r0), (l1, r1)] = cells[..] else { panic!("{cells:?}") };
+            // The outer cell is the one of the fixed 400 pt.
+            if ((r0 - l0) - 400.0).abs() < 0.01 { (l1 - l0, r0 - r1) } else { (l0 - l1, r1 - r0) }
+        };
+        let (left, _) = edges(100.0, -30.0);
+        assert!(left.abs() < 0.01, "mode {mode}: {left}pt from the cell's left edge");
+        let (_, right) = edges(100.0, 380.0);
+        assert!(right.abs() < 0.01, "mode {mode}: {right}pt from the cell's right edge");
+        let (left, _) = edges(450.0, 0.0);
+        assert!(left.abs() < 0.01, "mode {mode}: a wider table {left}pt from the cell's left edge");
+        let (left, right) = edges(100.0, 50.0);
+        assert!(left > 0.0 && right > 0.0, "mode {mode}: an offset that fits is kept, {left} and {right}pt in");
+    }
+}
+
+/// One moved below another in its way stays inside the cell too: its distance from the text's
+/// left edge doesn't push it past the right edge.
+#[test]
+fn a_floating_nested_table_moved_below_another_stays_inside_its_cells_edges() {
+    let mut d = document(1);
+    d.settings.compat_mode = Some(15);
+    let Some(Block::Table(outer)) = d.body.first_mut().map(Arc::make_mut) else { panic!("outer table") };
+    let float = TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: [9.0, 0.0, 9.0, 0.0], overlap: false, ..Default::default() };
+    let blocks = &mut outer.rows[0].cells[0].blocks;
+    let mut inner = table(400.0, 0.0, vec![para_block(Paragraph::with_text("Inner", Default::default()))]);
+    inner.props.float = Some(float);
+    *blocks = vec![Arc::new(Block::Table(inner.clone())), Arc::new(Block::Table(inner)), para_block(Paragraph::with_text("", Default::default()))];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let cells: Vec<_> = l.pages[0].items.iter().filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(*rect) } else { None }).collect();
+    let right = cells.iter().map(|r| r.right()).fold(0.0, f32::max);
+    assert!(cells.len() == 3 && cells.iter().all(|r| (r.right() - right).abs() < 0.01), "{cells:?}");
 }

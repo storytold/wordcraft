@@ -2,9 +2,10 @@
 //! The expected distinction is cyril265's Word for Mac 16.114.1 observation in the issue.
 
 use crate::{Arc, Block, Document, LayoutCache, LayoutOptions, Placed, StoryRef, layout};
-use wordcraft_doc::para::{Anchor, Float, InlineObject, ShapeKind, Wrap};
-use wordcraft_doc::props::{HeightRule, LineSpacing, ParaProps, TableFloat};
+use wordcraft_doc::para::{Anchor, Float, FloatAlign, InlineObject, ShapeKind, Wrap};
+use wordcraft_doc::props::{Border, Borders, HeightRule, LineSpacing, ParaProps, TableFloat};
 use wordcraft_doc::{CharProps, Paragraph, Pos, Table};
+use wordcraft_geom::Rect;
 
 const LINE: f32 = 82.875;
 const CONTACT: f32 = 403.5;
@@ -78,6 +79,67 @@ fn line_positions(d: &Document) -> Vec<(f32, f32, f32)> {
         .collect();
     assert_eq!(lines.len(), 6);
     lines
+}
+
+/// Word starts the text beside a floating table a little further right than the table's distance
+/// from text, before and from Word 2013 layout; beside a shape it starts at the distance.
+#[test]
+fn text_beside_a_floating_table_starts_past_the_tables_distance() {
+    for mode in [12, 15] {
+        let start = |add: fn(&mut Document)| {
+            let mut d = document(mode);
+            add(&mut d);
+            line_positions(&d)[0].0
+        };
+        let table = start(|d| add_table(d, 72.0, 200.0));
+        let shape = start(|d| add_shape(d, 72.0, 72.0, 200.0, 50.0));
+        assert!((shape - 272.0).abs() < 0.01, "mode {mode}: beside a shape at {shape}");
+        assert!(table > shape + 0.5 && table < shape + 1.0, "mode {mode}: beside a table at {table}, a shape at {shape}");
+        // With a right border, by half of it instead.
+        let bordered = start(|d| {
+            add_table(d, 72.0, 200.0);
+            let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) else { panic!("table") };
+            t.props.borders = Some(Borders { right: Some(Border::single(0.5)), ..Default::default() });
+        });
+        assert!(bordered > shape + 0.1 && bordered < table, "mode {mode}: beside a bordered table at {bordered}, a bare one at {table}");
+    }
+}
+
+/// The one-cell floating tables' places on the page.
+fn cells(d: &Document) -> Vec<Rect> {
+    let l = layout(d, &mut LayoutCache::new(), &LayoutOptions::default());
+    l.pages[0].items.iter().filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(*rect) } else { None }).collect()
+}
+
+/// That room is the text's alone: a table that may not overlap another still fits right beside it.
+#[test]
+fn floating_tables_right_beside_each_other_stay_there() {
+    let mut d = document(15);
+    for x in [172.0, 72.0] {
+        add_table(&mut d, 72.0, 100.0);
+        let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) else { panic!("table") };
+        t.props.float = Some(TableFloat { x, overlap: false, ..t.props.float.unwrap() });
+    }
+    let tables = cells(&d);
+    let [a, b] = tables[..] else { panic!("{tables:?}") };
+    assert!((a.y - b.y).abs() < 0.01 && (a.right() - b.x).abs() < 0.01, "{a:?}, {b:?}");
+}
+
+/// Right-aligned between the margins, a floating table from Word 2013 layout ends that room short
+/// of the margin, and a centred one stands half of it further left (Word's PDFs of the docxide-pdf
+/// `atleast-picture-line` and `polish_municipal_letter` fixtures); before it, neither does.
+#[test]
+fn a_floating_table_aligned_in_the_body_leaves_the_same_room_in_mode_15() {
+    let left = |mode: u32, align: FloatAlign| {
+        let mut d = document(mode);
+        add_table(&mut d, 72.0, 200.0);
+        let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) else { panic!("table") };
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, h_align: Some(align), ..t.props.float.unwrap() });
+        cells(&d)[0].x
+    };
+    let [right, centre] = [FloatAlign::End, FloatAlign::Center].map(|a| left(12, a) - left(15, a));
+    assert!(right > 0.5 && right < 1.0, "right-aligned {right}pt further left");
+    assert!((right - 2.0 * centre).abs() < 0.01, "centred {centre}pt, right-aligned {right}pt further left");
 }
 
 #[test]

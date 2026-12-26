@@ -69,6 +69,8 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     width: f32,
     frame: Option<PageFrame<'state>>,
     in_cell: bool,
+    /// The outer cell's edges, when its floats are kept inside them.
+    cell_edges: Option<(f32, f32)>,
     depth: usize,
     y: &'state mut f32,
     items: &'state mut Vec<Placed>,
@@ -137,6 +139,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         width,
         frame,
         in_cell,
+        cell_edges,
         depth,
         y,
         items,
@@ -161,13 +164,13 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
     let (tx, ty) = match t.props.float {
         Some(float) => {
-            let place = FloatPlace { shift: table::float_offset_shift(ctx, t), modern: ctx.doc.settings.effective_compat_mode() >= 15 };
+            let place = table::FloatPlace { cell_edges, ..table::FloatPlace::of(ctx, t, in_cell) };
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, place, float_tables);
-            exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+            exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table { overhang: place.overhang }));
             float_tables.push(area);
             table_areas.push(area);
             if float.v_rel == Anchor::Page {
-                page_table_wraps.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+                page_table_wraps.push((area, false, None, WrapText::BothSides, AreaKind::Table { overhang: place.overhang }));
             }
             (rect.x, rect.y)
         }
@@ -502,6 +505,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     width,
                     frame,
                     in_cell,
+                    cell_edges,
                     depth,
                     y: &mut y,
                     items: &mut items,
@@ -633,15 +637,6 @@ pub(crate) struct BoxLayout {
     pub(crate) mark_top: Option<f32>,
 }
 
-/// How a floating table placed by an offset stands from it.
-#[derive(Clone, Copy)]
-struct FloatPlace {
-    /// How far left of the offset its edge stands ([`table::float_offset_shift`]).
-    shift: f32,
-    /// Word 2013 layout (compatibility mode 15).
-    modern: bool,
-}
-
 /// Where floating table `tl` goes in a box `width` wide whose next paragraph starts at `y`, and
 /// the area text keeps clear of. Positions relative to the page or its margins need the box's
 /// `frame`; without one (a table cell) they're relative to the box.
@@ -651,7 +646,7 @@ fn box_float_table_rect(
     y: f32,
     tl: &table::TableLayout,
     f: &TableFloat,
-    place: FloatPlace,
+    place: table::FloatPlace,
     float_tables: &[Rect],
 ) -> (Rect, Rect) {
     let h = tl.rows.iter().map(|r| r.height).sum::<f32>().clamp(0.0, 100_000.0);
@@ -683,8 +678,11 @@ fn box_float_table_rect(
     };
     // Nor is there an area to align in: the table starts where the text is.
     let v_align = if frame.is_none() && matches!(f.v_rel, Anchor::Page | Anchor::Margin) { None } else { f.v_align };
-    let x = align_in(h_area, f.x, w, PageFrame::h_align(frame.as_ref(), f.h_align)) - if f.h_align.is_none() { place.shift } else { 0.0 };
-    let r = clear_of_float_tables(Rect::new(x, align_in(v_area, y_off, h, v_align), w, h), f, place.modern, h_area.0 - place.shift, float_tables);
+    let x = place.x(h_area, f.x, w, PageFrame::h_align(frame.as_ref(), f.h_align));
+    let mut r = clear_of_float_tables(Rect::new(x, align_in(v_area, y_off, h, v_align), w, h), f, place.modern, h_area.0 - place.shift, float_tables);
+    if let (None, Some((left, right))) = (f.h_align, place.cell_edges) {
+        r.x = keep_in_cell(r.x, w, left, right);
+    }
     let [dl, dt, dr, db] = f.dist_from_text();
     (r, r.inset(-dl, -dt, -dr, -db))
 }
