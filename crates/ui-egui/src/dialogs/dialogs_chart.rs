@@ -85,6 +85,9 @@ impl WordForm for ChartTypeForm {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChartDataForm {
+    /// The chart title; empty for none.
+    #[serde(default)]
+    pub title: String,
     pub categories: Vec<String>,
     pub names: Vec<String>,
     /// `cells[row][series]`.
@@ -101,7 +104,9 @@ impl ChartDataForm {
         let cells = (0..c.points())
             .map(|i| c.series.iter().map(|s| s.values.get(i).copied().flatten().map(|v| format!("{v}")).unwrap_or_default()).collect())
             .collect();
-        ChartDataForm { categories: c.categories.clone(), names: c.series.iter().map(|s| s.name.clone()).collect(), cells }
+        ChartDataForm {
+            title: c.title.clone().unwrap_or_default(),
+            categories: c.categories.clone(), names: c.series.iter().map(|s| s.name.clone()).collect(), cells }
     }
 
     /// The `chart.editData` params, or the first cell that isn't a number.
@@ -350,7 +355,8 @@ impl WordForm for ChartDataForm {
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
-        self.params().map(|params| vec![("chart.editData".to_string(), params)]).unwrap_or_default()
+        let title = if self.title.is_empty() { Value::Null } else { json!(self.title) };
+        self.params().map(|params| vec![("chart.editData".to_string(), params), ("chart.title".to_string(), json!({"text": title}))]).unwrap_or_default()
     }
 }
 
@@ -359,6 +365,7 @@ const DATA_ROWS_SHOWN: u16 = 11;
 
 /// The grid of categories and series, with Add Row and Add Series under it.
 fn data_body(ui: &mut Ui, f: &mut ChartDataForm) {
+    TextField::new(tl!("Chart Title").to_string(), Bind::bound(&mut f.title)).placeholder(tl!("Chart Title").to_string()).show(ui);
     Text::new(tl!("Type the categories down the side and a column of values per series.").to_string()).show(ui);
     let series = f.names.len();
     let rows = f.categories.len();
