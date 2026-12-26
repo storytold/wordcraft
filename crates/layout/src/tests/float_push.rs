@@ -5,20 +5,27 @@
 use super::{lay, rect_shape, shapes};
 use crate::{Arc, Placed, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, Wrap};
-use wordcraft_doc::props::{HeightRule, TableFloat};
-use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
+use wordcraft_doc::props::{HeightRule, NumRef, TableFloat};
+use wordcraft_doc::{Block, Document, ListKind, Paragraph, Table, para_block};
 
 const TABLE_BOTTOM: f32 = 172.0;
 
 /// `p` after a floating table `width` wide from the top of the page's text to [`TABLE_BOTTOM`]:
 /// the top of `p`'s first line, and of the shapes it anchors.
 fn tops(width: f32, p: Paragraph) -> (f32, Vec<f32>) {
+    tops_in(None, width, p)
+}
+
+fn tops_in(compat_mode: Option<u32>, width: f32, mut p: Paragraph) -> (f32, Vec<f32>) {
     crate::test_fonts();
     let mut t = Table::new(1, 1, width);
     t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 72.0, ..Default::default() });
     t.rows[0].props.height = Some(TABLE_BOTTOM - 72.0);
     t.rows[0].props.height_rule = HeightRule::Exact;
     let mut d = Document::new();
+    d.settings.compat_mode = compat_mode;
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    p.props.numbering = p.props.numbering.map(|n| NumRef { num, ..n });
     d.body = vec![Arc::new(Block::Table(t)), para_block(p)];
     let l = lay(&d);
     let items = &l.pages[0].items;
@@ -115,4 +122,28 @@ fn an_own_object_in_the_space_before_takes_the_ones_above_the_line_along() {
     assert!((line - 106.0).abs() < 0.1 && (shapes[0] - 62.0).abs() < 0.1 && (shapes[1] - 77.0).abs() < 0.1, "{line}, {shapes:?}");
     let (line, shapes) = laid(&[(Wrap::TopAndBottom, -1.0, 10.0)]);
     assert!((line - 105.0).abs() < 0.1 && (shapes[0] - 71.0).abs() < 0.1, "{line}, {shapes:?}");
+}
+
+/// `empty-float-float-indent-*-inline-14` and their compatibility mode 15 pairs.
+#[test]
+fn indents_move_an_empty_paragraph_below_a_float_only_from_word_2013_layout() {
+    let top_of = |mode, (left, right), listed: bool| {
+        let mut p = para("", 0.0);
+        p.props.numbering = listed.then_some(NumRef { num: 0, level: 0 });
+        p.props.indent_left = Some(left);
+        p.props.indent_right = Some(right);
+        tops_in(Some(mode), 300.0, p).0
+    };
+    let top = |mode, indents| top_of(mode, indents, false);
+    let plain = top(14, (0.0, 0.0));
+    assert!(plain < TABLE_BOTTOM, "{plain}");
+    // The gap ends in the right indent, or the left one passes the column's end.
+    for indents in [(0.0, 180.0), (850.0, 425.0)] {
+        let (current, legacy) = (top(15, indents), top(14, indents));
+        assert!(current >= TABLE_BOTTOM, "{indents:?}: {current}");
+        assert!((legacy - plain).abs() < 0.1, "{indents:?}: {legacy}, with no indent {plain}");
+        // A list number is drawn at the indent, so it needs the room there.
+        let listed = top_of(14, indents, true);
+        assert!(listed >= TABLE_BOTTOM, "{indents:?}: an empty list item at {listed}");
+    }
 }
