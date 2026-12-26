@@ -33,9 +33,27 @@ fn auto_tag_base(src: &Source) -> String {
     format!("{name}{year}")
 }
 
+/// Search without changing the order or tags used by citations. A blank query shows
+/// the whole list. The words can match different fields of the same source.
+pub fn matching_sources<'a>(doc: &'a Document, query: &str) -> impl Iterator<Item = &'a Source> {
+    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    doc.sources.iter().filter(move |s| {
+        if words.is_empty() {
+            return true;
+        }
+        let text = format!("{} {} {} {} {} {}", s.tag, s.title, s.author, s.corporate, s.year, s.doi).to_lowercase();
+        words.iter().all(|word| text.contains(word))
+    })
+}
+
 /// Manage Sources: applies `add`, `remove` and `import` (in that order) and returns the
 /// document's sources. `import` reads a Word bibliography file (`b:Sources`, #2640).
 pub(super) fn sources(s: &mut Session, v: &Value) -> CmdResult {
+    let query = match v.get("query") {
+        None => "",
+        Some(Value::String(q)) => q,
+        Some(_) => return Err(CmdError::Params("query must be text".into())),
+    };
     if let Some(a) = v.get("add") {
         add_source(s, a)?;
     }
@@ -45,7 +63,7 @@ pub(super) fn sources(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(path) = p::str(v, "import") {
         import_sources(s, path)?;
     }
-    Ok(serde_json::to_value(&s.doc.sources).unwrap_or(Value::Null))
+    Ok(json!(matching_sources(&s.doc, query).collect::<Vec<_>>()))
 }
 
 /// Adds a source, or edits the one with its tag, and returns that tag (#7443).
