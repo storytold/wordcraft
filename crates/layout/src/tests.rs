@@ -30,6 +30,7 @@ mod nested_cant_split;
 mod nested_table;
 mod numeral;
 mod pages;
+mod para_borders;
 mod picture_glue;
 mod picture_glue_touching;
 mod styleref;
@@ -6410,8 +6411,9 @@ fn side_borders_lie_beyond_their_distance_from_the_text() {
         let rules: Vec<(f32, f32)> = items.iter().filter_map(|i| if let Placed::Rule { x0, x1, .. } = i { Some((*x0, *x1)) } else { None }).collect();
         assert_eq!(rules.len(), 3, "{rules:?}");
         let (above, left, right) = (rules[0], rules[1], rules[2]);
-        assert!((left.0 + 1.5 - (text - space)).abs() < 0.01, "{left:?} {text}");
-        assert!((right.0 - 1.5 - (end + space)).abs() < 0.01, "{right:?} {end}");
+        // Word leaves 1.5 pt more beside the text than the border's distance.
+        assert!((left.0 + 1.5 - (text - space - 1.5)).abs() < 0.01, "{left:?} {text}");
+        assert!((right.0 - 1.5 - (end + space + 1.5)).abs() < 0.01, "{right:?} {end}");
         // The top line and the shading reach the outer edges, so nothing shows through the joins.
         assert!((above.0 - (left.0 - 1.5)).abs() < 0.01 && (above.1 - (right.0 + 1.5)).abs() < 0.01, "{rules:?}");
         assert!((shade.x - above.0).abs() < 0.01 && (shade.right() - above.1).abs() < 0.01, "{rules:?} {shade:?}");
@@ -6853,13 +6855,14 @@ fn paragraph_border_lines_meet_in_square_corners() {
     let [left] = lines.iter().filter(|l| l.0 == l.2).collect::<Vec<_>>()[..] else { panic!("{lines:?}") };
     let horiz: Vec<_> = lines.iter().filter(|l| l.1 == l.3).collect();
     assert_eq!(horiz.len(), 2, "{lines:?}");
-    // Word: the 3 pt lines run on over half the 1 pt left line, and end half their own width past
-    // the right edge, where there is no line (docxide-pdf's samtale and english_town_council_report).
+    // Word: the 3 pt lines run on over half the 1 pt left line, and end 1.5 pt past the right edge,
+    // where there is no line, whatever their width (docxide-pdf's samtale and
+    // english_town_council_report at 3 pt, paragraph-border-indents at 0.75 pt).
     let right = d.last_section.page_w - d.last_section.margin_right;
     for h in &horiz {
         assert!((h.0 - (left.0 - 0.5)).abs() < 0.01 && (h.2 - (right + 1.5)).abs() < 0.01, "{lines:?} {right}");
     }
-    // The left line runs on to the top and bottom lines' outer edges; with no top line it ends square.
+    // The left line runs on to the top and bottom lines' outer edges; with no top line it ends with the text.
     assert!((left.1 - (horiz[0].1.min(horiz[1].1) - 1.5)).abs() < 0.01 && (left.3 - (horiz[0].1.max(horiz[1].1) + 1.5)).abs() < 0.01, "{lines:?}");
     d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.borders = Some(Borders { left: thin, bottom: thick, ..Borders::default() });
     let lines = border_lines(&d);
@@ -6867,7 +6870,7 @@ fn paragraph_border_lines_meet_in_square_corners() {
     let [bottom] = lines.iter().filter(|l| l.1 == l.3).collect::<Vec<_>>()[..] else { panic!("{lines:?}") };
     assert!((left.3 - (bottom.1 + 1.5)).abs() < 0.01, "{lines:?}");
     let first = lay(&d).pages[0].items.iter().find_map(|i| if let Placed::Lines { y, .. } = i { Some(*y) } else { None }).unwrap();
-    assert!((left.1 - (first - 0.5)).abs() < 0.01, "{lines:?} {first}");
+    assert!((left.1 - first).abs() < 0.01, "{lines:?} {first}");
 }
 
 #[test]
