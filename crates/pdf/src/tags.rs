@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
-use wordcraft_doc::{MAX_TEXT_BOX_DEPTH, PartKind, para::InlineObject};
+use wordcraft_doc::{PartKind, para::InlineObject};
 
 /// A chart's or diagram's alt text: its own, else what it is ("chart", "diagram").
 pub(crate) fn graphic_alt(alt: &str, kind: GraphicKind) -> &str {
@@ -41,6 +41,8 @@ pub(crate) struct TagEntry {
     pub(crate) children: Vec<Node>,
     /// Paragraph this entry belongs to, for grouping text boxes and nesting table cells.
     pub(crate) source: Option<(StoryRef, DocPath)>,
+    /// Placed text-box frames enclosing this entry, from outermost to innermost.
+    pub(crate) frames: Vec<u32>,
     /// Where it is first read: the page (in the order pages are drawn) and the place there of
     /// the item it came from (`Page::reading`). The tree is in this order, not the drawing order.
     pub(crate) at: (usize, usize),
@@ -103,36 +105,10 @@ fn box_anchors(doc: &Document, tags: &[TagEntry]) -> Anchors {
     found
 }
 
-fn is_box(doc: &Document, id: u32) -> bool {
-    doc.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
-}
-
-/// The paragraph in a table cell that box `id`'s section goes with, when that table is in a
-/// story whose tables stand at the root (the body, a note). Otherwise the section stays at the
-/// root: also for linked boxes and boxes anchored in a table inside a text box.
-fn anchor_cell<'a>(doc: &Document, anchors: &'a Anchors, linked: &HashSet<u32>, mut id: u32) -> Option<&'a (StoryRef, DocPath)> {
-    for _ in 0..=MAX_TEXT_BOX_DEPTH {
-        if linked.contains(&id) {
-            return None;
-        }
-        let anchor = anchors.get(&id)?.as_ref()?;
-        // A cell's path: block, row, cell, block.
-        let in_cell = anchor.1.0.len() >= 4;
-        match anchor.0 {
-            // A box anchored straight in another box's text goes where that one does.
-            StoryRef::Part(outer) if is_box(doc, outer) && !in_cell => id = outer,
-            StoryRef::Part(outer) if is_box(doc, outer) => return None,
-            _ => return in_cell.then_some(anchor),
-        }
-    }
-    None
-}
-
 /// Build the structure tree in reading order. A text box has its own section at its anchor.
 /// Within it, paragraphs, figures and tables keep the same structure as in the body.
 pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     let anchors = box_anchors(doc, &tags);
-    let linked: HashSet<u32> = doc.text_box_chains().into_iter().flatten().collect();
     let mut roots = Vec::new();
     for e in tags {
         let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
@@ -140,33 +116,7 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
         if group.is_none() && e.source.as_ref().is_none_or(|(_, path)| path.0.len() < 4) {
             continue;
         }
-        let page = e.at.0;
-        let part = match e.source {
-            Some((StoryRef::Part(id), _)) if is_box(doc, id) => Some(id),
-            _ => None,
-        };
-        let add = |nodes: &mut Vec<StructNode>| match e.source {
-            Some((story, path)) => insert_into_nodes(nodes, story, &path, page, |cell| cell.extend(group.map(StructNode::Leaf))),
-            None => nodes.extend(group.map(StructNode::Leaf)),
-        };
-        let Some(id) = part else {
-            add(&mut roots);
-            continue;
-        };
-        let add_in_section = |nodes: &mut Vec<StructNode>| {
-            // Only join consecutive entries on the same output page. A repeated page gets
-            // its own section even when the box is the only content on it.
-            if !matches!(nodes.last(), Some(StructNode::TextBox { part, page: p, .. }) if *part == id && *p == page) {
-                nodes.push(StructNode::TextBox { part: id, page, children: Vec::new() });
-            }
-            if let Some(StructNode::TextBox { children, .. }) = nodes.last_mut() {
-                add(children);
-            }
-        };
-        match anchor_cell(doc, &anchors, &linked, id) {
-            Some((story, path)) => insert_into_nodes(&mut roots, *story, path, page, add_in_section),
-            None => add_in_section(&mut roots),
-        }
+        insert_into_frames(&mut roots, &anchors, &e.frames, e.source, group, e.at.0);
     }
     // Where each later part of a table split across pages starts, in reading order: a part's row
     // spans stop where the next part starts.
@@ -217,6 +167,40 @@ fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Par
                 part_starts(doc, &c.children, copy, parts);
             }
         }
+    }
+}
+
+/// Put an entry in the sections of the frames around it, each in the table cell its frame is
+/// anchored in, if any.
+fn insert_into_frames(
+    nodes: &mut Vec<StructNode>,
+    anchors: &Anchors,
+    frames: &[u32],
+    source: Option<(StoryRef, DocPath)>,
+    group: Option<TagGroup>,
+    page: usize,
+) {
+    let Some((&id, inner)) = frames.split_first() else {
+        match source {
+            Some((story, path)) => insert_into_nodes(nodes, story, &path, page, |cell| cell.extend(group.map(StructNode::Leaf))),
+            None => nodes.extend(group.map(StructNode::Leaf)),
+        }
+        return;
+    };
+    let add = |nodes: &mut Vec<StructNode>| {
+        // Only join consecutive entries on the same output page. A repeated page gets
+        // its own section even when the box is the only content on it.
+        if !matches!(nodes.last(), Some(StructNode::TextBox { part, page: p, .. }) if *part == id && *p == page) {
+            nodes.push(StructNode::TextBox { part: id, page, children: Vec::new() });
+        }
+        if let Some(StructNode::TextBox { children, .. }) = nodes.last_mut() {
+            insert_into_frames(children, anchors, inner, source, group, page);
+        }
+    };
+    match anchors.get(&id).and_then(Option::as_ref) {
+        // A cell's path: block, row, cell, block.
+        Some((story, path)) if path.0.len() >= 4 => insert_into_nodes(nodes, *story, path, page, add),
+        _ => add(nodes),
     }
 }
 

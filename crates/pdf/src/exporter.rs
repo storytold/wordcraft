@@ -65,7 +65,9 @@ pub(crate) struct Exporter<'a> {
     /// Parsed metafiles by media key (`None`: not readable).
     pub(crate) vectors: HashMap<String, Option<Arc<Vector>>>,
     pub(crate) tags: Vec<TagEntry>,
-    pub(crate) tag_index: HashMap<(StoryRef, DocPath), usize>,
+    pub(crate) tag_index: HashMap<(StoryRef, DocPath, Vec<u32>), usize>,
+    /// The text-box frames around the item being drawn (`Placed::frames`).
+    pub(crate) frames: Vec<u32>,
     /// Object offsets of paragraphs whose floating figures are tagged, shared across pages for
     /// this export only. Repeated `object_at` calls would recount each paragraph prefix.
     pub(crate) objects: ObjectLookup<'a>,
@@ -201,7 +203,7 @@ impl Exporter<'_> {
                 self.figure_links.clear();
                 // A figure in a text box belongs to its section even outside a table.
                 let source = source.filter(|(st, p)| matches!(st, StoryRef::Part(_)) || p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
-                self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
+                self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, frames: self.frames.clone(), at: self.at });
             }
         }
     }
@@ -280,7 +282,7 @@ impl Exporter<'_> {
             LinkTag::Group { at, .. } | LinkTag::Standalone(at) => at,
         };
         let g = TagGroup::with_children(Tag::Link, vec![Node::Leaf(annot_id)]);
-        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, at });
+        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, frames: Vec::new(), at });
     }
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
@@ -371,6 +373,8 @@ impl Exporter<'_> {
         }
         for (i, it) in page.items.iter().enumerate() {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
+            self.frames.clear();
+            self.frames.extend_from_slice(it.frames());
             let draws = shown.draws(it, &dopts);
             self.picture_links(&draws, page_bounds);
             match it {
@@ -440,7 +444,7 @@ impl Exporter<'_> {
 
     /// The structure entry for a paragraph on this page. A heading starts at its first visible line.
     fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
-        let key = (story, path.clone());
+        let key = (story, path.clone(), self.frames.clone());
         let existing = self.tag_index.get(&key).copied();
         let heading: Option<TagKind> = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
             Some(Some(l)) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
@@ -462,7 +466,13 @@ impl Exporter<'_> {
             }
             return i;
         }
-        self.tags.push(TagEntry { kind: heading.unwrap_or_else(|| Tag::P.into()), children: Vec::new(), source: Some(key.clone()), at: self.at });
+        self.tags.push(TagEntry {
+            kind: heading.unwrap_or_else(|| Tag::P.into()),
+            children: Vec::new(),
+            source: Some((story, path.clone())),
+            frames: self.frames.clone(),
+            at: self.at,
+        });
         let i = self.tags.len() - 1;
         self.tag_index.insert(key, i);
         i
