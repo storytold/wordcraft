@@ -144,6 +144,28 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     }
     // The paragraph as typed, so an automatic change can be undone on its own.
     let f = s.sel.focus.clone();
+    if text == " "
+        && was_collapsed
+        && let Some(level) = hash_heading(s, &f)
+    {
+        // Keep the entire typed state: applying a missing built-in style adds it to the
+        // style sheet, and deleting the marks can create revisions.
+        let (doc, sel) = (s.doc.clone(), s.sel.clone());
+        s.sel.anchor.off = 0;
+        delete_selection(s)?;
+        crate::cmd::para::set_heading(s, f.story, &f.path, Some(level))?;
+        if let Some(before) = doc.para_at(&f)
+            && s.doc.para_at(&f).is_some_and(|p| p.len() != before.len() - 1)
+        {
+            // The after-command recorder handles paragraphs whose original text
+            // (before typing the space) is unchanged, including tracked deletions.
+            crate::cmd::fmt_revisions::record_para_props(s, f.story, &f.path, &before.props)?;
+        }
+        s.push_undo("AutoFormat", doc, sel);
+        outcome.transformed = true;
+        s.set_ime_edit_outcome(outcome);
+        return sel_result(s);
+    }
     let typed = s.doc.para_at(&f).cloned().map(|p| (p, s.sel.clone()));
     // A list label ("a. ") becomes a list before AutoCorrect could capitalise it.
     let listed = text == " " && s.prefs.autocorrect.enabled && list_autoformat(s)?;
@@ -213,6 +235,37 @@ fn autocorrect_finished_word(s: &mut Session, text: &str) -> Result<(), CmdError
         }
     }
     autocorrect(s)
+}
+
+/// A single space after one to six leading hashes requests a heading (#7158). Check
+/// cross-paragraph ranges only once the literal prefix matches.
+fn hash_heading(s: &Session, at: &Pos) -> Option<u8> {
+    let options = &s.prefs.autocorrect;
+    if !options.enabled || !options.hash_headings || at.story != StoryRef::Body || at.path.0.len() != 1 || !(2..=7).contains(&at.off) {
+        return None;
+    }
+    let p = s.doc.para_at(at)?;
+    let marks = p.text.get(..at.off)?.strip_suffix(' ')?;
+    if !marks.bytes().all(|c| c == b'#') || p.run_ranges().any(|(r, c)| r.start < at.off && c.del.is_some()) {
+        return None;
+    }
+    let resolved = s.doc.styles.resolve_para(&p.props);
+    if resolved.outline_level.is_some()
+        || resolved.numbering.is_some_and(|n| n.num != 0)
+        || p.props.style.as_deref() == Some("ListParagraph")
+        || s.doc.control_at(at).is_some()
+        || (at.path.last() > 0 && s.doc.field_ranges(at.story).iter().any(|r| r.start < *at && *at <= r.end))
+    {
+        return None;
+    }
+    let level = marks.len() as u8;
+    let id = format!("Heading{level}");
+    if s.doc.styles.get(&id).is_some_and(|style| style.kind != wordcraft_doc::styles::StyleKind::Paragraph)
+        || !matches!(crate::cmd::protect::check_before(s, "para.style", &serde_json::json!({"style": id})), Ok(false))
+    {
+        return None;
+    }
+    Some(level)
 }
 
 /// "* " / "- " / "> " → bullets, "1. " / "a) " → numbering, typed at the start of a paragraph

@@ -379,6 +379,7 @@ impl AutoCorrectForm {
             "fractions": o.fractions,
             "ordinals": o.ordinals,
             "boldItalic": o.bold_italic,
+            "hashHeadings": o.hash_headings,
             "dashes": o.dashes,
             "links": o.links,
             "bullets": o.bullets,
@@ -583,6 +584,7 @@ impl AutoCorrectForm {
             Checkbox::new(Bind::bound(&mut o.fractions)).label(Label::from(tl!("Fractions (1/2) as fraction characters (½)").to_string())).show(ui);
             Checkbox::new(Bind::bound(&mut o.ordinals)).label(Label::from(tl!("Ordinals (1st) as superscript").to_string())).show(ui);
             Checkbox::new(Bind::bound(&mut o.bold_italic)).label(Label::from(tl!("*Bold* and _italic_ as real formatting").to_string())).show(ui);
+            Checkbox::new(Bind::bound(&mut o.hash_headings)).label(Label::from(tl!("Headings from # marks").to_string())).show(ui);
             Checkbox::new(Bind::bound(&mut o.dashes)).label(Label::from(tl!("Hyphens (--) as dashes (—)").to_string())).show(ui);
             Checkbox::new(Bind::bound(&mut o.links)).label(Label::from(tl!("Internet addresses as links").to_string())).show(ui);
             Checkbox::new(Bind::bound(&mut o.double_space_period)).label(Label::from(tl!("Add a period with double-space").to_string())).show(ui);
@@ -697,6 +699,40 @@ mod tests {
         let mut d = app("");
         d.apply_prefs(serde_json::from_value(v).unwrap());
         assert_eq!(d.session.prefs.autocorrect.entries, vec![("ok".to_string(), "fine".to_string())]);
+    }
+
+    #[test]
+    fn hash_headings_can_be_enabled_by_keyboard_in_autoformat() {
+        use egui::accesskit::{Role, Toggled};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        const LABEL: &str = "Headings from # marks";
+        let mut a = app("");
+        a.run("ui.dialog", json!({"name":"autoCorrect","tab":1})).unwrap();
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..4 {
+            h.step();
+        }
+        let checkbox = h.get_by_role_and_label(Role::CheckBox, LABEL);
+        assert_eq!(checkbox.accesskit_node().toggled(), Some(Toggled::False));
+        checkbox.focus();
+        h.step();
+        h.key_press(egui::Key::Space);
+        for _ in 0..3 {
+            h.step();
+        }
+        assert_eq!(h.get_by_role_and_label(Role::CheckBox, LABEL).accesskit_node().toggled(), Some(Toggled::True));
+        h.get_by_label("OK").click();
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(h.state().session.prefs.autocorrect.hash_headings);
     }
 
     /// #2848 through the real dialog: tick "Add a period with double-space" on the AutoFormat As
