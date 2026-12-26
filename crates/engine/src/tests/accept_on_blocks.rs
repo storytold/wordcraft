@@ -173,6 +173,69 @@ fn a_move_with_an_end_in_a_block_is_resolved_at_both_ends() {
     }
 }
 
+/// Move the sentence across the slash, then select just the last word of the second copy.
+/// The dash after it and another in the next paragraph have changes outside the block.
+fn block_on_move(forward: bool) -> Session {
+    let (text, to) = if forward { ("Café now. /- more text\n-", "Café now. /".len()) } else { (" /Café now.- more text\n-", 0) };
+    let mut s = Session::new(Document::from_text(text));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "Café now."}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, to)}));
+    run(&mut s, "edit.paste", json!({}));
+    track(&mut s);
+    let anchor = Pos::body(0, "Café now. /Café now.".len());
+    let focus = Pos::body(0, "Café now. /Café ".len());
+    let block = run(&mut s, "select.column", json!({"anchor": anchor, "focus": focus}));
+    assert_eq!(block["rows"], json!(["now."]));
+    s
+}
+
+#[test]
+fn resolving_a_move_keeps_the_caret_at_the_block_start() {
+    for (command, forward) in [("review.accept", true), ("review.reject", false)] {
+        let mut s = block_on_move(forward);
+        let (doc, sel) = (s.doc.clone(), s.sel.clone());
+        let pieces = s.column_segments().unwrap().to_vec();
+        run(&mut s, command, json!({}));
+        assert_eq!(written(&s), " /Café now.~-~{+} more text|~-~{+}");
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, " /Café ".len())), "{command}");
+        let (after, caret) = (s.doc.clone(), s.sel.clone());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, doc);
+        assert_eq!(s.sel, sel);
+        assert_eq!(s.column_segments().unwrap(), pieces);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc, after);
+        assert_eq!(s.sel, caret);
+        assert!(s.column_segments().is_none());
+    }
+}
+
+#[test]
+fn move_to_next_does_not_skip_the_change_just_after_the_block() {
+    for (command, forward) in [("review.rejectAndNext", false), ("review.acceptAndNext", true)] {
+        let mut s = block_on_move(forward);
+        run(&mut s, command, json!({}));
+        assert_eq!(s.sel.anchor, Pos::body(0, " /Café now.".len()), "{command}");
+        assert_eq!(s.selected_text(), "-");
+    }
+}
+
+#[test]
+fn a_move_in_a_later_piece_can_join_the_first_piece_to_the_paragraph_before_it() {
+    let mut s = Session::new(Document::from_text("éCut\nabc\nlast"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, "é".len()), "focus": Pos::body(1, 0)}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(2, 0)}));
+    run(&mut s, "edit.paste", json!({}));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(1, 1), "focus": Pos::body(2, 3)}));
+    run(&mut s, "review.accept", json!({}));
+    assert_eq!(written(&s), "éabc|Cut|last");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "éa".len())));
+}
+
 fn refused(s: &mut Session, command: &str, tag: &str) {
     // Review must refuse the same edit as Delete, without resolving the rest of the selection.
     let field = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == tag).unwrap();

@@ -371,7 +371,13 @@ fn resolved_offset(s: &Session, end: &Pos, resolution: Resolution<'_>) -> usize 
 
 /// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
 /// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
-fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
+pub(in crate::cmd) fn remap_after_middle_paragraph(
+    s: &mut Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    prefix_len: usize,
+    offsets: &mut [usize; 2],
+) {
     let depth = path.parent().len();
     for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(offsets) {
         if end.story != story || !end.path.0.starts_with(path.parent()) {
@@ -1217,11 +1223,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             resolve_cell(s, story, &path, accept)?;
         }
     }
-    crate::cmd::moves::resolve(s, &moves, accept)?;
-    resolve_styles_sel(s, whole_body, accept)?;
+    // Only the linked ends can remove text or paragraph marks before the first piece.
     if let Some((start, ..)) = ranges.into_iter().next() {
         s.sel = Selection::caret(start);
     }
+    crate::cmd::moves::resolve(s, &moves, accept)?;
+    resolve_styles_sel(s, whole_body, accept)?;
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
