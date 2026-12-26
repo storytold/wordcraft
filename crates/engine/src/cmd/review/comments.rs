@@ -99,14 +99,10 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
             ..Default::default()
         },
     );
-    // The start anchor takes the formatting at it, so text typed after it (the caret moves past
-    // it) keeps that formatting. Read before the end anchor goes in, which an empty range shares.
-    // Not a tracked change or a link (nor the link's Hyperlink style): rejecting a change or
-    // removing a link must not remove it.
-    let start_props =
-        CharProps { ins: None, del: None, fmt_change: None, ..s.doc.para_at(&a).map(|para| para.props_at(a.off).unlinked()).unwrap_or_default() };
-    s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &Default::default())?;
-    s.doc.insert_object(&a, InlineObject::CommentStart { id }, &start_props)?;
+    // Text typed next to the anchors gets the formatting it would without them (`caret_props`).
+    let props = Default::default();
+    s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &props)?;
+    s.doc.insert_object(&a, InlineObject::CommentStart { id }, &props)?;
     // Keep the selection on the same text: past the start anchor, before the end anchor.
     let shift = |p: &mut Pos| {
         let n = wordcraft_doc::para::OBJ.len_utf8();

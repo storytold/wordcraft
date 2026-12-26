@@ -2662,34 +2662,31 @@ fn new_comment_at_a_caret_keeps_formatting_backspace_carried() {
     assert_eq!(s.waiting().and_then(|p| p.bold), Some(true), "New Comment kept the carried bold");
 }
 
-/// Text typed at a caret New Comment moved past the start anchor takes the formatting there,
-/// not the anchor's: a caret at the start of a bold word still types bold.
+/// Text typed after New Comment gets exactly the formatting, link and style it would get at that
+/// caret without the comment, at every caret: inside, at the ends of and next to a link or bold
+/// text, whether the comment's anchors land beside the caret or not.
 #[test]
-fn new_comment_at_a_caret_keeps_the_formatting_there() {
-    let mut s = Session::new(Document::from_text("ab cd"));
+fn new_comment_at_a_caret_types_as_without_the_comment() {
     let at = |off: usize| json!({"block": 0, "off": off});
-    s.run("select.range", &json!({"anchor": at(0), "focus": at(5)})).unwrap();
-    s.run("format.bold", &json!({"value": true})).unwrap();
-    s.run("caret.set", &json!({"pos": at(3)})).unwrap();
-    s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
-    s.run("text.insert", &json!({"text": "x"})).unwrap();
-    let para = s.doc.para_at(&s.sel.focus).unwrap();
-    let x = para.text.find('x').unwrap();
-    assert_eq!(para.props_of_char(x).bold, Some(true), "x typed after New Comment is bold");
-}
-
-/// At the start of a link, the start anchor drops the link's Hyperlink style with its target, so
-/// text typed after New Comment is outside the link, as it would be without the comment.
-#[test]
-fn new_comment_at_the_start_of_a_link_types_unlinked_text() {
-    let mut s = Session::new(Document::from_text("beta gamma"));
-    let at = |off: usize| json!({"block": 0, "off": off});
-    s.run("select.range", &json!({"anchor": at(0), "focus": at(4)})).unwrap();
-    s.run("insert.link", &json!({"url": "https://example.com"})).unwrap();
-    s.run("caret.set", &json!({"pos": at(0)})).unwrap();
-    s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
-    s.run("text.insert", &json!({"text": "x"})).unwrap();
-    let para = s.doc.para_at(&s.sel.focus).unwrap();
-    let x = para.props_of_char(para.text.find('x').unwrap());
-    assert!(x.link.is_none() && x.style.as_deref() != Some("Hyperlink"), "x is not link-styled: {x:?}");
+    let link = json!({"cmd": "insert.link", "params": {"url": "https://example.com"}});
+    let bold = json!({"cmd": "format.bold", "params": {"value": true}});
+    let text = "alpha beta gamma";
+    for (from, to, format) in [(0, 16, &link), (6, 10, &link), (0, 5, &link), (0, 16, &bold), (6, 10, &bold)] {
+        for caret in 0..=text.len() {
+            let typed = |comment: bool| {
+                let mut s = Session::new(Document::from_text(text));
+                s.run("select.range", &json!({"anchor": at(from), "focus": at(to)})).unwrap();
+                s.run(format["cmd"].as_str().unwrap(), &format["params"]).unwrap();
+                s.run("caret.set", &json!({"pos": at(caret)})).unwrap();
+                if comment {
+                    s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
+                }
+                s.run("text.insert", &json!({"text": "x"})).unwrap();
+                let para = s.doc.para_at(&s.sel.focus).unwrap();
+                let x = para.text.find('x').unwrap();
+                (para.text.get(..x).unwrap().replace(wordcraft_doc::para::OBJ, ""), para.props_of_char(x).clone())
+            };
+            assert_eq!(typed(true), typed(false), "{format} over {from}..{to}, caret at {caret}");
+        }
+    }
 }
