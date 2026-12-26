@@ -1102,7 +1102,8 @@ fn triple_borders_export_three_lines() {
     let width = triple[0].2;
     assert!(width > 0.0 && triple.iter().all(|t| (t.2 - width).abs() < 1e-3), "equally thin lines: {triple:?}");
     let ys: Vec<f64> = triple.iter().map(|t| t.0.y).collect();
-    assert!((ys[1] - centre).abs() < 1e-2, "the middle line sits on the border's centre: {ys:?} vs {centre}");
+    // The single line is printed on Word's quarter-point grid.
+    assert!((ys[1] - centre).abs() < 0.25, "the middle line sits on the border's centre: {ys:?} vs {centre}");
     for gap in [ys[1] - ys[0], ys[2] - ys[1]] {
         assert!((gap - 3.0 * width).abs() < 1e-2, "the lines are 3 stroke widths apart across the border: {ys:?}, width {width}");
     }

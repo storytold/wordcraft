@@ -1,9 +1,11 @@
 //! Text drawn on the grid Word prints on (`DisplayOptions::print_grid`).
 
-use wordcraft_doc::props::{Align, Border, LineSpacing};
-use wordcraft_doc::{CharProps, Document, Paragraph, para_block};
+use std::sync::Arc;
 
-use crate::display::{DisplayOptions, Draw, page_display};
+use wordcraft_doc::props::{Align, Border, Borders, LineSpacing};
+use wordcraft_doc::{Block, CharProps, Document, Paragraph, Table, para_block};
+
+use crate::display::{DisplayOptions, Draw, ItemDisplay, page_display};
 use crate::{LayoutCache, LayoutOptions, layout};
 
 /// The glyphs of each run on the first page, off and on the grid.
@@ -174,4 +176,82 @@ fn a_check_boxs_x_stays_in_its_frame() {
         draws.iter().filter_map(|d| if let Draw::Line { x0, y0, x1, y1, .. } = d { Some((*x0, *y0, *x1, *y1)) } else { None }).collect();
     let (l, t, r, b) = (frame.x, frame.y, frame.right(), frame.bottom());
     assert_eq!(strokes, [(l, t, r, b), (r, t, l, b)]);
+}
+
+/// Each border drawn on the first page as (its edge, and where the line drawn for it starts and
+/// ends from there): the vertical ones, then the horizontal ones.
+fn printed_borders(d: &Document) -> [Vec<(f32, f32, f32)>; 2] {
+    crate::test_fonts();
+    let l = layout(d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (page, shown) = (&l.pages[0], ItemDisplay::new(d, &l.pages[0]));
+    let rules =
+        page.items.iter().filter_map(|it| if let crate::Placed::Rule { x0, y0, y1, .. } = it { Some((it, *x0, *y0, y0 == y1)) } else { None });
+    let mut out: [Vec<(f32, f32, f32)>; 2] = Default::default();
+    for (it, x, y, across) in rules {
+        let draws = shown.draws(it, &DisplayOptions { print_grid: true, ..Default::default() });
+        let [Draw::Line { x0, y0, width, .. }] = draws.as_slice() else { panic!("{draws:?}") };
+        let (edge, at) = if across { (y, *y0) } else { (x, *x0) };
+        assert!(on_grid(*width) && on_grid(at - width / 2.0), "{draws:?}");
+        out[usize::from(across)].push((edge, at - width / 2.0 - edge, at + width / 2.0 - edge));
+    }
+    out
+}
+
+/// A `rows` by `cols` table with every border 2.1 pt wide.
+fn ruled(rows: usize, cols: usize) -> Table {
+    let line = Some(Border::single(2.1));
+    let mut table = Table::new(rows, cols, 300.0);
+    table.props.borders = Some(Borders { top: line, bottom: line, left: line, right: line, between: line, inside_v: line });
+    table
+}
+
+/// Word centres a paragraph's border and a table's vertical ones on the edge they mark; a table
+/// row's horizontal border starts at the edge, but the one closing the table ends there: the last
+/// row is taller by it. A last row of exact height isn't, so its border starts at the edge too.
+/// All of them are whole steps wide.
+#[test]
+fn row_borders_start_at_the_edge_and_others_straddle_it() {
+    let near = |v: f32| v.abs() <= 0.26;
+    let straddles = |(_, start, end): &(f32, f32, f32)| *start < -0.5 && *end > 0.5;
+    for exact in [false, true] {
+        let mut boxed = Paragraph::with_text("Boxed", CharProps::default());
+        boxed.props.borders = Some(Borders { bottom: Some(Border::single(2.1)), ..Default::default() });
+        let mut table = ruled(2, 2);
+        if exact {
+            table.rows[1].props.height = Some(30.0);
+            table.rows[1].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+        }
+        let mut d = Document::new();
+        d.body = vec![para_block(boxed), Arc::new(Block::Table(table))];
+        let [down, across] = printed_borders(&d);
+        assert!(!down.is_empty() && down.iter().all(straddles), "{down:?}");
+        let (paragraph, table) = across.split_first().unwrap();
+        assert!(straddles(paragraph), "{across:?}");
+        let end = table.iter().fold(0.0f32, |end, r| end.max(r.0));
+        let (closing, rows): (Vec<&(f32, f32, f32)>, Vec<_>) = table.iter().partition(|r| r.0 > end - 0.01);
+        assert!(!rows.is_empty() && rows.iter().all(|r| near(r.1)), "{rows:?}");
+        assert!(!closing.is_empty() && closing.iter().all(|r| near(if exact { r.1 } else { r.2 })), "exact {exact}: {closing:?}");
+    }
+}
+
+/// Where the borders of two tables meet, each is placed by its own row: the one closing a table
+/// ends at the edge, and that of the next table's first row, or of the row around it, starts there.
+#[test]
+fn borders_that_meet_go_by_their_own_rows() {
+    let near = |v: f32| v.abs() <= 0.26;
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(ruled(1, 1))), Arc::new(Block::Table(ruled(1, 1)))];
+    let [_, across] = printed_borders(&d);
+    let [_, closing, opening, _] = across.as_slice() else { panic!("{across:?}") };
+    assert!((closing.0 - opening.0).abs() < 0.01 && near(closing.2) && near(opening.1), "{across:?}");
+
+    let mut outer = ruled(2, 1);
+    let cell = &mut outer.rows[0].cells[0];
+    (cell.props.hide_mark, cell.props.margins) = (true, Some([0.0; 4]));
+    cell.blocks = vec![Arc::new(Block::Table(ruled(1, 1))), para_block(Paragraph::default())];
+    d.body = vec![Arc::new(Block::Table(outer))];
+    let [_, across] = printed_borders(&d);
+    // The nested table's borders come first.
+    let [_, closing, _, around, ..] = across.as_slice() else { panic!("{across:?}") };
+    assert!((closing.0 - around.0).abs() < 0.01 && near(closing.2) && near(around.1), "{across:?}");
 }

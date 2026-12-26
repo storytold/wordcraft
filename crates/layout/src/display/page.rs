@@ -54,6 +54,8 @@ pub struct ItemDisplay<'a> {
     warps: HashMap<u32, WarpedBox<'a>>,
     /// The page's text boxes (see [`text_frames`]): a turned one's lines are drawn turned.
     turned: Vec<(u32, Rect, Spin)>,
+    /// Tells table row borders from paragraph ones, which Word places differently on its grid.
+    row_edges: super::print_grid::RowEdges,
 }
 
 impl<'a> ItemDisplay<'a> {
@@ -75,7 +77,8 @@ impl<'a> ItemDisplay<'a> {
             }
         }
         let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
+        let row_edges = super::print_grid::RowEdges::new(doc, [&page.header, &page.footer, &page.items]);
+        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned, row_edges }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -101,6 +104,9 @@ impl<'a> ItemDisplay<'a> {
             return out;
         }
         stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+        if opts.print_grid && matches!(it, Placed::Rule { .. }) {
+            out.iter_mut().for_each(|line| self.row_edges.align(it, line));
+        }
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
         if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
             let mut turned = Vec::new();

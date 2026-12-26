@@ -1,18 +1,19 @@
-//! Text on Word's print grid ([`super::DisplayOptions::print_grid`]).
+//! Text and borders on Word's print grid ([`super::DisplayOptions::print_grid`]).
 //!
 //! Word lays a page out in twips but draws it on a grid. In the PDFs measured for this, which name
 //! only "Microsoft Word" as their creator, as Word for Mac's do, its step is a quarter point: a
-//! line's baseline, the start of its text and the advance of every glyph are whole steps. The few
-//! PDFs at hand from Word for Windows have their baselines on steps of 0.12 pt (1/600 inch)
-//! instead; which Word to follow is open (#6992).
+//! line's baseline, the start of its text and the advance of every glyph are whole steps, and so
+//! are a border's place and width. The few PDFs at hand from Word for Windows have their baselines
+//! on steps of 0.12 pt (1/600 inch) instead; which Word to follow is open (#6992).
 //!
-//! The layout stays exact; only what is drawn moves, by about half a point at most. Turned text (a
-//! cell's or text box's text direction), WordArt bent to a shape, and pictures and shapes are drawn
-//! where the layout has them.
+//! The layout stays exact; only what is drawn moves, by about half a point at most (a table row's
+//! horizontal borders by half their width as well). Turned text (a cell's or text box's text
+//! direction), WordArt bent to a shape, pictures and shapes, and borders that aren't one solid line
+//! are drawn where the layout has them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use super::{Draw, ParaLayout, Rect, Stroke};
+use super::{Document, Draw, ParaLayout, Placed, Rect, Stroke};
 use wordcraft_doc::props::{Align, LineSpacing};
 
 /// Grid steps per point.
@@ -187,4 +188,84 @@ fn run(glyphs: &mut [(u32, f32, f32)], advance: impl Fn(u32) -> f32, size: f32, 
     }
     row.settle(start, begin);
     row.settle(end, begin + round(end - start));
+}
+
+/// The top or bottom edge of a table cell.
+struct Edge {
+    y: f32,
+    left: f32,
+    right: f32,
+}
+
+impl Edge {
+    const NEAR: f32 = 0.02;
+
+    /// Whether a horizontal border at `y` from `x0` to `x1` runs along the whole edge.
+    fn under(&self, y: f32, x0: f32, x1: f32) -> bool {
+        (self.y - y).abs() <= Edge::NEAR && x0 <= self.left + Edge::NEAR && x1 >= self.right - Edge::NEAR
+    }
+}
+
+/// The edges of the table cells among a page's items, from the top down, and the borders that
+/// close a table whose last row has room for them.
+pub(super) struct RowEdges {
+    edges: Vec<Edge>,
+    closing: HashSet<*const Placed>,
+}
+
+impl RowEdges {
+    pub(super) fn new(doc: &Document, lists: [&[Placed]; 3]) -> RowEdges {
+        let (mut edges, mut closing) = (Vec::new(), HashSet::new());
+        for items in lists {
+            // A cell comes right after its borders: going backwards, it is the last one met.
+            let mut own: Option<Edge> = None;
+            for it in items.iter().rev() {
+                match it {
+                    Placed::Cell { rect, table, row, story, .. } => {
+                        let edge = |y| Edge { y, left: rect.x, right: rect.right() };
+                        edges.extend([edge(rect.y), edge(rect.bottom())]);
+                        // A table's last row is taller by its closing border, unless its height is exact.
+                        let last = doc.table(*story, table).and_then(|t| t.rows.split_last()).filter(|(_, above)| above.len() == *row);
+                        own = last.filter(|(r, _)| !crate::table_flow::is_exact_height(r)).map(|_| edge(rect.bottom()));
+                    }
+                    Placed::Rule { x0, y0, x1, y1, .. } if y0 == y1 && own.as_ref().is_some_and(|e| e.under(*y0, *x0, *x1)) => {
+                        closing.insert(std::ptr::from_ref(it));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        edges.sort_by(|a, b| a.y.total_cmp(&b.y));
+        RowEdges { edges, closing }
+    }
+
+    /// How far above `y` the horizontal border `it` there, `width` wide from `x0` to `x1`, starts.
+    /// Word centres a paragraph's on `y`. A table row's starts at the row's edge and runs down from
+    /// it, but the one closing the table ends there where the last row has room for it.
+    fn above(&self, it: &Placed, y: f32, (x0, x1): (f32, f32), width: f32) -> f32 {
+        if self.closing.contains(&std::ptr::from_ref(it)) {
+            return width;
+        }
+        let from = self.edges.partition_point(|e| e.y < y - Edge::NEAR);
+        let mut here = self.edges.iter().skip(from).take_while(|e| e.y <= y + Edge::NEAR);
+        if here.any(|e| e.under(y, x0, x1)) { 0.0 } else { width / 2.0 }
+    }
+
+    /// Move `line`, drawn for the border `it`, onto the grid, whole steps wide.
+    pub(super) fn align(&self, it: &Placed, line: &mut Draw) {
+        let Draw::Line { x0, y0, x1, y1, width, stroke: Stroke::Solid, .. } = line else { return };
+        let thick = whole(*width);
+        if (*y0 - *y1).abs() < 0.01 {
+            *y0 = round(*y0 - self.above(it, *y0, (*x0, *x1), *width)) + thick / 2.0;
+            *y1 = *y0;
+            (*x0, *x1) = (round(*x0), round(*x1));
+        } else if (*x0 - *x1).abs() < 0.01 {
+            *x0 = round(*x0 - *width / 2.0) + thick / 2.0;
+            *x1 = *x0;
+            (*y0, *y1) = (round(*y0), round(*y1));
+        } else {
+            return;
+        }
+        *width = thick;
+    }
 }
