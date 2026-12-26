@@ -3900,3 +3900,23 @@ fn coreprop_whitespace_only_part_matches_diagnostics_across_bom_multiplicity() {
         }
     }
 }
+
+#[test]
+fn coreprop_invalid_utf8_malformed_index_matches_across_bom_multiplicity() {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let payload = [b"\r\n<!DOCTYPE cp:coreProperties>".as_slice(), &[0xFF]].concat();
+    let bom0 = coreprop_validate_raw_core(payload.clone());
+    let bom1 = coreprop_validate_raw_core([UTF8_BOM, &payload].concat());
+    let bom2 = coreprop_validate_raw_core([UTF8_BOM, UTF8_BOM, &payload].concat());
+
+    assert_eq!(bom0.verdict, Verdict::Fail, "bom0: {bom0:?}");
+    assert!(has(&bom0, "XML-DOCTYPE"), "bom0 should recover DOCTYPE: {bom0:?}");
+    let malformed = assert_finding(&bom0, "XML-MALFORMED", Some("docProps/core.xml"));
+    assert!(malformed.message.ends_with("index 30"), "bom0 message should end in index 30: {}", malformed.message);
+    assert!(!bom0.checks_run.contains(&"COREPROP-TIMESTAMP"), "bom0: {bom0:?}");
+
+    for (label, rep) in [("utf8 bom=1", &bom1), ("utf8 bom=2", &bom2)] {
+        assert_reports_grade_identically(label, rep, &bom0);
+        assert_eq!(rep.checks_run, bom0.checks_run, "{label} checks_run mismatch");
+    }
+}

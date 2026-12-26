@@ -982,7 +982,11 @@ fn strip_residual_bom(wire: WireEncoding, rest: &[u8]) -> &[u8] {
 pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
     let (encoding, rest) = xml_encoding(bytes)?;
     match encoding {
-        Encoding::Utf8 => std::str::from_utf8(rest).map(str::to_owned).map_err(|e| DecodeError::Malformed(format!("invalid UTF-8: {e}"))),
+        Encoding::Utf8 => {
+            let counted = strip_residual_bom(WireEncoding::Utf8, rest);
+            let text = std::str::from_utf8(counted).map_err(|e| DecodeError::Malformed(format!("invalid UTF-8: {e}")))?;
+            if rest.len() == counted.len() { Ok(text.to_owned()) } else { Ok(format!("\u{feff}{text}")) }
+        }
         Encoding::Utf16Le => decode_utf16_strict(rest, true),
         Encoding::Utf16Be => decode_utf16_strict(rest, false),
         Encoding::Other(enc) => Err(DecodeError::Unsupported(enc)),
@@ -7821,6 +7825,33 @@ mod tests {
                     assert_eq!(decode_strict(&bytes), Err(DecodeError::IncompleteDeclaration), "{label} over ({enc}, bom={bom_count})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn decode_strict_reports_invalid_utf8_index_against_counted_prefix() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        for (payload, expected_index) in [
+            ([b"\r\n<!DOCTYPE cp:coreProperties>".as_slice(), &[0xFF]].concat(), 30usize),
+            ([b"\r\n<!DOCTYPE cp:coreProperties>".as_slice(), &[0xC3]].concat(), 30usize),
+            (vec![0xFF], 0usize),
+        ] {
+            let bom0 = decode_strict(&payload);
+            let bom1 = decode_strict(&[UTF8_BOM, &payload].concat());
+            let bom2 = decode_strict(&[UTF8_BOM, UTF8_BOM, &payload].concat());
+            let Err(DecodeError::Malformed(msg0)) = &bom0 else {
+                panic!("expected Malformed for bom=0: {bom0:?}");
+            };
+            assert!(msg0.ends_with(&format!("index {expected_index}")), "msg0={msg0}");
+            assert_eq!(bom1, bom0, "bom=1 must match bom=0");
+            assert_eq!(bom2, bom0, "bom=2 must match bom=0");
+
+            // Three BOMs retain the 3rd BOM (3 bytes) as counted content before the payload.
+            let bom3 = decode_strict(&[UTF8_BOM, UTF8_BOM, UTF8_BOM, &payload].concat());
+            let Err(DecodeError::Malformed(msg3)) = &bom3 else {
+                panic!("expected Malformed for bom=3: {bom3:?}");
+            };
+            assert!(msg3.ends_with(&format!("index {}", expected_index + 3)), "msg3={msg3}");
         }
     }
 
