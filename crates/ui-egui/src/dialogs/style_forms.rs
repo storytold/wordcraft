@@ -34,6 +34,10 @@ pub(crate) struct ModifyStyleForm {
     id: String,
     name: String,
     font: String,
+    /// The East Asian font (Chinese, Japanese and Korean text) as the Asian text font box shows it; empty for none.
+    font_ea: String,
+    /// Whether the Asian text font box is shown: under the Font dialog's condition, read for the style.
+    asian: bool,
     size: f64,
     bold: bool,
     italic: bool,
@@ -78,10 +82,26 @@ impl ModifyStyleForm {
         let rp = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some(id.into()), ..Default::default() });
         let is_char = st.kind == wordcraft_doc::StyleKind::Character;
         let (vl, vr) = rp.visual_indents();
+        // As the Font dialog shows a run's East Asian font: a theme slot shows its face, or the style's font
+        // when the theme names none.
+        let (font_ea, named_ea) = match rc.font_ea_theme {
+            Some(_) => {
+                let face = wordcraft_layout::para::east_asian_font(&app.session.doc, &rc);
+                (face.unwrap_or(&rc.font).to_string(), face.is_some())
+            }
+            None => {
+                let face = rc.font_ea.as_deref().filter(|f| !f.trim().is_empty());
+                (face.unwrap_or_default().to_string(), face.is_some())
+            }
+        };
+        let lang = crate::i18n::current().code();
+        let asian = named_ea || ["zh", "ja", "ko"].iter().any(|l| lang.starts_with(l)) || has_east_asian_text(&app.session.doc);
         let form = ModifyStyleForm {
             id: id.into(),
             name: st.name.clone(),
             font: rc.font,
+            font_ea,
+            asian,
             size: f64::from(rc.size),
             bold: rc.bold,
             italic: rc.italic,
@@ -105,13 +125,23 @@ impl ModifyStyleForm {
         Some(ModifyStyleForm { start: Some(Box::new(form.clone())), ..form })
     }
 
-    /// Builds `(name_changed, chr, para)` diffs against `self.start`; `font` is the family as the document stores it.
-    fn diff_parts(&self, font: &str, font_changed: bool, bidi: bool) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    /// Builds `(name_changed, chr, para)` diffs against `self.start`; `font` is the family as the document stores
+    /// it, and `font_ea` the East Asian one when the Asian text font box was changed to a font.
+    fn diff_parts(
+        &self,
+        font: &str,
+        font_changed: bool,
+        font_ea: Option<&str>,
+        bidi: bool,
+    ) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
         let w = self.start.as_deref();
         let name_changed = w.is_none_or(|w| w.name != self.name);
         let mut chr = serde_json::Map::new();
         if font_changed {
             chr.insert("font".into(), json!(font));
+        }
+        if let Some(font_ea) = font_ea {
+            chr.insert("fontEa".into(), json!(font_ea));
         }
         if w.is_none_or(|w| (self.size - w.size).abs() > 1e-3) {
             chr.insert("size".into(), json!(self.size));
@@ -180,14 +210,15 @@ impl ModifyStyleForm {
     #[cfg(test)]
     fn params(&self, font: &str) -> Value {
         let font_changed = self.start.as_deref().is_none_or(|w| w.font != self.font);
-        let (_, chr, para) = self.diff_parts(font, font_changed, self.bidi);
+        let was_ea = self.start.as_deref().map(|w| w.font_ea.trim()).unwrap_or_default();
+        let (_, chr, para) = self.diff_parts(font, font_changed, changed_font_ea(self.font_ea.trim(), was_ea), self.bidi);
         json!({"style": self.id, "name": self.name, "chr": chr, "para": para})
     }
 
     /// The `styles.modify` parameters for fields that changed since `start`, or `None` when nothing changed so an
     /// untouched OK leaves the style's own properties and base-style inheritance intact (#5833).
-    fn edited_params(&self, font: &str, start_font: &str, bidi: bool) -> Option<Value> {
-        let (name_changed, chr, para) = self.diff_parts(font, font != start_font, bidi);
+    fn edited_params(&self, font: &str, start_font: &str, font_ea: Option<&str>, bidi: bool) -> Option<Value> {
+        let (name_changed, chr, para) = self.diff_parts(font, font != start_font, font_ea, bidi);
         let mut params = serde_json::Map::new();
         params.insert("style".into(), json!(self.id));
         if name_changed {
@@ -203,6 +234,19 @@ impl ModifyStyleForm {
     }
 }
 
+/// The East Asian font OK gives the style: what the Asian text font box holds (`now`, as the document stores it)
+/// when that is a font other than the one the dialog opened on (`was`). An emptied box sets none, as in the Font
+/// dialog: `styles.modify` has no way to take a font off a style.
+fn changed_font_ea<'a>(now: &'a str, was: &str) -> Option<&'a str> {
+    (!now.is_empty() && now != was).then_some(now)
+}
+
+/// Whether the document's body has Chinese, Japanese or Korean text, which the Asian text font is for.
+fn has_east_asian_text(doc: &wordcraft_doc::Document) -> bool {
+    let body = wordcraft_doc::StoryRef::Body;
+    doc.para_paths(body).iter().filter_map(|path| doc.para(body, path)).any(|p| p.plain_text().chars().any(super::font::east_asian_char))
+}
+
 /// What the Modify Style body asks of the app.
 enum Request {
     /// The font box's Add Font… entry.
@@ -216,6 +260,10 @@ pub(crate) struct ModifyStyleDialog {
     held: HeldAnswer<ModifyStyleForm>,
     catalog: Arc<Catalog>,
     settings: FontPickerSettings,
+    /// The face East Asian text is drawn in while the Asian text font is not installed: its box's missing-font note.
+    shown_as_ea: Option<String>,
+    /// The `(font, font_ea, font generation)` that `shown_as_ea` was worked out for.
+    notes_for: Option<(String, String, u64)>,
     requests: Vec<Request>,
 }
 
@@ -254,6 +302,8 @@ fn modify_dialog(app: &mut WordApp, id: &str) -> Option<ModifyStyleDialog> {
         held: HeldAnswer::default(),
         catalog: app.font_catalog(),
         settings: app.font_picker_settings(),
+        shown_as_ea: None,
+        notes_for: None,
         requests: Vec::new(),
     })
 }
@@ -276,7 +326,14 @@ pub(super) fn alignment_entries(current: &str) -> Vec<Entry<String>> {
 }
 
 /// Draws the Modify Style dialog body: Name, Font/Paragraph tabs for paragraph styles, and formatting fields.
-fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, settings: &mut FontPickerSettings, requests: &mut Vec<Request>) {
+fn body(
+    ui: &mut Ui,
+    form: &mut ModifyStyleForm,
+    catalog: &Arc<Catalog>,
+    settings: &mut FontPickerSettings,
+    shown_as_ea: Option<&str>,
+    requests: &mut Vec<Request>,
+) {
     Field::new(label(tl!("Name:"))).show(ui, |ui, _| TextField::new(label(tl!("Name:")), Bind::bound(&mut form.name)).show(ui));
     if !form.is_char {
         let pages = [0u8, 1u8];
@@ -296,10 +353,29 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
     match if form.is_char { 0 } else { form.tab } {
         0 => {
             let actions = [label(tl!("Add Font…"))];
-            Field::new(label(tl!("Font:"))).show(ui, |ui, _| {
+            // Two font boxes when East Asian text is in use, as in the Font dialog: the Asian text font, then the
+            // Latin one. Each box's accessible name is its own visible label.
+            if form.asian {
+                Field::new(label(tl!("Asian text font:"))).show(ui, |ui, _| {
+                    let mut out = crate::widgets::font_picker(
+                        label(tl!("Asian text font:")),
+                        Bind::bound(&mut form.font_ea),
+                        catalog,
+                        Bind::bound(settings),
+                        &actions,
+                        shown_as_ea,
+                    )
+                    .show(ui);
+                    crate::widgets::font_box::name_picked_face(&mut out, &mut form.font_ea, catalog);
+                    if out.action == Some(0) {
+                        requests.push(Request::AddFont);
+                    }
+                });
+            }
+            let latin = if form.asian { tl!("Latin text font:") } else { tl!("Font:") };
+            Field::new(label(latin)).show(ui, |ui, _| {
                 let mut out =
-                    crate::widgets::font_picker(label(tl!("Font:")), Bind::bound(&mut form.font), catalog, Bind::bound(settings), &actions, None)
-                        .show(ui);
+                    crate::widgets::font_picker(label(latin), Bind::bound(&mut form.font), catalog, Bind::bound(settings), &actions, None).show(ui);
                 crate::widgets::font_box::name_picked_face(&mut out, &mut form.font, catalog);
                 if out.action == Some(0) {
                     requests.push(Request::AddFont);
@@ -376,9 +452,9 @@ impl StackDialog for ModifyStyleDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
-        let ModifyStyleDialog { form, held, catalog, settings, requests, .. } = self;
+        let ModifyStyleDialog { form, held, catalog, settings, shown_as_ea, requests, .. } = self;
         let shown = FormDialog::new(label(tl!("Modify Style")), Bind::bound(form)).held(held).show(ui, |ui, _, form| {
-            body(ui, form, catalog, settings, requests);
+            body(ui, form, catalog, settings, shown_as_ea.as_deref(), requests);
             true
         });
         shown.closed.map(|_| if shown.accepted.is_some() { DialogResult::Ok(()) } else { DialogResult::Cancel })
@@ -404,6 +480,11 @@ impl StackDialog for ModifyStyleDialog {
         match field {
             "name" => f.name = value.as_str().ok_or_else(wrong)?.to_string(),
             "font" => f.font = value.as_str().ok_or_else(wrong)?.to_string(),
+            "fontEa" => {
+                f.font_ea = value.as_str().ok_or_else(wrong)?.to_string();
+                // A font set from outside shows in its box.
+                f.asian |= !f.font_ea.trim().is_empty();
+            }
             "color" => f.color = value.as_str().ok_or_else(wrong)?.to_string(),
             "size" => f.size = value.as_f64().ok_or_else(wrong)?,
             "before" => f.before = value.as_f64().ok_or_else(wrong)?,
@@ -430,6 +511,8 @@ impl StackDialog for ModifyStyleDialog {
         Some(json!({
             "name": f.name,
             "font": f.font,
+            "fontEa": f.font_ea,
+            "asian": f.asian,
             "size": f.size,
             "color": f.color,
             "bold": f.bold,
@@ -448,11 +531,32 @@ impl StackDialog for ModifyStyleDialog {
     }
 }
 
-/// Brings the recent fonts in for the font box.
+/// Brings the recent fonts in for the font boxes, and the Asian text font box's missing-font note.
 fn modify_prepare(app: &mut WordApp, id: DialogId) {
     let settings = app.font_picker_settings();
+    let Some(d) = app.dialog_host.get_mut_by_id::<ModifyStyleDialog>(id) else { return };
+    d.settings = settings;
+    let font_gen = wordcraft_fonts::FontDb::global().generation();
+    let now = (d.form.font.clone(), d.form.font_ea.clone(), font_gen);
+    if !d.form.asian || d.notes_for.as_ref() == Some(&now) {
+        return;
+    }
+    let first = d.notes_for.is_none();
+    let was = d.shown_as_ea.clone();
+    let (font, font_ea) = (app.previews.font_stored(now.0.trim()), app.previews.font_stored(now.1.trim()));
+    let shown_as = if font_ea.is_empty() { None } else { app.east_asian_font_box_warning(&font_ea, &font) };
+    // The note appears beside the box, away from where the user is typing: say it too, as the Font dialog does.
+    if !first
+        && shown_as != was
+        && let Some(face) = &shown_as
+    {
+        let words = app.host.words().set::<craft::font_manager::missing::MissingFontsWords>();
+        let note = format!("{} {}", words.shown_as.fill(&[("family", now.1.trim()), ("face", face)]), words.add_font.as_str());
+        crate::announce::say(app, note);
+    }
     if let Some(d) = app.dialog_host.get_mut_by_id::<ModifyStyleDialog>(id) {
-        d.settings = settings;
+        d.shown_as_ea = shown_as;
+        d.notes_for = Some(now);
     }
 }
 
@@ -472,6 +576,8 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     if let Some(form) = filed {
         let font = app.previews.font_stored(&form.font);
         let start_font = form.start.as_deref().map(|s| app.previews.font_stored(&s.font)).unwrap_or_default();
+        let font_ea = app.previews.font_stored(form.font_ea.trim());
+        let start_font_ea = form.start.as_deref().map(|s| app.previews.font_stored(s.font_ea.trim())).unwrap_or_default();
         // New documents too: in the same step, so a template that can't be saved changes nothing here either and the
         // dialog stays open with the user's edits (#4237 review).
         let current_bidi = app
@@ -482,7 +588,7 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             .map(|_| app.session.doc.styles.para_style_props(&form.id).0.bidi.unwrap_or(false))
             .unwrap_or(form.bidi);
         let mut commands = Vec::new();
-        if let Some(params) = form.edited_params(&font, &start_font, current_bidi) {
+        if let Some(params) = form.edited_params(&font, &start_font, changed_font_ea(&font_ea, &start_font_ea), current_bidi) {
             commands.push(("styles.modify".to_string(), params));
         }
         if form.new_documents {

@@ -3264,6 +3264,72 @@ fn modify_style_configures_paragraph_options_and_indents() {
     assert_eq!(foot_rp.align, wordcraft_doc::Align::Center);
 }
 
+/// #5377: with East Asian text in the document, Modify Style has an Asian text font box beside the Latin one; each
+/// sets its own font on the style, and OK leaves the one not changed as it was.
+#[test]
+fn modify_style_sets_the_asian_text_font_apart_from_the_latin_one() {
+    let fonts = |app: &WordApp| {
+        let st = app.session.doc.styles.get("Heading1").expect("Heading1");
+        (st.chr.font.clone(), st.chr.font_ea.clone())
+    };
+    let shown = |h: &egui_kittest::Harness<'_, WordApp>, label: &str| h.query_all_by_label(label).any(|node| !node.accesskit_node().is_hidden());
+
+    // Without East Asian text or font, the dialog has its one Font box.
+    let mut h = app_harness(app_with("Hello"));
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["asian"], json!(false));
+    assert!(shown(&h, "Font:") && !shown(&h, "Asian text font:") && !shown(&h, "Latin text font:"));
+
+    let mut h = app_harness(app_with("Hello 你好"));
+    h.run_steps(2);
+    let before = fonts(h.state());
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["asian"], json!(true), "Chinese text in the document shows the box");
+    assert!(shown(&h, "Asian text font:") && shown(&h, "Latin text font:") && !shown(&h, "Font:"));
+    // Each box is a control named by its own label, not two boxes called Font.
+    let boxes = |h: &egui_kittest::Harness<'_, WordApp>, label: &str| {
+        h.query_all_by_label(label).filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label && !n.accesskit_node().is_hidden()).count()
+    };
+    assert!(boxes(&h, "Asian text font:") >= 1 && boxes(&h, "Latin text font:") >= 1);
+
+    // OK with nothing changed gives the style no font of either kind.
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+    assert_eq!(fonts(h.state()), before);
+
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    set_field(&mut h, "modifyStyle", "fontEa", json!("SimSun"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+    assert_eq!(fonts(h.state()), (before.0.clone(), Some("SimSun".into())), "the Latin font is as it was");
+
+    // The style's Asian font shows when the dialog opens again; the Latin box then changes the Latin font alone.
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["fontEa"], json!("SimSun"));
+    set_field(&mut h, "modifyStyle", "font", json!("Georgia"));
+    press(&mut h, "OK");
+    assert_eq!(fonts(h.state()), (Some("Georgia".into()), Some("SimSun".into())));
+
+    // An emptied Asian box sets no font: the style keeps the one it has.
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    set_field(&mut h, "modifyStyle", "fontEa", json!(""));
+    press(&mut h, "OK");
+    assert_eq!(fonts(h.state()).1.as_deref(), Some("SimSun"));
+}
+
+/// #5377: a style that has an Asian text font shows the box in a document without East Asian text too.
+#[test]
+fn modify_style_shows_the_asian_text_font_a_style_has() {
+    let mut app = app_with("Hello");
+    app.run("styles.modify", json!({"style": "Heading1", "chr": {"fontEa": "SimSun"}})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    let fields = fields_of(h.state(), "modifyStyle");
+    assert_eq!((&fields["asian"], &fields["fontEa"]), (&json!(true), &json!("SimSun")));
+}
+
 /// #5833: right-to-left styles round-trip unchanged on OK without swapping visual left/right coordinates,
 /// and visual edits convert back to logical values on save.
 #[test]

@@ -15130,6 +15130,28 @@ fn format_font_sets_the_asian_and_latin_fonts_separately() {
     assert!(s.run("format.font", &json!({})).is_err() && s.run("format.font", &json!({"eastAsia": " "})).is_err());
 }
 
+#[test]
+fn styles_modify_sets_a_styles_asian_font_apart_from_its_latin_font() {
+    // #5377: a style holds an Asian text font of its own, which its text takes and a saved .docx keeps.
+    let mut s = s();
+    let fonts = |doc: &wordcraft_doc::Document| {
+        let st = doc.styles.get("Heading1").expect("Heading1");
+        (st.chr.font.clone(), st.chr.font_ea.clone())
+    };
+    let latin = fonts(&s.doc).0;
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"fontEa": "SimSun"}}));
+    assert_eq!(fonts(&s.doc), (latin, Some("SimSun".into())), "the Latin font is as it was");
+    let resolved = |doc: &wordcraft_doc::Document| doc.styles.resolve_char(Some("Heading1"), &wordcraft_doc::CharProps::default());
+    let (here, body) = (resolved(&s.doc), s.doc.styles.resolve_char(Some("Normal"), &wordcraft_doc::CharProps::default()));
+    assert_eq!((here.font_ea.as_deref(), here.font_ea_theme), (Some("SimSun"), None), "the named font is not hidden by a theme slot");
+    assert_ne!(body.font_ea.as_deref(), Some("SimSun"), "another style is not changed");
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(fonts(&back), fonts(&s.doc));
+    assert_eq!(resolved(&back).font_ea, here.font_ea);
+    run(&mut s, "edit.undo", json!({}));
+    assert_ne!(fonts(&s.doc).1.as_deref(), Some("SimSun"));
+}
+
 /// The result of the formula field in cell `c` of row `r` of the first table, if there is one.
 fn formula_result(s: &Session, r: usize, c: usize) -> Option<String> {
     let t = s.doc.body.iter().find_map(|b| b.as_table())?;
