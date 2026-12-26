@@ -289,6 +289,7 @@ impl WordApp {
             numerals: _,
             check_spelling: _,
             caret_animation: _,
+            system_text_cursor: _,
             keyboard: _,
             print: _,
             ribbon: _,

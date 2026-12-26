@@ -83,10 +83,14 @@ pub(super) fn apply_highlighter(app: &mut WordApp) {
     }
 }
 
-/// The text cursor a `ShellInfo` uses over page text: native Windows paints its own I-beam so it
-/// contrasts with dark pages, while other native shells and Web shells use the system text cursor.
-pub(crate) fn text_cursor(shell: &ShellInfo) -> Cursor {
-    if shell.os == Os::Windows && shell.runtime == Runtime::Native { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) }
+/// Native Windows paints a high-contrast I-beam by default. The system pointer preference
+/// lets the OS move it directly, including when a long document takes time to repaint.
+pub(crate) fn text_cursor(shell: &ShellInfo, system_pointer: bool) -> Cursor {
+    if shell.os == Os::Windows && shell.runtime == Runtime::Native && !system_pointer {
+        Cursor::Painted(PaintedCursor::IBeam)
+    } else {
+        Cursor::System(CursorIcon::Text)
+    }
 }
 
 /// The page's text tool: selection, caret placement and the page's editor input of one pass. Built
@@ -130,7 +134,7 @@ impl<'a> PageTextTool<'a> {
     /// drawn (Windows, native: on the web the host OS is the browser's) and which key follows a link.
     // PLAN: the sheet's `pass` and `ctx` parameters are not taken: the page's keys run from `run_page_tool` (S-L240) and the tip goes through `ToolContext::tip`; canvas-w9 drops both from its call.
     pub(crate) fn new(app: &'a mut WordApp, layout: Arc<DocLayout>, body: &'a PageBody<'a>, shell: &ShellInfo) -> Self {
-        let text_cursor = text_cursor(shell);
+        let text_cursor = text_cursor(shell, app.ui.system_text_cursor);
         let link_key = if shell.os == Os::Mac { "⌘" } else { "Ctrl" };
         PageTextTool { app, layout, body, text_cursor, link_key }
     }
