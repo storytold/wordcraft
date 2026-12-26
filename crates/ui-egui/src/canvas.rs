@@ -308,6 +308,8 @@ pub struct CanvasState {
     pub(crate) paste_event_consumed_same_frame: bool,
     /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
     pub(crate) mod_shift_v_pressed: bool,
+    /// Ctrl+Shift held on its own, which sets the paragraph's direction when let go (#4553).
+    pub(crate) direction_chord: crate::keys::DirectionChord,
 }
 
 type PreviewPage = (wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>);
@@ -560,6 +562,7 @@ impl Default for CanvasState {
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
             mod_shift_v_pressed: false,
+            direction_chord: crate::keys::DirectionChord::default(),
         }
     }
 }
@@ -831,6 +834,7 @@ fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &Pag
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
     // PLAN: assumed `keys::page_input(app: &mut WordApp, input: &[EditorInput], pass: &ToolPass, ctx: &egui::Context)` (canvas-w10).
     crate::keys::page_input(app, &pass.editor_input, pass, ui.ctx());
+    crate::keys::direction_chord(app, ui.ctx());
     let host = ToolHost::new().enabled(!app.modal_open());
     if let Some(mut tool) = crate::ink::active_tool(app, body) {
         return host.run(ui, pass, &mut tool);

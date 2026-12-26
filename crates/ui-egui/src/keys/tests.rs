@@ -1790,3 +1790,103 @@ fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
         assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
     }
 }
+
+/// Control alone as egui reports it: the Mod key too everywhere but macOS.
+fn control_held() -> Modifiers {
+    Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Default::default() }
+}
+
+/// Presses Control and then `shift`, runs `between` while both are held, and lets go of both, Shift first.
+fn control_shift(h: &mut H, shift: Key, between: impl FnOnce(&mut H, Modifiers)) {
+    let ctrl = control_held();
+    let both = Modifiers { shift: true, ..ctrl };
+    mods_frame(h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl)]);
+    mods_frame(h, both, vec![key_event(shift, true, both)]);
+    between(h, both);
+    mods_frame(h, ctrl, vec![key_event(shift, false, ctrl)]);
+    mods_frame(h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+}
+
+/// Whether the paragraph at the caret reads right to left.
+fn reads_rtl(h: &H) -> bool {
+    let s = &h.state().session;
+    s.doc.para_at(&s.sel.focus).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi)
+}
+
+/// An app with a typed paragraph and the keyboard on the page.
+fn direction_app() -> H {
+    let mut h = alt_frame_app();
+    run(&mut h, "text.insert", json!({"text": "word"}));
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 2);
+    h
+}
+
+/// #4553: Ctrl with the right Shift key, let go with nothing in between, makes the paragraph right to left, and
+/// Ctrl with the left Shift key makes it left to right again; each is one Undo step.
+#[test]
+fn control_with_one_shift_key_sets_the_paragraph_direction() {
+    let mut h = direction_app();
+    assert!(!reads_rtl(&h));
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(reads_rtl(&h), "Ctrl+right Shift");
+    control_shift(&mut h, Key::ShiftLeft, |_, _| {});
+    assert!(!reads_rtl(&h), "Ctrl+left Shift");
+    run(&mut h, "edit.undo", json!({}));
+    assert!(reads_rtl(&h), "one Undo step takes back one direction change");
+    assert_eq!(body(h.state()), "word");
+}
+
+/// #4553: the pair is the start of every Ctrl+Shift shortcut, so a key, typed text or a pointer press while it is
+/// held leaves the direction alone, and so does Alt (AltGr arrives as Ctrl+Alt).
+#[test]
+fn control_shift_with_anything_in_between_leaves_the_direction_alone() {
+    let mut h = direction_app();
+    control_shift(&mut h, Key::ShiftRight, |h, both| {
+        mods_frame(h, both, vec![key_event(Key::ArrowLeft, true, both), key_event(Key::ArrowLeft, false, both)]);
+    });
+    assert!(!reads_rtl(&h), "a shortcut's key");
+    control_shift(&mut h, Key::ShiftRight, |h, both| {
+        let press =
+            |pressed| egui::Event::PointerButton { pos: egui::pos2(5.0, 5.0), button: egui::PointerButton::Primary, pressed, modifiers: both };
+        mods_frame(h, both, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0)), press(true), press(false)]);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        crate::test_harness::frames(h, 2);
+    });
+    assert!(!reads_rtl(&h), "a pointer press");
+    control_shift(&mut h, Key::ShiftRight, |h, both| {
+        let alt = Modifiers { alt: true, ..both };
+        mods_frame(h, alt, vec![key_event(Key::AltRight, true, alt)]);
+        mods_frame(h, both, vec![key_event(Key::AltRight, false, both)]);
+    });
+    assert!(!reads_rtl(&h), "Alt");
+    // The same hold with nothing in between does set it: the cases above were not refused for another reason.
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(reads_rtl(&h));
+}
+
+/// #4553: a pair let go in a paragraph that already reads that way is no edit: nothing to undo, nothing to save.
+#[test]
+fn control_shift_toward_the_direction_already_set_changes_nothing() {
+    let mut h = direction_app();
+    let steps = h.state().session.undo_depth();
+    h.state_mut().session.dirty = false;
+    control_shift(&mut h, Key::ShiftLeft, |_, _| {});
+    assert_eq!(h.state().session.undo_depth(), steps);
+    assert!(!h.state().session.dirty);
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(h.state().session.undo_depth() > steps, "the other side is an edit");
+}
+
+/// #4553: while a dialog has the window, the pair does not reach the document behind it.
+#[test]
+fn control_shift_under_a_dialog_leaves_the_document_alone() {
+    let mut h = direction_app();
+    run(&mut h, "ui.dialog", json!({"name": "font"}));
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().modal_open());
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(!reads_rtl(&h));
+}
