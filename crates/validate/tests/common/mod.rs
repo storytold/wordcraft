@@ -43,6 +43,8 @@ pub const CT_GLOSSARY: &str = "application/vnd.openxmlformats-officedocument.wor
 pub const CT_STYLES: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 pub const CT_FONT_TABLE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml";
 pub const CT_CUSTOM_PROPS: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+pub const CT_CORE_PROPS: &str = "application/vnd.openxmlformats-package.core-properties+xml";
+pub const REL_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 pub const CT_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 pub const CT_TEMPLATE_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml";
 pub const CT_MACRO_MAIN: &str = "application/vnd.ms-word.document.macroEnabled.main+xml";
@@ -294,6 +296,19 @@ pub fn utf16_le_with_bom(text: &str) -> Vec<u8> {
     let mut out = vec![0xFF, 0xFE];
     for unit in text.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// SHA-256 hex digest for verifying archived fixture bytes in tests.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write;
+
+    use sha2::{Digest, Sha256};
+
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(data) {
+        let _ = write!(&mut out, "{byte:02x}");
     }
     out
 }

@@ -83,6 +83,8 @@ pub(crate) fn display_content_type(key: &str) -> &str {
 }
 /// The custom document-properties part's content type (docProps/custom.xml).
 pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+/// The OPC package-level core-properties relationship type (ECMA-376 Part 2 §11.1).
+pub(crate) const CORE_PROPERTIES_REL_TYPE: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 
 /// One zip entry, held once for every check.
 pub(crate) struct Entry {
@@ -250,6 +252,18 @@ impl RelationKind {
     }
 }
 
+/// Explicit or defaulted `TargetMode` on an OPC `<Relationship>` element (ECMA-376 Part 2 §9.3,
+/// Annex D.4 `ST_TargetMode`: exact case-sensitive spellings `Internal` and `External`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetMode {
+    /// Omitted `TargetMode` or exact `TargetMode="Internal"`.
+    Internal,
+    /// Exact `TargetMode="External"`.
+    External,
+    /// Present `TargetMode` attribute with any other spelling (empty, case variant, or unrecognized).
+    Invalid,
+}
+
 /// One relationship.
 pub(crate) struct Rel {
     pub id: crate::scan::RelId,
@@ -261,6 +275,7 @@ pub(crate) struct Rel {
     /// `None` for external targets. Matched against stored entry names, which are never decoded.
     pub target_spelled: Option<String>,
     pub external: bool,
+    pub target_mode: TargetMode,
 }
 
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
@@ -549,7 +564,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -715,7 +730,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // supporting or story part with an unconventional name still has its checks run (H5). The
     // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
     // role.
-    let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let package_rels = rels
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"))
+        .find(|r| r.incomplete)
+        .or_else(|| rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels")));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated
         && !unknown_unreadable
@@ -734,7 +753,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     acc.ran("PKG-NO-MAIN");
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
-    let main_ambiguous = package_rels_collapsed || competing_targets(package_rels, is_office_document_relationship);
+    let main_ambiguous = package_rels_collapsed
+        || competing_targets(rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")), is_office_document_relationship);
     let main_loss = match (package_rels_collapsed, main_ambiguous) {
         (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
         (false, true) => Some(
@@ -746,13 +766,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.note(note.to_string());
         acc.set_incomplete();
     }
-    let main = package_rels
-        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
+    let main = rels
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"))
+        .flat_map(|rp| rp.rels.iter())
+        .find(|r| !r.external && is_office_document_relationship(&r.kind))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
     if matches!(main, Resolution::Absent) {
-        acc.add(&crate::PKG_NO_MAIN, None, no_main_message(package_rels));
+        acc.add(&crate::PKG_NO_MAIN, None, no_main_message(&rels));
     }
     let main_name = match &main {
         Resolution::One(name) => Some(name.as_str()),
@@ -819,7 +842,7 @@ fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambig
 /// Whether official relationships for one singleton role name distinct internal target parts.
 /// Normalized paths identify parts case-insensitively; repeated edges to one part are harmless.
 /// Missing or unreadable targets still compete, independently of their own package/XML findings.
-fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> bool {
+fn competing_targets<'a>(rps: impl IntoIterator<Item = &'a RelsPart>, matches: impl Fn(&str) -> bool) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.rels*1";
@@ -829,17 +852,18 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
         package_loss: "independent";
     }
 
-    let Some(rp) = rp else { return false };
     let mut target: Option<&str> = None;
-    for r in &rp.rels {
-        if r.external || !matches(&r.kind) {
-            continue;
-        }
-        if let Some(t) = r.target_abs.as_deref() {
-            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
-                return true;
+    for rp in rps {
+        for r in &rp.rels {
+            if r.external || !matches(&r.kind) {
+                continue;
             }
-            target = Some(t);
+            if let Some(t) = r.target_abs.as_deref() {
+                if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+                    return true;
+                }
+                target = Some(t);
+            }
         }
     }
     false
@@ -964,6 +988,8 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 }
 
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
+/// Package-level `core-properties` is handled separately in [`classified_xml_parts`] so only
+/// `_rels/.rels` can grant that role.
 fn is_xml_relationship_kind(kind: &str) -> bool {
     relationship_kind(kind).is_some_and(|kind| {
         matches!(
@@ -1011,8 +1037,9 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
     // not being the main document or not being an XML role target.
     let exclusion_sound = discovery_complete && !rels.iter().any(|rp| rp.incomplete);
     for rp in rels {
+        let is_package_rels = rp.name.eq_ignore_ascii_case("_rels/.rels");
         for r in &rp.rels {
-            if rp.name.eq_ignore_ascii_case("_rels/.rels")
+            if is_package_rels
                 && !r.external
                 && is_office_document_relationship(&r.kind)
                 && let Some(t) = &r.target_abs
@@ -1024,9 +1051,9 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
             {
                 alt_chunk_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
-            if is_xml_relationship_kind(&r.kind)
-                && let Some(t) = &r.target_abs
-            {
+            let xml_role = is_xml_relationship_kind(&r.kind)
+                || (is_package_rels && r.target_mode == TargetMode::Internal && is_core_properties_relationship(&r.kind));
+            if xml_role && let Some(t) = &r.target_abs {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
         }
@@ -1077,7 +1104,7 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
 }
 
 /// Format an explanatory error message when the package lacks a valid main document part.
-fn no_main_message(package_rels: Option<&RelsPart>) -> String {
+fn no_main_message(rels: &[RelsPart]) -> String {
     observation_contract! {
         rules: "-";
         collections: "field.rels*1";
@@ -1087,10 +1114,11 @@ fn no_main_message(package_rels: Option<&RelsPart>) -> String {
         package_loss: "independent";
     }
 
-    let Some(rp) = package_rels else {
+    let mut package_rels = rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(first) = package_rels.next() else {
         return "the package has no _rels/.rels part, so it has no main document part".to_string();
     };
-    match rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)) {
+    match std::iter::once(first).chain(package_rels).flat_map(|rp| rp.rels.iter()).find(|r| !r.external && is_office_document_relationship(&r.kind)) {
         None => "the package's _rels/.rels has no officeDocument relationship".to_string(),
         Some(r) => format!("the officeDocument relationship targets {}, which is not in the package", r.target_abs.as_deref().unwrap_or("")),
     }
@@ -2232,6 +2260,11 @@ fn is_office_document_relationship(kind: &str) -> bool {
     )
 }
 
+/// Whether `kind` is the official OPC package-level core-properties relationship type.
+pub(crate) fn is_core_properties_relationship(kind: &str) -> bool {
+    kind == CORE_PROPERTIES_REL_TYPE
+}
+
 /// Whether an owner's relationship declarations are unavailable or only partially examined.
 pub(crate) fn relationships_incomplete(pkg: &Package, part: &str) -> bool {
     observation_contract! {
@@ -2305,16 +2338,19 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
             Resolution::Ambiguous(_) => false,
         })
         && !pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.incomplete);
-    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) else {
+    let mut package_rels = pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(first) = package_rels.next() else {
         return Resolution::discovered(None, complete);
     };
     let mut transitional = false;
     let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
-        if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
-            strict = true;
-        } else {
-            transitional = true;
+    for rp in std::iter::once(first).chain(package_rels) {
+        for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
+            if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
+                strict = true;
+            } else {
+                transitional = true;
+            }
         }
     }
     match (transitional, strict) {
@@ -2463,6 +2499,14 @@ fn valid_xml_pi_target(target: &[u8]) -> bool {
     !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
+/// Initial namespace-resolution work budget for an OPC XML container (`.rels`).
+/// Parts with no `<` markup cannot open elements or attributes and receive a zero budget so
+/// derived limits agree across BOM multiplicity on no-markup parts (R3).
+pub(crate) fn opc_namespace_work_limit(text: &str) -> usize {
+    let counted = crate::scan::reader_counted_str(text);
+    if counted.find('<').is_some() { counted.len().saturating_mul(16) } else { 0 }
+}
+
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
 /// Returns traversal completeness and whether the traversal can certify an OPC inventory.
@@ -2483,6 +2527,12 @@ fn parse_opc_children(
         package_loss: "independent";
     }
 
+    let counted = crate::scan::reader_counted_str(text);
+    // A no-markup part (no `<` or `&`) contains no elements, attributes, DOCTYPE, or entity
+    // references; return immediately without spending guard ticks or namespace work (R3).
+    if counted.find(['<', '&']).is_none() {
+        return (!guard.exhausted(), false);
+    }
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
     let mut depth = 0usize;
@@ -2499,7 +2549,7 @@ fn parse_opc_children(
     let mut unknown_namespace = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
-    let mut namespace_work = text.len().saturating_mul(16);
+    let mut namespace_work = opc_namespace_work_limit(text);
     loop {
         if !guard.tick() {
             return (false, false);
@@ -2523,7 +2573,7 @@ fn parse_opc_children(
                 if inventory_complete {
                     inventory_complete = !matches!(&ns, ResolveResult::Unknown(_))
                         && valid_element_name(e.name().as_ref())
-                        && opc_attributes_valid(res, &e, &mut namespace_work);
+                        && opc_attributes_valid(res, &e, &mut namespace_work) == OpcAttributesStatus::Valid;
                 }
                 if depth == 0 {
                     roots += 1;
@@ -2590,7 +2640,7 @@ fn valid_qname(raw: &[u8]) -> bool {
 /// An element name is a legal QName whose prefix is not `xmlns`. quick-xml pre-installs the `xmlns`
 /// binding, so the resolver reports `xmlns:x` as bound, but Namespaces in XML 1.0 (and expat) reject it.
 /// The `xml` prefix is pre-bound to its own URI, which is legal.
-fn valid_element_name(raw: &[u8]) -> bool {
+pub(crate) fn valid_element_name(raw: &[u8]) -> bool {
     valid_qname(raw) && !raw.starts_with(b"xmlns:")
 }
 
@@ -2627,8 +2677,16 @@ fn xml_space(byte: &u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+/// Result of checking one OPC element's attributes and namespace resolution work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpcAttributesStatus {
+    Valid,
+    Malformed,
+    BudgetExhausted,
+}
+
 /// Ensure raw, unqualified and expanded names are unique and all values are observable.
-fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> bool {
+pub(crate) fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> OpcAttributesStatus {
     observation_contract! {
         rules: "-";
         collections: "type.HashSet*1";
@@ -2641,38 +2699,38 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
     let mut names = HashSet::new();
     let mut raw = element.attributes_raw();
     for attr in element.attributes().with_checks(false) {
-        let Ok(attr) = attr else { return false };
-        let Some(tail) = opc_attribute_tail(raw, &attr) else { return false };
+        let Ok(attr) = attr else { return OpcAttributesStatus::Malformed };
+        let Some(tail) = opc_attribute_tail(raw, &attr) else { return OpcAttributesStatus::Malformed };
         raw = tail;
         let key = attr.key.into_inner();
         if !valid_qname(key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
-        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return false };
+        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return OpcAttributesStatus::Malformed };
         if !value.chars().all(craft_xml::is_xml_char) {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
         if let Some(prefix) = attr.key.as_namespace_binding() {
             if illegal_binding(&prefix, value.as_ref()) || !names.insert((None, key)) {
-                return false;
+                return OpcAttributesStatus::Malformed;
             }
             continue;
         }
         let (ns, local) = res.resolve_attribute(attr.key);
         let uri = match ns {
             ResolveResult::Unbound => None,
-            ResolveResult::Unknown(_) => return false,
+            ResolveResult::Unknown(_) => return OpcAttributesStatus::Malformed,
             ResolveResult::Bound(uri) => {
-                let Some(left) = work.checked_sub(uri.as_ref().len()) else { return false };
+                let Some(left) = work.checked_sub(uri.as_ref().len()) else { return OpcAttributesStatus::BudgetExhausted };
                 *work = left;
                 Some(uri.into_inner())
             }
         };
         if !names.insert((uri, local.into_inner())) {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
     }
-    raw.iter().all(xml_space)
+    if raw.iter().all(xml_space) { OpcAttributesStatus::Valid } else { OpcAttributesStatus::Malformed }
 }
 
 pub(crate) fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
@@ -3025,12 +3083,20 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let raw_target_mode = attr_plain(e, b"TargetMode");
+    let target_mode = match raw_target_mode.as_deref() {
+        None | Some("Internal") => TargetMode::Internal,
+        Some("External") => TargetMode::External,
+        Some(_) => TargetMode::Invalid,
+    };
+    // Preserve the legacy case-insensitive external Boolean for unrelated callers while keeping
+    // `target_mode` strictly aligned with ECMA-376 `ST_TargetMode`.
+    let external = raw_target_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let (target_abs, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
         Some((abs, spelled)) => (Some(abs), Some(spelled)),
         None => (None, None),
     };
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external }, complete))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external, target_mode }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -3301,6 +3367,7 @@ mod tests {
             target_abs: Some(target_abs),
             target_spelled: Some(target_spelled),
             external: false,
+            target_mode: TargetMode::Internal,
         };
         let mut rels =
             vec![RelsPart { name: "word/_rels/document.xml.rels".to_string(), rels: vec![rel], incomplete: false, inventory_complete: true }];
@@ -3360,5 +3427,340 @@ mod tests {
         assert_eq!(aligned(&["word/media/a/b c.png", "word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         assert_eq!(aligned(&["word/media/café.png"], "media/caf%C3%A9.png", true), "word/media/café.png");
         assert_eq!(aligned(&["word/media/café image.png"], "media/caf%C3%A9%20image.png", true), "word/media/caf%C3%A9%20image.png");
+    }
+
+    #[test]
+    fn opc_rels_counters_agree_across_bom_multiplicity() {
+        // R3 / F4 + round-8 Findings 1–3 & 6: pin OPC relationships guard ticks and namespace work
+        // limits across BOM multiplicity for no-markup parts (including signature-preemption
+        // controls, all 0 across 0..=3 BOMs), F1 / round-8 Finding 1 UTF-8 tripwire payloads,
+        // Finding 2 PI-prefixed relationships, Finding 3 `<1>` (48 across all 9), and non-at-0
+        // U+0100 (6,608 across UTF-8 0/1/2 + marked UTF-16 1/2, raw UTF-8 fallback at bom=0 UTF-16).
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = UTF8_BOM.repeat(bom_count).into_iter().chain(s.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+        let limits = crate::Limits::default();
+        let measure_raw = |raw: &[u8]| -> (usize, usize, bool) {
+            match crate::scan::decode_strict(raw) {
+                Ok(text) => {
+                    let mut guard = ParseGuard::new(limits.events, limits.depth);
+                    let _ = parse_rels("", &text, limits.entries, &mut guard);
+                    (guard.events(), opc_namespace_work_limit(&text), guard.exhausted())
+                }
+                Err(crate::scan::DecodeError::Malformed(_)) => (0, 0, false),
+                Err(other) => panic!("unexpected decode error {other:?}"),
+            }
+        };
+        let long_ws = " \r".repeat(37);
+        for sample in [
+            "",
+            "\n",
+            "\r",
+            "\t",
+            " ",
+            "\r\n\t ",
+            " \t\r\n",
+            long_ws.as_str(),
+            "a",
+            "\0",
+            "\u{4141}",
+            "\u{00A0}",
+            "\u{2003}",
+            "\u{EFBB}\u{BFA0}",
+            "\u{EFBB}\u{BF20}",
+            "\u{FFFE}",
+        ] {
+            for bom_count in 0..=3 {
+                for (enc, raw) in encode_variants(sample, bom_count) {
+                    let (guard_events, ns_limit) = match crate::scan::decode_strict(&raw) {
+                        Ok(text) => {
+                            let mut guard = ParseGuard::new(limits.events, limits.depth);
+                            let (_, _, complete, inventory_complete) = parse_rels("", &text, limits.entries, &mut guard);
+                            assert!(complete, "no-markup rels complete sample={sample:?} ({enc}, bom={bom_count})");
+                            assert!(!inventory_complete, "no-markup rels inventory sample={sample:?} ({enc}, bom={bom_count})");
+                            (guard.events(), opc_namespace_work_limit(&text))
+                        }
+                        Err(crate::scan::DecodeError::Malformed(_)) => (0, 0),
+                        Err(other) => panic!("unexpected decode error {other:?} on sample={sample:?} ({enc}, bom={bom_count})"),
+                    };
+                    assert_eq!(guard_events, 0, "no-markup rels guard events sample={sample:?} ({enc}, bom={bom_count})");
+                    assert_eq!(ns_limit, 0, "no-markup rels namespace limit sample={sample:?} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+
+        // F1 26-byte payload + round-8 Finding 1 tripwire shapes: identical ticks and namespace
+        // limits across 0/1/2 UTF-8 BOMs.
+        for (label, payload, expected_ticks, expected_ns) in [
+            ("F1 26-byte", &b" \0<!DOCTYPE r><r/>xx<\0a\0>\0"[..], 7usize, 416usize),
+            ("R8-F1 0x<a", b"\0x<\0a\0>\0", 4, 128),
+            ("R8-F1 x00<a", b"x\0\0<\0a\0>", 3, 128),
+            ("R8-F1 0&amp;<a", b"\0&amp;<\0a\0>\0", 5, 192),
+            ("R8-F1 x0&amp;y0<a", b"x\0&amp;y\0<\0a\0>\0", 6, 240),
+        ] {
+            for bom_count in 0..=2 {
+                let raw = [UTF8_BOM.repeat(bom_count), payload.to_vec()].concat();
+                assert_eq!(measure_raw(&raw), (expected_ticks, expected_ns, false), "{label} bom={bom_count}");
+            }
+        }
+
+        // Round-8 Finding 3 `<1>` at byte 0: 2 ticks and 48 namespace limit across all 9 variants.
+        for bom_count in 0..=2 {
+            for (enc, raw) in encode_variants("<1>", bom_count) {
+                assert_eq!(measure_raw(&raw), (2, 48, false), "F3 <1> ({enc}, bom={bom_count})");
+            }
+        }
+
+        // Round-8 Finding 2 PI-prefixed relationships at byte 0: identical guard ticks and
+        // namespace limit across all 9 variants.
+        let rels_two = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        for (label, pi) in [("PI-013C", "<?\u{013C}\u{4141}?>"), ("PI-3C01", "<?\u{3C01}\u{4141}?>")] {
+            let xml = format!("{pi}{rels_two}");
+            let base = measure_raw(xml.as_bytes());
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(&xml, bom_count) {
+                    assert_eq!(measure_raw(&raw), base, "F2 {label} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+
+        // Non-at-0 post-0 markup prefixes (delta-7 m5 & delta-8 Finding 5): the 411-byte ASCII
+        // DOCTYPE + two-relationship body gives prefix-dependent counted lengths (412 for ASCII `x`,
+        // 413 for U+0100, 414 for U+2000), so `opc_namespace_work_limit` (`counted.len() * 16`)
+        // yields 6,592 / 6,608 / 6,624 across the 7 explicit/UTF-8 forms (all 7 ticks), whereas
+        // unmarked UTF-16LE/BE fall back to 824 raw UTF-8 bytes (13,184 namespace limit; 12 LE / 11 BE
+        // ticks), matching prepending a UTF-8 BOM to those raw bytes.
+        for (prefix_label, prefix, expected_ns) in [("ASCII x", "x", 6_592usize), ("U+0100", "\u{0100}", 6_608), ("U+2000", "\u{2000}", 6_624)] {
+            let f2_rels = format!("{prefix}<!DOCTYPE Relationships>{rels_two}");
+            let f2_base = measure_raw(f2_rels.as_bytes());
+            assert_eq!(f2_base, (7, expected_ns, false), "post-0 {prefix_label} baseline");
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(&f2_rels, bom_count) {
+                    if bom_count == 0 && enc != "utf8" {
+                        let expected_ticks = if enc == "utf16le" { 12 } else { 11 };
+                        assert_eq!(measure_raw(&raw), (expected_ticks, 13_184, false), "m5 {prefix_label} fallback ({enc}, bom=0)");
+                        assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "non-at-0 {prefix_label} fallback ({enc}, bom=0)");
+                    } else {
+                        assert_eq!(measure_raw(&raw), f2_base, "{prefix_label} ({enc}, bom={bom_count})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opc_rels_r9_m1_and_m3_counter_pins() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let limits = crate::Limits::default();
+        let measure_raw = |raw: &[u8]| -> (usize, usize, bool) {
+            match crate::scan::decode_strict(raw) {
+                Ok(text) => {
+                    let mut guard = ParseGuard::new(limits.events, limits.depth);
+                    let _ = parse_rels("", &text, limits.entries, &mut guard);
+                    (guard.events(), opc_namespace_work_limit(&text), guard.exhausted())
+                }
+                Err(crate::scan::DecodeError::Malformed(_)) => (0, 0, false),
+                Err(other) => panic!("unexpected decode error {other:?}"),
+            }
+        };
+        let rels_two = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        // Delta-7 Finding 1 (M1): U+2020-led 390-byte two-relationship body spends 7 OPC ticks and
+        // 6,240 namespace limit in the matching unmarked UTF-16 order vs 0 / 0 on marked forms.
+        let padded_rels = format!("  {rels_two} ").into_bytes();
+        assert_eq!(padded_rels.len(), 390);
+        for (is_le, bom_bytes) in [(true, [0xFFu8, 0xFE]), (false, [0xFEu8, 0xFF])] {
+            let units: Vec<u16> =
+                padded_rels.as_chunks::<2>().0.iter().map(|&p| if is_le { u16::from_le_bytes(p) } else { u16::from_be_bytes(p) }).collect();
+            let logical = String::from_utf16(&units).expect("valid BMP");
+            assert!(logical.starts_with('\u{2020}'));
+            for bom_count in 0..=2 {
+                let raw: Vec<u8> = bom_bytes
+                    .repeat(bom_count)
+                    .into_iter()
+                    .chain(logical.encode_utf16().flat_map(|u| if is_le { u.to_le_bytes() } else { u.to_be_bytes() }))
+                    .collect();
+                let expected = if bom_count == 0 { (7, 6_240, false) } else { (0, 0, false) };
+                assert_eq!(measure_raw(&raw), expected, "M1 rels is_le={is_le} bom={bom_count}");
+            }
+        }
+
+        // Delta-7 Finding 3 (m3): leading-NUL duplicate-ID (388 bytes) and missing-target (377
+        // bytes) rels parts spend 6 OPC ticks at 1/2 UTF-8 BOMs vs 1 / 0 ticks at 0 BOMs.
+        let dup_rels = format!("\0{}", rels_two.replacen("rId2", "rId1", 1)).into_bytes();
+        assert_eq!(dup_rels.len(), 388);
+        assert_eq!(measure_raw(&dup_rels).0, 1, "m3 dup-id bom=0 ticks");
+        for bom_count in 1..=2 {
+            assert_eq!(measure_raw(&[UTF8_BOM.repeat(bom_count), dup_rels.clone()].concat()).0, 6, "m3 dup-id bom={bom_count} ticks");
+        }
+        let dangling_rels = format!("\0{}", rels_two.replacen("docProps/core.xml", "no.xml", 1)).into_bytes();
+        assert_eq!(dangling_rels.len(), 377);
+        assert_eq!(measure_raw(&dangling_rels).0, 0, "m3 dangling bom=0 ticks");
+        for bom_count in 1..=2 {
+            assert_eq!(measure_raw(&[UTF8_BOM.repeat(bom_count), dangling_rels.clone()].concat()).0, 6, "m3 dangling bom={bom_count} ticks");
+        }
+    }
+
+    #[test]
+    fn opc_rels_reference_only_guard_ticks_and_budget_bound() {
+        // Round-8 Finding 5 (pre-existing residual retained with the 2,000,000 event bound kept):
+        // there is no UTF-16 reference detector and `parse_opc_children` retains `&` in the XML
+        // event walk so reference-only parts remain bounded by `limits.events` (`2,000,000`).
+        // Pin the exact OPC `ParseGuard` ticks across all 9 variants for the reviewer's table and
+        // the `999,999` / `1,000,000` x `&x;` budget transition.
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = UTF8_BOM.repeat(bom_count).into_iter().chain(s.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+        let limits = crate::Limits::default();
+        assert_eq!(limits.events, 2_000_000);
+        let measure_raw = |raw: &[u8]| -> (usize, usize, bool) {
+            match crate::scan::decode_strict(raw) {
+                Ok(text) => {
+                    let mut guard = ParseGuard::new(limits.events, limits.depth);
+                    let _ = parse_rels("", &text, limits.entries, &mut guard);
+                    (guard.events(), opc_namespace_work_limit(&text), guard.exhausted())
+                }
+                Err(crate::scan::DecodeError::Malformed(_)) => (0, 0, false),
+                Err(other) => panic!("unexpected decode error {other:?}"),
+            }
+        };
+
+        for (label, sample, le0_ticks, be0_ticks, other_ticks, le_be_ns) in [
+            ("&amp;", "&amp;", 3usize, 3usize, 2usize, 0usize),
+            ("&foo;", "&foo;", 3, 3, 2, 0),
+            (" &amp;", " &amp;", 4, 3, 3, 0),
+            ("&amp;&amp;", "&amp;&amp;", 5, 5, 3, 0),
+            ("&aNBSP;", "&a\u{00A0};", 0, 0, 2, 0),
+            ("x0&x;", "x\0&x;", 4, 3, 3, 0),
+            ("U+2600", "\u{2600}", 2, 1, 0, 0),
+            // Delta-7 Finding 1 (M1): lone U+413C gives raw `<A` (LE, 1 tick) / `A<` (BE, 2 ticks)
+            // with namespace limit 32 vs 0 on the other seven — belongs to F5's class, not the
+            // two-view no-markup exception.
+            ("U+413C", "\u{413C}", 1, 2, 0, 32),
+        ] {
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(sample, bom_count) {
+                    let (expected_ticks, expected_ns) = match (bom_count, enc) {
+                        (0, "utf16le") => (le0_ticks, le_be_ns),
+                        (0, "utf16be") => (be0_ticks, le_be_ns),
+                        _ => (other_ticks, 0),
+                    };
+                    assert_eq!(measure_raw(&raw), (expected_ticks, expected_ns, false), "F5 {label} ({enc}, bom={bom_count})");
+                    if bom_count == 0 && enc != "utf8" {
+                        assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "F5 {label} raw fallback ({enc})");
+                    }
+                }
+            }
+        }
+
+        // Budget transition at 999,999 vs 1,000,000 repetitions of `&x;` against limits.events = 2,000,000:
+        // unmarked LE/BE spend 1,999,999 (unexhausted) vs 2,000,000 (exhausted), while the other 7
+        // spend 1,000,000 vs 1,000,001 (both unexhausted).
+        for (count, le_be_expected, other_expected) in [
+            (999_999usize, (1_999_999usize, 0usize, false), (1_000_000usize, 0usize, false)),
+            (1_000_000, (2_000_000, 0, true), (1_000_001, 0, false)),
+        ] {
+            let s = "&x;".repeat(count);
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(&s, bom_count) {
+                    let expected = if bom_count == 0 && enc != "utf8" { le_be_expected } else { other_expected };
+                    assert_eq!(measure_raw(&raw), expected, "F5 {count}x&x; ({enc}, bom={bom_count})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn core_properties_role_classification_vs_extension_decoding() {
+        // Delta-8 Finding 7: distinguish loader extension decoding (`text_entry`, which already
+        // decodes readable `.xml`/`.rels` entries) from XML classification (`classified_xml_parts`).
+        // With an `application/octet-stream` override and only a part-level core-properties
+        // relationship, `docProps/core.xml` is decoded=true, classified=false, while
+        // `docProps/core.bin` is decoded=false, classified=false. A package-level internal
+        // core-properties relationship makes both true for both names.
+        use std::io::{Cursor, Write as _};
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        const REL_CORE: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+        const REL_DOC: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let build_pkg = |target: &str, package_level: bool| -> Package {
+            let ct = format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"<Override PartName="/{target}" ContentType="application/octet-stream"/>"#,
+                    r#"</Types>"#,
+                ),
+                target = target,
+            );
+            let pkg_rels = if package_level {
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL_DOC}" Target="word/document.xml"/><Relationship Id="rId2" Type="{REL_CORE}" Target="{target}"/></Relationships>"#
+                )
+            } else {
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL_DOC}" Target="word/document.xml"/></Relationships>"#
+                )
+            };
+            let doc_rels = if package_level {
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_string()
+            } else {
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rCore" Type="{REL_CORE}" Target="/{target}"/></Relationships>"#
+                )
+            };
+            let doc_xml = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#;
+            let core_body = r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#;
+
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, data) in [
+                ("[Content_Types].xml", ct.as_bytes()),
+                ("_rels/.rels", pkg_rels.as_bytes()),
+                ("word/document.xml", doc_xml.as_bytes()),
+                ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+                (target, core_body.as_bytes()),
+            ] {
+                w.start_file(name, opts).expect("start file");
+                w.write_all(data).expect("write file");
+            }
+            let bytes = w.finish().expect("finish zip").into_inner();
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            load(&bytes, &mut acc).expect("package loads")
+        };
+
+        for (target, part_level_decoded) in [("docProps/core.xml", true), ("docProps/core.bin", false)] {
+            let part_pkg = build_pkg(target, false);
+            let entry = part_pkg.entries.iter().find(|e| e.name == target).expect("target present");
+            assert_eq!(entry.decoded.is_some(), part_level_decoded, "part-level decoded for {target}");
+            assert!(!is_xml_part(&part_pkg, target), "part-level classified for {target}");
+
+            let root_pkg = build_pkg(target, true);
+            let entry = root_pkg.entries.iter().find(|e| e.name == target).expect("target present");
+            assert!(entry.decoded.is_some(), "package-level decoded for {target}");
+            assert!(is_xml_part(&root_pkg, target), "package-level classified for {target}");
+        }
     }
 }

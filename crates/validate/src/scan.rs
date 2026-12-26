@@ -450,6 +450,8 @@ pub(crate) struct PartScan {
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
     pub syntax_complete: bool,
+    #[cfg(test)]
+    pub events_spent: usize,
 }
 
 struct ElemId<'a> {
@@ -575,6 +577,11 @@ impl ParseGuard {
             Some(Exhaustion::Depth) => "depth",
             None => "event or depth",
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> usize {
+        self.events
     }
 }
 
@@ -883,6 +890,9 @@ struct State {
     fld_extra_end: usize,
     /// A noncanonical spelling makes field balance unreliable for this story (#8850).
     fld_noncanonical: bool,
+    /// A content entity reference had an unexamined or unresolved replacement
+    /// (`UncheckedReplacement` or `UnresolvedSubset`), so field markup in this part
+    /// cannot be completely observed (#8911).
     fld_state_unknown: bool,
     move_from_start: BTreeSet<DecimalId>,
     move_from_end: BTreeSet<DecimalId>,
@@ -943,6 +953,25 @@ pub(crate) enum DecodeError {
     IncompleteDeclaration,
 }
 
+/// The wire encoding determined from a BOM or aligned-at-0 UTF-16 `<` prefix, before consulting
+/// the XML declaration.
+#[derive(Clone, Copy)]
+enum WireEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl WireEncoding {
+    fn into_encoding(self) -> Encoding {
+        match self {
+            WireEncoding::Utf8 => Encoding::Utf8,
+            WireEncoding::Utf16Le => Encoding::Utf16Le,
+            WireEncoding::Utf16Be => Encoding::Utf16Be,
+        }
+    }
+}
+
 /// The encoding a part declares (or its shape when it has no declaration).
 enum Encoding {
     Utf8,
@@ -951,45 +980,65 @@ enum Encoding {
     Other(String),
 }
 
-/// Decode a part to text once, strictly: honour a byte-order mark, then the XML declaration
-/// (`UTF-8` / `UTF-16LE` / `UTF-16BE`), defaulting to UTF-8. Invalid UTF-8, an unpaired surrogate or
-/// a truncated trailing unit is a decode failure, never a lossy `U+FFFD` substitution. A part
-/// declaring an unsupported encoding is reported as such; every consumer reads the one decoded
-/// representation.
+/// Strip at most one residual BOM of `wire` after the initial BOM strip, matching the single
+/// leading U+FEFF that `quick_xml::Reader` and [`reader_counted_str`] discount.
+fn strip_residual_bom(wire: WireEncoding, rest: &[u8]) -> &[u8] {
+    match wire {
+        WireEncoding::Utf8 => rest.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(rest),
+        WireEncoding::Utf16Le => rest.strip_prefix(&[0xFF, 0xFE]).unwrap_or(rest),
+        WireEncoding::Utf16Be => rest.strip_prefix(&[0xFE, 0xFF]).unwrap_or(rest),
+    }
+}
+
+/// Decode a part to text once, strictly: honour a byte-order mark, then the aligned-at-0 UTF-16
+/// `<` prefix (`3C 00` / `00 3C`) and XML declaration (`UTF-8` / `UTF-16LE` / `UTF-16BE`),
+/// defaulting to UTF-8. Invalid UTF-8, an unpaired surrogate or a truncated trailing unit is a
+/// decode failure, never a lossy `U+FFFD` substitution. A part declaring an unsupported encoding
+/// is reported as such; every consumer reads the one decoded representation.
 pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
     let (encoding, rest) = xml_encoding(bytes)?;
     match encoding {
-        Encoding::Utf8 => std::str::from_utf8(rest).map(str::to_owned).map_err(|e| DecodeError::Malformed(format!("invalid UTF-8: {e}"))),
+        Encoding::Utf8 => {
+            let counted = strip_residual_bom(WireEncoding::Utf8, rest);
+            let text = std::str::from_utf8(counted).map_err(|e| DecodeError::Malformed(format!("invalid UTF-8: {e}")))?;
+            if rest.len() == counted.len() { Ok(text.to_owned()) } else { Ok(format!("\u{feff}{text}")) }
+        }
         Encoding::Utf16Le => decode_utf16_strict(rest, true),
         Encoding::Utf16Be => decode_utf16_strict(rest, false),
         Encoding::Other(enc) => Err(DecodeError::Unsupported(enc)),
     }
 }
 
+/// Determine the wire and declared encoding of `bytes`.
+///
+/// Recognized BOM signatures (`EF BB BF` UTF-8, `FF FE` UTF-16LE, `FE FF` UTF-16BE) run first and
+/// are never preempted by inference. For a BOM-less part (bytes not already carrying a recognized
+/// BOM signature), UTF-16 is claimed only when markup begins at byte 0 in an aligned UTF-16 view
+/// (`3C 00` for UTF-16LE or `00 3C` for UTF-16BE); every other BOM-less part takes the UTF-8
+/// fallback by construction. Declaration-anchored encoding handling runs after at-most-one
+/// residual BOM strip.
 fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
-    let (encoding, rest) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        (Encoding::Utf8, rest)
+    let (wire, rest) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        (WireEncoding::Utf8, rest)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        (Encoding::Utf16Le, rest)
+        (WireEncoding::Utf16Le, rest)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        (Encoding::Utf16Be, rest)
-    } else if bytes.starts_with(&[0x00, b'<']) {
-        (Encoding::Utf16Be, bytes)
+        (WireEncoding::Utf16Be, rest)
     } else if bytes.starts_with(&[b'<', 0x00]) {
-        (Encoding::Utf16Le, bytes)
+        (WireEncoding::Utf16Le, bytes)
+    } else if bytes.starts_with(&[0x00, b'<']) {
+        (WireEncoding::Utf16Be, bytes)
     } else {
-        match declared_encoding(bytes) {
-            Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
-            Declared::None => (Encoding::Utf8, bytes),
-            Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
-                "utf-8" | "utf8" => (Encoding::Utf8, bytes),
-                "utf-16le" => (Encoding::Utf16Le, bytes),
-                "utf-16be" => (Encoding::Utf16Be, bytes),
-                "utf-16" if bytes.starts_with(&[b'<', 0x00]) => (Encoding::Utf16Le, bytes),
-                "utf-16" => (Encoding::Utf16Be, bytes),
-                other => (Encoding::Other(other.to_string()), bytes),
-            },
-        }
+        (WireEncoding::Utf8, bytes)
+    };
+    let counted = strip_residual_bom(wire, rest);
+    let encoding = match declared_encoding(wire, counted) {
+        Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
+        Declared::None => wire.into_encoding(),
+        Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
+            "utf-8" | "utf8" | "utf-16le" | "utf-16be" | "utf-16" => wire.into_encoding(),
+            other => Encoding::Other(other.to_string()),
+        },
     };
     Ok((encoding, rest))
 }
@@ -1029,10 +1078,16 @@ pub(crate) enum DoctypeForm {
     Other,
 }
 
-/// The bytes `quick_xml::Reader` counts `buffer_position` against: it strips one leading U+FEFF
-/// without advancing the offset, so a second BOM left by `xml_encoding` shifts raw-text offsets.
-fn reader_counted_bytes(text: &str) -> &[u8] {
-    text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
+/// The text `quick_xml::Reader` counts against: it strips one leading U+FEFF without advancing
+/// `buffer_position`, so raw-text offsets and byte-derived budgets would otherwise shift when
+/// `xml_encoding` leaves a second BOM in the decoded text.
+pub(crate) fn reader_counted_str(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// The bytes `quick_xml::Reader` counts against (see [`reader_counted_str`]).
+pub(crate) fn reader_counted_bytes(text: &str) -> &[u8] {
+    reader_counted_str(text).as_bytes()
 }
 
 /// Look for a declaration at its XML prolog position and identify its form for grading.
@@ -1235,11 +1290,75 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// The `encoding` pseudo-attribute of an XML declaration, if the bytes begin with one. The header
-/// is ASCII in every encoding we accept, so a lossy read of the declaration slice is safe for
-/// detection. The declaration is scanned in full within [`DECLARATION_SCAN_BOUND`], not just its
-/// first 512 bytes (H6).
-fn declared_encoding(bytes: &[u8]) -> Declared {
+fn decode_u16(unit: [u8; 2], little_endian: bool) -> u16 {
+    if little_endian { u16::from_le_bytes(unit) } else { u16::from_be_bytes(unit) }
+}
+
+/// Parse the `encoding` pseudo-attribute from the body of an XML declaration (between `<?xml` and
+/// `?>`), requiring XML 1.0 whitespace before each pseudo-attribute name so neither lookalike
+/// attribute names nor quoted values match.
+fn extract_declared_encoding<I: Iterator<Item = char>>(chars: I) -> Declared {
+    let mut chars = chars.peekable();
+    loop {
+        let mut saw_ws = false;
+        while chars.next_if(|&c| xml_space(c)).is_some() {
+            saw_ws = true;
+        }
+        if chars.peek().is_none() || !saw_ws {
+            return Declared::None;
+        }
+        const TARGET: &[u8] = b"encoding";
+        let mut is_encoding = true;
+        let mut name_len = 0usize;
+        while let Some(&c) = chars.peek() {
+            if xml_space(c) || c == '=' {
+                break;
+            }
+            if c == '"' || c == '\'' {
+                return Declared::None;
+            }
+            if TARGET.get(name_len).copied().map(char::from) != Some(c) {
+                is_encoding = false;
+            }
+            name_len += 1;
+            chars.next();
+        }
+        is_encoding &= name_len == TARGET.len();
+        if name_len == 0 {
+            return Declared::None;
+        }
+        while chars.next_if(|&c| xml_space(c)).is_some() {}
+        if chars.next() != Some('=') {
+            return Declared::None;
+        }
+        while chars.next_if(|&c| xml_space(c)).is_some() {}
+        let Some(quote @ ('"' | '\'')) = chars.next() else {
+            return Declared::None;
+        };
+        let mut value = String::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == quote {
+                closed = true;
+                break;
+            }
+            if is_encoding {
+                value.push(c);
+            }
+        }
+        if !closed {
+            return Declared::None;
+        }
+        if is_encoding {
+            return Declared::Encoding(value);
+        }
+    }
+}
+
+/// The `encoding` pseudo-attribute of an XML declaration, if `bytes` (already post-BOM-accounting)
+/// begins at byte 0 with exact `<?xml` followed by XML 1.0 whitespace. The declaration is scanned
+/// in full within [`DECLARATION_SCAN_BOUND`] counted UTF-8 bytes, not just its first 512 bytes (H6).
+fn declared_encoding(wire: WireEncoding, bytes: &[u8]) -> Declared {
     observation_contract! {
         rules: "-";
         collections: "field.bytes*1";
@@ -1249,30 +1368,57 @@ fn declared_encoding(bytes: &[u8]) -> Declared {
         package_loss: "independent";
     }
 
-    let scan = &bytes[..bytes.len().min(DECLARATION_SCAN_BOUND)];
-    let Some(end) = find_bytes(scan, b"?>") else {
-        // No closing marker within the bound. If the input extends past the bound and looks like it
-        // began a declaration, it is unterminated: do not fall back to guessing UTF-8.
-        if bytes.len() > DECLARATION_SCAN_BOUND && find_bytes(scan, b"<?xml").is_some() {
-            return Declared::Unterminated;
+    match wire {
+        WireEncoding::Utf8 => {
+            if !matches!(bytes.strip_prefix(b"<?xml"), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                return Declared::None;
+            }
+            let scan = &bytes[..bytes.len().min(DECLARATION_SCAN_BOUND)];
+            let Some(end) = find_bytes(&scan[5..], b"?>") else {
+                return if bytes.len() > DECLARATION_SCAN_BOUND { Declared::Unterminated } else { Declared::None };
+            };
+            let body = String::from_utf8_lossy(&scan[5..5 + end]);
+            extract_declared_encoding(body.chars())
         }
-        return Declared::None;
-    };
-    let decl = String::from_utf8_lossy(&scan[..end]);
-    if !decl.trim_start().starts_with("<?xml") {
-        return Declared::None;
+        WireEncoding::Utf16Le | WireEncoding::Utf16Be => {
+            let little_endian = matches!(wire, WireEncoding::Utf16Le);
+            let (units, _) = bytes.as_chunks::<2>();
+            let starts_decl = units.len() >= 6
+                && b"<?xml".iter().enumerate().all(|(i, &b)| decode_u16(units[i], little_endian) == u16::from(b))
+                && matches!(decode_u16(units[5], little_endian), 0x20 | 0x09 | 0x0D | 0x0A);
+            if !starts_decl {
+                return Declared::None;
+            }
+            let mut utf8_len = 5usize;
+            let mut unit_idx = 5usize;
+            let mut prev_q = false;
+            let mut body_end = None;
+            let mut exceeded_bound = false;
+            for decoded in char::decode_utf16(units[5..].iter().map(|&u| decode_u16(u, little_endian))) {
+                let (ch, u8_len, u16_len) = match decoded {
+                    Ok(c) => (c, c.len_utf8(), c.len_utf16()),
+                    Err(_) => ('\u{FFFD}', '\u{FFFD}'.len_utf8(), 1),
+                };
+                if utf8_len + u8_len > DECLARATION_SCAN_BOUND {
+                    exceeded_bound = true;
+                    break;
+                }
+                utf8_len += u8_len;
+                if prev_q && ch == '>' {
+                    body_end = Some(unit_idx - 1);
+                    break;
+                }
+                prev_q = ch == '?';
+                unit_idx += u16_len;
+            }
+            let Some(end) = body_end else {
+                return if exceeded_bound { Declared::Unterminated } else { Declared::None };
+            };
+            extract_declared_encoding(
+                char::decode_utf16(units[5..end].iter().map(|&u| decode_u16(u, little_endian))).map(|r| r.unwrap_or('\u{FFFD}')),
+            )
+        }
     }
-    let Some(idx) = decl.find("encoding") else { return Declared::None };
-    let after = decl[idx + "encoding".len()..].trim_start();
-    let Some(after) = after.strip_prefix('=') else { return Declared::None };
-    let after = after.trim_start();
-    let Some(quote) = after.chars().next() else { return Declared::None };
-    if quote != '"' && quote != '\'' {
-        return Declared::None;
-    }
-    let rest = &after[quote.len_utf8()..];
-    let Some(end) = rest.find(quote) else { return Declared::None };
-    Declared::Encoding(rest[..end].to_string())
 }
 
 /// Decode strict UTF-16 (little-endian or big-endian) into a String, rejecting truncated units or unpaired surrogates.
@@ -1294,6 +1440,37 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
     String::from_utf16(&units).map_err(|_| DecodeError::Malformed("a UTF-16 part contains an unpaired surrogate".to_string()))
 }
 
+/// Classify a part with no `<` markup without running the XML event loop, so scanner event counts
+/// agree across BOM multiplicity on no-markup parts (R3). Returns `None` when `<` is present.
+fn no_markup_malformed_reason(counted: &str) -> Option<String> {
+    if counted.find('<').is_some() {
+        return None;
+    }
+    let trimmed = counted.trim_start_matches([' ', '\t', '\r', '\n']);
+    Some(if trimmed.is_empty() {
+        "the part has no document element".to_string()
+    } else if trimmed.starts_with('&') {
+        let mut probe = quick_xml::Reader::from_str(trimmed);
+        match probe.read_event() {
+            Err(e) => e.to_string(),
+            Ok(Event::GeneralRef(_)) => "a reference before the document element".to_string(),
+            _ => "text before the document element".to_string(),
+        }
+    } else {
+        "text before the document element".to_string()
+    })
+}
+
+fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
+    if unclosed {
+        Some("unclosed element at end of part".to_string())
+    } else if root_count == 0 {
+        Some("the part has no document element".to_string())
+    } else {
+        None
+    }
+}
+
 /// Scan one part. Well-formedness, illegal characters, namespace findings, structural findings and
 /// `XML-INVALID-CHAR` reference findings are added to `acc`; the collected story facts and every
 /// `r:id`/`r:embed`/`r:link` value come back on the `PartScan`.
@@ -1307,7 +1484,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         package_loss: "independent";
     }
 
-    let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
@@ -1334,6 +1510,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
+        #[cfg(test)]
+        events_spent: 0,
     };
     let mut root_count = 0usize;
     let mut events = 0usize;
@@ -1348,7 +1526,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // expansion (`package::load_rels`); the markup it delivers is not unexamined here.
     let rels_content_modelled = part.to_ascii_lowercase().ends_with(".rels") && expand_content_entities(text).is_some();
     let mut entity_refs = EntityRefNotes { unresolved_subset: false, unchecked_replacement: false, rels_content_modelled };
-    loop {
+    // Parts with no `<` markup cannot contain a document element, DOCTYPE, or facts. Classify them
+    // without spending XML scanner events so event budgets agree across BOM multiplicity (R3).
+    out.malformed = no_markup_malformed_reason(reader_counted_str(text));
+    let mut reader = XmlReader::new(text);
+    while out.malformed.is_none() {
         if events >= acc.limits.events {
             acc.note(format!("{part} has more than {} XML events; the rest of the part was not checked", acc.limits.events));
             acc.set_incomplete();
@@ -1569,30 +1751,34 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         }
         buf.clear();
     }
+    #[cfg(test)]
+    {
+        out.events_spent = events;
+    }
     flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
     if out.malformed.is_none() && !budget_stopped {
-        if !state.frames.is_empty() {
-            out.malformed = Some("unclosed element at end of part".to_string());
-        } else if root_count == 0 {
-            out.malformed = Some("the part has no document element".to_string());
-        }
+        out.malformed = eof_malformed_reason(!state.frames.is_empty(), root_count);
     }
-    // Pairing reports split into two classes. PREFIX-ESTABLISHED reports are true of the scanned
-    // prefix alone (monotone), so they are emitted on every scan. COMPLETION-DEPENDENT reports need
-    // the whole part; emitting them from a truncated state would invent findings the rest of the
-    // part might contradict. They are emitted only on a complete scan. A budget/cap stop already
-    // marked INCOMPLETE at its own site; on the malformed path, a discarded completion-dependent set
-    // that would have reported something marks the run INCOMPLETE below (the malformed part itself
-    // is Warning-only by calibration).
+    // Pairing reports split into three classes. PREFIX-ESTABLISHED reports are true of the scanned
+    // prefix alone (monotone), so they are emitted on every scan. Extra `w:fldChar` `end` reports
+    // need the whole XML walk (`xml_walk_complete`) with no unexamined/unresolved content entity
+    // reference (`!state.fld_state_unknown`), because a later noncanonical `w:fldCharType`
+    // observed by the ordinary field tracker suppresses them for the whole part (#8850, #8911).
+    // Attribute-path `UncheckedReplacement` leaves `out.syntax_complete` false without setting
+    // `state.fld_state_unknown` (an attribute value cannot introduce field markup), so gating
+    // `finish_extra_field_end` on `xml_walk_complete` keeps `syntax_complete`'s public semantics
+    // unchanged while preventing an attribute-only entity alias from suppressing a directly
+    // observed extra `end`.
+    // COMPLETION-DEPENDENT reports need the whole unskipped, uncapped part; emitting them from a
+    // truncated state would invent findings the rest of the part might contradict. A budget/cap
+    // stop already marked INCOMPLETE at its own site; on the malformed path, a withheld check that
+    // would have reported something marks the run INCOMPLETE below (the malformed part itself is
+    // Warning-only by calibration).
     let skipped_content = state.alt_noted;
-    let scan_complete = out.malformed.is_none()
-        && !budget_stopped
-        && !state.fact_capped
-        && !state.refs_capped
-        && !skipped_content
-        && !entity_refs.unchecked_replacement;
+    let xml_walk_complete = out.malformed.is_none() && !budget_stopped;
+    let scan_complete = xml_walk_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
-    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_refs.unchecked_replacement;
+    out.syntax_complete = xml_walk_complete && !entity_refs.unchecked_replacement;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
@@ -1610,6 +1796,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
     note_withheld(&state, part, acc);
     finish_prefix(&state, part, acc);
+    finish_extra_field_end(&state, part, xml_walk_complete, acc);
     note_scan_incomplete(part, &state, &out, scan_complete, skipped_content, acc);
     out.note_loss = note_loss(&state, role);
     out.facts = state.facts;
@@ -1669,6 +1856,7 @@ fn handle_general_ref_event(
                 acc.set_incomplete();
                 entity_refs.unresolved_subset = true;
             }
+            state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             mark_tc_unchecked_entity(state);
             false
@@ -1734,7 +1922,7 @@ fn mark_tc_unchecked_entity(state: &mut State) {
 fn note_scan_incomplete(part: &str, state: &State, out: &PartScan, scan_complete: bool, skipped_content: bool, acc: &mut Acc) {
     if scan_complete {
         finish_completion(state, part, acc);
-    } else if out.malformed.is_some() && completion_dependent_pending(state) {
+    } else if out.malformed.is_some() && (completion_dependent_pending(state) || extra_field_end_pending(state)) {
         // No INCOMPLETE is marked by a malformed part itself, but here a completion-dependent
         // pairing check could not run and would have reported something: the run could not examine
         // everything a finding depends on. Name the part and the check that could not complete.
@@ -4336,7 +4524,7 @@ fn report_unpaired(acc: &mut Acc, part: &str, tag: &str, set: &BTreeSet<DecimalI
         collections: "access.missing*1,type.BTreeSet*1,type.CompleteSet*1";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4352,7 +4540,7 @@ fn report_name_pairs(acc: &mut Acc, part: &str, tag: &str, names: &BTreeSet<Stri
         collections: "access.missing*1,type.BTreeSet*1,type.CompleteSet*1";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4397,7 +4585,7 @@ fn report_comment_ranges(
         collections: "access.missing*2,type.BTreeSet*2,type.CompleteSet*2";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4423,7 +4611,7 @@ fn report_bookmarks(
         collections: "access.missing*2,type.BTreeSet*2,type.CompleteSet*2";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4442,7 +4630,7 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
         collections: "access.into_complete_set*1,type.BTreeSet*1,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4453,15 +4641,17 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
 /// are monotone (a longer scan cannot make them false) and are emitted on every scan, complete or
 /// not. The rules in this class are:
 ///
-/// - `FLD-UNBALANCED` for a `w:fldChar` `end` seen at field depth 0 — field nesting is ordered, so
-///   the prefix proves the end is unbalanced unless a noncanonical field spelling makes the
-///   story's field balance unreliable.
 /// - `STRUCT-MOVE-UNPAIRED` for a duplicate move range-start id — once an id has appeared twice in
 ///   the prefix, the duplicate exists regardless of the rest.
 /// - `PARAID-DUP` for a repeated `w14:paraId` value in the part — same reasoning.
+///
+/// Extra `w:fldChar` `end` markers are NOT in this class: because a later noncanonical
+/// `w:fldCharType` observed by the ordinary field tracker suppresses them for the whole part
+/// (#8850), reporting them from a truncated prefix would not be monotone (#8911). They are emitted
+/// by [`finish_extra_field_end`].
 fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
     observation_contract! {
-        rules: "FLD-UNBALANCED,PARAID-DUP";
+        rules: "PARAID-DUP";
         collections: "field.move_start_ids*1,field.para_ids*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -4481,7 +4671,33 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
             );
         }
     }
-    if state.fld_extra_end > 0 && !state.fld_noncanonical {
+}
+
+/// Whether [`finish_extra_field_end`] would emit `FLD-UNBALANCED` once the XML walk completes.
+fn extra_field_end_pending(state: &State) -> bool {
+    state.fld_extra_end > 0 && !state.fld_noncanonical && !state.fld_state_unknown
+}
+
+/// Report extra `w:fldChar` `end` markers at field depth 0 only after the part's XML walk has
+/// completed (`xml_walk_complete`) and no content entity reference left field markup unexamined
+/// (`!state.fld_state_unknown`). Because a later noncanonical `w:fldCharType` spelling observed by
+/// the ordinary field tracker suppresses the report (#8850), emitting it on a truncated walk or
+/// with an unexamined/unresolved content entity reference violates prefix/budget monotonicity
+/// (#8911). It is gated on `xml_walk_complete` and `!state.fld_state_unknown` rather than
+/// `syntax_complete` or `scan_complete` so attribute-path unchecked entity replacements (which
+/// cannot introduce field markup), `mc:AlternateContent` blocks, and capped unrelated
+/// fact/reference tables keep the same full-part behaviour as before.
+fn finish_extra_field_end(state: &State, part: &str, xml_walk_complete: bool, acc: &mut Acc) {
+    observation_contract! {
+        rules: "FLD-UNBALANCED";
+        collections: "-";
+        scope: "source-local full XML walk; suppressed by a noncanonical w:fldCharType observed by the ordinary field tracker";
+        loss: "malformed XML; XML event/depth/declaration budget; unexpanded or unresolved content entity replacement";
+        fallback: "suppress extra-field-end on incomplete XML walk or unexpanded/unresolved content entity replacement; mark the part incomplete via budget, entity, or malformed pairing note";
+        package_loss: "independent";
+    }
+
+    if xml_walk_complete && extra_field_end_pending(state) {
         acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
     }
 }
@@ -4495,7 +4711,7 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
         collections: "field.bookmark_ends*2,field.bookmark_starts*2,field.comment_range_end_ids*2,field.comment_range_start_ids*2,field.move_from_end*2,field.move_from_names*2,field.move_from_start*2,field.move_to_end*2,field.move_to_names*2,field.move_to_start*2";
         scope: "intentional per-part pairing; counterpart CompleteSet constructed only behind completed uncapped scanner barrier";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate and extra-field-end findings survive";
+        fallback: "suppress completion-dependent absence on scan loss; independent finish_prefix duplicate findings survive";
         package_loss: "independent";
     }
 
@@ -4525,7 +4741,7 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
     if open(FAMILY_COMMENT) {
         report_comment_ranges(acc, part, &state.comment_range_start_ids, &state.comment_range_end_ids, &comment_starts, &comment_ends);
     }
-    if state.fld_depth > 0 && !state.fld_noncanonical && open(FAMILY_FIELD) {
+    if state.fld_depth > 0 && !state.fld_noncanonical && !state.fld_state_unknown && open(FAMILY_FIELD) {
         acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
     }
 }
@@ -5438,6 +5654,8 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
         package_loss: "independent";
     }
 
+    let counted = reader_counted_str(text);
+    counted.find('<')?;
     let mut reader = quick_xml::Reader::from_reader(text.as_bytes());
     let mut buf = Vec::new();
     let (entities, start, end) = loop {
@@ -5451,15 +5669,19 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
                 break (entities, at, usize::try_from(reader.buffer_position()).ok()?);
             }
             Event::Eof | Event::Start(_) | Event::Empty(_) => return None,
+            Event::Text(e) if !is_whitespace(&e) => return None,
             _ => {}
         }
         buf.clear();
     };
-    let mut out = String::from(text.get(..start)?);
+    let mut out = String::from(counted.get(..start)?);
     // Work bound: total bytes walked including intermediates, not just output size.
-    let work_limit = text.len().saturating_mul(2).saturating_add(8192);
+    let work_limit = counted.len().saturating_mul(2).saturating_add(8192);
     let mut work_done = out.len();
-    expand_into(text.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
+    expand_into(counted.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
+    if out.starts_with('\u{feff}') {
+        return None;
+    }
     Some(out)
 }
 
@@ -6434,6 +6656,695 @@ pub(crate) fn parse_custom_prop_names(text: &str, cap: usize, guard: &mut ParseG
 
 /// The custom-properties namespace (docProps/custom.xml).
 const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+/// The core-properties namespace (docProps/core.xml).
+pub(crate) const NS_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+/// The Dublin Core Terms namespace (`dcterms:created`, `dcterms:modified`, `dcterms:W3CDTF`).
+const NS_DCTERMS: &str = "http://purl.org/dc/terms/";
+/// The XML Schema Instance namespace (`xsi:type`).
+const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+/// Byte cap for a single captured core-property timestamp text value.
+const CORE_TIMESTAMP_VALUE_CAP: usize = 256;
+
+/// Which `dcterms:W3CDTF`-typed timestamp element in a core-properties part was observed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoreTimestampKind {
+    Created,
+    Modified,
+}
+
+impl CoreTimestampKind {
+    /// Display element name for diagnostics.
+    pub(crate) fn elem_name(self) -> &'static str {
+        match self {
+            Self::Created => "dcterms:created",
+            Self::Modified => "dcterms:modified",
+        }
+    }
+
+    /// Machine-readable path segment (`coreprops/{segment}/{reason}`).
+    pub(crate) fn path_segment(self) -> &'static str {
+        match self {
+            Self::Created => "dcterms-created",
+            Self::Modified => "dcterms-modified",
+        }
+    }
+}
+
+/// One `dcterms:created` or `dcterms:modified` element typed `dcterms:W3CDTF` extracted from a
+/// core-properties part. Direct character data is captured without whitespace trimming after
+/// XML 1.0 §2.11 physical line-ending normalization (`\r\n` and lone `\r` -> `\n`; `&#13;` stays `\r`).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CoreTimestamp {
+    pub kind: CoreTimestampKind,
+    /// Captured UTF-8 direct character data (prefix up to [`CORE_TIMESTAMP_VALUE_CAP`] bytes).
+    pub value: String,
+    /// True if the normalized direct character data exceeded [`CORE_TIMESTAMP_VALUE_CAP`] bytes.
+    pub truncated: bool,
+    /// Total UTF-8 byte length of normalized direct character data (saturating).
+    pub byte_len: usize,
+    /// True iff every normalized direct text byte omitted past [`CORE_TIMESTAMP_VALUE_CAP`] was an ASCII digit.
+    pub overflow_all_ascii_digits: bool,
+    /// True if the element contained a nested child element (`Start` or `Empty`).
+    pub has_child: bool,
+    /// True if the element contained an unresolvable general entity reference at any depth.
+    pub unresolved_entity: bool,
+}
+
+impl CoreTimestamp {
+    fn new(kind: CoreTimestampKind) -> Self {
+        Self {
+            kind,
+            value: String::new(),
+            truncated: false,
+            byte_len: 0,
+            overflow_all_ascii_digits: true,
+            has_child: false,
+            unresolved_entity: false,
+        }
+    }
+}
+
+/// Whether an element identity is the OOXML core-properties root `{NS_CORE_PROPS}coreProperties`.
+fn is_core_properties_root(id: &ElemId<'_>) -> bool {
+    id.ns == Some(NS_CORE_PROPS.as_bytes()) && id.local == "coreProperties"
+}
+
+/// Whether an element identity is a Markup Compatibility wrapper (`mc:AlternateContent`,
+/// `mc:Choice`, or `mc:Fallback`) whose unwrapping leaves its children at the enclosing depth.
+fn is_mc_wrapper(id: &ElemId<'_>) -> bool {
+    id.ns == Some(NS_MC.as_bytes()) && matches!(id.local.as_str(), "AlternateContent" | "Choice" | "Fallback")
+}
+
+/// Streaming state for [`parse_coreprops_timestamps`].
+struct CorePropsWalk {
+    depth: usize,
+    roots: usize,
+    in_root: bool,
+    foreign_root: bool,
+    /// Shallowest open non-MC ancestor depth strictly below `cp:coreProperties` (`>= 2`).
+    /// While `Some(_)`, an ordinary element separates any descendant from the core root,
+    /// so candidates inside skipped `mc:AlternateContent` branches lie outside the direct-child
+    /// carrier contract.
+    ordinary_ancestor_depth: Option<usize>,
+    alt_skipped_created: usize,
+    alt_skipped_modified: usize,
+    active: Option<CoreTimestamp>,
+    active_child_depth: usize,
+}
+
+impl CorePropsWalk {
+    fn record_alt_skipped(&mut self, kind: CoreTimestampKind) {
+        match kind {
+            CoreTimestampKind::Created => self.alt_skipped_created = self.alt_skipped_created.saturating_add(1),
+            CoreTimestampKind::Modified => self.alt_skipped_modified = self.alt_skipped_modified.saturating_add(1),
+        }
+    }
+
+    fn on_start(&mut self, e: &BytesStart<'_>, res: &NamespaceResolver, guard: &mut ParseGuard, alt: &mut AltSuppress) -> Option<bool> {
+        if self.depth == 0 {
+            if self.roots >= 1 {
+                return None;
+            }
+            self.roots += 1;
+        }
+        self.depth += 1;
+        if let Some(ts) = self.active.as_mut() {
+            if !guard.enter() {
+                return Some(false);
+            }
+            ts.has_child = true;
+            self.active_child_depth += 1;
+            return Some(true);
+        }
+        match aux_open(guard, alt, res, e, false)? {
+            AuxOpen::Stop => return Some(false),
+            AuxOpen::Skip => {
+                if self.depth == 1 {
+                    self.foreign_root = true;
+                } else if self.in_root && self.ordinary_ancestor_depth.is_none() {
+                    let id = resolve_elem(res, e.name());
+                    if !is_mc_wrapper(&id) {
+                        if let Some(kind) = skipped_alt_core_timestamp_kind(&id, e, res)? {
+                            self.record_alt_skipped(kind);
+                        }
+                        self.ordinary_ancestor_depth = Some(self.depth);
+                    }
+                }
+            }
+            AuxOpen::Process(id, attrs) => {
+                if self.depth == 1 {
+                    self.in_root = is_core_properties_root(&id);
+                    self.foreign_root = !self.in_root;
+                } else if self.in_root {
+                    if self.depth == 2
+                        && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
+                    {
+                        self.active = Some(CoreTimestamp::new(kind));
+                    }
+                    self.ordinary_ancestor_depth.get_or_insert(self.depth);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn on_empty(
+        &mut self,
+        e: &BytesStart<'_>,
+        res: &NamespaceResolver,
+        guard: &mut ParseGuard,
+        alt: &mut AltSuppress,
+    ) -> Option<(bool, Option<CoreTimestamp>)> {
+        if self.depth == 0 {
+            if self.roots >= 1 {
+                return None;
+            }
+            self.roots += 1;
+        }
+        if !guard.enter() {
+            return Some((false, None));
+        }
+        if let Some(ts) = self.active.as_mut() {
+            ts.has_child = true;
+            guard.leave();
+            return Some((true, None));
+        }
+        let open = aux_open(guard, alt, res, e, true);
+        guard.leave();
+        match open? {
+            AuxOpen::Stop => return Some((false, None)),
+            AuxOpen::Skip => {
+                if self.depth == 0 {
+                    self.foreign_root = true;
+                } else if self.in_root && self.ordinary_ancestor_depth.is_none() {
+                    let id = resolve_elem(res, e.name());
+                    if let Some(kind) = skipped_alt_core_timestamp_kind(&id, e, res)? {
+                        self.record_alt_skipped(kind);
+                    }
+                }
+            }
+            AuxOpen::Process(id, attrs) => {
+                if self.depth == 0 {
+                    self.foreign_root = !is_core_properties_root(&id);
+                } else if self.depth == 1
+                    && self.in_root
+                    && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
+                {
+                    return Some((true, Some(CoreTimestamp::new(kind))));
+                }
+            }
+        }
+        Some((true, None))
+    }
+
+    fn on_end(&mut self, local: &[u8], guard: &mut ParseGuard, alt: &mut AltSuppress) -> Option<CoreTimestamp> {
+        let mut inside_child = false;
+        let finished = if self.active.is_some() {
+            if self.active_child_depth > 0 {
+                self.active_child_depth -= 1;
+                inside_child = true;
+                None
+            } else {
+                self.active.take()
+            }
+        } else {
+            None
+        };
+        if !inside_child {
+            alt.close(local);
+        }
+        guard.leave();
+        if self.ordinary_ancestor_depth == Some(self.depth) {
+            self.ordinary_ancestor_depth = None;
+        }
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.in_root = false;
+            self.ordinary_ancestor_depth = None;
+        }
+        finished
+    }
+}
+
+/// Non-fatal coverage loss recorded during [`parse_coreprops_timestamps`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CorePropsLoss {
+    pub(crate) capped: bool,
+    pub(crate) ns_budget_exhausted: bool,
+    pub(crate) doctype_unevaluated: bool,
+    pub(crate) foreign_root: bool,
+    pub(crate) alt_skipped_created: usize,
+    pub(crate) alt_skipped_modified: usize,
+}
+
+/// Classification of a prolog `DOCTYPE` declaration in `core.xml`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorePropsDoctype {
+    Bare,
+    Unevaluated,
+}
+
+/// Well-formedness and walk state for [`parse_coreprops_timestamps`].
+struct CorePropsParseState {
+    walk: CorePropsWalk,
+    alt: AltSuppress,
+    at_start: bool,
+    doctype_seen: bool,
+    doctype_unevaluated: bool,
+    namespace_work: usize,
+    ns_budget_exhausted: bool,
+}
+
+impl CorePropsParseState {
+    fn loss(&self, capped: bool) -> CorePropsLoss {
+        CorePropsLoss {
+            capped,
+            ns_budget_exhausted: self.ns_budget_exhausted,
+            doctype_unevaluated: self.doctype_unevaluated,
+            foreign_root: self.walk.foreign_root,
+            alt_skipped_created: self.walk.alt_skipped_created,
+            alt_skipped_modified: self.walk.alt_skipped_modified,
+        }
+    }
+
+    /// Process one non-EOF XML event. Returns `None` on malformation, `Some((keep_going, finished))` otherwise.
+    fn step(
+        &mut self,
+        event: Event<'_>,
+        res: &NamespaceResolver,
+        guard: &mut ParseGuard,
+        counted: &[u8],
+        offset: usize,
+    ) -> Option<(bool, Option<CoreTimestamp>)> {
+        let result = match event {
+            Event::Start(e) => match coreprops_tag_well_formed(&e, res, &mut self.namespace_work) {
+                crate::package::OpcAttributesStatus::Valid => (self.walk.on_start(&e, res, guard, &mut self.alt)?, None),
+                crate::package::OpcAttributesStatus::Malformed => return None,
+                crate::package::OpcAttributesStatus::BudgetExhausted => {
+                    self.ns_budget_exhausted = true;
+                    (false, None)
+                }
+            },
+            Event::Empty(e) => match coreprops_tag_well_formed(&e, res, &mut self.namespace_work) {
+                crate::package::OpcAttributesStatus::Valid => self.walk.on_empty(&e, res, guard, &mut self.alt)?,
+                crate::package::OpcAttributesStatus::Malformed => return None,
+                crate::package::OpcAttributesStatus::BudgetExhausted => {
+                    self.ns_budget_exhausted = true;
+                    (false, None)
+                }
+            },
+            Event::End(e) => (true, self.walk.on_end(e.name().local_name().as_ref(), guard, &mut self.alt)),
+            Event::Text(e) => {
+                check_coreprops_text(&e, self.walk.depth)?;
+                append_core_timestamp_bytes(&mut self.walk.active, self.walk.active_child_depth, e.as_ref())?;
+                (true, None)
+            }
+            Event::CData(e) => {
+                (self.walk.depth > 0).then_some(())?;
+                append_core_timestamp_bytes(&mut self.walk.active, self.walk.active_child_depth, e.as_ref())?;
+                (true, None)
+            }
+            Event::GeneralRef(e) => {
+                (self.walk.depth > 0).then_some(())?;
+                append_core_timestamp_ref(&mut self.walk.active, self.walk.active_child_depth, &e)?;
+                (true, None)
+            }
+            Event::Comment(e) => ((!e.ends_with(b"-") && !e.windows(2).any(|w| w == b"--")).then_some(true)?, None),
+            Event::PI(e) => (coreprops_pi_well_formed(&e).then_some(true)?, None),
+            Event::Decl(e) => ((self.at_start && crate::package::opc_xml_decl_valid(&e)).then_some(true)?, None),
+            Event::DocType(e) => {
+                if self.doctype_seen || self.walk.depth > 0 || self.walk.roots > 0 {
+                    return None;
+                }
+                let kind = classify_coreprops_doctype(counted, offset, e.as_ref())?;
+                self.doctype_seen = true;
+                if kind == CorePropsDoctype::Unevaluated {
+                    self.doctype_unevaluated = true;
+                }
+                (true, None)
+            }
+            Event::Eof => (true, None),
+        };
+        self.at_start = false;
+        Some(result)
+    }
+}
+
+fn classify_coreprops_doctype(counted: &[u8], offset: usize, raw_decl: &[u8]) -> Option<CorePropsDoctype> {
+    if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+        return None;
+    }
+    let decl = std::str::from_utf8(raw_decl).ok()?.trim_matches(xml_space);
+    let (name, rest) = match decl.find(|ch| xml_space(ch) || ch == '[') {
+        Some(pos) => (&decl[..pos], &decl[pos..]),
+        None => (decl, ""),
+    };
+    if name.is_empty() || !crate::package::valid_element_name(name.as_bytes()) {
+        return None;
+    }
+    let tail = rest.trim_start_matches(xml_space);
+    if tail.is_empty() {
+        return Some(CorePropsDoctype::Bare);
+    }
+    let subset_tail = if tail.starts_with('[') {
+        tail
+    } else {
+        let after_ext = strip_coreprops_external_id(tail)?;
+        if after_ext.is_empty() {
+            return Some(CorePropsDoctype::Unevaluated);
+        }
+        after_ext
+    };
+    coreprops_internal_subset_framed(subset_tail).then_some(CorePropsDoctype::Unevaluated)
+}
+
+fn is_xml_pubid_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\r'
+            | '\n'
+            | 'a'..='z'
+            | 'A'..='Z'
+            | '0'..='9'
+            | '-'
+            | '\''
+            | '('
+            | ')'
+            | '+'
+            | ','
+            | '.'
+            | '/'
+            | ':'
+            | '='
+            | '?'
+            | ';'
+            | '!'
+            | '*'
+            | '#'
+            | '@'
+            | '$'
+            | '_'
+            | '%'
+    )
+}
+
+fn strip_coreprops_external_id(tail: &str) -> Option<&str> {
+    let (keyword, rest) = tail.split_once(xml_space)?;
+    let rest = rest.trim_start_matches(xml_space);
+    let system_part = match keyword {
+        "SYSTEM" => rest,
+        "PUBLIC" => {
+            let (pubid, after_pub) = split_quoted_literal(rest)?;
+            if !pubid.chars().all(is_xml_pubid_char) || !after_pub.starts_with(xml_space) {
+                return None;
+            }
+            after_pub.trim_start_matches(xml_space)
+        }
+        _ => return None,
+    };
+    let (_, after_sys) = split_quoted_literal(system_part)?;
+    Some(after_sys.trim_start_matches(xml_space))
+}
+
+fn coreprops_internal_subset_framed(tail: &str) -> bool {
+    let Some(mut s) = tail.strip_prefix('[') else {
+        return false;
+    };
+    loop {
+        s = s.trim_start_matches(xml_space);
+        if let Some(after_close) = s.strip_prefix(']') {
+            return after_close.is_empty();
+        }
+        let Some(next) = step_coreprops_subset_item(s) else {
+            return false;
+        };
+        s = next;
+    }
+}
+
+fn step_coreprops_subset_item(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix("<!--") {
+        let (body, after) = rest.split_once("-->")?;
+        return (!body.ends_with('-') && !body.as_bytes().windows(2).any(|w| w == b"--")).then_some(after);
+    }
+    if let Some(rest) = s.strip_prefix("<?") {
+        let (body, after) = rest.split_once("?>")?;
+        let target = body.split_once(xml_space).map_or(body, |(t, _)| t);
+        let valid = !target.eq_ignore_ascii_case("xml") && target.as_bytes().iter().all(|&b| b != b':') && craft_xml::is_name(target);
+        return valid.then_some(after);
+    }
+    if let Some(rest) = s.strip_prefix("<!") {
+        let end = find_decl_end_strict(rest.as_bytes())?;
+        let (keyword, body) = rest.get(..end)?.split_once(xml_space)?;
+        if !matches!(keyword, "ENTITY" | "ATTLIST" | "ELEMENT" | "NOTATION") || body.trim_matches(xml_space).is_empty() {
+            return None;
+        }
+        return rest.get(end + 1..);
+    }
+    if let Some(rest) = s.strip_prefix('%') {
+        let (name, after) = rest.split_once(';')?;
+        return (!name.is_empty() && craft_xml::is_name(name)).then_some(after);
+    }
+    None
+}
+
+fn find_decl_end_strict(bytes: &[u8]) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'<' {
+            return None;
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn coreprops_tag_well_formed(e: &BytesStart<'_>, res: &NamespaceResolver, namespace_work: &mut usize) -> crate::package::OpcAttributesStatus {
+    if matches!(crate::xml::resolve_element(res, e.name()).0, ResolveResult::Unknown(_)) || !crate::package::valid_element_name(e.name().as_ref()) {
+        return crate::package::OpcAttributesStatus::Malformed;
+    }
+    crate::package::opc_attributes_valid(res, e, namespace_work)
+}
+
+fn check_coreprops_text(e: &quick_xml::events::BytesText<'_>, depth: usize) -> Option<()> {
+    if depth == 0 { is_whitespace(e).then_some(()) } else { (!e.as_ref().windows(3).any(|w| w == b"]]>")).then_some(()) }
+}
+
+fn coreprops_pi_well_formed(e: &quick_xml::events::BytesPI<'_>) -> bool {
+    let target = e.target();
+    !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
+}
+
+/// Extract `dcterms:created` and `dcterms:modified` elements typed `dcterms:W3CDTF` under
+/// `cp:coreProperties` (capped). Raw text is preserved verbatim without trimming.
+/// Returns `None` if the XML does not parse or is not XML 1.0 well-formed.
+pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<(Vec<CoreTimestamp>, CorePropsLoss)> {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "parser.parse_coreprops_timestamps*1,type.Vec*4";
+        scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
+        loss: "source unavailable or malformed; unexpected document element; mc:AlternateContent-skipped timestamps; XML event/depth/namespace budget; element count cap; per-value capture cap";
+        fallback: "retain completed prefix elements on budget loss; record skipped timestamps under mc:AlternateContent; return per-value truncation and bounded overflow-shape facts so caller abstains/marks Incomplete on unresolved entities first, grades modified with a nested child as an observed nested-child error, grades truncated modified matching a measured overlong shape (G82 300 digits / G86 canonical UTC + 260 digits) as an observed overlong error, and abstains/marks Incomplete on any other truncated value";
+        package_loss: "independent";
+    }
+
+    if !text.chars().all(craft_xml::is_xml_char) {
+        return None;
+    }
+    let counted_str = reader_counted_str(text);
+    counted_str.find('<')?;
+    let counted = counted_str.as_bytes();
+    let mut reader = XmlReader::new(text);
+    let mut buf = Vec::new();
+    let mut out: Vec<CoreTimestamp> = Vec::new();
+    let mut capped = false;
+    let mut state = CorePropsParseState {
+        walk: CorePropsWalk {
+            depth: 0,
+            roots: 0,
+            in_root: false,
+            foreign_root: false,
+            ordinary_ancestor_depth: None,
+            alt_skipped_created: 0,
+            alt_skipped_modified: 0,
+            active: None,
+            active_child_depth: 0,
+        },
+        alt: AltSuppress::new(),
+        at_start: true,
+        doctype_seen: false,
+        doctype_unevaluated: false,
+        namespace_work: counted.len().saturating_mul(16),
+        ns_budget_exhausted: false,
+    };
+
+    loop {
+        if !guard.tick() {
+            break;
+        }
+        let offset = reader.buffer_position() as usize;
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(event) => event,
+            // The per-element declaration cap is our reader's limit, not a property of the document.
+            Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(_))) => {
+                state.ns_budget_exhausted = true;
+                break;
+            }
+            Err(_) => return None,
+        };
+        if matches!(event, Event::Eof) {
+            return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, state.loss(capped)));
+        }
+        let (keep_going, finished) = state.step(event, reader.resolver(), guard, counted, offset)?;
+        if let Some(ts) = finished {
+            if out.len() >= cap {
+                capped = true;
+            } else {
+                out.push(ts);
+            }
+        }
+        if !keep_going {
+            break;
+        }
+        buf.clear();
+    }
+    Some((out, state.loss(capped)))
+}
+
+/// Append UTF-8 text or CDATA bytes to an active core-property timestamp element, normalizing
+/// XML 1.0 §2.11 physical line endings (`\r\n` and lone `\r` -> `\n`) before bounded capture.
+/// Each `Event::Text` / `Event::CData` delivered by [`XmlReader`] (`quick-xml` `Reader<&[u8]>`
+/// with `allow_dangling_amp = false`) spans a maximal contiguous source run up to `<`, `&`, `]]>`,
+/// or EOF, so adjacent bytes of a physical `\r\n` pair cannot straddle two calls.
+fn append_core_timestamp_bytes(active: &mut Option<CoreTimestamp>, child_depth: usize, raw: &[u8]) -> Option<()> {
+    if let Some(ts) = active.as_mut()
+        && child_depth == 0
+    {
+        let chunk = std::str::from_utf8(raw).ok()?;
+        let bytes = chunk.as_bytes();
+        let mut pos = 0;
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\r' {
+                if pos < i {
+                    append_bounded_timestamp(ts, chunk.get(pos..i)?);
+                }
+                append_bounded_timestamp(ts, "\n");
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                pos = i;
+            } else {
+                i += 1;
+            }
+        }
+        if pos < chunk.len() {
+            append_bounded_timestamp(ts, chunk.get(pos..)?);
+        }
+    }
+    Some(())
+}
+
+/// Resolve and append a character or predefined XML entity reference inside an active core-property timestamp.
+/// Character references are validated everywhere in the document so illegal code points cannot claim completion.
+/// Unresolved general entity references are recorded at any nesting depth inside the active timestamp while text
+/// capture and byte counting remain restricted to direct text (`child_depth == 0`).
+fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: usize, e: &quick_xml::events::BytesRef<'_>) -> Option<()> {
+    match e.resolve_char_ref() {
+        Ok(Some(ch)) => {
+            if !craft_xml::is_xml_char(ch) {
+                return None;
+            }
+            if let Some(ts) = active.as_mut().filter(|_| child_depth == 0) {
+                let mut tmp = [0u8; 4];
+                append_bounded_timestamp(ts, ch.encode_utf8(&mut tmp));
+            }
+        }
+        Ok(None) => {
+            if let Some(ts) = active.as_mut() {
+                let predefined = match e.as_ref() {
+                    b"lt" => Some("<"),
+                    b"gt" => Some(">"),
+                    b"amp" => Some("&"),
+                    b"quot" => Some("\""),
+                    b"apos" => Some("'"),
+                    _ => None,
+                };
+                match predefined {
+                    Some(text) if child_depth == 0 => append_bounded_timestamp(ts, text),
+                    Some(_) => {}
+                    None => ts.unresolved_entity = true,
+                }
+            }
+        }
+        Err(_) => return None,
+    }
+    Some(())
+}
+
+/// Identify a `dcterms:created` or `dcterms:modified` element skipped under `mc:AlternateContent`
+/// whose `xsi:type` resolves to `{NS_DCTERMS}W3CDTF`.
+/// Returns `None` if reading attributes fails (malformed XML).
+fn skipped_alt_core_timestamp_kind(id: &ElemId<'_>, e: &BytesStart<'_>, res: &NamespaceResolver) -> Option<Option<CoreTimestampKind>> {
+    if id.ns != Some(NS_DCTERMS.as_bytes()) || !matches!(id.local.as_str(), "created" | "modified") {
+        return Some(None);
+    }
+    let attrs = attrs_of(e)?;
+    Some(core_timestamp_kind(id, &attrs, res))
+}
+
+/// Match `dcterms:created` or `dcterms:modified` carrying `xsi:type` resolved to `{NS_DCTERMS}W3CDTF`.
+fn core_timestamp_kind(id: &ElemId<'_>, attrs: &[Attribute<'_>], res: &NamespaceResolver) -> Option<CoreTimestampKind> {
+    if id.ns != Some(NS_DCTERMS.as_bytes()) {
+        return None;
+    }
+    let kind = match id.local.as_str() {
+        "created" => CoreTimestampKind::Created,
+        "modified" => CoreTimestampKind::Modified,
+        _ => return None,
+    };
+    let xsi_type = attr_ns_value(attrs, res, NS_XSI, b"type")?;
+    let qname = xsi_type.operative()?.trim_matches(xml_space);
+    if qname.is_empty() {
+        return None;
+    }
+    let (ns, local) = crate::xml::resolve_element(res, QName(qname.as_bytes()));
+    if ns_matches(ns, NS_DCTERMS) && local.as_ref() == b"W3CDTF" { Some(kind) } else { None }
+}
+
+/// Append `chunk` into `ts` without exceeding [`CORE_TIMESTAMP_VALUE_CAP`] bytes in `ts.value` or
+/// splitting a UTF-8 code point, while retaining total UTF-8 byte length and whether every byte
+/// omitted past the cap was an ASCII digit.
+fn append_bounded_timestamp(ts: &mut CoreTimestamp, chunk: &str) {
+    ts.byte_len = ts.byte_len.saturating_add(chunk.len());
+    if ts.truncated {
+        if !chunk.as_bytes().iter().all(u8::is_ascii_digit) {
+            ts.overflow_all_ascii_digits = false;
+        }
+        return;
+    }
+    if ts.value.len().saturating_add(chunk.len()) <= CORE_TIMESTAMP_VALUE_CAP {
+        ts.value.push_str(chunk);
+        return;
+    }
+    ts.truncated = true;
+    let mut split = 0;
+    for (idx, ch) in chunk.char_indices() {
+        if ts.value.len().saturating_add(idx + ch.len_utf8()) > CORE_TIMESTAMP_VALUE_CAP {
+            break;
+        }
+        split = idx + ch.len_utf8();
+    }
+    ts.value.push_str(&chunk[..split]);
+    if !chunk.as_bytes()[split..].iter().all(u8::is_ascii_digit) {
+        ts.overflow_all_ascii_digits = false;
+    }
+}
 
 /// Shared walker for the two name-list parts: collect the name
 /// attribute of every `elem` element in namespace `ns` — as a
@@ -6914,6 +7825,546 @@ mod tests {
     }
 
     #[test]
+    fn decode_strict_bomless_utf16_aligned_at_zero_only() {
+        let to_utf16 = |s: &str, le: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
+        // Retained aligned-at-0 claim (`3C 00` LE / `00 3C` BE): valid XML, CJK-namespaced root,
+        // PI-prefixed XML, complete rejected triples, and truncated openers starting with `<` at
+        // byte 0 decode strictly as UTF-16, fail strictly on truncation or unpaired surrogates,
+        // and recover the valid prefix.
+        for xml in [
+            "<r/>",
+            r#"<雪:coreProperties xmlns:雪="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
+            "<?\u{013C}\u{4141}?><r/>",
+            "<?\u{3C01}\u{4141}?><r/>",
+            "<1>",
+            "<1/>",
+            "<!>",
+            "<a@>",
+            "<a<>",
+            "<",
+            "<!",
+            "<?",
+            "</",
+            "<a",
+        ] {
+            for le in [true, false] {
+                let raw = to_utf16(xml, le);
+                assert_eq!(decode_strict(&raw), Ok(xml.to_string()), "at-0 xml={xml:?}, le={le}");
+                assert_eq!(decoded_prefix(&raw).as_deref(), Some(xml), "at-0 prefix xml={xml:?}, le={le}");
+
+                let mut truncated = raw.clone();
+                truncated.push(0x00);
+                assert!(
+                    matches!(decode_strict(&truncated), Err(DecodeError::Malformed(msg)) if msg.contains("truncated unit")),
+                    "truncated at-0 xml={xml:?}, le={le}"
+                );
+                assert_eq!(decoded_prefix(&truncated).as_deref(), Some(xml), "truncated prefix xml={xml:?}, le={le}");
+
+                let mut surrogate = raw;
+                surrogate.extend_from_slice(&if le { 0xD800u16.to_le_bytes() } else { 0xD800u16.to_be_bytes() });
+                assert!(
+                    matches!(decode_strict(&surrogate), Err(DecodeError::Malformed(msg)) if msg.contains("unpaired surrogate")),
+                    "surrogate at-0 xml={xml:?}, le={le}"
+                );
+                assert_eq!(decoded_prefix(&surrogate).as_deref(), Some(xml), "surrogate prefix xml={xml:?}, le={le}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_strict_bomless_utf16_leading_whitespace_takes_utf8_fallback() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let to_utf16 = |s: &str, le: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
+        // Accepted limitation under the scope cut: genuine BOM-less UTF-16 with leading XML
+        // whitespace is missed and takes the UTF-8 fallback at 0 BOMs (matching 1-BOM UTF-8 on
+        // the raw bytes), while BOM-bearing UTF-16 (1/2 BOMs) decodes normally.
+        for prefix in [" ", "\t", "\r", "\n", " \t\r\n"] {
+            let xml = format!("{prefix}<r/>");
+            for le in [true, false] {
+                let raw = to_utf16(&xml, le);
+                let expected_utf8 = String::from_utf8(raw.clone()).expect("ASCII UTF-16 bytes are valid UTF-8");
+                assert_eq!(decode_strict(&raw), Ok(expected_utf8.clone()), "leading-ws fallback prefix={prefix:?}, le={le}");
+                assert_eq!(
+                    decode_strict(&[UTF8_BOM, &raw].concat()),
+                    Ok(expected_utf8.clone()),
+                    "leading-ws raw utf8-bom1 prefix={prefix:?}, le={le}"
+                );
+                assert_eq!(decoded_prefix(&raw).as_deref(), Some(expected_utf8.as_str()), "leading-ws prefix={prefix:?}, le={le}");
+
+                let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
+                let marked = [bom, &raw].concat();
+                assert_eq!(decode_strict(&marked), Ok(xml.clone()), "marked leading-ws prefix={prefix:?}, le={le}");
+                let mut truncated = marked.clone();
+                truncated.push(0x00);
+                assert!(matches!(decode_strict(&truncated), Err(DecodeError::Malformed(_))), "marked trunc prefix={prefix:?}, le={le}");
+                assert_eq!(decoded_prefix(&truncated).as_deref(), Some(xml.as_str()), "marked trunc prefix={prefix:?}, le={le}");
+                let mut surrogate = marked;
+                surrogate.extend_from_slice(&if le { 0xD800u16.to_le_bytes() } else { 0xD800u16.to_be_bytes() });
+                assert!(matches!(decode_strict(&surrogate), Err(DecodeError::Malformed(_))), "marked surr prefix={prefix:?}, le={le}");
+                assert_eq!(decoded_prefix(&surrogate).as_deref(), Some(xml.as_str()), "marked surr prefix={prefix:?}, le={le}");
+            }
+        }
+        // No-markup whitespace-only BOM-less byte pairs and stray-NUL controls without an at-0
+        // `3C 00`/`00 3C` prefix stay on the UTF-8 fallback.
+        for ws in [" ", "\t", "\r", "\n", "\r\n\t "] {
+            for le in [true, false] {
+                let raw = to_utf16(ws, le);
+                let expected_utf8 = String::from_utf8(raw.clone()).expect("ASCII UTF-16 bytes are valid UTF-8");
+                assert_eq!(decode_strict(&raw), Ok(expected_utf8.clone()), "ws-only fallback ws={ws:?}, le={le}");
+                assert_eq!(decoded_prefix(&raw).as_deref(), Some(expected_utf8.as_str()), "ws-only fallback ws={ws:?}, le={le}");
+            }
+        }
+        for (raw, expected) in [
+            (&[0x00, b'\n'][..], "\0\n"),
+            (&[b'\n', 0x00], "\n\0"),
+            (b" \0<r/>", " \0<r/>"),
+            (b"\0 <r/>", "\0 <r/>"),
+            (&[0x00, 0x00, 0x00, b'<'], "\0\0\0<"),
+            (&[0x00, 0x00, b'<', 0x00], "\0\0<\0"),
+            (&[0x00, 0x00], "\0\0"),
+            (&[b'\n', 0x00, b'a'], "\n\0a"),
+            (b"", ""),
+        ] {
+            assert_eq!(decode_strict(raw), Ok(expected.to_string()), "control={raw:?}");
+        }
+    }
+
+    #[test]
+    fn decode_strict_bomless_utf16_non_at_zero_takes_utf8_fallback() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let to_utf16 = |s: &str, le: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
+        // Under the scope cut, no BOM-less byte pattern past byte 0 may claim UTF-16. Every
+        // non-at-0 pre-markup sample (not carrying a recognized BOM signature) takes the UTF-8
+        // fallback by construction, matching prepending a UTF-8 BOM to those raw bytes, while
+        // BOM-bearing UTF-16 (1/2 BOMs) decodes normally.
+        for sample in [
+            "\r\n\u{00A0}<!DOCTYPE cp:coreProperties><r/>",
+            "\r\n\u{2003}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{00A0}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{2003}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{0100}<!DOCTYPE cp:coreProperties><r/>",
+            "\r\n\u{0100}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{0100}<r/>",
+            "\u{0000}<!DOCTYPE cp:coreProperties><r/>",
+            "x<!DOCTYPE cp:coreProperties><r/>",
+            "\r\n\u{1F600}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{1F600}<!DOCTYPE cp:coreProperties><r/>",
+            "\r\n\u{00A0}<r/>",
+            "\u{013C}\u{4141}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{3C01}\u{4141}<!DOCTYPE cp:coreProperties><r/>",
+        ] {
+            for le in [true, false] {
+                let raw = to_utf16(sample, le);
+                let raw_with_utf8_bom = [UTF8_BOM, &raw].concat();
+                assert_eq!(decode_strict(&raw), decode_strict(&raw_with_utf8_bom), "bomless fallback sample={sample:?}, le={le}");
+                assert_eq!(decoded_prefix(&raw), decoded_prefix(&raw_with_utf8_bom), "bomless prefix sample={sample:?}, le={le}");
+
+                let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
+                let marked = [bom, &raw].concat();
+                assert_eq!(decode_strict(&marked), Ok(sample.to_string()), "marked sample={sample:?}, le={le}");
+                assert_eq!(decoded_prefix(&marked).as_deref(), Some(sample), "marked prefix sample={sample:?}, le={le}");
+            }
+        }
+        // Stray-byte and interior-NUL UTF-8 controls stay UTF-8.
+        for raw in
+            [&b" \0ab<\0"[..], b"\0 ab\0<", b" \0<r>foo<\0/r>", b"<r>a\0</r>b", b"<r>x<\0a\0</r>", b"fo<r>x<\0!\0>", b"\r\n\0<r/>", b"\r\n<\0r/>"]
+        {
+            let expected = std::str::from_utf8(raw).expect("valid utf8 control");
+            assert_eq!(decode_strict(raw), Ok(expected.to_string()), "control={raw:?}");
+            assert_eq!(decoded_prefix(raw).as_deref(), Some(expected), "prefix control={raw:?}");
+        }
+        // BOM-bearing UTF-16 truncation or unpaired surrogate after pre-markup units still fails
+        // strictly and recovers the valid prefix.
+        for sample in ["\r\n\u{00A0}<r/>", "\u{0100}<!DOCTYPE cp:coreProperties><r/>"] {
+            for le in [true, false] {
+                let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
+                let mut trunc = [bom, &to_utf16(sample, le)].concat();
+                trunc.push(0x01);
+                assert!(
+                    matches!(decode_strict(&trunc), Err(DecodeError::Malformed(msg)) if msg.contains("truncated unit")),
+                    "marked trunc {sample:?} le={le}"
+                );
+                assert_eq!(decoded_prefix(&trunc).as_deref(), Some(sample), "marked trunc prefix {sample:?} le={le}");
+                let mut surr = [bom, &to_utf16(sample, le)].concat();
+                surr.extend_from_slice(&if le { 0xD800u16.to_le_bytes() } else { 0xD800u16.to_be_bytes() });
+                assert!(
+                    matches!(decode_strict(&surr), Err(DecodeError::Malformed(msg)) if msg.contains("unpaired surrogate")),
+                    "marked surr {sample:?} le={le}"
+                );
+                assert_eq!(decoded_prefix(&surr).as_deref(), Some(sample), "marked surr prefix {sample:?} le={le}");
+            }
+        }
+        // Incomplete post-0 byte sequences stay on the UTF-8 fallback.
+        assert_eq!(decode_strict(&[0x0D, 0x00, 0x0A, 0x00, 0x09, 0x00, 0x20, 0x00, 0x3C]), Ok("\r\0\n\0\t\0 \0<".to_string()));
+        assert_eq!(decode_strict(&[0x00, 0x0D, 0x00, 0x0A, 0x00, 0x09, 0x00, 0x20, 0x00]), Ok("\0\r\0\n\0\t\0 \0".to_string()));
+    }
+
+    #[test]
+    fn decode_strict_bomless_fallback_non_at_zero_controls() {
+        // Round-8 Finding 1 tripwire shapes and earlier non-at-0 controls all stay on the UTF-8
+        // fallback by construction because their first two bytes are neither `3C 00` nor `00 3C`.
+        for raw in [
+            &b"\0x<\0a\0>\0"[..],
+            b"x\0\0<\0a\0>",
+            b"\0&amp;<\0a\0>\0",
+            b"x\0&amp;y\0<\0a\0>\0",
+            b"\0 <\0a\0>\0",
+            b" \0<!DOCTYPE r><r/>xx<\0a\0>\0",
+            b"\0a\0<r/>",
+            "<é><\0a\0>\0</é>".as_bytes(),
+            "a<é><\0a\0>\0</é>".as_bytes(),
+            "<雪><\0a\0>\0</雪>".as_bytes(),
+            "<\u{10000}><\0a\0>\0</\u{10000}>".as_bytes(),
+            &[0x00, 0x20, 0x00, 0x3C],
+            &[0x20, 0x00, 0x3C, 0x00],
+            b"\0 \0<r/>",
+            b" \0<1>x<\0a\0>\0",
+            b" \0<>xx<\0a\0>\0",
+        ] {
+            let expected = std::str::from_utf8(raw).expect("valid utf8 control");
+            assert_eq!(decode_strict(raw), Ok(expected.to_string()), "control={raw:?}");
+            assert_eq!(decoded_prefix(raw).as_deref(), Some(expected), "prefix control={raw:?}");
+        }
+        // Trailing 0xFF: stays UTF-8, reports invalid UTF-8 at index 26, and recovers the prefix.
+        let ff_payload = [b" \0<!DOCTYPE r><r/>xx<\0a\0>\0".as_slice(), &[0xFF]].concat();
+        assert!(
+            matches!(decode_strict(&ff_payload), Err(DecodeError::Malformed(ref msg)) if msg.contains("invalid UTF-8") && msg.ends_with("index 26")),
+            "ff_payload: {:?}",
+            decode_strict(&ff_payload)
+        );
+        assert_eq!(decoded_prefix(&ff_payload).as_deref(), Some(" \0<!DOCTYPE r><r/>xx<\0a\0>\0"));
+
+        // No-markup parts without recognized BOM signatures stay on the UTF-8 fallback at 0 BOMs.
+        assert_eq!(decode_strict(&[b'a', 0x00]), Ok("a\0".to_string()));
+        assert_eq!(decode_strict(&[0x00, b'a']), Ok("\0a".to_string()));
+        assert_eq!(decode_strict(&[0x03, 0x20]), Ok("\x03 ".to_string()));
+        assert_eq!(decode_strict(&[0x20, 0x03]), Ok(" \x03".to_string()));
+        for (raw, expected_idx) in [(&[0xA0u8, 0x00][..], "index 0"), (&[0x00, 0xA0], "index 1")] {
+            assert!(
+                matches!(decode_strict(raw), Err(DecodeError::Malformed(msg)) if msg.contains("invalid UTF-8") && msg.ends_with(expected_idx)),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_strict_bomless_at_zero_collision_controls() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        // Retained at-0 collision probe: raw bytes beginning `3C 00` (`<\0...`) claim UTF-16LE and
+        // raw bytes beginning `00 3C` (`\0<...`) claim UTF-16BE at 0 BOMs, whereas prepending a
+        // UTF-8 BOM keeps the UTF-8 reading.
+        for (raw, expected_bom0, expected_bom1) in
+            [(&[0x3Cu8, 0x00][..], "<", "<\0"), (&[0x00, 0x3C], "<", "\0<"), (b"<\0a/>x", "<\u{2F61}\u{783E}", "<\0a/>x")]
+        {
+            assert_eq!(decode_strict(raw), Ok(expected_bom0.to_string()), "at-0 bom0 {raw:?}");
+            assert_eq!(decode_strict(&[UTF8_BOM, raw].concat()), Ok(expected_bom1.to_string()), "at-0 bom1 {raw:?}");
+        }
+        for (raw, expected_bom1) in [
+            (&b"<\0r/>"[..], "<\0r/>"),
+            (b"\0<1/>", "\0<1/>"),
+            (b"\0<\0a\0<r/>", "\0<\0a\0<r/>"),
+            (b"\0<!DOCTYPE cp:coreProperties><r/>", "\0<!DOCTYPE cp:coreProperties><r/>"),
+        ] {
+            assert!(
+                matches!(decode_strict(raw), Err(DecodeError::Malformed(msg)) if msg.contains("truncated unit")),
+                "odd-length at-0 {raw:?} fails UTF-16 truncation"
+            );
+            assert_eq!(decode_strict(&[UTF8_BOM, raw].concat()), Ok(expected_bom1.to_string()), "at-0 bom1 {raw:?}");
+        }
+        assert!(
+            matches!(decode_strict(b"\0<!DOCTYPE cp:coreProperties><r/> "), Ok(s) if s.starts_with('<') && !s.contains('\0')),
+            "even-length 34-byte 00 3C payload is claimed BE and drops NUL"
+        );
+        // Delta-7 Finding 3 (m3): `b"<\0\0\0"` still decodes a NUL under the LE claim, `b"<\0p:x/> "`
+        // loses both `p:x` and NUL, and declaration handling preempts odd-length UTF-16 truncation
+        // to `Unsupported("windows-1252")` on 99-byte unmarked LE/BE + `0x78`.
+        assert_eq!(decode_strict(b"<\0\0\0"), Ok("<\0".to_string()));
+        assert_eq!(decode_strict(&[UTF8_BOM, b"<\0\0\0"].concat()), Ok("<\0\0\0".to_string()));
+        assert!(matches!(decode_strict(b"<\0p:x/> "), Ok(s) if s.starts_with('<') && !s.contains('\0')));
+        let unsup = r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#;
+        for (label, mut raw) in [
+            ("LE+0x78", unsup.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()),
+            ("BE+0x78", unsup.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>()),
+        ] {
+            raw.push(0x78);
+            assert_eq!(raw.len(), 99, "{label} length");
+            assert_eq!(decode_strict(&raw), Err(DecodeError::Unsupported("windows-1252".to_string())), "m3 decl preemption {label}");
+            assert!(decode_strict(&[UTF8_BOM, &raw].concat()).is_ok(), "m3 UTF-8 BOM control decodes with NULs {label}");
+        }
+    }
+
+    #[test]
+    fn decode_strict_bom_signature_preemption_controls() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        // Finding 6 + delta-7 Finding 2 (M2) signature preemption: BOM signatures run before
+        // inference and are unchanged.
+        let ef_bb_bf_a0 = [0xEFu8, 0xBB, 0xBF, 0xA0];
+        for (extra, expected_idx) in [(0usize, "index 0"), (1, "index 0"), (2, "index 3")] {
+            let raw = [UTF8_BOM.repeat(extra), ef_bb_bf_a0.to_vec()].concat();
+            assert!(matches!(decode_strict(&raw), Err(DecodeError::Malformed(msg)) if msg.ends_with(expected_idx)), "EFBBBF A0 +{extra}");
+        }
+        let ef_bb_bf_20 = [0xEFu8, 0xBB, 0xBF, 0x20];
+        assert_eq!(decode_strict(&ef_bb_bf_20), Ok(" ".to_string()));
+        assert_eq!(decode_strict(&[UTF8_BOM, &ef_bb_bf_20].concat()), Ok("\u{feff} ".to_string()));
+        assert_eq!(decode_strict(&[UTF8_BOM, UTF8_BOM, &ef_bb_bf_20].concat()), Ok("\u{feff}\u{feff} ".to_string()));
+        // Lone U+FFFE in LE (`FE FF`) and BE (`FF FE`) reads as an empty opposite-order BOM.
+        for bom_bytes in [[0xFEu8, 0xFF], [0xFF, 0xFE]] {
+            assert_eq!(decode_strict(&bom_bytes), Ok(String::new()));
+            assert!(matches!(decode_strict(&[UTF8_BOM, &bom_bytes].concat()), Err(DecodeError::Malformed(msg)) if msg.ends_with("index 0")));
+        }
+        // M2: prepended `EF BB BF` before an ASCII root (even byte length) or `U+FFFE` before a
+        // byte-swapped ASCII root selects a clean document in the matching unmarked UTF-16 order.
+        let clean = "<r/>";
+        let sig_bytes = [UTF8_BOM, b" ", clean.as_bytes()].concat(); // 8 bytes -> even
+        let be_units: Vec<u16> = sig_bytes.as_chunks::<2>().0.iter().map(|&p| u16::from_be_bytes(p)).collect();
+        let be_logical = String::from_utf16(&be_units).expect("valid BMP");
+        assert!(be_logical.starts_with("\u{EFBB}\u{BF20}"));
+        let be_raw: Vec<u8> = be_logical.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(decode_strict(&be_raw), Ok(" <r/>".to_string()));
+        let swapped: String = String::from_utf16(&clean.encode_utf16().map(u16::swap_bytes).collect::<Vec<_>>()).expect("valid BMP");
+        let fffe_swapped = format!("\u{FFFE}{swapped}");
+        let le_raw: Vec<u8> = fffe_swapped.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be_raw_fffe: Vec<u8> = fffe_swapped.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(decode_strict(&le_raw), Ok(clean.to_string()));
+        assert_eq!(decode_strict(&be_raw_fffe), Ok(clean.to_string()));
+    }
+
+    #[test]
+    fn scan_part_no_markup_events_agree_across_bom_multiplicity() {
+        // R3 / F4: reconcile-by-construction — no-markup parts (including Finding 6 signature
+        // preemption shapes) spend 0 general scanner events and 0 coreprops timestamp guard ticks
+        // across all 9 encoding x BOM variants (and 3-BOM controls), matching undecoded forms.
+        let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(s.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+        let long_ws = " \r".repeat(37);
+        for sample in [
+            "",
+            "\n",
+            "\r",
+            "\t",
+            " ",
+            "\r\n\t ",
+            " \t\r\n",
+            long_ws.as_str(),
+            "a",
+            "\0",
+            "\u{4141}",
+            "\u{00A0}",
+            "\u{2003}",
+            "\u{EFBB}\u{BFA0}",
+            "\u{EFBB}\u{BF20}",
+            "\u{FFFE}",
+            "&amp;",
+            " &amp;",
+        ] {
+            for bom_count in 0..=3 {
+                for (enc, raw) in encode_variants(sample, bom_count) {
+                    let (events_spent, guard_events) = match decode_strict(&raw) {
+                        Ok(text) => {
+                            let mut acc = Acc::with_limits(crate::Limits::default());
+                            let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
+                            assert!(scanned.malformed.is_some(), "sample={sample:?} ({enc}, bom={bom_count})");
+                            assert!(expand_content_entities(&text).is_none(), "sample={sample:?} ({enc}, bom={bom_count})");
+                            let mut guard = ParseGuard::new(crate::Limits::default().events, crate::Limits::default().depth);
+                            assert!(parse_coreprops_timestamps(&text, 16, &mut guard).is_none(), "sample={sample:?} ({enc}, bom={bom_count})");
+                            (scanned.events_spent, guard.events())
+                        }
+                        Err(DecodeError::Malformed(_)) => (0, 0),
+                        Err(other) => panic!("unexpected decode error {other:?} on sample={sample:?} ({enc}, bom={bom_count})"),
+                    };
+                    assert_eq!(events_spent, 0, "scan_part events mismatch on sample={sample:?} ({enc}, bom={bom_count})");
+                    assert_eq!(guard_events, 0, "coreprops guard events mismatch on sample={sample:?} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+        // Finding 3 `<1>` at byte 0: spends 2 general scanner events identically across all 9 forms.
+        for bom_count in 0..=2 {
+            for (enc, raw) in encode_variants("<1>", bom_count) {
+                let text = decode_strict(&raw).unwrap_or_else(|e| panic!("<1> ({enc}, bom={bom_count}): {e:?}"));
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
+                assert_eq!(scanned.events_spent, 2, "<1> scan_part events ({enc}, bom={bom_count})");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_part_r9_m1_raw_fallback_and_u413c_counters() {
+        // Delta-7 Finding 1 (M1): raw UTF-8 fallback can parse a valid document at 0 BOMs (8 scan
+        // events and 8 timestamp ticks vs 0/0 on marked UTF-16 forms), and lone U+413C introduces
+        // raw `<` (`<A` / `A<`) so its unmarked UTF-16 forms spend non-zero scanner events.
+        let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(s.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+        let clean_core = concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let padded = format!("  {clean_core} ").into_bytes();
+        assert_eq!(padded.len(), 304);
+        for (target_enc, units) in [
+            ("utf16le", padded.as_chunks::<2>().0.iter().map(|&p| u16::from_le_bytes(p)).collect::<Vec<u16>>()),
+            ("utf16be", padded.as_chunks::<2>().0.iter().map(|&p| u16::from_be_bytes(p)).collect::<Vec<u16>>()),
+        ] {
+            let logical = String::from_utf16(&units).expect("valid BMP");
+            assert!(logical.starts_with('\u{2020}'));
+            for bom_count in 0..=2 {
+                let raw = encode_variants(&logical, bom_count).into_iter().find(|(e, _)| *e == target_enc).unwrap().1;
+                let text = decode_strict(&raw).expect("valid text");
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
+                let mut guard = ParseGuard::new(crate::Limits::default().events, crate::Limits::default().depth);
+                let parsed = parse_coreprops_timestamps(&text, 16, &mut guard);
+                let expected = if bom_count == 0 { 8 } else { 0 };
+                assert_eq!(scanned.events_spent, expected, "M1 {target_enc} bom={bom_count} scan events");
+                assert_eq!(guard.events(), expected, "M1 {target_enc} bom={bom_count} timestamp ticks");
+                assert_eq!(parsed.is_some(), bom_count == 0, "M1 {target_enc} bom={bom_count} timestamps");
+            }
+        }
+        for bom_count in 0..=2 {
+            for (enc, raw) in encode_variants("\u{413C}", bom_count) {
+                let text = decode_strict(&raw).expect("valid text");
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
+                assert_eq!(scanned.events_spent > 0, bom_count == 0 && enc != "utf8", "M1 lone U+413C ({enc}, bom={bom_count})");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_strict_anchors_xml_declaration_and_scan_bound_across_bom_multiplicity() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = UTF8_BOM.repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+
+        // Processing instructions, comments, non-XML whitespace after `<?xml`, and non-`encoding`
+        // pseudo-attributes starting at byte 0 are never mistaken for an unsupported encoding decl
+        // across all 9 encoding x BOM variants.
+        let at_zero_decodable_shapes = [
+            "<?xml-model href='a.rng' encoding='windows-1252'?><r/>".to_string(),
+            "<?xml\u{000C}version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
+            "<?xml\u{00A0}version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
+            "<?xml version=\"1.0\" myencoding=\"windows-1252\"?><r/>".to_string(),
+            "<?xml version=\"encoding='windows-1252'\"?><r/>".to_string(),
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><r/>".to_string(),
+            format!("<!-- <?xml {} --><r/>", " ".repeat(DECLARATION_SCAN_BOUND)),
+            format!("<?xml-model {}?><r/>", " ".repeat(DECLARATION_SCAN_BOUND)),
+        ];
+        for xml in &at_zero_decodable_shapes {
+            for bom_count in 0..=2 {
+                let expected = if bom_count == 2 { format!("\u{feff}{xml}") } else { xml.clone() };
+                for (enc, bytes) in encode_variants(xml, bom_count) {
+                    assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "decodable at-0 ({enc}, bom={bom_count}) len={}", xml.len());
+                }
+            }
+        }
+        // Leading-whitespace shapes: UTF-8 (0/1/2) and BOM-bearing UTF-16 (1/2) decode identically,
+        // while BOM-less UTF-16 (0) takes the UTF-8 fallback under the scope cut.
+        let leading_ws_shapes = [
+            "\n<?xml-model href='a.rng' encoding='windows-1252'?><r/>",
+            "\r\n<?xml-model href=\"a.rng\" encoding=\"windows-1252\"?><r/>",
+            "\n<?xml version=\"1.0\" encoding=\"windows-1252\"?><r/>",
+        ];
+        for xml in leading_ws_shapes {
+            for bom_count in 0..=2 {
+                let expected = if bom_count == 2 { format!("\u{feff}{xml}") } else { xml.to_string() };
+                for (enc, bytes) in encode_variants(xml, bom_count) {
+                    if bom_count == 0 && enc != "utf8" {
+                        assert_eq!(decode_strict(&bytes), decode_strict(&[UTF8_BOM, &bytes].concat()), "leading-ws fallback ({enc}, bom=0)");
+                    } else {
+                        assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "decodable leading-ws ({enc}, bom={bom_count})");
+                    }
+                }
+            }
+        }
+
+        // Real unsupported encoding declaration at start rejects identically across all 9 variants,
+        // while 3 BOMs place a U+FEFF before `<?xml` so all 3 encodings decode instead.
+        let unsupported = r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#;
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(unsupported, bom_count) {
+                assert_eq!(decode_strict(&bytes), Err(DecodeError::Unsupported("windows-1252".to_string())), "unsupported ({enc}, bom={bom_count})");
+            }
+        }
+        for (enc, bytes) in encode_variants(unsupported, 3) {
+            assert_eq!(decode_strict(&bytes), Ok(format!("\u{feff}\u{feff}{unsupported}")), "unsupported bom=3 ({enc})");
+        }
+
+        // DECLARATION_SCAN_BOUND applies identically in counted UTF-8 bytes across ASCII, 3-byte
+        // BMP (`\u{20AC}`), and 4-byte surrogate-pair (`\u{1F600}`) characters at 0/1/2 BOMs.
+        let bound_pairs = [
+            (
+                "ascii exact/over",
+                format!("<?xml version='1.0' {}?><r/>", " ".repeat(DECLARATION_SCAN_BOUND - 22)),
+                format!("<?xml version='1.0' {}?><r/>", " ".repeat(DECLARATION_SCAN_BOUND - 21)),
+            ),
+            (
+                "3-byte BMP exact/over",
+                format!("<?xml version='1.0' {}?><r/>", "\u{20AC}".repeat((DECLARATION_SCAN_BOUND - 22) / 3)),
+                format!("<?xml version='1.0' {} ?><r/>", "\u{20AC}".repeat((DECLARATION_SCAN_BOUND - 22) / 3)),
+            ),
+            (
+                "4-byte surrogate-pair exact/over",
+                format!("<?xml version='1.0' {}  ?><r/>", "\u{1F600}".repeat((DECLARATION_SCAN_BOUND - 24) / 4)),
+                format!("<?xml version='1.0' {}   ?><r/>", "\u{1F600}".repeat((DECLARATION_SCAN_BOUND - 24) / 4)),
+            ),
+        ];
+        for (label, exact, over) in &bound_pairs {
+            assert_eq!(exact.len() - "<r/>".len(), DECLARATION_SCAN_BOUND, "{label} exact length");
+            assert_eq!(over.len() - "<r/>".len(), DECLARATION_SCAN_BOUND + 1, "{label} over length");
+            for bom_count in 0..=2 {
+                let expected = if bom_count == 2 { format!("\u{feff}{exact}") } else { exact.clone() };
+                for (enc, bytes) in encode_variants(exact, bom_count) {
+                    assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "{label} exact ({enc}, bom={bom_count})");
+                }
+                for (enc, bytes) in encode_variants(over, bom_count) {
+                    assert_eq!(decode_strict(&bytes), Err(DecodeError::IncompleteDeclaration), "{label} over ({enc}, bom={bom_count})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_strict_reports_invalid_utf8_index_against_counted_prefix() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        for (payload, expected_index) in [
+            ([b"\r\n<!DOCTYPE cp:coreProperties>".as_slice(), &[0xFF]].concat(), 30usize),
+            ([b"\r\n<!DOCTYPE cp:coreProperties>".as_slice(), &[0xC3]].concat(), 30usize),
+            (vec![0xFF], 0usize),
+        ] {
+            let bom0 = decode_strict(&payload);
+            let bom1 = decode_strict(&[UTF8_BOM, &payload].concat());
+            let bom2 = decode_strict(&[UTF8_BOM, UTF8_BOM, &payload].concat());
+            let Err(DecodeError::Malformed(msg0)) = &bom0 else {
+                panic!("expected Malformed for bom=0: {bom0:?}");
+            };
+            assert!(msg0.ends_with(&format!("index {expected_index}")), "msg0={msg0}");
+            assert_eq!(bom1, bom0, "bom=1 must match bom=0");
+            assert_eq!(bom2, bom0, "bom=2 must match bom=0");
+
+            // Three BOMs retain the 3rd BOM (3 bytes) as counted content before the payload.
+            let bom3 = decode_strict(&[UTF8_BOM, UTF8_BOM, UTF8_BOM, &payload].concat());
+            let Err(DecodeError::Malformed(msg3)) = &bom3 else {
+                panic!("expected Malformed for bom=3: {bom3:?}");
+            };
+            assert!(msg3.ends_with(&format!("index {}", expected_index + 3)), "msg3={msg3}");
+        }
+    }
+
+    #[test]
     fn doctype_envelope_requires_a_single_name_header() {
         let recognized = |decl: &str| {
             let text = format!("<!DOCTYPE{decl}><w:document/>");
@@ -7001,6 +8452,75 @@ mod tests {
     }
 
     #[test]
+    fn expand_content_entities_slices_from_counted_view_with_leading_bom() {
+        let rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>"#;
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY r '{rel}'>]>"#);
+        let body = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">&r;</Relationships>"#;
+        let expected_body = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel}</Relationships>"#);
+
+        // Prolog shapes before DOCTYPE: none, XML declaration, comment + LF, and a PI whose
+        // multi-byte UTF-8 character (`…`, 3 bytes) sits 2 bytes before `start` so raw-text
+        // slicing against `buffer_position()` lands mid-codepoint on a 2-BOM part.
+        for (label, prolog) in [
+            ("bare doctype", ""),
+            ("xml decl", r#"<?xml version="1.0" encoding="UTF-8"?>"#),
+            ("comment and lf", "\n<!-- prolog -->"),
+            ("multibyte pi", "<?pi \u{2026}?>"),
+        ] {
+            let plain = format!("{prolog}{doctype}{body}");
+            let expected = format!("{prolog}{expected_body}");
+            assert_eq!(expand_content_entities(&plain).as_deref(), Some(expected.as_str()), "{label} plain");
+            let with_bom = format!("\u{feff}{plain}");
+            assert_eq!(expand_content_entities(&with_bom).as_deref(), Some(expected.as_str()), "{label} leading U+FEFF");
+            // Two leading U+FEFF chars (3 raw BOMs) leave a non-whitespace U+FEFF before DOCTYPE;
+            // returning None keeps parse_rels from silently stripping the remaining U+FEFF.
+            let with_two_boms = format!("\u{feff}\u{feff}{plain}");
+            assert_eq!(expand_content_entities(&with_two_boms), None, "{label} double leading U+FEFF");
+        }
+        // A literal U+FEFF immediately after a bare DOCTYPE also must not be handed back as a
+        // leading U+FEFF that parse_rels would silently strip as a BOM.
+        assert_eq!(expand_content_entities(&format!("{doctype}\u{feff}{body}")), None);
+    }
+
+    #[test]
+    fn expand_content_entities_budget_ignores_reader_stripped_leading_bom() {
+        let rel = r#"<Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/note.png"/>"#;
+        let payload = " ".repeat(1060);
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY a "{payload}"><!ENTITY r '{rel}'>]>"#);
+        let refs = "&a;".repeat(5);
+
+        for (label, prolog) in [("bare", ""), ("xml decl", r#"<?xml version="1.0" encoding="UTF-8"?>"#), ("leading lf", "\n")] {
+            let make_xml = |pad_body: usize| {
+                let pad = " ".repeat(pad_body);
+                format!(
+                    r#"{prolog}{doctype}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{pad}{refs}&r;</Relationships>"#
+                )
+            };
+            // Exact counted-view work margin at pad_body=0:
+            // W_0 = start + S + 2*5*payload.len() + 2*rel.len(); work_limit_0 = 2*L + 8192.
+            // Each byte of pad_body increases S by 1, W_0 by 1, and work_limit_0 by 2,
+            // decreasing (W_0 - work_limit_0) by exactly 1.
+            let zero_pad = make_xml(0);
+            let work_limit_at_zero = zero_pad.len() * 2 + 8192;
+            let body_len_at_zero = zero_pad.len() - prolog.len() - doctype.len();
+            let work_done_at_zero = prolog.len() + body_len_at_zero + 2 * 5 * payload.len() + 2 * rel.len();
+            let margin_at_zero = isize::try_from(work_done_at_zero).unwrap() - isize::try_from(work_limit_at_zero).unwrap();
+            assert!(margin_at_zero >= 7, "{label}: margin_at_zero={margin_at_zero}");
+
+            // Check exact boundary (delta = 0: within budget) and delta = +1..=+7 (over budget,
+            // spanning both the +3 net slack at base and the full +6 raw text.len() budget drift).
+            for delta in [-1isize, 0, 1, 2, 3, 4, 5, 6, 7] {
+                let pad_body = usize::try_from(margin_at_zero - delta).unwrap();
+                let xml = make_xml(pad_body);
+                let plain = expand_content_entities(&xml);
+                let bom2 = expand_content_entities(&format!("\u{feff}{xml}"));
+                assert_eq!(plain.is_some(), delta <= 0, "{label} delta={delta} plain");
+                assert_eq!(bom2, plain, "{label} delta={delta} leading U+FEFF must match plain");
+            }
+        }
+    }
+
+    #[test]
     fn entity_replacement_with_markup_or_refs_marks_syntax_and_facts_incomplete() {
         let mut acc = Acc::with_limits(crate::Limits::default());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY m "<w:p/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&m;</w:t></w:r></w:p></w:body></w:document>"#;
@@ -7012,7 +8532,7 @@ mod tests {
     }
 
     #[test]
-    fn unchecked_entity_replacement_suppresses_later_extra_field_end_but_keeps_earlier() {
+    fn unchecked_entity_replacement_withholds_extra_field_end() {
         // Entity supplies begin, visible markup supplies end -> no FLD-UNBALANCED, verdict Incomplete.
         let mut acc = Acc::with_limits(crate::Limits::default());
         let balanced_via_entity = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
@@ -7021,13 +8541,52 @@ mod tests {
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report:?}");
 
-        // Extra end BEFORE unchecked replacement stays proven (1 extra end, not 2).
+        // Extra end BEFORE unchecked replacement is also withheld once #8850 makes a later
+        // noncanonical w:fldCharType suppress extra ends for the whole part (#8911): the unexpanded
+        // entity could hold such a marker.
         let mut acc2 = Acc::with_limits(crate::Limits::default());
-        let earlier_and_later = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
+        let earlier_and_later = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY nc "<w:fldChar w:fldCharType='Begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&nc;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
         let _ = scan_part("word/document.xml", earlier_and_later, PartRole::Main, &mut acc2);
         let report2 = acc2.finish();
-        let f = report2.findings.iter().find(|f| f.rule == "FLD-UNBALANCED").expect("earlier extra end survives");
-        assert!(f.message.contains("1 w:fldChar end(s)"), "unexpected count: {f:?}");
+        assert_eq!(report2.verdict, crate::Verdict::Incomplete, "{report2:?}");
+        assert!(!report2.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report2:?}");
+        assert!(
+            report2.coverage_notes.iter().any(|n| n.contains("replacement text")),
+            "expected unchecked entity coverage note: {:?}",
+            report2.coverage_notes
+        );
+    }
+
+    #[test]
+    fn attribute_unchecked_entity_replacement_keeps_extra_field_end_and_syntax_incomplete() {
+        // Attribute-only UncheckedReplacement leaves `syntax_complete` and `facts_complete` false,
+        // but does not set `fld_state_unknown`, so a directly observed extra `w:fldChar end` still
+        // reports `FLD-UNBALANCED` (#8911).
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let attr_alias = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY a "00000001"><!ENTITY alias "&a;">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p w:rsidR="&alias;"><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
+        let scan = scan_part("word/unused.xml", attr_alias, PartRole::Unknown, &mut acc);
+        assert!(scan.malformed.is_none(), "{:?}", scan.malformed);
+        assert!(!scan.syntax_complete, "syntax_complete public semantics must stay false on attribute UncheckedReplacement");
+        assert!(!scan.facts_complete, "facts_complete must stay false on attribute UncheckedReplacement");
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/unused.xml")), "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("replacement text")), "{:?}", report.coverage_notes);
+
+        // Contrast: the same alias on `w:fldCharType` obscures the field-char type (`fld_noncanonical`),
+        // and the same alias in content sets `fld_state_unknown`; both still withhold `FLD-UNBALANCED`.
+        for xml in [
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY a "begin"><!ENTITY alias "&a;">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="&alias;"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#,
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY a "00000001"><!ENTITY alias "&a;">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&alias;</w:r></w:p></w:body></w:document>"#,
+        ] {
+            let mut acc_suppressed = Acc::with_limits(crate::Limits::default());
+            let scan_suppressed = scan_part("word/unused.xml", xml, PartRole::Unknown, &mut acc_suppressed);
+            assert!(scan_suppressed.malformed.is_none());
+            assert!(!scan_suppressed.syntax_complete);
+            let report_suppressed = acc_suppressed.finish();
+            assert_eq!(report_suppressed.verdict, crate::Verdict::Incomplete, "{report_suppressed:?}");
+            assert!(!report_suppressed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report_suppressed:?}");
+        }
     }
 
     #[test]

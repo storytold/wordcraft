@@ -28,6 +28,7 @@ mod budget;
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
+mod coreprops_timestamp;
 #[cfg(test)]
 mod evidence_audit_tests;
 
@@ -188,10 +189,10 @@ pub struct Finding {
 
 mod grades;
 pub(crate) use grades::{
-    Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT,
-    CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA,
-    DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole,
-    FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
+    Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, COREPROP_TIMESTAMP,
+    CT_DUP_DEFAULT, CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED,
+    CUSTOMXML_SCHEMA, DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey,
+    DoctypeRole, FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
     MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_WARN, MOVE_RANGE_COUNT, NOTE_DUP,
     NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES,
     PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING,
@@ -268,6 +269,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
+    check_core_properties(pkg, &xml, acc);
     if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -1005,6 +1007,7 @@ struct XmlScan {
 struct PartFacts {
     name: String,
     syntax: Completeness,
+    malformed: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -1019,6 +1022,7 @@ impl PartFacts {
         name: &str,
         facts: scan::StoryFacts,
         syntax_complete: bool,
+        malformed: bool,
         note_role_known: bool,
         references_complete: bool,
         drawing_refs_complete: bool,
@@ -1037,6 +1041,7 @@ impl PartFacts {
         Self {
             name: name.to_string(),
             syntax,
+            malformed,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1124,6 +1129,32 @@ impl XmlScan {
         }
 
         self.parts.values().flat_map(|p| p.special_notes.prefix().iter().cloned()).collect()
+    }
+    /// Whether the main XML pass recorded a well-formedness error for `part`.
+    fn part_malformed(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.parts*1";
+            scope: "per-part XML well-formedness status recorded by check_xml";
+            loss: "unscanned parts return false; callers check part_syntax_complete separately";
+            fallback: "true prevents dependent checks from claiming completion on malformed XML";
+            package_loss: "independent";
+        }
+
+        self.parts.get(&PartId::new(part)).is_some_and(|p| p.malformed)
+    }
+    /// Whether the main XML pass scanned `part` to completion without malformation, budget loss, or unexpanded entities.
+    fn part_syntax_complete(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.parts*1";
+            scope: "per-part XML scan completeness recorded by check_xml";
+            loss: "source unavailable or malformed; XML event/depth budget; unexpanded entities";
+            fallback: "false prevents dependent checks from claiming a completed scan";
+            package_loss: "independent";
+        }
+
+        self.parts.get(&PartId::new(part)).is_some_and(|p| matches!(p.syntax, Completeness::Complete))
     }
     /// Completeness of the selected settings/listing category, independent of unrelated collections.
     fn notes_complete(&self, part: &str) -> bool {
@@ -1300,7 +1331,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                scanned.syntax_complete,
+                scanned.malformed.is_some(),
+                !role.conflicting(),
+                references_complete,
+                drawing_refs_complete,
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -3334,6 +3373,49 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
     }
 }
 
+/// Package-level core-properties timestamp check (`COREPROP-TIMESTAMP`), independent of document
+/// owner ambiguity so competing `officeDocument` or `glossaryDocument` roots never suppress it
+/// silently.
+///
+/// Runs inside `check_document`, after three early returns that fire when document owner
+/// selection is unambiguous (`!pkg.roots_ambiguous`) and skip every document check including this
+/// one (each records incomplete coverage): (a) mixed Transitional/Strict `officeDocument` entry
+/// points (profile ambiguous); (b) a Strict entry-point profile (unsupported); and (c) an
+/// established main/glossary owner root that is not a supported Transitional root
+/// (`owner_roots_supported` fails). Selection independence cannot override a return that fires
+/// (including on unsupported profiles): on an unambiguous package with one of those three shapes,
+/// the rule does not run. Ambiguous document owners bypass those guards entirely and the check
+/// still runs — that bypass is the independence the contract claims.
+fn check_core_properties(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "-";
+        scope: "package-level core-properties part selected from _rels/.rels; independent of document owner ambiguity, but runs inside check_document after three early returns that fire when document owner selection is unambiguous (!pkg.roots_ambiguous) and skip every document check including this one (each records incomplete coverage): (a) mixed Transitional/Strict officeDocument entry points (profile ambiguous), (b) a Strict entry-point profile (unsupported), and (c) an established main/glossary owner root that is not a supported Transitional root (owner_roots_supported fails); selection independence cannot override a return that fires (including on unsupported profiles): on an unambiguous package with one of those three shapes, the rule does not run; ambiguous document owners bypass those guards entirely and the check still runs — that bypass is the independence the contract claims";
+        loss: "source unavailable, malformed, or case-colliding; XML event/depth budget; element/value capture caps";
+        fallback: "retain prefix findings; abstain and mark Incomplete on selection or scan loss; record COREPROP-TIMESTAMP in checks_run only after a complete scan";
+        package_loss: "independent";
+    }
+
+    let cap = acc.limits.facts;
+    let checked = match find_core_properties(pkg, xml) {
+        Resolution::One(entry) => check_coreprops_timestamps(entry, xml, cap, acc),
+        Resolution::Absent => false,
+        Resolution::Ambiguous(reason) => {
+            acc.note(format!("core-properties selection is ambiguous ({reason}); COREPROP-TIMESTAMP was not checked"));
+            acc.set_incomplete();
+            false
+        }
+        Resolution::Unknown(reason) => {
+            acc.note(format!("core-properties selection is unknown ({reason}); COREPROP-TIMESTAMP was not checked"));
+            acc.set_incomplete();
+            false
+        }
+    };
+    if checked {
+        acc.ran("COREPROP-TIMESTAMP");
+    }
+}
+
 /// Whether the six style rules ran. A capped definition list still supplies a checked prefix.
 fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) -> bool {
     observation_contract! {
@@ -3494,6 +3576,365 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
         acc.add(rule, Some(part.clone()), message);
     }
     true
+}
+
+/// `COREPROP-TIMESTAMP`: grade `dcterms:created` and `dcterms:modified` values typed
+/// `dcterms:W3CDTF` in the package-relationship-selected core-properties part against the literal
+/// measured table (#8425). Returns `true` only when the part was completely scanned.
+fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> bool {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "parser.parse_coreprops_timestamps*1";
+        scope: "source-local bounded extraction from the relationship-selected core-properties part; raw text without trimming";
+        loss: "source unavailable or malformed; unexpected document element; mc:AlternateContent-skipped timestamps; XML event/depth/namespace budget; element count cap; per-value capture cap";
+        fallback: "retain findings produced from complete prefix values; record informational coverage notes for unprobed values outside the measured table; abstain and mark Incomplete on unmeasured structural shapes or timestamps skipped under mc:AlternateContent; return false so checks_run never claims an incomplete, malformed, or skipped scan";
+        package_loss: "independent";
+    }
+
+    let part = entry.name.clone();
+    let Some(text) = entry.decoded.as_deref() else {
+        acc.note(format!("{part} is present but could not be decoded; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    };
+    if xml.part_malformed(&part) {
+        acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    }
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let Some((timestamps, loss)) = scan::parse_coreprops_timestamps(text, cap, &mut guard) else {
+        acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    };
+    let budget = if guard.exhausted() {
+        Some(guard.budget())
+    } else if loss.ns_budget_exhausted {
+        Some("namespace")
+    } else {
+        None
+    };
+    let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, loss, acc);
+    if loss.foreign_root {
+        acc.note(format!("{part} does not have a {{{}}}coreProperties root element; COREPROP-TIMESTAMP was not checked", scan::NS_CORE_PROPS));
+        acc.set_incomplete();
+    }
+    if loss.doctype_unevaluated {
+        acc.note(format!("{part} contains an unevaluated DOCTYPE subset; COREPROP-TIMESTAMP coverage is incomplete"));
+        acc.set_incomplete();
+    }
+    if let Some(kind) = budget {
+        let suffix = if timestamps.is_empty() { "COREPROP-TIMESTAMP was not checked" } else { "later core-property timestamps were not checked" };
+        acc.note(format!("{part} exceeded the XML {kind} budget; {suffix}"));
+        acc.set_incomplete();
+    }
+    if loss.capped {
+        acc.note(format!("{part} exceeded the {cap}-entry budget; later core-property timestamps were not recorded"));
+        acc.set_incomplete();
+    }
+    xml.part_syntax_complete(&part) && budget.is_none() && !loss.foreign_root && !loss.doctype_unevaluated && !loss.capped && !any_incomplete
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoreTimestampAbstain {
+    UnresolvedEntity,
+    CaptureBudget,
+    NestedChild,
+    AlternateContent,
+}
+
+impl CoreTimestampAbstain {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::UnresolvedEntity => "contains an unresolved entity reference",
+            Self::CaptureBudget => "exceeds the capture budget",
+            Self::NestedChild => "contains a nested child element",
+            Self::AlternateContent => "appears inside mc:AlternateContent",
+        }
+    }
+}
+
+/// Bounded per-`(kind, reason)` abstention counts in first-seen document order.
+/// At most 2 × 4 = 8 distinct `(CoreTimestampKind, CoreTimestampAbstain)` keys exist,
+/// so every abstaining timestamp value is named without exhausting `acc.limits.notes`.
+#[derive(Default)]
+struct CoreTimestampAbstains {
+    buckets: [Option<(scan::CoreTimestampKind, CoreTimestampAbstain, usize)>; 8],
+    len: usize,
+}
+
+impl CoreTimestampAbstains {
+    fn record(&mut self, kind: scan::CoreTimestampKind, reason: CoreTimestampAbstain) {
+        self.record_count(kind, reason, 1);
+    }
+
+    fn record_count(&mut self, kind: scan::CoreTimestampKind, reason: CoreTimestampAbstain, count: usize) {
+        if count == 0 {
+            return;
+        }
+        for slot in self.buckets.iter_mut().take(self.len).flatten() {
+            if slot.0 == kind && slot.1 == reason {
+                slot.2 = slot.2.saturating_add(count);
+                return;
+            }
+        }
+        if let Some(slot) = self.buckets.get_mut(self.len) {
+            *slot = Some((kind, reason, count));
+            self.len += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn emit(&self, part: &str, acc: &mut Acc) {
+        if self.is_empty() {
+            return;
+        }
+        let mut notes: [String; 8] = std::array::from_fn(|_| String::new());
+        let mut summary = String::new();
+        summary.push_str(part);
+        summary.push_str(" contains ");
+        let mut emitted = 0usize;
+        for &(kind, reason, count) in self.buckets.iter().take(self.len).flatten() {
+            let elem = kind.elem_name();
+            let detail = reason.detail();
+            let clause = if count == 1 { format!("a {elem} value that {detail}") } else { format!("{count} {elem} values where each {detail}") };
+            if emitted > 0 {
+                if self.len == 2 {
+                    summary.push_str(" and ");
+                } else if emitted + 1 == self.len {
+                    summary.push_str(", and ");
+                } else {
+                    summary.push_str(", ");
+                }
+            }
+            summary.push_str(&clause);
+            let suffix =
+                if count == 1 { "that value was not checked for COREPROP-TIMESTAMP" } else { "those values were not checked for COREPROP-TIMESTAMP" };
+            if let Some(slot) = notes.get_mut(emitted) {
+                *slot = format!("{part} contains {clause}; {suffix}");
+            }
+            emitted += 1;
+        }
+        if emitted == 1 {
+            if let [first] = &notes[..emitted] {
+                summary = first.clone();
+            }
+        } else {
+            summary.push_str("; those values were not checked for COREPROP-TIMESTAMP");
+        }
+        acc.note_coreprop_abstains(&mut notes[..emitted], summary);
+    }
+}
+
+/// Bounded per-carrier count of complete `dcterms:W3CDTF` timestamp values that fell outside the
+/// measured `COREPROP-TIMESTAMP` table. Emits at most one informational coverage note per part
+/// (without marking the run `Incomplete`) so unprobed values are disclosed rather than silent.
+#[derive(Default)]
+struct CoreTimestampUnprobed {
+    created: usize,
+    modified: usize,
+}
+
+impl CoreTimestampUnprobed {
+    fn record(&mut self, kind: scan::CoreTimestampKind) {
+        match kind {
+            scan::CoreTimestampKind::Created => self.created = self.created.saturating_add(1),
+            scan::CoreTimestampKind::Modified => self.modified = self.modified.saturating_add(1),
+        }
+    }
+
+    fn emit(&self, part: &str, acc: &mut Acc) {
+        let clause = |kind: scan::CoreTimestampKind, count: usize| {
+            let elem = kind.elem_name();
+            if count == 1 { format!("a {elem} value") } else { format!("{count} {elem} values") }
+        };
+        let (subject, plural) = match (self.created, self.modified) {
+            (0, 0) => return,
+            (c, 0) => (clause(scan::CoreTimestampKind::Created, c), c > 1),
+            (0, m) => (clause(scan::CoreTimestampKind::Modified, m), m > 1),
+            (c, m) => (format!("{} and {}", clause(scan::CoreTimestampKind::Created, c), clause(scan::CoreTimestampKind::Modified, m)), true),
+        };
+        let target = if plural { "those values" } else { "that value" };
+        acc.note(format!("{part} contains {subject} outside the measured COREPROP-TIMESTAMP table; no finding was emitted for {target}"));
+    }
+}
+
+enum CoreTimestampStructural {
+    /// Structural shape is a measured refusal on `dcterms:modified` (`[G82-86]`).
+    Refuse(coreprops_timestamp::RefuseReason, &'static str),
+    /// Unmeasured structural/entity/capture shape: abstain and mark Incomplete.
+    Abstain(CoreTimestampAbstain),
+}
+
+fn classify_coreprop_structure(ts: &scan::CoreTimestamp) -> Option<CoreTimestampStructural> {
+    if ts.unresolved_entity {
+        return Some(CoreTimestampStructural::Abstain(CoreTimestampAbstain::UnresolvedEntity));
+    }
+    match ts.kind {
+        scan::CoreTimestampKind::Modified => {
+            if ts.has_child {
+                Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::NestedChild, "contains a nested child element"))
+            } else if ts.truncated {
+                if coreprops_timestamp::is_measured_overlong_modified(&ts.value, ts.byte_len, ts.overflow_all_ascii_digits) {
+                    Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::Overlong, "matches a measured over-length shape"))
+                } else {
+                    Some(CoreTimestampStructural::Abstain(CoreTimestampAbstain::CaptureBudget))
+                }
+            } else {
+                None
+            }
+        }
+        scan::CoreTimestampKind::Created => {
+            if ts.truncated {
+                Some(CoreTimestampStructural::Abstain(CoreTimestampAbstain::CaptureBudget))
+            } else if ts.has_child {
+                Some(CoreTimestampStructural::Abstain(CoreTimestampAbstain::NestedChild))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], loss: scan::CorePropsLoss, acc: &mut Acc) -> bool {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "-";
+        scope: "per-element grading against each carrier's literal measured table";
+        loss: "per-rule finding cap; per-value capture cap; unresolvable entity, nested child, or mc:AlternateContent skip";
+        fallback: "abstain and mark Incomplete on unresolved entity references before structural grading; emit Observed Error for measured refusal cells including modified nested-child and G82/G86 overlong shapes, stopping finding construction after the first per-rule overflow while continuing to detect independent coverage loss and unprobed values; emit a bounded informational coverage note for unprobed values outside the measured table; abstain and mark Incomplete on any other truncated value, created nested child, or timestamp skipped inside mc:AlternateContent without claiming completion";
+        package_loss: "independent";
+    }
+
+    let mut abstains = CoreTimestampAbstains::default();
+    let mut unprobed = CoreTimestampUnprobed::default();
+    let max_emits = acc.limits.findings_per_rule.saturating_add(1);
+    let mut emit_attempts = 0usize;
+    for ts in timestamps {
+        if let Some(structural) = classify_coreprop_structure(ts) {
+            match structural {
+                CoreTimestampStructural::Refuse(reason, detail) => {
+                    if emit_attempts < max_emits {
+                        emit_attempts += 1;
+                        let message = format!(
+                            "coreprops/{}/{}: {} value in {} {detail} ({})",
+                            ts.kind.path_segment(),
+                            reason.as_path_segment(),
+                            ts.kind.elem_name(),
+                            part,
+                            reason.summary(),
+                        );
+                        acc.add(&COREPROP_TIMESTAMP, Some(part.to_string()), message);
+                    }
+                }
+                CoreTimestampStructural::Abstain(reason) => {
+                    abstains.record(ts.kind, reason);
+                }
+            }
+            continue;
+        }
+        match coreprops_timestamp::classify_timestamp(ts.kind, &ts.value) {
+            coreprops_timestamp::TimestampOutcome::Open => {}
+            coreprops_timestamp::TimestampOutcome::Refuse(reason) => {
+                if emit_attempts < max_emits {
+                    emit_attempts += 1;
+                    let message = format!(
+                        "coreprops/{}/{}: {} value {:?} in {} ({})",
+                        ts.kind.path_segment(),
+                        reason.as_path_segment(),
+                        ts.kind.elem_name(),
+                        ts.value,
+                        part,
+                        reason.summary(),
+                    );
+                    acc.add(&COREPROP_TIMESTAMP, Some(part.to_string()), message);
+                }
+            }
+            coreprops_timestamp::TimestampOutcome::Unprobed => {
+                unprobed.record(ts.kind);
+            }
+        }
+    }
+    abstains.record_count(scan::CoreTimestampKind::Created, CoreTimestampAbstain::AlternateContent, loss.alt_skipped_created);
+    abstains.record_count(scan::CoreTimestampKind::Modified, CoreTimestampAbstain::AlternateContent, loss.alt_skipped_modified);
+    abstains.emit(part, acc);
+    unprobed.emit(part, acc);
+    !abstains.is_empty()
+}
+
+/// Select the package's core-properties part strictly through the package-level
+/// `core-properties` relationship in `_rels/.rels` (never by content type).
+/// Case-colliding `_rels/.rels` or target entries resolve to [`Resolution::Ambiguous`]
+/// rather than picking a winner by ZIP order.
+fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a package::Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*2,field.entries*1,field.rels*2";
+        scope: "package-level core-properties relationship selection from _rels/.rels only";
+        loss: "duplicate, case-colliding, malformed, or unreadable _rels/.rels; incomplete package relationships; unrecognized TargetMode; competing or case-colliding targets; duplicated or unexamined archive entries";
+        fallback: "Ambiguous on competing targets or case-colliding _rels/.rels or target entries; Unknown on duplicate, malformed, unavailable, or incomplete _rels/.rels, unrecognized TargetMode, or duplicated target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
+        package_loss: "independent";
+    }
+
+    if pkg.directory_truncated {
+        return Resolution::Unknown("archive central directory was not fully examined");
+    }
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
+        return Resolution::Unknown("_rels/.rels is duplicated");
+    }
+    let mut rels_matches = pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(rp) = rels_matches.next() else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    if rels_matches.next().is_some() {
+        return Resolution::Ambiguous("case-colliding _rels/.rels entries compete");
+    }
+    let mut target: Option<&str> = None;
+    let mut invalid_target_mode = false;
+    for r in &rp.rels {
+        if !package::is_core_properties_relationship(&r.kind) {
+            continue;
+        }
+        match r.target_mode {
+            package::TargetMode::External => continue,
+            package::TargetMode::Invalid => {
+                invalid_target_mode = true;
+                continue;
+            }
+            package::TargetMode::Internal => {}
+        }
+        if let Some(t) = r.target_abs.as_deref() {
+            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+                return Resolution::Ambiguous("distinct core-properties targets compete");
+            }
+            target = Some(t);
+        }
+    }
+    if invalid_target_mode {
+        return Resolution::Unknown("core-properties relationship has an unrecognized TargetMode");
+    }
+    if discovery_unavailable(pkg, Some("")) || xml.part_malformed(&rp.name) || !xml.part_syntax_complete(&rp.name) || !rp.inventory_complete {
+        return Resolution::Unknown("package relationships were malformed or not fully examined");
+    }
+    let Some(name) = target else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    let clean = name.trim_start_matches('/');
+    if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(clean)) {
+        return Resolution::Unknown("core-properties part is duplicated in the archive");
+    }
+    let mut entry_matches = pkg.entries.iter().filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case(clean));
+    let Some(entry) = entry_matches.next() else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    if entry_matches.next().is_some() {
+        return Resolution::Ambiguous("case-colliding core-properties entries compete");
+    }
+    Resolution::One(entry)
 }
 
 /// The part whose content-type declarations all agree on `ct`, if any. Supporting parts are found
@@ -9173,11 +9614,16 @@ mod budget_tests {
     }
 
     /// §3 canary (a): a budget stop must not hide a defect the scanned prefix already establishes.
-    /// An extra `fldChar end` at depth 0 is unbalanced whatever follows, so the run FAILs (not merely
-    /// INCOMPLETE) even though the event budget stopped the scan.
+    /// A duplicate move range-start id cannot be undone by anything later in the part, so the
+    /// finding survives even though the event budget stopped the scan. (An extra `w:fldChar end`
+    /// is no longer in this class after #8850 because a later noncanonical `w:fldCharType`
+    /// suppresses it for the whole part; see #8911 and the tests below.)
     #[test]
-    fn budget_stopped_scan_still_reports_a_prefix_established_field_imbalance() {
-        let body = format!(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{}"#, "<w:r><w:t>x</w:t></w:r>".repeat(80));
+    fn budget_stopped_scan_still_reports_a_prefix_established_duplicate() {
+        let body = format!(
+            r#"<w:p><w:moveFromRangeStart w:id="1" w:author="a" w:date="2020-01-01T00:00:00Z" w:name="m1"/><w:moveFromRangeStart w:id="1" w:author="a" w:date="2020-01-01T00:00:00Z" w:name="m2"/></w:p>{}"#,
+            "<w:r><w:t>x</w:t></w:r>".repeat(80)
+        );
         let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{}"><w:body>{body}</w:body></w:document>"#, NS_W).into_bytes();
         let zip = tiny_zip(&[
             ("[Content_Types].xml", content_types()),
@@ -9196,11 +9642,412 @@ mod budget_tests {
             stopped.coverage_notes
         );
         assert!(
-            stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
-            "a prefix-established imbalance must survive the budget stop: {:?}",
+            stopped.findings.iter().any(|f| {
+                f.rule == "STRUCT-MOVE-UNPAIRED" && f.part.as_deref() == Some("word/document.xml") && f.message.contains("appears more than once")
+            }),
+            "a prefix-established duplicate must survive the budget stop: {:?}",
             stopped.findings
         );
-        assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
+        assert_eq!(stopped.verdict, Verdict::Incomplete, "a Warning leaves the stop's INCOMPLETE verdict intact: {:?}", stopped.findings);
+    }
+
+    /// Regression test for #8911: an extra `w:fldChar end` followed later by a noncanonical
+    /// `w:fldCharType` marker (beyond the event budget) must not fail with `FLD-UNBALANCED` on a
+    /// truncated scan when the full scan of the same part passes. Also checks the control part
+    /// without a later noncanonical marker: identical prefix stays `Incomplete`, full scan fails.
+    #[test]
+    fn budget_stopped_scan_does_not_report_extra_field_end_suppressed_by_later_noncanonical() {
+        let make_zip = |tail: &str| {
+            let body = format!(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{}{tail}"#, "<w:r><w:t>x</w:t></w:r>".repeat(80));
+            let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{}"><w:body>{body}</w:body></w:document>"#, NS_W).into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+
+        let with_later_noncanonical = make_zip(r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p>"#);
+        let stopped = validate_bytes_limited(&with_later_noncanonical, Limits { events: 25, ..Limits::default() });
+        assert!(
+            stopped.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("XML events")),
+            "the event budget must be shown to have stopped the scan: {:?}",
+            stopped.coverage_notes
+        );
+        let full = validate_bytes(&with_later_noncanonical);
+        assert_eq!(full.verdict, Verdict::Pass, "full scan with later noncanonical marker must pass: {full:?}");
+        assert!(!full.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "full scan findings: {:?}", full.findings);
+        assert!(
+            !stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "truncated scan must not report FLD-UNBALANCED when full scan passes: {stopped:?}"
+        );
+        assert_eq!(stopped.verdict, Verdict::Incomplete, "truncated scan must be Incomplete: {stopped:?}");
+
+        let without_noncanonical = make_zip("");
+        let control_stopped = validate_bytes_limited(&without_noncanonical, Limits { events: 25, ..Limits::default() });
+        assert!(
+            control_stopped.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("XML events")),
+            "the event budget must be shown to have stopped the control scan: {:?}",
+            control_stopped.coverage_notes
+        );
+        assert!(
+            !control_stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "control truncated scan has the same prefix and cannot know whether a noncanonical marker follows: {control_stopped:?}"
+        );
+        assert_eq!(control_stopped.verdict, Verdict::Incomplete, "control truncated scan must be Incomplete: {control_stopped:?}");
+        let control_full = validate_bytes(&without_noncanonical);
+        assert!(
+            control_full.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "control full scan must still report FLD-UNBALANCED: {control_full:?}"
+        );
+        assert_eq!(control_full.verdict, Verdict::Fail, "control full scan must still Fail: {control_full:?}");
+    }
+
+    /// Depth-budget exhaustion, malformed XML, and unexpanded entity replacement also leave the
+    /// syntax scan incomplete, so an extra `w:fldChar end` seen beforehand must stay `Incomplete`
+    /// rather than failing with `FLD-UNBALANCED`.
+    #[test]
+    fn incomplete_syntax_scans_withhold_extra_field_end() {
+        // Depth budget stop before a later noncanonical marker.
+        let nested =
+            "<w:sdt><w:sdtContent>".repeat(4) + r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p>"# + &"</w:sdtContent></w:sdt>".repeat(4);
+        let depth_doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{nested}</w:body></w:document>"#
+        )
+        .into_bytes();
+        let depth_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", depth_doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let depth_stopped = validate_bytes_limited(&depth_zip, Limits { depth: 6, ..Limits::default() });
+        assert!(
+            depth_stopped.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("nests deeper")),
+            "depth ceiling must stop the scan: {:?}",
+            depth_stopped.coverage_notes
+        );
+        assert!(!depth_stopped.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "depth-stopped findings: {depth_stopped:?}");
+        assert_eq!(depth_stopped.verdict, Verdict::Incomplete, "depth-stopped verdict: {depth_stopped:?}");
+        assert_eq!(validate_bytes(&depth_zip).verdict, Verdict::Pass);
+
+        // Malformed unreferenced part: malformed is Warning-only, so Incomplete is decisive.
+        let malformed_doc =
+            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#)
+                .into_bytes();
+        let malformed_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/unused.xml", malformed_doc),
+        ]);
+        let malformed_report = validate_bytes(&malformed_zip);
+        assert_eq!(malformed_report.verdict, Verdict::Incomplete, "malformed report: {malformed_report:?}");
+        assert!(!malformed_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "malformed findings: {malformed_report:?}");
+        assert!(
+            malformed_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("pairing")),
+            "malformed note: {:?}",
+            malformed_report.coverage_notes
+        );
+
+        // Unexpanded entity replacement after an extra end (entity could hold a noncanonical marker);
+        // XML-DOCTYPE still grades Fail on the main part, so check FLD-UNBALANCED and the note.
+        let entity_doc = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY tail '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&tail;</w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let entity_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", entity_doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let entity_report = validate_bytes(&entity_zip);
+        assert!(
+            entity_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("replacement text")),
+            "entity note: {:?}",
+            entity_report.coverage_notes
+        );
+        assert!(!entity_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "entity findings: {entity_report:?}");
+    }
+
+    /// Regression test for #8911 (B1): on identical bytes, exhausting the declaration fact budget
+    /// (or stopping at an unmodelled declaration) must not flip a part from `Incomplete` to `Fail`
+    /// by firing `FLD-UNBALANCED` past an unresolved content entity reference whose replacement may
+    /// hold a suppressing marker. A control without any entity reference keeps `FLD-UNBALANCED` at
+    /// both budgets.
+    #[test]
+    fn unresolved_content_entity_withholds_extra_field_end_across_declaration_budgets() {
+        let unused_zip = |unused_xml: String| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/unused.xml", unused_xml.into_bytes()),
+            ])
+        };
+
+        // Same bytes tested at 3 vs 4 declarations allowed: `nc` is the 4th entity and expands to a
+        // suppressing noncanonical `Begin` marker. Putting the DOCTYPE in `word/unused.xml` makes
+        // `XML-DOCTYPE` a Warning so the verdict isolates `FLD-UNBALANCED`.
+        let with_ref = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&nc;</w:r></w:p></w:body></w:document>"#
+        ));
+
+        let at_three = validate_bytes_limited(&with_ref, Limits { facts: 3, ..Limits::default() });
+        assert_eq!(at_three.verdict, Verdict::Incomplete, "3 declarations must degrade to Incomplete: {at_three:?}");
+        assert!(
+            !at_three.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "3 declarations must withhold FLD-UNBALANCED: {:?}",
+            at_three.findings
+        );
+        assert!(
+            at_three.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "3 declarations must record the unresolvable-subset coverage note: {:?}",
+            at_three.coverage_notes
+        );
+
+        let at_four = validate_bytes_limited(&with_ref, Limits { facts: 4, ..Limits::default() });
+        assert_eq!(at_four.verdict, Verdict::Incomplete, "4 declarations must stay Incomplete: {at_four:?}");
+        assert!(
+            !at_four.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "4 declarations must withhold FLD-UNBALANCED via unchecked replacement: {:?}",
+            at_four.findings
+        );
+        assert!(
+            at_four.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("replacement text")),
+            "4 declarations must record the unexpanded-replacement coverage note: {:?}",
+            at_four.coverage_notes
+        );
+
+        // Replacing `&nc;` with its literal markup suppresses the extra `end` and passes.
+        let literal_markup = unused_zip(format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="Begin"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let literal_report = validate_bytes(&literal_markup);
+        assert_eq!(literal_report.verdict, Verdict::Pass, "literal suppressing marker must Pass: {literal_report:?}");
+
+        // Reverse ordering (`&nc;` before `end`) also withholds `FLD-UNBALANCED` at 3 declarations.
+        let ref_before_end = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r>&nc;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let rev_three = validate_bytes_limited(&ref_before_end, Limits { facts: 3, ..Limits::default() });
+        assert_eq!(rev_three.verdict, Verdict::Incomplete, "ref before end at 3 decls: {rev_three:?}");
+        assert!(!rev_three.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "ref before end at 3 decls: {:?}", rev_three.findings);
+        assert!(
+            rev_three.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "ref before end at 3 decls note: {:?}",
+            rev_three.coverage_notes
+        );
+
+        // Control with the exact same DOCTYPE and extra `end`, but no `&nc;` reference:
+        // `FLD-UNBALANCED` still fires at both budgets.
+        let control_no_ref = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        for facts in [3usize, 4] {
+            let report = validate_bytes_limited(&control_no_ref, Limits { facts, ..Limits::default() });
+            assert_eq!(report.verdict, Verdict::Fail, "control without reference must Fail at facts={facts}: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/unused.xml")),
+                "control without reference must report FLD-UNBALANCED at facts={facts}: {:?}",
+                report.findings
+            );
+        }
+
+        // Unmodelled declaration (`<!ELEMENT ...>`) at default limits stops declaration collection
+        // before `nc`: the unresolved content reference must withhold `FLD-UNBALANCED` here too.
+        let unmodelled = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ELEMENT w:document ANY><!ENTITY nc '<w:fldChar w:fldCharType="Begin"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&nc;</w:r></w:p></w:body></w:document>"#
+        ));
+        let unmodelled_report = validate_bytes(&unmodelled);
+        assert_eq!(unmodelled_report.verdict, Verdict::Incomplete, "unmodelled decl must stay Incomplete: {unmodelled_report:?}");
+        assert!(
+            !unmodelled_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "unmodelled decl must withhold FLD-UNBALANCED: {:?}",
+            unmodelled_report.findings
+        );
+        assert!(
+            unmodelled_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "unmodelled decl must keep the coverage note: {:?}",
+            unmodelled_report.coverage_notes
+        );
+
+        // Unclosed-begin mirror on the same 3/4 declaration boundary: `&nc;` could expand to the
+        // closing `end`, so both budgets withhold `FLD-UNBALANCED` and stay `Incomplete`.
+        let unclosed_begin = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY f0 'x'><!ENTITY f1 'x'><!ENTITY f2 'x'><!ENTITY nc '<w:fldChar w:fldCharType="end"/>'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/>&nc;</w:r></w:p></w:body></w:document>"#
+        ));
+        let begin_three = validate_bytes_limited(&unclosed_begin, Limits { facts: 3, ..Limits::default() });
+        assert_eq!(begin_three.verdict, Verdict::Incomplete, "unclosed begin at 3 decls: {begin_three:?}");
+        assert!(!begin_three.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "unclosed begin at 3 decls: {:?}", begin_three.findings);
+        assert!(
+            begin_three.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "unclosed begin at 3 decls note: {:?}",
+            begin_three.coverage_notes
+        );
+        let begin_four = validate_bytes_limited(&unclosed_begin, Limits { facts: 4, ..Limits::default() });
+        assert_eq!(begin_four.verdict, Verdict::Incomplete, "unclosed begin at 4 decls: {begin_four:?}");
+        assert!(!begin_four.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "unclosed begin at 4 decls: {:?}", begin_four.findings);
+        assert!(
+            begin_four.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("replacement text")),
+            "unclosed begin at 4 decls note: {:?}",
+            begin_four.coverage_notes
+        );
+    }
+
+    /// The field-reporting gate keys specifically on content-reference loss (`fld_state_unknown`)
+    /// and XML-walk completion, not on attribute-path entity flags (`unresolved_subset` or
+    /// `unchecked_replacement`) and not on unrelated fact/reference caps; unrelated pairing rules
+    /// keep running on unresolved content entities.
+    #[test]
+    fn extra_field_end_gate_keys_on_content_entity_not_attribute_ref_or_unrelated_caps() {
+        let unused_zip = |unused_xml: String| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/unused.xml", unused_xml.into_bytes()),
+            ])
+        };
+
+        // 1a. Attribute entity reference with an unresolvable subset sets the shared
+        // `unresolved_subset` note flag, but cannot introduce `<w:fldChar>` markup in XML 1.0, so
+        // `FLD-UNBALANCED` still fires.
+        let attr_only = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ELEMENT w:document ANY><!ENTITY a '00000001'>]><w:document xmlns:w="{NS_W}"><w:body><w:p w:rsidR="&a;"><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let attr_report = validate_bytes(&attr_only);
+        assert!(
+            attr_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "attribute ref must still record the shared unresolvable-subset note: {:?}",
+            attr_report.coverage_notes
+        );
+        assert!(
+            attr_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/unused.xml")),
+            "attribute-only unresolved subset must not suppress FLD-UNBALANCED: {:?}",
+            attr_report.findings
+        );
+        assert_eq!(attr_report.verdict, Verdict::Fail, "attribute-only unresolved subset must keep Fail: {attr_report:?}");
+
+        // 1b. Fully-declared attribute entity alias whose replacement contains another reference
+        // yields `UncheckedReplacement` on the attribute path (`syntax_complete` becomes false,
+        // `fld_state_unknown` stays false). An attribute value cannot introduce `<w:fldChar>`
+        // markup, so a directly observed extra `w:fldChar end` must still fire `FLD-UNBALANCED`
+        // (#8911).
+        let attr_alias = unused_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "00000001"><!ENTITY alias "&a;">]><w:document xmlns:w="{NS_W}"><w:body><w:p w:rsidR="&alias;"><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let attr_alias_report = validate_bytes(&attr_alias);
+        assert!(
+            attr_alias_report.coverage_notes.iter().any(|n| n.contains("word/unused.xml") && n.contains("replacement text")),
+            "attribute alias must still record the unchecked-replacement note: {:?}",
+            attr_alias_report.coverage_notes
+        );
+        assert!(
+            attr_alias_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/unused.xml")),
+            "attribute-only unchecked replacement must not suppress FLD-UNBALANCED: {attr_alias_report:?}"
+        );
+        assert_eq!(attr_alias_report.verdict, Verdict::Fail, "attribute-only unchecked replacement must keep Fail: {attr_alias_report:?}");
+
+        // 2. Unrelated style-reference and relationship-reference fact caps do not suppress
+        // extra `w:fldChar end`.
+        let doc_zip = |doc_xml: String| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc_xml.into_bytes()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+
+        let style_capped = doc_zip(format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="A"/></w:pPr></w:p><w:p><w:pPr><w:pStyle w:val="B"/></w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let style_report = validate_bytes_limited(&style_capped, Limits { facts: 1, ..Limits::default() });
+        assert!(
+            style_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("fact/reference budget")),
+            "style cap must record fact/reference budget note: {:?}",
+            style_report.coverage_notes
+        );
+        assert!(
+            style_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "style fact cap must not suppress FLD-UNBALANCED: {:?}",
+            style_report.findings
+        );
+        assert_eq!(style_report.verdict, Verdict::Fail, "style fact cap must keep Fail: {style_report:?}");
+
+        let rel_capped = doc_zip(format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:object r:id="rId1"/><w:object r:id="rId2"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+        ));
+        let rel_report = validate_bytes_limited(&rel_capped, Limits { facts: 1, ..Limits::default() });
+        assert!(
+            rel_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("fact/reference budget")),
+            "relationship cap must record fact/reference budget note: {:?}",
+            rel_report.coverage_notes
+        );
+        assert!(
+            rel_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "relationship ref cap must not suppress FLD-UNBALANCED: {:?}",
+            rel_report.findings
+        );
+        assert_eq!(rel_report.verdict, Verdict::Fail, "relationship ref cap must keep Fail: {rel_report:?}");
+
+        // 3. Unrelated pairing rules (e.g. `BOOKMARK-UNPAIRED`) are not suppressed by an
+        // unresolved content entity reference.
+        let unrelated_pairing = doc_zip(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ELEMENT w:document ANY><!ENTITY nc 'x'>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:bookmarkStart w:id="1" w:name="b1"/>&nc;</w:p></w:body></w:document>"#
+        ));
+        let pairing_report = validate_bytes(&unrelated_pairing);
+        assert!(
+            pairing_report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("unresolvable DOCTYPE subset")),
+            "unrelated pairing case must keep unresolvable-subset note: {:?}",
+            pairing_report.coverage_notes
+        );
+        assert!(
+            pairing_report.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED" && f.part.as_deref() == Some("word/document.xml")),
+            "unrelated BOOKMARK-UNPAIRED must not be suppressed: {:?}",
+            pairing_report.findings
+        );
+    }
+
+    /// Regression pin for #8911 (L1): a noncanonical `w:fldCharType` solely inside a skipped
+    /// `mc:Choice` is not observed by the ordinary field tracker and does not suppress a visible
+    /// extra `end`; adding a visible noncanonical marker after the block does suppress it.
+    #[test]
+    fn skipped_choice_noncanonical_fld_char_does_not_suppress_visible_extra_end() {
+        let make_doc_zip = |tail: &str| {
+            let doc = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:fldChar w:fldCharType="Begin"/></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r></w:p>{tail}</w:body></w:document>"#
+            )
+            .into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+
+        let skipped_only = validate_bytes(&make_doc_zip(""));
+        assert!(
+            skipped_only.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.part.as_deref() == Some("word/document.xml")),
+            "noncanonical Begin solely inside skipped mc:Choice must not suppress visible extra end: {:?}",
+            skipped_only.findings
+        );
+        assert_eq!(skipped_only.verdict, Verdict::Fail, "skipped-only noncanonical must keep Fail: {skipped_only:?}");
+
+        let with_visible = validate_bytes(&make_doc_zip(r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p>"#));
+        assert!(
+            !with_visible.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "visible noncanonical Begin must suppress extra end: {:?}",
+            with_visible.findings
+        );
+        assert_eq!(with_visible.verdict, Verdict::Pass, "visible noncanonical marker must Pass: {with_visible:?}");
     }
 
     #[test]
@@ -10498,6 +11345,91 @@ mod budget_tests {
 
         let pkg = package::load(&absent_trunc, &mut Acc::with_limits(Limits::default())).unwrap();
         assert_eq!(pkg.glossary, Resolution::Absent);
+    }
+
+    /// Central-directory truncation can hide a duplicate `docProps/core.xml` past
+    /// the raw record cap while `zip.len()` stays within `limits.entries` (`entries_truncated == false`).
+    /// `find_core_properties` must resolve to `Unknown` rather than `One` so `COREPROP-TIMESTAMP`
+    /// neither emits an `Observed` Error nor claims completion from the retained copy.
+    #[test]
+    fn coreprop_timestamp_directory_truncation_hides_duplicate_core_xml() {
+        let ct = concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+            r#"</Types>"#,
+        )
+        .as_bytes()
+        .to_vec();
+        let rels = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        )
+        .as_bytes()
+        .to_vec();
+        let make_core = |val: &str| {
+            format!(
+                concat!(
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified></cp:coreProperties>"#,
+                ),
+                val
+            )
+            .into_bytes()
+        };
+
+        // 5 raw central-directory records deduplicated to 4 entries (`zip.len() == 4 == limits.entries`),
+        // hiding the duplicate `docProps/core.xml` in the unexamined 5th record.
+        for (label, val) in [("bad-timestamp", "garbage"), ("valid-timestamp", "2026-12-02T15:04:05Z")] {
+            let core = make_core(val);
+            let hidden_dup_zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct.clone()),
+                    ("_rels/.rels", rels.clone()),
+                    ("word/document.xml", document()),
+                    ("docProps/core.xml", core.clone()),
+                    ("docProps/xore.xml", core),
+                ]),
+                b"docProps/xore.xml",
+                b"docProps/core.xml",
+            );
+            let capped = validate_bytes_limited(&hidden_dup_zip, Limits { entries: 4, ..Limits::default() });
+            assert!(
+                capped.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+                "{label}: expected central-directory truncation note: {:?}",
+                capped.coverage_notes
+            );
+            assert_eq!(capped.verdict, Verdict::Incomplete, "{label}: {capped:?}");
+            assert!(!capped.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{label}: {capped:?}");
+            assert!(!capped.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {capped:?}");
+            assert!(
+                capped
+                    .coverage_notes
+                    .iter()
+                    .any(|n| n.contains("core-properties selection is unknown") && n.contains("COREPROP-TIMESTAMP was not checked")),
+                "{label}: {:?}",
+                capped.coverage_notes
+            );
+        }
+
+        // Control: without central-directory truncation (4 unique records, entries limit 4),
+        // `docProps/core.xml` resolves uniquely and grades Observed Error with completion recorded.
+        let unique_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", rels),
+            ("word/document.xml", document()),
+            ("docProps/core.xml", make_core("garbage")),
+        ]);
+        let unique = validate_bytes_limited(&unique_zip, Limits { entries: 4, ..Limits::default() });
+        assert_eq!(unique.verdict, Verdict::Fail, "unique control: {unique:?}");
+        let finding = unique.findings.iter().find(|f| f.rule == "COREPROP-TIMESTAMP").expect("expected COREPROP-TIMESTAMP finding");
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert!(unique.checks_run.contains(&"COREPROP-TIMESTAMP"), "unique control: {unique:?}");
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
@@ -13051,7 +13983,7 @@ mod round8_fallback_contributor_tests {
             assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
             assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
         }
-        assert_eq!(rule_ids.len(), 59);
+        assert_eq!(rule_ids.len(), 60);
         assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
         let mut site_keys = HashSet::new();
         for &(variant, grade) in grades::SITE_GRADES {
@@ -13096,5 +14028,381 @@ mod round8_fallback_contributor_tests {
             let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
             assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
         }
+    }
+
+    /// Partial XML/entry budgets for COREPROP-TIMESTAMP retain prefix findings without claiming completion.
+    #[test]
+    fn coreprop_timestamp_budget_loss_retains_prefix_and_withholds_checks_run() {
+        let build_pkg = |core_xml: &str| -> Vec<u8> {
+            use std::io::{Cursor, Write};
+            use zip::write::SimpleFileOptions;
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let files: &[(&str, &str)] = &[
+                (
+                    "[Content_Types].xml",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                        r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+                        r#"</Types>"#,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+                        r#"</Relationships>"#,
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+                ),
+                ("docProps/core.xml", core_xml),
+            ];
+            for &(name, body) in files {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body.as_bytes()).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+
+        // 1. XML event budget exhausted before any timestamp is read: absent from checks_run, no finding.
+        let filler_first = format!(
+            concat!(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{}<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></cp:coreProperties>"#,
+            ),
+            "<dc:title>x</dc:title>".repeat(20)
+        );
+        let aborted = validate_bytes_limited(&build_pkg(&filler_first), Limits { events: 20, ..Limits::default() });
+        assert_eq!(aborted.verdict, Verdict::Incomplete, "{aborted:?}");
+        assert!(!aborted.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{aborted:?}");
+        assert!(!aborted.checks_run.contains(&"COREPROP-TIMESTAMP"), "{aborted:?}");
+        assert!(aborted.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP was not checked")), "{aborted:?}");
+
+        // 2. XML event budget exhausted AFTER a refused timestamp was read: keep finding, withhold checks_run.
+        let bad_first = format!(
+            concat!(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>{}</cp:coreProperties>"#,
+            ),
+            "<dc:title>x</dc:title>".repeat(20)
+        );
+        let partial = validate_bytes_limited(&build_pkg(&bad_first), Limits { events: 20, ..Limits::default() });
+        assert_eq!(partial.verdict, Verdict::Fail, "{partial:?}");
+        assert_eq!(partial.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 1, "{partial:?}");
+        assert!(!partial.checks_run.contains(&"COREPROP-TIMESTAMP"), "{partial:?}");
+        assert!(partial.coverage_notes.iter().any(|n| n.contains("later core-property timestamps were not checked")), "{partial:?}");
+
+        // 3. Entry-count cap hit after first refused timestamp: keep finding, withhold checks_run.
+        let two_ts = concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let capped = validate_bytes_limited(&build_pkg(two_ts), Limits { facts: 1, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Fail, "{capped:?}");
+        assert_eq!(capped.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 1, "{capped:?}");
+        assert!(!capped.checks_run.contains(&"COREPROP-TIMESTAMP"), "{capped:?}");
+        assert!(capped.coverage_notes.iter().any(|n| n.contains("later core-property timestamps were not recorded")), "{capped:?}");
+    }
+
+    /// A self-closing nested child inside an active timestamp must obey the XML
+    /// depth limit identically to a paired child element, keeping any completed prefix timestamps.
+    #[test]
+    fn coreprop_timestamp_depth_limit_matches_for_self_closing_and_paired_children() {
+        let build_pkg = |core_xml: &str| -> Vec<u8> {
+            use std::io::{Cursor, Write};
+            use zip::write::SimpleFileOptions;
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let files: &[(&str, &str)] = &[
+                (
+                    "[Content_Types].xml",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                        r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+                        r#"</Types>"#,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+                        r#"</Relationships>"#,
+                    ),
+                ),
+                ("word/document.xml", r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#),
+                ("docProps/core.xml", core_xml),
+            ];
+            for &(name, body) in files {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body.as_bytes()).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+        let wrap = |inner: &str| {
+            format!(
+                concat!(
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                    r#"xmlns:probe="urn:probe">{}</cp:coreProperties>"#,
+                ),
+                inner
+            )
+        };
+
+        // 1. At depth limit 2: `<probe:child/>` and `<probe:child></probe:child>` inside a depth-2
+        // `dcterms:modified` both cross depth 3, leaving the timestamp unfinished.
+        let single_empty = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:modified>"#);
+        let single_paired = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child></probe:child></dcterms:modified>"#);
+        depth_limit_unfinished_child_at_depth_2(&build_pkg, &single_empty, &single_paired);
+        depth_limit_prefix_retained_at_depth_2(&wrap, &build_pkg);
+        depth_limit_nested_child_within_depth_3(&build_pkg, &single_empty, &single_paired);
+        depth_limit_empty_modified_at_depth_1(&wrap);
+    }
+
+    fn depth_limit_unfinished_child_at_depth_2(build_pkg: &impl Fn(&str) -> Vec<u8>, single_empty: &str, single_paired: &str) {
+        let mut g_empty = scan::ParseGuard::new(1000, 2);
+        let mut g_paired = scan::ParseGuard::new(1000, 2);
+        let (ts_empty, _) = scan::parse_coreprops_timestamps(single_empty, 16, &mut g_empty).expect("well-formed");
+        let (ts_paired, _) = scan::parse_coreprops_timestamps(single_paired, 16, &mut g_paired).expect("well-formed");
+        assert!(ts_empty == ts_paired && ts_empty.is_empty(), "both spellings must leave timestamp unfinished at depth 2");
+        assert!(g_empty.exhausted() && g_paired.exhausted());
+        assert_eq!(g_empty.budget(), "depth");
+        assert_eq!(g_paired.budget(), "depth");
+
+        let rep_empty = validate_bytes_limited(&build_pkg(single_empty), Limits { depth: 2, ..Limits::default() });
+        let rep_paired = validate_bytes_limited(&build_pkg(single_paired), Limits { depth: 2, ..Limits::default() });
+        assert_eq!(rep_empty.verdict, Verdict::Incomplete, "self-closing at depth 2: {rep_empty:?}");
+        assert_eq!(rep_paired.verdict, Verdict::Incomplete, "paired at depth 2: {rep_paired:?}");
+        assert!(rep_empty.findings.is_empty() && rep_paired.findings.is_empty(), "empty={:?} paired={:?}", rep_empty.findings, rep_paired.findings);
+        assert!(!rep_empty.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_empty:?}");
+        assert!(!rep_paired.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_paired:?}");
+        assert!(
+            rep_empty.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; COREPROP-TIMESTAMP was not checked")),
+            "{rep_empty:?}"
+        );
+        assert!(
+            rep_paired.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; COREPROP-TIMESTAMP was not checked")),
+            "{rep_paired:?}"
+        );
+    }
+
+    fn depth_limit_prefix_retained_at_depth_2(wrap: &impl Fn(&str) -> String, build_pkg: &impl Fn(&str) -> Vec<u8>) {
+        let prefix = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#;
+        let pref_empty =
+            wrap(&format!(r#"{prefix}<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:modified>"#));
+        let pref_paired = wrap(&format!(
+            r#"{prefix}<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child></probe:child></dcterms:modified>"#
+        ));
+        let rep_pe = validate_bytes_limited(&build_pkg(&pref_empty), Limits { depth: 2, ..Limits::default() });
+        let rep_pp = validate_bytes_limited(&build_pkg(&pref_paired), Limits { depth: 2, ..Limits::default() });
+        assert_eq!(rep_pe.verdict, Verdict::Fail, "{rep_pe:?}");
+        assert_eq!(rep_pp.verdict, Verdict::Fail, "{rep_pp:?}");
+        let pe_msgs: Vec<&str> = rep_pe.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        let pp_msgs: Vec<&str> = rep_pp.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        assert_eq!(pe_msgs, pp_msgs);
+        assert_eq!(pe_msgs.len(), 1, "{pe_msgs:?}");
+        assert!(pe_msgs[0].starts_with("coreprops/dcterms-modified/lexical:"), "{pe_msgs:?}");
+        assert!(!rep_pe.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_pe:?}");
+        assert!(!rep_pp.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_pp:?}");
+        assert!(
+            rep_pe.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; later core-property timestamps were not checked")),
+            "{rep_pe:?}"
+        );
+        assert!(
+            rep_pp.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; later core-property timestamps were not checked")),
+            "{rep_pp:?}"
+        );
+    }
+
+    fn depth_limit_nested_child_within_depth_3(build_pkg: &impl Fn(&str) -> Vec<u8>, single_empty: &str, single_paired: &str) {
+        let rep_ok_empty = validate_bytes_limited(&build_pkg(single_empty), Limits { depth: 3, ..Limits::default() });
+        let rep_ok_paired = validate_bytes_limited(&build_pkg(single_paired), Limits { depth: 3, ..Limits::default() });
+        assert_eq!(rep_ok_empty.verdict, Verdict::Fail, "{rep_ok_empty:?}");
+        assert_eq!(rep_ok_paired.verdict, Verdict::Fail, "{rep_ok_paired:?}");
+        let ok_e: Vec<&str> = rep_ok_empty.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        let ok_p: Vec<&str> = rep_ok_paired.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        assert_eq!(ok_e, ok_p);
+        assert_eq!(ok_e.len(), 1, "{ok_e:?}");
+        assert!(ok_e[0].starts_with("coreprops/dcterms-modified/nested-child:"), "{ok_e:?}");
+        assert!(rep_ok_empty.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_ok_empty:?}");
+        assert!(rep_ok_paired.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_ok_paired:?}");
+    }
+
+    fn depth_limit_empty_modified_at_depth_1(wrap: &impl Fn(&str) -> String) {
+        let mod_empty = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF"/>"#);
+        let mod_paired = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF"></dcterms:modified>"#);
+        let mut g1_empty = scan::ParseGuard::new(1000, 1);
+        let mut g1_paired = scan::ParseGuard::new(1000, 1);
+        let (t1_empty, _) = scan::parse_coreprops_timestamps(&mod_empty, 16, &mut g1_empty).expect("well-formed");
+        let (t1_paired, _) = scan::parse_coreprops_timestamps(&mod_paired, 16, &mut g1_paired).expect("well-formed");
+        assert!(t1_empty.is_empty() && t1_paired.is_empty());
+        assert!(g1_empty.exhausted() && g1_paired.exhausted());
+        assert_eq!(g1_empty.budget(), "depth");
+        assert_eq!(g1_paired.budget(), "depth");
+    }
+
+    /// N2/F6: `parse_coreprops_timestamps` must flag `unresolved_entity` for any non-predefined
+    /// general entity reference inside the active timestamp at any child nesting depth while
+    /// keeping `value`, `byte_len`, and `truncated` strictly restricted to direct text.
+    #[test]
+    fn parse_coreprops_timestamps_tracks_nested_unresolved_entity_without_widening_byte_count() {
+        let wrap = |inner: &str| {
+            format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<!DOCTYPE cp:coreProperties [<!ENTITY t "dcterms:W3CDTF">]>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                    r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#,
+                    r#"</cp:coreProperties>"#,
+                ),
+                inner
+            )
+        };
+
+        for inner in [
+            "<dc:title>&t;</dc:title>".to_string(),
+            "<dc:title><dc:subject>&t;</dc:subject></dc:title>".to_string(),
+            format!("abc<dc:title>{}&lt;&#50;&t;</dc:title>de", "9".repeat(300)),
+        ] {
+            let xml = wrap(&inner);
+            let mut guard = scan::ParseGuard::new(1000, 32);
+            let (ts, _) = scan::parse_coreprops_timestamps(&xml, 16, &mut guard).expect("well-formed");
+            assert_eq!(ts.len(), 1);
+            assert!(ts[0].has_child, "{inner}");
+            assert!(ts[0].unresolved_entity, "{inner}");
+            let expected_direct = if inner.starts_with("abc") { "abcde" } else { "" };
+            assert_eq!(ts[0].value, expected_direct, "child text must not leak into direct capture: {inner}");
+            assert_eq!(ts[0].byte_len, expected_direct.len(), "child text must not widen byte_len: {inner}");
+            assert!(!ts[0].truncated, "child text must not trigger truncation: {inner}");
+        }
+
+        // Control: resolved references inside a nested child do not set unresolved_entity and do
+        // not widen direct byte_len.
+        let xml = wrap(&format!("abc<dc:title>{}&lt;&#50;</dc:title>de", "9".repeat(300)));
+        let mut guard = scan::ParseGuard::new(1000, 32);
+        let (ts, _) = scan::parse_coreprops_timestamps(&xml, 16, &mut guard).expect("well-formed");
+        assert_eq!(ts.len(), 1);
+        assert!(ts[0].has_child);
+        assert!(!ts[0].unresolved_entity);
+        assert_eq!(ts[0].value, "abcde");
+        assert_eq!(ts[0].byte_len, 5);
+        assert!(!ts[0].truncated);
+    }
+
+    #[test]
+    fn parse_coreprops_timestamps_normalizes_physical_line_endings_before_capture() {
+        let parse_one = |modified_inner: &str| -> scan::CoreTimestamp {
+            let xml = format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#,
+                    r#"</cp:coreProperties>"#,
+                ),
+                modified_inner
+            );
+            let mut guard = scan::ParseGuard::new(1000, 32);
+            let (mut ts, _) = scan::parse_coreprops_timestamps(&xml, 16, &mut guard).expect("well-formed");
+            assert_eq!(ts.len(), 1);
+            ts.remove(0)
+        };
+
+        // Prefix, suffix, wrapped, and interior physical CRLF and lone CR normalize to LF in both
+        // Text and CDATA events, while `&#13;` / `&#xD;` preserve CR verbatim.
+        for (label, inner, expected) in [
+            ("prefix CRLF text", "\r\n2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z"),
+            ("prefix CRLF cdata", "<![CDATA[\r\n2026-12-02T15:04:05Z]]>", "\n2026-12-02T15:04:05Z"),
+            ("suffix CRLF text", "2026-12-02T15:04:05Z\r\n", "2026-12-02T15:04:05Z\n"),
+            ("interior CRLF text", "2026-12-02T\r\n15:04:05Z", "2026-12-02T\n15:04:05Z"),
+            ("interior CRLF cdata", "<![CDATA[2026-12-02T\r\n15:04:05Z]]>", "2026-12-02T\n15:04:05Z"),
+            ("prefix CR text", "\r2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z"),
+            ("suffix CR text", "2026-12-02T15:04:05Z\r", "2026-12-02T15:04:05Z\n"),
+            ("interior CR text", "2026-12-02T\r15:04:05Z", "2026-12-02T\n15:04:05Z"),
+            ("interior CR cdata", "<![CDATA[2026-12-02T\r15:04:05Z]]>", "2026-12-02T\n15:04:05Z"),
+            ("prefix char ref CR", "&#13;2026-12-02T15:04:05Z", "\r2026-12-02T15:04:05Z"),
+            ("prefix char ref CR + LF", "&#13;\n2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+            ("prefix char ref hex CR + CRLF", "&#xD;\r\n2026-12-02T15:04:05Z", "\r\n2026-12-02T15:04:05Z"),
+            ("suffix char ref CR", "2026-12-02T15:04:05Z&#13;", "2026-12-02T15:04:05Z\r"),
+            ("interior char ref CR", "2026-12-02T&#13;15:04:05Z", "2026-12-02T\r15:04:05Z"),
+            // Source adjacency: markup or references between CR and LF prevent CRLF collapsing.
+            ("CR + comment + LF", "\r<!--c-->\n2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("CR + CDATA LF", "\r<![CDATA[\n2026-12-02T15:04:05Z]]>", "\n\n2026-12-02T15:04:05Z"),
+            ("CDATA CR + LF", "<![CDATA[\r]]>\n2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("CR + char ref LF", "\r&#10;2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("CR + CRLF", "\r\r\n2026-12-02T15:04:05Z", "\n\n2026-12-02T15:04:05Z"),
+            ("no CR control", "2026-12-02T15:04:05Z", "2026-12-02T15:04:05Z"),
+        ] {
+            let ts = parse_one(inner);
+            assert_eq!(ts.value, expected, "{label}");
+            assert_eq!(ts.byte_len, expected.len(), "{label}");
+            assert!(!ts.truncated, "{label}");
+        }
+
+        // Capture cap straddle: byte 255 = '\r', byte 256 = '\n' -> normalized byte 255 = '\n'
+        // (256 bytes total, not truncated), whereas `&#13;\n` yields 257 bytes and truncates.
+        let exact_cap = parse_one(&format!("{}\r\n", "1".repeat(255)));
+        assert_eq!(exact_cap.value, format!("{}\n", "1".repeat(255)));
+        assert_eq!(exact_cap.byte_len, 256);
+        assert!(!exact_cap.truncated);
+        assert!(exact_cap.overflow_all_ascii_digits);
+
+        let ref_over_cap = parse_one(&format!("{}&#13;\n", "1".repeat(255)));
+        assert_eq!(ref_over_cap.value, format!("{}\r", "1".repeat(255)));
+        assert_eq!(ref_over_cap.byte_len, 257);
+        assert!(ref_over_cap.truncated);
+        assert!(!ref_over_cap.overflow_all_ascii_digits);
+
+        // Overflow accounting after a straddling CRLF: normalized '\n' fits at byte 255 so the
+        // overflow slice is strictly the trailing ASCII digit `'1'` (`overflow_all_ascii_digits == true`).
+        let straddle_digit_overflow = parse_one(&format!("{}\r\n1", "1".repeat(255)));
+        assert_eq!(straddle_digit_overflow.value, format!("{}\n", "1".repeat(255)));
+        assert_eq!(straddle_digit_overflow.byte_len, 257);
+        assert!(straddle_digit_overflow.truncated);
+        assert!(straddle_digit_overflow.overflow_all_ascii_digits);
+
+        // CRLF wholly inside the overflow slice produces normalized '\n' in overflow -> false.
+        let overflow_crlf = parse_one(&format!("{}\r\n1", "1".repeat(256)));
+        assert_eq!(overflow_crlf.value, "1".repeat(256));
+        assert_eq!(overflow_crlf.byte_len, 258);
+        assert!(overflow_crlf.truncated);
+        assert!(!overflow_crlf.overflow_all_ascii_digits);
+
+        // Multibyte UTF-8 adjacent to a cap-straddling CRLF preserves UTF-8 boundaries.
+        let mb_exact = parse_one(&format!("{}a\r\n", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_exact.value, format!("{}a\n", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_exact.byte_len, 256);
+        assert!(!mb_exact.truncated);
+
+        let mb_trunc = parse_one(&format!("{}\r\n\u{00E9}", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_trunc.value, format!("{}\n", "\u{00E9}".repeat(127)));
+        assert_eq!(mb_trunc.byte_len, 257);
+        assert!(mb_trunc.truncated);
+        assert!(!mb_trunc.overflow_all_ascii_digits);
     }
 }

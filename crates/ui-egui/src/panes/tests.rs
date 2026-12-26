@@ -783,7 +783,7 @@ mod comment_wrapping {
         assert_eq!(h.state().session.undo_depth(), undo_before);
         assert!(crate::panes::has_comment_drafts(h.state()));
 
-        // 2. Reply draft also stays uncommitted and undo depth unchanged on refused resolve.
+        // 2. An edit to a posted reply also stays uncommitted.
         let reply_field = field_lines(&h, "Comment", "A reply.").0.center();
         click_at(&mut h, reply_field);
         press_key(&mut h, egui::Key::End);
@@ -801,6 +801,29 @@ mod comment_wrapping {
         assert!(!doc.comments[&id].resolved);
         assert_eq!(h.state().session.undo_depth(), undo_before_reply);
         assert!(crate::panes::has_comment_drafts(h.state()));
+
+        // 3. A new reply uses a separate draft and a separate posting path (#9754).
+        let reply = h
+            .query_all_by_role_and_label(Role::Button, "Reply")
+            .map(|node| node.rect().center())
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("the root comment's Reply button");
+        click_at(&mut h, reply);
+        type_text(&mut h, "Unposted reply.");
+        let before = h.state().session.undo_depth();
+        let count = h.state().session.doc.comments.len();
+        let check_draft = |h: &H| {
+            let app = h.state();
+            assert_eq!(app.canvas.comments.reply, "Unposted reply.");
+            assert_eq!(app.session.doc.comments.len(), count);
+            assert_eq!(app.session.undo_depth(), before);
+            assert!(!app.session.doc.comments[&id].resolved);
+        };
+        check_draft(&h);
+        for params in [json!({}), json!({"id": "bad"}), json!({"id": 999_999})] {
+            assert!(h.state_mut().execute("review.resolveComment", params).is_err());
+            check_draft(&h);
+        }
     }
 
     /// #10027: when the Comments pane is already open, creating a new comment from the pane focuses
