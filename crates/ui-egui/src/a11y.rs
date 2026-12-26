@@ -336,7 +336,12 @@ impl<'a, 'o> Walk<'a, 'o> {
                         } else {
                             Vec::new()
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, RunDirection::LeftToRight) else { return false };
+                        let dir = match at.turn {
+                            TextDirection::Horizontal => RunDirection::horizontal(line.rtl),
+                            TextDirection::Down | TextDirection::DownLeftToRight => RunDirection::TopToBottom,
+                            TextDirection::Up => RunDirection::BottomToTop,
+                        };
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, dir) else { return false };
                         nodes.push((node, seg.chars.len()));
                     }
                 }

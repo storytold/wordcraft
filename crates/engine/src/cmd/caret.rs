@@ -119,7 +119,7 @@ fn bidi_para(s: &Session) -> bool {
 fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     if let Some(t) = turn(s) {
         // Vertical text (#8986): Left/Right change line; top-to-bottom lines stack leftwards.
-        return line_step(s, v, (t == TextDirection::Down) == is_left, is_left);
+        return line_step(s, v, matches!(t, TextDirection::Down | TextDirection::DownLeftToRight) == is_left, is_left);
     }
     lr_along(s, v, is_left)
 }
@@ -423,7 +423,7 @@ fn para_down(s: &mut Session, p: &Pos) -> Pos {
 fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     if let Some(t) = turn(s) {
         // Vertical text (#8986): Up/Down step along the line (top-to-bottom text runs down).
-        return lr_along(s, v, (dir < 0) == (t == TextDirection::Down));
+        return lr_along(s, v, (dir < 0) == matches!(t, TextDirection::Down | TextDirection::DownLeftToRight));
     }
     let ext = extend(v);
     let l = s.layout();

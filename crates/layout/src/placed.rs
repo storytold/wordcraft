@@ -233,7 +233,7 @@ impl Placed {
 pub fn turn_point(turn: TextDirection, x: f32, y: f32, u: f32, v: f32) -> (f32, f32) {
     match turn {
         TextDirection::Horizontal => (x + u, y + v),
-        TextDirection::Down => (x - v, y + u),
+        TextDirection::Down | TextDirection::DownLeftToRight => (x - v, y + u),
         TextDirection::Up => (x + v, y - u),
     }
 }
@@ -242,7 +242,7 @@ pub fn turn_point(turn: TextDirection, x: f32, y: f32, u: f32, v: f32) -> (f32, 
 pub fn unturn_point(turn: TextDirection, x: f32, y: f32, px: f32, py: f32) -> (f32, f32) {
     match turn {
         TextDirection::Horizontal => (px - x, py - y),
-        TextDirection::Down => (py - y, x - px),
+        TextDirection::Down | TextDirection::DownLeftToRight => (py - y, x - px),
         TextDirection::Up => (y - py, px - x),
     }
 }
@@ -251,7 +251,7 @@ pub fn unturn_point(turn: TextDirection, x: f32, y: f32, px: f32, py: f32) -> (f
 pub fn turn_rect(turn: TextDirection, x: f32, y: f32, r: Rect) -> Rect {
     match turn {
         TextDirection::Horizontal => Rect::new(x + r.x, y + r.y, r.w, r.h),
-        TextDirection::Down => Rect::new(x - r.y - r.h, y + r.x, r.h, r.w),
+        TextDirection::Down | TextDirection::DownLeftToRight => Rect::new(x - r.y - r.h, y + r.x, r.h, r.w),
         TextDirection::Up => Rect::new(x + r.y, y - r.x - r.w, r.h, r.w),
     }
 }

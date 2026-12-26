@@ -2645,7 +2645,7 @@ dependencies = [
  "verifysign",
  "winreg",
  "winsafe",
- "zip 9.8.2",
+ "zip 9.9.0",
 ]
 
 [[package]]
@@ -2781,7 +2781,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=c09cc994ba803972cbf7ae
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
- "zip 9.8.2",
+ "zip 9.9.0",
 ]
 
 [[package]]
@@ -9713,9 +9713,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.8.2"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

@@ -378,6 +378,7 @@ fn text_direction(s: &mut Session, v: &Value) -> CmdResult {
         let vert = match dir {
             TextDirection::Horizontal => TextVert::Horz,
             TextDirection::Down => TextVert::Vert,
+            TextDirection::DownLeftToRight => TextVert::VertLeftToRight,
             TextDirection::Up => TextVert::Vert270,
         };
         return super::objects::set_text_body(s, |b| b.vert = vert);

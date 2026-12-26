@@ -173,7 +173,7 @@ fn place(mut items: Vec<Placed>, body: &TextBody, rect: Rect, across: f32) -> Ve
     let (ox, oy) = match turn {
         TextDirection::Horizontal => (rect.x + l, rect.y + t + off),
         // Top-to-bottom lines stack from the right edge, bottom-to-top ones from the left.
-        TextDirection::Down => (rect.right() - r - off, rect.y + t),
+        TextDirection::Down | TextDirection::DownLeftToRight => (rect.right() - r - off, rect.y + t),
         TextDirection::Up => (rect.x + l + off, rect.bottom() - b),
     };
     for it in &mut items {
