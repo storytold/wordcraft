@@ -74,36 +74,37 @@ pub(super) fn is_numeral_digit(c: char) -> bool {
     c.is_ascii_digit() || ('\u{660}'..='\u{669}').contains(&c)
 }
 
-/// Characters skipped when looking for the text around a number: digits, spaces and the
-/// Arabic decimal/thousands separators (٫ ٬).
+/// Characters skipped when looking for the text around a number: digits, spaces, the Arabic
+/// decimal/thousands separators (٫ ٬), and inline object placeholders (fields, anchors).
 fn is_number_inside(c: char) -> bool {
-    is_numeral_digit(c) || ('\u{6f0}'..='\u{6f9}').contains(&c) || c == ' ' || c == '\t' || c == '\u{66b}' || c == '\u{66c}'
+    is_numeral_digit(c) || ('\u{6f0}'..='\u{6f9}').contains(&c) || c == ' ' || c == '\t' || c == '\u{66b}' || c == '\u{66c}' || c == OBJ
 }
 
-/// Which digits of run `text` sit in right-to-left surroundings (Word › Numeral › Context), by
-/// byte offset. European numbers take an even bidi level, so a digit's own level says little;
-/// the nearest neighbour on either side that isn't part of the number (digits, spaces,
-/// separators) decides. One pass each way, so long runs of digits and spaces stay linear.
-/// Offsets past `levels` count as left to right.
-pub(super) fn context_digit_dirs(text: &str, levels: &[u8], base: usize) -> Vec<bool> {
+/// Which digits and inline objects of `text` sit in right-to-left surroundings (Word › Numeral ›
+/// Context), by byte offset. European numbers take an even bidi level, so a digit's own level says
+/// little; the nearest neighbour on either side that isn't part of the number (digits, spaces,
+/// separators, inline objects) decides, falling back to `default_rtl` when there is none. One
+/// pass each way, so long runs of digits and spaces stay linear. Offsets past `levels` count as
+/// left to right.
+pub(super) fn context_digit_dirs(text: &str, levels: &[u8], base: usize, default_rtl: bool) -> Vec<bool> {
     let odd = |o: usize| levels.get(base.saturating_add(o)).is_some_and(|l| l % 2 == 1);
     let mut out = vec![false; text.len()];
-    let mut left_rtl = false;
+    let mut left_rtl = default_rtl;
     for (o, c) in text.char_indices() {
         if !is_number_inside(c) {
             left_rtl = odd(o);
-        } else if is_numeral_digit(c)
+        } else if (is_numeral_digit(c) || c == OBJ)
             && let Some(v) = out.get_mut(o)
         {
             *v = odd(o) || left_rtl;
         }
     }
-    let mut right_rtl = false;
+    let mut right_rtl = default_rtl;
     for (o, c) in text.char_indices().rev() {
         if !is_number_inside(c) {
             right_rtl = odd(o);
         } else if right_rtl
-            && is_numeral_digit(c)
+            && (is_numeral_digit(c) || c == OBJ)
             && let Some(v) = out.get_mut(o)
         {
             *v = true;

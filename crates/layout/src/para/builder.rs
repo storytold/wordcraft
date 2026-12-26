@@ -19,6 +19,9 @@ pub(super) struct Builder<'a> {
     pub(super) clusters: Vec<Cluster>,
     /// Bidi level per byte of the paragraph text (empty: all left to right).
     pub(super) levels: Vec<u8>,
+    /// Context numeral direction per byte of the paragraph text (empty unless Context mode with
+    /// non-empty `levels`).
+    pub(super) context: Vec<bool>,
     /// Text drawn by clusters that stand for an object, by cluster index (see `ParaLayout::shown`).
     pub(super) shown: Vec<(usize, String, Vec<std::ops::Range<usize>>)>,
     /// Fonts asked for that aren't installed, and the faces drawn instead (see
@@ -102,6 +105,7 @@ struct SegmentInput<'a> {
     lbase: usize,
     use_levels: bool,
     context: &'a [bool],
+    cbase: usize,
 }
 
 /// Whether `face` draws `cluster`, a character and its combining marks, with no missing glyph.
@@ -152,8 +156,23 @@ impl<'a> Builder<'a> {
         self.env.numeral.map(c, dir)
     }
 
+    fn numeral_at(&self, para: bool, own: &[bool], at: usize, c: char, rtl: bool) -> char {
+        self.numeral_char(if para { &self.context } else { own }, at, c, rtl)
+    }
+
+    fn own_numeral_context(&self, text: &str, dir: Dir<'_>) -> Vec<bool> {
+        if self.env.numeral != NumeralMode::Context {
+            return Vec::new();
+        }
+        match dir {
+            Dir::Own(levels, default_rtl) if !levels.is_empty() || default_rtl => context_digit_dirs(text, levels, 0, default_rtl),
+            Dir::Para | Dir::Own(..) | Dir::Guess => Vec::new(),
+        }
+    }
+
     fn segment_keys(&self, input: SegmentInput<'_>) -> Vec<(usize, usize, SegKey)> {
-        let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context } = input;
+        let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context, cbase } =
+            input;
         let show = |c: char| sym.map_or(c, |m| m.show(self.db, c));
         let mut seg_start = 0;
         let mut cur: Option<SegKey> = None;
@@ -165,7 +184,7 @@ impl<'a> Builder<'a> {
         for (i, c) in text.char_indices() {
             let rtl = use_levels && levels.get(lbase + i).is_some_and(|l| l % 2 == 1);
             let c = show(c);
-            let dc = self.numeral_char(context, i, c, rtl);
+            let dc = self.numeral_char(context, cbase + i, c, rtl);
             let mark = is_mark(c);
             let complex = match cur {
                 Some(k) if mark => k.complex,
@@ -488,11 +507,13 @@ impl<'a> Builder<'a> {
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {
             Dir::Para => (&self.levels, base),
-            Dir::Own(l) => (l, 0),
+            Dir::Own(l, _) => (l, 0),
             Dir::Guess => (&[], 0),
         };
         let use_levels = !levels.is_empty();
-        let context = if self.env.numeral == NumeralMode::Context && use_levels { context_digit_dirs(text, levels, lbase) } else { Vec::new() };
+        let para_ctx = matches!(dir, Dir::Para);
+        let cbase = if para_ctx { base } else { 0 };
+        let own_context = self.own_numeral_context(text, dir);
         // A missing Thai font: one face for the run's Thai and Latin text (#1549). A run with its
         // own complex-script font keeps that font for the Thai letters.
         let run_face: Option<FaceRef> = if primary_cs.is_none_or(|f| f.id() == primary.id()) {
@@ -525,7 +546,8 @@ impl<'a> Builder<'a> {
             levels,
             lbase,
             use_levels,
-            context: &context,
+            context: if para_ctx { &self.context } else { &own_context },
+            cbase,
         });
         let missing = MissingFonts {
             latin: requested_missing.then_some(rc.font.as_str()),
@@ -563,7 +585,7 @@ impl<'a> Builder<'a> {
             // Displayed text: numeral substitution is 1 char → 1 char and a capital may be
             // several; `map_starts` holds where each document char's displayed form starts and
             // `orig_of` maps it back to the char's original byte offset (+ a `sub.len()` sentinel).
-            let substituted = expands || sub.char_indices().any(|(i, c)| self.numeral_char(&context, a + i, c, key.rtl) != c);
+            let substituted = expands || sub.char_indices().any(|(i, c)| self.numeral_at(para_ctx, &own_context, cbase + a + i, c, key.rtl) != c);
             let mut mapped = String::new();
             let mut map_starts: Vec<usize> = Vec::new();
             let mut orig_of: Vec<usize> = Vec::new();
@@ -572,7 +594,7 @@ impl<'a> Builder<'a> {
                 for (i, c) in sub.char_indices() {
                     map_starts.push(mapped.len());
                     orig_of.push(i);
-                    let d = self.numeral_char(&context, a + i, c, key.rtl);
+                    let d = self.numeral_at(para_ctx, &own_context, cbase + a + i, c, key.rtl);
                     if expands {
                         mapped.extend(d.to_uppercase());
                     } else {
@@ -752,10 +774,14 @@ impl<'a> Builder<'a> {
         // an isolate whose direction is its first strong letter's (else the text's around the
         // field), and each level run is shaped (mirrored, joined) and placed in that direction.
         let around = self.levels.get(start).is_some_and(|l| l % 2 == 1);
-        let rtl_base = text.chars().find_map(strong_rtl).unwrap_or(around);
+        let first_dir = text.chars().find_map(strong_rtl);
+        let rtl_base = first_dir.unwrap_or(around);
         let lv = bidi_levels(text, rtl_base);
+        let numeral_rtl = self.context.get(start).copied().unwrap_or(around);
+        let default_rtl = first_dir.unwrap_or(numeral_rtl);
         let before = self.clusters.len();
-        self.shape_with(text, start, rc, None, if lv.is_empty() { Dir::Guess } else { Dir::Own(&lv) });
+        let dir = if lv.is_empty() && !default_rtl { Dir::Guess } else { Dir::Own(&lv, default_rtl) };
+        self.shape_with(text, start, rc, None, dir);
         let added: Vec<Cluster> = self.clusters.drain(before..).collect();
         let Some(first) = added.first() else {
             let si = self.style(rc, None, false, false);

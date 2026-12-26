@@ -2,8 +2,9 @@
 //! Hindi digits, or context-following digits — display only, the text is untouched.
 
 use crate::*;
+use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::ParaProps;
-use wordcraft_doc::{Pos, StoryRef};
+use wordcraft_doc::{PartKind, Pos, StoryRef, para_block};
 
 fn lay_opts(text: &str, rtl_para: bool, numeral: NumeralMode) -> DocLayout {
     let mut d = Document::from_text(text);
@@ -219,4 +220,103 @@ fn arabic_mode_keeps_arabic_indic_digits_as_typed() {
         assert_ne!(t, w, "U+{:04X} is not shaped as ASCII {ascii:?} in the default mode", 0x660 + n);
         assert_eq!(t, h, "U+{:04X} shapes the same as in Hindi mode", 0x660 + n);
     }
+}
+
+fn doc_with_page_field(prefix: &str, rtl_para: bool, in_footer: bool, page_start: Option<u32>) -> Document {
+    let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+    let mut p = Paragraph::with_text(prefix, Default::default());
+    let at = p.len();
+    p.insert_object(at, field, &Default::default()).unwrap();
+    if rtl_para {
+        p.props.bidi = Some(true);
+    }
+    let mut d = Document::new();
+    if in_footer {
+        let id = d.add_part(PartKind::Footer, vec![para_block(p)]);
+        d.last_section.footers.default = Some(id);
+    } else {
+        d.body = vec![para_block(p)];
+    }
+    d.last_section.page_num_start = page_start;
+    d
+}
+
+fn doc_line_gids(d: &Document, numeral: NumeralMode, footer: bool) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let mut c = LayoutCache::new();
+    let l = layout(d, &mut c, &LayoutOptions { numeral, ..LayoutOptions::default() });
+    let page = l.pages.first().expect("at least one page");
+    let items = if footer { &page.footer } else { &page.items };
+    for it in items {
+        if let Placed::Lines { para, .. } = it {
+            let line = &para.lines[0];
+            let faces = para.clusters[line.c0..line.c1].iter().map(|cl| para.styles[cl.style as usize].face.id()).collect();
+            let gids = para.clusters[line.c0..line.c1]
+                .iter()
+                .map(|cl| para.glyphs[cl.g0 as usize..cl.g1 as usize].iter().map(|g| g.gid).collect())
+                .collect();
+            return (faces, gids);
+        }
+    }
+    panic!("paragraph not laid out (footer={footer})");
+}
+
+fn doc_gids_pair(d: &Document, a: NumeralMode, b: NumeralMode, footer: bool) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    for _ in 0..5 {
+        let (fa, ga) = doc_line_gids(d, a, footer);
+        let (fb, gb) = doc_line_gids(d, b, footer);
+        if fa == fb {
+            return (ga, gb);
+        }
+    }
+    panic!("document draws with different faces in {b:?} than in {a:?}");
+}
+
+#[test]
+fn context_mode_converts_page_field_digits_in_arabic_paragraphs() {
+    crate::test_fonts();
+    // (a) RTL Arabic paragraph in body: PAGE field follows Context like Hindi (1 -> ١, 12 -> ١٢).
+    for page_start in [None, Some(12)] {
+        let d = doc_with_page_field("صفحة ", true, false, page_start);
+        let (ctx, hin) = doc_gids_pair(&d, NumeralMode::Context, NumeralMode::Hindi, false);
+        let (_, ara) = doc_line_gids(&d, NumeralMode::Arabic, false);
+        assert_eq!(ctx, hin, "body PAGE field in RTL Arabic paragraph shows Hindi in Context mode (page_start={page_start:?})");
+        assert_ne!(ctx, ara, "body PAGE field in RTL Arabic paragraph differs from Western digits in Context mode (page_start={page_start:?})");
+    }
+    // (b) RTL Arabic paragraph in footer (with prefix and standalone): PAGE field shows Hindi in Context mode.
+    for prefix in ["صفحة ", ""] {
+        let d = doc_with_page_field(prefix, true, true, None);
+        let (ctx, hin) = doc_gids_pair(&d, NumeralMode::Context, NumeralMode::Hindi, true);
+        let (_, ara) = doc_line_gids(&d, NumeralMode::Arabic, true);
+        assert_eq!(ctx, hin, "footer PAGE field ({prefix:?}) in RTL paragraph shows Hindi in Context mode");
+        assert_ne!(ctx, ara, "footer PAGE field ({prefix:?}) in RTL paragraph differs from Western digits in Context mode");
+    }
+    // Mixed LTR paragraph with Arabic prefix before PAGE field also follows the Arabic context.
+    let mixed = doc_with_page_field("صفحة ", false, false, None);
+    let (ctx, hin) = doc_gids_pair(&mixed, NumeralMode::Context, NumeralMode::Hindi, false);
+    assert_eq!(ctx, hin, "PAGE field after Arabic text in LTR paragraph shows Hindi in Context mode");
+}
+
+#[test]
+fn context_mode_keeps_latin_page_field_digits_and_hindi_mode_unchanged() {
+    crate::test_fonts();
+    // (c) Latin LTR paragraph: PAGE field stays Western ASCII in Context mode.
+    for in_footer in [false, true] {
+        let d = doc_with_page_field("Page ", false, in_footer, None);
+        let (ctx, ara) = doc_gids_pair(&d, NumeralMode::Context, NumeralMode::Arabic, in_footer);
+        assert_eq!(ctx, ara, "PAGE field in Latin paragraph stays Western in Context mode (footer={in_footer})");
+        // (d) Hindi mode still converts digits even in a Latin paragraph.
+        let (_, hin) = doc_line_gids(&d, NumeralMode::Hindi, in_footer);
+        assert_ne!(hin, ara, "Hindi mode converts PAGE field digits in Latin paragraph (footer={in_footer})");
+    }
+    // A field result containing strong Latin text inside an RTL Arabic paragraph stays Western in Context mode.
+    let mut p = Paragraph::with_text("صفحة ", Default::default());
+    let at = p.len();
+    let locked_ref =
+        InlineObject::Field { instr: "PAGEREF bm".into(), result: "Page 1".into(), locked: true, dirty: false, code: false, form: String::new() };
+    p.insert_object(at, locked_ref, &Default::default()).unwrap();
+    p.props.bidi = Some(true);
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+    let (ctx, ara) = doc_gids_pair(&d, NumeralMode::Context, NumeralMode::Arabic, false);
+    assert_eq!(ctx, ara, "Latin field result inside RTL paragraph keeps Western digits in Context mode");
 }

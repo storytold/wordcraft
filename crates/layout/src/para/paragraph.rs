@@ -666,7 +666,8 @@ fn shape_label(b: &mut Builder, text: &str, rc: &Arc<ResolvedChar>, bidi: bool) 
     let lv = if bidi { bidi_levels(text, true) } else { Vec::new() };
     let before_c = b.clusters.len();
     let before_g = b.glyphs.len();
-    b.shape_with(text, 0, rc, None, if lv.is_empty() { Dir::Guess } else { Dir::Own(&lv) });
+    let default_rtl = bidi && text.chars().find_map(super::bidi::strong_rtl).unwrap_or(true);
+    b.shape_with(text, 0, rc, None, if lv.is_empty() { Dir::Guess } else { Dir::Own(&lv, default_rtl) });
     let mut clusters: Vec<Cluster> = b.clusters.drain(before_c..).collect();
     if !lv.is_empty() {
         let cl_lv: Vec<u8> = clusters.iter().map(|c| lv.get(c.start).copied().unwrap_or(1)).collect();
@@ -748,6 +749,11 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     let rp = paragraph_props(p, env);
     let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
     let levels = bidi_levels(&p.text, rp.bidi);
+    let context = if env.numeral == crate::NumeralMode::Context && !levels.is_empty() {
+        super::chars::context_digit_dirs(&p.text, &levels, 0, false)
+    } else {
+        Vec::new()
+    };
     let b = Builder {
         env,
         db,
@@ -756,6 +762,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         glyphs: Vec::new(),
         clusters: Vec::new(),
         levels,
+        context,
         shown: Vec::new(),
         substituted: Vec::new(),
         font_notices: Default::default(),
