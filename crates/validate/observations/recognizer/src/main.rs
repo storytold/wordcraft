@@ -4,11 +4,12 @@
 
 mod semantics;
 
-use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
 };
 use syn::{
@@ -65,12 +66,66 @@ struct Template {
     // Preserve token spelling, including raw identifiers and literal forms, in cache seeds.
     text: String,
     matcher: Vec<TokenTree>,
+    fixed_matcher: Option<Vec<(String, bool)>>,
     body: TokenStream,
+}
+
+impl Template {
+    fn cache_fixed_matcher(&mut self) {
+        self.fixed_matcher = Some(
+            self.matcher
+                .iter()
+                .map(|token| {
+                    let spelling = tokens(token);
+                    let ascii = spelling.is_ascii();
+                    (spelling, ascii)
+                })
+                .collect(),
+        );
+    }
+}
+
+fn strip_spans(stream: TokenStream) -> TokenStream {
+    stream
+        .into_iter()
+        .map(|tree| match tree {
+            TokenTree::Group(group) => {
+                let mut stripped = Group::new(group.delimiter(), strip_spans(group.stream()));
+                stripped.set_span(Span::call_site());
+                TokenTree::Group(stripped)
+            }
+            TokenTree::Ident(mut ident) => {
+                ident.set_span(Span::call_site());
+                TokenTree::Ident(ident)
+            }
+            TokenTree::Punct(mut punct) => {
+                punct.set_span(Span::call_site());
+                TokenTree::Punct(punct)
+            }
+            TokenTree::Literal(mut literal) => {
+                literal.set_span(Span::call_site());
+                TokenTree::Literal(literal)
+            }
+        })
+        .collect()
+}
+
+enum TemplateError {
+    Identity(String),
+    Unsupported(String),
+}
+
+impl TemplateError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Identity(msg) | Self::Unsupported(msg) => msg,
+        }
+    }
 }
 
 // No repetition, alternative arms, nested matchers, or non-ident/literal fragments.
 // Every accepted template is instantiated and parsed, including unused definitions.
-fn template(mac: &Macro) -> Check<Template> {
+fn template_checked(mac: &Macro) -> std::result::Result<(Template, usize), (TemplateError, usize)> {
     let ts: Vec<_> = mac.tokens.clone().into_iter().collect();
     match ts.as_slice() {
         [TokenTree::Group(matcher), TokenTree::Punct(eq), TokenTree::Punct(gt), TokenTree::Group(body), rest @ ..]
@@ -80,80 +135,240 @@ fn template(mac: &Macro) -> Check<Template> {
                 && body.delimiter() == Delimiter::Brace
                 && (rest.is_empty() || matches!(rest, [TokenTree::Punct(p)] if p.as_char() == ';')) =>
         {
-            let result = Template { text: mac.tokens.to_string(), matcher: matcher.stream().into_iter().collect(), body: body.stream() };
-            let _ = instantiate(&result, None)?;
-            Ok(result)
+            let result = Template {
+                text: mac.tokens.to_string(),
+                matcher: strip_spans(matcher.stream()).into_iter().collect(),
+                fixed_matcher: None,
+                body: strip_spans(body.stream()),
+            };
+            // The definition-time dummy instantiation is substitution
+            // output too (FredApps #10792). It runs in counting mode —
+            // charged through the same checked substitution but never
+            // materialized — and its spent bytes are returned on success
+            // and failure alike, so the caller debits the work a failed
+            // probe already performed instead of dropping its charges.
+            match instantiate_checked(&result, None, usize::MAX, false) {
+                (Ok(_), spent) => Ok((result, spent)),
+                (Err(e), spent) => Err((e, spent)),
+            }
         }
-        _ => Err(bad("macro definition", mac)),
+        _ => Err((TemplateError::Unsupported(bad("macro definition", mac)), 0)),
     }
 }
 
-fn instantiate(template: &Template, args: Option<TokenStream>) -> Check<TokenStream> {
+fn template(mac: &Macro) -> Check<Template> {
+    template_checked(mac).map(|(t, _)| t).map_err(|(e, _)| e.into_message())
+}
+
+fn match_captures(template: &Template, args: Option<TokenStream>) -> std::result::Result<HashMap<String, TokenTree>, TemplateError> {
     let mut input = args.map(|a| a.into_iter());
     let mut captures = HashMap::new();
-    let mut matcher = template.matcher.iter();
-    while let Some(token) = matcher.next() {
+    let mut non_ascii_capture: Option<String> = None;
+    let mut matcher = template.matcher.iter().enumerate();
+    while let Some((index, token)) = matcher.next() {
         if matches!(token, TokenTree::Punct(p) if p.as_char() == '$') {
-            let (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(colon)), Some(TokenTree::Ident(kind))) =
+            let (Some((_, TokenTree::Ident(name))), Some((_, TokenTree::Punct(colon))), Some((_, TokenTree::Ident(kind)))) =
                 (matcher.next(), matcher.next(), matcher.next())
             else {
-                return Err("unsupported macro matcher".into());
+                return Err(TemplateError::Unsupported("unsupported macro matcher".into()));
             };
             if colon.as_char() != ':' {
-                return Err("unsupported macro fragment".into());
+                return Err(TemplateError::Unsupported("unsupported macro fragment".into()));
+            }
+            let cap_name = ident(name);
+            if !cap_name.is_ascii() {
+                if non_ascii_capture.as_deref().is_some_and(|prev| prev != cap_name) {
+                    return Err(TemplateError::Identity("macro capture name identity cannot be verified".into()));
+                }
+                non_ascii_capture = Some(cap_name.clone());
             }
             let dummy: TokenStream = match ident(kind).as_str() {
                 "ident" => "AuditPlaceholder".parse(),
                 "literal" => "10".parse(),
-                _ => return Err("unsupported macro fragment kind".into()),
+                _ => return Err(TemplateError::Unsupported("unsupported macro fragment kind".into())),
             }
-            .map_err(|e| format!("macro placeholder: {e}"))?;
+            .map_err(|e| TemplateError::Unsupported(format!("macro placeholder: {e}")))?;
             let value = if let Some(ref mut args) = input {
-                args.next().ok_or("missing macro argument")?
+                args.next().ok_or_else(|| TemplateError::Unsupported("missing macro argument".into()))?
             } else {
-                dummy.into_iter().next().ok_or("missing placeholder")?
+                dummy.into_iter().next().ok_or_else(|| TemplateError::Unsupported("missing placeholder".into()))?
             };
             let valid = match ident(kind).as_str() {
                 "ident" => matches!(value, TokenTree::Ident(_)),
                 "literal" => matches!(value, TokenTree::Literal(_)),
                 _ => false,
             };
-            if !valid || captures.insert(ident(name), value).is_some() {
-                return Err("unsupported macro argument".into());
+            if !valid || captures.insert(cap_name, value).is_some() {
+                return Err(TemplateError::Unsupported("unsupported macro argument".into()));
             }
         } else {
             if !matches!(token, TokenTree::Ident(_) | TokenTree::Punct(_)) {
-                return Err("unsupported macro matcher token".into());
+                return Err(TemplateError::Unsupported("unsupported macro matcher token".into()));
             }
-            if let Some(ref mut args) = input
-                && args.next().as_ref().map(tokens) != Some(tokens(token))
-            {
-                return Err("macro argument mismatch".into());
+            if let Some(ref mut args) = input {
+                let Some(arg) = args.next() else {
+                    return Err(TemplateError::Unsupported("macro argument mismatch".into()));
+                };
+                let fixed = template.fixed_matcher.as_ref().and_then(|fixed| fixed.get(index));
+                let expected = fixed.map_or_else(|| Cow::Owned(tokens(token)), |(spelling, _)| Cow::Borrowed(spelling.as_str()));
+                let actual = tokens(&arg);
+                if actual != expected.as_ref() {
+                    if !fixed.map_or_else(|| expected.is_ascii(), |(_, ascii)| *ascii) || !actual.is_ascii() {
+                        return Err(TemplateError::Identity("macro matcher token identity cannot be verified".into()));
+                    }
+                    return Err(TemplateError::Unsupported("macro argument mismatch".into()));
+                }
             }
         }
     }
     if input.is_some_and(|mut a| a.next().is_some()) {
-        return Err("extra macro arguments".into());
+        return Err(TemplateError::Unsupported("extra macro arguments".into()));
     }
-    substitute(template.body.clone(), &captures)
+    Ok(captures)
 }
 
-fn substitute(stream: TokenStream, captures: &HashMap<String, TokenTree>) -> Check<TokenStream> {
+// Instantiates a template, charging the substitution against `budget`
+// (see substitute_checked). Returns the expanded stream — empty in
+// counting mode — together with the bytes the substitution spent; the
+// spent count is returned on failure exits too, so work performed
+// before an unsupported token or a budget stop is never dropped.
+fn instantiate_checked(
+    template: &Template,
+    args: Option<TokenStream>,
+    budget: usize,
+    collect: bool,
+) -> (std::result::Result<TokenStream, TemplateError>, usize) {
+    let captures = match match_captures(template, args) {
+        Ok(captures) => captures,
+        Err(e) => return (Err(e), 0),
+    };
+    // FredApps #10792: substitution is charged a proportional budget on
+    // expanded output size (see substitute_checked), so one invocation
+    // whose body re-uses a large capture many times is rejected before
+    // the expanded bytes are allocated, not after they are copied.
+    let capture_bytes: HashMap<String, usize> = captures.iter().map(|(name, value)| (name.clone(), token_tree_bytes(value))).collect();
+    let mut budget = budget;
+    match substitute_checked(template.body.clone(), &captures, &capture_bytes, &mut budget, collect) {
+        Ok((stream, spent)) => (Ok(stream), spent),
+        Err((e, spent)) => (Err(e), spent),
+    }
+}
+
+fn instantiate(template: &Template, args: Option<TokenStream>) -> Check<TokenStream> {
+    let (expanded, _) = instantiate_checked(template, args, MAX_MACRO_EXPANSION_BYTES, true);
+    expanded.map_err(TemplateError::into_message)
+}
+
+// Instantiates against a caller-chosen per-substitution budget and
+// returns the bytes the substitution spent (its counted output size)
+// alongside the expanded stream, so the caller can debit them against
+// a cumulative budget instead of recounting the emitted stream.
+fn instantiate_with_budget(
+    template: &Template,
+    args: Option<TokenStream>,
+    budget: usize,
+) -> std::result::Result<(TokenStream, usize), TemplateError> {
+    let (expanded, spent) = instantiate_checked(template, args, budget, true);
+    expanded.map(|stream| (stream, spent))
+}
+
+struct ByteCounter(usize);
+
+impl std::fmt::Write for ByteCounter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 += text.len();
+        Ok(())
+    }
+}
+
+// Byte size of a token's RAW spelling (a raw identifier keeps its `r#`
+// prefix, unlike the unrawed identity form), counted through a
+// non-allocating formatter so sizing a large literal does not copy it.
+fn token_tree_bytes(tree: &TokenTree) -> usize {
+    match tree {
+        TokenTree::Group(g) => 2 + g.stream().into_iter().map(|t| token_tree_bytes(&t)).sum::<usize>(),
+        _ => {
+            let mut counter = ByteCounter(0);
+            let _ = std::fmt::Write::write_fmt(&mut counter, format_args!("{tree}"));
+            counter.0
+        }
+    }
+}
+
+fn charge_expansion(budget: &mut usize, bytes: usize) -> std::result::Result<(), TemplateError> {
+    if bytes > *budget {
+        return Err(TemplateError::Unsupported("macro expansion budget exceeded".into()));
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
+// Substitutes captures into a template body, charging every emitted
+// token's raw-spelling size against `budget` BEFORE the token is cloned
+// or copied (FredApps #10792: a proportional budget checked before
+// copying expanded tokens). With `collect` false the substitution only
+// counts: nothing is materialized. Returns the expanded stream (empty
+// when not collecting) and the bytes spent; the spent count is returned
+// on EVERY exit — success, budget exhaustion, and unsupported-token
+// errors alike — so no exit leaves its charges behind.
+fn substitute_checked(
+    stream: TokenStream,
+    captures: &HashMap<String, TokenTree>,
+    capture_bytes: &HashMap<String, usize>,
+    budget: &mut usize,
+    collect: bool,
+) -> std::result::Result<(TokenStream, usize), (TemplateError, usize)> {
+    let start = *budget;
     let mut out = TokenStream::new();
     let mut input = stream.into_iter();
     while let Some(token) = input.next() {
         match token {
             TokenTree::Punct(p) if p.as_char() == '$' => {
                 let Some(TokenTree::Ident(name)) = input.next() else {
-                    return Err("unsupported macro substitution".into());
+                    return Err((TemplateError::Unsupported("unsupported macro substitution".into()), start - *budget));
                 };
-                out.extend([captures.get(&ident(&name)).ok_or("unknown macro capture")?.clone()]);
+                let cap_name = ident(&name);
+                let Some(value) = captures.get(&cap_name) else {
+                    if !cap_name.is_ascii() {
+                        return Err((TemplateError::Identity("macro capture name identity cannot be verified".into()), start - *budget));
+                    }
+                    return Err((TemplateError::Unsupported("unknown macro capture".into()), start - *budget));
+                };
+                // Charge the captured token's expanded size BEFORE
+                // cloning it into the output: a body that re-uses one
+                // large literal many times is rejected once the charges
+                // pass the budget, having allocated only a bounded
+                // prefix of the expansion.
+                if let Err(e) = charge_expansion(budget, capture_bytes.get(&cap_name).copied().unwrap_or(0)) {
+                    return Err((e, start - *budget));
+                }
+                if collect {
+                    out.extend([value.clone()]);
+                }
             }
-            TokenTree::Group(g) => out.extend([TokenTree::Group(Group::new(g.delimiter(), substitute(g.stream(), captures)?))]),
-            token => out.extend([token]),
+            TokenTree::Group(g) => {
+                if let Err(e) = charge_expansion(budget, 2) {
+                    return Err((e, start - *budget));
+                }
+                let (inner, _) = match substitute_checked(g.stream(), captures, capture_bytes, budget, collect) {
+                    Ok(pair) => pair,
+                    Err((e, _)) => return Err((e, start - *budget)),
+                };
+                if collect {
+                    out.extend([TokenTree::Group(Group::new(g.delimiter(), inner))]);
+                }
+            }
+            token => {
+                if let Err(e) = charge_expansion(budget, token_tree_bytes(&token)) {
+                    return Err((e, start - *budget));
+                }
+                if collect {
+                    out.extend([token]);
+                }
+            }
         }
     }
-    Ok(out)
+    Ok((out, start - *budget))
 }
 
 fn derive_identity(path: &Path, names: &semantics::Names) -> Option<String> {
@@ -848,6 +1063,664 @@ impl Cache {
     }
 }
 
+const MAX_MACRO_DEPTH: usize = 32;
+const MAX_MACRO_EXPANSIONS: usize = 10_000;
+const MAX_MACRO_ITEMS: usize = 100_000;
+// Per-substitution budget on expanded output bytes, charged before tokens
+// are cloned/emitted in substitute_checked (FredApps #10792).
+const MAX_MACRO_EXPANSION_BYTES: usize = 1_048_576;
+// Cumulative expanded-output bytes across all substitutions in one
+// fn_spans request, including definition-time dummy instantiations and
+// the spent bytes of substitutions that fail partway.
+const MAX_MACRO_EXPANDED_BYTES: usize = 8_388_608;
+
+#[derive(Default)]
+struct FnSpansState {
+    defined_macros: HashSet<String>,
+    opaque_signature_macros: HashSet<String>,
+    templates: HashMap<String, Template>,
+    macro_fns: Vec<String>,
+    expansions: usize,
+    emitted_items: usize,
+    expanded_bytes: usize,
+    incomplete: bool,
+}
+
+fn has_attr(attrs: &[Attribute], name: &str) -> bool {
+    attrs.iter().any(|attr| attr.path().get_ident().is_some_and(|id| ident(id) == name))
+}
+
+fn has_condition(attrs: &[Attribute]) -> bool {
+    has_attr(attrs, "cfg") || has_attr(attrs, "cfg_attr")
+}
+
+fn inert_target_attr(attr: &Attribute) -> bool {
+    let Some(name) = attr.path().get_ident() else { return false };
+    match (&attr.meta, ident(name).as_str()) {
+        (Meta::NameValue(meta), "doc") => matches!(meta.value, Expr::Lit(ExprLit { lit: Lit::Str(_), .. })),
+        (Meta::List(_), "allow" | "expect" | "warn" | "deny" | "forbid") => true,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct ImportPresence {
+    names: HashSet<String>,
+    non_ascii: bool,
+    glob: bool,
+    root_glob: bool,
+    macro_names: HashSet<String>,
+}
+
+impl ImportPresence {
+    fn use_tree(&mut self, tree: &UseTree, prefix: Option<&Ident>) {
+        let name = match tree {
+            UseTree::Path(path) => {
+                self.use_tree(&path.tree, Some(&path.ident));
+                return;
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.use_tree(item, prefix);
+                }
+                return;
+            }
+            // Grouping does not change the name introduced by `path::{self}`.
+            UseTree::Name(name) if name.ident == "self" => prefix.unwrap_or(&name.ident),
+            UseTree::Name(name) => &name.ident,
+            UseTree::Rename(rename) => &rename.rename,
+            UseTree::Glob(_) => {
+                self.glob = true;
+                return;
+            }
+        };
+        let name = ident(name);
+        self.non_ascii |= !name.is_ascii();
+        self.names.insert(name);
+    }
+
+    fn collides(&self, name: &str) -> bool {
+        self.non_ascii || self.names.contains(name)
+    }
+}
+
+impl<'ast> Visit<'ast> for ImportPresence {
+    fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        self.use_tree(&item.tree, None);
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast ItemMacro) {
+        if let Some(name) = &item.ident {
+            self.macro_names.insert(ident(name));
+        }
+    }
+}
+
+// Opaque tokens can contain scope-moving syntax even when the surrounding AST
+// only sees macro arguments or metadata. Literals are never scanned as text.
+fn opaque_surface(stream: TokenStream, output: bool, definition: bool) -> bool {
+    let mut iter = stream.into_iter().peekable();
+    while let Some(tree) = iter.next() {
+        match tree {
+            TokenTree::Ident(id) => {
+                let name = ident(&id);
+                // These tokens are data in the template. If instantiated,
+                // the call itself must qualify for the stringify exception.
+                if definition && name == "stringify" && matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    iter.next();
+                    if matches!(iter.peek(), Some(TokenTree::Group(_))) {
+                        iter.next();
+                    }
+                }
+                if output && name == "use" || name == "macro_rules" && matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    return false;
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    iter.next();
+                }
+                if let Some(TokenTree::Group(g)) = iter.peek()
+                    && g.delimiter() == Delimiter::Bracket
+                    && !scope_free_meta(g.stream())
+                {
+                    return false;
+                }
+            }
+            TokenTree::Group(group) if !opaque_surface(group.stream(), output, definition) => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+// The signature exception requires inert input and, for a visible local
+// definition, a template with no nested invocation or scope-changing syntax.
+fn inert_signature_tokens(stream: TokenStream) -> bool {
+    let mut trees = stream.into_iter().peekable();
+    while let Some(tree) = trees.next() {
+        match tree {
+            TokenTree::Ident(id) if matches!(ident(&id).as_str(), "use" | "mod" | "macro_rules") => return false,
+            TokenTree::Ident(_) if matches!(trees.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') => return false,
+            TokenTree::Group(group) if !inert_signature_tokens(group.stream()) => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+// A definition whose body carries `macro_rules` or `macro_export` anywhere,
+// even as plain tokens forwarded to another macro, can mint a macro wherever
+// it expands (#10829 G1). Only idents match: literal contents are not idents,
+// and comments are not tokens.
+fn mints_macros(stream: TokenStream) -> bool {
+    stream.into_iter().any(|tree| match tree {
+        TokenTree::Ident(id) => matches!(ident(&id).as_str(), "macro_rules" | "macro_export"),
+        TokenTree::Group(group) => mints_macros(group.stream()),
+        _ => false,
+    })
+}
+
+fn scope_free_meta(stream: TokenStream) -> bool {
+    stream.into_iter().all(|tree| match tree {
+        TokenTree::Ident(id) => !matches!(ident(&id).as_str(), "macro_use" | "macro_export"),
+        TokenTree::Group(group) => scope_free_meta(group.stream()),
+        _ => true,
+    })
+}
+
+// Syntax-only discovery. A separate pass over each sibling list handles its
+// root definitions/calls, so recursive calls in output use the same admission
+// even when the original call was in a block, module or associated item.
+struct SpanSurface<'a> {
+    state: &'a mut FnSpansState,
+    imports: &'a ImportPresence,
+    local_macros: &'a HashSet<String>,
+    depth: usize,
+    output: bool,
+    signature: bool,
+    macro_arguments: bool,
+    error: Check<()>,
+}
+
+impl SpanSurface<'_> {
+    fn items(&mut self, items: &[Item], root: bool) -> Check<()> {
+        for item in items {
+            if self.output {
+                self.count_item()?;
+            }
+            match item {
+                Item::Macro(m) if let Some(name) = &m.ident => {
+                    let name = ident(name);
+                    if !name.is_ascii() {
+                        return Err("macro name identity cannot be verified".into());
+                    }
+                    if self.output && self.state.defined_macros.contains(&name) {
+                        return Err("macro shadowing is unsupported".into());
+                    }
+                    self.state.incomplete |= !opaque_surface(m.mac.tokens.clone(), self.output, !self.output);
+                    self.state.incomplete |= mints_macros(m.mac.tokens.clone());
+                    self.state.incomplete |= !root || self.output || has_condition(&m.attrs) || !m.mac.path.is_ident("macro_rules");
+                    for attr in &m.attrs {
+                        self.visit_attribute(attr);
+                    }
+                    reject_non_ascii_captures(m.mac.tokens.clone())?;
+                    if root && !self.output {
+                        self.state.collect_definition(m)?;
+                    }
+                }
+                Item::Macro(m) => self.call(&m.mac, &m.attrs, root, false)?,
+                Item::Fn(f) if root && self.output => {
+                    self.state.macro_fns.push(ident(&f.sig.ident));
+                    self.state.incomplete |= has_condition(&f.attrs);
+                    visit::visit_item(self, item);
+                }
+                Item::Verbatim(_) => self.state.incomplete = true,
+                Item::Use(item) if self.output || self.macro_arguments => {
+                    self.state.incomplete = true;
+                    for attr in &item.attrs {
+                        self.visit_attribute(attr);
+                    }
+                }
+                _ => visit::visit_item(self, item),
+            }
+            self.error.clone()?;
+        }
+        Ok(())
+    }
+
+    fn count_item(&mut self) -> Check<()> {
+        self.state.emitted_items += 1;
+        if self.state.emitted_items > MAX_MACRO_ITEMS {
+            return Err("macro expansion budget exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, mac: &Macro, attrs: &[Attribute], root: bool, statement: bool) -> Check<()> {
+        let path = mac.path.get_ident().map_or_else(|| tokens(&mac.path), ident);
+        if !path.is_ascii() {
+            return Err("non-ASCII item macro identity cannot be verified".into());
+        }
+        let local_definition = self.local_macros.contains(&path) || self.state.defined_macros.contains(&path);
+        let collision = self.imports.collides(&path);
+        let no_local_definition = !collision && !local_definition;
+        let ordinary_statement = statement && ordinary_macro(&path) && (!self.output || matches!(path.as_str(), "format" | "matches"));
+        self.call_attrs(attrs);
+        if no_local_definition && ordinary_statement {
+            return self.ordinary_arguments(&path, mac);
+        }
+        let empty_contract = statement && path == "observation_contract" && self.state.templates.get(&path).is_some_and(|t| t.body.is_empty());
+        if collision || self.imports.root_glob || !root && self.imports.glob && !empty_contract {
+            self.state.incomplete = true;
+            return Ok(());
+        }
+        let Some(template) = self.state.templates.get(&path) else {
+            self.state.incomplete = true;
+            return Ok(());
+        };
+        self.state.expansions += 1;
+        if self.state.expansions > MAX_MACRO_EXPANSIONS {
+            return Err("macro expansion budget exceeded".into());
+        }
+        if self.depth >= MAX_MACRO_DEPTH {
+            return Err("macro expansion depth exceeded".into());
+        }
+        let budget = MAX_MACRO_EXPANSION_BYTES.min(MAX_MACRO_EXPANDED_BYTES.saturating_sub(self.state.expanded_bytes));
+        let (expanded, spent) = instantiate_with_budget(template, Some(mac.tokens.clone()), budget).map_err(TemplateError::into_message)?;
+        self.state.debit_expanded(spent)?;
+        let mut surface = SpanSurface {
+            state: self.state,
+            imports: self.imports,
+            local_macros: self.local_macros,
+            depth: self.depth + 1,
+            output: true,
+            signature: false,
+            macro_arguments: self.macro_arguments,
+            error: Ok(()),
+        };
+        match syn::parse2::<File>(expanded.clone()) {
+            Ok(file) => {
+                surface.state.incomplete |= has_condition(&file.attrs);
+                for attr in &file.attrs {
+                    surface.visit_attribute(attr);
+                }
+                surface.items(&file.items, root)
+            }
+            Err(_) if statement => match Block::parse_within.parse2(expanded) {
+                Ok(stmts) => {
+                    for stmt in &stmts {
+                        surface.visit_stmt(stmt);
+                    }
+                    surface.error
+                }
+                Err(_) => {
+                    surface.state.incomplete = true;
+                    Ok(())
+                }
+            },
+            Err(e) => Err(format!("unsupported item macro expansion: {e}")),
+        }
+    }
+
+    fn call_attrs(&mut self, attrs: &[Attribute]) {
+        for attr in attrs {
+            self.visit_attribute(attr);
+        }
+        self.state.incomplete |= has_condition(attrs);
+    }
+
+    fn ordinary_arguments(&mut self, path: &str, mac: &Macro) -> Check<()> {
+        let args = mac.tokens.clone();
+        if path == "stringify" {
+            self.state.incomplete |= self.imports.glob;
+            return Ok(());
+        }
+        if path == "cfg" {
+            self.state.incomplete |= syn::parse2::<Meta>(args).is_err() || !scope_free_meta(mac.tokens.clone());
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.macro_arguments, true);
+        if path == "matches" {
+            match matches_arguments.parse2(args) {
+                Ok((value, pattern, guard)) => {
+                    self.visit_expr(&value);
+                    self.visit_pat(&pattern);
+                    if let Some(guard) = &guard {
+                        self.visit_expr(guard);
+                    }
+                }
+                Err(_) => self.state.incomplete = true,
+            }
+        } else {
+            match (|input: parse::ParseStream<'_>| expression_arguments(input, path == "vec")).parse2(args) {
+                Ok(args) => {
+                    for expr in &args {
+                        self.visit_expr(expr);
+                    }
+                }
+                Err(_) => self.state.incomplete = true,
+            }
+        }
+        self.macro_arguments = previous;
+        self.error.clone()
+    }
+
+    fn module(&mut self, item: &ItemMod) -> Check<()> {
+        let paths: Vec<_> = item.attrs.iter().filter(|attr| has_attr(std::slice::from_ref(attr), "path")).collect();
+        if let Some((_, items)) = &item.content {
+            self.state.incomplete |= !paths.is_empty() || has_attr(&item.attrs, "cfg_attr");
+            return self.items(items, false);
+        }
+        // Unseen external modules are never inspected and always report incomplete.
+        self.state.incomplete = true;
+        Ok(())
+    }
+}
+
+fn ordinary_macro(path: &str) -> bool {
+    matches!(
+        path,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "cfg"
+            | "concat"
+            | "debug_assert"
+            | "env"
+            | "eprintln"
+            | "format"
+            | "include_str"
+            | "matches"
+            | "panic"
+            | "println"
+            | "stringify"
+            | "vec"
+            | "write"
+            | "writeln"
+    )
+}
+
+fn matches_arguments(input: parse::ParseStream<'_>) -> syn::Result<(Expr, Pat, Option<Expr>)> {
+    let value = input.parse()?;
+    input.parse::<Token![,]>()?;
+    let pattern = Pat::parse_multi_with_leading_vert(input)?;
+    let guard = if input.peek(Token![if]) {
+        input.parse::<Token![if]>()?;
+        Some(input.parse()?)
+    } else {
+        None
+    };
+    if input.peek(Token![,]) {
+        input.parse::<Token![,]>()?;
+    }
+    Ok((value, pattern, guard))
+}
+
+fn expression_arguments(input: parse::ParseStream<'_>, vec_repeat: bool) -> syn::Result<Vec<Expr>> {
+    if vec_repeat && !input.is_empty() {
+        let first = input.parse()?;
+        if input.peek(Token![;]) {
+            input.parse::<Token![;]>()?;
+            return Ok(vec![first, input.parse()?]);
+        }
+        let mut args = vec![first];
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+            args.extend(Punctuated::<Expr, Token![,]>::parse_terminated(input)?);
+        }
+        return Ok(args);
+    }
+    Ok(Punctuated::<Expr, Token![,]>::parse_terminated(input)?.into_iter().collect())
+}
+
+impl<'ast> Visit<'ast> for SpanSurface<'_> {
+    fn visit_pat(&mut self, pat: &'ast Pat) {
+        self.state.incomplete |= (self.macro_arguments || self.output) && matches!(pat, Pat::Macro(_) | Pat::Verbatim(_));
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        self.state.incomplete |= self.macro_arguments && matches!(expr, Expr::Verbatim(_));
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        self.state.incomplete |= !scope_free_meta(attr.meta.to_token_stream());
+        if matches!(attr.style, AttrStyle::Inner(_)) {
+            self.state.incomplete |= has_condition(std::slice::from_ref(attr));
+        }
+    }
+
+    fn visit_token_stream(&mut self, stream: &'ast TokenStream) {
+        self.state.incomplete |= !opaque_surface(stream.clone(), self.output, false);
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        if self.error.is_err() {
+            return;
+        }
+        self.error = self.items(std::slice::from_ref(item), false);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        if self.error.is_ok() {
+            self.error = self.module(item);
+        }
+    }
+
+    fn visit_stmt_macro(&mut self, item: &'ast StmtMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, true);
+        }
+    }
+
+    fn visit_impl_item_macro(&mut self, item: &'ast ImplItemMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, false);
+        }
+    }
+
+    fn visit_trait_item_macro(&mut self, item: &'ast TraitItemMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, false);
+        }
+    }
+
+    fn visit_foreign_item_macro(&mut self, item: &'ast ForeignItemMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, false);
+        }
+    }
+
+    fn visit_expr_macro(&mut self, item: &'ast ExprMacro) {
+        if self.error.is_err() {
+            return;
+        }
+        let path = item.mac.path.get_ident().map_or_else(|| tokens(&item.mac.path), ident);
+        let ordinary = ordinary_macro(&path)
+            && (!self.output || matches!(path.as_str(), "format" | "matches"))
+            && !self.local_macros.contains(&path)
+            && !self.state.defined_macros.contains(&path)
+            && !self.imports.collides(&path);
+        self.call_attrs(&item.attrs);
+        self.state.incomplete |= !ordinary;
+        if ordinary {
+            self.error = self.ordinary_arguments(&path, &item.mac);
+        }
+    }
+
+    fn visit_type_macro(&mut self, item: &'ast TypeMacro) {
+        let allowed = self.signature
+            && matches!(item.mac.delimiter, MacroDelimiter::Brace(_))
+            && !self.imports.glob
+            && !self.imports.non_ascii
+            && item.mac.path.get_ident().is_some_and(|id| {
+                let name = ident(id);
+                name.is_ascii() && !self.imports.names.contains(&name) && !self.state.opaque_signature_macros.contains(&name) && name != "include"
+            })
+            && inert_signature_tokens(item.mac.tokens.clone());
+        self.state.incomplete |= !allowed;
+        self.visit_macro(&item.mac);
+    }
+
+    fn visit_signature(&mut self, sig: &'ast Signature) {
+        let previous = std::mem::replace(&mut self.signature, true);
+        visit::visit_signature(self, sig);
+        self.signature = previous;
+    }
+}
+
+fn scan_span_file(state: &mut FnSpansState, file: &File) -> Check<()> {
+    let mut imports = ImportPresence::default();
+    imports.visit_file(file);
+    imports.root_glob = file.items.iter().any(|item| {
+        let Item::Use(_) = item else { return false };
+        let mut at_root = ImportPresence::default();
+        at_root.visit_item(item);
+        at_root.glob
+    });
+    let local_macros = std::mem::take(&mut imports.macro_names);
+    let mut surface = SpanSurface {
+        state,
+        imports: &imports,
+        local_macros: &local_macros,
+        depth: 0,
+        output: false,
+        signature: false,
+        macro_arguments: false,
+        error: Ok(()),
+    };
+    for attr in &file.attrs {
+        surface.visit_attribute(attr);
+    }
+    surface.state.incomplete |= has_condition(&file.attrs);
+    surface.items(&file.items, true)
+}
+
+// Capture names bind the items a template emits, so they carry the same
+// identity risk as macro names: a capture declared with one spelling and used
+// with a canonically equal different spelling is two names to this byte-based
+// recognizer but one name to rustc, and the missed substitution silently
+// drops the template. Apply the same ASCII-only admission as macro names:
+// any non-ASCII capture name in a macro_rules definition (declared in the
+// matcher or used in the body) fails closed.
+fn reject_non_ascii_captures(stream: TokenStream) -> Check<()> {
+    let mut trees = stream.into_iter().peekable();
+    while let Some(tree) = trees.next() {
+        match tree {
+            TokenTree::Punct(p) if p.as_char() == '$' => {
+                if let Some(TokenTree::Ident(name)) = trees.peek()
+                    && !ident(name).is_ascii()
+                {
+                    return Err("macro capture name identity cannot be verified".into());
+                }
+            }
+            TokenTree::Group(g) => reject_non_ascii_captures(g.stream())?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl FnSpansState {
+    fn debit_expanded(&mut self, bytes: usize) -> Check<()> {
+        self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
+        if self.expanded_bytes > MAX_MACRO_EXPANDED_BYTES {
+            return Err("macro expansion budget exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn collect_definition(&mut self, m: &ItemMacro) -> Check<()> {
+        if let Some(name) = &m.ident {
+            let path = tokens(&m.mac.path);
+            if path == "macro_rules" {
+                let macro_name = ident(name);
+                if !self.defined_macros.insert(macro_name.clone()) {
+                    return Err("macro shadowing is unsupported".into());
+                }
+                if !inert_signature_tokens(m.mac.tokens.clone()) {
+                    self.opaque_signature_macros.insert(macro_name.clone());
+                }
+                match template_checked(&m.mac) {
+                    Ok((mut t, dummy_spent)) => {
+                        // The definition-time dummy instantiation is
+                        // substitution output too: debit it against the
+                        // cumulative request budget.
+                        self.debit_expanded(dummy_spent)?;
+                        if macro_name == "observation_contract" && t.body.is_empty() {
+                            t.cache_fixed_matcher();
+                        }
+                        self.templates.insert(macro_name, t);
+                    }
+                    Err((TemplateError::Identity(e), _)) => return Err(e),
+                    Err((_, dummy_spent)) => {
+                        // A discarded template's dummy probe still
+                        // performed substitution work before it failed:
+                        // debit what it spent, so a probe that emits a
+                        // long prefix before an unsupported token cannot
+                        // leave its charges behind and repeat off-ledger.
+                        self.debit_expanded(dummy_spent)?;
+                    }
+                }
+            } else if !path.is_ascii() {
+                return Err("non-ASCII item macro identity cannot be verified".into());
+            }
+        }
+        Ok(())
+    }
+
+
+}
+
+// Live syntax-only span and completeness reporting. Unseen external modules,
+// source splices, discarded/unsupported macros, and conditional targets report
+// `incomplete: true`. The companion snapshot interface is retired (#10829).
+fn fn_spans(source: &str) -> Check<Value> {
+    fn_spans_for(source, None)
+}
+
+fn fn_spans_for(source: &str, target: Option<&str>) -> Check<Value> {
+    if source.strip_prefix('\u{feff}').is_some_and(|rest| rest.starts_with('\u{feff}')) {
+        return Err("Rust parse failed: duplicate UTF-8 BOM".into());
+    }
+    let bom_bytes = if source.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let file = syn::parse_file(source).map_err(|e| format!("Rust parse failed: {e}"))?;
+    let prefix = bom_bytes + file.shebang.as_ref().map_or(0, String::len);
+    let mut fns = Vec::new();
+    let mut state = FnSpansState::default();
+    let mut target_conditional = false;
+    for item in &file.items {
+        if let Item::Fn(f) = item {
+            let name = ident(&f.sig.ident);
+            if target == Some(name.as_str()) {
+                target_conditional |= f.attrs.iter().any(|attr| !inert_target_attr(attr));
+            }
+            let open = prefix + f.block.brace_token.span.open().byte_range().end;
+            let close = prefix + f.block.brace_token.span.close().byte_range().start;
+            fns.push(json!([name, open, close]));
+        }
+    }
+    scan_span_file(&mut state, &file)?;
+    state.incomplete |= target_conditional;
+    Ok(json!({"fns": fns, "macro_fns": state.macro_fns, "incomplete": state.incomplete}))
+}
+
+fn dispatch(cache: &mut Cache, value: Value) -> Check<Value> {
+    if let Some(array) = value.as_array() {
+        return match array.as_slice() {
+            [Value::String(op), Value::String(source)] if op == "fn_spans" => fn_spans(source),
+            [Value::String(op), Value::String(source), Value::String(target)] if op == "fn_spans" => fn_spans_for(source, Some(target)),
+            _ => Err("expected fn_spans request".into()),
+        };
+    }
+    cache.request(value)
+}
+
 fn run() -> Check<()> {
     let mut cache = Cache::default();
     let stdin = io::stdin();
@@ -856,11 +1729,12 @@ fn run() -> Check<()> {
         let response = match line
             .map_err(|e| e.to_string())
             .and_then(|line| serde_json::from_str(&line).map_err(|e| e.to_string()))
-            .and_then(|value| cache.request(value))
+            .and_then(|value| dispatch(&mut cache, value))
         {
             Ok(value) => json!({"ok":value}),
             Err(e) => json!({"error":e}),
         };
+        proc_macro2::extra::invalidate_current_thread_spans();
         writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
     }
@@ -986,5 +1860,397 @@ mod cache_tests {
         assert_eq!(template_fingerprint(&left), template_fingerprint(&right));
         left.insert("a".into(), parse("macro_rules! a { ($name:literal) => { const N: u8 = $name; }; }"));
         assert_ne!(template_fingerprint(&left), template_fingerprint(&right));
+    }
+}
+
+#[cfg(test)]
+mod fn_spans_tests {
+    use super::*;
+
+    // Live false -> true -> false transitions on the real producer, external
+    // module reporting incomplete without companion snapshots, and rejection
+    // of the retired 5-element snapshot request form (#10829).
+    #[test]
+    fn live_incomplete_flag_transitions_and_retired_snapshot_form() {
+        let mut cache = Cache::default();
+        let clean = "fn target() { let _ = 1; }\n";
+        let discarded =
+            "macro_rules! bad { ($($n:ident)*) => { $(fn $n() {})* }; }\nfn f() { if true { bad!(other); } }\nfn target() { let _ = 1; }\n";
+        let external_mod = "mod sub;\nfn target() { let _ = 1; }\n";
+
+        let first = dispatch(&mut cache, json!(["fn_spans", clean, "target"]));
+        assert!(matches!(first, Ok(ref v) if v["incomplete"] == json!(false) && v["fns"].as_array().is_some_and(|a| a.len() == 1)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let second = dispatch(&mut cache, json!(["fn_spans", discarded, "target"]));
+        assert!(matches!(second, Ok(ref v) if v["incomplete"] == json!(true) && v["fns"].as_array().is_some_and(|a| a.len() == 2)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let third = dispatch(&mut cache, json!(["fn_spans", clean, "target"]));
+        assert!(matches!(third, Ok(ref v) if v["incomplete"] == json!(false) && v["fns"].as_array().is_some_and(|a| a.len() == 1)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let fourth = dispatch(&mut cache, json!(["fn_spans", external_mod, "target"]));
+        assert!(matches!(fourth, Ok(ref v) if v["incomplete"] == json!(true)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let retired = dispatch(&mut cache, json!(["fn_spans", clean, "target", "src/lib.rs", {"src/lib.rs": clean}]));
+        assert_eq!(retired, Err("expected fn_spans request".into()));
+    }
+
+    // #10829 G1: a definition whose body forwards `macro_export` or
+    // `macro_rules` as plain tokens can mint a macro at a call site the
+    // recognizer never scans. Those idents refuse; string contents do not.
+    #[test]
+    fn definitions_that_can_mint_macros_are_incomplete() {
+        let incomplete = |s: &str| fn_spans(s).unwrap()["incomplete"].as_bool().unwrap();
+        for body in ["mk!(macro_export macro_rules)", "mk!(r#macro_rules)", "[(macro_export)]"] {
+            assert!(incomplete(&format!("macro_rules! env {{ ($($t:tt)*) => {{ {body} }}; }}\nfn check_rels() {{}}\n")), "{body}");
+        }
+        assert!(!incomplete("macro_rules! env { ($($t:tt)*) => { \"macro_rules macro_export\" }; }\nfn check_rels() {}\n"));
+    }
+
+    fn extract(source: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let value = fn_spans(source).unwrap();
+        let fns = value["fns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let name = entry[0].as_str().unwrap().to_owned();
+                let open = entry[1].as_u64().unwrap() as usize;
+                let close = entry[2].as_u64().unwrap() as usize;
+                (name, source[open..close].to_owned())
+            })
+            .collect();
+        let macro_fns = value["macro_fns"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+        (fns, macro_fns)
+    }
+
+    #[test]
+    fn extracts_only_top_level_fns_and_accepts_general_rust_2024() {
+        let source = concat!(
+            "macro_rules! ty { ($($t:tt)*) => { bool } }\n",
+            "mod inner { fn check_rels() { let _ = 1; } }\n",
+            "impl Foo { fn check_rels() { let _ = 2; } }\n",
+            "trait Bar { fn check_rels() { let _ = 3; } }\n",
+            "unsafe extern \"C\" { fn check_rels(); }\n",
+            "fn wrapper() { fn check_rels() { let _ = 4; } }\n",
+            "struct r#fn;\n",
+            "fn r#check_rels() -> ty!{ let _ = 5; } { let _ = stringify!(1r\"\\\"\"); }\n",
+            "fn never_ptr() -> *const ! { loop {} }\n",
+        );
+        let (fns, macro_fns) = extract(source);
+        assert_eq!(
+            fns,
+            vec![
+                ("wrapper".into(), " fn check_rels() { let _ = 4; } ".into()),
+                ("check_rels".into(), " let _ = stringify!(1r\"\\\"\"); ".into()),
+                ("never_ptr".into(), " loop {} ".into()),
+            ]
+        );
+        assert!(macro_fns.is_empty());
+    }
+
+    #[test]
+    fn bom_shebang_inner_attr_and_multibyte_offsets_are_exact() {
+        for source in [
+            "\u{feff}// café — 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "#!/bin/sh # }\n// 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "#!/bin/sh # }\r\n// 日本語\r\nfn check_rels() { /* résumé */ 42 }\r\n",
+            "\u{feff}#!/bin/sh # }\n// 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "\u{feff}#!/bin/sh # }\r\n// 日本語\r\nfn check_rels() { /* résumé */ 42 }\r\n",
+            "#!/* } */\n[allow(unused)]\n// 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "#!/* } */\n// 日本語\npub fn check_rels() { /* résumé */ 42 }\n",
+        ] {
+            let (fns, macro_fns) = extract(source);
+            assert_eq!(fns, vec![("check_rels".into(), " /* résumé */ 42 ".into())], "failed for: {source:?}");
+            assert!(macro_fns.is_empty());
+        }
+        let err = fn_spans("\u{feff}\u{feff}fn check_rels() {}").unwrap_err();
+        assert_eq!(err, "Rust parse failed: duplicate UTF-8 BOM");
+    }
+
+    #[test]
+    fn macro_expanded_fns_and_fail_closed_expansion_limits() {
+        let source =
+            concat!("macro_rules! make { ($name:ident) => { fn $name() {} }; }\n", "make!(check_rels);\n", "#[cfg(any())] fn check_rels() { 1 }\n",);
+        let (fns, macro_fns) = extract(source);
+        assert_eq!(fns, vec![("check_rels".into(), " 1 ".into())]);
+        assert_eq!(macro_fns, vec!["check_rels".to_owned()]);
+
+        let recursive = "macro_rules! loop_mac { ($n:ident) => { loop_mac!($n); }; }\nloop_mac!(a);\n";
+        let err = fn_spans(recursive).unwrap_err();
+        assert_eq!(err, "macro expansion depth exceeded");
+
+        let bad_expand = "macro_rules! bad { ($n:ident) => { let $n = 1; }; }\nbad!(a);\n";
+        let err = fn_spans(bad_expand).unwrap_err();
+        assert!(err.starts_with("unsupported item macro expansion:"), "got: {err}");
+    }
+
+    #[test]
+    fn dispatch_routes_objects_and_fn_spans_arrays() {
+        let mut cache = Cache::default();
+        let spans = dispatch(&mut cache, json!(["fn_spans", "fn f() { 1 }"])).unwrap();
+        assert_eq!(spans, json!({"fns": [["f", 8, 11]], "macro_fns": [], "incomplete": false}));
+        let audit_res = dispatch(&mut cache, json!({"lib.rs": "fn f() {}"})).unwrap();
+        assert!(audit_res["lib.rs"]["units"].is_array());
+        assert_eq!(dispatch(&mut cache, json!(["unknown", "fn f() {}"])).unwrap_err(), "expected fn_spans request");
+        assert_eq!(dispatch(&mut cache, json!(42)).unwrap_err(), "expected source map");
+    }
+
+    #[test]
+    fn invalidate_current_thread_spans_preserves_cached_templates_and_outputs() {
+        let mut cache = Cache::default();
+        let lib = "macro_rules! make { ($name:ident) => { fn $name() -> u8 { 1 } }; }";
+        let child_a = "make!(alpha);";
+        let child_b = "make!(beta);";
+        let expected_a = Cache::default().request(json!({"lib.rs": lib, "child.rs": child_a})).unwrap();
+        let expected_b = Cache::default().request(json!({"lib.rs": lib, "child.rs": child_b})).unwrap();
+
+        let first = dispatch(&mut cache, json!({"lib.rs": lib, "child.rs": child_a})).unwrap();
+        assert_eq!(first, expected_a);
+        let spans_src = "\u{feff}#!/bin/sh # }\nfn check_rels() { 42 }\n";
+        let first_spans = dispatch(&mut cache, json!(["fn_spans", spans_src])).unwrap();
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        // Cached Template tokens must have call-site spans (never invalidated SOURCE_MAP indices).
+        let lib_hash = sha256(lib.as_bytes());
+        let cached = &cache.lib_templates[&lib_hash]["make"];
+        for tree in &cached.matcher {
+            assert_eq!(tree.span().byte_range(), 0..0);
+        }
+        for tree in cached.body.clone() {
+            assert_eq!(tree.span().byte_range(), 0..0);
+        }
+
+        for _ in 0..5 {
+            let res_b = dispatch(&mut cache, json!({"lib.rs": lib, "child.rs": child_b})).unwrap();
+            assert_eq!(res_b, expected_b);
+            proc_macro2::extra::invalidate_current_thread_spans();
+
+            let res_a = dispatch(&mut cache, json!({"lib.rs": lib, "child.rs": child_a})).unwrap();
+            assert_eq!(res_a, expected_a);
+            proc_macro2::extra::invalidate_current_thread_spans();
+
+            let spans = dispatch(&mut cache, json!(["fn_spans", spans_src])).unwrap();
+            assert_eq!(spans, first_spans);
+            proc_macro2::extra::invalidate_current_thread_spans();
+        }
+    }
+
+    #[test]
+    fn macro_shadowing_and_non_ascii_macro_identity_fail_closed() {
+        // DELTA2 Blocker 1: two canonically equivalent non-ASCII macro_rules! definitions.
+        let two_spelling = concat!(
+            "macro_rules! cafe\u{0301} { ($n:ident) => { fn other() {} }; }\n",
+            "macro_rules! caf\u{00e9} { ($n:ident) => { fn $n() {} }; }\n",
+            "cafe\u{0301}!(check_rels);\n",
+            "#[cfg(any())] fn check_rels() { 1 }\n",
+        );
+        assert_eq!(fn_spans(two_spelling).unwrap_err(), "macro name identity cannot be verified");
+
+        // DELTA2 Major 2: ASCII macro_rules! redefinition (including #[cfg(any())], unsupported, raw, or expanded).
+        for shadowing in [
+            concat!(
+                "macro_rules! make { ($n:ident) => { fn $n() {} }; }\n",
+                "#[cfg(any())] macro_rules! make { ($n:ident) => { fn other() {} }; }\n",
+                "make!(check_rels);\n",
+            ),
+            concat!(
+                "macro_rules! make { ($n:ident) => { fn $n() {} }; }\n",
+                "#[cfg(any())] macro_rules! make { ($($t:tt)*) => {}; }\n",
+                "make!(check_rels);\n",
+            ),
+            concat!("macro_rules! make { ($n:ident) => { fn $n() {} }; }\n", "macro_rules! r#make { ($n:ident) => { fn other() {} }; }\n",),
+            concat!(
+                "macro_rules! outer { () => { macro_rules! make { () => { fn other() {} }; } }; }\n",
+                "macro_rules! make { () => { fn check_rels() {} }; }\n",
+                "outer!();\n",
+                "make!();\n",
+            ),
+        ] {
+            assert_eq!(fn_spans(shadowing).unwrap_err(), "macro shadowing is unsupported", "failed for: {shadowing}");
+        }
+
+        // A single non-ASCII macro_rules! definition is refused at the
+        // definition, before any invocation is matched against it — whether
+        // the invocation uses the other normalization (direct or via wrapper)
+        // or the exact same bytes.
+        let direct_mismatch = concat!("macro_rules! caf\u{00e9} { ($n:ident) => { fn $n() {} }; }\n", "cafe\u{0301}!(check_rels);\n",);
+        assert_eq!(fn_spans(direct_mismatch).unwrap_err(), "macro name identity cannot be verified");
+
+        let wrapped_mismatch = concat!(
+            "macro_rules! caf\u{00e9} { ($n:ident) => { fn $n() {} }; }\n",
+            "macro_rules! wrap { ($n:ident) => { cafe\u{0301}!($n); }; }\n",
+            "wrap!(check_rels);\n",
+        );
+        assert_eq!(fn_spans(wrapped_mismatch).unwrap_err(), "macro name identity cannot be verified");
+
+        let exact_non_ascii = concat!("macro_rules! caf\u{00e9} { ($n:ident) => { fn $n() {} }; }\n", "caf\u{00e9}!(check_rels);\n",);
+        assert_eq!(fn_spans(exact_non_ascii).unwrap_err(), "macro name identity cannot be verified");
+
+        // A non-ASCII invocation path that no definition in the file can
+        // satisfy is refused, directly and inside a wrapper expansion.
+        let direct_undefined = "cafe\u{0301}!(check_rels);\n";
+        assert_eq!(fn_spans(direct_undefined).unwrap_err(), "non-ASCII item macro identity cannot be verified");
+
+        let wrapped_undefined = concat!("macro_rules! wrap { ($n:ident) => { cafe\u{0301}!($n); }; }\n", "wrap!(check_rels);\n",);
+        assert_eq!(fn_spans(wrapped_undefined).unwrap_err(), "non-ASCII item macro identity cannot be verified");
+
+        // CONFIRM3 Blocker 1: the Kelvin sign U+212A NFC-normalizes to ASCII
+        // K, so the ASCII and Kelvin definitions are one macro to rustc and
+        // the K invocation expands the Kelvin template. The non-ASCII
+        // definition is refused, so the expansion can no longer hide the
+        // generated check_rels behind the disabled direct definition.
+        let kelvin_pair = concat!(
+            "macro_rules! K { ($n:ident) => { fn other() {} }; }\n",
+            "macro_rules! \u{212a} { ($n:ident) => { fn $n() {} }; }\n",
+            "K!(check_rels);\n",
+            "#[cfg(any())] fn check_rels() { 1 }\n",
+        );
+        assert_eq!(fn_spans(kelvin_pair).unwrap_err(), "macro name identity cannot be verified");
+
+        // A sole Kelvin definition invoked with the ASCII spelling is refused
+        // at the definition, before the lookup can silently miss it.
+        let kelvin_sole = concat!("macro_rules! \u{212a} { ($n:ident) => { fn $n() {} }; }\n", "K!(check_rels);\n",);
+        assert_eq!(fn_spans(kelvin_sole).unwrap_err(), "macro name identity cannot be verified");
+
+        // A non-ASCII definition emitted by an expansion is refused the same way.
+        let kelvin_emitted = concat!("macro_rules! gen { () => { macro_rules! \u{212a} { () => { fn check_rels() {} }; } }; }\n", "gen!();\n",);
+        assert_eq!(fn_spans(kelvin_emitted).unwrap_err(), "macro name identity cannot be verified");
+
+        // Capture name identity: NFC in matcher, NFD in body; or two distinct non-ASCII captures.
+        let capture_mismatch = concat!("macro_rules! make { ($caf\u{00e9}:ident) => { fn $cafe\u{0301}() {} }; }\n", "make!(check_rels);\n",);
+        assert_eq!(fn_spans(capture_mismatch).unwrap_err(), "macro capture name identity cannot be verified");
+
+        let two_non_ascii_captures =
+            concat!("macro_rules! make { ($caf\u{00e9}:ident, $cafe\u{0301}:ident) => { fn $caf\u{00e9}() {} }; }\n", "make!(a, b);\n",);
+        assert_eq!(fn_spans(two_non_ascii_captures).unwrap_err(), "macro capture name identity cannot be verified");
+
+        // An exact non-ASCII capture name is refused too: capture identity is
+        // admitted ASCII-only, like macro names.
+        let exact_non_ascii_capture = concat!("macro_rules! make { ($caf\u{00e9}:ident) => { fn $caf\u{00e9}() {} }; }\n", "make!(check_rels);\n",);
+        assert_eq!(fn_spans(exact_non_ascii_capture).unwrap_err(), "macro capture name identity cannot be verified");
+
+        // CONFIRM3 capture variant: a capture declared with the Kelvin
+        // spelling and used with the ASCII spelling is one capture to rustc
+        // but a missing substitution to a byte-based recognizer; the
+        // non-ASCII capture name is refused at the definition.
+        let kelvin_capture = concat!("macro_rules! make { ($\u{212a}:ident) => { fn $K() {} }; }\n", "make!(check_rels);\n",);
+        assert_eq!(fn_spans(kelvin_capture).unwrap_err(), "macro capture name identity cannot be verified");
+
+        // Ordinary ASCII macros and capture names are unaffected.
+        let ascii_capture = concat!("macro_rules! make { ($K:ident) => { fn $K() {} }; }\n", "make!(check_rels);\n",);
+        let (_, macro_fns) = extract(ascii_capture);
+        assert_eq!(macro_fns, vec!["check_rels".to_owned()]);
+    }
+
+    #[test]
+    fn macro_expansion_size_budget_rejects_oversized_substitution() {
+        // FredApps #10792 / CR 4904686217: one item whose body re-uses a
+        // ~64 KiB captured literal 64 times expands to ~4 MiB; the item
+        // and expansion counts never approach their caps, so only the
+        // expanded-size budget can reject it, before the bytes are copied.
+        let literal = format!("\"{}\"", "a".repeat(65_536));
+        let uses = vec!["$s"; 64].join(", ");
+        let oversized =
+            format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\nbig!({literal});\nfn check_rels() {{}}\n");
+        assert_eq!(fn_spans(&oversized).unwrap_err(), "macro expansion budget exceeded");
+
+        // The same template with a short literal still expands.
+        let short = format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\nbig!(\"hi\");\nfn check_rels() {{}}\n");
+        assert!(fn_spans(&short).is_ok());
+    }
+
+    #[test]
+    fn macro_expansion_size_budget_counts_raw_spelling_and_cumulative_output() {
+        // Raw spelling: 300,000 uses of a captured ident charge 3 bytes
+        // per use for `r#x` plus the comma (1.2M > 1 MiB budget) but 2
+        // bytes per use for `x`, which fits (DELTA-FIX5 Major).
+        let uses = vec!["$i"; 300_000].join(", ");
+        let template = format!("macro_rules! rep {{ ($i:ident) => {{ const X: &[u8] = &[{uses}]; }}; }}\n");
+        let raw = format!("{template}rep!(r#x);\nfn check_rels() {{}}\n");
+        assert_eq!(fn_spans(&raw).unwrap_err(), "macro expansion budget exceeded");
+        let plain = format!("{template}rep!(x);\nfn check_rels() {{}}\n");
+        assert!(fn_spans(&plain).is_ok());
+
+        // Cumulative-only: each invocation expands ~824 KB (under the
+        // per-substitution cap); nine of them fit the 8 MiB request
+        // total, eleven do not.
+        let uses = vec!["$s"; 8_000].join(", ");
+        let literal = format!("\"{}\"", "a".repeat(100));
+        let mut nine = format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\n");
+        for _ in 0..9 {
+            nine.push_str(&format!("big!({literal});\n"));
+        }
+        nine.push_str("fn check_rels() {}\n");
+        assert!(fn_spans(&nine).is_ok());
+        let mut eleven_src = format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\n");
+        for _ in 0..11 {
+            eleven_src.push_str(&format!("big!({literal});\n"));
+        }
+        eleven_src.push_str("fn check_rels() {}\n");
+        assert_eq!(fn_spans(&eleven_src).unwrap_err(), "macro expansion budget exceeded");
+    }
+
+    #[test]
+    fn failed_dummy_probes_debit_their_spent_bytes() {
+        // CONFIRM-FIX6 Major: each unused template below emits a ~960 KB
+        // prefix before its dummy instantiation fails on the unsupported
+        // `$crate` token. The spent bytes are debited even though the
+        // probe failed and the definition is discarded: eight probes fit
+        // the cumulative budget, nine exhaust it.
+        let build = |n: usize| {
+            let mut source = String::new();
+            for i in 0..n {
+                source.push_str(&format!("macro_rules! d{i} {{ ($x:ident) => {{const _: &str=stringify!({}$crate);}};}}\n", "$x ".repeat(60_000)));
+            }
+            source.push_str("fn check_rels() {}\n");
+            source
+        };
+        assert!(fn_spans(&build(8)).is_ok());
+        assert_eq!(fn_spans(&build(9)).unwrap_err(), "macro expansion budget exceeded");
+    }
+
+    #[test]
+    fn macro_expansion_budget_errors_without_poisoning_subsequent_audit() {
+        let mut cache = Cache::default();
+        let baseline_audit = dispatch(&mut cache, json!({"lib.rs": "fn f() -> u8 { 1 }"})).unwrap();
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        // DELTA2 Minor 4 binary-tree probe (m0..m16): depth 17 <= 32, 131,071 expansions > 10,000.
+        let mut tree = String::from("macro_rules! m0 { () => { const _: () = (); }; }\n");
+        for level in 1..=16 {
+            let prev = level - 1;
+            tree.push_str(&format!("macro_rules! m{level} {{ () => {{ m{prev}!(); m{prev}!(); }}; }}\n"));
+        }
+        tree.push_str("m16!();\nfn f() {}\n");
+
+        let err = dispatch(&mut cache, json!(["fn_spans", tree])).unwrap_err();
+        assert_eq!(err, "macro expansion budget exceeded");
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        // Wide emitted-item fan-out (101 expansions x 1,000 items = 101,000 > 100,000).
+        let mut wide = String::from("macro_rules! emit { () => { ");
+        for _ in 0..1_000 {
+            wide.push_str("const _: () = (); ");
+        }
+        wide.push_str("}; }\n");
+        for _ in 0..101 {
+            wide.push_str("emit!();\n");
+        }
+        wide.push_str("fn f() {}\n");
+        let err = dispatch(&mut cache, json!(["fn_spans", wide])).unwrap_err();
+        assert_eq!(err, "macro expansion budget exceeded");
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        // Normal audit and span requests on the same cache/process still succeed afterwards.
+        let after_audit = dispatch(&mut cache, json!({"lib.rs": "fn f() -> u8 { 1 }"})).unwrap();
+        assert_eq!(after_audit, baseline_audit);
+        proc_macro2::extra::invalidate_current_thread_spans();
+        let after_spans = dispatch(&mut cache, json!(["fn_spans", "fn f() { 1 }"])).unwrap();
+        assert_eq!(after_spans, json!({"fns": [["f", 8, 11]], "macro_fns": [], "incomplete": false}));
+        proc_macro2::extra::invalidate_current_thread_spans();
     }
 }
