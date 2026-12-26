@@ -6,10 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::{
-    CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CUSTOM_PROPS, CT_CUSTOMXML_PROPS, CT_ENDNOTES, CT_FONT_TABLE, CT_FOOTER,
-    CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES,
-    CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns, rels_xml,
-    replace_all, rich_content_types, utf16_le_with_bom,
+    CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CORE_PROPS, CT_CUSTOM_PROPS, CT_CUSTOMXML_PROPS, CT_ENDNOTES, CT_FONT_TABLE,
+    CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES,
+    CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, REL_CORE_PROPS, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns,
+    rels_xml, replace_all, rich_content_types, utf16_le_with_bom,
 };
 use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes, validate_path};
 
@@ -21,7 +21,7 @@ const W16CID_NS: &str = "http://schemas.microsoft.com/office/word/2016/wordml/ci
 const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
 
 /// Every rule id a minimal, fully checkable package runs, in the documented order.
-/// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
+/// `COMMENTEX-LINK`, `COREPROP-TIMESTAMP`, and `DML-COORDINATE` require their respective input parts/markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
     "PKG-DUP-ENTRY",
@@ -9935,4 +9935,317 @@ fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
         "coverage note must not overstate unresolved non-MC element as mc:AlternateContent: {:?}",
         entity_report.coverage_notes
     );
+}
+
+#[test]
+fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
+    let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+        let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+        let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+    };
+    let report_shape = |r: &Report| {
+        (
+            r.verdict,
+            r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.clone(), f.message.clone())).collect::<Vec<_>>(),
+            r.coverage_notes.clone(),
+            r.checks_run.clone(),
+        )
+    };
+
+    // Part A: footnotes relationships part (internal-entity DOCTYPE is a tolerated Warning, so
+    // slicing failures directly flip top-level verdicts between Pass, Fail, and Incomplete).
+    let footnotes_rels_part = "word/notes/_rels/references.xml.rels";
+    let make_footnotes_report = |raw_rels: Vec<u8>| {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(
+            r#"<Relationship Id="rNote" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="notes/references.xml"/>"#,
+        );
+        doc.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[("/word/notes/references.xml", CT_FOOTNOTES)]));
+        doc.set("word/notes/references.xml", format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
+        doc.set("word/media/note.png", b"\x89PNG\r\n\x1a\n".to_vec());
+        doc.set(footnotes_rels_part, raw_rels);
+        validate(&doc)
+    };
+    let rels_doc = |prolog: &str, target: &str| {
+        let rel = format!(
+            r#"<Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+        );
+        format!(
+            r#"{prolog}<!DOCTYPE Relationships [<!ENTITY r '{rel}'>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">&r;</Relationships>"#
+        )
+    };
+
+    let footnote_cases = [
+        ("bare doctype valid", rels_doc("", "../media/note.png"), Verdict::Pass, false),
+        ("bare doctype dangling", rels_doc("", "../media/miss.png"), Verdict::Fail, true),
+        ("xml decl valid", rels_doc(r#"<?xml version="1.0" encoding="UTF-8"?>"#, "../media/note.png"), Verdict::Pass, false),
+        ("xml decl dangling", rels_doc(r#"<?xml version="1.0" encoding="UTF-8"?>"#, "../media/miss.png"), Verdict::Fail, true),
+        ("comment prolog valid", rels_doc("<!-- prolog -->", "../media/note.png"), Verdict::Pass, false),
+        ("multibyte pi valid", rels_doc("<?pi \u{2026}?>", "../media/note.png"), Verdict::Pass, false),
+        ("multibyte pi dangling", rels_doc("<?pi \u{2026}?>", "../media/miss.png"), Verdict::Fail, true),
+        ("leading lf valid", rels_doc("\n", "../media/note.png"), Verdict::Pass, false),
+    ];
+
+    for (label, xml, expect_verdict, expect_dangling) in &footnote_cases {
+        let plain = make_footnotes_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, *expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "REL-DANGLING"), *expect_dangling, "{label} plain: {plain:?}");
+        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        let dt = assert_finding(&plain, "XML-DOCTYPE", Some(footnotes_rels_part));
+        assert_eq!((dt.severity, dt.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(xml, bom_count) {
+                let rep = make_footnotes_report(bytes.clone());
+                if bom_count == 0 && enc != "utf8" && !xml.starts_with('<') {
+                    // Accepted limitation under the scope cut: BOM-less UTF-16 with leading
+                    // whitespace takes the UTF-8 fallback (safe-direction failure matching raw
+                    // 1-BOM UTF-8).
+                    let raw_utf8 = make_footnotes_report([[0xEF, 0xBB, 0xBF].as_slice(), &bytes].concat());
+                    assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
+                    assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
+                } else {
+                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+    }
+
+    // Three BOMs remain XML-MALFORMED with unexpanded-entity / unexamined-declarations loss
+    // identically across encodings (the 3rd BOM is never silently stripped by expansion).
+    for (label, xml) in [("bare", &footnote_cases[0].1), ("xml decl", &footnote_cases[2].1)] {
+        let variants = encode_variants(xml, 3);
+        let first = make_footnotes_report(variants[0].1.clone());
+        assert_finding(&first, "XML-MALFORMED", Some(footnotes_rels_part));
+        assert!(
+            first.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")),
+            "{label} bom=3 should keep unexamined-declarations note: {:?}",
+            first.coverage_notes
+        );
+        for (enc, bytes) in variants.into_iter().skip(1) {
+            let rep = make_footnotes_report(bytes);
+            assert_eq!(report_shape(&rep), report_shape(&first), "{label} bom=3 ({enc})");
+        }
+    }
+
+    // Part B: `_rels/.rels` with entity-supplied core-properties relationship. A bare DOCTYPE
+    // mis-slice (`>]>`) flips `inventory_complete` to false, withholding `COREPROP-TIMESTAMP`.
+    let make_core_report = |raw_rels: Vec<u8>, modified: &str| {
+        let mut doc = Doc::minimal();
+        let core_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{modified}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            modified = modified
+        );
+        doc.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml);
+        doc.set("_rels/.rels", raw_rels);
+        validate(&doc)
+    };
+    let root_rels_doc = |prolog: &str| {
+        let core_rel = format!(r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#);
+        format!(
+            concat!(
+                r#"{prolog}<!DOCTYPE Relationships [<!ENTITY core '{core_rel}'>]>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"&core;</Relationships>"#,
+            ),
+            prolog = prolog,
+            core_rel = core_rel,
+        )
+    };
+
+    for (label, prolog, modified, expect_ts_finding) in [
+        ("root bare doctype refused core", "", "garbage", true),
+        ("root bare doctype clean core", "", "2026-12-02T15:04:05Z", false),
+        ("root xml decl refused core", r#"<?xml version="1.0" encoding="UTF-8"?>"#, "garbage", true),
+    ] {
+        let xml = root_rels_doc(prolog);
+        let plain = make_core_report(xml.as_bytes().to_vec(), modified);
+        assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_ts_finding, "{label} plain: {plain:?}");
+        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(&xml, bom_count) {
+                let rep = make_core_report(bytes, modified);
+                assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+            }
+        }
+    }
+
+    // Three BOMs on `_rels/.rels` remain XML-MALFORMED and withhold COREPROP-TIMESTAMP.
+    for (enc, bytes) in encode_variants(&root_rels_doc(""), 3) {
+        let rep = make_core_report(bytes, "garbage");
+        assert_finding(&rep, "XML-MALFORMED", Some("_rels/.rels"));
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "root bom=3 ({enc}): {rep:?}");
+    }
+}
+
+#[test]
+fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() {
+    let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+        let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+        let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+    };
+    let report_shape = |r: &Report| {
+        (
+            r.verdict,
+            r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.clone(), f.message.clone())).collect::<Vec<_>>(),
+            r.coverage_notes.clone(),
+            r.checks_run.clone(),
+        )
+    };
+
+    let footnotes_rels_part = "word/notes/_rels/references.xml.rels";
+    let make_report = |raw_rels: Vec<u8>| {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(
+            r#"<Relationship Id="rNote" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="notes/references.xml"/>"#,
+        );
+        doc.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[("/word/notes/references.xml", CT_FOOTNOTES)]));
+        doc.set("word/notes/references.xml", format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
+        doc.set("word/media/note.png", b"\x89PNG\r\n\x1a\n".to_vec());
+        doc.set(footnotes_rels_part, raw_rels);
+        validate(&doc)
+    };
+
+    let payload = " ".repeat(1090);
+    let refs = "&a;".repeat(5);
+    let build_at_delta = |prolog: &str, target: &str, delta: isize| {
+        let rel = format!(
+            r#"<Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+        );
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY a "{payload}"><!ENTITY r '{rel}'>]>"#);
+        let make_xml = |pad_body: usize| {
+            let pad = " ".repeat(pad_body);
+            format!(
+                r#"{prolog}{doctype}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{pad}{refs}&r;</Relationships>"#
+            )
+        };
+        let zero_pad = make_xml(0);
+        let work_limit_at_zero = zero_pad.len() * 2 + 8192;
+        let body_len_at_zero = zero_pad.len() - prolog.len() - doctype.len();
+        let work_done_at_zero = prolog.len() + body_len_at_zero + 2 * 5 * payload.len() + 2 * rel.len();
+        let margin_at_zero = isize::try_from(work_done_at_zero).unwrap() - isize::try_from(work_limit_at_zero).unwrap();
+        let pad_body = usize::try_from(margin_at_zero - delta).unwrap();
+        make_xml(pad_body)
+    };
+
+    let decl = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+    let cases = [
+        ("bare delta=0 valid (at budget)", "", "../media/note.png", 0, Verdict::Pass, false),
+        ("bare delta=0 dangling (at budget)", "", "../media/miss.png", 0, Verdict::Fail, true),
+        ("bare delta=+1 valid (exhausted)", "", "../media/note.png", 1, Verdict::Incomplete, false),
+        ("bare delta=+1 dangling (exhausted)", "", "../media/miss.png", 1, Verdict::Incomplete, false),
+        ("bare delta=+3 valid (base net slack edge)", "", "../media/note.png", 3, Verdict::Incomplete, false),
+        ("bare delta=+3 dangling (base net slack edge)", "", "../media/miss.png", 3, Verdict::Incomplete, false),
+        ("bare delta=+6 valid (raw +6 budget edge)", "", "../media/note.png", 6, Verdict::Incomplete, false),
+        ("bare delta=+6 dangling (raw +6 budget edge)", "", "../media/miss.png", 6, Verdict::Incomplete, false),
+        ("xml decl delta=0 valid (at budget)", decl, "../media/note.png", 0, Verdict::Pass, false),
+        ("xml decl delta=+6 valid (raw +6 budget edge)", decl, "../media/note.png", 6, Verdict::Incomplete, false),
+        ("lf delta=0 valid (at budget)", "\n", "../media/note.png", 0, Verdict::Pass, false),
+        ("lf delta=+6 valid (raw +6 budget edge)", "\n", "../media/note.png", 6, Verdict::Incomplete, false),
+    ];
+
+    for (label, prolog, target, delta, expect_verdict, expect_dangling) in cases {
+        let xml = build_at_delta(prolog, target, delta);
+        let plain = make_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "REL-DANGLING"), expect_dangling, "{label} plain: {plain:?}");
+        if delta > 0 {
+            assert!(
+                plain.coverage_notes.iter().any(|n| n.contains("was not expanded")),
+                "{label} plain should note unexpanded entity: {:?}",
+                plain.coverage_notes
+            );
+            assert!(
+                plain.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")),
+                "{label} plain should note unexamined declarations: {:?}",
+                plain.coverage_notes
+            );
+        } else {
+            assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        }
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(&xml, bom_count) {
+                let rep = make_report(bytes.clone());
+                if bom_count == 0 && enc != "utf8" && !xml.starts_with('<') {
+                    let raw_utf8 = make_report([[0xEF, 0xBB, 0xBF].as_slice(), &bytes].concat());
+                    assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
+                    assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
+                } else {
+                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+    }
+
+    // `_rels/.rels` at the exact entity-expansion budget boundary: COREPROP-TIMESTAMP selection
+    // and findings must be BOM-count-invariant across 0, 1, and 2 BOMs.
+    let make_core_report = |raw_rels: Vec<u8>| {
+        let mut doc = Doc::minimal();
+        let core_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        doc.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml);
+        doc.set("_rels/.rels", raw_rels);
+        validate(&doc)
+    };
+    let build_root_at_delta = |delta: isize| {
+        let main_rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#;
+        let core_rel = format!(r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#);
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY a "{payload}"><!ENTITY core '{core_rel}'>]>"#);
+        let make_xml = |pad_body: usize| {
+            let pad = " ".repeat(pad_body);
+            format!(
+                r#"{doctype}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{main_rel}{pad}{refs}&core;</Relationships>"#
+            )
+        };
+        let zero_pad = make_xml(0);
+        let work_limit_at_zero = zero_pad.len() * 2 + 8192;
+        let body_len_at_zero = zero_pad.len() - doctype.len();
+        let work_done_at_zero = body_len_at_zero + 2 * 5 * payload.len() + 2 * core_rel.len();
+        let margin_at_zero = isize::try_from(work_done_at_zero).unwrap() - isize::try_from(work_limit_at_zero).unwrap();
+        let pad_body = usize::try_from(margin_at_zero - delta).unwrap();
+        make_xml(pad_body)
+    };
+    for (label, delta, expect_checked) in
+        [("root delta=0 (at budget)", 0, true), ("root delta=+1 (exhausted)", 1, false), ("root delta=+6 (raw +6 edge)", 6, false)]
+    {
+        let xml = build_root_at_delta(delta);
+        let plain = make_core_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), expect_checked, "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_checked, "{label} plain: {plain:?}");
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(&xml, bom_count) {
+                let rep = make_core_report(bytes);
+                assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+            }
+        }
+    }
+
+    // Control: three BOMs remain XML-MALFORMED and agree across encodings.
+    let xml = build_at_delta("", "../media/note.png", 0);
+    let variants = encode_variants(&xml, 3);
+    let first = make_report(variants[0].1.clone());
+    assert_finding(&first, "XML-MALFORMED", Some(footnotes_rels_part));
+    for (enc, bytes) in variants.into_iter().skip(1) {
+        let rep = make_report(bytes);
+        assert_eq!(report_shape(&rep), report_shape(&first), "budget bom=3 ({enc})");
+    }
 }

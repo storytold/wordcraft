@@ -1728,6 +1728,7 @@ fn live_grade_inventory_enumerates_rules_sites_and_doctype_cells_uniquely() {
 
 const REQUIRED_SOURCE_FILES: &[&str] = &[
     "contracts_generated.rs",
+    "coreprops_timestamp.rs",
     "lib.rs",
     "media_boundary.rs",
     "media_workspace.rs",
@@ -3606,6 +3607,23 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         rule: "PROP-DUP-NAME",
         variant: "default",
         basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 §22.3.2.2(g)")),
+    },
+    ProvenanceEntry {
+        rule: "COREPROP-TIMESTAMP",
+        variant: "default",
+        basis: Basis::Measured {
+            probes: &[
+                "31-coreprop-modified-frac10-z-win",
+                "32-coreprop-modified-frac4-offset-win",
+                "33-coreprop-modified-frac1-neg1201-win",
+                "34-coreprop-modified-frac1-pos1261-win",
+                "35-coreprop-modified-lowerz-win",
+                "36-coreprop-modified-tab-leading-win",
+                "37-coreprop-created-frac9-win",
+            ],
+            isolation: Isolation::OneFactor,
+            spec: Some("ECMA-376-2 §11.1 (dcterms:created, dcterms:modified W3CDTF)"),
+        },
     },
     ProvenanceEntry {
         rule: "NUM-DANGLING",
