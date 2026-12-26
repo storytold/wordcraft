@@ -574,13 +574,20 @@ fn ascii_upper_str(c: char) -> Option<&'static str> {
     CHARS.get(idx..idx + 1)
 }
 
-/// Cached keytip controls and reserved shortcut letters per engine registry and active ribbon tab,
-/// avoiding per-frame `registry.all()` scans and `KeytipControl` / `CommandRef` allocations while
-/// idle.
+/// The selected SmartArt insertion target used by the cached Add Shape keytip.
+fn smart_art_insertion_context(app: &WordApp) -> Option<(usize, usize)> {
+    let graphic = wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session)?;
+    let index = app.smart_art_item.filter(|i| *i < graphic.items.len())?;
+    Some((index, graphic.items.len()))
+}
+
+/// Cached keytip controls and reserved shortcut letters per engine registry, active ribbon tab, and
+/// SmartArt insertion context, avoiding per-frame `registry.all()` scans and idle allocations.
 pub(crate) struct KeytipCache {
     registry: Arc<wordcraft_engine::Registry>,
     reserved: Vec<char>,
     tab: String,
+    smart_art_insertion_context: Option<(usize, usize)>,
     tab_controls: Vec<KeytipControl<'static>>,
 }
 
@@ -592,8 +599,7 @@ impl KeytipCache {
             .map(|mut control| {
                 // Match the SmartArt ribbon button: with a valid focused Text Pane row, Add Shape inserts after it.
                 if control.command.id == "smartArt.addShape"
-                    && let Some(graphic) = wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session)
-                    && let Some(index) = app.smart_art_item.filter(|i| *i < graphic.items.len())
+                    && let Some((index, _)) = smart_art_insertion_context(app)
                 {
                     control.command.params = serde_json::json!({ "after": index });
                 }
@@ -610,6 +616,7 @@ impl KeytipCache {
             registry: app.session.registry.clone(),
             reserved: reserved_letters(app),
             tab: tab.to_owned(),
+            smart_art_insertion_context: smart_art_insertion_context(app),
             tab_controls: Self::build_tab_controls(app, tab),
         }
     }
@@ -620,7 +627,10 @@ impl KeytipCache {
             self.registry = app.session.registry.clone();
             self.reserved = reserved_letters(app);
         }
-        if reg_changed || self.tab != tab {
+        let insertion_context = smart_art_insertion_context(app);
+        let insertion_context_changed = self.smart_art_insertion_context != insertion_context;
+        self.smart_art_insertion_context = insertion_context;
+        if reg_changed || self.tab != tab || (insertion_context_changed && tab == "SmartArt Design") {
             self.tab.clear();
             self.tab.push_str(tab);
             self.tab_controls = Self::build_tab_controls(app, tab);
