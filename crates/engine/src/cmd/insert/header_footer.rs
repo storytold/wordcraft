@@ -131,9 +131,11 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     {
         // Switching between the header and footer keeps the current page's variant (#6989).
         let layout = s.layout();
-        if layout.pages.get(s.page_hint).is_some_and(|pg| pg.header_story == Some(id) || pg.footer_story == Some(id)) {
-            page = Some(s.page_hint);
-        }
+        // A shared story can still be on the hinted page after repagination,
+        // even though that page now belongs to an earlier section.
+        let section = crate::cmd::page::section_of_part(s, id);
+        let matches = |pg: &wordcraft_layout::Page| pg.section == section && (pg.header_story == Some(id) || pg.footer_story == Some(id));
+        page = Some(s.page_hint).filter(|&i| layout.pages.get(i).is_some_and(matches)).or_else(|| layout.pages.iter().position(matches));
     }
     let shown = match page {
         Some(page) => shown_hf(s, page, header)?,

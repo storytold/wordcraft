@@ -664,6 +664,9 @@ fn repagination_during_shared_footer_edit_preserves_active_section() {
 
     // The active section being edited remains section 1 despite page 1 now holding section 0.
     assert_eq!(section_index_of_focus(&s), 1);
+    s.run("insert.editFooter", &json!({})).unwrap();
+    assert_eq!(section_index_of_focus(&s), 1);
+    assert_eq!(s.layout().pages[s.page_hint].section, 1);
 
     // Formatting page numbers updates section 1 rather than section 0.
     s.run("layout.pageNumberFormat", &json!({"format": "lowerRoman", "start": 10})).unwrap();
