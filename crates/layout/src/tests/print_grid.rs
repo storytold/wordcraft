@@ -93,6 +93,63 @@ fn a_leaders_dots_are_evenly_spaced() {
     assert!(moved > 1, "the layout's own pitch is off the grid");
 }
 
+/// An emphasis mark, and the circle around an enclosed character, move as their letter does.
+#[test]
+fn marks_on_letters_move_with_them() {
+    use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
+    use wordcraft_doc::graphic::PathSeg;
+    use wordcraft_doc::props::EmphasisMark;
+    crate::test_fonts();
+    for mark in [EmphasisMark::Dot, EmphasisMark::Comma, EmphasisMark::None] {
+        let look = CharProps { size: Some(12.0), emphasis: Some(mark), ..Default::default() };
+        let mut p = Paragraph::with_text(&"n".repeat(40), look.clone());
+        if mark == EmphasisMark::None {
+            p = Paragraph::with_text("Enclosed: ", look.clone());
+            for _ in 0..20 {
+                let e = Enclosure { shape: EncloseShape::Circle, style: EncloseStyle::Shrink, text: "A".into() };
+                let field = wordcraft_doc::para::InlineObject::Field {
+                    instr: e.instr(),
+                    result: "A".into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                };
+                p.insert_object(p.len(), field, &look).unwrap();
+            }
+        }
+        p.props.line_spacing = Some(LineSpacing::Exactly(20.7));
+        p.props.space_before = Some(3.2);
+        let mut d = Document::new();
+        d.body = vec![para_block(p)];
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        let [plain, printed] = [false, true].map(|print_grid| page_display(&d, &l.pages[0], &DisplayOptions { print_grid, ..Default::default() }));
+        let (mut letters, mut marks) = (Vec::new(), Vec::new());
+        for pair in plain.iter().zip(&printed) {
+            match pair {
+                (Draw::Glyphs { glyphs: a, .. }, Draw::Glyphs { glyphs: b, .. }) => {
+                    letters.extend(a.iter().zip(b).map(|(a, b)| (a.1, b.1 - a.1, b.2 - a.2)));
+                }
+                (Draw::Shape { rect: a, .. }, Draw::Shape { rect: b, .. }) => marks.push((a.x + a.w / 2.0, b.x - a.x, b.y - a.y)),
+                (Draw::Path { segs: a, .. }, Draw::Path { segs: b, .. }) => {
+                    let start = |segs: &[PathSeg]| match segs[0] {
+                        PathSeg::Move(x, y) => (x, y),
+                        _ => panic!("{segs:?}"),
+                    };
+                    let ((x, y), (to, down)) = (start(a), start(b));
+                    marks.push((x, to - x, down - y));
+                }
+                _ => panic!("{pair:?}"),
+            }
+        }
+        assert!(marks.len() >= 20 && letters.iter().any(|(_, x, _)| x.abs() > 0.2), "{mark:?}: {letters:?}");
+        for (at, x, y) in marks {
+            let letter = letters.iter().rfind(|l| l.0 <= at).unwrap();
+            assert!((x - letter.1).abs() < 0.01 && (y - letter.2).abs() <= 0.13, "{mark:?} at {at} moved by {x}, {y}; its letter {letter:?}");
+        }
+    }
+}
+
 /// What is drawn around and between the letters moves with its own line's text, however far that is
 /// from the baseline: character borders, fraction bars, raised letters and outlined ones.
 #[test]

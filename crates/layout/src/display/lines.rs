@@ -84,12 +84,14 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
         draw_glyph_runs(&ctx, out);
         proofing_marks(&ctx, out);
         tab_leaders(&ctx, grid, out);
+        let objects = out.len();
         inline_objects(&ctx, out);
+        let objects = objects - from..out.len() - from;
         enclosures(&ctx, out);
         draw_rubies(&ctx, out);
         formatting_marks(&ctx, out);
         if grid {
-            super::print_grid::align(out.get_mut(from..).unwrap_or_default(), pl, li, (x, top));
+            super::print_grid::align(out.get_mut(from..).unwrap_or_default(), objects, pl, li, (x, top));
         }
     }
 }

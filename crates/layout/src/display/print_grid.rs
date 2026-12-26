@@ -13,8 +13,10 @@
 //! has them.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 
 use super::{Document, Draw, ParaLayout, Placed, Rect, Stroke};
+use wordcraft_doc::graphic::PathSeg;
 use wordcraft_doc::props::{Align, LineSpacing};
 
 /// Grid steps per point.
@@ -48,7 +50,7 @@ fn floor(v: f32) -> f32 {
 }
 
 /// A line of text: its baseline in the layout and as drawn, and the same for the places along it
-/// already settled (its start, where its runs start and end), in order along the line: a line can
+/// already settled (its start, its glyphs, where its runs end), in order along the line: a line can
 /// hold any number of runs, and each draw looks its place up.
 struct Row {
     base: f32,
@@ -81,6 +83,12 @@ impl Row {
         round(x + self.nearest(x).map_or(0.0, |(at, drawn)| drawn - at))
     }
 
+    /// How far a mark centred at `x` moves: with the letter it is on.
+    fn with_letter(&self, x: f32) -> (f32, f32) {
+        let letter = self.places.range(..=Self::key(x)).next_back();
+        (letter.map_or(0.0, |(_, (at, drawn))| drawn - at), self.drawn - self.base)
+    }
+
     /// Something at `y` keeps its distance from the baseline, in whole steps.
     fn y(&self, y: f32) -> f32 {
         self.drawn + round(y - self.base)
@@ -104,8 +112,9 @@ fn baseline(para: &ParaLayout, i: usize, top: f32) -> f32 {
 }
 
 /// Move `draws`, all of them line `i` of `para` drawn from `x` with its top at `top`, onto the grid.
-/// Only its pictures, shapes and formatting marks stay where the layout has them.
-pub(super) fn align(draws: &mut [Draw], para: &ParaLayout, i: usize, (x, top): (f32, f32)) {
+/// Only its pictures and shapes, among the draws `objects`, and formatting marks stay where the
+/// layout has them.
+pub(super) fn align(draws: &mut [Draw], objects: Range<usize>, para: &ParaLayout, i: usize, (x, top): (f32, f32)) {
     let Some(l) = para.lines.get(i) else { return };
     let from = l.xs.first().copied().unwrap_or_default();
     let start = match para.rp.align {
@@ -149,7 +158,17 @@ pub(super) fn align(draws: &mut [Draw], para: &ParaLayout, i: usize, (x, top): (
                 *x1 = *x0;
                 (*y0, *y1) = (row.y(*y0), row.y(*y1));
             }
-            Some(Draw::Shape { rect, .. }) => shape = Some(*rect),
+            Some(Draw::Shape { rect, .. }) if objects.contains(&k) => shape = Some(*rect),
+            // An emphasis mark, or the shape around an enclosed character.
+            Some(Draw::Shape { rect, .. }) => {
+                let (dx, dy) = row.with_letter(rect.x + rect.w / 2.0);
+                (rect.x, rect.y) = (rect.x + dx, rect.y + dy);
+            }
+            Some(Draw::Path { segs, .. }) if !objects.contains(&k) => {
+                let Some(&PathSeg::Move(x, _)) = segs.first() else { continue };
+                let by = row.with_letter(x);
+                segs.iter_mut().for_each(|s| *s = super::objects::moved(*s, by));
+            }
             // The X of a ticked check box stays in its frame.
             Some(Draw::Line { x0, y0, x1, y1, .. })
                 if shape.is_some_and(|r: Rect| (x0.min(*x1), x0.max(*x1), *y0, *y1) == (r.x, r.right(), r.y, r.bottom())) => {}
@@ -189,6 +208,7 @@ fn run(glyphs: &mut [(u32, f32, f32)], advance: impl Fn(u32) -> f32, size: f32, 
             at = round(ideal);
         }
         end = g.1 + step;
+        row.settle(g.1, at);
         *g = (g.0, at, round(g.2 + row.drawn - row.base));
         // Past a gap wider than the letters (a tab) the text starts afresh.
         at = if (step - own).abs() > size { round(ideal + step) } else { at + round_advance(step) };

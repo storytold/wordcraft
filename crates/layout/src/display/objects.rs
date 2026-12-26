@@ -284,6 +284,16 @@ fn arrowhead(tip: (f32, f32), (dx, dy): (f32, f32), stroke_width: f32, style: Ar
     Draw::Path { segs, fill: Some(Paint::solid(color)), stroke: None, stroke_width: 0.0, dash: Vec::new(), cap: Default::default() }
 }
 
+/// `seg` moved by `(dx, dy)`.
+pub(super) fn moved(seg: PathSeg, (dx, dy): (f32, f32)) -> PathSeg {
+    match seg {
+        PathSeg::Move(x, y) => PathSeg::Move(dx + x, dy + y),
+        PathSeg::Line(x, y) => PathSeg::Line(dx + x, dy + y),
+        PathSeg::Cubic(a, b, c, d, e, f) => PathSeg::Cubic(dx + a, dy + b, dx + c, dy + d, dx + e, dy + f),
+        PathSeg::Close => PathSeg::Close,
+    }
+}
+
 /// A line or connector at `rect` (its unflipped frame: flips are the frame's turn), with its
 /// arrowheads.
 fn line_draws(
@@ -303,15 +313,7 @@ fn line_draws(
     let ends = [(inset(extra.arrow_start, extra.start_style), start_dir), (inset(extra.arrow_end, extra.end_style), end_dir)];
     match connector_segs(kind, rect.w, rect.h) {
         Some(segs) => {
-            let mut segs: Vec<PathSeg> = segs
-                .into_iter()
-                .map(|s| match s {
-                    PathSeg::Move(x, y) => PathSeg::Move(rect.x + x, rect.y + y),
-                    PathSeg::Line(x, y) => PathSeg::Line(rect.x + x, rect.y + y),
-                    PathSeg::Cubic(a, b, c, d, e, f) => PathSeg::Cubic(rect.x + a, rect.y + b, rect.x + c, rect.y + d, rect.x + e, rect.y + f),
-                    PathSeg::Close => PathSeg::Close,
-                })
-                .collect();
+            let mut segs: Vec<PathSeg> = segs.into_iter().map(|s| moved(s, (rect.x, rect.y))).collect();
             shorten_ends(&mut segs, ends);
             let width = path_stroke_width(stroke_width);
             out.push(Draw::Path {
