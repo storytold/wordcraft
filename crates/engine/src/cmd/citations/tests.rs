@@ -1042,3 +1042,265 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
 }
+
+/// A table of figures read as a field around its entries (as a Word file holds one) is still
+/// that after Update Field: the new entries are inside the field, in the old entries' style and
+/// with their leader, with no empty paragraph above them, and the paragraph after them that held
+/// only the field's end stays. It is the same after a save and reopen, and after another update.
+/// (#11705; #8005 reports what Word's update does with a list saved as an empty field before its
+/// entries: it adds a second copy.)
+#[test]
+fn an_updated_table_of_figures_is_still_a_field_around_its_entries() {
+    let mut d = wordcraft_doc::Document::from_text("Old one\t7\nOld two\t8\n\nBelow\nKiln");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+        id: "TableofFigures".into(),
+        name: "table of figures".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        ..Default::default()
+    });
+    let props = CharProps::default();
+    for i in 0..2 {
+        let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.style = Some("TableofFigures".into());
+        p.props.tabs = Some(vec![TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Hyphen }]);
+    }
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let open = InlineObject::FieldStart { instr: r#"TOC \h \z \c "Figure""#.into(), locked: false, dirty: false };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, open, &props).unwrap();
+    let mut s = Session::new(d);
+    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    let check = |s: &Session, what: &str| {
+        let paras: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        let texts: Vec<String> = paras.iter().take(3).map(|p| p.plain_text()).collect();
+        assert_eq!(texts, ["Figure 1: Kiln\t1", "", "Below"], "{what}");
+        let ranges = s.doc.field_ranges(StoryRef::Body);
+        let list = ranges.iter().find(|r| r.instr.contains(r"\c")).unwrap_or_else(|| panic!("{what}: the list is no field around its entries"));
+        assert_eq!((list.start.path.last(), list.start.off, list.end.path.last()), (0, 0, 1), "{what}");
+        let entry = paras.first().map(|p| (p.props.style.as_deref(), p.props.tabs.as_ref().and_then(|t| t.last()).map(|t| t.leader)));
+        assert_eq!(entry, Some((Some("TableofFigures"), Some(TabLeader::Hyphen))), "{what}");
+        assert!(s.doc.styles.get(ENTRY_STYLE).is_none(), "{what}: a style nothing uses was added");
+    };
+    for round in 0..2 {
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        check(&s, &format!("update {round}"));
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        check(&s, &format!("reopen {round}"));
+    }
+}
+
+/// The paragraph a table of figures' field opens in starts the list: its page break and its own
+/// list number are the first rebuilt entry's alone (on every entry, each would start a page and
+/// take a number), while every entry keeps its style and leader.
+#[test]
+fn only_the_first_rebuilt_figure_entry_keeps_the_page_break_and_list_number() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Old one\t7\n\nBelow\nKiln\nVase"));
+    for text in ["Kiln", "Vase"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": text})).unwrap();
+    }
+    let props = CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let first = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+    first.props.style = Some("TableofFigures".into());
+    first.props.tabs = Some(vec![TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Hyphen }]);
+    first.props.page_break_before = Some(true);
+    first.props.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+    s.touch();
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    let entries: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).take_while(|p| p.plain_text().contains('\t')).collect();
+    let starts: Vec<(bool, bool)> = entries.iter().map(|p| (p.props.page_break_before.is_some(), p.props.numbering.is_some())).collect();
+    assert_eq!(starts, [(true, true), (false, false)]);
+    for p in &entries {
+        let leader = p.props.tabs.as_ref().and_then(|t| t.last()).map(|t| t.leader);
+        assert_eq!((p.props.style.as_deref(), leader), (Some("TableofFigures"), Some(TabLeader::Hyphen)), "{:?}", p.plain_text());
+    }
+}
+
+/// A page break the entry style asks for and the paragraph the field opens in turns off stays
+/// off for every rebuilt entry: dropped from the later ones, the style's would start each on a
+/// page of its own.
+#[test]
+fn every_rebuilt_figure_entry_keeps_a_page_break_the_first_turned_off() {
+    let mut d = wordcraft_doc::Document::from_text("Old one\t7\n\nBelow\nKiln\nVase");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+        id: "TableofFigures".into(),
+        name: "table of figures".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: wordcraft_doc::ParaProps { page_break_before: Some(true), ..Default::default() },
+        ..Default::default()
+    });
+    let props = CharProps::default();
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let first = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+    first.props.style = Some("TableofFigures".into());
+    first.props.page_break_before = Some(false);
+    let mut s = Session::new(d);
+    for text in ["Kiln", "Vase"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": text})).unwrap();
+    }
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    let entries: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).take_while(|p| p.plain_text().contains('\t')).collect();
+    let breaks: Vec<Option<bool>> = entries.iter().map(|p| p.props.page_break_before).collect();
+    assert_eq!(breaks, [Some(false), Some(false)]);
+    // Nothing starts a page, so both captions are listed on the first.
+    assert!(entries.iter().all(|p| p.plain_text().ends_with("\t1")), "{:?}", entries.iter().map(|p| p.plain_text()).collect::<Vec<_>>());
+}
+
+/// The paragraph after a table of figures that holds only the field's end is in the document
+/// when the pages are read: a page break before it puts the captions after the list a page
+/// further on, and the entries say so.
+#[test]
+fn a_figure_entry_counts_the_page_break_in_the_paragraph_that_ends_the_field() {
+    let listed = |page_break: bool| {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Old one\t7\n\nBelow\nKiln"));
+        s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+        let props = CharProps::default();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        end.insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+        end.props.page_break_before = page_break.then_some(true);
+        let first = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+        s.touch();
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        let paras: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        let end = paras.get(1).map(|p| (p.plain_text(), p.props.page_break_before));
+        assert_eq!(end, Some((String::new(), page_break.then_some(true))), "the paragraph ending the field");
+        paras.first().map(|p| p.plain_text()).unwrap_or_default()
+    };
+    assert_eq!(listed(false), "Figure 1: Kiln\t1");
+    assert_eq!(listed(true), "Figure 1: Kiln\t2");
+}
+
+/// The mark of the paragraph a table of figures' field opens in is the document's: a tracked
+/// paragraph break there (inserted, not yet accepted) is still the first entry's after Update
+/// Field, and after a save and reopen, for Review to accept or reject.
+#[test]
+fn a_rebuilt_table_of_figures_keeps_the_tracked_mark_of_the_paragraph_it_opens_in() {
+    let mut d = wordcraft_doc::Document::from_text("Old one\t7\nOld two\t8\n\nBelow\nKiln\nVase");
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Reviewer", "2024-01-02T03:04:05Z"));
+    let props = CharProps::default();
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let first = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    first.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false }, &props).unwrap();
+    first.mark.ins = Some(0);
+    let mut s = Session::new(d);
+    for text in ["Kiln", "Vase"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": text})).unwrap();
+    }
+    // Who inserted each of the first three paragraphs' marks.
+    let marks = |s: &Session| -> Vec<Option<String>> {
+        let paras = s.doc.body.iter().filter_map(|b| b.as_para()).take(3);
+        paras.map(|p| p.mark.ins.and_then(|i| s.doc.revisions.get(i as usize)).map(|r| r.author.clone())).collect()
+    };
+    let tracked = [Some("Reviewer".to_string()), None, None];
+    assert_eq!(marks(&s), tracked, "as read");
+    for round in 0..2 {
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        let texts: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).take(3).map(|p| p.plain_text()).collect();
+        assert_eq!(texts, ["Figure 1: Kiln\t1", "Figure 2: Vase\t1", ""], "update {round}");
+        assert_eq!(marks(&s), tracked, "update {round}");
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        assert_eq!(marks(&s), tracked, "reopen {round}");
+    }
+}
+
+/// A table of figures read as a field around entries in a caption style (one based on Caption)
+/// keeps them in it, and they still say `Figure 1`: they are the list's result all the same, not
+/// captions. A second list for the same label lists the caption once, each list's pages are
+/// still read, and Cross-reference offers the caption alone; the same after a save and reopen,
+/// and after another update.
+#[test]
+fn a_figure_entry_in_a_caption_style_is_not_listed_as_a_caption() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Old one\t7\n\nBetween\nOld two\t8\n\nBelow\nKiln"));
+    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc.styles).upsert(wordcraft_doc::Style {
+        id: "FigureList".into(),
+        name: "Figure List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("Caption".into()),
+        ..Default::default()
+    });
+    let props = CharProps::default();
+    for first in [0, 3] {
+        s.doc.para_mut(StoryRef::Body, &Path::top(first + 1)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+        let open = InlineObject::FieldStart { instr: r#"TOC \c "Figure""#.into(), locked: false, dirty: false };
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(first)).unwrap();
+        p.insert_object(0, open, &props).unwrap();
+        p.props.style = Some("FigureList".into());
+    }
+    s.touch();
+    for round in 0..2 {
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        for what in ["update", "reopen"] {
+            let paras: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+            let entries: Vec<&&Paragraph> = paras.iter().filter(|p| p.plain_text().contains('\t')).collect();
+            let texts: Vec<String> = entries.iter().map(|p| p.plain_text()).collect();
+            assert_eq!(texts.len(), 2, "{what} {round}: each list has the one caption: {texts:?}");
+            assert!(texts.iter().all(|t| t.contains("Kiln")), "{what} {round}: {texts:?}");
+            assert!(entries.iter().all(|p| p.props.style.as_deref() == Some("FigureList")), "{what} {round}: the entries left their style");
+            assert_eq!(ref_targets(&s, "figure").len(), 1, "{what} {round}");
+            assert_eq!(ref_targets(&s, "label:Figure").len(), 1, "{what} {round}");
+            let bytes = wordcraft_docx::write(&s.doc).unwrap();
+            s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        }
+    }
+}
+
+/// A contents table that lists a style by name (`\t`) does not list a table of figures' entries
+/// in that style: they are that list's result, not headings. Listed, each would get the `_Toc`
+/// bookmark a linked contents table gives its headings, before the field's start, and the list
+/// would stop being a field around its entries at the next update. It stays one, starting its
+/// paragraph, through updates and a save and reopen.
+#[test]
+fn a_contents_table_does_not_list_a_table_of_figures_entries_by_their_style() {
+    let mut d = wordcraft_doc::Document::from_text("Front\nHead\nOld one\t7\n\nBelow\nKiln");
+    std::sync::Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style {
+        id: "TableofFigures".into(),
+        name: "table of figures".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        ..Default::default()
+    });
+    let props = CharProps::default();
+    d.para_mut(StoryRef::Body, &Path::top(3)).unwrap().insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    let open = InlineObject::FieldStart { instr: r#"TOC \h \z \c "Figure""#.into(), locked: false, dirty: false };
+    let p = d.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+    p.insert_object(0, open, &props).unwrap();
+    p.props.style = Some("TableofFigures".into());
+    let mut s = Session::new(d);
+    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    s.run("select.text", &json!({"text": "Head"})).unwrap();
+    s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({"styleLevels": {"table of figures": 1}})).unwrap();
+    for round in 0..2 {
+        s.run("references.updateFields", &json!({"all": true})).unwrap();
+        for what in ["update", "reopen"] {
+            let paras: Vec<&Paragraph> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+            let contents: Vec<String> =
+                paras.iter().filter(|p| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC"))).map(|p| p.plain_text()).collect();
+            assert!(contents.iter().any(|t| t.contains("Head")), "{what} {round}: {contents:?}");
+            assert!(contents.iter().all(|t| !t.contains("Kiln")), "{what} {round}: the contents table lists the list's entry: {contents:?}");
+            let entry = paras.iter().find(|p| p.plain_text().starts_with("Figure 1") && p.plain_text().contains('\t'));
+            let entry = entry.unwrap_or_else(|| panic!("{what} {round}: no entry"));
+            assert_eq!(entry.props.style.as_deref(), Some("TableofFigures"), "{what} {round}");
+            assert!(matches!(entry.object_at(0), Some(InlineObject::FieldStart { .. })), "{what} {round}: {:?}", entry.objects);
+            let ranges = s.doc.field_ranges(StoryRef::Body);
+            assert!(ranges.iter().any(|r| r.instr.contains(r"\c") && r.start.off == 0), "{what} {round}: the list is no field around its entries");
+            let bytes = wordcraft_docx::write(&s.doc).unwrap();
+            s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        }
+    }
+}

@@ -86,9 +86,12 @@ pub(super) fn is_caption(doc: &Document, p: &Paragraph) -> bool {
 
 /// The caption paragraphs of the body: (text, position, label).
 fn captions(s: &Session) -> Vec<(String, Pos, Option<String>)> {
+    // Not a generated list's entries, which a list read from a file can hold in a caption style.
+    let results = super::generated::list_results(s);
     s.doc
         .para_paths(StoryRef::Body)
         .into_iter()
+        .filter(|path| !super::generated::in_list_result(&results, path))
         .filter_map(|path| {
             let p = s.doc.para(StoryRef::Body, &path).filter(|p| is_caption(&s.doc, p))?;
             let text = p.plain_text();
@@ -130,9 +133,11 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
                 "equation" => "Equation",
                 _ => "Figure",
             };
+            let results = super::generated::list_results(s);
             for path in s.doc.para_paths(StoryRef::Body) {
                 if let Some(p) = s.doc.para(StoryRef::Body, &path)
                     && is_caption(&s.doc, p)
+                    && !super::generated::in_list_result(&results, &path)
                     && p.plain_text().starts_with(label)
                 {
                     targets.push((p.plain_text(), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));

@@ -121,6 +121,10 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     let mut counters = Counters::default();
     // The paragraph before ended a section: the lists that start over there do (#7382).
     let mut section_ended = false;
+    // What a generated list shows is no heading, whatever style its entries are in (a list read
+    // as a field around its entries keeps theirs, which `\t` can name): an entry listed here
+    // would get a `_Toc` bookmark before the field's start, and the list not be found as one.
+    let results = crate::cmd::citations::list_results(s);
     for path in s.doc.para_paths(StoryRef::Body) {
         if std::mem::take(&mut section_ended) {
             counters.section_break(&s.doc.numbering);
@@ -140,7 +144,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
                 LevelSuffix::Nothing => label,
             });
         let style = p.props.style.as_deref().unwrap_or("Normal");
-        if style.starts_with("TOC") {
+        if style.starts_with("TOC") || crate::cmd::citations::in_list_result(&results, &path) {
             continue;
         }
         let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
