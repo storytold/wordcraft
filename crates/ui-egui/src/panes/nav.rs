@@ -163,13 +163,17 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
             None => ListRow::new(String::new()),
         },
     );
-    for at in out.events.iter().filter_map(picked_row) {
-        if let Some((a, b)) = results.get(at) {
-            // Also when the match is selected already: the search box went to it, or the row is picked again.
-            if app.run("select.range", json!({"anchor": a, "focus": b})).is_ok() {
-                crate::mini_toolbar::put_away(app);
-            }
-        }
+    // A click or Space on the selected row reports Picked without changing the list selection.
+    // The document selection may have moved since the last pick. Follow only the last event if
+    // the same gesture also activated the row.
+    let picked = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Picked { key, .. } => Some(*key),
+        _ => picked_row(event),
+    });
+    if let Some((a, b)) = picked.and_then(|at| results.get(at))
+        && app.run("select.range", json!({"anchor": a, "focus": b})).is_ok()
+    {
+        crate::mini_toolbar::put_away(app);
     }
 }
 

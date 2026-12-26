@@ -767,6 +767,15 @@ fn a_result_row_over_the_selected_match_brings_up_no_bar() {
     click_at(&mut h, row.center());
     assert_eq!(h.state().session.sel, found, "the row is the match already selected");
     assert!(!bar_shown(&h), "no bar over it");
+
+    // The row stays picked when the document selection moves. Let the double-click interval
+    // expire before returning to it with a single click.
+    h.state_mut().run("select.text", json!({"text": "quick"})).unwrap();
+    h.run_steps(40);
+    assert!(bar_shown(&h));
+    click_at(&mut h, row.center());
+    assert_eq!(h.state().session.sel, found, "a second pick returns to the same match");
+    assert!(!bar_shown(&h), "no bar over the revisited match");
 }
 
 /// Closing Find and Replace leaves its match selected, and Replace the next one: no bar over either.
