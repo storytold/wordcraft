@@ -264,6 +264,7 @@ impl WordApp {
             date_time_format: _,
             date_time_language: _,
             date_time_update: _,
+            proofing_pack_dismissals: _,
             recent_colors: _,
             font_picker: _,
             theme: _,
@@ -390,6 +391,7 @@ mod tests {
         let doc = a.session.document_id();
         let rev = a.session.rev();
         a.ui.recent_count = 7;
+        a.ui.proofing_pack_dismissals = vec![crate::prefs::ProofingPackDismissal::Pack("nl".into())];
         a.ui.tab = "Insert".into();
         let _ = crate::dialogs::open(&mut a, "tabs", &json!({}));
         let is_tabs = |a: &WordApp| a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("tabs"));
@@ -412,6 +414,7 @@ mod tests {
         assert_eq!(a.ui.tab, crate::DEFAULT_TAB);
         assert_eq!(w.tab, "Insert");
         assert_eq!((a.session.document_id(), a.session.rev(), a.ui.recent_count), (doc, rev, 7), "app-wide state stays");
+        assert_eq!(a.ui.proofing_pack_dismissals, vec![crate::prefs::ProofingPackDismissal::Pack("nl".into())]);
 
         a.swap_window(&mut w);
         assert!(is_tabs(&a), "the dialog came back");
@@ -421,6 +424,7 @@ mod tests {
         assert_eq!(a.ui.tab, "Insert");
         assert!(w.dialog_host.open_dialogs().is_empty() && w.tab == crate::DEFAULT_TAB);
         assert_eq!((a.session.document_id(), a.session.rev(), a.ui.recent_count), (doc, rev, 7));
+        assert_eq!(a.ui.proofing_pack_dismissals, vec![crate::prefs::ProofingPackDismissal::Pack("nl".into())]);
         assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Kept");
     }
 }

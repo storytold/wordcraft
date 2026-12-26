@@ -49,6 +49,8 @@ pub struct Prefs {
     pub date_time_language: String,
     /// Saved preference for updating inserted date/time fields automatically (defaults to false).
     pub date_time_update: bool,
+    /// Proofing pack locale or language tags for which the user chose not to see the automatic offer.
+    pub proofing_pack_dismissals: Vec<ProofingPackDismissal>,
     /// Colours picked in the Colors dialog (More Colors…), most recent first (#606).
     pub recent_colors: Vec<String>,
     /// The font pickers' stars and Recently Used Fonts (the section at the top of the font list,
@@ -179,6 +181,14 @@ pub struct Prefs {
     pub integrations: Integrations,
 }
 
+/// A permanent offer choice is scoped either to one exact pack or to an original unlisted tag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "identifier")]
+pub enum ProofingPackDismissal {
+    Pack(String),
+    Tag(String),
+}
+
 /// File › Options › Agents: the framework's agent settings, saved flat in the `integrations` section
 /// (`allowAgentControl`, `controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`), and the person's
 /// own consent (`connectAgents`), as PhotoCraft saves them. `wordcraft-cli mcp` reads the same keys
@@ -210,6 +220,7 @@ impl Default for Prefs {
             date_time_format: String::new(),
             date_time_language: String::new(),
             date_time_update: false,
+            proofing_pack_dismissals: Vec::new(),
             recent_colors: Vec::new(),
             font_picker: craft::font_manager::picker::FontPickerSettings::default(),
             theme: theme::Appearance::default(),
