@@ -843,6 +843,15 @@ struct CorepropAbstainNotes {
     summary: String,
 }
 
+/// Tracks header-withholding coverage notes emitted into [`Acc::coverage`] so finding-limit
+/// disclosures arriving at a full note budget can reclaim those duplicate slots once multi-bucket
+/// `COREPROP-TIMESTAMP` compaction is spent; the structured records remain in
+/// [`Acc::header_withholdings`].
+struct HeaderWithholdingNotes {
+    slot_start: usize,
+    slot_count: usize,
+}
+
 /// Sealed report accumulator. All mutable collections (`findings`, `coverage`, `checks`,
 /// `incomplete`, `rule_counts`, `unknown_unreadable`) are private to `grades`, and no accessor
 /// exposes `findings` outside this module. Findings can enter `findings` exclusively through
@@ -865,6 +874,9 @@ pub(crate) struct Acc {
     /// Active `COREPROP-TIMESTAMP` abstention note group for on-demand compaction and marker
     /// preservation under note-budget pressure.
     coreprop_abstains: Option<CorepropAbstainNotes>,
+    /// Active header-withholding coverage-note range for on-demand compaction under finding-limit
+    /// note-budget pressure (the structured records stay in `header_withholdings`).
+    header_withholding_notes: Option<HeaderWithholdingNotes>,
     pub(crate) limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
     /// An entry was found whose identity could not be recovered. It could be any part, so no
@@ -978,6 +990,9 @@ impl Acc {
                 if self.coverage.len() < self.limits.notes {
                     self.coverage.push(msg);
                 } else if !self.notes_exhausted && !self.coverage.iter().any(|n| n == &msg) {
+                    if !self.compact_coreprop_abstains() {
+                        let _ = self.compact_header_withholdings();
+                    }
                     self.note(msg);
                 }
             }
@@ -1102,8 +1117,53 @@ impl Acc {
         if let Some(slot) = self.coverage.get_mut(start) {
             *slot = group.summary.clone();
         }
+        let removed = group.slot_count - 1;
         self.coverage.drain(start + 1..end);
         group.slot_count = 1;
+        if let Some(headers) = self.header_withholding_notes.as_mut()
+            && headers.slot_start >= end
+        {
+            headers.slot_start = headers.slot_start.saturating_sub(removed);
+        }
+        true
+    }
+
+    /// Reclaim duplicate header-withholding coverage-note slots from [`Acc::coverage`] when a
+    /// finding-limit disclosure arrives at a full note budget and no multi-bucket abstain
+    /// compaction remains. Every withheld rule remains preserved in [`Acc::header_withholdings`]
+    /// (serialized in JSON and emitted as a `note:` line by the CLI renderer when absent from
+    /// `coverage_notes`), so freeing the duplicate slot preserves all disclosures within
+    /// `limits.notes`. Returns `true` when at least one slot was freed.
+    fn compact_header_withholdings(&mut self) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*2,field.header_withholdings*1";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        if self.header_withholdings.is_empty() {
+            return false;
+        }
+        let Some(group) = self.header_withholding_notes.take() else {
+            return false;
+        };
+        if group.slot_count == 0 {
+            return false;
+        }
+        let end = group.slot_start.saturating_add(group.slot_count);
+        if end > self.coverage.len() {
+            return false;
+        }
+        self.coverage.drain(group.slot_start..end);
+        if let Some(abstains) = self.coreprop_abstains.as_mut()
+            && let Some(start) = abstains.slot_start
+            && start >= end
+        {
+            abstains.slot_start = Some(start.saturating_sub(group.slot_count));
+        }
         true
     }
 
@@ -1129,6 +1189,15 @@ impl Acc {
         let Some(last) = self.coverage.len().checked_sub(1) else {
             return;
         };
+        if let Some(headers) = self.header_withholding_notes.as_mut() {
+            let end = headers.slot_start.saturating_add(headers.slot_count);
+            if last >= headers.slot_start && last < end {
+                headers.slot_count = last.saturating_sub(headers.slot_start);
+                if headers.slot_count == 0 {
+                    self.header_withholding_notes = None;
+                }
+            }
+        }
         let suffix = match self.coreprop_abstains.as_mut() {
             Some(group) => {
                 if let Some(start) = group.slot_start
@@ -1159,13 +1228,13 @@ impl Acc {
         }
     }
 
-    /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
-    /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
-    /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
-    pub(crate) fn note(&mut self, message: String) {
+    /// Append a coverage note when budget permits (compacting multi-bucket `COREPROP-TIMESTAMP`
+    /// abstentions on demand), returning the assigned slot index, or install the deterministic
+    /// truncation marker and return `None`.
+    fn push_note(&mut self, message: String) -> Option<usize> {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*3";
+            collections: "field.coverage*4";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1174,13 +1243,22 @@ impl Acc {
 
         if self.notes_exhausted || (self.coverage.len() >= self.limits.notes && !self.compact_coreprop_abstains()) {
             self.install_exhaustion_marker();
-            return;
+            return None;
         }
         if self.coverage.len() >= self.limits.notes {
             self.install_exhaustion_marker();
-            return;
+            return None;
         }
+        let slot = self.coverage.len();
         self.coverage.push(message);
+        Some(slot)
+    }
+
+    /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
+    /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
+    /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
+    pub(crate) fn note(&mut self, message: String) {
+        let _ = self.push_note(message);
     }
 
     /// Record `COREPROP-TIMESTAMP` abstention coverage notes alongside their compact single-note
@@ -1235,7 +1313,17 @@ impl Acc {
         let entry = HeaderWithholding { rule, row, reason };
         let note = sol_b::format_header_withholding(&entry);
         self.header_withholdings.push(entry);
-        self.note(note);
+        if let Some(slot) = self.push_note(note) {
+            match self.header_withholding_notes.as_mut() {
+                Some(group) if group.slot_start.saturating_add(group.slot_count) == slot => {
+                    group.slot_count = group.slot_count.saturating_add(1);
+                }
+                None => {
+                    self.header_withholding_notes = Some(HeaderWithholdingNotes { slot_start: slot, slot_count: 1 });
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     /// Record a coverage note only if an identical note has not already been recorded.
