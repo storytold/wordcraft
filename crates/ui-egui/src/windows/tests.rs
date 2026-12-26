@@ -1186,6 +1186,33 @@ fn queued_save_as_stays_with_its_requesting_window() {
     assert_eq!(a.file_panel_owner(), None);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeat_reveals_only_its_own_picture_picker_and_open_stays_independent() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert!(a.enter_window(second));
+    a.pick_picture();
+    assert_eq!(a.file_panel_owner(), Some(second));
+    a.submit_file_panel(second);
+    a.pick_picture();
+    assert!(a.enter_window(first));
+    a.open_dialog();
+    assert!(a.file_panel_is_document_bound(second));
+    assert!(!a.file_panel_is_document_bound(first));
+    assert!(!a.take_file_panel_raise(first));
+    assert!(a.take_file_panel_raise(second));
+    assert!(!a.take_file_panel_raise(second));
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.file_panel_owner(), Some(first));
+    a.submit_file_panel(first);
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.file_panel_owner(), None, "the repeat queued no extra picker");
+}
+
 #[test]
 fn queued_insert_picture_answers_only_the_requesting_document() {
     let (mut rig, app, files, second) = blank_beside_a_document();
