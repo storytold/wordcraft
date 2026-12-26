@@ -151,7 +151,7 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 
 Tracked table edits (gap 5): pasted cell formatting history retains the source author of a tracked merge, and a merge whose revision is missing is discarded (#9867).
 
-View › Macros and the tools.macros command report the failing step by its position in the saved sequence, the number of commands that ran successfully and the original error (#11777). Skipped recursive calls do not count as completed. Earlier edits remain available to undo. When completed steps had queued Set As Default or Reset Default Formatting changes, the error says they were not saved: a failed macro never writes them.
+View › Macros and the tools.macros command report the failing step by its position in the saved sequence, the number of commands that ran successfully and the original error (#11777). Skipped recursive calls do not count as completed. Earlier edits to the document the macro started in remain available to undo; documents the completed steps opened are closed again with their unsaved edits, and the error says so. When completed steps had queued Set As Default or Reset Default Formatting changes, the error says they were not saved: a failed macro never writes them.
 
 Rich paste (#3303): the first of several pasted paragraphs now keeps its source paragraph formatting instead of the destination's. Synthetic HTML command tests cover Paste, Paste Special and Undo/Redo. Other source-formatting and clipboard fidelity gaps remain; no readiness estimate changes.
 

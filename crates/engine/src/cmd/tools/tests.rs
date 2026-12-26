@@ -2503,6 +2503,23 @@ fn macro_failure_reports_completed_commands_and_stops() {
 }
 
 #[test]
+fn macro_failure_says_documents_it_opened_are_closed() {
+    let mut s = Session::new(Document::new());
+    let home = s.documents()[0].id;
+    let steps = json!([
+        {"command": "text.insert", "params": {"text": "kept"}},
+        {"command": "file.new"},
+        {"command": "text.insert", "params": {"text": "lost"}},
+        {"command": "missing.command"}
+    ]);
+    s.run("tools.macros", &json!({"define": {"name": "m", "steps": steps}})).unwrap();
+    let error = s.run("tools.macros", &json!({"run": "m"})).unwrap_err().to_string();
+    assert!(error.contains("3 completed") && error.contains("documents the completed steps opened are closed again"), "{error}");
+    assert_eq!(s.documents().iter().map(|d| d.id).collect::<Vec<_>>(), [home]);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "kept");
+}
+
+#[test]
 fn autocorrect_on_space() {
     let mut s = Session::new(Document::new());
     for t in ["teh", " ", "Teh", " ", "(c)", " "] {

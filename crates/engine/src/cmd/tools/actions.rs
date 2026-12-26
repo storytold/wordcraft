@@ -165,6 +165,7 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
         let mut completed = 0;
+        let open_before: Vec<u64> = s.documents().iter().map(|d| d.id).collect();
         for (index, (id, params)) in steps.iter().take(10_000).enumerate() {
             if id == "tools.macros" {
                 continue;
@@ -174,7 +175,14 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
                 // steps' Normal template changes, which a failed macro never writes.
                 let unsaved =
                     if s.pending_template.is_empty() { "" } else { " (the default formatting changes of the completed steps were not saved)" };
-                CmdError::Failed(format!("Macro `{n}` stopped at step {} ({completed} completed): {error}{unsaved}", index + 1))
+                // The failed macro closes the documents its earlier steps opened, with their
+                // unsaved edits and undo history; the document it started in keeps its edits.
+                let closed = if s.documents().iter().any(|d| !open_before.contains(&d.id)) {
+                    " (the documents the completed steps opened are closed again, with their unsaved edits)"
+                } else {
+                    ""
+                };
+                CmdError::Failed(format!("Macro `{n}` stopped at step {} ({completed} completed): {error}{unsaved}{closed}", index + 1))
             })?;
             completed += 1;
         }
