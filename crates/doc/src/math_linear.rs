@@ -38,9 +38,12 @@ const LIMIT_NAMES: &[&str] = &["lim", "liminf", "limsup", "max", "min", "sup", "
 /// The empty-argument placeholder.
 pub const PLACEHOLDER: char = '⬚';
 
+/// How many characters the linear-format and LaTeX parsers read: the rest is dropped.
+pub const MAX_PARSE_CHARS: usize = 20_000;
+
 /// Parse linear-format text. Never fails: what isn't understood stays as text.
 pub fn parse(s: &str) -> Arg {
-    let mut p = P { c: s.chars().take(20_000).collect(), i: 0, depth: 0, no_limits: 0, steps: 0 };
+    let mut p = P { c: s.chars().take(MAX_PARSE_CHARS).collect(), i: 0, depth: 0, no_limits: 0, steps: 0 };
     let mut out = Vec::new();
     // Stray closers at the top level are text.
     while p.i < p.c.len() {
@@ -78,7 +81,8 @@ pub fn closer(c: char) -> Option<char> {
     })
 }
 
-fn is_closer(c: char) -> bool {
+/// Whether `c` closes a bracket.
+pub(crate) fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '⟩' | '〉' | '⌉' | '⌋' | '⟧' | '〗' | '┤')
 }
 
