@@ -1,7 +1,7 @@
 use super::bidi::{even_row, reorder_line};
 use super::grid::{Exclusion, Grid};
 use super::justify::{HYPHENATION_ZONE, hyphen_glyph, shrink_line_spaces, space_room};
-use super::model::{ClKind, Cluster, Line, LineEnd, ParaEnv};
+use super::model::{ClKind, Cluster, Line, LineEnd, ParaEnv, StyleRun};
 use super::paragraph::word_widths;
 use super::tabs::{next_tab, pl_text_at, ptab_stop, resolve_tab};
 use super::{Align, Arc, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, TabAlign, TabLeader, TabStop, VecDeque, WrapText};
@@ -599,8 +599,10 @@ impl<'e> Breaker<'e> {
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
-            // its other characters (a line of only them takes the paragraph mark's), measured in
-            // Word for Windows with 9 pt text and 11–20 pt tabs, spaces and ideographic spaces.
+            // its other characters, measured in Word for Windows with 9 pt text and 11–20 pt
+            // tabs, spaces and ideographic spaces. A line of only them takes the paragraph mark's
+            // size when it holds the mark, else its own: in Word's PDFs a tab, or spaces before a
+            // picture too wide for the line.
             // Floating and hidden drawings have no inline extent; their anchor font takes no height.
             let anchor = matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0;
             if matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab) || anchor || c0 + k < dropped {
@@ -657,7 +659,14 @@ impl<'e> Breaker<'e> {
             ex.text |=
                 math || check_box || holds_text || !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
         }
-        if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
+        if !any && c1 < self.n {
+            let blanks = pl.clusters.get(c0..c1).into_iter().flatten().filter(|c| matches!(c.kind, ClKind::Space | ClKind::Tab));
+            for (a, d) in blanks.filter_map(|c| pl.styles.get(c.style as usize)).map(StyleRun::line_extent) {
+                (ex.asc, ex.desc) = (ex.asc.max(a), ex.desc.max(d));
+            }
+        }
+        if ex.asc == 0.0
+            && ex.desc == 0.0
             && let Some(st) = pl.styles.get(self.mark_style as usize)
         {
             // A raised or lowered mark moves its line's box like raised text.

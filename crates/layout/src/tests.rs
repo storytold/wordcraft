@@ -23,6 +23,7 @@ mod joined;
 mod keep_next_section;
 mod ligature;
 mod line_end_kern;
+mod line_extent;
 pub(crate) mod linear;
 mod missing_glyphs;
 mod nbsp;
