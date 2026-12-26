@@ -2516,6 +2516,315 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
 
+/// Tracked list changes (#5836): Compare records numbering differences as `w:pPrChange`, and a
+/// loaded `w:numberingChange` is rejected from what its `w:original` alone identifies.
+mod numbering_changes {
+    use serde_json::json;
+    use wordcraft_doc::numbering::ListKind;
+    use wordcraft_doc::props::{NumChange, NumRef, PropChange};
+    use wordcraft_doc::styles::Style;
+    use wordcraft_doc::{Document, Revision, RevisionKind, StoryRef};
+
+    use crate::Session;
+
+    const NUMBERED_L0: &str = "%1:1:0:.";
+    const BULLET_L0: &str = "%1:1:23:•";
+
+    fn rev(doc: &mut Document, author: &str) -> u32 {
+        doc.revisions.push(Revision::new(RevisionKind::Format, author, "2026-10-01T00:00:00Z"));
+        (doc.revisions.len() - 1) as u32
+    }
+
+    /// A document with a numbered list and a bullet list and one paragraph `numbering`.
+    fn doc_with(numbering: Option<NumRef>) -> (Document, u32, u32) {
+        let mut d = Document::from_text("Item");
+        let numbered = std::sync::Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        let bullet = std::sync::Arc::make_mut(&mut d.numbering).add_list(ListKind::Bullet);
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = numbering;
+        (d, numbered, bullet)
+    }
+
+    fn numbering_of(s: &Session) -> Option<NumRef> {
+        s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering
+    }
+
+    fn with_change(d: &mut Document, original: &str, author: &str) {
+        let r = rev(d, author);
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.num_change =
+            Some(Box::new(NumChange { rev: r, original: original.into() }));
+    }
+
+    #[test]
+    fn rejecting_a_loaded_numbering_change_restores_the_list_and_accepting_clears_it() {
+        // (current list, original, expected after reject): list added, removed, level changed.
+        let cases: [(&str, fn(u32, u32) -> Option<NumRef>, &str, fn(u32, u32) -> Option<NumRef>); 3] = [
+            ("added", |n, _| Some(NumRef { num: n, level: 0 }), "", |_, _| None),
+            ("removed", |_, _| None, BULLET_L0, |_, b| Some(NumRef { num: b, level: 0 })),
+            ("level", |n, _| Some(NumRef { num: n, level: 1 }), NUMBERED_L0, |n, _| Some(NumRef { num: n, level: 0 })),
+        ];
+        for (name, now, original, before) in cases {
+            for command in ["review.rejectAll", "review.reject", "review.accept", "review.acceptAll"] {
+                let (mut d, n, b) = doc_with(None);
+                d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now(n, b);
+                with_change(&mut d, original, "Alice");
+                let mut s = Session::new(d);
+                s.run("caret.docStart", &json!({})).unwrap();
+                s.run(command, &json!({})).unwrap();
+                let want = if command.contains("eject") { before(n, b) } else { now(n, b) };
+                assert_eq!(numbering_of(&s), want, "{name} / {command}");
+                let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+                assert!(p.props.num_change.is_none(), "{name} / {command}: the record is resolved");
+            }
+        }
+    }
+
+    #[test]
+    fn rejecting_a_list_added_over_a_style_that_has_none_restores_the_direct_value() {
+        // The style gives a list; the tracked change replaced it by another one. The original
+        // says "no list", so rejecting must not let the style's list show again (`num: 0`).
+        let (mut d, n, _) = doc_with(None);
+        let mut st = Style { id: "Listy".into(), name: "Listy".into(), ..Default::default() };
+        st.para.numbering = Some(NumRef { num: n, level: 0 });
+        std::sync::Arc::make_mut(&mut d.styles).upsert(st);
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Listy".into());
+        p.props.numbering = Some(NumRef { num: n, level: 1 });
+        with_change(&mut d, "", "Alice");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(numbering_of(&s), Some(NumRef { num: 0, level: 0 }));
+    }
+
+    #[test]
+    fn an_original_that_names_no_single_list_is_not_guessed_and_the_record_stays() {
+        for original in ["%1:7:99:?", "garbage"] {
+            let (mut d, n, _) = doc_with(Some(NumRef { num: 0, level: 0 }));
+            let now = Some(NumRef { num: n, level: 0 });
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now;
+            with_change(&mut d, original, "Alice");
+            let mut s = Session::new(d);
+            s.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(numbering_of(&s), now, "{original}: the current list stays");
+            let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            assert!(p.props.num_change.is_some(), "{original}: the change is not dropped silently");
+            assert!(s.status.contains("could not be rejected"), "{original}: {}", s.status);
+        }
+        // Two lists that look alike cannot be told apart either.
+        let (mut d, n, _) = doc_with(Some(NumRef { num: 0, level: 0 }));
+        std::sync::Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num: n, level: 0 });
+        with_change(&mut d, NUMBERED_L0, "Alice");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.num_change.is_some());
+    }
+
+    #[test]
+    fn an_unmatched_original_falls_back_to_the_formatting_changes_old_list() {
+        let (mut d, n, b) = doc_with(Some(NumRef { num: 0, level: 0 }));
+        let r = rev(&mut d, "Alice");
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.numbering = Some(NumRef { num: n, level: 0 });
+        let old = wordcraft_doc::ParaProps { numbering: Some(NumRef { num: b, level: 0 }), ..Default::default() };
+        p.props.fmt_change = PropChange::boxed(r, old);
+        with_change(&mut d, "garbage", "Bob");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(numbering_of(&s), Some(NumRef { num: b, level: 0 }));
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.props.fmt_change.is_none() && p.props.num_change.is_none());
+    }
+
+    #[test]
+    fn an_original_with_the_paragraphs_own_number_names_the_list() {
+        // Item 2 of the numbered list: the value in the cache is the item's number, not the start.
+        let (mut d, n, _) = doc_with(Some(NumRef { num: 0, level: 0 }));
+        with_change(&mut d, "%1:2:0:.", "Alice");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(numbering_of(&s), Some(NumRef { num: n, level: 0 }));
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.props.num_change.is_none());
+    }
+
+    #[test]
+    fn an_original_matching_two_lists_that_differ_only_in_start_is_not_attached_to_either() {
+        let (mut d, n, _) = doc_with(Some(NumRef { num: 0, level: 0 }));
+        let second = std::sync::Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        std::sync::Arc::make_mut(&mut d.numbering).nums.iter_mut().find(|x| x.id == second).unwrap().start_overrides = vec![(0, 2)];
+        let now = Some(NumRef { num: n, level: 0 });
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now;
+        with_change(&mut d, "%1:2:0:.", "Alice");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(numbering_of(&s), now);
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.props.num_change.is_some(), "the record stays");
+    }
+
+    /// Moves a copy of the body paragraph, list and tracked change included, into a footnote
+    /// (or endnote) separator. The body keeps only the text.
+    fn into_separator(d: &mut Document, endnote: bool) {
+        let path = wordcraft_doc::Path::top(0);
+        let p = d.para(StoryRef::Body, &path).unwrap().clone();
+        let body = d.para_mut(StoryRef::Body, &path).unwrap();
+        body.props = Default::default();
+        let sep = if endnote { &mut d.endnote_separators } else { &mut d.footnote_separators };
+        sep.separator = Some(vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))]);
+    }
+
+    fn separator_props(s: &Session, endnote: bool) -> &wordcraft_doc::ParaProps {
+        let sep = if endnote { &s.doc.endnote_separators } else { &s.doc.footnote_separators };
+        &sep.separator.as_ref().unwrap()[0].as_para().unwrap().props
+    }
+
+    #[test]
+    fn rejecting_restores_a_note_separators_list_and_accepting_keeps_the_current_one() {
+        for endnote in [false, true] {
+            for command in ["review.rejectAll", "review.acceptAll"] {
+                let (mut d, n, b) = doc_with(None);
+                let now = Some(NumRef { num: n, level: 0 });
+                d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now;
+                with_change(&mut d, BULLET_L0, "Alice");
+                into_separator(&mut d, endnote);
+                let mut s = Session::new(d);
+                s.run(command, &json!({})).unwrap();
+                let want = if command == "review.rejectAll" { Some(NumRef { num: b, level: 0 }) } else { now };
+                let p = separator_props(&s, endnote);
+                assert_eq!(p.numbering, want, "{endnote} / {command}");
+                assert!(p.num_change.is_none(), "{endnote} / {command}: the record is resolved");
+                assert!(s.doc.revisions.is_empty(), "{endnote} / {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_separators_unidentified_original_keeps_the_list_and_a_valid_record() {
+        for endnote in [false, true] {
+            let (mut d, n, _) = doc_with(None);
+            let now = Some(NumRef { num: n, level: 0 });
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now;
+            // An unused entry ahead of the record's, so keeping it means renumbering it.
+            rev(&mut d, "Nobody");
+            with_change(&mut d, "garbage", "Alice");
+            into_separator(&mut d, endnote);
+            let mut s = Session::new(d);
+            s.run("review.rejectAll", &json!({})).unwrap();
+            let p = separator_props(&s, endnote);
+            assert_eq!(p.numbering, now, "{endnote}: the current list stays");
+            let kept = p.num_change.as_deref().expect("the change is not dropped silently");
+            assert_eq!(s.doc.revisions[kept.rev as usize].author, "Alice", "{endnote}");
+            assert!(s.status.contains("could not be rejected"), "{endnote}: {}", s.status);
+        }
+    }
+
+    #[test]
+    fn rejecting_a_note_separators_list_added_over_a_style_list_suppresses_it() {
+        let (mut d, n, _) = doc_with(None);
+        let mut st = Style { id: "Listy".into(), name: "Listy".into(), ..Default::default() };
+        st.para.numbering = Some(NumRef { num: n, level: 0 });
+        std::sync::Arc::make_mut(&mut d.styles).upsert(st);
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Listy".into());
+        p.props.numbering = Some(NumRef { num: n, level: 1 });
+        with_change(&mut d, "", "Alice");
+        into_separator(&mut d, false);
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(separator_props(&s, false).numbering, Some(NumRef { num: 0, level: 0 }));
+    }
+
+    /// One `w:pPrChange` (Alice) and one `w:numberingChange` (Bob) on a paragraph, with the
+    /// revisions in either order: saved and reopened, resolving gives the same result, and the
+    /// change list credits each to its own author.
+    #[test]
+    fn two_authors_on_one_paragraph_resolve_the_same_whatever_the_revision_order() {
+        let mut outcomes = Vec::new();
+        for alice_first in [true, false] {
+            let (mut d, n, b) = doc_with(None);
+            let now = Some(NumRef { num: n, level: 0 });
+            let (ra, rb);
+            if alice_first {
+                ra = rev(&mut d, "Alice");
+                rb = rev(&mut d, "Bob");
+            } else {
+                rb = rev(&mut d, "Bob");
+                ra = rev(&mut d, "Alice");
+            }
+            let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            // Alice centred the paragraph (her old properties had a bullet, which Bob's change owns).
+            p.props.numbering = now;
+            p.props.align = Some(wordcraft_doc::props::Align::Center);
+            let old = wordcraft_doc::ParaProps { numbering: Some(NumRef { num: b, level: 0 }), ..Default::default() };
+            p.props.fmt_change = PropChange::boxed(ra, old);
+            p.props.num_change = Some(Box::new(NumChange { rev: rb, original: BULLET_L0.into() }));
+
+            let bytes = wordcraft_docx::write(&d).unwrap();
+            let reopened = wordcraft_docx::read(&bytes).unwrap();
+            let s = Session::new(reopened.clone());
+            let mut authors: Vec<String> = crate::cmd::review::format_changes(&s).into_iter().map(|(_, a, _, _)| a).collect();
+            authors.sort();
+            assert_eq!(authors, ["Alice", "Bob"], "each change is credited to its own author");
+
+            for command in ["review.rejectAll", "review.acceptAll"] {
+                let mut s = Session::new(reopened.clone());
+                s.run(command, &json!({})).unwrap();
+                let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+                assert!(p.props.fmt_change.is_none() && p.props.num_change.is_none(), "{command}");
+                outcomes.push((alice_first, command, p.props.align, p.props.numbering.map(|x| (x.num == b, x.level))));
+            }
+        }
+        for pair in outcomes.chunks(2).collect::<Vec<_>>().windows(2) {
+            let strip = |c: &[(bool, &str, Option<wordcraft_doc::props::Align>, Option<(bool, u8)>)]| {
+                c.iter().map(|o| (o.1.to_string(), o.2, o.3)).collect::<Vec<_>>()
+            };
+            assert_eq!(strip(pair[0]), strip(pair[1]), "result must not depend on revision order");
+        }
+        // Reject: Alice's formatting is undone and Bob's list comes back; accept: both stay.
+        assert_eq!(outcomes[0].2, None);
+        assert_eq!(outcomes[0].3, Some((true, 0)));
+        assert_eq!(outcomes[1].2, Some(wordcraft_doc::props::Align::Center));
+        assert_eq!(outcomes[1].3.map(|x| x.0), Some(false));
+    }
+
+    /// Compare keeps numbering-only differences as `w:pPrChange`, as before `w:numberingChange`
+    /// was considered, and Reject All restores the original list exactly, including one that
+    /// came from the paragraph's style.
+    #[test]
+    fn compare_records_numbering_differences_as_a_formatting_change_and_reject_restores() {
+        // (original direct list, revised direct list, style gives a list)
+        for (style_list, before, after) in [(false, None, Some(1)), (false, Some(1), None), (true, None, Some(0)), (true, Some(0), None)] {
+            let build = |direct: Option<u32>| {
+                let mut d = Document::from_text("Same words.");
+                let l = std::sync::Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+                let map = |x: u32| if x == 0 { 0 } else { l };
+                let mut st = Style { id: "Listy".into(), name: "Listy".into(), ..Default::default() };
+                if style_list {
+                    st.para.numbering = Some(NumRef { num: l, level: 0 });
+                }
+                std::sync::Arc::make_mut(&mut d.styles).upsert(st);
+                let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+                p.props.style = Some("Listy".into());
+                p.props.numbering = direct.map(|x| NumRef { num: map(x), level: 0 });
+                d
+            };
+            let (original, revised) = (build(before), build(after));
+            let path = std::env::temp_dir().join(format!("wc-numcmp-{}-{style_list}-{before:?}.docx", std::process::id()));
+            crate::io::save_path(&path, &revised).unwrap();
+            let mut s = Session::new(original.clone());
+            s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            assert!(p.props.fmt_change.is_some(), "{style_list} {before:?}->{after:?}: pPrChange is recorded");
+            assert!(p.props.num_change.is_none(), "{style_list} {before:?}->{after:?}: no numberingChange");
+            s.run("review.rejectAll", &json!({})).unwrap();
+            let got = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.map(|n| n.num != 0);
+            let want = original.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.map(|n| n.num != 0);
+            assert_eq!(got, want, "{style_list} {before:?}->{after:?}: Reject All restores the direct value");
+        }
+    }
+}
+
 /// #11724: new, replied and edited comments take the comment text style, adding it once if the
 /// document has none, and reusing the document's own whatever its id.
 #[test]
