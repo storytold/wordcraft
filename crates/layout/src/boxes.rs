@@ -502,7 +502,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
                 y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
-                last_para = Above::new(blocks, i + 1, &pl, pushed, (y_text, applied)).filter(|_| in_cell && taken.is_none() && joint.is_none());
+                last_para =
+                    Above::new(blocks, i + 1, &pl, pushed, (y_text, applied, prev_after)).filter(|_| in_cell && taken.is_none() && joint.is_none());
                 prev_after = after;
                 prev_after_auto = pl.rp.after_auto;
                 prev_listed = listed;
@@ -530,8 +531,13 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }) {
                     continue;
                 }
-                let over =
-                    over.filter(|_| t.props.float.zip(table_areas.last()).is_some_and(|(f, area)| area.y + f.dist_from_text()[1] < last_top - 0.01));
+                // Over that paragraph alone, not earlier text too.
+                let over = over.filter(|over| {
+                    t.props.float.zip(table_areas.last()).is_some_and(|(f, area)| {
+                        let top = area.y + f.dist_from_text()[1];
+                        top < last_top - 0.01 && top.max(0.0) >= over.prev_end - 0.01
+                    })
+                });
                 raised = over.map(|over| over.keep_clear(ctx, &mut items, &excl, (width, table), &mut y));
             }
         }
@@ -556,17 +562,19 @@ struct Above<'a> {
     item: usize,
     top: f32,
     before: f32,
+    /// Where what is above it ends, without its space after.
+    prev_end: f32,
     height: f32,
 }
 
 impl<'a> Above<'a> {
     /// The paragraph before block `next`, laid out as `pl` with its lines at `item`, the first at
-    /// `top` below its space before.
-    fn new(blocks: &'a Blocks, next: usize, pl: &ParaLayout, item: usize, (top, before): (f32, f32)) -> Option<Self> {
+    /// `top` below its space before and the space after (`prev_after`) of what is above it.
+    fn new(blocks: &'a Blocks, next: usize, pl: &ParaLayout, item: usize, (top, before, prev_after): (f32, f32, f32)) -> Option<Self> {
         let floats = matches!(blocks.get(next).map(|b| &**b), Some(Block::Table(t)) if t.props.float.is_some());
         let para = next.checked_sub(1).and_then(|i| blocks.get(i))?.as_para().filter(|_| floats)?;
         let plain = pl.label.is_none() && pl.rp.shading.is_none() && pl.rp.borders.is_none() && para.objects.iter().all(InlineObject::is_marker);
-        plain.then_some(Self { para, item, top, before, height: pl.height })
+        plain.then_some(Self { para, item, top, before, prev_end: top - before - prev_after, height: pl.height })
     }
 
     /// Lays the paragraph out around the areas `excl` if its text reaches into the last one, of a

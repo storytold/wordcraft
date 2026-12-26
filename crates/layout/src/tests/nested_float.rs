@@ -91,6 +91,31 @@ fn an_end_mark_after_text_wrapping_beside_a_raised_table_keeps_its_line() {
     assert!((marked - texted).abs() < 0.01, "the row ends at {marked}, with text in the mark's place at {texted}");
 }
 
+/// A table raised past the paragraph right before it, over earlier text, is not laid out around: the
+/// text stays where it is and the end mark keeps its line. The space above that paragraph isn't text.
+#[test]
+fn a_nested_table_raised_over_more_than_the_line_before_it_leaves_the_text_and_the_marks_line() {
+    let spaced = |before: f32| {
+        let mut b = para("Lead", None);
+        let Block::Para(p) = Arc::make_mut(&mut b) else { panic!("paragraph") };
+        p.props.space_before = Some(before);
+        b
+    };
+    let raised = |before: f32, y: f32| {
+        let l = cell(15, 0.0, vec![para("Early", None), spaced(before), float("In", 200.0, 0.0, (0.0, y), false), para("", None)]);
+        let early = at(&l, &[0, 0, 0, 0]).1;
+        (at(&l, &[0, 0, 0, 1]).1 - early, at(&l, &[1]).1 - early)
+    };
+    // Over the early line only, and over the end of it and the start of the next.
+    for y in [-40.0, -30.0] {
+        let (lead, below) = raised(0.0, y);
+        assert!((lead - LINE).abs() < 0.01 && (below - 3.0 * LINE).abs() < 0.01, "raised by {y}: the line at {lead}, the row's end at {below}");
+    }
+    // Into the space between the two: only the line right before it is in the way.
+    let (lead, below) = raised(10.0, -25.0);
+    assert!((lead - 2.0 * LINE - 5.0).abs() < 0.01 && (below - lead - LINE).abs() < 0.01, "the line goes below the table: {lead}, {below}");
+}
+
 /// docxide-pdf `nested-final-mark-modern-y-33-n1`: a table raised out of the top of its cell stays
 /// at the cell's top; one that fits in the cell's top margin is raised into it.
 #[test]
