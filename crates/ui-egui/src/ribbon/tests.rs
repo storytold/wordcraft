@@ -875,6 +875,33 @@ fn picture_width_typed_in_pixels_keeps_the_proportions() {
     assert!(undo_before <= undo + 1);
 }
 
+/// #1901: the crop fields can trim source pixels independently of the size shown in the ribbon.
+#[test]
+fn picture_crop_fields_can_trim_pixels_without_stretching_the_picture() {
+    use egui::accesskit::Role;
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.picture", json!({"data": png_data(), "width": 100})).unwrap();
+    let (w, height) = object_size(&a).unwrap();
+    let mut h = tab_harness(a, "Picture Format");
+    h.get_by_label("Crop in pixels").click();
+    crate::test_harness::frames(&mut h, 3);
+    let left = |h: &Harness| h.get_by_role_and_label(Role::SpinButton, "L").accesskit_node().numeric_value().unwrap();
+    assert_eq!(left(&h), 0.0);
+    h.get_by_role_and_label(Role::SpinButton, "L").click();
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_role_and_label(Role::SpinButton, "L").type_text("5");
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let (trimmed, unchanged) = object_size(h.state()).unwrap();
+    assert!((trimmed - w * 0.75).abs() < 0.01 && unchanged == height, "five of the twenty source pixels are gone");
+    assert_eq!(left(&h), 5.0);
+    h.get_by_label("Crop in pixels").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(left(&h), 25.0, "back to percentage entry");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(object_size(h.state()), Some((w, height)));
+}
+
 /// #4196: Shape Format › Size shows the interface unit, in every unit, and takes a size typed in
 /// any unit once typed (Enter, Tab), each side on its own, as one undo step; Esc throws it away.
 /// A field focused and left without typing changes nothing, in Picture Format too, where the
