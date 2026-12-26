@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-mod companions;
 mod semantics;
 
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
@@ -12,7 +11,6 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
-    path::{Component, Path as FsPath, PathBuf},
 };
 use syn::{
     parse::Parser,
@@ -1088,9 +1086,6 @@ struct FnSpansState {
     emitted_items: usize,
     expanded_bytes: usize,
     incomplete: bool,
-    // Companion edges the root followed. They are admitted only by exact
-    // match against the hash manifest (companions.rs), never by scanning.
-    companions: Vec<(PathBuf, bool)>,
 }
 
 fn has_attr(attrs: &[Attribute], name: &str) -> bool {
@@ -1110,67 +1105,25 @@ fn inert_target_attr(attr: &Attribute) -> bool {
     }
 }
 
-fn bare_cfg(attr: &Attribute, condition: &str) -> bool {
-    matches!(&attr.meta, Meta::List(meta) if meta.path.is_ident("cfg")
-        && syn::parse2::<Ident>(meta.tokens.clone()).is_ok_and(|name| name == condition))
-}
-
-// A source snapshot is optional; a bare span request never opens files. Paths
-// are relative to the snapshot root, and ambiguous or missing edges refuse.
-struct SpanSource<'a> {
-    path: PathBuf,
-    // False when the request path was not already in canonical form.
-    canonical: bool,
-    module_dir: PathBuf,
-    sources: &'a serde_json::Map<String, Value>,
-    observation_contract: Option<&'a Template>,
-}
-
-// A path spelled in canonical form: relative, '/'-separated, no backslash and
-// no empty or `.` segment, with `..` only as a leading run. rustc resolves a
-// spelling through the filesystem (`x/..` follows a symlinked `x`), so any
-// `..` after a named segment is refused instead of being collapsed lexically
-// onto a listed path (#10829 G2). A leading run climbs from the parent file's
-// own directory, and the snapshot key it reaches is itself hash-pinned; the
-// real corpus reaches tests/common/ that way (`../tests/common/mod.rs`).
-fn canonical_spelling(path: &str) -> bool {
-    !path.contains('\\') && path.split('/').skip_while(|part| *part == "..").all(|part| !matches!(part, "" | "." | ".."))
-}
-
-fn source_path(path: &FsPath) -> Option<PathBuf> {
-    let mut clean = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::Normal(name) => clean.push(name),
-            Component::CurDir => (),
-            Component::ParentDir if clean.pop() => (),
-            _ => return None,
-        }
-    }
-    Some(clean)
-}
-
 #[derive(Default)]
 struct ImportPresence {
     names: HashSet<String>,
     non_ascii: bool,
     glob: bool,
     root_glob: bool,
-    other_glob: bool,
-    includes: Vec<LitStr>,
     macro_names: HashSet<String>,
 }
 
 impl ImportPresence {
-    fn use_tree(&mut self, tree: &UseTree, prefix: Option<&Ident>, from_super: bool) {
+    fn use_tree(&mut self, tree: &UseTree, prefix: Option<&Ident>) {
         let name = match tree {
             UseTree::Path(path) => {
-                self.use_tree(&path.tree, Some(&path.ident), from_super && prefix.is_none() && path.ident == "super");
+                self.use_tree(&path.tree, Some(&path.ident));
                 return;
             }
             UseTree::Group(group) => {
                 for item in &group.items {
-                    self.use_tree(item, prefix, from_super);
+                    self.use_tree(item, prefix);
                 }
                 return;
             }
@@ -1180,7 +1133,6 @@ impl ImportPresence {
             UseTree::Rename(rename) => &rename.rename,
             UseTree::Glob(_) => {
                 self.glob = true;
-                self.other_glob |= !from_super || prefix.is_none();
                 return;
             }
         };
@@ -1196,64 +1148,14 @@ impl ImportPresence {
 
 impl<'ast> Visit<'ast> for ImportPresence {
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
-        self.use_tree(&item.tree, None, item.leading_colon.is_none());
+        self.use_tree(&item.tree, None);
     }
 
     fn visit_item_macro(&mut self, item: &'ast ItemMacro) {
         if let Some(name) = &item.ident {
             self.macro_names.insert(ident(name));
-        } else if item.mac.path.get_ident().is_some_and(|id| ident(id) == "include")
-            && let Ok(path) = syn::parse2::<LitStr>(item.mac.tokens.clone())
-        {
-            self.includes.push(path);
         }
     }
-}
-
-fn include_path(file: &FsPath, literal: &LitStr) -> Option<PathBuf> {
-    source_path(&file.parent()?.join(literal.value()))
-}
-
-struct SpanSnapshot<'a> {
-    sources: &'a serde_json::Map<String, Value>,
-    files: HashMap<PathBuf, File>,
-}
-
-impl SpanSnapshot<'_> {
-    fn file(&mut self, path: &FsPath) -> Check<Option<&File>> {
-        if !self.files.contains_key(path) {
-            let Some(text) = path.to_str().and_then(|name| self.sources.get(name)).and_then(Value::as_str) else { return Ok(None) };
-            let file = syn::parse_file(text).map_err(|e| format!("Rust parse failed in span companion: {e}"))?;
-            self.files.insert(path.to_path_buf(), file);
-        }
-        Ok(self.files.get(path))
-    }
-}
-
-// Gather possible item-splice imports before admitting surrounding calls.
-// Discovery supplies vetoes only; the surface walk still admits each edge.
-fn splice_imports(
-    imports: &mut ImportPresence,
-    includes: Vec<LitStr>,
-    path: &FsPath,
-    sources: &mut SpanSnapshot<'_>,
-    seen: &mut HashSet<PathBuf>,
-    depth: usize,
-) -> Check<()> {
-    if depth >= MAX_MACRO_DEPTH {
-        return Ok(());
-    }
-    for literal in includes {
-        let Some(path) = include_path(path, &literal) else { continue };
-        if seen.insert(path.clone())
-            && let Some(file) = sources.file(&path)?
-        {
-            imports.visit_file(file);
-            let nested = std::mem::take(&mut imports.includes);
-            splice_imports(imports, nested, &path, sources, seen, depth + 1)?;
-        }
-    }
-    Ok(())
 }
 
 // Opaque tokens can contain scope-moving syntax even when the surrounding AST
@@ -1311,9 +1213,8 @@ fn inert_signature_tokens(stream: TokenStream) -> bool {
 
 // A definition whose body carries `macro_rules` or `macro_export` anywhere,
 // even as plain tokens forwarded to another macro, can mint a macro wherever
-// it expands. That includes call sites in pinned companions, which are never
-// scanned, so the minted macro can reach the root unseen (#10829 G1). Only
-// idents match: literal contents are not idents, and comments are not tokens.
+// it expands (#10829 G1). Only idents match: literal contents are not idents,
+// and comments are not tokens.
 fn mints_macros(stream: TokenStream) -> bool {
     stream.into_iter().any(|tree| match tree {
         TokenTree::Ident(id) => matches!(ident(&id).as_str(), "macro_rules" | "macro_export"),
@@ -1333,22 +1234,18 @@ fn scope_free_meta(stream: TokenStream) -> bool {
 // Syntax-only discovery. A separate pass over each sibling list handles its
 // root definitions/calls, so recursive calls in output use the same admission
 // even when the original call was in a block, module or associated item.
-struct SpanSurface<'a, 'src> {
+struct SpanSurface<'a> {
     state: &'a mut FnSpansState,
     imports: &'a ImportPresence,
-    file_has_glob: bool,
-    source: Option<&'a SpanSource<'src>>,
     local_macros: &'a HashSet<String>,
-    inline_modules: &'a mut Vec<String>,
     depth: usize,
     output: bool,
     signature: bool,
-    test_module: bool,
     macro_arguments: bool,
     error: Check<()>,
 }
 
-impl SpanSurface<'_, '_> {
+impl SpanSurface<'_> {
     fn items(&mut self, items: &[Item], root: bool) -> Check<()> {
         for item in items {
             if self.output {
@@ -1412,33 +1309,8 @@ impl SpanSurface<'_, '_> {
         let no_local_definition = !collision && !local_definition;
         let ordinary_statement = statement && ordinary_macro(&path) && (!self.output || matches!(path.as_str(), "format" | "matches"));
         self.call_attrs(attrs);
-        if path == "include"
-            && !root
-            && !statement
-            && !self.output
-            && !self.macro_arguments
-            && no_local_definition
-            && !self.file_has_glob
-            // The supplied test splice may import its inspected parent.
-            // The glob still vetoes all surrounding below-root templates.
-            && (!self.imports.glob || self.test_module && !self.imports.other_glob)
-        {
-            if let Ok(path) = syn::parse2::<LitStr>(mac.tokens.clone())
-                && canonical_spelling(&path.value())
-                && let Some(source) = self.source
-                && let Some(path) = include_path(&source.path, &path)
-            {
-                self.companion_file(path, true);
-                return Ok(());
-            }
-            self.state.incomplete = true;
-            return Ok(());
-        }
         if no_local_definition && ordinary_statement {
             return self.ordinary_arguments(&path, mac);
-        }
-        if statement && !collision && !local_definition && self.observation_contract(&path, mac) {
-            return Ok(());
         }
         let empty_contract = statement && path == "observation_contract" && self.state.templates.get(&path).is_some_and(|t| t.body.is_empty());
         if collision || self.imports.root_glob || !root && self.imports.glob && !empty_contract {
@@ -1462,14 +1334,10 @@ impl SpanSurface<'_, '_> {
         let mut surface = SpanSurface {
             state: self.state,
             imports: self.imports,
-            file_has_glob: self.file_has_glob,
-            source: self.source,
             local_macros: self.local_macros,
-            inline_modules: self.inline_modules,
             depth: self.depth + 1,
             output: true,
             signature: false,
-            test_module: self.test_module,
             macro_arguments: self.macro_arguments,
             error: Ok(()),
         };
@@ -1540,80 +1408,13 @@ impl SpanSurface<'_, '_> {
         self.error.clone()
     }
 
-    fn observation_contract(&self, path: &str, mac: &Macro) -> bool {
-        if path != "observation_contract" || self.imports.root_glob {
-            return false;
-        }
-        let Some(template) = self.source.and_then(|source| source.observation_contract) else {
-            return false;
-        };
-        match_captures(template, Some(mac.tokens.clone())).is_ok()
-    }
-
-    // A companion is not scanned. The edge is recorded for the hash manifest,
-    // which admits it only on an exact (path, sha256) match (#10829).
-    fn companion_file(&mut self, path: PathBuf, included: bool) {
-        match self.source {
-            Some(source) if path.to_str().and_then(|path| source.sources.get(path)).and_then(Value::as_str).is_some() => {
-                self.state.companions.push((path, included));
-            }
-            _ => self.state.incomplete = true,
-        }
-    }
-
     fn module(&mut self, item: &ItemMod) -> Check<()> {
         let paths: Vec<_> = item.attrs.iter().filter(|attr| has_attr(std::slice::from_ref(attr), "path")).collect();
         if let Some((_, items)) = &item.content {
             self.state.incomplete |= !paths.is_empty() || has_attr(&item.attrs, "cfg_attr");
-            if self.source.is_none() {
-                return self.items(items, false);
-            }
-            self.inline_modules.push(ident(&item.ident));
-            let result = self.items(items, false);
-            self.inline_modules.pop();
-            return result;
+            return self.items(items, false);
         }
-        let Some(source) = self.source else {
-            self.state.incomplete = true;
-            return Ok(());
-        };
-        if self.output || self.macro_arguments || has_attr(&item.attrs, "cfg_attr") {
-            self.state.incomplete = true;
-            return Ok(());
-        }
-        let name = ident(&item.ident);
-        let mut dir = source.module_dir.clone();
-        dir.extend(self.inline_modules.iter());
-        let exists = |path: &FsPath| path.to_str().is_some_and(|path| source.sources.contains_key(path));
-        match paths.as_slice() {
-            [] => {
-                let flat = dir.join(format!("{name}.rs"));
-                let nested = dir.join(&name).join("mod.rs");
-                match (exists(&flat), exists(&nested)) {
-                    (true, false) => {
-                        self.companion_file(flat, false);
-                        return Ok(());
-                    }
-                    (false, true) => {
-                        self.companion_file(nested, false);
-                        return Ok(());
-                    }
-                    _ => (),
-                }
-            }
-            [attr] => {
-                if let Meta::NameValue(meta) = &attr.meta
-                    && let Expr::Lit(ExprLit { lit: Lit::Str(path), .. }) = &meta.value
-                    && canonical_spelling(&path.value())
-                    && let Some(base) = if self.inline_modules.is_empty() { source.path.parent() } else { Some(dir.as_path()) }
-                    && let Some(path) = source_path(&base.join(path.value()))
-                {
-                    self.companion_file(path, false);
-                    return Ok(());
-                }
-            }
-            _ => (),
-        }
+        // Unseen external modules are never inspected and always report incomplete.
         self.state.incomplete = true;
         Ok(())
     }
@@ -1675,7 +1476,7 @@ fn expression_arguments(input: parse::ParseStream<'_>, vec_repeat: bool) -> syn:
     Ok(Punctuated::<Expr, Token![,]>::parse_terminated(input)?.into_iter().collect())
 }
 
-impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
+impl<'ast> Visit<'ast> for SpanSurface<'_> {
     fn visit_pat(&mut self, pat: &'ast Pat) {
         self.state.incomplete |= (self.macro_arguments || self.output) && matches!(pat, Pat::Macro(_) | Pat::Verbatim(_));
         visit::visit_pat(self, pat);
@@ -1709,10 +1510,7 @@ impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
             self.visit_attribute(attr);
         }
         if self.error.is_ok() {
-            let previous = self.test_module;
-            self.test_module |= item.attrs.iter().any(|attr| bare_cfg(attr, "test"));
             self.error = self.module(item);
-            self.test_module = previous;
         }
     }
 
@@ -1778,33 +1576,23 @@ impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
     }
 }
 
-fn scan_span_file(state: &mut FnSpansState, file: &File, source: Option<&SpanSource<'_>>) -> Check<()> {
+fn scan_span_file(state: &mut FnSpansState, file: &File) -> Check<()> {
     let mut imports = ImportPresence::default();
     imports.visit_file(file);
-    let file_has_glob = imports.glob;
     imports.root_glob = file.items.iter().any(|item| {
         let Item::Use(_) = item else { return false };
         let mut at_root = ImportPresence::default();
         at_root.visit_item(item);
         at_root.glob
     });
-    if let Some(source) = source {
-        let includes = std::mem::take(&mut imports.includes);
-        let mut snapshot = SpanSnapshot { sources: source.sources, files: HashMap::new() };
-        splice_imports(&mut imports, includes, &source.path, &mut snapshot, &mut HashSet::new(), 0)?;
-    }
     let local_macros = std::mem::take(&mut imports.macro_names);
     let mut surface = SpanSurface {
         state,
         imports: &imports,
-        file_has_glob,
-        source,
         local_macros: &local_macros,
-        inline_modules: &mut Vec::new(),
         depth: 0,
         output: false,
         signature: false,
-        test_module: false,
         macro_arguments: false,
         error: Ok(()),
     };
@@ -1891,19 +1679,14 @@ impl FnSpansState {
 
 }
 
-// S1–S6 certify by syntax and supplied source presence. A plain request
-// cannot certify unseen modules or source splices. A snapshot admits a
-// companion edge only by exact (path, sha256) match against the tracked
-// span-companions.manifest (companions.rs); companions are never scanned,
-// and their functions never become spans of the requested file. Statement/value and braced signature controls
-// have narrower exceptions than item invocations (see SpanSurface).
-// Files outside the admitted surface receive no fn-span mutation coverage,
-// and the audit says so instead of editing.
+// Live syntax-only span and completeness reporting. Unseen external modules,
+// source splices, discarded/unsupported macros, and conditional targets report
+// `incomplete: true`. The companion snapshot interface is retired (#10829).
 fn fn_spans(source: &str) -> Check<Value> {
-    fn_spans_for(source, None, None)
+    fn_spans_for(source, None)
 }
 
-fn fn_spans_for(source: &str, target: Option<&str>, snapshot: Option<SpanSource<'_>>) -> Check<Value> {
+fn fn_spans_for(source: &str, target: Option<&str>) -> Check<Value> {
     if source.strip_prefix('\u{feff}').is_some_and(|rest| rest.starts_with('\u{feff}')) {
         return Err("Rust parse failed: duplicate UTF-8 BOM".into());
     }
@@ -1924,17 +1707,7 @@ fn fn_spans_for(source: &str, target: Option<&str>, snapshot: Option<SpanSource<
             fns.push(json!([name, open, close]));
         }
     }
-    scan_span_file(&mut state, &file, snapshot.as_ref())?;
-    if let Some(snapshot) = &snapshot {
-        state.incomplete |= !snapshot.canonical;
-        // A request directed at any file but the library root targets a
-        // companion, so that file must be pinned as well.
-        let child = snapshot.path != FsPath::new("src/lib.rs");
-        if child || !state.companions.is_empty() {
-            let admitted = companions::manifest()?.admits(&snapshot.path, child.then_some(source), &state.companions, snapshot.sources);
-            state.incomplete |= !admitted;
-        }
-    }
+    scan_span_file(&mut state, &file)?;
     if target_conditional && let Some(target) = target {
         let total = fns.iter().filter(|span| span[0].as_str() == Some(target)).count()
             + state.macro_fns.iter().filter(|name| name.as_str() == target).count();
@@ -1943,51 +1716,11 @@ fn fn_spans_for(source: &str, target: Option<&str>, snapshot: Option<SpanSource<
     Ok(json!({"fns": fns, "macro_fns": state.macro_fns, "incomplete": state.incomplete}))
 }
 
-// Child files in the validator use an inherited, declaration-only macro. A
-// snapshot can supply its observed definition; only the empty supported
-// template is useful as evidence. It never contributes function spans.
-fn snapshot_contract(sources: &serde_json::Map<String, Value>) -> Check<Option<Template>> {
-    let Some(source) = sources.get("src/lib.rs").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let file = syn::parse_file(source).map_err(|e| format!("Rust parse failed in span snapshot: {e}"))?;
-    let mut definitions = file.items.iter().filter_map(|item| match item {
-        Item::Macro(m) if m.ident.as_ref().is_some_and(|id| ident(id) == "observation_contract") && tokens(&m.mac.path) == "macro_rules" => Some(m),
-        _ => None,
-    });
-    let Some(definition) = definitions.next() else { return Ok(None) };
-    if definitions.next().is_some() || !definition.attrs.iter().all(|attr| has_attr(std::slice::from_ref(attr), "doc")) {
-        return Ok(None);
-    }
-    let mut contract = template(&definition.mac).ok().filter(|t| t.body.is_empty());
-    if let Some(template) = &mut contract {
-        template.cache_fixed_matcher();
-    }
-    Ok(contract)
-}
-
 fn dispatch(cache: &mut Cache, value: Value) -> Check<Value> {
     if let Some(array) = value.as_array() {
         return match array.as_slice() {
             [Value::String(op), Value::String(source)] if op == "fn_spans" => fn_spans(source),
-            [Value::String(op), Value::String(source), Value::String(target)] if op == "fn_spans" => fn_spans_for(source, Some(target), None),
-            [Value::String(op), Value::String(source), target, Value::String(path), Value::Object(sources)] if op == "fn_spans" => {
-                let target = match target {
-                    Value::Null => None,
-                    Value::String(target) => Some(target.as_str()),
-                    _ => return Err("expected fn_spans target name".into()),
-                };
-                let canonical = canonical_spelling(path);
-                let path = source_path(FsPath::new(path)).ok_or("invalid span source path")?;
-                let module_dir = if path.file_name().is_some_and(|name| matches!(name.to_str(), Some("lib.rs" | "mod.rs" | "main.rs"))) {
-                    path.parent().unwrap_or(FsPath::new("")).to_path_buf()
-                } else {
-                    path.with_extension("")
-                };
-                let contract = if path == FsPath::new("src/lib.rs") { None } else { snapshot_contract(sources)? };
-                let snapshot = SpanSource { path, canonical, module_dir, sources, observation_contract: contract.as_ref() };
-                fn_spans_for(source, target, Some(snapshot))
-            }
+            [Value::String(op), Value::String(source), Value::String(target)] if op == "fn_spans" => fn_spans_for(source, Some(target)),
             _ => Err("expected fn_spans request".into()),
         };
     }
@@ -2140,39 +1873,35 @@ mod cache_tests {
 mod fn_spans_tests {
     use super::*;
 
-    // #10829 G2: a path spelling that is not already canonical refuses
-    // instead of collapsing onto a listed file, since rustc follows it on disk.
-    // Only a leading `..` run is admitted.
+    // Live false -> true -> false transitions on the real producer, external
+    // module reporting incomplete without companion snapshots, and rejection
+    // of the retired 5-element snapshot request form (#10829).
     #[test]
-    fn non_canonical_path_spellings_are_incomplete() {
-        for path in ["package.rs", "src/package.rs", "tests/common/mod.rs", "../tests/common/mod.rs", "../../x.rs"] {
-            assert!(canonical_spelling(path), "{path}");
-        }
-        for path in [
-            "x/../package.rs",
-            "./package.rs",
-            ".//package.rs",
-            "src//package.rs",
-            "src/.",
-            "/src/lib.rs",
-            "src\\package.rs",
-            "",
-            "src/",
-            "../x/../package.rs",
-            "../.",
-            "..//x.rs",
-        ] {
-            assert!(!canonical_spelling(path), "{path}");
-        }
-        let incomplete = |path: &str| {
-            let source = "fn check_rels() {}\n";
-            let request = json!(["fn_spans", source, "check_rels", path, {"src/lib.rs": source}]);
-            dispatch(&mut Cache::default(), request).unwrap()["incomplete"].as_bool().unwrap()
-        };
-        assert!(!incomplete("src/lib.rs"));
-        for path in ["./src/lib.rs", "src/./lib.rs", "src//lib.rs", "src/x/../lib.rs", "x/../src/lib.rs"] {
-            assert!(incomplete(path), "{path}");
-        }
+    fn live_incomplete_flag_transitions_and_retired_snapshot_form() {
+        let mut cache = Cache::default();
+        let clean = "fn target() { let _ = 1; }\n";
+        let discarded =
+            "macro_rules! bad { ($($n:ident)*) => { $(fn $n() {})* }; }\nfn f() { if true { bad!(other); } }\nfn target() { let _ = 1; }\n";
+        let external_mod = "mod sub;\nfn target() { let _ = 1; }\n";
+
+        let first = dispatch(&mut cache, json!(["fn_spans", clean, "target"]));
+        assert!(matches!(first, Ok(ref v) if v["incomplete"] == json!(false) && v["fns"].as_array().is_some_and(|a| a.len() == 1)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let second = dispatch(&mut cache, json!(["fn_spans", discarded, "target"]));
+        assert!(matches!(second, Ok(ref v) if v["incomplete"] == json!(true) && v["fns"].as_array().is_some_and(|a| a.len() == 2)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let third = dispatch(&mut cache, json!(["fn_spans", clean, "target"]));
+        assert!(matches!(third, Ok(ref v) if v["incomplete"] == json!(false) && v["fns"].as_array().is_some_and(|a| a.len() == 1)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let fourth = dispatch(&mut cache, json!(["fn_spans", external_mod, "target"]));
+        assert!(matches!(fourth, Ok(ref v) if v["incomplete"] == json!(true)));
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        let retired = dispatch(&mut cache, json!(["fn_spans", clean, "target", "src/lib.rs", {"src/lib.rs": clean}]));
+        assert_eq!(retired, Err("expected fn_spans request".into()));
     }
 
     // #10829 G1: a definition whose body forwards `macro_export` or

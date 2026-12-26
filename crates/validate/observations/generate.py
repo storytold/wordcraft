@@ -1401,8 +1401,15 @@ def replace_in_fn_self_test(sources):
     assert inc_dirty is True and any(name == 'check_rels' for name, _, _ in fns_dirty)
     fns_clean_2, _, inc_clean_2 = top_fn_spans(nested_check_rels, 'check_rels')
     assert inc_clean_2 is False and any(name == 'check_rels' for name, _, _ in fns_clean_2)
-    # Without companion snapshots, production lib.rs conservatively reports incomplete=True.
+    # Without companion snapshots, production lib.rs conservatively reports incomplete=True,
+    # and the retired 5-element snapshot request form is rejected by the recognizer.
     assert top_fn_spans(sources['lib.rs'], 'check_rels')[2] is True
+    try:
+        read_fn_spans(['fn_spans', nested_check_rels, 'check_rels', 'src/lib.rs', {'src/lib.rs': nested_check_rels}])
+    except ValueError as error:
+        assert 'expected fn_spans request' in str(error), f'retired snapshot form returned unexpected error: {error}'
+    else:
+        raise AssertionError('recognizer accepted retired 5-element snapshot fn_spans request')
 
     # Disabled helper: clean valid request (incomplete=False), discarded-macro
     # request (incomplete=True), production lib.rs, empty needle, and non-ASCII
