@@ -272,7 +272,8 @@ fn box_cut(doc: &Document, boxes: &[(u32, Rect, Spin)], it: &Placed) -> Option<(
         return None;
     }
     let text = if turn.is_turned() { Rect::new(room.x, frame.y, room.w, frame.h) } else { Rect::new(frame.x, room.y, frame.w, room.h) };
-    Some((text, room))
+    // A box no taller than its margins has no room, but shows the start of its text (see `fit_box`).
+    Some((if text.w > 0.0 && text.h > 0.0 { text } else { *frame }, room))
 }
 
 /// Clip the drawings among a line's `draws` to `room`.

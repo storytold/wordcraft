@@ -1132,3 +1132,16 @@ fn a_picture_lowered_below_its_line_is_not_cut_off_where_it_fits() {
     cuts(&display::page_display(&d, &lay(&d).pages[0], &Default::default()), None, &mut found);
     assert!(found.iter().any(|(drawing, _)| *drawing) && found.iter().all(|(_, clip)| clip.is_none()), "{found:?}");
 }
+
+/// A box no taller than its margins shows its first line's text, with a picture beside it too.
+#[test]
+fn a_box_no_taller_than_its_margins_shows_its_text_beside_a_picture() {
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    let id = text_box(&mut d, 0, "", 144.0, BOX_INSET_Y, TextBody::default());
+    d.parts.get_mut(&id).unwrap().blocks = vec![para_with("x", super::picture(40.0, 20.0, Default::default()))];
+    let mut found = Vec::new();
+    cuts(&display::page_display(&d, &lay(&d).pages[0], &Default::default()), None, &mut found);
+    let text = found.iter().find(|(drawing, _)| !drawing).expect("the text");
+    assert!(text.1.is_none_or(|clip| clip.w > 0.0 && clip.h > 0.0), "{text:?}");
+}
