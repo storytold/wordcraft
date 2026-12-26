@@ -1907,6 +1907,69 @@ fn a_retyped_link_text_is_tracked() {
     assert!(p.run_ranges().any(|(r, c)| &p.text[r] == "Oven" && c.ins.is_some() && c.link.is_some()));
 }
 
+/// #11824: a new hyperlink and an equation replacing selected text both add
+/// content. Rejecting that insertion must restore the original paragraph.
+#[test]
+fn new_links_and_equations_are_tracked_through_docx() {
+    for protected in [false, true] {
+        for (command, args) in
+            [("insert.link", json!({"url": "https://example.org/", "text": "Source"})), ("insert.equation", json!({"linear": "x+y", "edit": false}))]
+        {
+            let mut s = typed("See this here.");
+            let original = s.doc.plain_text(StoryRef::Body);
+            if protected {
+                run(&mut s, "review.restrict", json!({"mode": "trackedChanges"}));
+            } else {
+                run(&mut s, "review.trackChanges", json!({"value": true}));
+            }
+            if command == "insert.equation" {
+                run(&mut s, "select.text", json!({"text": "this"}));
+            }
+            run(&mut s, command, args);
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            for doc in [s.doc, reopened] {
+                let mut review = Session::new(doc);
+                let changes = review.run("review.changes", &json!({})).unwrap();
+                assert!(changes.as_array().unwrap().iter().any(|c| c["kind"] == "insert"), "{command}: {changes}");
+                let p = review.doc.para_at(&Pos::body(0, 0)).unwrap();
+                if command == "insert.link" {
+                    assert!(p.run_ranges().any(|(r, c)| &p.text[r] == "Source" && c.link.is_some() && c.ins.is_some()));
+                } else {
+                    assert!(p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Equation { .. })));
+                }
+                if protected {
+                    assert!(review.run("review.rejectAll", &json!({})).is_err());
+                    run(&mut review, "review.restrict", json!({"stop": true}));
+                }
+                run(&mut review, "review.rejectAll", json!({}));
+                assert_eq!(review.doc.plain_text(StoryRef::Body), original);
+                assert!(review.doc.para_at(&Pos::body(0, 0)).unwrap().objects.is_empty());
+                assert!(links(&review)[0].0.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn new_inline_content_does_not_inherit_the_previous_authors_revision() {
+    let mut s = s();
+    s.author = "First".into();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "text.insert", json!({"text": "Draft"}));
+    s.author = "Second".into();
+    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "Source"}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+    let changes = s.run("review.changes", &json!({})).unwrap();
+    let changes = changes.as_array().unwrap();
+    assert!(changes.iter().any(|c| c["text"] == "Draft" && c["author"] == "First"));
+    assert!(changes.iter().any(|c| c["text"] == "Source" && c["author"] == "Second"));
+    run(&mut s, "review.rejectAll", json!({}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(matches!(p.objects.as_slice(), [wordcraft_doc::InlineObject::Equation { .. }]));
+    assert!(links(&s)[0].0.is_empty());
+}
+
 #[test]
 fn a_link_keeps_a_selection_it_cannot_retype() {
     use wordcraft_doc::props::CharProps;

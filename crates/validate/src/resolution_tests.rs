@@ -78,6 +78,7 @@ fn round18_entry_lookup_truth_table() {
             check_rels(&pkg, &xml, &mut acc);
             assert!(!acc.finish().findings.iter().any(|f| f.rule == "REL-DANGLING"));
             pkg.entries.retain(|e| !e.name.eq_ignore_ascii_case("word/Header.XML"));
+            pkg.rebuild_entry_index();
             let mut acc = Acc::with_limits(Limits::default());
             let xml = check_xml(&pkg, &mut acc);
             check_rels(&pkg, &xml, &mut acc);
@@ -121,6 +122,7 @@ fn round18_content_availability_sites() {
                 }
                 "absent" | "unknown" => {
                     pkg.entries.retain(|e| e.name != "[Content_Types].xml");
+                    pkg.rebuild_entry_index();
                     pkg.content_types_present = false;
                     pkg.entries_truncated = state == "unknown";
                     pkg.content_types.incomplete = state == "unknown";
@@ -207,6 +209,7 @@ fn round18_typed_finding_display_polarity() {
         let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
         if state != "found" {
             pkg.entries.retain(|e| e.name != "word/Mixed.XML");
+            pkg.rebuild_entry_index();
         }
         pkg.entries_truncated = state == "unknown";
         let mut acc = Acc::with_limits(Limits::default());
@@ -434,4 +437,51 @@ fn skipped_altchunk_target_is_not_a_second_main_document() {
     // Control: the same skipped part reached by a relationship that is not aFChunk is still a second main.
     let other = validate_bytes_limited(&build("subDocument"), limits);
     assert!(dup(&other), "{other:?}");
+}
+
+/// Issue #10764: package indexes preserve first-entry lookup, uniqueness, live `.rels`
+/// incompleteness across case twins, and leading-slash reachability.
+#[test]
+fn package_indexes_preserve_case_twin_and_leading_slash_semantics() {
+    let mut d = Doc::minimal();
+    let chart_body = r#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#;
+    let empty_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+    let bad_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Broken"#;
+    d.set_doc_rels(
+        r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="/%2Fword/charts/chart1.xml"/>"#,
+    );
+    d.add_with_override("word/charts/chart1.xml", common::CT_CHART, chart_body);
+    d.add_with_override("word/charts/CHART1.xml", common::CT_CHART, chart_body);
+    d.set("word/charts/_rels/chart1.xml.rels", empty_rels);
+    d.set("WORD/charts/_rels/chart1.xml.rels", empty_rels);
+    d.add_with_override("word/charts/chart2.xml", common::CT_CHART, chart_body);
+    let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+
+    // Entry index preserves first-wins spelling while marking the case-twin pair non-unique.
+    assert!(matches!(canonical_entry(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(name) if name == "word/charts/chart1.xml"));
+    assert!(matches!(entry_by_name(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(entry) if entry.name == "word/charts/chart1.xml"));
+    assert!(!package::has_unique_entry(&pkg, "word/charts/chart1.xml"));
+    assert!(!has_unique_rels_owner(&pkg, "word/charts/chart1.xml"));
+    assert!(package::has_unique_entry(&pkg, "/WORD/charts/chart2.xml"));
+    assert!(has_unique_rels_owner(&pkg, "word/charts/chart2.xml"));
+
+    // Rels index returns the first declaration and reads `incomplete` live on every case twin.
+    assert_eq!(package::rels_part(&pkg, "WORD/charts/_rels/chart1.xml.rels").map(|rp| rp.name.as_str()), Some("word/charts/_rels/chart1.xml.rels"));
+    assert!(!package::relationships_incomplete(&pkg, "word/charts/chart1.xml"));
+    pkg.rels.iter_mut().find(|rp| rp.name == "WORD/charts/_rels/chart1.xml.rels").unwrap().incomplete = true;
+    assert!(package::relationships_incomplete(&pkg, "word/charts/chart1.xml"));
+
+    // Malformed second case twin is also observed at load time.
+    d.set("WORD/charts/_rels/chart1.xml.rels", bad_rels);
+    let pkg_bad = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert_eq!(
+        package::rels_part(&pkg_bad, "word/charts/_rels/chart1.xml.rels").map(|rp| rp.name.as_str()),
+        Some("word/charts/_rels/chart1.xml.rels")
+    );
+    assert!(package::relationships_incomplete(&pkg_bad, "word/charts/chart1.xml"));
+
+    // Reachability handles leading-slash spellings without linear scans and rejects orphans.
+    assert!(part_reached(&pkg, "word/charts/chart1.xml"));
+    assert!(part_reached(&pkg, "/WORD/charts/chart1.xml"));
+    assert!(!part_reached(&pkg, "word/charts/chart2.xml"));
 }

@@ -426,6 +426,21 @@ fn start_screen_shows_file_home_and_esc_leaves_no_document() {
     assert!(!b.ui.backstage && b.has_document());
 }
 
+/// #3176: a keyboard user can launch into a named template and start typing without a click.
+#[test]
+fn launch_focuses_blank_document_and_enter_gives_the_page_the_keyboard() {
+    let mut a = app();
+    a.start_screen();
+    let mut h = harness(a);
+    h.run_steps(4);
+    let tile = h.get_by_role_and_label(egui::accesskit::Role::ListItem, "Blank document");
+    assert!(tile.is_focused(), "the first template has focus at launch: {tile:?}");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(h.state().has_document() && !h.state().ui.backstage);
+    assert!(h.state().canvas.focused(&h.ctx), "the document takes the keyboard after activation");
+}
+
 /// #1129: the empty window's File tab goes back to the Backstage with only Home, New, Open
 /// and Options; picking Blank document there opens one, ready for typing.
 #[test]

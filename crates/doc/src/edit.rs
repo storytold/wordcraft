@@ -910,6 +910,7 @@ impl Relink<'_> {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
                             self.shift_cell_changes(&mut cell.props);
+                            remap_cell_picture(&mut cell.props, self.media);
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
