@@ -223,7 +223,7 @@ give 79.2 and 73.8 pt. The reporter's file measures x = 63.9 pt (page margin plu
 `legacy_table_outdent_ignores_the_first_cells_own_margin` and
 `legacy_table_outdent_depends_on_an_explicit_indent` and
 `legacy_table_outdent_stays_for_a_table_with_a_style`. Older files often leave `w:tblInd` to the
-default table style: a table that names no style takes the indent from there, as in Word's PDFs of
+default table style: a table that names no style, or one the file lacks, takes the indent from there, as in Word's PDFs of
 files whose Normal Table sets 0 (`legacy_table_without_a_style_takes_the_default_styles_indent`). A
 table that names a style and has no indent of its own still moves out whatever the style sets, and
 a Normal Table that sets no indent, which Word counts as 0, still counts as none.
