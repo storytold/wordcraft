@@ -3566,3 +3566,304 @@ fn coreprop_timestamp_alternate_content_respects_direct_child_scope() {
     assert!(!rep_nested_mc.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_nested_mc:?}");
     assert_abstain_note("nested MC empty created", &rep_nested_mc, "docProps/core.xml", "dcterms:created", "appears inside mc:AlternateContent");
 }
+
+fn coreprop_encode_variants(xml: &str, bom_count: usize) -> [(&'static str, Vec<u8>); 3] {
+    let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+    let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+    [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+}
+
+fn coreprop_validate_raw_core(raw_core: Vec<u8>) -> Report {
+    let mut d = Doc::minimal();
+    d.add_with_override("docProps/core.xml", CT_CORE_PROPS, raw_core);
+    let root_rels = rels_xml(&format!(
+        concat!(
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+        ),
+        REL_CORE_PROPS = REL_CORE_PROPS,
+    ));
+    d.set("_rels/.rels", root_rels);
+    validate(&d)
+}
+
+fn coreprop_bare_body(modified: &str) -> String {
+    format!(
+        concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{modified}</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        ),
+        modified = modified
+    )
+}
+
+#[test]
+fn coreprop_xml_model_pi_agrees_across_bom_multiplicity_and_budget_boundary() {
+    // xml-model PI (direct, LF, CRLF; single and double quotes) must not be mistaken for an XML
+    // declaration in BOM-less UTF-8; all 9 encoding x BOM variants agree on both refused and clean values.
+    let pi_single = "<?xml-model href='a.rng' encoding='windows-1252'?>";
+    let pi_double = r#"<?xml-model href="a.rng" encoding="windows-1252"?>"#;
+    for (label, prefix, modified, expect_verdict) in [
+        ("LF single-quote PI refused", format!("\n{pi_single}"), "garbage", Verdict::Fail),
+        ("LF single-quote PI clean", format!("\n{pi_single}"), "2026-12-02T15:04:05Z", Verdict::Pass),
+        ("CRLF single-quote PI refused", format!("\r\n{pi_single}"), "garbage", Verdict::Fail),
+        ("LF double-quote PI refused", format!("\n{pi_double}"), "garbage", Verdict::Fail),
+        ("CRLF double-quote PI refused", format!("\r\n{pi_double}"), "garbage", Verdict::Fail),
+        ("CRLF double-quote PI clean", format!("\r\n{pi_double}"), "2026-12-02T15:04:05Z", Verdict::Pass),
+        ("direct single-quote PI refused", pi_single.to_string(), "garbage", Verdict::Fail),
+        ("direct double-quote PI refused", pi_double.to_string(), "garbage", Verdict::Fail),
+    ] {
+        let xml = format!("{prefix}{}", coreprop_bare_body(modified));
+        let plain = coreprop_validate_raw_core(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, expect_verdict, "{label} plain: {plain:?}");
+        assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_verdict == Verdict::Fail, "{label} plain: {plain:?}");
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(&xml, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+
+    // 2. Reviewer's exact namespace-budget boundary is tested separately below.
+}
+
+#[test]
+fn coreprop_xml_model_pi_budget_boundary_agrees_across_bom_multiplicity() {
+    // Reviewer's exact namespace-budget boundary with CRLF, double-quoted xml-model PI, bare
+    // DOCTYPE, and 33 attributes bound to a 752-byte URI plus xsi:type (counted length 1,554 bytes ->
+    // 24,864 budget vs 24,857 work; +1 URI byte -> 24,880 budget vs 24,890 work).
+    let boundary_pi_xml = |uri_len: usize| {
+        let uri_tail = "a".repeat(uri_len - "urn:".len());
+        let attrs = r#"<p x:a=""/>"#.repeat(33);
+        let pad = " ".repeat(60);
+        format!(
+            concat!(
+                "\r\n",
+                r#"<?xml-model href="a.rng" encoding="windows-1252"?>"#,
+                "<!DOCTYPE cp:coreProperties>",
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:x="urn:{uri_tail}" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                "{attrs}{pad}",
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            uri_tail = uri_tail,
+            attrs = attrs,
+            pad = pad,
+        )
+    };
+    let within_budget = boundary_pi_xml(752);
+    let over_budget = boundary_pi_xml(753);
+    assert_eq!(within_budget.len(), 1_554);
+    assert_eq!(over_budget.len(), 1_555);
+    for (label, xml, expect_verdict, expect_checked, expect_ns_note) in [
+        ("PI budget boundary within (752B URI, 24857/24864)", &within_budget, Verdict::Fail, true, false),
+        ("PI budget boundary exhausted (753B URI, 24890/24880)", &over_budget, Verdict::Incomplete, false, true),
+    ] {
+        // Check 1-BOM UTF-8 first as well as plain (0-BOM UTF-8) and all 9 variants.
+        let bom1 = coreprop_validate_raw_core(coreprop_encode_variants(xml, 1)[0].1.clone());
+        assert_eq!(bom1.verdict, expect_verdict, "{label} bom1: {bom1:?}");
+        assert_eq!(bom1.checks_run.contains(&"COREPROP-TIMESTAMP"), expect_checked, "{label} bom1: {bom1:?}");
+        assert!(has(&bom1, "XML-DOCTYPE"), "{label} bom1 should keep DOCTYPE finding: {bom1:?}");
+        assert_eq!(bom1.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_checked, "{label} bom1: {bom1:?}");
+        assert_eq!(
+            bom1.coverage_notes.iter().any(|n| n.contains("exceeded the XML namespace budget")),
+            expect_ns_note,
+            "{label} bom1 notes: {:?}",
+            bom1.coverage_notes
+        );
+
+        let plain = coreprop_validate_raw_core(xml.as_bytes().to_vec());
+        assert_reports_grade_identically(&format!("{label} (utf8, bom=0 vs bom=1)"), &plain, &bom1);
+        assert_eq!(plain.checks_run, bom1.checks_run, "{label} plain checks_run mismatch");
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(xml, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_rels_xml_model_pi_before_entity_doctype_preserves_selection() {
+    let make_rels_report = |raw_rels: Vec<u8>, modified: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified(modified));
+        d.set("_rels/.rels", raw_rels);
+        validate(&d)
+    };
+    let pi_single = "<?xml-model href='a.rng' encoding='windows-1252'?>";
+    let pi_double = r#"<?xml-model href="a.rng" encoding="windows-1252"?>"#;
+    let core_rel = format!(r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#);
+    for (label, pi_prefix, modified, expect_ts_finding) in [
+        ("rels LF single-quote PI refused core", format!("\n{pi_single}"), "garbage", true),
+        ("rels CRLF double-quote PI refused core", format!("\r\n{pi_double}"), "garbage", true),
+        ("rels direct single-quote PI clean core", pi_single.to_string(), "2026-12-02T15:04:05Z", false),
+    ] {
+        let rels = format!(
+            concat!(
+                r#"{pi_prefix}<!DOCTYPE Relationships [<!ENTITY core '{core_rel}'>]>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"&core;</Relationships>"#,
+            ),
+            pi_prefix = pi_prefix,
+            core_rel = core_rel,
+        );
+        let plain = make_rels_report(rels.as_bytes().to_vec(), modified);
+        assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_ts_finding, "{label} plain: {plain:?}");
+        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(&rels, bom_count) {
+                let rep = make_rels_report(bytes, modified);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_declaration_scan_bound_agrees_across_bom_multiplicity() {
+    // 1M-space real XML declaration exceeds DECLARATION_SCAN_BOUND consistently across all 9 variants,
+    // while a declaration terminating at the exact 1 MiB bound still decodes and walks across all 9.
+    let over_bound_decl = format!("<?xml version='1.0' {}?>{}", " ".repeat(1 << 20), coreprop_bare_body("garbage"));
+    let plain_over = coreprop_validate_raw_core(over_bound_decl.as_bytes().to_vec());
+    assert_eq!(plain_over.verdict, Verdict::Incomplete, "1M-space decl plain: {plain_over:?}");
+    assert!(plain_over.findings.is_empty(), "1M-space decl plain findings: {:?}", plain_over.findings);
+    assert!(!plain_over.checks_run.contains(&"COREPROP-TIMESTAMP"), "1M-space decl plain: {plain_over:?}");
+    assert!(
+        plain_over.coverage_notes.iter().any(|n| n.contains("docProps/core.xml") && n.contains("scan bound")),
+        "1M-space decl plain notes: {:?}",
+        plain_over.coverage_notes
+    );
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(&over_bound_decl, bom_count) {
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("1M-space decl ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &plain_over);
+            assert_eq!(rep.checks_run, plain_over.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+
+    // Exact bound control: 20 ("<?xml version='1.0' ") + 1,048,554 spaces + 2 ("?>") == 1,048,576 bytes.
+    let exact_bound_decl = format!("<?xml version='1.0' {}?>{}", " ".repeat((1 << 20) - 22), coreprop_bare_body("garbage"));
+    let plain_exact = coreprop_validate_raw_core(exact_bound_decl.as_bytes().to_vec());
+    assert_eq!(plain_exact.verdict, Verdict::Fail, "exact-bound decl plain: {plain_exact:?}");
+    assert!(plain_exact.checks_run.contains(&"COREPROP-TIMESTAMP"), "exact-bound decl plain: {plain_exact:?}");
+    assert!(has(&plain_exact, "COREPROP-TIMESTAMP"), "exact-bound decl plain: {plain_exact:?}");
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(&exact_bound_decl, bom_count) {
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("exact-bound decl ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &plain_exact);
+            assert_eq!(rep.checks_run, plain_exact.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+
+    // Three BOMs leave a 3rd U+FEFF before `<?xml`, so all three encodings report XML-MALFORMED identically.
+    let bom3 = coreprop_encode_variants(&over_bound_decl, 3);
+    let first_bom3 = coreprop_validate_raw_core(bom3[0].1.clone());
+    assert!(has(&first_bom3, "XML-MALFORMED"), "1M-space decl bom=3: {first_bom3:?}");
+    assert!(!first_bom3.checks_run.contains(&"COREPROP-TIMESTAMP"), "1M-space decl bom=3: {first_bom3:?}");
+    for (enc, bytes) in bom3.into_iter().skip(1) {
+        let rep = coreprop_validate_raw_core(bytes);
+        let tag = format!("1M-space decl ({enc}, bom=3)");
+        assert_reports_grade_identically(&tag, &rep, &first_bom3);
+        assert_eq!(rep.checks_run, first_bom3.checks_run, "{tag} checks_run mismatch");
+    }
+}
+
+#[test]
+fn coreprop_comment_with_xml_decl_lookalike_agrees_across_bom_multiplicity() {
+    // Long comment containing `<?xml` (over 1 MiB) and comment containing an unsupported-encoding
+    // declaration lookalike never trigger declaration recognition or the declaration scan bound.
+    let long_comment_xml = format!("<!-- <?xml {} -->{}", " ".repeat(1 << 20), coreprop_bare_body("garbage"));
+    let comment_enc_xml = format!(r#"<!-- <?xml version="1.0" encoding="windows-1252"?> -->{}"#, coreprop_bare_body("garbage"));
+    for (label, xml) in [("long comment with <?xml", &long_comment_xml), ("comment with encoding decl", &comment_enc_xml)] {
+        let plain = coreprop_validate_raw_core(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, Verdict::Fail, "{label} plain: {plain:?}");
+        assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert!(has(&plain, "COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(xml, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_real_xml_decl_encoding_agrees_across_bom_multiplicity() {
+    // Real unsupported-encoding XML declaration at start skips decoding identically across all 9 variants.
+    let real_unsupported = format!(r#"<?xml version="1.0" encoding="windows-1252"?>{}"#, coreprop_bare_body("garbage"));
+    let plain_unsupported = coreprop_validate_raw_core(real_unsupported.as_bytes().to_vec());
+    assert_eq!(plain_unsupported.verdict, Verdict::Incomplete, "real unsupported plain: {plain_unsupported:?}");
+    assert!(plain_unsupported.findings.is_empty(), "real unsupported plain: {plain_unsupported:?}");
+    assert!(!plain_unsupported.checks_run.contains(&"COREPROP-TIMESTAMP"), "real unsupported plain: {plain_unsupported:?}");
+    assert!(
+        plain_unsupported.coverage_notes.iter().any(|n| n.contains("docProps/core.xml") && n.contains("windows-1252")),
+        "real unsupported plain notes: {:?}",
+        plain_unsupported.coverage_notes
+    );
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(&real_unsupported, bom_count) {
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("real unsupported decl ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &plain_unsupported);
+            assert_eq!(rep.checks_run, plain_unsupported.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+
+    // Leading whitespace before an XML declaration with unsupported encoding is misplaced markup
+    // (not a declaration at start), producing XML-MALFORMED identically across all 9 variants.
+    let misplaced_unsupported = format!("\n{real_unsupported}");
+    let plain_misplaced = coreprop_validate_raw_core(misplaced_unsupported.as_bytes().to_vec());
+    assert_eq!(plain_misplaced.verdict, Verdict::Fail, "misplaced unsupported decl plain: {plain_misplaced:?}");
+    assert!(has(&plain_misplaced, "XML-MALFORMED"), "misplaced unsupported decl plain: {plain_misplaced:?}");
+    assert!(!plain_misplaced.checks_run.contains(&"COREPROP-TIMESTAMP"), "misplaced unsupported decl plain: {plain_misplaced:?}");
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(&misplaced_unsupported, bom_count) {
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("misplaced unsupported decl ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &plain_misplaced);
+            assert_eq!(rep.checks_run, plain_misplaced.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+
+    // Supported declaration (`encoding="UTF-16"`) also agrees across all 9 encoding x BOM variants.
+    let utf16_decl = format!(r#"<?xml version="1.0" encoding="UTF-16"?>{}"#, coreprop_bare_body("garbage"));
+    let plain_utf16_decl = coreprop_validate_raw_core(utf16_decl.as_bytes().to_vec());
+    assert_eq!(plain_utf16_decl.verdict, Verdict::Fail, "utf16-decl plain: {plain_utf16_decl:?}");
+    assert!(has(&plain_utf16_decl, "COREPROP-TIMESTAMP"), "utf16-decl plain: {plain_utf16_decl:?}");
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(&utf16_decl, bom_count) {
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("utf16-decl ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &plain_utf16_decl);
+            assert_eq!(rep.checks_run, plain_utf16_decl.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+}

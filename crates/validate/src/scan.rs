@@ -937,12 +937,41 @@ pub(crate) enum DecodeError {
     IncompleteDeclaration,
 }
 
+/// The wire encoding determined from a BOM or BOM-less UTF-16 signature, before consulting the
+/// XML declaration.
+#[derive(Clone, Copy)]
+enum WireEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl WireEncoding {
+    fn into_encoding(self) -> Encoding {
+        match self {
+            WireEncoding::Utf8 => Encoding::Utf8,
+            WireEncoding::Utf16Le => Encoding::Utf16Le,
+            WireEncoding::Utf16Be => Encoding::Utf16Be,
+        }
+    }
+}
+
 /// The encoding a part declares (or its shape when it has no declaration).
 enum Encoding {
     Utf8,
     Utf16Le,
     Utf16Be,
     Other(String),
+}
+
+/// Strip at most one residual BOM of `wire` after the initial BOM strip, matching the single
+/// leading U+FEFF that `quick_xml::Reader` and [`reader_counted_str`] discount.
+fn strip_residual_bom(wire: WireEncoding, rest: &[u8]) -> &[u8] {
+    match wire {
+        WireEncoding::Utf8 => rest.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(rest),
+        WireEncoding::Utf16Le => rest.strip_prefix(&[0xFF, 0xFE]).unwrap_or(rest),
+        WireEncoding::Utf16Be => rest.strip_prefix(&[0xFE, 0xFF]).unwrap_or(rest),
+    }
 }
 
 /// Decode a part to text once, strictly: honour a byte-order mark, then the XML declaration
@@ -961,41 +990,40 @@ pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
 }
 
 fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
-    let (encoding, rest) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        (Encoding::Utf8, rest)
+    let (wire, rest) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        (WireEncoding::Utf8, rest)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        (Encoding::Utf16Le, rest)
+        (WireEncoding::Utf16Le, rest)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        (Encoding::Utf16Be, rest)
-    } else if let Some(enc) = bomless_utf16_encoding(bytes) {
-        (enc, bytes)
+        (WireEncoding::Utf16Be, rest)
+    } else if let Some(wire) = bomless_utf16_encoding(bytes) {
+        (wire, bytes)
     } else {
-        match declared_encoding(bytes) {
-            Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
-            Declared::None => (Encoding::Utf8, bytes),
-            Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
-                "utf-8" | "utf8" => (Encoding::Utf8, bytes),
-                "utf-16le" => (Encoding::Utf16Le, bytes),
-                "utf-16be" => (Encoding::Utf16Be, bytes),
-                "utf-16" => (Encoding::Utf16Be, bytes),
-                other => (Encoding::Other(other.to_string()), bytes),
-            },
-        }
+        (WireEncoding::Utf8, bytes)
+    };
+    let counted = strip_residual_bom(wire, rest);
+    let encoding = match declared_encoding(wire, counted) {
+        Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
+        Declared::None => wire.into_encoding(),
+        Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
+            "utf-8" | "utf8" | "utf-16le" | "utf-16be" | "utf-16" => wire.into_encoding(),
+            other => Encoding::Other(other.to_string()),
+        },
     };
     Ok((encoding, rest))
 }
 
 /// Detect BOM-less UTF-16BE or UTF-16LE when the byte stream begins with zero or more XML 1.0
 /// whitespace code units (` `, `\t`, `\r`, `\n`) followed by `<`.
-fn bomless_utf16_encoding(bytes: &[u8]) -> Option<Encoding> {
+fn bomless_utf16_encoding(bytes: &[u8]) -> Option<WireEncoding> {
     let is_xml_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
     let (units, _) = bytes.as_chunks::<2>();
     match bytes {
         [0x00, _, ..] => {
-            units.iter().find(|&&[hi, lo]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [0x00, b'<']).then_some(Encoding::Utf16Be)
+            units.iter().find(|&&[hi, lo]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [0x00, b'<']).then_some(WireEncoding::Utf16Be)
         }
         [_, 0x00, ..] => {
-            units.iter().find(|&&[lo, hi]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [b'<', 0x00]).then_some(Encoding::Utf16Le)
+            units.iter().find(|&&[lo, hi]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [b'<', 0x00]).then_some(WireEncoding::Utf16Le)
         }
         _ => None,
     }
@@ -1248,11 +1276,75 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// The `encoding` pseudo-attribute of an XML declaration, if the bytes begin with one. The header
-/// is ASCII in every encoding we accept, so a lossy read of the declaration slice is safe for
-/// detection. The declaration is scanned in full within [`DECLARATION_SCAN_BOUND`], not just its
-/// first 512 bytes (H6).
-fn declared_encoding(bytes: &[u8]) -> Declared {
+fn decode_u16(unit: [u8; 2], little_endian: bool) -> u16 {
+    if little_endian { u16::from_le_bytes(unit) } else { u16::from_be_bytes(unit) }
+}
+
+/// Parse the `encoding` pseudo-attribute from the body of an XML declaration (between `<?xml` and
+/// `?>`), requiring XML 1.0 whitespace before each pseudo-attribute name so neither lookalike
+/// attribute names nor quoted values match.
+fn extract_declared_encoding<I: Iterator<Item = char>>(chars: I) -> Declared {
+    let mut chars = chars.peekable();
+    loop {
+        let mut saw_ws = false;
+        while chars.next_if(|&c| xml_space(c)).is_some() {
+            saw_ws = true;
+        }
+        if chars.peek().is_none() || !saw_ws {
+            return Declared::None;
+        }
+        const TARGET: &[u8] = b"encoding";
+        let mut is_encoding = true;
+        let mut name_len = 0usize;
+        while let Some(&c) = chars.peek() {
+            if xml_space(c) || c == '=' {
+                break;
+            }
+            if c == '"' || c == '\'' {
+                return Declared::None;
+            }
+            if TARGET.get(name_len).copied().map(char::from) != Some(c) {
+                is_encoding = false;
+            }
+            name_len += 1;
+            chars.next();
+        }
+        is_encoding &= name_len == TARGET.len();
+        if name_len == 0 {
+            return Declared::None;
+        }
+        while chars.next_if(|&c| xml_space(c)).is_some() {}
+        if chars.next() != Some('=') {
+            return Declared::None;
+        }
+        while chars.next_if(|&c| xml_space(c)).is_some() {}
+        let Some(quote @ ('"' | '\'')) = chars.next() else {
+            return Declared::None;
+        };
+        let mut value = String::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == quote {
+                closed = true;
+                break;
+            }
+            if is_encoding {
+                value.push(c);
+            }
+        }
+        if !closed {
+            return Declared::None;
+        }
+        if is_encoding {
+            return Declared::Encoding(value);
+        }
+    }
+}
+
+/// The `encoding` pseudo-attribute of an XML declaration, if `bytes` (already post-BOM-accounting)
+/// begins at byte 0 with exact `<?xml` followed by XML 1.0 whitespace. The declaration is scanned
+/// in full within [`DECLARATION_SCAN_BOUND`] counted UTF-8 bytes, not just its first 512 bytes (H6).
+fn declared_encoding(wire: WireEncoding, bytes: &[u8]) -> Declared {
     observation_contract! {
         rules: "-";
         collections: "field.bytes*1";
@@ -1262,30 +1354,57 @@ fn declared_encoding(bytes: &[u8]) -> Declared {
         package_loss: "independent";
     }
 
-    let scan = &bytes[..bytes.len().min(DECLARATION_SCAN_BOUND)];
-    let Some(end) = find_bytes(scan, b"?>") else {
-        // No closing marker within the bound. If the input extends past the bound and looks like it
-        // began a declaration, it is unterminated: do not fall back to guessing UTF-8.
-        if bytes.len() > DECLARATION_SCAN_BOUND && find_bytes(scan, b"<?xml").is_some() {
-            return Declared::Unterminated;
+    match wire {
+        WireEncoding::Utf8 => {
+            if !matches!(bytes.strip_prefix(b"<?xml"), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                return Declared::None;
+            }
+            let scan = &bytes[..bytes.len().min(DECLARATION_SCAN_BOUND)];
+            let Some(end) = find_bytes(&scan[5..], b"?>") else {
+                return if bytes.len() > DECLARATION_SCAN_BOUND { Declared::Unterminated } else { Declared::None };
+            };
+            let body = String::from_utf8_lossy(&scan[5..5 + end]);
+            extract_declared_encoding(body.chars())
         }
-        return Declared::None;
-    };
-    let decl = String::from_utf8_lossy(&scan[..end]);
-    if !decl.trim_start().starts_with("<?xml") {
-        return Declared::None;
+        WireEncoding::Utf16Le | WireEncoding::Utf16Be => {
+            let little_endian = matches!(wire, WireEncoding::Utf16Le);
+            let (units, _) = bytes.as_chunks::<2>();
+            let starts_decl = units.len() >= 6
+                && b"<?xml".iter().enumerate().all(|(i, &b)| decode_u16(units[i], little_endian) == u16::from(b))
+                && matches!(decode_u16(units[5], little_endian), 0x20 | 0x09 | 0x0D | 0x0A);
+            if !starts_decl {
+                return Declared::None;
+            }
+            let mut utf8_len = 5usize;
+            let mut unit_idx = 5usize;
+            let mut prev_q = false;
+            let mut body_end = None;
+            let mut exceeded_bound = false;
+            for decoded in char::decode_utf16(units[5..].iter().map(|&u| decode_u16(u, little_endian))) {
+                let (ch, u8_len, u16_len) = match decoded {
+                    Ok(c) => (c, c.len_utf8(), c.len_utf16()),
+                    Err(_) => ('\u{FFFD}', '\u{FFFD}'.len_utf8(), 1),
+                };
+                if utf8_len + u8_len > DECLARATION_SCAN_BOUND {
+                    exceeded_bound = true;
+                    break;
+                }
+                utf8_len += u8_len;
+                if prev_q && ch == '>' {
+                    body_end = Some(unit_idx - 1);
+                    break;
+                }
+                prev_q = ch == '?';
+                unit_idx += u16_len;
+            }
+            let Some(end) = body_end else {
+                return if exceeded_bound { Declared::Unterminated } else { Declared::None };
+            };
+            extract_declared_encoding(
+                char::decode_utf16(units[5..end].iter().map(|&u| decode_u16(u, little_endian))).map(|r| r.unwrap_or('\u{FFFD}')),
+            )
+        }
     }
-    let Some(idx) = decl.find("encoding") else { return Declared::None };
-    let after = decl[idx + "encoding".len()..].trim_start();
-    let Some(after) = after.strip_prefix('=') else { return Declared::None };
-    let after = after.trim_start();
-    let Some(quote) = after.chars().next() else { return Declared::None };
-    if quote != '"' && quote != '\'' {
-        return Declared::None;
-    }
-    let rest = &after[quote.len_utf8()..];
-    let Some(end) = rest.find(quote) else { return Declared::None };
-    Declared::Encoding(rest[..end].to_string())
 }
 
 /// Decode strict UTF-16 (little-endian or big-endian) into a String, rejecting truncated units or unpaired surrogates.
@@ -7610,6 +7729,85 @@ mod tests {
         assert_eq!(decode_strict(&[0x00, b'\n']), Ok("\0\n".to_string()));
         assert_eq!(decode_strict(&[b'\n', 0x00]), Ok("\n\0".to_string()));
         assert_eq!(decode_strict(b""), Ok(String::new()));
+    }
+
+    #[test]
+    fn decode_strict_anchors_xml_declaration_and_scan_bound_across_bom_multiplicity() {
+        let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+
+        // Processing instructions, leading whitespace, comments, non-XML whitespace after `<?xml`,
+        // and non-`encoding` pseudo-attributes are never mistaken for an unsupported encoding decl.
+        let decodable_shapes = [
+            "<?xml-model href='a.rng' encoding='windows-1252'?><r/>".to_string(),
+            "\n<?xml-model href='a.rng' encoding='windows-1252'?><r/>".to_string(),
+            "\r\n<?xml-model href=\"a.rng\" encoding=\"windows-1252\"?><r/>".to_string(),
+            "\n<?xml version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
+            "<?xml\u{000C}version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
+            "<?xml\u{00A0}version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
+            "<?xml version=\"1.0\" myencoding=\"windows-1252\"?><r/>".to_string(),
+            "<?xml version=\"encoding='windows-1252'\"?><r/>".to_string(),
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><r/>".to_string(),
+            format!("<!-- <?xml {} --><r/>", " ".repeat(DECLARATION_SCAN_BOUND)),
+            format!("<?xml-model {}?><r/>", " ".repeat(DECLARATION_SCAN_BOUND)),
+        ];
+        for xml in &decodable_shapes {
+            for bom_count in 0..=2 {
+                let expected = if bom_count == 2 { format!("\u{feff}{xml}") } else { xml.clone() };
+                for (enc, bytes) in encode_variants(xml, bom_count) {
+                    assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "decodable ({enc}, bom={bom_count}) len={}", xml.len());
+                }
+            }
+        }
+
+        // Real unsupported encoding declaration at start rejects identically across all 9 variants,
+        // while 3 BOMs place a U+FEFF before `<?xml` so all 3 encodings decode instead.
+        let unsupported = r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#;
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(unsupported, bom_count) {
+                assert_eq!(decode_strict(&bytes), Err(DecodeError::Unsupported("windows-1252".to_string())), "unsupported ({enc}, bom={bom_count})");
+            }
+        }
+        for (enc, bytes) in encode_variants(unsupported, 3) {
+            assert_eq!(decode_strict(&bytes), Ok(format!("\u{feff}\u{feff}{unsupported}")), "unsupported bom=3 ({enc})");
+        }
+
+        // DECLARATION_SCAN_BOUND applies identically in counted UTF-8 bytes across ASCII, 3-byte
+        // BMP (`\u{20AC}`), and 4-byte surrogate-pair (`\u{1F600}`) characters at 0/1/2 BOMs.
+        let bound_pairs = [
+            (
+                "ascii exact/over",
+                format!("<?xml version='1.0' {}?><r/>", " ".repeat(DECLARATION_SCAN_BOUND - 22)),
+                format!("<?xml version='1.0' {}?><r/>", " ".repeat(DECLARATION_SCAN_BOUND - 21)),
+            ),
+            (
+                "3-byte BMP exact/over",
+                format!("<?xml version='1.0' {}?><r/>", "\u{20AC}".repeat((DECLARATION_SCAN_BOUND - 22) / 3)),
+                format!("<?xml version='1.0' {} ?><r/>", "\u{20AC}".repeat((DECLARATION_SCAN_BOUND - 22) / 3)),
+            ),
+            (
+                "4-byte surrogate-pair exact/over",
+                format!("<?xml version='1.0' {}  ?><r/>", "\u{1F600}".repeat((DECLARATION_SCAN_BOUND - 24) / 4)),
+                format!("<?xml version='1.0' {}   ?><r/>", "\u{1F600}".repeat((DECLARATION_SCAN_BOUND - 24) / 4)),
+            ),
+        ];
+        for (label, exact, over) in &bound_pairs {
+            assert_eq!(exact.len() - "<r/>".len(), DECLARATION_SCAN_BOUND, "{label} exact length");
+            assert_eq!(over.len() - "<r/>".len(), DECLARATION_SCAN_BOUND + 1, "{label} over length");
+            for bom_count in 0..=2 {
+                let expected = if bom_count == 2 { format!("\u{feff}{exact}") } else { exact.clone() };
+                for (enc, bytes) in encode_variants(exact, bom_count) {
+                    assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "{label} exact ({enc}, bom={bom_count})");
+                }
+                for (enc, bytes) in encode_variants(over, bom_count) {
+                    assert_eq!(decode_strict(&bytes), Err(DecodeError::IncompleteDeclaration), "{label} over ({enc}, bom={bom_count})");
+                }
+            }
+        }
     }
 
     #[test]
