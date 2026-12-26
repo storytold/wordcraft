@@ -410,7 +410,8 @@ fn word_spans(pl: &ParaLayout, line: &crate::para::Line, (k0, k1): (usize, usize
         if c.kind == ClKind::Marker {
             continue;
         }
-        if c.kind != ClKind::Text {
+        // An inline picture is part of a word (Word underlines it under Words underline, too).
+        if c.kind != ClKind::Text && !(matches!(c.kind, ClKind::Object(_)) && c.adv > 0.0) {
             apart = true;
             continue;
         }

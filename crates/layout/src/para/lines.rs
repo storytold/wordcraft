@@ -613,6 +613,9 @@ impl<'e> Breaker<'e> {
             // A text box (or a shape with text in it) is no picture: Word keeps the font's
             // descent below a line of them, alone or beside pictures (#2454).
             let holds_text = object.is_some_and(|o| pl.text_objects.contains(&o));
+            // So it does below an underlined picture, whose underline is drawn there (Word, 40 pt
+            // pictures alone on their lines: 3.3 pt more with Tahoma 16 pt, 5.1 pt with Arial 24 pt).
+            let holds_text = holds_text || (object.is_some() && st.rc.underline != wordcraft_doc::props::Underline::None);
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
             let (a, d, single_h) = if check_box {
