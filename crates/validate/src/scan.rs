@@ -6890,7 +6890,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         at_start: true,
         doctype_seen: false,
         doctype_unevaluated: false,
-        namespace_work: text.len().saturating_mul(16),
+        namespace_work: counted.len().saturating_mul(16),
         ns_budget_exhausted: false,
     };
 

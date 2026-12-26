@@ -2946,6 +2946,92 @@ fn coreprop_double_bom_with_doctype_matches_plain_and_single_bom() {
 }
 
 #[test]
+fn coreprop_bom_multiplicity_matches_namespace_budget_boundary() {
+    let make_report = |raw_core: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, raw_core);
+        let root_rels = rels_xml(&format!(
+            concat!(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            ),
+            REL_CORE_PROPS = REL_CORE_PROPS,
+        ));
+        d.set("_rels/.rels", root_rels);
+        validate(&d)
+    };
+    let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+        let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+        let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+    };
+    let boundary_xml = |with_doctype: bool, a_count: usize, value: &str| {
+        let doctype = if with_doctype { "<!DOCTYPE cp:coreProperties>" } else { "" };
+        let uri_tail = "a".repeat(a_count);
+        let padding = r#"<p x:a=""/>"#.repeat(40);
+        format!(
+            concat!(
+                "{doctype}",
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:x="urn:{uri_tail}" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                "{padding}",
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{value}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            doctype = doctype,
+            uri_tail = uri_tail,
+            padding = padding,
+            value = value,
+        )
+    };
+
+    // Counterexamples right at the namespace_work boundary (plus just-within-budget controls):
+    // 0, 1, and 2 leading BOMs must agree identically across UTF-8, UTF-16LE, and UTF-16BE.
+    let pass_exhausted = boundary_xml(true, 515, "2026-12-02T15:04:05Z");
+    let fail_exhausted = boundary_xml(true, 506, "garbage");
+    let pass_within = boundary_xml(true, 514, "2026-12-02T15:04:05Z");
+    let fail_within = boundary_xml(true, 505, "garbage");
+    let no_doctype_exhausted = boundary_xml(false, 496, "2026-12-02T15:04:05Z");
+
+    for (label, xml, expect_verdict, expect_checked, expect_ns_note) in [
+        ("boundary Pass-vs-Incomplete (515a)", &pass_exhausted, Verdict::Incomplete, false, true),
+        ("boundary Incomplete-vs-Fail (506a)", &fail_exhausted, Verdict::Incomplete, false, true),
+        ("just within budget Pass (514a)", &pass_within, Verdict::Pass, true, false),
+        ("just within budget Fail (505a)", &fail_within, Verdict::Fail, true, false),
+        ("no-DOCTYPE boundary (496a)", &no_doctype_exhausted, Verdict::Incomplete, false, true),
+    ] {
+        let plain = make_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), expect_checked, "{label} plain: {plain:?}");
+        assert_eq!(
+            plain.coverage_notes.iter().any(|n| n.contains("exceeded the XML namespace budget")),
+            expect_ns_note,
+            "{label} plain notes: {:?}",
+            plain.coverage_notes
+        );
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(xml, bom_count) {
+                let rep = make_report(bytes);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+
+    // Three leading BOMs remain non-whitespace prolog text (XML-MALFORMED, check withheld) in all three encodings.
+    for (enc, bytes) in encode_variants(&pass_exhausted, 3) {
+        let rep = make_report(bytes);
+        assert!(has(&rep, "XML-MALFORMED"), "bom=3 ({enc}) should be XML-MALFORMED: {rep:?}");
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "bom=3 ({enc}): {rep:?}");
+    }
+}
+
+#[test]
 fn coreprop_timestamp_unprobed_values_emit_bounded_coverage_note() {
     let unprobed_created = r#"<dcterms:created xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:created>"#;
     let unprobed_modified = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:modified>"#;
