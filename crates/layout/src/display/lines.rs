@@ -344,11 +344,8 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 }
             }
             if struck {
-                let (down, width) = if double {
-                    (st.size * -0.28, (st.size / 18.0).max(0.5))
-                } else {
-                    ruled(&st.requested_face, st.size, st.requested_face.strikeout)
-                };
+                let own = st.requested_face.strikeout.filter(|_| !double);
+                let (down, width) = own.map_or((st.size * -0.28, (st.size / 18.0).max(0.5)), |own| ruled(&st.requested_face, st.size, own));
                 let sy = base - st.shift + down;
                 let stroke = if double { Stroke::Double } else { Stroke::Solid };
                 out.push(Draw::Line { x0, y0: sy, x1, y1: sy, width, color, stroke, alpha, text_bg });
@@ -374,9 +371,9 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 /// its strikethrough is close: Caladea's is a third of a point from Cambria's in Word at 11 pt.
 fn underline_place(face: &FontFace, font: &str, size: f32, underline: Underline) -> (f32, f32) {
     let thick = (size / 18.0).max(0.5);
-    match underline {
-        Underline::Single | Underline::Words if face.named(font) => ruled(face, size, face.underline),
-        Underline::Thick => (size * 0.12, thick * 2.0),
+    match (underline, face.underline) {
+        (Underline::Single | Underline::Words, Some(own)) if face.named(font) => ruled(face, size, own),
+        (Underline::Thick, _) => (size * 0.12, thick * 2.0),
         _ => (size * 0.12, thick),
     }
 }
