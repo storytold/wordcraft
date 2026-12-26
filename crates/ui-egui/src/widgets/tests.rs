@@ -419,6 +419,68 @@ fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
     assert!(h.query_by_label("All Fonts").is_none(), "dropdown closes on arrow click toggle");
 }
 
+#[test]
+fn a_family_row_preserves_the_selections_emphasis() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
+    app.ui.language = "en".into();
+    app.ui.mini_toolbar = false;
+    app.font_catalog = Some(fixed_catalog());
+    app.run("select.text", json!({"text": "Sample"})).unwrap();
+    app.run("format.bold", json!({"value": true})).unwrap();
+    app.run("format.italic", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Fonts").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TreeItem, "Inter").click();
+    h.run_steps(4);
+    let state = h.state_mut().run("format.state", json!({})).unwrap();
+    assert_eq!(state["font"], "Inter");
+    assert_eq!(state["bold"], true);
+    assert_eq!(state["italic"], true);
+}
+
+/// #10513: Inter Regular, Bold and Italic share a family name. Picking a row must set the
+/// face on the selection, including when the preceding row used the same family.
+#[test]
+fn grouped_font_rows_apply_the_face_in_one_undo_step() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample text")), Services::default());
+    app.ui.language = "en".into();
+    app.ui.mini_toolbar = false;
+    app.font_catalog = Some(fixed_catalog());
+    app.run("select.text", json!({"text": "Sample"})).unwrap();
+    app.run("format.font", json!({"name": "Inter"})).unwrap();
+    app.run("format.underline", json!({"value": true})).unwrap();
+    assert_eq!(app.run("format.state", json!({})).unwrap()["underline"], true, "the selection starts underlined");
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(4);
+    for (style, bold, italic) in [("Bold", true, false), ("Italic", false, true), ("Regular", false, false)] {
+        let before = h.state().session.undo_depth();
+        let selection = h.state().session.sel.clone();
+        assert_eq!(h.state_mut().run("format.state", json!({})).unwrap()["underline"], true, "underline before {style}");
+        // Alt+Down can move the page caret. Use the ribbon arrow to keep this a
+        // selection test, including when the same family is already in the box.
+        h.get_by_role_and_label(Role::Button, "Fonts").click();
+        h.run_steps(3);
+        if let Some(expand) = h.query_by_label("Expand Inter") {
+            expand.click();
+            h.run_steps(3);
+        }
+        h.get_by_role_and_label(Role::TreeItem, style).click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.sel, selection, "{style} keeps the selection");
+        let state = h.state_mut().run("format.state", json!({})).unwrap();
+        assert_eq!(state["font"], "Inter");
+        assert_eq!(state["bold"], bold, "{style}");
+        assert_eq!(state["italic"], italic, "{style}");
+        assert_eq!(state["underline"], true, "the face pick keeps the underline");
+        assert_eq!(h.state().session.undo_depth(), before + 1, "{style} is one edit");
+    }
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let state = h.state_mut().run("format.state", json!({})).unwrap();
+    assert_eq!(state["italic"], true, "undo restores the previous face");
+}
+
 /// #8340: a style row under an expanded family (Avenir › Light) sets that face, named as Word
 /// names it, not the family's regular face.
 #[test]

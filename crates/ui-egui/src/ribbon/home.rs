@@ -112,12 +112,13 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
             if let Some(picked) = &out.picked {
                 family.clone_from(picked);
             }
-            (out.edit, out.picked)
+            let params = crate::widgets::font_box::picked_font_params(&out);
+            (out.edit, params)
         },
-        |picked: &Option<String>| picked.clone(),
+        |picked| picked.as_ref()?.get("name")?.as_str().map(str::to_owned),
     );
-    if let Some(f) = &picked {
-        let _ = app.run("format.font", json!({"name": f}));
+    if let Some(params) = &picked {
+        let _ = app.run("format.font", params.clone());
     }
     // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233, #5580), also when
     // Enter follows Up, Down or the wheel steps with nothing left to apply.
