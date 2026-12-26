@@ -347,6 +347,35 @@ Resources: `wordcraft://document` (inspect) and `wordcraft://commands`.
 
 The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using MCP only.
 
+### Nearby repeated words
+
+> **Added 2026-12-18** · The read-only repetition report is available to CLI and MCP clients (#8029, first part).
+
+Call `execute` with `review.repetitions` and optional parameters, for example:
+
+```json
+{"command":"review.repetitions","params":{"distance":50,"selectionOnly":false,"ignore":{"en-US":["a","an","the","and"]}}}
+```
+
+Each finding names the current and nearest earlier occurrence of the same word within the
+requested distance (1–1000 words, default 50). Comparing adjacent words counts as distance 1.
+The scanner compares case-insensitive spellings in the same resolved proofing language, including
+across paragraphs. Each visible story has its own word window. Tracked deletions, hidden text,
+hyperlinks and text marked Do Not Check Spelling or Grammar are excluded as candidates.
+
+`selectionOnly: true` scans complete words in the current continuous text selection.
+Otherwise all shown document stories are scanned. The optional `ignore` object replaces
+the default ignored words for each supplied proofing language tag. Built-in short lists cover
+English, Italian and Brazilian Portuguese. An empty list opts into reporting every word in
+that language. There may be at most 64 languages and 256 words per list.
+
+The response contains `findings` and `truncated`. Each finding includes `text`, `lang`,
+`distance`, and the UTF-8 byte positions `start`, `end`, `previousStart`, `previousEnd`.
+Pass an occurrence's positions to `select.range` to investigate it. The scan stops at
+500 findings if there is another finding, a paragraph over 100,000 bytes, or a cumulative
+8 MiB paragraph scan. In these cases `truncated` is true. Words over 128 bytes are excluded.
+Inflection matching and an interactive repetition review pane remain open work.
+
 ## Character and paragraph properties
 
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
