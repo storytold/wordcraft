@@ -1,0 +1,1 @@
+- 2026-12-26 · Text beside a floating table starts a little further right, past the room Word gives the table's right border, and a right-aligned or centred one leaves that room at the edge from Word 2013 layout. A floating table nested in a table cell has its edge at its offset in older documents too, and stays inside the cell.
