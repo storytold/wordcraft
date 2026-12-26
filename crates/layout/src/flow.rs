@@ -2,8 +2,9 @@ use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layou
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    AnchoredFloat, AreaKind, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, continued_exclusions,
-    drawing_wrap, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
+    AnchoredFloat, AreaKind, FloatAnchor, LateFloats, MAX_BAND_RELAYS, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps,
+    continued_exclusions, drawing_wrap, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects,
+    raise_bands, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
@@ -466,7 +467,10 @@ struct Flow<'a> {
     /// until the flow settles what it really lays out, then that, so a later relay keeps a
     /// Top-and-Bottom object in it pushing the first line to the same place.
     space_applied: f32,
+    /// Its wrap areas on the page it began on (`began_on`, a page count) come after this many
+    /// ([`Flow::own_areas`]).
     excl_mark: usize,
+    began_on: usize,
     /// Where its automatic equation numbers start: each layout of it again counts from here.
     eq_start: u32,
     float_rects: HashMap<usize, AnchoredFloat>,
@@ -544,6 +548,7 @@ impl<'a> Flow<'a> {
             guess,
             space_applied: space_before,
             excl_mark,
+            began_on: pb.pages.len(),
             eq_start,
             float_rects,
             pl,
@@ -574,16 +579,18 @@ impl<'a> Flow<'a> {
         self.pl.lines.len()
     }
 
+    /// How many of the page's wrap areas come before this paragraph's own: on a page it went on
+    /// to, those the page started with.
+    fn own_areas(&self, pb: &PageBuilder) -> usize {
+        if pb.pages.len() == self.began_on { self.excl_mark } else { pb.seeded }
+    }
+
     /// Place the floats and lay the paragraph out again from `y0`, `before` the space before it,
     /// leaving those in `force` for a later piece.
     fn reanchor(&mut self, ctx: &mut Ctx, pb: &mut PageBuilder, (y0, before): (f32, f32), force: &[usize]) {
+        let excl_mark = self.own_areas(pb);
         let (rects, pl, rel, late) = again(ctx, self.eq_start, |ctx| {
-            anchor_floats(
-                ctx,
-                pb,
-                FloatAnchor { p: self.p, block: self.block, y0, before, excl_mark: self.excl_mark, label: &self.label, place: true },
-                force,
-            )
+            anchor_floats(ctx, pb, FloatAnchor { p: self.p, block: self.block, y0, before, excl_mark, label: &self.label, place: true }, force)
         });
         (self.float_rects, self.pl, self.rel) = (rects, pl, rel);
         self.late = LateFloats::new(&late);
@@ -765,7 +772,8 @@ impl<'a> Flow<'a> {
             return;
         }
         let Some((resume, t)) = self.pl.lines.get(self.l0).map(|l| (l.start, l.top)) else { return };
-        let here = continued_exclusions(&self.rel, &body_wraps(ctx, pb), pb.col_x(), pb.y, t, self.laid_width);
+        let mut wraps = body_wraps(ctx, pb);
+        let mut here = continued_exclusions(&self.rel, &wraps, pb.col_x(), pb.y, t, self.laid_width);
         if here == self.rel {
             return;
         }
@@ -773,13 +781,22 @@ impl<'a> Flow<'a> {
         ctx.fields.page = self.laid_page;
         #[cfg(test)]
         WRAP_RELAYS.with(|c| c.set(c.get() + 1));
-        let relaid = self.relay(ctx, &here);
-        // Only if the rest still starts at the same line, at the same height (an outline
-        // reaching above it could move the lines before down, and the column's areas with them).
-        if let Some(k) = relaid.lines.iter().position(|l| l.start == resume)
-            && relaid.lines.get(k).is_some_and(|l| (l.top - t).abs() < 0.01)
-        {
+        let rel = self.rel.clone();
+        for _ in 0..=MAX_BAND_RELAYS {
+            let relaid = self.relay(ctx, &here);
+            // Only if the rest still starts at the same line, at the same height (an outline
+            // reaching above it could move the lines before down, and the column's areas with them).
+            let Some(k) = relaid.lines.iter().position(|l| l.start == resume) else { return };
+            if relaid.lines.get(k).is_none_or(|l| (l.top - t).abs() >= 0.01) {
+                return;
+            }
             (self.pl, self.rel, self.l0) = (relaid, here, k);
+            let (p, block, excl_mark, label) = (self.p, self.block, self.own_areas(pb), &self.label);
+            let anchor = FloatAnchor { p, block, y0: pb.y - t, before: 0.0, excl_mark, label, place: false };
+            if !raise_bands(ctx, pb, &mut wraps, anchor, &self.pl) {
+                return;
+            }
+            here = continued_exclusions(&rel, &wraps, pb.col_x(), pb.y, t, self.laid_width);
         }
     }
 
@@ -1122,7 +1139,7 @@ impl<'a> Flow<'a> {
         let Some(resume) = self.pl.lines.get(self.l0).map(|l| l.start) else { return };
         let y0 = pb.y;
         // The floats were placed and drawn with the first piece: they stay there.
-        let (p, block, excl_mark, eq_start, label) = (self.p, self.block, self.excl_mark, self.eq_start, &self.label);
+        let (p, block, excl_mark, eq_start, label) = (self.p, self.block, self.own_areas(pb), self.eq_start, &self.label);
         let (rects, relaid, relaid_rel, _) = with_page_map(ctx, &mut self.page_map, |ctx| {
             again(ctx, eq_start, |ctx| anchor_floats(ctx, pb, FloatAnchor { p, block, y0, before: 0.0, excl_mark, label, place: false }, &[]))
         });
@@ -1526,7 +1543,7 @@ fn drops_space_after(above: &(String, bool, f32, bool, bool), rp: &wordcraft_doc
 /// paragraph. Same tests as the spacing between paragraphs in `place_para_in_flow`: contextual
 /// spacing removes this paragraph's space after only when this one asks for it, and the next
 /// counts as a list item when it gets a label.
-fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool) -> f32 {
+pub(crate) fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool) -> f32 {
     let after = rp.space_after.max(0.0);
     if after <= 0.0 {
         return 0.0;

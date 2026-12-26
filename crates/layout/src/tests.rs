@@ -6,6 +6,7 @@ use wordcraft_doc::{Pos, Table};
 
 mod autospace;
 mod balanced_tail;
+mod band_space_after;
 mod bidi;
 mod budget;
 mod cell_floats;

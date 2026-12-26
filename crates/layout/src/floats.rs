@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use super::ctx::Ctx;
+use super::flow::space_after_kept;
 use super::page::{PageBuilder, PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::footer_table_wraps;
@@ -730,11 +731,62 @@ fn anchor_floats_but(
 }
 
 /// The paragraph of `anchor` laid out around the wrap areas `wraps`, and those relative to it.
-fn lay_around(ctx: &mut Ctx, pb: &PageBuilder, anchor: FloatAnchor, wraps: Vec<WrapArea>) -> (Arc<ParaLayout>, Vec<para::Exclusion>) {
+fn lay_around(ctx: &mut Ctx, pb: &PageBuilder, anchor: FloatAnchor, mut wraps: Vec<WrapArea>) -> (Arc<ParaLayout>, Vec<para::Exclusion>) {
     let FloatAnchor { p, y0, before, label, .. } = anchor;
-    let rel = rel_exclusions(&wraps, pb.col_x(), y0, before);
-    let pl = ctx.para_labelled(p, pb.col_w(), None, &rel, before, label.clone());
+    let (col_x, width) = (pb.col_x(), pb.col_w());
+    let mut rel = rel_exclusions(&wraps, col_x, y0, before);
+    let eq_start = ctx.eq_count;
+    let mut pl = ctx.para_labelled(p, width, None, &rel, before, label.clone());
+    for _ in 0..MAX_BAND_RELAYS {
+        if !raise_bands(ctx, pb, &mut wraps, anchor, &pl) {
+            break;
+        }
+        rel = rel_exclusions(&wraps, col_x, y0, before);
+        ctx.eq_count = eq_start;
+        pl = ctx.para_labelled(p, width, None, &rel, before, label.clone());
+    }
     (pl, rel)
+}
+
+/// How many Top-and-Bottom objects one after another a paragraph's last line is moved below for its
+/// space after ([`raise_bands`]).
+pub(crate) const MAX_BAND_RELAYS: usize = 4;
+
+/// A paragraph's last line needs room for its space after too above a Top-and-Bottom object (Word):
+/// raises those in `wraps` that leave too little into that line, so that it goes below them.
+/// Not one placed from this paragraph or from a later one, which goes where the text does.
+/// Whether there was any.
+pub(crate) fn raise_bands(ctx: &Ctx, pb: &PageBuilder, wraps: &mut [WrapArea], anchor: FloatAnchor, pl: &ParaLayout) -> bool {
+    let Some(last) = pl.lines.last() else { return false };
+    let end = anchor.y0 + last.top + last.height;
+    // Just inside the line as the breaker tests it: by its estimate (`row_est`), which can reach
+    // past the line's height, so that the line above, tested the same way, stays clear of it.
+    let inside = anchor.y0 + last.top + pl.row_est - 0.1;
+    let from = inside.max(end - 0.01);
+    let footers = wraps.len().saturating_sub(pb.excl.len());
+    // (Not the rest of a line shared after a hidden mark, `Joint::fit`: that is no object.)
+    let below = |(r, top_bottom, _, _, kind): &WrapArea| *top_bottom && *kind != AreaKind::Joint && r.y > from;
+    if !wraps.iter().skip(footers).any(below) {
+        return false;
+    }
+    let after = space_after_kept(ctx, anchor.block, &pl.rp, anchor.label.is_some());
+    let early = pb.early.get(&pb.pages.len().saturating_sub(1));
+    let moves_with_text = |i: usize| match early.and_then(|v| v.get(i)).filter(|_| i < pb.seeded) {
+        Some((b, oi, _)) => {
+            let object = ctx.doc.body.get(*b).and_then(|b| b.as_para()).and_then(|p| p.objects.get(*oi));
+            *b == anchor.block || object.and_then(floating).is_none_or(|(.., f)| matches!(f.v_rel, Anchor::Paragraph | Anchor::Line | Anchor::Column))
+        }
+        None => i >= anchor.excl_mark,
+    };
+    let mut raised = false;
+    for (i, area) in wraps.iter_mut().skip(footers).enumerate() {
+        if below(area) && area.0.y < end + after - 0.01 && !moves_with_text(i) {
+            let r = &mut area.0;
+            (r.h, r.y) = (r.bottom() - inside, inside);
+            raised = true;
+        }
+    }
+    raised
 }
 
 pub(crate) fn body_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
