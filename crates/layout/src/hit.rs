@@ -1148,7 +1148,7 @@ impl DocLayout {
                     continue;
                 }
                 let math = para.maths.iter().find(|(o, _)| *o == oi)?.1.clone();
-                let cx = l.cl_left(k)?;
+                let cx = para.content_span(l, k).0;
                 let top = y + (l.top - first.top);
                 let base = top + (l.baseline - l.top);
                 // A line holds its tallest piece, so it holds the equation too; `max` keeps
@@ -1170,7 +1170,7 @@ impl DocLayout {
                 let Some(c) = l.para.clusters.get(k) else { continue };
                 let crate::para::ClKind::Object(oi) = c.kind else { continue };
                 let Some((_, ml)) = l.para.maths.iter().find(|(o, _)| *o == oi) else { continue };
-                let x0 = l.x + line.cl_left(k).unwrap_or(0.0);
+                let x0 = l.x + l.para.content_span(line, k).0;
                 let pad = 2.0;
                 if x < x0 - pad || x > x0 + ml.width + pad || y < base - ml.ascent - pad || y > base + ml.descent + pad {
                     continue;

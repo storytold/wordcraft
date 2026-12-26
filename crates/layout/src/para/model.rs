@@ -105,7 +105,20 @@ impl StyleRun {
             wordcraft_doc::props::EmphasisMark::UnderDot => d = d.max(size * 0.42 + (-raise).max(0.0)),
             _ => a = a.max(size * 1.32 + raise.max(0.0)),
         }
-        (a, d)
+        // Word makes room for a character border above and below the text, too.
+        let border = self.rc.border.as_ref().map_or(0.0, super::grid::char_border_room);
+        (a + border, d + border)
+    }
+
+    /// How far its cluster `c` reaches above and below the line's baseline: an object by its own
+    /// height and the room for a character border, text by the run's extent and the ruby text over it.
+    pub(crate) fn cluster_extent(&self, c: &Cluster) -> (f32, f32) {
+        if matches!(c.kind, ClKind::Object(_)) && c.obj_h + c.obj_d > 0.0 {
+            let border = self.rc.border.as_ref().map_or(0.0, super::grid::char_border_room);
+            return (c.obj_h + border, c.obj_d + border);
+        }
+        let (a, d) = self.line_extent();
+        (a.max(c.obj_h + self.shift), d.max(c.obj_d))
     }
 
     /// `asc` and `desc` moved by the run's `w:position` raise (negative: lowering).

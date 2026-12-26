@@ -1,7 +1,7 @@
 use super::glyphs::{Authors, check_box, text_color, upright_in_vertical};
 use super::objects::{graphic_draws, inline_rect, object_draws, spun};
 use super::options::DisplayOptions;
-use super::page::{char_box, stroke_of};
+use super::page::{char_box, rule_width, stroke_of};
 use super::paint::Stroke;
 use super::{
     Block, Border, ClKind, DeleteMark, Document, Draw, InlineObject, InsertMark, LineEnd, MItem, MarkFont, ParaLayout, Path, Rect, Rgb, SectionStart,
@@ -349,9 +349,8 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 if pl.clusters.get(kk).is_none_or(|c| c.kind != ClKind::Text) {
                     continue;
                 }
-                let a = x + line.cl_left(kk).unwrap_or(0.0);
-                let b = x + line.cl_right(kk).unwrap_or(a - x);
-                out.push(emphasis_mark(rc.emphasis, (a + b) / 2.0, base - st.shift, st.size, color));
+                let (left, width) = pl.content_span(line, kk);
+                out.push(emphasis_mark(rc.emphasis, x + left + width / 2.0, base - st.shift, st.size, color));
             }
         }
     }
@@ -500,28 +499,59 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 /// Paint highlights and shading before glyphs, grouping adjacent equal character borders.
 fn character_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     character_fills(ctx, out);
-    let mut open: Option<(Border, f32, f32)> = None;
+    // The clusters of a box, its left and right edges, and how far its text reaches above and below
+    // the baseline, the border's room included.
+    let mut open: Option<CharBox> = None;
     for k in ctx.line.c0..ctx.line.c1 {
         let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(k), ctx.line.cl_left(k), ctx.line.cl_right(k)) else { continue };
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
-        if cluster.kind == ClKind::Marker {
+        if !crate::para::takes_room(cluster) {
             continue;
         }
-        let border = style.rc.border;
-        if let Some((open_border, x0, x1)) = open.as_mut()
-            && Some(*open_border) == border
+        let (up, down) = style.cluster_extent(cluster);
+        if let Some(b) = open.as_mut()
+            && Some(b.border) == style.rc.border
         {
-            *x0 = x0.min(ctx.x + left);
-            *x1 = x1.max(ctx.x + right);
+            (b.last, b.x0, b.x1) = (k, b.x0.min(ctx.x + left), b.x1.max(ctx.x + right));
+            (b.up, b.down) = (b.up.max(up), b.down.max(down));
             continue;
         }
-        if let Some((previous, x0, x1)) = open.take() {
-            char_box(&previous, x0, x1, ctx.top, ctx.bottom, ctx.alpha, out);
+        if let Some(b) = open.take() {
+            b.draw(ctx, out);
         }
-        open = border.map(|border| (border, ctx.x + left, ctx.x + right));
+        open = style.rc.border.map(|border| CharBox { border, first: k, last: k, x0: ctx.x + left, x1: ctx.x + right, up, down });
     }
-    if let Some((border, x0, x1)) = open {
-        char_box(&border, x0, x1, ctx.top, ctx.bottom, ctx.alpha, out);
+    if let Some(b) = open {
+        b.draw(ctx, out);
+    }
+}
+
+/// The part of a character border's box on one line.
+struct CharBox {
+    border: Border,
+    first: usize,
+    last: usize,
+    x0: f32,
+    x1: f32,
+    up: f32,
+    down: f32,
+}
+
+impl CharBox {
+    fn draw(&self, ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+        let half = rule_width(&self.border) / 2.0;
+        // The runs sharing the border have its room in their first and last characters; where they
+        // go on from or to another line the side is drawn outside the text.
+        let side = |other: Option<&crate::para::Cluster>| {
+            let border = other.and_then(|c| ctx.pl.styles.get(c.style as usize)).and_then(|s| s.rc.border);
+            if border == Some(self.border) { -self.border.space - half } else { half }
+        };
+        let clusters = &ctx.pl.clusters;
+        let before = side(clusters.get(..self.first).into_iter().flatten().rev().find(|c| crate::para::takes_room(c)));
+        let after = side(clusters.get(self.last + 1..).into_iter().flatten().find(|c| crate::para::takes_room(c)));
+        let (left, right) = if ctx.line.cl_rtl(self.first) { (after, before) } else { (before, after) };
+        let (top, bottom) = (ctx.base - self.up + half, ctx.base + self.down - half);
+        char_box(&self.border, self.x0 + left, self.x1 - right, top, bottom, ctx.alpha, out);
     }
 }
 
@@ -754,7 +784,7 @@ fn draw_rubies(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if bst.rc.del.is_some() && !opts.markup {
             continue;
         }
-        let cx = x + line.cl_left(r.cluster).unwrap_or(0.0);
+        let cx = x + pl.content_span(line, r.cluster).0;
         let y = base - bst.shift - r.raise;
         let mut i = 0;
         while let Some(&(style, _)) = r.glyphs.get(i) {
@@ -794,11 +824,12 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if opts.hide_object.as_ref().is_some_and(|p| p.story == story && p.path == *path && p.off == c.start) {
             continue;
         }
-        let cx = x + line.cl_left(k).unwrap_or(0.0);
+        let (left, width) = pl.content_span(line, k);
+        let cx = x + left;
         let obj = para.and_then(|p| p.objects.get(oi));
         let link = pl.styles.get(c.style as usize).and_then(|style| style.rc.link.as_deref());
         let modern = doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT;
-        let rect = inline_rect(obj, cx, base, c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
+        let rect = inline_rect(obj, cx, base, width, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
         let spin = obj.and_then(InlineObject::frame).map(|(_, _, f)| f.spin()).unwrap_or_default();
         match obj {
             // A turn its line keeps no room for overhangs the line; Word cuts it at the line's top
@@ -827,7 +858,7 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             Some(o @ InlineObject::Field { .. }) => {
                 if let Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { checked, .. }) = o.legacy_form() {
                     let color = pl.styles.get(c.style as usize).map_or(Rgb::BLACK, |st| text_color(&st.rc.color, None));
-                    let frame = Rect::new(cx, base - c.obj_h.max(0.0), c.adv, c.obj_h + c.obj_d);
+                    let frame = Rect::new(cx, base - c.obj_h.max(0.0), width, c.obj_h + c.obj_d);
                     check_box(frame, checked, color, alpha, out);
                 }
             }
@@ -932,7 +963,8 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if *k < ctx.line.c0 || *k >= ctx.line.c1 {
             continue;
         }
-        let (Some(cluster), Some(left)) = (ctx.pl.clusters.get(*k), ctx.line.cl_left(*k)) else { continue };
+        let Some(cluster) = ctx.pl.clusters.get(*k) else { continue };
+        let left = ctx.pl.content_span(ctx.line, *k).0;
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
         let rect = Rect::new(ctx.x + left + enclosure.x, ctx.base - style.shift - enclosure.top, enclosure.w, enclosure.h);
         out.push(Draw::Shape {

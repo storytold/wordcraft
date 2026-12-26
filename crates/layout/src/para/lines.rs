@@ -613,6 +613,7 @@ impl<'e> Breaker<'e> {
             // A text box (or a shape with text in it) is no picture: Word keeps the font's
             // descent below a line of them, alone or beside pictures (#2454).
             let holds_text = object.is_some_and(|o| pl.text_objects.contains(&o));
+            let (up, down) = st.cluster_extent(c);
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
             let (a, d, single_h) = if check_box {
@@ -621,19 +622,19 @@ impl<'e> Breaker<'e> {
                 // The box is drawn on the unshifted baseline, so the line still holds all of it.
                 let (a, d) = st.line_extent();
                 let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
-                let (ca, cd) = ((a * k).max(c.obj_h), (d * k).max(c.obj_d));
+                let (ca, cd) = ((a * k).max(up), (d * k).max(down));
                 (ca, cd, ca + cd)
             } else if object.is_some() && c.obj_h + c.obj_d > 0.0 {
                 if math {
                     // Exact spacing keeps the run's baseline; tall math may overflow the
                     // fixed line box without moving adjacent text up by its denominator.
-                    let (a, d) = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) };
+                    let (a, d) = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (up, down) };
                     (a, d, a + d)
                 } else {
-                    ex.obj_asc = ex.obj_asc.max(c.obj_h);
+                    ex.obj_asc = ex.obj_asc.max(up);
                     // A lowered picture reaches below the baseline, with exact spacing no further
                     // than its height (the line's box is fixed; its baseline stays where it was).
-                    let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
+                    let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { down.min(up + down) } else { down };
                     ex.obj_desc = ex.obj_desc.max(reach);
                     (st.ascent, st.descent, st.ascent + st.descent)
                 }
@@ -642,11 +643,7 @@ impl<'e> Breaker<'e> {
                 // clusters whose components vary in height, which the line grows to fit; `run_h`
                 // keeps the tallest individual component height so multiple spacing does not sum
                 // independently maximised ascent and descent extents.
-                let (a, d) = st.line_extent();
-                let a = a.max(c.obj_h + st.shift);
-                let d = d.max(c.obj_d);
-                let h = if c.run_h > 0.0 { c.run_h } else { a + d };
-                (a, d, h)
+                (up, down, if c.run_h > 0.0 { c.run_h } else { up + down })
             };
             ex.asc = ex.asc.max(a);
             ex.desc = ex.desc.max(d);

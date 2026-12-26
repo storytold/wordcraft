@@ -1,7 +1,7 @@
 use super::bidi::{Dir, bidi_levels, strong_rtl, visual_order};
 use super::chars::{
-    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family_in,
-    lookup_script_family_in, remap_range, reported_font_name, thai_run_face_in, upper_char,
+    SegKey, caps_expands, context_digit_dirs, draws_something, east_asian_font, is_khmer, is_mark, is_numeral_digit, ligature_features,
+    lookup_family_in, lookup_script_family_in, remap_range, reported_font_name, thai_run_face_in, upper_char,
 };
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
@@ -306,7 +306,13 @@ impl<'a> Builder<'a> {
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
         // the height Word gives it.
-        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
+        // So does an East Asian one: East Asian text takes the line of its own font (`w:eastAsia`).
+        let ea_font = face_override.filter(|f| f.is_east_asian()).and_then(|_| east_asian_font(self.env.doc, rc));
+        let east_asian_line = || match ea_font {
+            Some(f) => wordcraft_fonts::word::east_asian_line(f, &wordcraft_fonts::word::resolve_in(self.db, f, rc.bold, rc.italic)),
+            None => wordcraft_fonts::word::east_asian_line(&rc.font, &r),
+        };
+        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r).or_else(east_asian_line) {
             Some((a, d)) => (a * face.upem, d * face.upem),
             // A character Times New Roman's metric twin lacks that Times New Roman covers: Word
             // sets it in Times New Roman, so the line is as tall as the twin's, not the taller

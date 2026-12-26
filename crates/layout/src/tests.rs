@@ -10,9 +10,11 @@ mod bidi;
 mod budget;
 mod cell_floats;
 mod cell_para_shading;
+mod char_border;
 mod combining_marks;
 mod comment_shading;
 mod complex;
+mod east_asian_line;
 mod float_space_before;
 mod float_top;
 mod footer_legacy_float;
@@ -32,6 +34,7 @@ mod numeral;
 mod pages;
 mod picture_glue;
 mod picture_glue_touching;
+mod section_end;
 mod styleref;
 mod table_contact;
 mod table_first_line;
@@ -6811,6 +6814,8 @@ fn character_border_draws_one_box_around_run() {
     let mut d = Document::from_text("Hello world");
     assert!(border_lines(&d).is_empty());
     d.format_range(&Pos::body(0, 0), &Pos::body(0, 5), &|c| c.border = Some(Border::single(0.5))).unwrap();
+    // The box is as tall as the text, without what multiple line spacing adds.
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
     // One layout for both the draw list and the expected geometry: the background font scan can change metrics between layouts.
     let l = lay(&d);
     let lines = border_lines_in(&d, &l);
@@ -6822,9 +6827,10 @@ fn character_border_draws_one_box_around_run() {
     let vert: Vec<_> = lines.iter().filter(|l| l.0 == l.2).collect();
     assert_eq!(horiz.len(), 2);
     assert_eq!(vert.len(), 2);
-    assert!(horiz.iter().any(|h| (h.1 - top).abs() < 0.01) && horiz.iter().any(|h| (h.1 - bottom).abs() < 0.01), "{lines:?}");
-    // Top and bottom run on over half the 0.5 pt side lines, closing the corners.
-    assert!(horiz.iter().all(|h| (h.0 - (gx0 - 0.25)).abs() < 0.01 && (h.2 - (gx1 + 0.25)).abs() < 0.01), "{lines:?} {gx0} {gx1}");
+    // The 0.5 pt lines are inside the room the border takes in the line, so half their width in.
+    assert!(horiz.iter().any(|h| (h.1 - top - 0.25).abs() < 0.01) && horiz.iter().any(|h| (h.1 - bottom + 0.25).abs() < 0.01), "{lines:?}");
+    // Top and bottom run on over the side lines, closing the corners.
+    assert!(horiz.iter().all(|h| (h.0 - gx0).abs() < 0.01 && (h.2 - gx1).abs() < 0.01), "{lines:?} {gx0} {gx1}");
 }
 
 #[test]

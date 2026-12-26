@@ -1333,7 +1333,10 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     // A continuous section's top mid-page is not a page top, so the break still applies. A
     // page-anchored frame is not content above the paragraph, so it does not make the break
     // apply either: the frame's wrap area moves the text below or beside it (#8577).
-    let broke_before = f.pl.rp.page_break_before && !pb.at_page_top() && !pb.web;
+    // The empty mark closing a section stays with the text above it when the next section starts a
+    // page: a page break before it would leave a page with nothing but the mark.
+    let closing_mark = p.section.is_some() && pb.next_starts_page && p.text.is_empty() && !ctx.has_label(p);
+    let broke_before = f.pl.rp.page_break_before && !pb.at_page_top() && !pb.web && !closing_mark;
     if broke_before {
         pb.new_page(block, body_top);
     }

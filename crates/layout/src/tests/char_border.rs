@@ -1,0 +1,131 @@
+//! The room a character border (`w:bdr`) takes in the text.
+
+use crate::display::{DisplayOptions, Draw, page_display};
+use crate::{DocLayout, Document, LayoutCache, LayoutOptions, Path, Placed, Rect, Rgb, StoryRef, layout};
+use wordcraft_doc::Pos;
+use wordcraft_doc::para::InlineObject;
+use wordcraft_doc::props::Border;
+
+const WIDTH: f32 = 1.5;
+
+fn lay(doc: &Document) -> DocLayout {
+    layout(doc, &mut LayoutCache::new(), &LayoutOptions::default())
+}
+
+/// "One two three" in one line, "two" with a border when `bordered`.
+fn doc(bordered: bool) -> Document {
+    crate::test_fonts();
+    let mut d = Document::from_text("One two three");
+    if bordered {
+        let border = Border { space: 0.0, ..Border::single(WIDTH) };
+        d.format_range(&Pos::body(0, 4), &Pos::body(0, 7), &|c| c.border = Some(border)).unwrap();
+    }
+    d
+}
+
+/// The x of byte `at` in the first line, and that line's height.
+fn x_and_height(d: &Document, at: usize) -> (f32, f32) {
+    let l = lay(d);
+    let Some(Placed::Lines { para, x, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!("no text") };
+    (x + para.x_of(0, at).unwrap(), para.lines[0].height)
+}
+
+#[test]
+fn a_character_border_makes_room_for_itself() {
+    let (plain, bordered) = (doc(false), doc(true));
+    // The text after the border moves on by its two sides, the line grows by its top and bottom.
+    let ((x, h), (bx, bh)) = (x_and_height(&plain, 8), x_and_height(&bordered, 8));
+    assert!((bx - x - 2.0 * WIDTH).abs() < 0.01, "text after the border: {x} to {bx}");
+    assert!(bh > h + WIDTH, "line height {h} to {bh}");
+
+    // The box is drawn inside that room, clear of the letters before and after it.
+    let l = lay(&bordered);
+    let sides: Vec<f32> = page_display(&bordered, &l.pages[0], &DisplayOptions::default())
+        .into_iter()
+        .filter_map(|i| if let Draw::Line { x0, x1, .. } = i { (x0 == x1).then_some(x0) } else { None })
+        .collect();
+    let (from, to) = (x_and_height(&bordered, 4).0, x_and_height(&bordered, 7).0);
+    assert_eq!(sides.len(), 2, "{sides:?}");
+    assert!(sides.iter().all(|s| *s > from && *s < to), "{sides:?} not in {from}..{to}");
+}
+
+#[test]
+fn runs_sharing_a_character_border_take_its_room_once() {
+    // "two" as a run "t" and an underlined run "wo".
+    let split = |bordered: bool| {
+        let mut d = doc(bordered);
+        d.format_range(&Pos::body(0, 5), &Pos::body(0, 7), &|c| c.underline = Some(wordcraft_doc::props::Underline::Single)).unwrap();
+        x_and_height(&d, 8).0
+    };
+    assert!((split(true) - split(false) - 2.0 * WIDTH).abs() < 0.01, "{} to {}", split(false), split(true));
+}
+
+/// Where a picture alone in a paragraph is drawn, the box of its border (if it has one), and the
+/// top and bottom of its line.
+fn picture_and_box(size: (f32, f32), border: Option<Border>) -> (Rect, Option<Rect>, (f32, f32)) {
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let chr = wordcraft_doc::CharProps { border, ..Default::default() };
+    let mut object = super::picture(size.0, size.1, Default::default());
+    if let InlineObject::Shape { fill, .. } = &mut object {
+        *fill = Some(wordcraft_doc::fill::Fill::Solid { color: Rgb(9, 8, 7), transparency: 0.0 });
+    }
+    p.insert_object(0, object, &chr).unwrap();
+    let l = lay(&d);
+    let (mut shape, mut sides): (Option<Rect>, Option<Rect>) = (None, None);
+    for draw in page_display(&d, &l.pages[0], &DisplayOptions::default()) {
+        match draw {
+            Draw::Shape { rect, .. } => shape = Some(rect),
+            Draw::Line { x0, y0, x1, y1, .. } => {
+                let side = Rect::new(x0, y0, x1 - x0, y1 - y0);
+                sides = Some(sides.map_or(side, |r| r.union(&side)));
+            }
+            _ => {}
+        }
+    }
+    let line = |i: &Placed| if let Placed::Lines { para, y, .. } = i { Some((*y, y + para.lines[0].height)) } else { None };
+    (shape.unwrap(), sides, l.pages[0].items.iter().find_map(line).unwrap())
+}
+
+#[test]
+fn a_character_border_leaves_a_pictures_size_alone() {
+    let (plain, ..) = picture_and_box((60.0, 40.0), None);
+    let (drawn, ..) = picture_and_box((60.0, 40.0), Some(Border::single(WIDTH)));
+    assert!((drawn.w - plain.w).abs() < 0.01 && (drawn.h - plain.h).abs() < 0.01, "{plain:?} to {drawn:?}");
+}
+
+#[test]
+fn a_character_border_goes_around_a_picture() {
+    // Taller and lower than the font's line.
+    for height in [90.0, 8.0] {
+        let (drawn, around, (top, bottom)) = picture_and_box((60.0, height), Some(Border { space: 2.0, ..Border::single(WIDTH) }));
+        let around = around.unwrap();
+        assert!(around.x < drawn.x && around.right() > drawn.right(), "{around:?} beside {drawn:?}");
+        assert!(around.y < drawn.y && around.bottom() > drawn.bottom(), "{around:?} above and below {drawn:?}");
+        assert!(around.y > top - 0.01 && around.bottom() < bottom + 0.01, "{around:?} inside its line, {top} to {bottom}");
+    }
+}
+
+#[test]
+fn a_bordered_character_has_its_emphasis_mark_over_it() {
+    // The first and the last character, from the glyph's origin to the mark's centre.
+    let offsets = |border: Option<Border>| {
+        crate::test_fonts();
+        let mut d = Document::from_text("oo");
+        let emphasis = Some(wordcraft_doc::props::EmphasisMark::Dot);
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| (c.border, c.emphasis) = (border, emphasis)).unwrap();
+        let (mut glyphs, mut marks) = (Vec::new(), Vec::new());
+        for draw in page_display(&d, &lay(&d).pages[0], &DisplayOptions::default()) {
+            match draw {
+                Draw::Glyphs { glyphs: g, .. } => glyphs.extend(g.iter().map(|g| g.1)),
+                Draw::Shape { rect, .. } => marks.push(rect.x + rect.w / 2.0),
+                _ => {}
+            }
+        }
+        assert_eq!((glyphs.len(), marks.len()), (2, 2));
+        [marks[0] - glyphs[0], marks[1] - glyphs[1]]
+    };
+    let (plain, bordered) = (offsets(None), offsets(Some(Border { space: 4.0, ..Border::single(WIDTH) })));
+    assert!(plain.iter().zip(bordered).all(|(p, b)| (p - b).abs() < 0.01), "{plain:?} to {bordered:?}");
+}
