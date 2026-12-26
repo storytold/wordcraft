@@ -4325,13 +4325,20 @@ fn compare_maps_revision_ranges_across_greek_final_sigma() {
 fn compare_ignored_separator_change_survives_accept_and_reject() {
     let tmp = TempTestDir::new("wc-compare-separators");
     let path = tmp.path("revised.docx");
-    for (before, after) in [
-        ("start old same end", "start new same\t end"),
-        ("start old same\t end", "start new same end"),
-        ("start old same\tend", "start new same\t end"),
-        ("start old same\t end", "start new same\tend"),
-        ("start old same\u{a0} end", "start new same\t end"),
+    for (before, after, case_changes) in [
+        ("start old same end", "start new same\t end", true),
+        ("start old same\t end", "start new same end", true),
+        ("start old same\tend", "start new same\t end", true),
+        ("start old same\t end", "start new same\tend", true),
+        ("start old same\u{a0} end", "start new same\t end", true),
+        // Case is ignored too, so the word is the revised one on both resolutions.
+        ("start old Same end", "start new same\t end", false),
+        ("start old Same\t end", "start new same end", false),
+        // The Kelvin sign folds to a one-byte letter, so the two words differ in byte length.
+        ("start old \u{212a}same end", "start new ksame\t end", false),
     ] {
+        // Without case changes the word's case is the revised one even after Reject All.
+        let before_rejected = if case_changes { before.to_string() } else { before.to_lowercase() };
         let mut original = Document::from_text(before);
         let Block::Para(para) = Arc::make_mut(&mut original.body[0]) else { panic!("expected a paragraph") };
         para.format(0, para.len(), &|c| c.bold = Some(true)).unwrap();
@@ -4340,9 +4347,13 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
         let at = after.find("same").unwrap();
         para.format(at, at + "same".len(), &|c| c.italic = Some(true)).unwrap();
         crate::io::save_path(&path, &revised).unwrap();
-        for (command, expected, bold) in [("review.rejectAll", before, true), ("review.acceptAll", after, false)] {
+        for (command, expected, bold) in [("review.rejectAll", before_rejected.as_str(), true), ("review.acceptAll", after, false)] {
             let mut s = Session::new(original.clone());
-            s.run("review.compare", &json!({"path": path.to_string_lossy(), "level": "word", "whiteSpace": false, "formatting": true})).unwrap();
+            s.run(
+                "review.compare",
+                &json!({"path": path.to_string_lossy(), "level": "word", "whiteSpace": false, "caseChanges": case_changes, "formatting": true}),
+            )
+            .unwrap();
             // Without the space after a tab, the word tokenizer keeps "same\tend"
             // together. Only check the matched word when both sides split here.
             if before.ends_with(" end") && after.ends_with(" end") {

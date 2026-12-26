@@ -3686,8 +3686,10 @@ fn emit_separator_change(
     (b, runs_b): (&str, &TokRuns<'_>),
     fallback: (&CharProps, &CharProps),
 ) {
-    let prefix = a.trim_end().len();
-    let suffix: usize = a[prefix..].chars().rev().zip(b[prefix..].chars().rev()).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum();
+    // The words match as compared, so they may differ in case (and in byte length): each side has
+    // its own word end.
+    let (prefix_a, prefix_b) = (a.trim_end().len(), b.trim_end().len());
+    let suffix: usize = a[prefix_a..].chars().rev().zip(b[prefix_b..].chars().rev()).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum();
     let (end_a, end_b) = (a.len() - suffix, b.len() - suffix);
     let (runs_a, runs_b) = (tok_run_list(a, runs_a), tok_run_list(b, runs_b));
     let (del, ins, plain_revised) = (ctx.del, ctx.ins, ctx.plain_revised);
@@ -3696,18 +3698,18 @@ fn emit_separator_change(
         let right = token_slice(&runs_b, range_b.clone());
         emit_same_multi(doc, ctx, p, (&a[range_a], &left), (&b[range_b], &right), fallback, None);
     };
-    same(p, 0..prefix, 0..prefix);
-    let old = token_slice(&runs_a, prefix..end_a);
+    same(p, 0..prefix_a, 0..prefix_b);
+    let old = token_slice(&runs_a, prefix_a..end_a);
     // Plain revised text has no formatting of its own: the inserted bytes take that of the
     // original run they stand at, like the matched pieces around them.
     let new = if plain_revised {
-        let src = advance_run(&runs_a, &mut 0, &mut 0, prefix, fallback.0);
-        if end_b > prefix { vec![(end_b - prefix, src)] } else { Vec::new() }
+        let src = advance_run(&runs_a, &mut 0, &mut 0, prefix_a, fallback.0);
+        if end_b > prefix_b { vec![(end_b - prefix_b, src)] } else { Vec::new() }
     } else {
-        token_slice(&runs_b, prefix..end_b)
+        token_slice(&runs_b, prefix_b..end_b)
     };
-    emit_tok_runs(p, &a[prefix..end_a], &TokRuns::Multi(old.into_boxed_slice()), |props| CharProps { del: Some(del), ..strip_char_props(props) });
-    emit_tok_runs(p, &b[prefix..end_b], &TokRuns::Multi(new.into_boxed_slice()), |props| CharProps { ins: Some(ins), ..strip_char_props(props) });
+    emit_tok_runs(p, &a[prefix_a..end_a], &TokRuns::Multi(old.into_boxed_slice()), |props| CharProps { del: Some(del), ..strip_char_props(props) });
+    emit_tok_runs(p, &b[prefix_b..end_b], &TokRuns::Multi(new.into_boxed_slice()), |props| CharProps { ins: Some(ins), ..strip_char_props(props) });
     if suffix > 0 {
         same(p, end_a..a.len(), end_b..b.len());
     }
@@ -3984,7 +3986,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 && let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
                 && text_a != text_b
                 && !text_a.trim_end().is_empty()
-                && text_a.trim_end() == text_b.trim_end()
+                && ctx.opts.key(text_a.trim_end()) == ctx.opts.key(text_b.trim_end())
             {
                 emit_separator_change(doc, ctx, &mut p, (text_a, runs_a), (text_b, runs_b), (&fallback, &fallback_b));
             } else if let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
