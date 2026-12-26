@@ -51,10 +51,10 @@ fn read_font_file(path: &str) -> Result<Vec<u8>, CmdError> {
 }
 
 /// Adding or removing a font writes to the user font folder: automation confined to a write root
-/// (#769) may do that only when the folder is inside it.
+/// (#769) may do that only when the folder is inside it, the settings folder's included.
 fn check_font_store(dir: Option<&std::path::Path>) -> Result<(), CmdError> {
     match dir {
-        Some(dir) => crate::file_access::check_write(&dir.to_string_lossy()).map_err(CmdError::Failed),
+        Some(dir) => crate::file_access::check_own_store(&dir.to_string_lossy(), crate::file_access::Access::Write).map_err(CmdError::Failed),
         None => Ok(()),
     }
 }
