@@ -1,0 +1,1 @@
+- 2026-12-26 · Refresh dates and times on open without building paths for every paragraph in the document (#12082).

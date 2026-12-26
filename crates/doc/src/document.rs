@@ -967,8 +967,15 @@ impl Document {
     /// Change every inline object in every story (paragraphs inside tables too), copying only
     /// the blocks whose paragraphs `wants` says have objects to change.
     pub fn objects_mut(&mut self, wants: &dyn Fn(&InlineObject) -> bool, f: &mut dyn FnMut(&mut InlineObject)) {
-        let mut stories: Vec<&mut Blocks> = vec![&mut self.body];
-        stories.extend(self.parts.values_mut().map(|p| &mut p.blocks));
+        self.edit_object_paragraphs(wants, &mut |p| {
+            p.objects.iter_mut().filter(|o| wants(o)).for_each(&mut *f);
+        });
+    }
+
+    /// Edit the paragraphs containing matching objects, including their run
+    /// context. Walk the blocks directly so unrelated paragraphs need no paths.
+    pub fn edit_object_paragraphs(&mut self, wants: &dyn Fn(&InlineObject) -> bool, edit: &mut dyn FnMut(&mut Paragraph)) {
+        let stories = std::iter::once(&mut self.body).chain(self.parts.values_mut().map(|p| &mut p.blocks));
         for blocks in stories {
             for b in blocks.iter_mut() {
                 let mut any = false;
@@ -976,7 +983,7 @@ impl Document {
                 if any {
                     edit::each_para_mut(Arc::make_mut(b), 0, &mut |p| {
                         if p.objects.iter().any(wants) {
-                            p.objects.iter_mut().filter(|o| wants(o)).for_each(&mut *f);
+                            edit(p);
                             p.touch();
                         }
                     });

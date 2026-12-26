@@ -523,7 +523,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             let name = wordcraft_layout::fields::field_name(instr);
             match name.as_str() {
                 "DATE" | "TIME" | "CREATEDATE" | "SAVEDATE" | "PRINTDATE" => {
-                    let lang = field_lang(&s.doc, p, k);
+                    let lang = field_lang(&s.doc.styles, p, k);
                     let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
                     let created = s.doc.core.created.trim();
                     // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new
@@ -657,40 +657,31 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 /// (`fields.updateAll`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
 /// its stored result, which is what the lock is for.
 pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
-    let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)).collect();
-    for story in stories {
-        for path in doc.para_paths(story) {
-            let Some(p) = doc.para(story, &path) else { continue };
-            let mut updates: Vec<(usize, String)> = Vec::new();
-            for (k, o) in p.objects.iter().enumerate() {
-                let InlineObject::Field { instr, locked: false, .. } = o else { continue };
-                let name = wordcraft_layout::fields::field_name(instr);
-                if !matches!(name.as_str(), "DATE" | "TIME") {
-                    continue;
-                }
-                // Word's default picture when the code carries no `\@` switch.
-                let lang = field_lang(doc, p, k);
-                let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
-                updates.push((k, text_result(instr, crate::cmd::insert::format_date_in(&pic, lang.as_deref()))));
+    let styles = doc.styles.clone();
+    doc.edit_object_paragraphs(&|o| date_or_time(o).is_some(), &mut |p| {
+        for k in 0..p.objects.len() {
+            let Some((instr, name)) = date_or_time(&p.objects[k]) else { continue };
+            // Word's default picture when the code carries no `\@` switch.
+            let lang = field_lang(&styles, p, k);
+            let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
+            let updated = text_result(instr, crate::cmd::insert::format_date_in(&pic, lang.as_deref()));
+            if let InlineObject::Field { result, .. } = &mut p.objects[k] {
+                *result = updated;
             }
-            if updates.is_empty() {
-                continue;
-            }
-            let Ok(para) = doc.para_mut(story, &path) else { continue };
-            for (k, r) in updates {
-                if let Some(InlineObject::Field { result, .. }) = para.objects.get_mut(k) {
-                    *result = r;
-                }
-            }
-            para.touch();
         }
-    }
+    });
+}
+
+fn date_or_time(o: &InlineObject) -> Option<(&str, String)> {
+    let InlineObject::Field { instr, locked: false, .. } = o else { return None };
+    let name = wordcraft_layout::fields::field_name(instr);
+    matches!(name.as_str(), "DATE" | "TIME").then_some((instr, name))
 }
 
 /// Resolve a field object's language through the paragraph and document defaults.
-fn field_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph, k: usize) -> Option<String> {
+fn field_lang(styles: &wordcraft_doc::StyleSheet, p: &wordcraft_doc::Paragraph, k: usize) -> Option<String> {
     let off = p.object_offsets().get(k).copied()?;
-    doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(off)).lang
+    styles.resolve_char(p.props.style.as_deref(), p.props_of_char(off)).lang
 }
 
 /// A core-properties creation date as seconds since the epoch and the UTC offset to show it at:
