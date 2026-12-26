@@ -6,6 +6,8 @@
 
 > **Table insertion update** · 2026-12-19 · Typing in new table cells uses the font and size explicitly set at the insertion point (#11536).
 
+> **Track Changes update** · 2026-12-26 · New hyperlink text and inserted equations carry insertion revisions (#11824).
+
 What Word does when you type, observed black-box (same keystrokes typed into Word and
 WordCraft, results read back paragraph by paragraph) and pinned by tests in
 `crates/engine/src/tests/typing.rs`. When typing behaviour changes, change it here and in the
@@ -151,6 +153,10 @@ formatting, and Keep Text Only gives text the style of the paragraph where it is
 formatting of the text before the cursor. Not yet compared side by side in Word.
 
 ## Track Changes
+
+With tracking on, WordCraft records newly inserted hyperlink text and the equation itself as
+insertions. Reject All removes them and restores any text the equation replaced, including after
+a DOCX save and reopen (`new_links_and_equations_are_tracked_through_docx`, #11824).
 
 | Keys | Word's result | Test |
 |---|---|---|
