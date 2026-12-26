@@ -1637,6 +1637,40 @@ fn create_character_style_from_an_empty_column_block_leaves_other_lines_alone() 
 }
 
 #[test]
+fn create_character_style_from_a_selected_text_box_samples_its_text() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Before "}));
+    let id = run(&mut s, "insert.textBox", json!({"text": "Box words"}))["story"].as_u64().unwrap() as u32;
+    let boxed = StoryRef::Part(id);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, "Before ".len()), "focus": Pos::body(0, "Before \u{FFFC}".len())}));
+    run(&mut s, "format.bold", json!({}));
+    let style = run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character"}))["id"].as_str().unwrap().to_string();
+    assert_eq!(s.doc.styles.get(&style).unwrap().chr.bold, Some(true));
+    let path = s.doc.para_paths(boxed)[0].clone();
+    assert_eq!(s.doc.para(boxed, &path).unwrap().props_of_char(1).style.as_deref(), Some(style.as_str()));
+    let body = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(body.run_ranges().all(|(_, c)| c.style.is_none() && c.bold.is_none()));
+}
+
+#[test]
+fn rejected_styles_create_keeps_column_mode_and_the_block() {
+    let mut s = column_doc();
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+    run(&mut s, "select.column", json!({}));
+    run(&mut s, "caret.right", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    assert!(s.column_mode);
+    let sel = s.sel.clone();
+    assert!(s.run("styles.create", &json!({"name": "Accent", "kind": "table"})).is_err());
+    assert!(s.column_mode);
+    assert!(s.column.is_some());
+    assert_eq!(s.sel, sel);
+    // The next arrow key still extends the block.
+    let r = run(&mut s, "caret.right", json!({}));
+    assert_eq!(r["rows"], json!(["bc", "bc"]));
+}
+
+#[test]
 fn find_replace() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "cat dog cat\nCat bird"}));

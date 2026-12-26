@@ -185,6 +185,9 @@ impl Session {
         // The formatting waiting at the caret (⌘B with nothing selected): an undo step restores
         // it, so a command that only changes it is an edit.
         let pending_before = spec.mutates.then(|| self.pending.clone());
+        // Column mode goes with the block the rollback puts back: a rejected command that cleared
+        // it (as most edits do) leaves the next arrow key extending the block again.
+        let column_mode_before = spec.mutates.then_some(self.column_mode);
         // So is the bold waiting at the math caret.
         let math_bold_before = self.math.as_ref().and_then(|m| m.bold);
         // Which document is open. A command that replaces the document (a mail merge) opens a
@@ -371,6 +374,9 @@ impl Session {
                     // The steps the command pushed out are back, so they no longer count as gone.
                     self.undo_evicted = ev;
                     self.column = c;
+                    if let Some(mode) = column_mode_before {
+                        self.column_mode = mode;
+                    }
                     // Its step is gone with them: its undo group has none to merge into.
                     if pushed {
                         self.join_anchor = false;

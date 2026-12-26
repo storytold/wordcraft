@@ -238,11 +238,18 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         // A character style samples a selection at its first character, as Update to Match does:
         // at a run boundary the focus's run lies to the left, outside a backward selection.
         // A column block samples the start of its first piece, which is what the style is applied to.
-        let start = crate::cmd::format::column_rows(s).and_then(|rows| rows.into_iter().next()).map_or_else(|| s.sel.ordered().0, |(a, _)| a);
-        let direct = if kind == StyleKind::Paragraph || s.sel.is_collapsed() {
-            para.props_at(s.sel.focus.off)
+        // A selected text box frame samples the start of its own text, which is what the style is applied to.
+        let start = if kind == StyleKind::Character {
+            crate::cmd::format::column_rows(s)
+                .and_then(|rows| rows.into_iter().next().map(|(a, _)| a))
+                .or_else(|| crate::cmd::format::selected_text_box(s).map(|(a, _)| a))
+                .or_else(|| (!s.sel.is_collapsed()).then(|| s.sel.ordered().0))
         } else {
-            s.doc.para_at(&start).map_or_else(|| para.props_at(s.sel.focus.off), |p| p.props_of_char(start.off))
+            None
+        };
+        let direct = match start.as_ref().and_then(|start| s.doc.para_at(start).map(|p| p.props_of_char(start.off))) {
+            Some(props) => props,
+            None => para.props_at(s.sel.focus.off),
         }
         .clone()
         .without_symbol();

@@ -235,7 +235,7 @@ fn target(s: &Session) -> Option<(Pos, Pos)> {
 
 /// A text box selected as an object (its frame, not text in it): all its text, which Word's Font
 /// group formats then, instead of the box's anchor in the text around it.
-fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
+pub(super) fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
     let (_, InlineObject::Shape { story: Some(id), .. }) = super::objects::object_selection(s)? else { return None };
     let story = StoryRef::Part(*id);
     s.doc.parts.get(id).filter(|p| p.kind == PartKind::TextBox).map(|_| (s.doc.start_of(story), s.doc.end_of(story)))
