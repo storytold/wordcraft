@@ -94,6 +94,8 @@ pub(crate) const NS_DS: &str = "http://schemas.openxmlformats.org/officeDocument
 pub(crate) const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 /// The DrawingML chart namespace (`c:chartSpace`, `c:plotArea`, ...).
 pub(crate) const NS_C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+/// The Office 2013 chart extension namespace (`c15:formulaRef`, `c15:sqref`, ...).
+pub(crate) const NS_C15: &str = "http://schemas.microsoft.com/office/drawing/2012/chart";
 /// The DrawingML picture namespace (`pic:pic`, `pic:spPr`, ...).
 pub(crate) const NS_PIC: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 /// The bibliography namespace (`b:Sources`).

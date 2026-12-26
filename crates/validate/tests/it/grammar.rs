@@ -1931,6 +1931,195 @@ fn chart_reference_missing_formula_emits_required_child_without_extension_suppre
 }
 
 #[test]
+fn chart_series_tx_strref_formularef_measured_shape_suppresses_only_missing_formula() {
+    const C15: &str = "http://schemas.microsoft.com/office/drawing/2012/chart";
+    const URI: &str = "{02D57815-91ED-43cb-92C2-25804820EDAC}";
+
+    let bar_tx = |str_ref_body: &str| {
+        chart_doc(&format!(
+            r#"<c:barChart><c:barDir/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef>{str_ref_body}</c:strRef></c:tx></c:ser><c:axId/><c:axId/></c:barChart>"#
+        ))
+    };
+
+    for (label, doc) in [
+        (
+            "measured shape with strCache and non-empty c15:formulaRef",
+            bar_tx(&format!(
+                r#"<c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Series 1</c:v></c:pt></c:strCache><c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>'[Grafikler (1).xlsx]Sayfa1'!$B$1</c15:sqref></c15:formulaRef></c:ext></c:extLst>"#
+            )),
+        ),
+        (
+            "measured shape minimal without strCache",
+            bar_tx(&format!(
+                r#"<c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$B$1</c15:sqref></c15:formulaRef></c:ext></c:extLst>"#
+            )),
+        ),
+        (
+            "measured shape with entity-escaped sqref text",
+            bar_tx(&format!(
+                r#"<c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>&apos;Sheet 1&apos;!$B$1</c15:sqref></c15:formulaRef></c:ext></c:extLst>"#
+            )),
+        ),
+        (
+            "measured shape with CDATA sqref text",
+            bar_tx(&format!(
+                r#"<c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref><![CDATA[Sheet1!$B$1]]></c15:sqref></c15:formulaRef></c:ext></c:extLst>"#
+            )),
+        ),
+        (
+            "measured shape in another ordinary series type (lineChart)",
+            chart_doc(&format!(
+                r#"<c:lineChart><c:grouping/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$B$1</c15:sqref></c15:formulaRef></c:ext></c:extLst></c:strRef></c:tx></c:ser><c:axId/><c:axId/></c:lineChart>"#
+            )),
+        ),
+        ("plain c:f control", bar_tx("<c:f>Sheet1!$B$1</c:f>")),
+    ] {
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(grammar_findings(&report).is_empty(), "{label}: {:?}", report.findings);
+    }
+
+    // Suppression is scoped to the `c:f` required-child clause only: an illegal child on
+    // the same `c:strRef` frame still reports GRAMMAR-CHILD-NOT-ALLOWED.
+    let illegal_child = validate(&bar_tx(&format!(
+        r#"<c:v>not-allowed</c:v><c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$B$1</c15:sqref></c15:formulaRef></c:ext></c:extLst>"#
+    )));
+    assert_eq!(illegal_child.verdict, Verdict::Pass, "{illegal_child:?}");
+    assert!(rule_findings(&illegal_child, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", illegal_child.findings);
+    let not_allowed = rule_findings(&illegal_child, "GRAMMAR-CHILD-NOT-ALLOWED");
+    assert_eq!(not_allowed.len(), 1, "{not_allowed:?}");
+    assert!(not_allowed[0].message.contains("c:v") && not_allowed[0].message.contains("c:strRef"), "{:?}", not_allowed[0]);
+}
+
+#[test]
+fn chart_strref_formularef_controls_keep_missing_formula_warning() {
+    const C15: &str = "http://schemas.microsoft.com/office/drawing/2012/chart";
+    const URI: &str = "{02D57815-91ED-43cb-92C2-25804820EDAC}";
+
+    let bar_tx = |str_ref_body: &str| {
+        chart_doc(&format!(
+            r#"<c:barChart><c:barDir/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef>{str_ref_body}</c:strRef></c:tx></c:ser><c:axId/><c:axId/></c:barChart>"#
+        ))
+    };
+    let bar_tx_ext = |ext_content: &str| bar_tx(&format!(r#"<c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}">{ext_content}</c:ext></c:extLst>"#));
+
+    // Chart title `c:tx` selects `c:CT_Tx` (not ordinary-series `c:CT_SerTx`).
+    let mut title_tx = Doc::minimal();
+    title_tx.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:title><c:tx><c:strRef><c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$A$1</c15:sqref></c15:formulaRef></c:ext></c:extLst></c:strRef></c:tx></c:title><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart></c:chartSpace>"#
+        ),
+    );
+
+    // Short stack: `c:strRef` at part root (< 4 open ancestors above `c15:formulaRef`).
+    let mut short_stack = Doc::minimal();
+    short_stack.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        format!(
+            r#"<?xml version="1.0"?><c:strRef xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$B$1</c15:sqref></c15:formulaRef></c:ext></c:extLst></c:strRef>"#
+        ),
+    );
+
+    let cases: [(&str, Doc); 17] = [
+        // (a) No extension at all.
+        ("no extension (empty strRef)", bar_tx("")),
+        ("no extension (strCache only)", bar_tx(r#"<c:strCache><c:ptCount val="0"/></c:strCache>"#)),
+        // (b) Empty c15:formulaRef payload variants.
+        (
+            "empty self-closing c15:formulaRef under unrelated URI",
+            bar_tx(&format!(
+                r#"<c:extLst><c:ext uri="{{00000000-0000-0000-0000-000000000000}}" xmlns:c15="{C15}"><c15:formulaRef/></c:ext></c:extLst>"#
+            )),
+        ),
+        ("empty open/close c15:formulaRef", bar_tx_ext("<c15:formulaRef></c15:formulaRef>")),
+        ("whitespace-only c15:formulaRef", bar_tx_ext("<c15:formulaRef>   </c15:formulaRef>")),
+        ("empty self-closing c15:sqref", bar_tx_ext("<c15:formulaRef><c15:sqref/></c15:formulaRef>")),
+        ("whitespace-only c15:sqref", bar_tx_ext("<c15:formulaRef><c15:sqref>  &#x20;  </c15:sqref></c15:formulaRef>")),
+        ("bare text in c15:formulaRef without c15:sqref", bar_tx_ext("<c15:formulaRef>Sheet1!$B$1</c15:formulaRef>")),
+        (
+            "foreign child inside c15:formulaRef",
+            bar_tx_ext(r#"<c15:formulaRef><x:other xmlns:x="urn:foreign">Sheet1!$B$1</x:other></c15:formulaRef>"#),
+        ),
+        (
+            "nested foreign wrapper inside c15:sqref",
+            bar_tx_ext(r#"<c15:formulaRef><c15:sqref><x:wrap xmlns:x="urn:foreign">Sheet1!$B$1</x:wrap></c15:sqref></c15:formulaRef>"#),
+        ),
+        // (c) Foreign wrappers between c:strRef and c15:formulaRef (including REVIEW.md §2 x:a/x:b).
+        (
+            "foreign x:a/x:b wrapper with empty c15:formulaRef",
+            bar_tx(&format!(r#"<x:a xmlns:x="urn:foreign"><x:b><c15:formulaRef xmlns:c15="{C15}"/></x:b></x:a>"#)),
+        ),
+        (
+            "foreign x:a/x:b wrapper with non-empty c15:formulaRef",
+            bar_tx(&format!(
+                r#"<x:a xmlns:x="urn:foreign"><x:b><c15:formulaRef xmlns:c15="{C15}"><c15:sqref>Sheet1!$B$1</c15:sqref></c15:formulaRef></x:b></x:a>"#
+            )),
+        ),
+        (
+            "foreign wrapper between c:extLst and c:ext",
+            bar_tx(&format!(
+                r#"<c:extLst><x:wrap xmlns:x="urn:foreign"><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$B$1</c15:sqref></c15:formulaRef></c:ext></x:wrap></c:extLst>"#
+            )),
+        ),
+        (
+            "foreign wrapper inside c:ext",
+            bar_tx_ext(r#"<x:wrap xmlns:x="urn:foreign"><c15:formulaRef><c15:sqref>Sheet1!$B$1</c15:sqref></c15:formulaRef></x:wrap>"#),
+        ),
+        // (d) c15:other sibling in ordinary series context (filtered-series case stays in base test).
+        ("ordinary series with c15:other extension", bar_tx_ext("<c15:other/>")),
+        // (e) Outside ordinary series c:tx/c:strRef context.
+        ("chart title c:tx/c:strRef (CT_Tx, not CT_SerTx)", title_tx),
+        ("short stack root c:strRef", short_stack),
+    ];
+
+    for (label, doc) in cases {
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        let all = grammar_findings(&report);
+        assert_eq!(all.len(), 1, "{label}: {all:?}");
+        assert_eq!(all[0].rule, "GRAMMAR-REQUIRED-CHILD", "{label}: {:?}", all[0]);
+        assert!(all[0].message.contains("c:strRef") && all[0].message.contains("c:f"), "{label}: {:?}", all[0]);
+    }
+
+    // Category `c:cat/c:strRef` is outside `c:tx` even inside an ordinary series.
+    let cat_strref = validate(&chart_doc(&format!(
+        r#"<c:barChart><c:barDir/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$A$2:$A$5</c15:sqref></c15:formulaRef></c:ext></c:extLst></c:strRef></c:cat></c:ser><c:axId/><c:axId/></c:barChart>"#
+    )));
+    assert_eq!(cat_strref.verdict, Verdict::Pass, "{cat_strref:?}");
+    let cat_all = grammar_findings(&cat_strref);
+    assert_eq!(cat_all.len(), 1, "{cat_all:?}");
+    assert_eq!(cat_all[0].rule, "GRAMMAR-REQUIRED-CHILD");
+    assert!(cat_all[0].message.contains("c:strRef") && cat_all[0].message.contains("c:f"), "{:?}", cat_all[0]);
+}
+
+#[test]
+fn chart_numref_and_multilvlstrref_formularef_guards_keep_missing_formula_warning() {
+    const C15: &str = "http://schemas.microsoft.com/office/drawing/2012/chart";
+    const URI: &str = "{02D57815-91ED-43cb-92C2-25804820EDAC}";
+
+    let ext = format!(
+        r#"<c:extLst><c:ext uri="{URI}" xmlns:c15="{C15}"><c15:formulaRef><c15:sqref>Sheet1!$B$2:$B$5</c15:sqref></c15:formulaRef></c:ext></c:extLst>"#
+    );
+    for (label, ref_name, series_child) in [
+        ("c:numRef under c:val", "c:numRef", format!("<c:val><c:numRef>{ext}</c:numRef></c:val>")),
+        ("c:multiLvlStrRef under c:cat", "c:multiLvlStrRef", format!("<c:cat><c:multiLvlStrRef>{ext}</c:multiLvlStrRef></c:cat>")),
+    ] {
+        let doc = chart_doc(&format!(
+            r#"<c:barChart><c:barDir/><c:ser><c:idx val="0"/><c:order val="0"/>{series_child}</c:ser><c:axId/><c:axId/></c:barChart>"#
+        ));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        let all = grammar_findings(&report);
+        assert_eq!(all.len(), 1, "{label}: {all:?}");
+        assert_eq!(all[0].rule, "GRAMMAR-REQUIRED-CHILD", "{label}: {:?}", all[0]);
+        assert!(all[0].message.contains(ref_name) && all[0].message.contains("c:f"), "{label}: {:?}", all[0]);
+    }
+}
+
+#[test]
 fn fallback_coverage_note_quiet_for_min_zero_unbounded_names_and_emitted_for_rpr() {
     // Under an unmodelled foreign parent, all four childless formatting/table names and all five
     // WML min-0/unbounded names enter union-fallback mode without emitting a "cardinality not

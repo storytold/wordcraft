@@ -1576,6 +1576,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     out.malformed = Some(msg.to_string());
                     break;
                 }
+                observe_grammar_text(&mut grammar, e.as_ref());
             }
             Ok(Event::DocType(e)) => {
                 if doctype_seen || !state.frames.is_empty() || root_count > 0 {
@@ -1614,6 +1615,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 }) {
                     break;
                 }
+                observe_grammar_general_ref(&mut grammar, e.as_ref());
             }
             // CDATA outside the document element, or a declaration that is not the part's first event
             // (like in the OPC walk, `parse_opc_children`), or one that is not well-formed.
@@ -1622,6 +1624,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     out.malformed = Some(msg.to_string());
                     break;
                 }
+                observe_grammar_cdata(&mut grammar, &ev);
             }
             Ok(_) => {}
         }
@@ -5472,9 +5475,59 @@ fn misplaced_markup_problem(ev: &Event<'_>, event: usize, outside_root: bool) ->
     }
 }
 
+/// Check whether raw XML bytes consist entirely of XML 1.0 whitespace characters.
+fn is_whitespace_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
 /// Check whether the text event consists entirely of XML whitespace characters.
 pub(crate) fn is_whitespace(e: &quick_xml::events::BytesText) -> bool {
-    e.as_ref().iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    is_whitespace_bytes(e.as_ref())
+}
+
+/// Forward non-whitespace text bytes to the grammar walk.
+fn observe_grammar_text(grammar: &mut GrammarWalk, bytes: &[u8]) {
+    if !is_whitespace_bytes(bytes) {
+        grammar.observe_non_empty_text();
+    }
+}
+
+/// Forward non-whitespace CDATA events to the grammar walk.
+fn observe_grammar_cdata(grammar: &mut GrammarWalk, ev: &Event<'_>) {
+    if let Event::CData(e) = ev {
+        observe_grammar_text(grammar, e.as_ref());
+    }
+}
+
+/// Forward non-whitespace predefined-entity or numeric character references to the grammar walk.
+fn observe_grammar_general_ref(grammar: &mut GrammarWalk, content: &[u8]) {
+    if general_ref_is_non_whitespace_text(content) {
+        grammar.observe_non_empty_text();
+    }
+}
+
+/// Whether a `quick_xml` `Event::GeneralRef` body (without `&` / `;`) denotes a
+/// non-whitespace XML 1.0 character via a predefined entity or valid numeric
+/// character reference.
+fn general_ref_is_non_whitespace_text(content: &[u8]) -> bool {
+    if let Some(rest) = content.strip_prefix(b"#") {
+        let (radix, digits) = match rest.strip_prefix(b"x") {
+            Some(hex) => (16u32, hex),
+            None => (10u32, rest),
+        };
+        if digits.is_empty() {
+            return false;
+        }
+        let mut value: u32 = 0;
+        for &b in digits {
+            let Some(d) = digit(b, radix) else {
+                return false;
+            };
+            value = value.saturating_mul(radix).saturating_add(d);
+        }
+        return xml_char_ok(value) && !matches!(value, 0x9 | 0xA | 0xD | 0x20);
+    }
+    matches!(content, b"lt" | b"gt" | b"amp" | b"apos" | b"quot")
 }
 
 enum GeneralRefOutcome {
