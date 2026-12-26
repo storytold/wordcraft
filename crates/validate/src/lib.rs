@@ -1859,9 +1859,10 @@ fn check_owner_note_pr(
 }
 
 /// `CONTENTPART-TYPE` (MS-OI29500 Part 1 §17.3.3.2 note (a)): each
-/// `w:contentPart` element's relationship must reach a part whose effective
-/// content type is `text/xml`; Word fails to load the document otherwise.
-/// The effective type comes from `ContentTypes::of`, where a part Override
+/// `w:contentPart` element's relationship must reach a part whose declared
+/// content type is an exact case-insensitive match for `text/xml` (full
+/// value, parameters included); Word fails to load the document otherwise.
+/// The declared type comes from `ContentTypes::entry`, where a part Override
 /// beats the extension Default (OPC §9.1.2). A relationship id the owner
 /// does not define is REL-REF-MISSING's finding, and an undeclared target
 /// is CT-UNDECLARED's; this check judges only a resolved, declared type.
@@ -1888,7 +1889,7 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
             let Some(target) = &rel.target_abs else { continue };
             let Some(ct) = pkg.content_types.entry(target) else { continue };
-            if ct.essence() != "text/xml" {
+            if !ct.value().eq_ignore_ascii_case("text/xml") {
                 acc.add(
                     &CONTENTPART_TYPE,
                     Some(owner.clone()),
@@ -11085,6 +11086,10 @@ mod budget_tests {
         );
     }
 
+    /// `CONTENTPART-TYPE` stays full-value case-insensitive exact against `text/xml`:
+    /// exact `text/xml` and parameter-free `TEXT/XML` pass, while parameter-bearing variants
+    /// fire `CONTENTPART-TYPE` with the normalized `ct.value()` (essence lowercased at parse
+    /// time, parameters preserved verbatim).
     #[test]
     fn parameter_bearing_text_xml_matches_contentpart_type() {
         let active_body = r#"<w:p><w:r><w:contentPart r:id="r1"/></w:r></w:p>"#;
@@ -11100,9 +11105,30 @@ mod budget_tests {
             };
             let control = run("text/xml");
             assert_eq!(control.verdict, Verdict::Pass, "{label} control: {control:?}");
-            for ct in ["text/xml; charset=utf-8", "TEXT/XML; Charset=UTF-8", "text/xml ; charset=utf-8"] {
+            assert!(!control.findings.iter().any(|f| f.rule == "CONTENTPART-TYPE"), "{label} control must not emit CONTENTPART-TYPE: {control:?}");
+
+            let upper_control = run("TEXT/XML");
+            assert_eq!(upper_control.verdict, Verdict::Pass, "{label} TEXT/XML control: {upper_control:?}");
+            assert_eq!(finding_signature(&upper_control), finding_signature(&control), "{label} TEXT/XML: {upper_control:?}");
+
+            for (ct, expected_display) in [
+                ("text/xml; charset=utf-8", "text/xml; charset=utf-8"),
+                ("TEXT/XML; Charset=UTF-8", "text/xml; Charset=UTF-8"),
+                ("text/xml ; charset=utf-8", "text/xml ; charset=utf-8"),
+            ] {
                 let report = run(ct);
-                assert_eq!(finding_signature(&report), finding_signature(&control), "{label} {ct}: {report:?}");
+                assert_eq!(report.verdict, Verdict::Fail, "{label} {ct} must fail: {report:?}");
+                let cp_findings: Vec<_> = report.findings.iter().filter(|f| f.rule == "CONTENTPART-TYPE").collect();
+                let [finding] = cp_findings.as_slice() else {
+                    panic!("{label} {ct} must produce exactly one CONTENTPART-TYPE finding: {report:?}");
+                };
+                assert_eq!(finding.part.as_deref(), Some("word/document.xml"), "{label} {ct}: {report:?}");
+                assert_eq!(finding.severity, Severity::Error, "{label} {ct}: {report:?}");
+                assert!(
+                    finding.message.contains(&format!("whose content type is {expected_display}, not text/xml")),
+                    "{label} {ct}: CONTENTPART-TYPE must report normalized ct.value() verbatim: {}",
+                    finding.message
+                );
             }
         }
     }
