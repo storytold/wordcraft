@@ -39,6 +39,7 @@ mod table_first_line;
 mod textbox;
 mod times_twin_fallback;
 mod tracked_effects;
+mod underline;
 mod vertical;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
