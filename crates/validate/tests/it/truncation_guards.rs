@@ -4256,3 +4256,338 @@ fn hidden_rels_twin_keeps_measured_doctype_grade_in_both_orders_without_tainting
         "XML-MALFORMED must not adopt DOCTYPE's adverse-grade policy under hidden rels twin: {f_mal:?}"
     );
 }
+
+/// PR #8303 fix round 2, finding 6: when `_rels/.rels` cannot be decompressed (or lies past the
+/// entry cap), `established_custom_xml_targets` must seed its walk from canonical relationships
+/// parts so a `customXml` item reached through a readable `.rels` part keeps its measured
+/// `Error / ByConstruction` (`Verdict::Fail`) DOCTYPE grade instead of dropping to `Warning`.
+/// Controls: a readable `_rels/.rels` keeps the same `Error / Fail` grade, and an unreadable
+/// `_rels/.rels` with no `customXml` link anywhere keeps `Warning / Incomplete`.
+#[test]
+fn fix2_finding6_unreadable_root_rels_preserves_custom_xml_doctype_error() {
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let cx_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
+
+    let mut linked_doc = common::Doc::minimal();
+    linked_doc.set_doc_rels(&cx_rel);
+    linked_doc.set("customXml/item1.xml", item.clone());
+    let readable_zip = linked_doc.build();
+
+    // 1. Corrupt `_rels/.rels` so it cannot be decompressed: customXml item must keep Error / Fail.
+    let corrupt_root_zip = common::corrupt_entry_data(&readable_zip, "_rels/.rels");
+    let corrupt_report = validate_bytes(&corrupt_root_zip);
+    assert!(
+        corrupt_report.coverage_notes.iter().any(|n| n.contains("_rels/.rels") && n.contains("could not be decompressed")),
+        "expected unreadable _rels/.rels coverage note: {:?}",
+        corrupt_report.coverage_notes
+    );
+    let f_corrupt = corrupt_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("expected XML-DOCTYPE on customXml/item1.xml: {corrupt_report:?}"));
+    assert_eq!(
+        (f_corrupt.severity, f_corrupt.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "unreadable _rels/.rels must preserve measured Error grade for customXml/item1.xml: {f_corrupt:?}"
+    );
+    assert!(f_corrupt.message.contains("see corpus/EVIDENCE.md"), "expected measured cell message: {f_corrupt:?}");
+    assert_eq!(corrupt_report.verdict, Verdict::Fail, "expected Fail with unreadable _rels/.rels: {corrupt_report:?}");
+
+    // 1b. `_rels/.rels` beyond the 20,000-entry cap (unexamined root in archive suffix): same Error / Fail.
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let mut suffix_root_entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&cx_rel)),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ];
+    let pad = ENTRY_LIMIT - suffix_root_entries.len();
+    push_bin_fillers(&mut suffix_root_entries, pad);
+    suffix_root_entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    let suffix_report = validate_bytes(&stored_zip(&suffix_root_entries));
+    let f_suffix = suffix_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("suffix root: expected XML-DOCTYPE on customXml/item1.xml: {suffix_report:?}"));
+    assert_eq!(
+        (f_suffix.severity, f_suffix.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "suffix _rels/.rels must preserve measured Error grade for customXml/item1.xml: {f_suffix:?}"
+    );
+    assert_eq!(suffix_report.verdict, Verdict::Fail, "suffix root: {suffix_report:?}");
+
+    // 2. Control: readable `_rels/.rels` keeps the same Error / Fail grade.
+    let readable_report = validate_bytes(&readable_zip);
+    let f_readable = readable_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("readable control: expected XML-DOCTYPE: {readable_report:?}"));
+    assert_eq!((f_readable.severity, f_readable.evidence), (Severity::Error, Evidence::ByConstruction));
+    assert_eq!(readable_report.verdict, Verdict::Fail);
+
+    // 3. Control: unreadable `_rels/.rels` with NO customXml link anywhere stays Warning / Incomplete.
+    let mut unlinked_doc = common::Doc::minimal();
+    unlinked_doc.set("customXml/item1.xml", item);
+    let unlinked_corrupt = common::corrupt_entry_data(&unlinked_doc.build(), "_rels/.rels");
+    let unlinked_report = validate_bytes(&unlinked_corrupt);
+    let f_unlinked = unlinked_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("unlinked control: expected XML-DOCTYPE: {unlinked_report:?}"));
+    assert_eq!((f_unlinked.severity, f_unlinked.evidence), (Severity::Warning, Evidence::ByConstruction));
+    assert!(!f_unlinked.message.contains("see corpus/EVIDENCE.md"), "unlinked control must use UNMEASURED: {f_unlinked:?}");
+    assert_eq!(unlinked_report.verdict, Verdict::Incomplete, "unlinked control: {unlinked_report:?}");
+}
+
+/// PR #8303 fix round 2, finding 7: `check_typed_targets` must skip relationships whose
+/// `TargetMode` is unresolved (`Rel::mode_unresolved`), matching `REL-DANGLING`, while an explicit
+/// `TargetMode="Internal"` control under the same malformed DTD still emits `REL-TYPED`.
+#[test]
+fn fix2_finding7_unresolved_target_mode_skips_typed_targets() {
+    let rels_with_unresolved_dtd = |rel_body: &str| {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ELEMENT Relationships GARBAGE>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel_body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    let ct_hdr = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/header1.xml", "application/octet-stream")]);
+    let hdr_body = format!(r#"<?xml version="1.0"?><w:hdr {NS}/>"#).into_bytes();
+    let run_typed_targets = |mode_attr: &str| {
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct_hdr.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                rels_with_unresolved_dtd(&format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"{mode_attr}/>"#)),
+            ),
+            ("word/header1.xml".to_string(), hdr_body.clone()),
+        ]))
+    };
+    let tt_unresolved = run_typed_targets("");
+    assert!(!fix2_has_rule(&tt_unresolved, "REL-TYPED"), "check_typed_targets must skip mode_unresolved: {tt_unresolved:?}");
+    assert_eq!(tt_unresolved.verdict, Verdict::Incomplete, "check_typed_targets unresolved: {tt_unresolved:?}");
+    let tt_internal = run_typed_targets(r#" TargetMode="Internal""#);
+    assert!(fix2_has_rule(&tt_internal, "REL-TYPED"), "check_typed_targets internal control must error: {tt_internal:?}");
+    assert_eq!(tt_internal.verdict, Verdict::Fail, "check_typed_targets internal: {tt_internal:?}");
+}
+
+/// PR #8303 fix round 2, finding 7: `check_typed_content` must skip relationships whose
+/// `TargetMode` is unresolved (`Rel::mode_unresolved`), matching `REL-DANGLING`, while an explicit
+/// `TargetMode="Internal"` control under the same malformed DTD still emits `CT-MISMATCH`.
+#[test]
+fn fix2_finding7_unresolved_target_mode_skips_typed_content() {
+    let rels_with_unresolved_dtd = |rel_body: &str| {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ELEMENT Relationships GARBAGE>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel_body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    let ct_set = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/settings.xml", "application/octet-stream")]);
+    let set_body = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let run_typed_content = |mode_attr: &str| {
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct_set.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                rels_with_unresolved_dtd(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"{mode_attr}/>"#)),
+            ),
+            ("word/settings.xml".to_string(), set_body.clone()),
+        ]))
+    };
+    let tc_unresolved = run_typed_content("");
+    assert!(!fix2_has_rule(&tc_unresolved, "CT-MISMATCH"), "check_typed_content must skip mode_unresolved: {tc_unresolved:?}");
+    assert_eq!(tc_unresolved.verdict, Verdict::Incomplete, "check_typed_content unresolved: {tc_unresolved:?}");
+    let tc_internal = run_typed_content(r#" TargetMode="Internal""#);
+    assert!(fix2_has_rule(&tc_internal, "CT-MISMATCH"), "check_typed_content internal control must error: {tc_internal:?}");
+    assert_eq!(tc_internal.verdict, Verdict::Fail, "check_typed_content internal: {tc_internal:?}");
+}
+
+/// PR #8303 fix round 2, finding 7: `check_typed_image_refs` (isolated on a header part so
+/// `check_typed_targets` does not participate) must skip relationships whose `TargetMode` is
+/// unresolved (`Rel::mode_unresolved`) — emitting neither the mistyped-target `REL-TYPED` Error
+/// nor the external-relationship `REL-TYPED` Error — while explicit `Internal` / `External`
+/// controls under the same malformed DTD still emit their respective `REL-TYPED` Errors.
+#[test]
+fn fix2_finding7_unresolved_target_mode_skips_typed_image_refs() {
+    let rels_with_unresolved_dtd = |rel_body: &str| {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ELEMENT Relationships GARBAGE>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel_body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    let ct_img = common::content_types_xml(&[("bin", "application/octet-stream"), ("png", "image/png")], &[("/word/header1.xml", common::CT_HEADER)]);
+    let hdr_blip = format!(
+        r#"<?xml version="1.0"?><w:hdr {NS} xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:p><w:r><a:blip r:embed="rImg"/></w:r></w:p></w:hdr>"#
+    )
+    .into_bytes();
+    let doc_rels_hdr = common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#));
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let run_image_refs = |target: &str, mode_attr: &str| {
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct_img.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_hdr.clone()),
+            ("word/header1.xml".to_string(), hdr_blip.clone()),
+            (
+                "word/_rels/header1.xml.rels".to_string(),
+                rels_with_unresolved_dtd(&format!(r#"<Relationship Id="rImg" Type="{R_NS}/image" Target="{target}"{mode_attr}/>"#)),
+            ),
+            ("word/media/not_image.bin".to_string(), b"not-an-image".to_vec()),
+            ("word/media/pic.png".to_string(), png.clone()),
+        ]))
+    };
+    let img_unresolved_bad = run_image_refs("media/not_image.bin", "");
+    assert!(!fix2_has_rule(&img_unresolved_bad, "REL-TYPED"), "check_typed_image_refs must skip mode_unresolved: {img_unresolved_bad:?}");
+    assert_eq!(img_unresolved_bad.verdict, Verdict::Incomplete, "check_typed_image_refs unresolved bad: {img_unresolved_bad:?}");
+    let img_internal_bad = run_image_refs("media/not_image.bin", r#" TargetMode="Internal""#);
+    assert!(fix2_has_rule(&img_internal_bad, "REL-TYPED"), "check_typed_image_refs internal control must error: {img_internal_bad:?}");
+    assert_eq!(img_internal_bad.verdict, Verdict::Fail, "check_typed_image_refs internal bad: {img_internal_bad:?}");
+    let img_unresolved_ok = run_image_refs("media/pic.png", "");
+    assert!(!fix2_has_rule(&img_unresolved_ok, "REL-TYPED"), "mode_unresolved must not draw external-image REL-TYPED: {img_unresolved_ok:?}");
+    assert_eq!(img_unresolved_ok.verdict, Verdict::Incomplete, "check_typed_image_refs unresolved ok: {img_unresolved_ok:?}");
+    let img_external = run_image_refs("media/pic.png", r#" TargetMode="External""#);
+    assert!(
+        img_external.findings.iter().any(|f| f.rule == "REL-TYPED" && f.message.contains("external relationship")),
+        "explicit External control must still draw external-image REL-TYPED: {img_external:?}"
+    );
+}
+
+/// PR #8303 fix round 2, finding 9: a past-cap duplicate of `word/settings.xml` (or
+/// `word/footnotes.xml`) must withhold `NOTE-PR-LISTING` (resp. `NOTE-PR-DANGLING`) in both ZIP
+/// orders, while an unrelated padding duplicate past the cap leaves the note join active.
+#[test]
+fn fix2_finding9_past_cap_duplicate_settings_and_footnotes_withhold_note_pr() {
+    let ct_notes = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/settings.xml", common::CT_SETTINGS), ("/word/footnotes.xml", common::CT_FOOTNOTES)],
+    );
+    let doc_rels_notes = common::rels_xml(&format!(
+        r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>
+           <Relationship Id="rF" Type="{R_NS}/footnotes" Target="footnotes.xml"/>"#
+    ));
+    let settings_unlisted = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let settings_listed =
+        format!(r#"<?xml version="1.0"?><w:settings {NS}><w:footnotePr><w:footnote w:id="-1"/></w:footnotePr></w:settings>"#).into_bytes();
+    let footnotes_special =
+        format!(r#"<?xml version="1.0"?><w:footnotes {NS}><w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+
+    for swap in [false, true] {
+        let (first, second) = if swap { (&settings_listed, &settings_unlisted) } else { (&settings_unlisted, &settings_listed) };
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_notes.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_notes.clone()),
+            ("word/settings.xml".to_string(), first.clone()),
+            ("word/footnotes.xml".to_string(), footnotes_special.clone()),
+        ];
+        let pad = ENTRY_LIMIT - entries.len();
+        push_bin_fillers(&mut entries, pad);
+        entries.push(("word/settingx.xml".to_string(), second.clone()));
+        let zip = common::replace_all(&stored_zip(&entries), b"word/settingx.xml", b"word/settings.xml");
+        let report = validate_bytes(&zip);
+        assert_eq!(report.verdict, Verdict::Incomplete, "dup settings swap={swap}: expected Incomplete: {report:?}");
+        assert!(
+            !fix2_has_rule(&report, "NOTE-PR-LISTING"),
+            "dup settings swap={swap}: past-cap duplicate settings.xml must withhold NOTE-PR-LISTING: {:?}",
+            report.findings
+        );
+    }
+    let mut ctrl_notes = vec![
+        ("[Content_Types].xml".to_string(), ct_notes.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels_notes.clone()),
+        ("word/settings.xml".to_string(), settings_unlisted),
+        ("word/footnotes.xml".to_string(), footnotes_special),
+    ];
+    let pad = ENTRY_LIMIT - ctrl_notes.len();
+    push_bin_fillers(&mut ctrl_notes, pad);
+    ctrl_notes.push(("pad/f00000.xin".to_string(), b"dup".to_vec()));
+    let ctrl_notes_report = validate_bytes(&common::replace_all(&stored_zip(&ctrl_notes), b"pad/f00000.xin", b"pad/f00000.bin"));
+    assert!(fix2_has_rule(&ctrl_notes_report, "NOTE-PR-LISTING"), "unrelated padding dup must keep NOTE-PR-LISTING: {ctrl_notes_report:?}");
+    assert_eq!(ctrl_notes_report.verdict, Verdict::Fail, "unrelated padding dup notes control: {ctrl_notes_report:?}");
+
+    let settings_ref =
+        format!(r#"<?xml version="1.0"?><w:settings {NS}><w:footnotePr><w:footnote w:id="5"/></w:footnotePr></w:settings>"#).into_bytes();
+    let footnotes_empty = format!(r#"<?xml version="1.0"?><w:footnotes {NS}/>"#).into_bytes();
+    let footnotes_with_5 = format!(r#"<?xml version="1.0"?><w:footnotes {NS}><w:footnote w:id="5"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+    for swap in [false, true] {
+        let (first, second) = if swap { (&footnotes_with_5, &footnotes_empty) } else { (&footnotes_empty, &footnotes_with_5) };
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_notes.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_notes.clone()),
+            ("word/settings.xml".to_string(), settings_ref.clone()),
+            ("word/footnotes.xml".to_string(), first.clone()),
+        ];
+        let pad = ENTRY_LIMIT - entries.len();
+        push_bin_fillers(&mut entries, pad);
+        entries.push(("word/footnotez.xml".to_string(), second.clone()));
+        let zip = common::replace_all(&stored_zip(&entries), b"word/footnotez.xml", b"word/footnotes.xml");
+        let report = validate_bytes(&zip);
+        assert_eq!(report.verdict, Verdict::Incomplete, "dup footnotes swap={swap}: expected Incomplete: {report:?}");
+        assert!(
+            !fix2_has_rule(&report, "NOTE-PR-DANGLING"),
+            "dup footnotes swap={swap}: past-cap duplicate footnotes.xml must withhold NOTE-PR-DANGLING: {:?}",
+            report.findings
+        );
+    }
+}
+
+/// PR #8303 fix round 2, finding 9: a past-cap duplicate of `word/styles.xml` must withhold
+/// `REF-STYLE` in both ZIP orders, while an unrelated padding duplicate past the cap leaves
+/// `REF-STYLE` active.
+#[test]
+fn fix2_finding9_past_cap_duplicate_styles_withholds_ref_style() {
+    let ct_styles = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/styles.xml", common::CT_STYLES)]);
+    let doc_style_ref = common::document_xml(r#"<w:p><w:pPr><w:pStyle w:val="CustomHeading"/></w:pPr></w:p>"#);
+    let doc_rels_styles = common::rels_xml(&format!(r#"<Relationship Id="rSt" Type="{R_NS}/styles" Target="styles.xml"/>"#));
+    let styles_missing = format!(r#"<?xml version="1.0"?><w:styles {NS}/>"#).into_bytes();
+    let styles_present =
+        format!(r#"<?xml version="1.0"?><w:styles {NS}><w:style w:type="paragraph" w:styleId="CustomHeading"/></w:styles>"#).into_bytes();
+
+    for swap in [false, true] {
+        let (first, second) = if swap { (&styles_present, &styles_missing) } else { (&styles_missing, &styles_present) };
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_styles.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc_style_ref.clone()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_styles.clone()),
+            ("word/styles.xml".to_string(), first.clone()),
+        ];
+        let pad = ENTRY_LIMIT - entries.len();
+        push_bin_fillers(&mut entries, pad);
+        entries.push(("word/stylex.xml".to_string(), second.clone()));
+        let zip = common::replace_all(&stored_zip(&entries), b"word/stylex.xml", b"word/styles.xml");
+        let report = validate_bytes(&zip);
+        assert_eq!(report.verdict, Verdict::Incomplete, "dup styles swap={swap}: expected Incomplete: {report:?}");
+        assert!(
+            !fix2_has_rule(&report, "REF-STYLE"),
+            "dup styles swap={swap}: past-cap duplicate styles.xml must withhold REF-STYLE: {:?}",
+            report.findings
+        );
+    }
+    let mut ctrl_styles = vec![
+        ("[Content_Types].xml".to_string(), ct_styles),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), doc_style_ref),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels_styles),
+        ("word/styles.xml".to_string(), styles_missing),
+    ];
+    let pad = ENTRY_LIMIT - ctrl_styles.len();
+    push_bin_fillers(&mut ctrl_styles, pad);
+    ctrl_styles.push(("pad/f00000.xin".to_string(), b"dup".to_vec()));
+    let ctrl_styles_report = validate_bytes(&common::replace_all(&stored_zip(&ctrl_styles), b"pad/f00000.xin", b"pad/f00000.bin"));
+    assert!(fix2_has_rule(&ctrl_styles_report, "REF-STYLE"), "unrelated padding dup must keep REF-STYLE: {ctrl_styles_report:?}");
+    assert_eq!(ctrl_styles_report.verdict, Verdict::Incomplete, "unrelated padding dup styles control: {ctrl_styles_report:?}");
+}

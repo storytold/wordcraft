@@ -1275,6 +1275,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
     let mut malformed: Vec<PendingMalformed> = Vec::new();
+    let mut rels_bindings_cache = RelsBindingsCache::default();
     for (entry_index, e) in pkg.entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
@@ -1361,9 +1362,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             entry_consumption_incomplete = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
-        let text_xml_targets =
-            retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions, scanned.content_part_exemptions_capped);
-        let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
+        let text_xml_targets = retain_skipped_text_xml_refs(
+            pkg,
+            &e.name,
+            &mut scanned.content_part_exemptions,
+            scanned.content_part_exemptions_capped,
+            &mut rels_bindings_cache,
+        );
+        let ink_targets =
+            retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped, &mut rels_bindings_cache);
         let exempt_room = acc.limits.facts.saturating_sub(content_part_exemptions_total);
         let skipped_ids: HashSet<RelId> = scanned.content_part_exemptions.iter().take(exempt_room).cloned().collect();
         let skipped_pooled_capped = append_content_parts(
@@ -1707,15 +1714,72 @@ fn binding_targets_content_type(pkg: &Package, bindings: &package::RelationshipB
     }
 }
 
+/// Cached first-declaration bindings and qualifying-target flags for all loaded `.rels` bodies
+/// sharing one lowercased relationships part name.
+struct CachedRelsBindings<'a> {
+    bodies: Vec<package::RelationshipBindings<'a>>,
+    has_text_xml: Option<bool>,
+    has_ink_ml: Option<bool>,
+}
+
+/// Per-validation cache of [`package::RelationshipBindings`] keyed by lowercased `.rels` name,
+/// ensuring [`retain_skipped_text_xml_refs`] and [`retain_native_ink_refs`] build each `.rels`
+/// body's bindings map (and scan its qualifying targets) at most once per package validation.
+#[derive(Default)]
+struct RelsBindingsCache<'a> {
+    rels_by_name: Option<HashMap<String, Vec<usize>>>,
+    entries: HashMap<String, CachedRelsBindings<'a>>,
+}
+
+impl<'a> RelsBindingsCache<'a> {
+    fn get_or_build(&mut self, pkg: &'a Package, rels_key: String) -> &mut CachedRelsBindings<'a> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*1,field.rels*2,field.rels_by_name*1,type.HashMap*2,type.Vec*1";
+            scope: "per-validation cache of first-declaration relationship bindings keyed by lowercased .rels name";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "preserve exact per-body first-wins bindings for all matching loaded .rels bodies";
+            package_loss: "independent";
+        }
+
+        match self.entries.entry(rels_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(vacant) => {
+                let rels_by_name = self.rels_by_name.get_or_insert_with(|| {
+                    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+                    for (i, rp) in pkg.rels.iter().enumerate() {
+                        map.entry(rp.name.to_ascii_lowercase()).or_default().push(i);
+                    }
+                    map
+                });
+                let bodies = rels_by_name
+                    .get(vacant.key())
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .map(|&i| {
+                                #[cfg(test)]
+                                cr8303_fix2_tests::record_rels_bindings_cache_build();
+                                package::relationship_bindings(&pkg.rels[i])
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vacant.insert(CachedRelsBindings { bodies, has_text_xml: None, has_ink_ml: None })
+            }
+        }
+    }
+}
+
 /// Retain only skipped references whose first-wins relationship resolves to text/xml in at least
 /// one loaded relationships body for `owner`, and report whether any such body has a `text/xml`
 /// target.
 /// Word for the web opens that pairing but refuses editing an application/octet-stream target;
 /// skipped content must retain CT-MISMATCH for other types without gaining CONTENTPART-TYPE.
-fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capped: bool) -> bool {
+fn retain_skipped_text_xml_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec<RelId>, capped: bool, cache: &mut RelsBindingsCache<'a>) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.Vec*2";
+        collections: "field.bodies*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1725,14 +1789,17 @@ fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>
     if ids.is_empty() && !capped {
         return false;
     }
-    let rels_name = rels_part_name(owner);
-    let bodies: Vec<_> = pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case(&rels_name)).map(package::relationship_bindings).collect();
-    if bodies.is_empty() {
+    let rels_key = rels_part_name(owner).to_ascii_lowercase();
+    let cached = cache.get_or_build(pkg, rels_key);
+    if cached.bodies.is_empty() {
         ids.clear();
         return false;
     }
-    let text_xml_targets = capped && bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml")));
-    ids.retain(|id| bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "text/xml")));
+    let text_xml_targets = capped
+        && *cached
+            .has_text_xml
+            .get_or_insert_with(|| cached.bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml"))));
+    ids.retain(|id| cached.bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "text/xml")));
     text_xml_targets
 }
 
@@ -1740,10 +1807,10 @@ fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>
 /// loaded relationships body for `owner`, and report whether any such body has an InkML target.
 /// A capped native collection matters only for bodies with a qualifying InkML target; documents
 /// without ink keep their existing checks and verdicts.
-fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capped: bool) -> bool {
+fn retain_native_ink_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec<RelId>, capped: bool, cache: &mut RelsBindingsCache<'a>) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.Vec*2";
+        collections: "field.bodies*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1753,14 +1820,17 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
     if ids.is_empty() && !capped {
         return false;
     }
-    let rels_name = rels_part_name(owner);
-    let bodies: Vec<_> = pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case(&rels_name)).map(package::relationship_bindings).collect();
-    if bodies.is_empty() {
+    let rels_key = rels_part_name(owner).to_ascii_lowercase();
+    let cached = cache.get_or_build(pkg, rels_key);
+    if cached.bodies.is_empty() {
         ids.clear();
         return false;
     }
-    let ink_targets = capped && bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml")));
-    ids.retain(|id| bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "application/inkml+xml")));
+    let ink_targets = capped
+        && *cached.has_ink_ml.get_or_insert_with(|| {
+            cached.bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml")))
+        });
+    ids.retain(|id| cached.bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "application/inkml+xml")));
     ink_targets
 }
 
@@ -1795,8 +1865,11 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             supporting_part(pkg, owner.root(), "endnotes", package::ENDNOTES_CONTENT_TYPE, acc),
         ];
         let discovered = !discovery_unavailable(pkg, owner.root());
-        let complete =
-            |source: Option<&package::Entry>| source.is_none_or(|entry| xml_source_complete(xml, entry) && xml.notes_complete(&entry.name));
+        let complete = |source: Option<&package::Entry>| {
+            source.is_none_or(|entry| {
+                !part_has_unexamined_duplicate(pkg, &entry.name) && xml_source_complete(xml, entry) && xml.notes_complete(&entry.name)
+            })
+        };
         let (forward_ok, reverse_ok) = if owner.root().is_some() {
             // Each family's listing is established on its own: an unresolved `endnote` in settings says nothing about
             // the footnote listing.
@@ -1804,7 +1877,11 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 discovered
                     && matches!(selected[0], Resolution::One(_) | Resolution::Absent)
                     && match selected[0] {
-                        Resolution::One(entry) => xml_source_complete(xml, entry) && xml.listing_complete(&entry.name, end),
+                        Resolution::One(entry) => {
+                            !part_has_unexamined_duplicate(pkg, &entry.name)
+                                && xml_source_complete(xml, entry)
+                                && xml.listing_complete(&entry.name, end)
+                        }
                         Resolution::Absent => true,
                         Resolution::Ambiguous(_) | Resolution::Unknown(_) => false,
                     }
@@ -1894,7 +1971,8 @@ fn note_sources_complete(
         !roles.get(&key).is_some_and(relevant)
             || (!unresolved_fallback_contributor(owner_map, owner, &e.name)
                 && (!part_owners(owner_map, &e.name).contains(&owner)
-                    || (xml_source_complete(xml, e)
+                    || (!part_has_unexamined_duplicate(pkg, &e.name)
+                        && xml_source_complete(xml, e)
                         && xml.notes_complete(&e.name)
                         && (!roles.get(&key).is_some_and(|r| r.is_footnotes()) || xml.category_complete(&e.name, |f| &f.footnote_defs))
                         && (!roles.get(&key).is_some_and(|r| r.is_endnotes()) || xml.category_complete(&e.name, |f| &f.endnote_defs)))))
@@ -2389,6 +2467,9 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(r.value.as_str()) else { continue };
+            if rel.mode_unresolved {
+                continue;
+            }
             if rel.role.kind() != Some("image") {
                 acc.add_proven(
                     &REL_TYPED,
@@ -2490,7 +2571,7 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         return;
     };
     for r in &rp.rels {
-        if r.is_effective_external() {
+        if r.is_effective_external() || r.mode_unresolved {
             continue;
         }
         let Some(target) = &r.target_abs else { continue };
@@ -2984,7 +3065,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let mut bindings: Option<package::RelationshipBindings<'_>> = None;
         let mut consumption: Option<BodyConsumption> = None;
         for r in &rp.rels {
-            if r.is_effective_external() {
+            if r.is_effective_external() || r.mode_unresolved {
                 continue;
             }
             let Some(target) = &r.target_abs else { continue };
@@ -3264,7 +3345,7 @@ fn check_owned_ids(
 ) -> JoinCompletion {
     observation_contract! {
         rules: "ID-COMMENT-REF,REF-NOTE";
-        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*2,access.project*1,field.collapsed_names*3,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
+        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*2,access.project*1,field.collapsed_names*1,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -3293,10 +3374,7 @@ fn check_owned_ids(
             continue;
         }
         let discovery_name = owner.root().map_or_else(|| "[Content_Types].xml".to_string(), rels_part_name);
-        if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&discovery_name))
-            || pkg.has_unexamined_duplicate(&discovery_name)
-            || pkg.indexed_parts(&discovery_name).iter().any(|v| v.entry_index.is_none())
-        {
+        if part_has_unexamined_duplicate(pkg, &discovery_name) {
             completion.skipped = true;
             acc.set_incomplete();
             continue;
@@ -3304,11 +3382,7 @@ fn check_owned_ids(
         let source = owned_id_supporting_part(pkg, owner.root(), kind, ct, acc);
         let observed = match source {
             Resolution::One(entry) => {
-                if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&entry.name))
-                    || pkg.has_unexamined_duplicate(&entry.name)
-                    || pkg.indexed_parts(&entry.name).iter().any(|v| v.entry_index.is_none())
-                    || discovery_unavailable(pkg, owner.root())
-                {
+                if part_has_unexamined_duplicate(pkg, &entry.name) || discovery_unavailable(pkg, owner.root()) {
                     completion.skipped = true;
                     continue;
                 }
@@ -3626,6 +3700,25 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
     selection
 }
 
+/// Whether `name` has an unexamined competing archive record: a reader-collapsed prefix
+/// duplicate, an unexamined raw-directory duplicate, or a suffix spelling beyond the entry cap.
+/// Shared by joins that consume a supporting part (`check_owned_ids`, `check_note_pr`, and
+/// `check_style_refs`) so all withhold on the same terms.
+fn part_has_unexamined_duplicate(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1";
+        scope: "competing or unexamined archive records for one canonical part name";
+        loss: "reader-collapsed prefix duplicate, unexamined raw-directory duplicate, or entry-suffix spelling";
+        fallback: "return true so dependent absence joins withhold rather than judge one competing body";
+        package_loss: "independent";
+    }
+
+    pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        || pkg.has_unexamined_duplicate(name)
+        || pkg.indexed_parts(name).iter().any(|v| v.entry_index.is_none())
+}
+
 /// Whether the source that would discover an owner's supporting part could not be read, so the
 /// part's existence is unestablished rather than established-absent. In an established owner scope
 /// that source is the owner's `.rels`; in the no-owner fallback scope it is the content-type
@@ -3778,7 +3871,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 per_owner.push(
                     Observed::with_status(
                         ids,
-                        if c || discovery_unavailable(pkg, owner.root()) {
+                        if c || discovery_unavailable(pkg, owner.root()) || part_has_unexamined_duplicate(pkg, &entry.name) {
                             Completeness::Incomplete("style source or definition budget")
                         } else {
                             Completeness::Complete
@@ -5486,12 +5579,21 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
     Ok(())
 }
 
+/// Whether `rels_name` is a canonical OPC relationships part name: `_rels/.rels` or a
+/// part-relationships part whose derived owner round-trips through [`package::rels_part_name`].
+fn is_canonical_rels_name(rels_name: &str) -> bool {
+    rels_name.eq_ignore_ascii_case("_rels/.rels")
+        || rels_owner_name(rels_name).is_some_and(|owner| rels_name.eq_ignore_ascii_case(&package::rels_part_name(&owner)))
+}
+
 /// Collect lowercased internal `customXml` targets selected by reached, established
 /// relationships sources. Walks from `_rels/.rels` so unreached sources never confer a
 /// custom-XML role (preserving the rooted-edge requirement), and expands a part's sidecar
 /// `.rels` only when its owner exists in `pkg.entry_names` or discovery is incomplete
 /// (preserving #8244's owner-existence check and incomplete-discovery policy), without
-/// altering generic `pkg.reachable` for unrelated rules.
+/// altering generic `pkg.reachable` for unrelated rules. When `_rels/.rels` itself was
+/// unexamined or unreadable, seeds the walk from all canonical relationships parts so a
+/// `customXml` target established through a readable `.rels` part keeps its DOCTYPE grading.
 ///
 /// Leading slashes are stripped from each resolved target before lowercasing so percent-decoded
 /// spellings such as `/%2FcustomXml/item1.xml` (which resolve to `/customXml/item1.xml`) match
@@ -5501,10 +5603,10 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
 fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.entry_names*1,field.rels*3,type.HashMap*2,type.HashSet*2,type.Vec*2";
-        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification (target keys strip leading slashes to match part_reached and stored entry names)";
+        collections: "field.entry_names*1,field.rels*5,lookup.content_unavailable*1,type.HashMap*2,type.HashSet*2,type.Vec*3";
+        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification (target keys strip leading slashes to match part_reached and stored entry names); seeds from canonical relationships parts when _rels/.rels was unexamined";
         loss: "archive entry cap or incomplete relationship discovery";
-        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent";
+        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent; when the root relationships source was unexamined, seed from canonical relationships parts";
         package_loss: "independent";
     }
 
@@ -5513,8 +5615,22 @@ fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
     for (i, rp) in pkg.rels.iter().enumerate() {
         by_name.entry(rp.name.to_ascii_lowercase()).or_default().push(i);
     }
+    let root_unavailable = match package::content_unavailable(pkg, "_rels/.rels") {
+        Resolution::One(unavailable) => unavailable,
+        Resolution::Absent => false,
+        Resolution::Unknown(_) => true,
+        Resolution::Ambiguous(_) => true,
+    };
+    let root_unexamined = root_unavailable
+        || part_has_unexamined_duplicate(pkg, "_rels/.rels")
+        || by_name.get("_rels/.rels").is_some_and(|indices| indices.iter().any(|&i| pkg.rels[i].unreadable || pkg.rels[i].edges_incomplete));
     let mut set = HashSet::new();
-    let mut pending: Vec<usize> = by_name.remove("_rels/.rels").unwrap_or_default();
+    let mut pending: Vec<usize> = if root_unexamined {
+        let canonical: Vec<String> = by_name.keys().filter(|name| is_canonical_rels_name(name)).cloned().collect();
+        canonical.into_iter().filter_map(|key| by_name.remove(&key)).flatten().collect()
+    } else {
+        by_name.remove("_rels/.rels").unwrap_or_default()
+    };
     while let Some(index) = pending.pop() {
         let rp = &pkg.rels[index];
         for r in &rp.rels {
@@ -5530,7 +5646,7 @@ fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
                 }
                 let next_rels = package::rels_part_name(t).to_ascii_lowercase();
                 if (incomplete || pkg.entry_names.contains(&key))
-                    && rels_owner_name(&next_rels).is_some_and(|owner| next_rels.eq_ignore_ascii_case(&package::rels_part_name(&owner)))
+                    && is_canonical_rels_name(&next_rels)
                     && let Some(indices) = by_name.remove(&next_rels)
                 {
                     pending.extend(indices);
@@ -13855,6 +13971,14 @@ mod cr8303_fix2_tests {
     use super::*;
     use std::io::{Cursor, Write};
 
+    thread_local! {
+        static RELS_BINDINGS_CACHE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_rels_bindings_cache_build() {
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(c.get() + 1));
+    }
+
     fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, bytes) in entries {
@@ -13936,5 +14060,109 @@ mod cr8303_fix2_tests {
         for (label, pkg) in [("explicit-external", pkg_with_links(r#" TargetMode="External""#)), ("dtd-defaulted-external", pkg_with_links(""))] {
             assert!(!sees_text_xml(&pkg), "{label}: an effectively external relationship is not internal");
         }
+    }
+
+    /// PR #8303 fix round 2, finding 8: `retain_skipped_text_xml_refs` and `retain_native_ink_refs`
+    /// share a per-validation bindings cache keyed by lowercased `.rels` name, so each loaded
+    /// `.rels` body's `relationship_bindings` map is built at most once across many case-variant
+    /// XML owners and both retention passes, with identical observable findings and notes.
+    #[test]
+    fn fix2_finding8_retention_builds_each_rels_body_bindings_at_most_once() {
+        const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let owner_xml = format!(
+            r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:w14="{NS_W14}"><mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r><w:contentPart r:id="rT"/><w:contentPart r:id="rT2"/></w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent><w:p><w14:contentPart r:id="rI"/><w14:contentPart r:id="rI2"/></w:p></w:hdr>"#
+        )
+        .into_bytes();
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/text1.xml" ContentType="text/xml"/><Override PartName="/word/ink1.xml" ContentType="application/inkml+xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let rels_text = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rT" Type="{REL_NS}/customXml" Target="text1.xml"/><Relationship Id="rI" Type="{REL_NS}/customXml" Target="ink1.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let rels_png = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rT" Type="{REL_NS}/customXml" Target="media/pic.png"/><Relationship Id="rI" Type="{REL_NS}/customXml" Target="media/pic.png"/></Relationships>"#
+        )
+        .into_bytes();
+
+        let variant_name = |mask: usize| -> String {
+            let base = b"case";
+            let mut s = String::from("word/");
+            for (bit, &ch) in base.iter().enumerate() {
+                s.push(char::from(if (mask >> bit) & 1 == 1 { ch.to_ascii_uppercase() } else { ch }));
+            }
+            s.push_str(".xml");
+            s
+        };
+        let rels_variant_name = |mask: usize| -> String {
+            let base = b"case";
+            let mut s = String::from("word/_rels/");
+            for (bit, &ch) in base.iter().enumerate() {
+                s.push(char::from(if (mask >> bit) & 1 == 1 { ch.to_ascii_uppercase() } else { ch }));
+            }
+            s.push_str(".xml.rels");
+            s
+        };
+
+        let root_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let doc_xml = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let empty_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+
+        // 16 case-variant XML owners x 4 case-variant `.rels` bodies (2 exempting, 2 targeting PNG).
+        let mut owned_entries: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.clone()),
+            ("_rels/.rels".into(), root_rels.clone()),
+            ("word/document.xml".into(), doc_xml.clone()),
+            ("word/_rels/document.xml.rels".into(), empty_rels.clone()),
+            ("word/text1.xml".into(), b"<root/>".to_vec()),
+            ("word/ink1.xml".into(), br#"<ink xmlns="http://www.w3.org/2003/InkML"/>"#.to_vec()),
+            ("word/media/pic.png".into(), b"\x89PNG\r\n\x1a\n".to_vec()),
+        ];
+        for mask in 0..16 {
+            owned_entries.push((variant_name(mask), owner_xml.clone()));
+        }
+        for mask in 0..4 {
+            owned_entries.push((rels_variant_name(mask), if mask % 2 == 0 { rels_text.clone() } else { rels_png.clone() }));
+        }
+        let borrowed: Vec<(&str, &[u8])> = owned_entries.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let zip = zip_of(&borrowed);
+
+        // Uncapped run: each of the 4 `.rels` bodies is built exactly once (4, not 16 * 2 * 4 = 128).
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(0));
+        let report = validate_bytes(&zip);
+        let builds = RELS_BINDINGS_CACHE_BUILDS.with(std::cell::Cell::get);
+        assert_eq!(builds, 4, "each of the 4 case-variant .rels bodies must be built once, got {builds}");
+        let mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+        assert_eq!(mismatches.len(), 4, "expected CT-MISMATCH only for the 2 PNG bodies x 2 rels: {mismatches:?}");
+        assert!(mismatches.iter().all(|f| f.part.as_deref() == Some("word/media/pic.png")), "{mismatches:?}");
+
+        // Capped run (`facts: 1`): both retention passes still build each of the 4 bodies once and
+        // preserve the capped-exemption coverage notes.
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(0));
+        let capped_report = validate_bytes_limited(&zip, Limits { facts: 1, ..Limits::default() });
+        let capped_builds = RELS_BINDINGS_CACHE_BUILDS.with(std::cell::Cell::get);
+        assert_eq!(capped_builds, 4, "capped retention must still build each .rels body once, got {capped_builds}");
+        assert!(
+            capped_report.coverage_notes.iter().any(|n| n.contains("contentPart pairing exemptions")),
+            "capped retention must preserve exemption-loss note: {:?}",
+            capped_report.coverage_notes
+        );
+
+        // No-contentPart document: zero cache builds.
+        let plain_zip = zip_of(&[
+            ("[Content_Types].xml", ct.as_slice()),
+            ("_rels/.rels", root_rels.as_slice()),
+            ("word/document.xml", doc_xml.as_slice()),
+            ("word/_rels/document.xml.rels", empty_rels.as_slice()),
+        ]);
+        RELS_BINDINGS_CACHE_BUILDS.with(|c| c.set(0));
+        let plain_report = validate_bytes(&plain_zip);
+        assert_eq!(plain_report.verdict, Verdict::Pass);
+        assert_eq!(RELS_BINDINGS_CACHE_BUILDS.with(std::cell::Cell::get), 0, "documents without contentPart refs must do 0 cache builds");
     }
 }
