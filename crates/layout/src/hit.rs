@@ -546,10 +546,27 @@ impl DocLayout {
             let pt = o.unspin(x, y);
             o.rect.expand(edge).contains(pt) && (o.text_box.is_none() || !o.rect.expand(-edge).contains(pt) || o.rect.w.min(o.rect.h) <= edge * 3.0)
         };
-        let cands: Vec<ObjectHit> = match story {
+        let mut cands: Vec<ObjectHit> = match story {
             StoryRef::Body => objects(p, page).collect(),
             StoryRef::Part(_) => all_objects(p, page).filter(|o| o.story == story).collect(),
         };
+        // An inline picture too big for its text box is cut off at the box (its edge is the box's
+        // own to grab): the part that isn't shown takes no press.
+        // shortcut: the box's internal margins aren't known here, so the strip between them and
+        // its edge still counts, until `Placed::Object` carries them.
+        let frames: Vec<_> = [&p.items, &p.header, &p.footer].into_iter().flat_map(|items| crate::display::text_frames(items)).collect();
+        cands.retain(|o| {
+            let StoryRef::Part(id) = o.story else { return true };
+            // (A text box, alone or in a group, is drawn whole.)
+            let holds_text = |b: GroupBox<'_>| b.story == o.story && *b.path == o.path && b.off == o.off;
+            if o.floating() || o.text_box.is_some() || [&p.items, &p.header, &p.footer].into_iter().flat_map(|i| group_boxes_in(i)).any(holds_text) {
+                return true;
+            }
+            let frame = crate::display::box_of(&frames, id, o.rect.x, o.rect.y).and_then(|k| frames.get(k));
+            let (b, pt) = (o.bounds(), Point::new(x, y));
+            let fits = |r: Rect| r.contains(Point::new(b.x, b.y)) && r.contains(Point::new(b.right(), b.bottom()));
+            frame.is_none_or(|(_, r, _)| fits(r.expand(0.01)) || r.expand(-edge).contains(pt))
+        });
         let text_here = match story {
             StoryRef::Body => text_at(p, page, x, y).is_some(),
             StoryRef::Part(id) => hf_text_at(p, id, x, y),

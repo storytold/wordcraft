@@ -1845,7 +1845,7 @@ fn para_ahead_or_lay(ctx: &mut Ctx, p: &Paragraph, width: f32, label: Option<(St
                 eq_number: ctx.eq_count,
                 read_line_spacing: if ctx.opts.view == ViewMode::Read { ctx.opts.read_line_spacing } else { None },
                 grid: ctx.grid,
-                fit_objects: false,
+                fit_objects: para::FitObjects::No,
                 fitted: &[],
                 joined: false,
             };

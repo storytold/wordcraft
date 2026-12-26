@@ -14025,38 +14025,51 @@ fn graphic_items_scale_with_their_frame() {
 }
 
 #[test]
-fn inline_picture_wider_than_a_text_box_is_fitted_to_it() {
+fn inline_picture_too_big_for_a_text_box_keeps_its_size_and_is_cut_off_at_the_margins() {
     crate::test_fonts();
-    // Text boxes don't clip what runs past their sides, so a 400 x 100 pt picture in a 144 pt box
-    // is fitted to the box's 129.6 pt inside its margins instead of spilling over the page.
-    let mut d = Document::from_text("Before");
-    let mut p = wordcraft_doc::Paragraph::with_text("", Default::default());
-    p.insert_object(0, picture(400.0, 100.0, Default::default()), &Default::default()).unwrap();
-    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(p)]);
-    let shape = InlineObject::Shape {
-        kind: wordcraft_doc::para::ShapeKind::TextBox,
-        w: 144.0,
-        h: 72.0,
-        fill: None,
-        stroke: None,
-        stroke_width: 0.75,
-        float: Default::default(),
-        story: Some(id),
-        freeform: None,
-        effects: Default::default(),
-        extra: Default::default(),
+    // Word draws the picture at its size from the box's top left and clips it to the box's internal
+    // margins, also when it is not on the box's first line. One that fits isn't clipped.
+    let drawn = |w: f32, h: f32| {
+        let mut d = Document::from_text("Before");
+        let mut p = wordcraft_doc::Paragraph::with_text("", Default::default());
+        p.insert_object(0, picture(w, h, Default::default()), &Default::default()).unwrap();
+        let blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Above", Default::default())), wordcraft_doc::para_block(p)];
+        let id = d.add_part(wordcraft_doc::PartKind::TextBox, blocks);
+        let shape = InlineObject::Shape {
+            kind: wordcraft_doc::para::ShapeKind::TextBox,
+            w: 144.0,
+            h: 72.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.75,
+            float: Default::default(),
+            story: Some(id),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let frame = l.find_object(0, |o| o.text_box == Some(id)).expect("the box").rect;
+        fn find(draws: &[display::Draw], clip: Option<Rect>) -> Option<(Rect, Option<Rect>)> {
+            draws.iter().find_map(|x| match x {
+                display::Draw::Shape { rect, kind: wordcraft_doc::para::ShapeKind::Rectangle, .. } => Some((*rect, clip)),
+                display::Draw::Clip { rect, items } => find(items, Some(*rect)),
+                display::Draw::Figure { draws, .. } => find(draws, clip),
+                _ => None,
+            })
+        }
+        let (rect, clip) = find(&display::page_display(&d, page, &Default::default()), None).expect("the picture");
+        (frame, rect, clip)
     };
-    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
-    let l = lay(&d);
-    let draws = flat(display::page_display(&d, &l.pages[0], &Default::default()));
-    let r = draws
-        .iter()
-        .find_map(|x| match x {
-            display::Draw::Shape { rect, kind: wordcraft_doc::para::ShapeKind::Rectangle, .. } => Some(*rect),
-            _ => None,
-        })
-        .expect("the picture");
-    assert!((r.w - 129.6).abs() < 0.1 && (r.h - 32.4).abs() < 0.1, "{r:?}");
+    let (frame, rect, clip) = drawn(400.0, 100.0);
+    assert!((rect.w - 400.0).abs() < 0.1 && (rect.h - 100.0).abs() < 0.1, "{rect:?}");
+    let clip = clip.expect("a clip");
+    assert!((clip.x - rect.x).abs() < 0.1 && clip.x > frame.x && clip.y > frame.y, "{clip:?} in {frame:?}");
+    assert!(clip.right() < frame.right() && clip.bottom() < frame.bottom(), "{clip:?} in {frame:?}");
+    let (_, rect, clip) = drawn(60.0, 20.0);
+    assert!((rect.w - 60.0).abs() < 0.1 && clip.is_none(), "{rect:?} {clip:?}");
 }
 
 #[test]
@@ -15540,6 +15553,23 @@ fn no_balloons_without_anchored_comments() {
     let opts = LayoutOptions { view: ViewMode::Web, web_width: 500.0, comment_balloons: true, ..Default::default() };
     let l = layout(&d, &mut LayoutCache::new(), &opts);
     assert_eq!(l.pages[0].markup, 0.0);
+}
+
+/// A picture too tall for its card is left out: a card has nothing to cut it off with.
+#[test]
+fn a_picture_too_tall_for_a_comment_card_stays_off_the_page() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Commented words here.");
+    let id = comment_on(&mut d, 0, 0, 9, "Ada Reviewer", "See below", None);
+    let part = d.comments[&id].part;
+    let mut p = Paragraph::with_text("", CharProps::default());
+    p.insert_object(0, picture(60.0, 1500.0, Default::default()), &CharProps::default()).unwrap();
+    d.parts.get_mut(&part).unwrap().blocks.push(wordcraft_doc::para_block(p));
+    let l = balloon_layout(&d);
+    assert!(!comment_lines(&l, 0).is_empty());
+    for it in l.pages[0].items.iter().filter(|it| matches!(it, Placed::Lines { story: StoryRef::Part(_), .. })) {
+        assert!(it.vertical_span().1 <= l.pages[0].h, "{:?}", it.vertical_span());
+    }
 }
 
 /// Hostile comments: parent cycles, a missing text part, and far more comments than fit beside

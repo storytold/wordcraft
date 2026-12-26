@@ -127,7 +127,10 @@ pub(crate) fn shape_effects(
 }
 
 /// Outline of a basic shape in a rectangle (same geometry as the raster renderer); `corner` is a
-/// rounded rectangle's ([`wordcraft_doc::connector::ShapeExtra::corner`]).
+/// rounded rectangle's ([`wordcraft_doc::connector::ShapeExtra::corner`]). A path starts where
+/// Word's does, which is where its dashes start: a rectangle's at the bottom left, running along
+/// the bottom first, a rounded one's below its top left corner and an ellipse's at the left, both
+/// running over the top.
 pub(crate) fn shape_path(kind: ShapeKind, r: &Rect, corner: Option<u32>) -> Option<Path> {
     let flat_ok = kind.is_open() && r.w.max(r.h) > 0.0 && r.w.min(r.h) >= 0.0;
     if !(ok(r.x) && ok(r.y) && ok(r.w) && ok(r.h)) || !(flat_ok || r.w > 0.0 && r.h > 0.0) {
@@ -148,28 +151,27 @@ pub(crate) fn shape_path(kind: ShapeKind, r: &Rect, corner: Option<u32>) -> Opti
     };
     const K: f32 = 0.552_284_8;
     let ellipse = |pb: &mut PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32| {
-        pb.move_to(cx + rx, cy);
-        pb.cubic_to(cx + rx, cy + ry * K, cx + rx * K, cy + ry, cx, cy + ry);
-        pb.cubic_to(cx - rx * K, cy + ry, cx - rx, cy + ry * K, cx - rx, cy);
+        pb.move_to(cx - rx, cy);
         pb.cubic_to(cx - rx, cy - ry * K, cx - rx * K, cy - ry, cx, cy - ry);
         pb.cubic_to(cx + rx * K, cy - ry, cx + rx, cy - ry * K, cx + rx, cy);
+        pb.cubic_to(cx + rx, cy + ry * K, cx + rx * K, cy + ry, cx, cy + ry);
+        pb.cubic_to(cx - rx * K, cy + ry, cx - rx, cy + ry * K, cx - rx, cy);
         pb.close();
     };
     match kind {
         // A freeform is drawn from its own paths; without them, its frame.
-        ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::Freeform => poly(&mut pb, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]),
+        ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::Freeform => poly(&mut pb, &[(x0, y1), (x1, y1), (x1, y0), (x0, y0)]),
         ShapeKind::RoundedRectangle => {
             let rad = wordcraft_doc::connector::corner_radius(corner, r.w, r.h);
             let k = rad * (1.0 - K);
-            pb.move_to(x0 + rad, y0);
+            pb.move_to(x0, y0 + rad);
+            pb.cubic_to(x0, y0 + k, x0 + k, y0, x0 + rad, y0);
             pb.line_to(x1 - rad, y0);
             pb.cubic_to(x1 - k, y0, x1, y0 + k, x1, y0 + rad);
             pb.line_to(x1, y1 - rad);
             pb.cubic_to(x1, y1 - k, x1 - k, y1, x1 - rad, y1);
             pb.line_to(x0 + rad, y1);
             pb.cubic_to(x0 + k, y1, x0, y1 - k, x0, y1 - rad);
-            pb.line_to(x0, y0 + rad);
-            pb.cubic_to(x0, y0 + k, x0 + k, y0, x0 + rad, y0);
             pb.close();
         }
         ShapeKind::Ellipse => ellipse(&mut pb, cx, cy, r.w / 2.0, r.h / 2.0),

@@ -898,3 +898,175 @@ fn a_fitted_box_keeps_its_text_height_over_a_share_of_a_height() {
     let (shared, own) = (fitted(true), fitted(false));
     assert!((shared - own).abs() < 0.01 && own < 200.0, "{shared}, not {own}");
 }
+
+/// Paragraph `text` with `o` after it.
+fn para_with(text: &str, o: InlineObject) -> std::sync::Arc<Block> {
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.insert_object(text.len(), o, &Default::default()).unwrap();
+    para_block(p)
+}
+
+/// The drawings (`true`) and text runs (`false`) among `draws`, each with the innermost clip it is
+/// drawn in, in page coordinates.
+fn cuts(draws: &[display::Draw], clip: Option<Rect>, out: &mut Vec<(bool, Option<Rect>)>) {
+    use display::Draw;
+    use wordcraft_doc::para::ShapeKind;
+    for d in draws {
+        match d {
+            Draw::Clip { rect, items } => cuts(items, Some(*rect), out),
+            Draw::Rotated { items, .. } => cuts(items, clip, out),
+            Draw::Turned { x, y, turn, items } => {
+                let from = out.len();
+                cuts(items, None, out);
+                for (_, c) in &mut out[from..] {
+                    *c = c.map(|r| turn_rect(*turn, *x, *y, r)).or(clip);
+                }
+            }
+            Draw::Figure { .. } | Draw::Path { .. } | Draw::Shape { kind: ShapeKind::Rectangle, .. } => out.push((true, clip)),
+            Draw::Glyphs { .. } => out.push((false, clip)),
+            _ => {}
+        }
+    }
+}
+
+/// Word cuts whatever is too big for a text box off at the box's internal margins, and the text on
+/// its line at the margins above and below: also a turned picture, a freeform, a chart and a
+/// picture in turned text.
+#[test]
+fn drawings_too_big_for_a_text_box_are_cut_off_whole() {
+    use wordcraft_doc::graphic::{Graphic, GraphicKind};
+    use wordcraft_doc::para::{Float, ShapeKind};
+    crate::test_fonts();
+    let picture = |w, h| super::picture(w, h, Default::default());
+    let mut connector = picture(400.0, 20.0);
+    if let InlineObject::Shape { kind, stroke, .. } = &mut connector {
+        (*kind, *stroke) = (ShapeKind::StraightConnector, Some(wordcraft_doc::props::Rgb::BLACK));
+    }
+    let graphic = std::sync::Arc::new(Graphic { kind: GraphicKind::Chart, ..Default::default() });
+    let chart = InlineObject::Graphic { w: 400.0, h: 40.0, alt: String::new(), float: Default::default(), graphic };
+    let cases = [
+        ("flipped", super::picture(400.0, 20.0, Float { flip_h: true, ..Default::default() }), TextVert::Horz),
+        ("rotated", super::picture(400.0, 20.0, Float { rot: 10.0, ..Default::default() }), TextVert::Horz),
+        ("freeform", connector, TextVert::Horz),
+        ("chart", chart, TextVert::Horz),
+        ("tall", picture(40.0, 400.0), TextVert::Horz),
+        ("turned down", picture(400.0, 20.0), TextVert::Vert),
+        ("turned up", picture(400.0, 20.0), TextVert::Vert270),
+    ];
+    for (what, o, vert) in cases {
+        let mut d = Document::from_text("");
+        let id = text_box(&mut d, 0, "", 144.0, 144.0, TextBody { vert, ..Default::default() });
+        d.parts.get_mut(&id).unwrap().blocks = vec![para_with("x", o)];
+        let l = lay(&d);
+        let frame = frame_of(&l, id);
+        let whole = display::page_display(&d, &l.pages[0], &Default::default());
+        // The PDF export draws the page item by item.
+        let each = display::ItemDisplay::new(&d, &l.pages[0]);
+        let each: Vec<display::Draw> = l.pages[0].items.iter().flat_map(|it| each.draws(it, &Default::default())).collect();
+        for draws in [whole, each] {
+            let mut found = Vec::new();
+            cuts(&draws, None, &mut found);
+            assert!(found.iter().any(|(drawing, _)| *drawing) && found.iter().any(|(drawing, _)| !drawing), "{what}: {found:?}");
+            for (drawing, clip) in found {
+                let c = clip.unwrap_or_else(|| panic!("{what}: not cut off"));
+                assert!(c.w > 100.0 && c.h > 100.0, "{what}: {c:?}");
+                assert!(c.x >= frame.x && c.y >= frame.y && c.right() <= frame.right() && c.bottom() <= frame.bottom(), "{what}: {c:?} in {frame:?}");
+                if drawing {
+                    assert!(c.x > frame.x && c.right() < frame.right(), "{what}: {c:?} in {frame:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A picture too tall for the rest of a linked box goes on in the next box, and shows there only.
+#[test]
+fn a_picture_that_moves_on_to_the_linked_box_is_drawn_once() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let a = text_box(&mut d, 0, "Above", 144.0, 72.0, TextBody::default());
+    let b = text_box(&mut d, 1, "", 144.0, 144.0, TextBody::default());
+    let part = d.parts.get_mut(&a).unwrap();
+    part.blocks.push(para_with("", super::picture(60.0, 60.0, Default::default())));
+    part.body.next = Some(b);
+    let mut found = Vec::new();
+    cuts(&display::page_display(&d, &lay(&d).pages[0], &Default::default()), None, &mut found);
+    assert_eq!(found.iter().filter(|(drawing, _)| *drawing).count(), 1);
+}
+
+/// The part of a picture its text box cuts off takes no press: it isn't there to see.
+#[test]
+fn a_press_beside_a_text_box_misses_the_cut_off_part_of_its_picture() {
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    let id = text_box(&mut d, 0, "", 144.0, 72.0, TextBody::default());
+    d.parts.get_mut(&id).unwrap().blocks = vec![para_with("", super::picture(400.0, 40.0, Default::default()))];
+    let l = lay(&d);
+    let r = frame_of(&l, id);
+    let story_at = |x: f32| l.object_at(0, x, r.y + 20.0, 4.0).map(|o| o.story);
+    assert_eq!(story_at(r.x + 60.0), Some(StoryRef::Part(id)), "the picture");
+    assert_eq!(story_at(r.right() - 1.0), Some(StoryRef::Body), "the box's edge");
+    assert_eq!(story_at(r.right() + 40.0), None);
+}
+
+/// A text box in a text box, alone or in a group, is fitted to the line: its text is laid out in
+/// its frame, so cutting off the frame alone would leave the text running over the page.
+#[test]
+fn a_text_box_too_wide_for_the_box_it_is_in_is_fitted_with_its_text() {
+    use wordcraft_doc::para::{GroupChild, ShapeKind};
+    crate::test_fonts();
+    for grouped in [false, true] {
+        let mut d = Document::from_text("");
+        let outer = text_box(&mut d, 0, "", 144.0, 72.0, TextBody::default());
+        let words = "Words that run on past the box. ".repeat(3);
+        let inner = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(&words, Default::default()))]);
+        let mut o = super::picture(400.0, 300.0, Default::default());
+        if let InlineObject::Shape { kind, story, .. } = &mut o {
+            (*kind, *story) = (ShapeKind::TextBox, Some(inner));
+        }
+        if grouped {
+            let children = vec![GroupChild { x: 0.0, y: 0.0, obj: o }];
+            o = InlineObject::Group { w: 400.0, h: 300.0, float: Default::default(), ch_w: 400.0, ch_h: 300.0, children, canvas: None };
+        }
+        d.parts.get_mut(&outer).unwrap().blocks = vec![para_with("", o)];
+        let l = lay(&d);
+        let frame = frame_of(&l, outer);
+        let mut rights = l.pages[0].items.iter().filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), x, para, l0, l1, .. } if *s == inner => {
+                Some(para.lines[*l0..*l1].iter().fold(0.0f32, |r, l| r.max(x + l.right)))
+            }
+            _ => None,
+        });
+        let right = rights.next().expect("the inner text");
+        assert!(right <= frame.right(), "grouped {grouped}: {right} in {frame:?}");
+        // Nothing of it is cut off, so it is grabbed where it hangs out of the box too.
+        let own = l.pages[0].items.iter().find_map(|it| match it {
+            Placed::Object { rect, story: StoryRef::Part(s), .. } if *s == outer => Some(*rect),
+            _ => None,
+        });
+        let own = own.expect("the inner object");
+        assert!(own.bottom() > frame.bottom() + 5.0, "grouped {grouped}: {own:?} in {frame:?}");
+        let hit = l.object_at(0, own.x + own.w / 2.0, own.bottom() - 1.0, 4.0);
+        assert_eq!(hit.map(|o| o.story), Some(StoryRef::Part(outer)), "grouped {grouped}");
+    }
+}
+
+/// A last line that doesn't fit is left out with a check box in it too: that is text, no picture.
+#[test]
+fn a_line_with_a_check_box_that_does_not_fit_is_left_out() {
+    crate::test_fonts();
+    let shown = |h: f32| {
+        let mut d = Document::from_text("");
+        let id = text_box(&mut d, 0, "Above", 144.0, h, TextBody::default());
+        let form = r#"<w:ffData><w:name w:val="Box"/><w:checkBox><w:sizeAuto/></w:checkBox></w:ffData>"#.into();
+        let field = InlineObject::Field { instr: "FORMCHECKBOX".into(), result: String::new(), locked: false, dirty: false, code: false, form };
+        d.parts.get_mut(&id).unwrap().blocks.push(para_with("", field));
+        let l = lay(&d);
+        (frame_of(&l, id).y, lines(&l, id))
+    };
+    let (top, all) = shown(144.0);
+    assert_eq!(all.len(), 2);
+    // The margin ends half way down the second line.
+    let (_, small) = shown(all[1].1 - top + 5.0 + BOX_INSET_Y);
+    assert_eq!(small.len(), 1);
+}

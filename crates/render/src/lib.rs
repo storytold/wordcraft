@@ -1386,9 +1386,17 @@ fn screen_cap(cap: wordcraft_doc::connector::LineCap) -> kurbo::Cap {
 }
 
 /// Outline of a basic shape in a rectangle; `corner` is a rounded rectangle's
-/// ([`wordcraft_doc::connector::ShapeExtra::corner`]).
+/// ([`wordcraft_doc::connector::ShapeExtra::corner`]). A path starts where Word's does, which is
+/// where its dashes start: a rectangle's at the bottom left, running along the bottom first, a
+/// rounded one's below its top left corner and an ellipse's at the left, both over the top.
 pub fn shape_path(kind: ShapeKind, r: kurbo::Rect, corner: Option<u32>) -> BezPath {
     let (cx, cy) = (r.center().x, r.center().y);
+    let ellipse = || {
+        let radii = (r.width() / 2.0, r.height() / 2.0);
+        let mut p = kurbo::Arc::new((cx, cy), radii, std::f64::consts::PI, std::f64::consts::TAU, 0.0).to_path(0.1);
+        p.close_path();
+        p
+    };
     let poly = |pts: &[(f64, f64)]| {
         let mut p = BezPath::new();
         for (i, (x, y)) in pts.iter().enumerate() {
@@ -1403,14 +1411,14 @@ pub fn shape_path(kind: ShapeKind, r: kurbo::Rect, corner: Option<u32>) -> BezPa
     };
     match kind {
         // A freeform is drawn from its own paths; without them, its frame.
-        ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::Freeform => r.to_path(0.1),
+        ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::Freeform => poly(&[(r.x0, r.y1), (r.x1, r.y1), (r.x1, r.y0), (r.x0, r.y0)]),
         ShapeKind::RoundedRectangle => {
             let radius = wordcraft_doc::connector::corner_radius(corner, r.width() as f32, r.height() as f32);
             kurbo::RoundedRect::from_rect(r, f64::from(radius)).to_path(0.1)
         }
-        ShapeKind::Ellipse => kurbo::Ellipse::from_rect(r).to_path(0.1),
+        ShapeKind::Ellipse => ellipse(),
         ShapeKind::FlowchartOr => {
-            let mut p = kurbo::Ellipse::from_rect(r).to_path(0.1);
+            let mut p = ellipse();
             p.move_to((r.x0, cy));
             p.line_to((r.x1, cy));
             p.move_to((cx, r.y0));

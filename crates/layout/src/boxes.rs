@@ -730,8 +730,9 @@ pub(crate) const BOX_INSET_Y: f32 = 3.6;
 
 /// Keep what fits in a box `height` tall (items relative to its top): lines that don't fit are
 /// dropped (whole lines; a line that only partly fits too) and so is anything starting below.
-/// The first line always stays, so even a tiny box shows the start of its text.
-pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
+/// The first line always stays, so even a tiny box shows the start of its text. With `cut`, so does
+/// a line starting inside with a picture or shape in it: for a box that cuts it off when drawn.
+pub(crate) fn fit_box(items: Vec<Placed>, height: f32, cut: bool) -> Vec<Placed> {
     let limit = height + 0.5;
     let mut out = Vec::with_capacity(items.len());
     let mut kept_line = false;
@@ -749,7 +750,9 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
                 let mut end = l0;
                 for k in l0..l1 {
                     let Some(l) = para.lines.get(k) else { break };
-                    if y + (l.top - first.top) + l.height > limit && kept_line {
+                    let top = y + (l.top - first.top);
+                    let drawing = cut && top < height && para.drawings(l).next().is_some();
+                    if top + l.height > limit && kept_line && !drawing {
                         break;
                     }
                     end = k + 1;
