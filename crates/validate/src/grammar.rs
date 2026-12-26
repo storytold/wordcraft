@@ -156,51 +156,115 @@ pub(crate) enum NsId {
 }
 
 /// Per-part namespace URI interner. Stores each distinct non-modelled URI's
-/// bytes once (shared via `Arc<[u8]>` between the lookup map and the indexed
-/// table) so retained memory never scales with `(child names * URI length)` or
-/// `(element depth * URI length)`.
+/// lossy UTF-8 text once (shared via `Arc<str>` between the lookup map and the
+/// indexed table) so retained memory never scales with `(child names * URI length)`
+/// or `(element depth * URI length)`.
 #[derive(Default)]
 struct NsInterner {
-    by_uri: HashMap<Arc<[u8]>, usize>,
-    uris: Vec<Arc<[u8]>>,
+    by_uri: HashMap<Arc<str>, usize>,
+    uris: Vec<Arc<str>>,
 }
 
 impl NsInterner {
-    /// Intern `uri`, storing its bytes once per part walk and returning its
-    /// stable id.
+    /// Intern `uri`, storing its lossy UTF-8 text once per part walk and
+    /// returning its stable id.
     fn intern(&mut self, uri: &[u8]) -> usize {
         observation_contract! {
             rules: "-";
             collections: "field.by_uri*2,field.uris*2";
             scope: "per-part namespace URI intern table mapping each distinct non-modelled URI to one stable id";
             loss: "none within one XML part; distinct URIs are bounded by the part's decoded input bytes";
-            fallback: "stores each distinct URI's bytes once in Arc<[u8]> and reuses its id across all frames and elements in the part";
+            fallback: "stores each distinct URI's lossy UTF-8 text once in Arc<str> and reuses its id across all frames and elements in the part";
             package_loss: "independent";
         }
 
-        if let Some(&id) = self.by_uri.get(uri) {
+        let text = String::from_utf8_lossy(uri);
+        if let Some(&id) = self.by_uri.get(text.as_ref()) {
             return id;
         }
         let id = self.uris.len();
-        let shared: Arc<[u8]> = Arc::from(uri);
+        let shared: Arc<str> = Arc::from(text.as_ref());
         self.uris.push(Arc::clone(&shared));
         self.by_uri.insert(shared, id);
         id
     }
 
-    /// Look up the bytes of one previously interned URI by id.
-    fn get(&self, id: usize) -> &[u8] {
+    /// Look up the lossy UTF-8 text of one previously interned URI by id.
+    fn get(&self, id: usize) -> &str {
         observation_contract! {
             rules: "-";
             collections: "field.uris*1";
-            scope: "lookup of one previously interned namespace URI byte slice by id";
+            scope: "lookup of one previously interned namespace URI text slice by id";
             loss: "none for valid ids issued by this interner";
             fallback: "returns empty slice on out-of-range id instead of panicking";
             package_loss: "independent";
         }
 
-        self.uris.get(id).map_or(&[], AsRef::as_ref)
+        self.uris.get(id).map_or("", AsRef::as_ref)
     }
+}
+
+/// Rendered UTF-8 byte length of `(ns, local)` matching the legacy
+/// `display_name(ns, local, ns_unknown)` string without allocating.
+fn rendered_len(ns: NsId, local: &str, interner: &NsInterner) -> usize {
+    match ns {
+        NsId::None => local.len(),
+        NsId::Unknown => 3usize.saturating_add(local.len()),
+        NsId::Modelled(prefix) => prefix.len().saturating_add(1).saturating_add(local.len()),
+        NsId::Interned(id) => 2usize.saturating_add(interner.get(id).len()).saturating_add(local.len()),
+    }
+}
+
+/// Up to four contiguous byte slices whose concatenation equals the legacy
+/// `display_name(ns, local, ns_unknown)` UTF-8 string.
+fn rendered_parts<'a>(ns: NsId, local: &'a str, interner: &'a NsInterner) -> [&'a [u8]; 4] {
+    match ns {
+        NsId::None => [local.as_bytes(), b"", b"", b""],
+        NsId::Unknown => [b"{?}", local.as_bytes(), b"", b""],
+        NsId::Modelled(prefix) => [prefix.as_bytes(), b":", local.as_bytes(), b""],
+        NsId::Interned(id) => [b"{", interner.get(id).as_bytes(), b"}", local.as_bytes()],
+    }
+}
+
+/// Compare two slice arrays as concatenated byte streams without allocating.
+fn slice_arrays_eq(a: [&[u8]; 4], b: [&[u8]; 4]) -> bool {
+    let (mut ai, mut ao) = (0usize, 0usize);
+    let (mut bi, mut bo) = (0usize, 0usize);
+    loop {
+        while ai < a.len() && ao == a[ai].len() {
+            ai += 1;
+            ao = 0;
+        }
+        while bi < b.len() && bo == b[bi].len() {
+            bi += 1;
+            bo = 0;
+        }
+        if ai == a.len() || bi == b.len() {
+            return ai == a.len() && bi == b.len();
+        }
+        let a_rem = &a[ai][ao..];
+        let b_rem = &b[bi][bo..];
+        let step = a_rem.len().min(b_rem.len());
+        if a_rem[..step] != b_rem[..step] {
+            return false;
+        }
+        ao += step;
+        bo += step;
+    }
+}
+
+/// Whether `(ns_a, local_a)` and `(ns_b, local_b)` render to the exact same
+/// legacy `display_name` string, without allocating or copying interned URIs.
+/// Preserves the legacy equivalence classes for cap accounting (such as
+/// `NsId::Unknown` and literal URI `"?"` both rendering `{?}local`).
+fn rendered_eq(ns_a: NsId, local_a: &str, ns_b: NsId, local_b: &str, interner: &NsInterner) -> bool {
+    if ns_a == ns_b {
+        return local_a == local_b;
+    }
+    if rendered_len(ns_a, local_a, interner) != rendered_len(ns_b, local_b, interner) {
+        return false;
+    }
+    slice_arrays_eq(rendered_parts(ns_a, local_a, interner), rendered_parts(ns_b, local_b, interner))
 }
 
 /// Whether `prefixed` equals `"{prefix}:{local}"`, without allocating.
@@ -221,6 +285,7 @@ impl ChildKey {
         Self { ns, local: local.to_string() }
     }
 
+    #[cfg(test)]
     fn matches(&self, ns: NsId, local: &str) -> bool {
         self.ns == ns && self.local == local
     }
@@ -228,7 +293,8 @@ impl ChildKey {
     fn matches_prefixed(&self, prefixed: &str) -> bool {
         match self.ns {
             NsId::Modelled(prefix) => matches_prefixed(prefixed, prefix, &self.local),
-            NsId::None | NsId::Unknown | NsId::Interned(_) => false,
+            NsId::None => self.local == prefixed,
+            NsId::Unknown | NsId::Interned(_) => false,
         }
     }
 }
@@ -300,16 +366,10 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Tight lower bound on the rendered UTF-8 byte length of `seg` (exact for
-/// valid UTF-8 URIs; a lower bound when invalid UTF-8 bytes expand to U+FFFD).
+/// Tight lower bound on the rendered UTF-8 byte length of `seg`.
 /// Never reads the interned URI bytes.
 fn min_segment_len(seg: &PathSegment, interner: &NsInterner) -> usize {
-    let name_len = match seg.key.ns {
-        NsId::None => seg.key.local.len(),
-        NsId::Unknown => 3usize.saturating_add(seg.key.local.len()),
-        NsId::Modelled(prefix) => prefix.len().saturating_add(1).saturating_add(seg.key.local.len()),
-        NsId::Interned(id) => 2usize.saturating_add(interner.get(id).len()).saturating_add(seg.key.local.len()),
-    };
+    let name_len = rendered_len(seg.key.ns, &seg.key.local, interner);
     let ord_len = match seg.ordinal {
         SegmentOrdinal::Root => 0,
         SegmentOrdinal::Exact(_) | SegmentOrdinal::Unknown => 3,
@@ -335,7 +395,7 @@ fn render_segment_full(seg: &PathSegment, interner: &NsInterner) -> String {
         }
         NsId::Interned(id) => {
             out.push('{');
-            out.push_str(&String::from_utf8_lossy(interner.get(id)));
+            out.push_str(interner.get(id));
             out.push('}');
             out.push_str(&seg.key.local);
         }
@@ -382,16 +442,7 @@ fn push_segment_prefix(out: &mut String, seg: &PathSegment, interner: &NsInterne
         }
         NsId::Interned(id) => {
             push_bounded_piece(out, &mut done, start, budget, "{");
-            if !done {
-                let uri = interner.get(id);
-                let rem = budget.saturating_sub(out.len().saturating_sub(start));
-                let bounded = uri.get(..rem.saturating_add(4)).unwrap_or(uri);
-                let lossy = String::from_utf8_lossy(bounded);
-                push_bounded_piece(out, &mut done, start, budget, &lossy);
-                if bounded.len() < uri.len() {
-                    done = true;
-                }
-            }
+            push_bounded_piece(out, &mut done, start, budget, interner.get(id));
             push_bounded_piece(out, &mut done, start, budget, "}");
             push_bounded_piece(out, &mut done, start, budget, &seg.key.local);
         }
@@ -526,18 +577,21 @@ impl GFrame {
     /// Whether `(ns, local)` is declared as a child of this frame's selected
     /// Strict model or its Transitional override, without allocating.
     fn is_known_child_key(&self, ns: NsId, local: &str) -> bool {
-        let NsId::Modelled(prefix) = ns else {
-            return false;
-        };
-        self.model.is_some_and(|m| {
-            m.children.iter().any(|c| matches_prefixed(c.name, prefix, local))
-                || transitional_type_model(m.key).is_some_and(|o| o.children.iter().any(|c| matches_prefixed(c.name, prefix, local)))
-        })
+        match ns {
+            NsId::Modelled(prefix) => self.model.is_some_and(|m| {
+                m.children.iter().any(|c| matches_prefixed(c.name, prefix, local))
+                    || transitional_type_model(m.key).is_some_and(|o| o.children.iter().any(|c| matches_prefixed(c.name, prefix, local)))
+            }),
+            NsId::None => self.is_known_child(local),
+            NsId::Unknown | NsId::Interned(_) => false,
+        }
     }
 
-    /// Record one direct child, under its `(NsId, local)` key. Returns `true`
-    /// the first time this frame trips the unmodelled-name retention cap.
-    pub(crate) fn observe(&mut self, ns: NsId, local: &str) -> bool {
+    /// Record one direct child, merging keys whose legacy rendered `display_name`
+    /// strings coincide (so e.g. `NsId::Unknown` and literal URI `"?"` share one
+    /// cap-accounting equivalence class). Returns `true` the first time this
+    /// frame trips the unmodelled-name retention cap.
+    fn observe(&mut self, ns: NsId, local: &str, interner: &NsInterner) -> bool {
         observation_contract! {
             rules: "-";
             collections: "field.counts*2";
@@ -548,7 +602,7 @@ impl GFrame {
         }
 
         self.total = self.total.saturating_add(1);
-        if let Some((_, n)) = self.counts.iter_mut().find(|(k, _)| k.matches(ns, local)) {
+        if let Some((_, n)) = self.counts.iter_mut().find(|(k, _)| rendered_eq(k.ns, &k.local, ns, local, interner)) {
             *n = n.saturating_add(1);
             return false;
         }
@@ -1673,7 +1727,7 @@ impl GrammarWalk {
                 if ev.is_alt || ev.unresolved {
                     pg.child_set_incomplete = true;
                 }
-                if pg.observe(ns, ev.local) && !self.cap_noted {
+                if pg.observe(ns, ev.local, &self.ns_interner) && !self.cap_noted {
                     self.cap_noted = true;
                     acc.note_grammar(format!(
                         "{part} has an element with more than {UNKNOWN_CAP} distinct unmodelled child names; further unmodelled names were not tracked for grammar"
@@ -1892,7 +1946,8 @@ mod tests {
     /// Observe a synthetic or modelled `"prefix:local"` child in unit tests.
     fn observe_prefixed(frame: &mut GFrame, name: &'static str) -> bool {
         let (prefix, local) = name.split_once(':').unwrap();
-        frame.observe(NsId::Modelled(prefix), local)
+        let interner = NsInterner::default();
+        frame.observe(NsId::Modelled(prefix), local, &interner)
     }
 
     #[test]
@@ -2112,10 +2167,10 @@ mod tests {
         let mut interner = NsInterner::default();
         let ext_ns = NsId::Interned(interner.intern(b"urn:example:x"));
         for i in 0..32 {
-            assert!(!f.observe(ext_ns, &format!("e{i}")), "no trip at {i}");
+            assert!(!f.observe(ext_ns, &format!("e{i}"), &interner), "no trip at {i}");
         }
-        assert!(f.observe(ext_ns, "e32"), "the 33rd distinct name trips");
-        assert!(!f.observe(ext_ns, "e33"), "the trip is reported once");
+        assert!(f.observe(ext_ns, "e32", &interner), "the 33rd distinct name trips");
+        assert!(!f.observe(ext_ns, "e33", &interner), "the trip is reported once");
         assert!(f.capped());
         // Modelled children arriving after the unmodelled cap are still tracked accurately.
         assert!(!observe_prefixed(&mut f, "w:tblPr"));
@@ -2600,7 +2655,9 @@ mod tests {
         assert_eq!(walk.ns_interner.by_uri.len(), 2);
 
         // Parent body frame keeps all known-namespace keys distinct in child_counts (unknown
-        // namespace is never inserted into child_counts) and all five distinct in GFrame.counts.
+        // namespace is never inserted into child_counts). Cap accounting in GFrame.counts merges
+        // `NsId::Unknown` and literal URI `"?"` into one `{?}foo` equivalence class (matching
+        // legacy rendered-key counting) while keeping all other namespace classes distinct.
         let body = walk.frames.last().expect("body frame");
         assert_eq!(body.child_counts.len(), 4);
         assert_eq!(body.child_counts.get(&ChildKey::new(NsId::None, "foo")), Some(&Some(1)));
@@ -2609,11 +2666,11 @@ mod tests {
         assert_eq!(body.child_counts.get(&ChildKey::new(NsId::Interned(1), "foo")), Some(&Some(1)));
 
         let body_g = body.grammar.as_ref().expect("body grammar");
-        assert_eq!(body_g.counts.len(), 5);
+        assert_eq!(body_g.counts.len(), 4);
+        assert_eq!(body_g.unknown, 4);
         assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::None, "foo") && *n == 1));
-        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Unknown, "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Unknown, "foo") && *n == 2));
         assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Modelled("w"), "foo") && *n == 1));
-        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Interned(0), "foo") && *n == 1));
         assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Interned(1), "foo") && *n == 1));
 
         // Rendered segment strings preserve exact formatting for every namespace class.
@@ -2692,7 +2749,7 @@ mod tests {
                 assert_eq!(walk.ns_interner.uris.len(), 1);
                 assert_eq!(walk.ns_interner.by_uri.len(), 1);
                 assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0]), 2);
-                assert_eq!(walk.ns_interner.uris[0].as_ref(), uri_bytes);
+                assert_eq!(walk.ns_interner.uris[0].as_ref(), uri);
 
                 // Frame child_counts and GFrame counts store only compact (NsId, short local name)
                 // keys, never rendered {uri}local strings.

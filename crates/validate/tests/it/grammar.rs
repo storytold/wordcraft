@@ -2312,3 +2312,85 @@ fn grammar_long_namespace_uri_past_caps_matches_short_uri_report() {
         "{short_tbl_too_many:?}"
     );
 }
+
+#[test]
+fn grammar_cap_accounting_merges_unknown_namespace_and_literal_question_uri_at_boundary() {
+    let cap_note =
+        "word/document.xml has an element with more than 32 distinct unmodelled child names; further unmodelled names were not tracked for grammar";
+    let thirty_one: String = (0..31).map(|i| format!("<e{i}/>")).collect();
+
+    // Reviewer construction 1 (undeclared prefix `u` + literal `xmlns:q="?"`):
+    // 31 unqualified children + `<u:f/><q:f/>` share the `{?}f` key (32 total), so
+    // the report must stay Fail + XML-UNDECLARED-PREFIX with NO ">32" coverage note.
+    for (label, tail) in [
+        ("undeclared u then literal ?", "<u:f/><q:f/>"),
+        ("literal ? then undeclared u", "<q:f/><u:f/>"),
+        ("undeclared u, literal ?, and bare {?}f", "<u:f/><q:f/><{?}f/>"),
+    ] {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:q="?"><w:body><w:p>{thirty_one}{tail}</w:p></w:body></w:document>"#),
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert_eq!(rule_findings(&report, "XML-UNDECLARED-PREFIX").len(), 1, "{label}: {:?}", report.findings);
+        assert!(grammar_findings(&report).is_empty(), "{label}: {:?}", report.findings);
+        assert!(report.coverage_notes.is_empty(), "{label}: unexpected coverage note at 32-key boundary: {:?}", report.coverage_notes);
+    }
+
+    // Boundary control: one extra distinct child (`<e31/>`, reaching 33 keys) triggers the cap note.
+    let mut d_over = Doc::minimal();
+    d_over.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:q="?"><w:body><w:p>{thirty_one}<u:f/><q:f/><e31/></w:p></w:body></w:document>"#
+        ),
+    );
+    let r_over = validate(&d_over);
+    assert_eq!(r_over.verdict, Verdict::Fail, "{r_over:?}");
+    assert_eq!(rule_findings(&r_over, "XML-UNDECLARED-PREFIX").len(), 1, "{:?}", r_over.findings);
+    assert_eq!(r_over.coverage_notes, vec![cap_note]);
+
+    // Reviewer construction 2 (unresolved entity `xmlns:u="&ns;"` + literal `xmlns:q="?"`):
+    // 31 unqualified children + `<u:f/><q:f/>` stay at 32 keys with NO ">32" note.
+    let mut d_ent = Doc::minimal();
+    d_ent.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<!DOCTYPE w:document [<!ENTITY ns "urn:x">]>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:q="?" xmlns:u="&ns;"><w:body><w:p>{thirty_one}<u:f/><q:f/></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            thirty_one = thirty_one,
+        ),
+    );
+    let r_ent = validate(&d_ent);
+    assert_eq!(r_ent.verdict, Verdict::Fail, "{r_ent:?}");
+    assert!(
+        !r_ent.coverage_notes.iter().any(|n| n.contains("more than 32 distinct unmodelled child names")),
+        "unresolved-entity variant must not trip 32-key cap: {:?}",
+        r_ent.coverage_notes
+    );
+    assert_eq!(r_ent.coverage_notes, vec!["DTD present in word/document.xml; grammar checks are incomplete here"]);
+
+    // Boundary control for unresolved-entity variant: adding `<e31/>` trips the cap note.
+    let mut d_ent_over = Doc::minimal();
+    d_ent_over.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<!DOCTYPE w:document [<!ENTITY ns "urn:x">]>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:q="?" xmlns:u="&ns;"><w:body><w:p>{thirty_one}<u:f/><q:f/><e31/></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            thirty_one = thirty_one,
+        ),
+    );
+    let r_ent_over = validate(&d_ent_over);
+    assert_eq!(r_ent_over.verdict, Verdict::Fail, "{r_ent_over:?}");
+    assert!(r_ent_over.coverage_notes.iter().any(|n| n == cap_note), "{:?}", r_ent_over.coverage_notes);
+}
