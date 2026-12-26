@@ -3147,10 +3147,17 @@ impl<'a> TokRuns<'a> {
 fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: impl Fn(&CharProps) -> CharProps) {
     match runs {
         TokRuns::Single(props) => {
-            p.append_text_runs(text, std::iter::once((text.len(), map_props(props))));
+            append_text_segment(p, text, &map_props(props));
         }
         TokRuns::Multi(v) => {
-            p.append_text_runs(text, v.iter().map(|&(len, props)| (len, map_props(props))));
+            let mut off = 0;
+            for &(len, props) in v {
+                let end = off + len;
+                if let Some(segment) = text.get(off..end) {
+                    append_text_segment(p, segment, &map_props(props));
+                }
+                off = end;
+            }
         }
     }
 }
@@ -3692,8 +3699,8 @@ fn emit_separator_change(
     same(p, 0..prefix, 0..prefix);
     let old = token_slice(&runs_a, prefix..end_a);
     let new = token_slice(&runs_b, prefix..end_b);
-    p.append_text_runs(&a[prefix..end_a], old.into_iter().map(|(len, props)| (len, CharProps { del: Some(del), ..strip_char_props(props) })));
-    p.append_text_runs(&b[prefix..end_b], new.into_iter().map(|(len, props)| (len, CharProps { ins: Some(ins), ..strip_char_props(props) })));
+    emit_tok_runs(p, &a[prefix..end_a], &TokRuns::Multi(old.into_boxed_slice()), |props| CharProps { del: Some(del), ..strip_char_props(props) });
+    emit_tok_runs(p, &b[prefix..end_b], &TokRuns::Multi(new.into_boxed_slice()), |props| CharProps { ins: Some(ins), ..strip_char_props(props) });
     if suffix > 0 {
         same(p, end_a..a.len(), end_b..b.len());
     }
@@ -3783,13 +3790,9 @@ fn emit_same_multi(
         };
         slices.push((slice, props));
     }
-    let mut text = String::with_capacity(text_b.len());
-    let mut runs = Vec::with_capacity(slices.len());
     for (s, props) in slices {
-        text.push_str(s);
-        runs.push((s.len(), props));
+        append_text_segment(p, s, &props);
     }
-    p.append_text_runs(&text, runs);
 }
 
 /// Append plain text (dropping any `OBJ` sentinel) at the end of `p` in O(1) amortized time;
