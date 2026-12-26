@@ -188,6 +188,17 @@ fn undo_list_matches_the_session_and_undoes_up_to_the_clicked_row() {
     assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "the list closes");
 }
 
+/// The Undo History arrow belongs to Undo: it stands nearer to Undo than to Redo, on a button as high as Undo.
+#[test]
+fn the_undo_arrow_stands_by_undo() {
+    use egui::accesskit::Role;
+    let h = harness(new_app());
+    let rect = |name: &str| h.get_by_role_and_label(Role::Button, name).rect();
+    let (undo, arrow, redo) = (rect("Undo"), rect("Undo History"), rect("Redo"));
+    assert!(arrow.center().x - undo.center().x < redo.center().x - arrow.center().x, "Undo at {undo}, its arrow at {arrow}, Redo at {redo}");
+    assert!((arrow.top() - undo.top()).abs() < 1.0 && (arrow.bottom() - undo.bottom()).abs() < 1.0, "Undo at {undo}, its arrow at {arrow}");
+}
+
 /// #3040: clicking a row in the Undo History popover undoes the step and returns keyboard focus
 /// to the document so typing continues immediately.
 #[test]
