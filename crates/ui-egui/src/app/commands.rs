@@ -1647,6 +1647,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "tools.customizeKeyboard"
             | "tools.customizeRibbon"
             | "view.darkMode"
+            | "view.interfaceTheme"
             | "view.paperColor"
             | "view.textSmoothing"
             | "view.marks"

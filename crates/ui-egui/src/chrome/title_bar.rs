@@ -64,7 +64,10 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         },
         |ui, _| {
             if let Ok(mut a) = app.try_borrow_mut() {
-                trail.set(trailing(&mut a, ui, step));
+                // Once Search and Discord are icons, tighten the gaps so the theme button
+                // still fits beside the account at the minimum window width.
+                let gap = if step >= 2 { Gap::Tight } else { Gap::Item };
+                let _ = Row::new().gap(gap).show(ui, |ui, _| trail.set(trailing(&mut a, ui, step)));
             }
         },
     );
@@ -287,7 +290,7 @@ fn discord_icon_look(tokens: &Tokens) -> VariantLook {
 const DISCORD_PILL: CustomVariant = CustomVariant::new::<ButtonStyleKey>("wordcraft.discord-pill", discord_pill_look);
 const DISCORD_ICON: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.discord-icon", discord_icon_look);
 
-/// Search, the community button and the account, at the end of the bar; returns the rect they took. In a narrow
+/// Search, the community button, interface theme and account at the end of the bar. In a narrow
 /// window they give way by `step` (#5886, as the old bar's fit): at 1 the Discord button drops its label, at 2 the
 /// search shows its magnifier alone as well.
 fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
@@ -313,6 +316,15 @@ fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
             let _ = app.run("ui.discord", json!({}));
         }
     }
+    let theme = IconButton::new(IconId::new("interfaceTheme"))
+        .label(tl!("Interface Theme").to_string())
+        .glyphs(GlyphRole::Tool)
+        .tooltip(TooltipSpec::new(format!("{} — {}", tl!("Interface Theme"), tl!(app.ui.theme.label()))))
+        .show(ui);
+    Menu::new(tl!("Interface Theme").to_string()).opened_by(&theme.response, Trigger::Click).show(ui, |ui, _| {
+        crate::ribbon::common::interface_theme_items(ui, app.ui.theme);
+    });
+    rects.push(theme.response.rect);
     let initials: String = app.session.user_initials().chars().take(2).collect();
     let out = Avatar::new(app.session.author.clone())
         .initials(initials)

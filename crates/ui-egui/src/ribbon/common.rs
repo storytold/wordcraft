@@ -24,6 +24,16 @@ use crate::undo_marks::apply_edits;
 /// The arrow after the label of a ribbon menu button: the small filled triangle of the old ribbon.
 pub(crate) static MENU_ARROW: DisclosureGlyph = DisclosureGlyph::new(1.0);
 
+/// The title bar and View tab offer the same interface setting, independent of the page colour.
+pub(crate) fn interface_theme_items(ui: &mut Ui, current: crate::theme::Appearance) {
+    for a in crate::theme::Appearance::ALL {
+        MenuItem::command(CommandRef::with_params("view.interfaceTheme", json!({"value": a.code()})))
+            .label(tl!(a.label()).to_string())
+            .radio_mark(current == a)
+            .show(ui);
+    }
+}
+
 /// A button that opens a menu, greyed out (and not opening) while the command the menu is about cannot run.
 /// `face` is the caller's button; `about` is that command's id, `None` for a menu about no command.
 pub(crate) fn menu_button(
