@@ -22,6 +22,8 @@
 
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
 
+> **Shortcut update** · 2026-12-17 · Gap 24 narrowed. [Alt+Backspace](typing-parity.md) now restores a deleted word on Windows and Linux (#6750).
+
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
 > **Security hardening update:** 2026-11-11 · Merged hardening bounds work on hostile or oversized input across imports, exports, fonts, pictures and layout scans (details in the revision history below). Valid input behaves as before, except that PDF export leaves the author out when personal information is removed (#5452). Open hardening PRs add their entries when they merge. Readiness estimates unchanged.
 
@@ -311,6 +313,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
+
+> 2026-12-17 · Added Alt+Backspace as a second Undo shortcut outside macOS. Option+Backspace keeps deleting the previous word on macOS (#6750).
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
 
