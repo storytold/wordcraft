@@ -100,6 +100,8 @@ pub(crate) struct PersonalListing {
 /// template listing and the New page's search text.
 #[derive(Default)]
 pub(crate) struct BackstageState {
+    /// Home and Open share the same Recent view in this window. List is the default.
+    recent_grid: bool,
     /// Ask for the first template's keyboard focus once, on the initial Home page only.
     pub(crate) focus_on_launch: bool,
     /// Why the last attempt to open a recent document failed.

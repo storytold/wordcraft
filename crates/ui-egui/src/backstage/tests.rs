@@ -80,6 +80,67 @@ fn browser_recent_never_records_a_picked_name_as_a_path() {
     assert!(h.state().ui.recent.is_empty(), "{:?}", h.state().ui.recent);
 }
 
+/// #3325: both File pages share the view. Grid tiles keep their actual paths, including
+/// when two files have the same name.
+#[test]
+fn recent_grid_switches_views_and_removes_the_focused_file() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT as _;
+    let mut app = new_app();
+    app.ui.recent = vec!["reports/notes.docx".into(), "drafts/notes.docx".into()];
+    let mut h = file_page(app, "home");
+    h.get_by_role_and_label(Role::Button, "List").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    h.get_by_label("Grid").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_by_label("Last Modified").is_none());
+    let tiles: Vec<_> =
+        h.query_all_by_label_contains("notes.docx").filter(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("notes.docx"))).collect();
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0].rect().top(), tiles[1].rect().top());
+    assert_ne!(tiles[0].accesskit_node().label(), tiles[1].accesskit_node().label());
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Grid");
+    h.query_all_by_label_contains("notes.docx")
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("notes.docx") && l.contains("drafts")))
+        .unwrap()
+        .focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(4);
+    assert_eq!(h.state().ui.recent, ["reports/notes.docx"]);
+    h.get_by_role_and_label(Role::Button, "Grid").click();
+    h.run_steps(3);
+    h.get_by_label("List").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Last Modified").is_some());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn clicking_a_recent_grid_tile_opens_the_document() {
+    let dir = personal_dir("recent-grid");
+    let path = dir.join("Grid report.txt");
+    std::fs::write(&path, "Open from Recent").unwrap();
+    let mut app = new_app();
+    app.ui.recent = vec![path.to_string_lossy().into_owned()];
+    let mut h = file_page(app, "open");
+    h.get_by_label("List").click();
+    h.run_steps(3);
+    h.get_by_label("Grid").click();
+    h.run_steps(4);
+    recent_row(&h, "Grid report.txt").unwrap().click();
+    h.run_steps(4);
+    assert!(!h.state().ui.backstage);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Open from Recent");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Older preferences may already contain names. Neither page should offer them or promise
 /// that more files will appear. Browse and the template gallery remain available.
 #[test]
