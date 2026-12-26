@@ -543,8 +543,8 @@ fn unset_style_property(st: &mut Style, key: &str) -> Result<(), CmdError> {
         "wordWrap" => para.word_wrap = None,
         "overflowPunct" => para.overflow_punct = None,
         "topLinePunct" => para.top_line_punct = None,
-        "autoSpaceDe" => para.auto_space_de = None,
-        "autoSpaceDn" => para.auto_space_dn = None,
+        "autoSpaceDE" => para.auto_space_de = None,
+        "autoSpaceDN" => para.auto_space_dn = None,
         "textAlignment" => para.text_alignment = None,
         _ => return Err(CmdError::Params(format!("unknown style property `{key}`"))),
     }

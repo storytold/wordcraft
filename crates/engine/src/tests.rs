@@ -15473,6 +15473,19 @@ fn modify_style_unset_is_atomic_and_works_for_character_styles() {
     assert_eq!(style.chr.size, Some(20.0));
 }
 
+#[test]
+fn modify_style_unset_accepts_the_auto_space_names() {
+    let mut s = s();
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"autoSpaceDE": false, "autoSpaceDN": false}}));
+    let normal = s.doc.styles.get("Normal").unwrap();
+    assert_eq!((normal.para.auto_space_de, normal.para.auto_space_dn), (Some(false), Some(false)));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "unset": ["autoSpaceDE"]}));
+    let normal = s.doc.styles.get("Normal").unwrap();
+    assert_eq!((normal.para.auto_space_de, normal.para.auto_space_dn), (None, Some(false)));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "unset": ["autoSpaceDN"]}));
+    assert_eq!(s.doc.styles.get("Normal").unwrap().para.auto_space_dn, None);
+}
+
 /// Modify Style with Before/After in points: the style's spacing in lines, its own or from the
 /// style it is based on, no longer wins over them (a WPS Normal with `w:beforeLines="100"`
 /// set to 6 pt before is 6 pt on the page); lines given along with the points stay.
