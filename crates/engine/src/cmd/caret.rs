@@ -397,9 +397,15 @@ fn visual_cell_neighbor(s: &mut Session, from: &Pos, cell: usize, left: bool, lo
         let after = || parts.iter().skip(here + 1).find_map(|part| enter(*next, part, 0.0));
         enter(*next, parts.get(here)?, at.y).or_else(before).or_else(after)
     });
-    // Don't bounce to the wrong side of the same row. A normal step across a row or out of the
-    // table still follows document order, and at the start or end of the story there is no step.
-    let wrong_side = logical.path != from.path && logical.path.0.starts_with(row_path);
+    // Don't bounce to the wrong side of the same row. A step to the requested side (such as a
+    // covered continuation cell), across a row, or out of the table still follows document order,
+    // and at the start or end of the story there is no step.
+    let wrong_side = logical.path != from.path
+        && logical.path.0.starts_with(row_path)
+        && logical.path.0.get(cell - 1).is_some_and(|&c| {
+            let rtl = s.doc.table(from.story, &Path(table.to_vec())).is_some_and(|t| t.props.bidi_visual);
+            (c as usize > col) != (left == rtl)
+        });
     entered.or_else(|| wrong_side.then(|| from.clone()))
 }
 
