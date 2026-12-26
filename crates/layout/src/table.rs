@@ -2716,6 +2716,26 @@ mod width_tests {
         assert_eq!(grid, [100.0, 200.0, 250.0, 100.0], "a fixed table keeps its grid");
     }
 
+    // #9142: at exactly half a point the grid is not stale, but a complete
+    // row is also close enough to replace a grid that is farther out.
+    // This tests only the stale-grid branch; consistent cell boundaries are
+    // handled by `apply_cell_widths`.
+    #[test]
+    fn stale_grid_and_row_totals_have_opposite_half_point_boundaries() {
+        let mut table = Table::new(1, 2, 200.0);
+        table.props.width = Some(200.0);
+        for sign in [-1.0, 1.0] {
+            for (grid_delta, row_delta, use_row) in [(0.5, 0.0, false), (0.75, 0.5, true), (0.75, 0.75, false)] {
+                let grid = [100.0, 100.0 + sign * grid_delta];
+                let widths = [80.0, 120.0 + sign * row_delta];
+                for (cell, width) in table.rows[0].cells.iter_mut().zip(widths) {
+                    cell.props.width = Some(width);
+                }
+                assert_eq!(stale_grid_widths(&table, &grid).as_deref(), use_row.then_some(widths.as_slice()), "grid {grid:?}, row {widths:?}");
+            }
+        }
+    }
+
     #[test]
     fn grid_before_row_keeps_grid() {
         let mut table = Table::new(2, 3, 300.0);
