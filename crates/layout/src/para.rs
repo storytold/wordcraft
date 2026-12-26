@@ -122,6 +122,11 @@ pub struct ParaLayout {
     /// It goes on from the last line of the paragraph before, whose mark is hidden, and shares
     /// that line ([`ParaEnv::joined`]).
     pub joined: bool,
+    /// How far its shading and borders stand out past its indents at the left and the right: in an
+    /// ODF document by its padding, which its indents hold too.
+    pub(crate) box_outset: (f32, f32),
+    /// It is in an ODF document.
+    pub(crate) odf: bool,
     /// How tall the line breaker takes a row to be when it checks it against wrap areas.
     pub(crate) row_est: f32,
 }

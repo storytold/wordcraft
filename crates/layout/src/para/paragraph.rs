@@ -136,6 +136,11 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     rp
 }
 
+/// Word's shading and paragraph borders stand this far out past the indents, in points, a side
+/// border's distance from the text and width further (measured in Word's PDFs, with and without
+/// side borders, at widths of 0.75 and 1.5 pt).
+const BOX_OUTSET: f32 = 1.5;
+
 /// ODF keeps a paragraph's padding on a side without a border (XSL's box model; Word drops it): the room
 /// it takes is added to the spacing above or below, or to the indent beside.
 fn odf_padding(rp: &mut ResolvedPara) {
@@ -343,8 +348,8 @@ impl<'a> Shaped<'a> {
         match c {
             '\t' => self.push(slot, ClKind::Tab, 0.0, 0.0),
             LINE_BREAK | '\r' => self.push(slot, ClKind::LineBreak, 0.0, 0.0),
-            // Word ignores explicit page breaks in cells, preserving their source offsets.
-            PAGE_BREAK if cx.env.table.is_some() => self.push(slot, ClKind::Marker, 0.0, 0.0),
+            // Word ignores explicit page breaks in cells and text frames, preserving their source offsets.
+            PAGE_BREAK if cx.env.table.is_some() || cx.rp.frame.is_some() => self.push(slot, ClKind::Marker, 0.0, 0.0),
             PAGE_BREAK => self.push(slot, ClKind::PageBreak, 0.0, 0.0),
             COLUMN_BREAK => self.push(slot, ClKind::ColumnBreak, 0.0, 0.0),
             _ => {
@@ -807,6 +812,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         runs,
         ..
     } = sh;
+    let box_outset = if doc.settings.odf.is_some() { (rp.padding[1], rp.padding[3]) } else { (BOX_OUTSET, BOX_OUTSET) };
     let mut pl = ParaLayout {
         rp,
         substituted: b.substituted,
@@ -837,6 +843,8 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         enclosures,
         auto_space,
         joined: env.joined,
+        box_outset,
+        odf: doc.settings.odf.is_some(),
         row_est: 0.0,
     };
     let auto = env.doc.settings.auto_hyphenation && !pl.rp.suppress_hyphens;

@@ -1131,6 +1131,22 @@ fn a_thick_rule_ends_flat_not_round() {
     assert!(!ink(&img, 31, 3), "the upper strand ends at x=30");
 }
 
+/// A double border is two lines with a gap between them, all three as wide, as Word draws it.
+#[test]
+fn a_double_border_is_three_equal_bands() {
+    let rule =
+        |(x1, y1)| Draw::Line { x0: 20.0, y0: 20.0, x1, y1, width: 6.0, color: Rgb::BLACK, stroke: Stroke::BorderDouble, alpha: 1.0, text_bg: None };
+    for (level, end) in [(true, (40.0, 20.0)), (false, (20.0, 40.0))] {
+        let img = render_items(&Document::new(), &[rule(end)], wordcraft_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 1.0, &RenderOptions::default());
+        let ink = |across: u32| if level { img.pixel(30, across)[3] > 128 } else { img.pixel(across, 30)[3] > 128 };
+        let inked: Vec<u32> = (0..40).filter(|&k| ink(k)).collect();
+        let (Some(first), Some(last)) = (inked.first(), inked.last()) else { panic!("nothing drawn") };
+        let third = (last - first + 1) / 3;
+        assert_eq!(third, 6, "{inked:?}");
+        assert!((*first..=*last).all(|k| ink(k) == ((k - first) / third != 1)), "{inked:?}");
+    }
+}
+
 /// A dimmed header is its full-strength picture faded once, as Word dims it: where a header
 /// table's borders meet they are the tone of the borders, not darker.
 #[test]

@@ -95,9 +95,16 @@ pub(crate) fn headings(s: &Session) -> Vec<(usize, u8, String, usize)> {
     toc_entries(s, &f).into_iter().filter(|e| e.path.depth() == 0).map(|e| (e.path.last(), e.level.saturating_add(1), e.text, e.lead)).collect()
 }
 
-/// The heading level (1–9) of a built-in heading style.
-pub(super) fn heading_style_level(p: &Paragraph) -> Option<u8> {
-    p.props.style.as_deref()?.strip_prefix("Heading")?.trim().parse::<u8>().ok().filter(|l| (1..=9).contains(l))
+/// The heading level (1–9) of a built-in heading style: named `heading N` whatever its id
+/// (localized Word writes ids like `1` or `berschrift1`), else by an id `HeadingN`.
+pub(super) fn heading_style_level(styles: &wordcraft_doc::StyleSheet, p: &Paragraph) -> Option<u8> {
+    let id = p.props.style.as_deref()?;
+    let level = |s: &str| {
+        let (word, n) = s.split_at_checked("heading".len())?;
+        let n = n.trim().parse::<u8>().ok().filter(|l| (1..=9).contains(l))?;
+        word.eq_ignore_ascii_case("heading").then_some(n)
+    };
+    styles.get(id).and_then(|s| level(&s.name)).or_else(|| level(id))
 }
 
 /// The entries a TOC field collects from the body, in document order: built-in heading styles
@@ -193,7 +200,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         let by_outline = f.has('u').then_some(p.props.outline_level).flatten().filter(|l| *l < 9).map(|l| l + 1).filter(|l| *l <= max);
         let hidden = f.has('u') && p.props.outline_level == Some(9);
         let by_heading = o.and_then(|(a, b)| {
-            let l = heading_style_level(p).or_else(|| {
+            let l = heading_style_level(&s.doc.styles, p).or_else(|| {
                 s.doc
                     .styles
                     .resolve_para(&wordcraft_doc::ParaProps { style: p.props.style.clone(), ..Default::default() })
