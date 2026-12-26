@@ -383,7 +383,7 @@ fn legacy_table_outdent_depends_on_an_explicit_indent() {
 #[test]
 fn legacy_table_without_a_style_takes_the_default_styles_indent() {
     use wordcraft_doc::styles::{Style, StyleKind, TableStyleParts};
-    let text_x = |mode: u32, own_default: bool, indent: f32| {
+    let text_x = |mode: u32, named: Option<&str>, own_default: bool, indent: f32| {
         let mut d = Document::new();
         d.settings.compat_mode = Some(mode);
         let table = Some(TableStyleParts { indent: Some(indent), ..Default::default() });
@@ -394,7 +394,7 @@ fn legacy_table_without_a_style_takes_the_default_styles_indent() {
             sheet.styles.iter_mut().find(|s| s.is_normal_table()).unwrap().table = table;
         }
         let mut table = Table::new(1, 1, 400.0);
-        table.props.style = None;
+        table.props.style = named.map(Into::into);
         table.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
         table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Alpha", Default::default()))];
         d.body = vec![Arc::new(Block::Table(table))];
@@ -408,8 +408,11 @@ fn legacy_table_without_a_style_takes_the_default_styles_indent() {
     for (own_default, indent, text) in [(false, 0.0, 0.0), (false, 20.0, 0.0), (true, 0.0, 0.0), (true, 20.0, 20.0)] {
         // Word 2013 mode doesn't move the table out: its text is in by the cell's margin.
         for (mode, by) in [(14, 0.0), (15, 5.4)] {
-            let x = text_x(mode, own_default, indent);
-            assert!((x - text - by).abs() < 0.01, "mode {mode}, default style of its own: {own_default}, indent {indent}: {x}");
+            // A style the file lacks counts as none (measured in Word, storytold/craft-libs#1292).
+            for named in [None, Some("Missing")] {
+                let x = text_x(mode, named, own_default, indent);
+                assert!((x - text - by).abs() < 0.01, "mode {mode}, style {named:?}, default style of its own: {own_default}, indent {indent}: {x}");
+            }
         }
     }
 }
