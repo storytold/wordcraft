@@ -3111,7 +3111,13 @@ fn right_to_left_glyphs_stay_where_layout_put_them() {
     }
     want.sort_unstable();
     assert!(!want.is_empty());
-    let close = got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| a.iter().zip(b).all(|(p, q)| (p - q).abs() <= 2));
+    // Two boxes starting within the tolerance of each other can sort either way: pair them by place.
+    let mut left = got.clone();
+    let close = got.len() == want.len()
+        && want.iter().all(|w| {
+            let at = left.iter().position(|g| g.iter().zip(w).all(|(p, q)| (p - q).abs() <= 2));
+            at.map(|i| left.swap_remove(i)).is_some()
+        });
     assert!(close, "glyphs moved:\n got {got:?}\nwant {want:?}");
 }
 
