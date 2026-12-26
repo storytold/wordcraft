@@ -3294,6 +3294,235 @@ fn struct_end_p_skipped_terminal_block_is_unknown() {
     assert!(report.coverage_notes.iter().any(|note| note.contains("AlternateContent")));
 }
 
+/// Helper: build a minimal document with an explicit DOCTYPE and `w:body` markup.
+fn doc_with_doctype_body(doctype: &str, body: &str) -> Doc {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>"#),
+    );
+    d
+}
+
+/// Grid cell 1: a cell whose only content is a direct-child entity ref with outcome
+/// `UnresolvedSubset` withholds `STRUCT-TC-NO-P` under an entity-caused note and yields
+/// `Incomplete` rather than manufacturing a `STRUCT-TC-NO-P` finding.
+#[test]
+fn struct_tc_entity_unresolved_subset_withholds_tc_no_p() {
+    // DoctypeForm::Other variants keep XML-DOCTYPE at Warning so the whole-package verdict
+    // directly reflects the withheld Incomplete state.
+    for doctype in [r#"<!DOCTYPE w:document SYSTEM "ext.dtd" [<!ENTITY unused "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#] {
+        let d = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{doctype}: {report:?}");
+        assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("unresolvable DOCTYPE subset")), "{doctype}: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+            "{doctype}: {report:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("unresolved namespace")),
+            "entity withhold must not be attributed to an unresolved namespace ({doctype}): {report:?}"
+        );
+    }
+
+    // Pure external-only DOCTYPE also withholds STRUCT-TC-NO-P under the entity cause
+    // (XML-DOCTYPE is its own Error on main).
+    let ext = doc_with_doctype_body(r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+    let report = validate(&ext);
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+        "{report:?}"
+    );
+}
+
+/// Grid cell 2: a cell whose only content is a direct-child entity ref with outcome
+/// `UncheckedReplacement` withholds `STRUCT-TC-NO-P` under an entity-caused note and yields
+/// `Incomplete` rather than manufacturing a `STRUCT-TC-NO-P` finding.
+#[test]
+fn struct_tc_entity_unchecked_replacement_withholds_tc_no_p() {
+    // Declarations before a parameter entity stay in `decl_texts` (triggering UncheckedReplacement,
+    // not UnresolvedSubset) while DoctypeForm::Other keeps XML-DOCTYPE at Warning so the verdict
+    // is Incomplete.
+    for doctype in [
+        r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#,
+        r#"<!DOCTYPE w:document [<!ENTITY inner "x"><!ENTITY block "&inner;"><!ENTITY % pe "x">]>"#,
+    ] {
+        let d = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{doctype}: {report:?}");
+        assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("was not expanded")), "{doctype}: {report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("unresolvable DOCTYPE subset")), "{doctype}: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+            "{doctype}: {report:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("unresolved namespace")),
+            "entity withhold must not be attributed to an unresolved namespace ({doctype}): {report:?}"
+        );
+    }
+
+    // Pure complete internal subset with markup replacement text also withholds STRUCT-TC-NO-P.
+    let internal = doc_with_doctype_body(r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>">]>"#, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+    let report = validate(&internal);
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("was not expanded")), "{report:?}");
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+        "{report:?}"
+    );
+}
+
+/// Grid cell 3: a cell with a known block (`<w:p/>`) plus a direct-child entity ref does not
+/// withhold `STRUCT-TC-NO-P` on this ground, regardless of whether the entity precedes or follows
+/// the known block.
+#[test]
+fn struct_tc_entity_with_known_block_does_not_withhold_tc_no_p() {
+    let doctypes = [r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#];
+    let bodies = ["<w:tbl><w:tr><w:tc><w:p/>&block;</w:tc></w:tr></w:tbl>", "<w:tbl><w:tr><w:tc>&block;<w:p/></w:tc></w:tr></w:tbl>"];
+    for doctype in doctypes {
+        for body in bodies {
+            let d = doc_with_doctype_body(doctype, body);
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{doctype} / {body}: {report:?}");
+            assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype} / {body}: {report:?}");
+            assert!(!has(&report, "STRUCT-END-P"), "{doctype} / {body}: {report:?}");
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")),
+                "known block already satisfies STRUCT-TC-NO-P ({doctype} / {body}): {report:?}"
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P")),
+                "STRUCT-END-P behaviour must remain unchanged ({doctype} / {body}): {report:?}"
+            );
+        }
+    }
+}
+
+/// Grid cell 4: a cell with only an unresolved-namespace candidate keeps the existing
+/// unresolved-namespace withhold unchanged and does not emit an entity-withheld note.
+#[test]
+fn struct_tc_unresolved_namespace_candidate_keeps_namespace_withhold() {
+    let d = doc_with_doctype_body(
+        r#"<!DOCTYPE w:document [<!ENTITY year "2006"><!ENTITY % pe "x">]>"#,
+        r#"<w:tbl><w:tr><w:tc><q:p xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/&year;/main"/></w:tc></w:tr></w:tbl>"#,
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unresolved namespace")),
+        "{report:?}"
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("unexamined entity reference")),
+        "unresolved-namespace withhold must not emit an entity-withheld note: {report:?}"
+    );
+}
+
+/// Grid cell 5: a cell with a direct-child entity ref after a known table (or unresolved table
+/// candidate) keeps `STRUCT-END-P` governed by `TcEnd`, unchanged.
+#[test]
+fn struct_tc_entity_after_known_table_keeps_struct_end_p_unchanged() {
+    let doctypes = [r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#];
+    for doctype in doctypes {
+        let d = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>&block;</w:tc></w:tr></w:tbl>");
+        let report = validate(&d);
+        assert!(has(&report, "STRUCT-END-P"), "{doctype}: {report:?}");
+        assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype}: {report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P")), "{doctype}: {report:?}");
+    }
+
+    // With an unresolved table candidate after a known paragraph, TcEnd::PossibleTable still
+    // withholds STRUCT-END-P under the unresolved-namespace cause.
+    let d = doc_with_doctype_body(
+        r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#,
+        r#"<w:tbl><w:tr><w:tc><w:p/><u:tbl xmlns:u="&u;"/>&block;</w:tc></w:tr></w:tbl>"#,
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "{report:?}");
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided") && n.contains("unresolved namespace")),
+        "{report:?}"
+    );
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{report:?}");
+}
+
+/// Grid cell 6: an entity ref nested inside a child element (`w:p` or a non-block child such as
+/// `w:tcPr`) is not a direct child of `w:tc`, so it does not set the cell flag or alter behaviour.
+#[test]
+fn struct_tc_nested_entity_does_not_set_tc_flag() {
+    let doctypes = [r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#];
+    for doctype in doctypes {
+        for body in [
+            "<w:tbl><w:tr><w:tc><w:p>&block;</w:p></w:tc></w:tr></w:tbl>",
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>&block;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        ] {
+            let d = doc_with_doctype_body(doctype, body);
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{doctype} / {body}: {report:?}");
+            assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype} / {body}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype} / {body}: {report:?}");
+        }
+
+        // Nested inside a non-block child of an otherwise empty cell: innermost frame is w:tcPr,
+        // not w:tc, so STRUCT-TC-NO-P still fires and is NOT withheld.
+        let nested_in_tcpr = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc><w:tcPr>&block;</w:tcPr></w:tc></w:tr></w:tbl>");
+        let report = validate(&nested_in_tcpr);
+        assert_eq!(report.verdict, Verdict::Fail, "{doctype}: {report:?}");
+        assert!(has(&report, "STRUCT-TC-NO-P"), "non-direct-child entity in w:tcPr must not withhold STRUCT-TC-NO-P ({doctype}): {report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype}: {report:?}");
+    }
+}
+
+/// Grid cell 7: ordinary cells (empty cell; cell with only `<w:p/>`) and a direct-child plain-text
+/// entity (`GeneralRefOutcome::Ok`) remain unchanged.
+#[test]
+fn struct_tc_ordinary_cells_and_plain_entity_unchanged() {
+    for cell in ["<w:tc/>", "<w:tc><w:tcPr/></w:tc>"] {
+        let mut d = Doc::minimal();
+        d.set_document(&format!("<w:tbl><w:tr>{cell}</w:tr></w:tbl>"));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{cell}: {report:?}");
+        assert_finding(&report, "STRUCT-TC-NO-P", Some("word/document.xml"));
+        assert!(report.coverage_notes.is_empty(), "{cell}: {report:?}");
+    }
+
+    let mut clean = Doc::minimal();
+    clean.set_document("<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>");
+    let report = validate(&clean);
+    assert_clean(&report);
+    assert!(report.coverage_notes.is_empty(), "{report:?}");
+
+    // Plain-text entity expansion (GeneralRefOutcome::Ok) cannot supply a block element,
+    // so STRUCT-TC-NO-P still fires and is not withheld.
+    let plain = doc_with_doctype_body(r#"<!DOCTYPE w:document [<!ENTITY plain "text">]>"#, "<w:tbl><w:tr><w:tc>&plain;</w:tc></w:tr></w:tbl>");
+    let report = validate(&plain);
+    assert!(has(&report, "STRUCT-TC-NO-P"), "plain-text entity cannot supply a block: {report:?}");
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{report:?}");
+}
+
 /// The Office Math namespace, for the MATH-PLACEMENT fixtures.
 const M_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 

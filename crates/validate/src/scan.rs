@@ -726,6 +726,9 @@ struct Frame {
     tc_known_block: bool,
     /// A direct child of unresolved namespace named like a block element was seen in this cell.
     tc_unresolved_candidate: bool,
+    /// A direct-child unexamined named entity reference (`UnresolvedSubset` or `UncheckedReplacement`)
+    /// was seen in this cell; its unexpanded replacement text could deliver a block element.
+    tc_unchecked_entity: bool,
     /// The cell's terminal outcome if none of the inherited unresolved bindings is
     /// WordprocessingML, folded with any locally declared candidates.
     tc_end: TcEnd,
@@ -820,6 +823,9 @@ struct State {
     /// Checks whose judgement depended on the identity of an element of unresolved namespace and so were not made
     /// (by rule id): the part reports them as undecided rather than passing them silently.
     withheld: BTreeSet<&'static str>,
+    /// Checks whose judgement depended on an unexamined entity reference and so were not made
+    /// (by rule id): reported separately from unresolved-namespace withholdings so the note names the cause.
+    withheld_entity: BTreeSet<&'static str>,
     /// This settings part carries `w:uiCompat97to2003` (the Word 97–2003
     /// compatibility flag the count limits key on).
     compat_97: bool,
@@ -1673,6 +1679,7 @@ fn handle_general_ref_event(
             }
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
+            mark_tc_unchecked_entity(state);
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
@@ -1683,6 +1690,7 @@ fn handle_general_ref_event(
             }
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
+            mark_tc_unchecked_entity(state);
             false
         }
     }
@@ -1707,6 +1715,27 @@ fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
         && !ctx.selected_seen
     {
         ctx.selection_unresolved = true;
+    }
+}
+
+/// Mark the immediately enclosing `w:tc` frame when an unexamined named entity reference occurs as
+/// a direct child (its unexpanded replacement text could deliver a block element such as `w:p`).
+/// Direct-child only: an entity reference nested inside `w:p` or any other element in the cell
+/// does not set the flag.
+fn mark_tc_unchecked_entity(state: &mut State) {
+    observation_contract! {
+        rules: "STRUCT-TC-NO-P";
+        collections: "field.frames*1";
+        scope: "direct-child unexamined entity reference in an open w:tc frame";
+        loss: "XML event/depth budget";
+        fallback: "mark the immediately enclosing w:tc frame so close_cell withholds STRUCT-TC-NO-P when no known block is present; leave non-direct-child entities and other frames unaffected";
+        package_loss: "independent";
+    }
+    if let Some(f) = state.frames.last_mut()
+        && f.is_tc
+        && !f.suppressed
+    {
+        f.tc_unchecked_entity = true;
     }
 }
 
@@ -2113,6 +2142,7 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
+        tc_unchecked_entity: false,
         tc_end: TcEnd::NoKnownTable,
         tc_binding_ends: TcBindingEnds::default(),
         is_del: w && local == "del",
@@ -2130,7 +2160,7 @@ fn frame_for(id: &ElemId) -> Frame {
 fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-END-P,STRUCT-TC-NO-P";
-        collections: "field.ends*1,field.withheld*2";
+        collections: "field.ends*1,field.withheld*2,field.withheld_entity*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2154,22 +2184,28 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
         }
         TcEnd::NoKnownTable => {}
     }
-    if !f.tc_has_block {
+    if !f.tc_has_block && !f.tc_unchecked_entity {
         acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
     // A cell whose only block-level candidate is an element of unresolved namespace was not judged.
     if f.tc_unresolved_candidate && !f.tc_known_block {
         state.withheld.insert("STRUCT-TC-NO-P");
     }
+    // A cell with a direct-child unexamined entity reference and no known block was not judged:
+    // its unexpanded replacement text could deliver a block element such as w:p.
+    if f.tc_unchecked_entity && !f.tc_known_block {
+        state.withheld_entity.insert("STRUCT-TC-NO-P");
+    }
 }
 
-/// Report the checks an unresolved element left undecided: the part is incomplete, never silently passed.
+/// Report the checks an unresolved element or unexamined entity reference left undecided: the part
+/// is incomplete, never silently passed.
 fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.withheld*2,type.Vec*1";
+        collections: "field.withheld*2,field.withheld_entity*2,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "an element of unresolved namespace that a check's inputs depend on";
+        loss: "an element of unresolved namespace or an unexamined entity reference that a check's inputs depend on";
         fallback: "withhold the check; note it and take the incomplete path";
         package_loss: "independent";
     }
@@ -2178,6 +2214,14 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
         let rules: Vec<&str> = state.withheld.iter().copied().collect();
         acc.note(format!(
             "{part}: {} could not be decided because an element of unresolved namespace may be one the check depends on",
+            rules.join(", ")
+        ));
+        acc.set_incomplete();
+    }
+    if !state.withheld_entity.is_empty() {
+        let rules: Vec<&str> = state.withheld_entity.iter().copied().collect();
+        acc.note(format!(
+            "{part}: {} could not be decided because an unexamined entity reference may expand to an element the check depends on",
             rules.join(", ")
         ));
         acc.set_incomplete();
@@ -7800,5 +7844,77 @@ mod tests {
             report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
             "distinct raw values must remain separate candidates and withhold STRUCT-END-P: {report:?}"
         );
+    }
+
+    #[test]
+    fn direct_child_entity_in_tc_withholds_struct_tc_no_p_in_scan_part() {
+        let scan_main = |xml: &str| {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+            acc.finish()
+        };
+
+        // Pure external subset (UnresolvedSubset) and pure complete internal subset
+        // (UncheckedReplacement): directly verify Verdict::Incomplete with zero findings.
+        for (label, dtd, expected_entity_note) in [
+            ("UnresolvedSubset", r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#, "unresolvable DOCTYPE subset"),
+            ("UncheckedReplacement", r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>">]>"#, "was not expanded"),
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>{dtd}<w:document xmlns:w="{NS_W}"><w:body><w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl></w:body></w:document>"#
+            );
+            let report = scan_main(&xml);
+            assert_eq!(report.verdict, crate::Verdict::Incomplete, "{label}: {report:?}");
+            assert!(report.findings.is_empty(), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(expected_entity_note)), "{label}: {report:?}");
+            assert!(
+                report
+                    .coverage_notes
+                    .iter()
+                    .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+                "{label}: {report:?}"
+            );
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("unresolved namespace")), "{label}: {report:?}");
+        }
+
+        // Per-cell isolation: a sibling empty cell still fires STRUCT-TC-NO-P while the
+        // entity-only cell withholds it.
+        let sibling_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY block "<w:p/>">]><w:document xmlns:w="{NS_W}"><w:body><w:tbl><w:tr><w:tc>&block;</w:tc><w:tc><w:tcPr/></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        );
+        let sibling = scan_main(&sibling_xml);
+        assert_eq!(
+            sibling.findings.iter().filter(|f| f.rule == "STRUCT-TC-NO-P").count(),
+            1,
+            "only the empty sibling cell should produce STRUCT-TC-NO-P: {sibling:?}"
+        );
+        assert!(
+            sibling
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+            "{sibling:?}"
+        );
+
+        // Distinct causes in one part: an unresolved-namespace cell and an entity-only cell
+        // produce both separately-caused withholding notes.
+        let both_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY e "x"><!ENTITY block "<w:p/>">]><w:document xmlns:w="{NS_W}"><w:body><w:tbl><w:tr><w:tc><q:p xmlns:q="urn:&e;"/></w:tc><w:tc>&block;</w:tc></w:tr></w:tbl></w:body></w:document>"#
+        );
+        let both = scan_main(&both_xml);
+        assert_eq!(both.verdict, crate::Verdict::Incomplete, "{both:?}");
+        assert!(both.findings.is_empty(), "{both:?}");
+        assert!(both.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("unresolved namespace")), "{both:?}");
+        assert!(both.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("unexamined entity reference")), "{both:?}");
+
+        // Non-main story part: close_cell is scoped to main, so no STRUCT-TC-NO-P withhold note is emitted.
+        let hdr_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:hdr [<!ENTITY block "<w:p/>">]><w:hdr xmlns:w="{NS_W}"><w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl></w:hdr>"#
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/header1.xml", &hdr_xml, PartRole::Story, &mut acc);
+        let hdr = acc.finish();
+        assert!(hdr.findings.is_empty(), "{hdr:?}");
+        assert!(!hdr.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{hdr:?}");
     }
 }
