@@ -150,6 +150,11 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("sl", &["sl", "sl-SI", "SL-si"], Some("Slovenščina")),
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
     ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
+    ("bn", &["bn", "bn-IN", "bn-BD", "bn_IN.UTF-8", "bn-Beng-BD"], Some("বাংলা")),
+    ("mr", &["mr", "mr-IN", "mr_IN.UTF-8", "mr-Deva-IN"], Some("मराठी")),
+    ("te", &["te", "te-IN", "te_IN.UTF-8", "te-Telu-IN"], Some("తెలుగు")),
+    ("ml", &["ml", "ml-IN", "ml_IN.UTF-8", "ml-Mlym-IN"], Some("മലയാളം")),
+    ("or", &["or", "or-IN", "or_IN.UTF-8", "or-Orya-IN"], Some("ଓଡ଼ିଆ")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
 ];
 
@@ -351,6 +356,17 @@ fn the_languages_offered_are_the_embedded_ones_of_the_list() {
     let listed: Vec<&str> = LANGUAGES.iter().map(|l| l.code).collect();
     assert_eq!(all, listed, "every language WordCraft lists has its catalog in craft-i18n");
     assert!(Lang::from_code("pseudo").is_none(), "the pseudo locale is never a setting");
+}
+
+/// The web build embeds no face for the Indian scripts, so it must not start in one of them by itself.
+#[test]
+fn a_language_whose_indian_script_has_no_face_does_not_start_by_itself() {
+    for code in ["hi", "bn", "mr", "te", "ml", "or"] {
+        assert!(!script_is_embedded(code, &[]), "{code}");
+    }
+    for code in ["en", "ja", "fr"] {
+        assert!(script_is_embedded(code, &[]), "{code}");
+    }
 }
 
 /// The flatpak manifest builds with the craft-i18n commit `craft-i18n.rev` pins (CI and releases

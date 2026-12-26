@@ -16,6 +16,7 @@
     <string>en</string>
     <string>ar</string>
     <string>bg</string>
+    <string>bn</string>
     <string>bs</string>
     <string>cs</string>
     <string>da</string>
@@ -29,7 +30,10 @@
     <string>it</string>
     <string>ja</string>
     <string>ko</string>
+    <string>ml</string>
+    <string>mr</string>
     <string>nl</string>
+    <string>or</string>
     <string>pl</string>
     <string>pt-BR</string>
     <string>ro</string>
@@ -38,6 +42,7 @@
     <string>sr-Latn</string>
     <string>sr</string>
     <string>sv</string>
+    <string>te</string>
     <string>tr</string>
     <string>uk</string>
     <string>vi</string>

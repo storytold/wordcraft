@@ -23,8 +23,8 @@ native-speaker review (human).
 
 ## What WordCraft ships (measured)
 
-- **30 interface languages**: English plus `zh-hans`, `zh-hant`, `ja`, Korean `ko` (#1216), `uk`, `es`, `pt-br`,
-  Serbian `sr`/`sr-latn` (#250), Estonian `et`, Turkish `tr`, Russian `ru`, Italian `it` (#594), German `de` (#574), Polish `pl`, Czech `cs`, Hungarian `hu`, French `fr`, Bulgarian `bg`, Vietnamese `vi` (#1434), Swedish `sv` (#1219), Croatian `hr` (#1271), Romanian `ro`, Slovenian `sl`, Dutch `nl`, Danish `da` (#2722) Arabic `ar` (#1195), Bosnian `bs` and Hindi `hi`. Catalogs have 2,061–2,800 entries
+- **36 interface languages**: English plus `zh-hans`, `zh-hant`, `ja`, Korean `ko` (#1216), `uk`, `es`, `pt-br`,
+  Serbian `sr`/`sr-latn` (#250), Estonian `et`, Turkish `tr`, Russian `ru`, Italian `it` (#594), German `de` (#574), Polish `pl`, Czech `cs`, Hungarian `hu`, French `fr`, Bulgarian `bg`, Vietnamese `vi` (#1434), Swedish `sv` (#1219), Croatian `hr` (#1271), Romanian `ro`, Slovenian `sl`, Dutch `nl`, Danish `da` (#2722) Arabic `ar` (#1195), Bosnian `bs`, Hindi `hi`, Bengali `bn`, Marathi `mr`, Telugu `te`, Malayalam `ml` and Odia `or`. Catalogs have 2,061–2,800 entries
   each; Polish has every key of every other catalog, including the built-in style names and the equation gallery, except the citation style names only Hungarian, Bulgarian, Swedish, Romanian and Slovenian translate so far. A missing translation falls back to English and never fails a test or
   build. `cargo xtask i18n-report`, part of `cargo xtask ci`, prints per language the interface
   strings its catalog lacks: everything the interface audit saw looked up, the ribbon tabs, command
@@ -101,6 +101,7 @@ catalog. Counts use count-neutral wording (`Besede: 21`); terminology: [`localiz
 Slovenian proofing is not included.
 Bosnian (`bs-BA` system locales, `{"value":"bs"}`) is Latin script; Cyrillic Bosnian stays in English. Its craft-i18n catalog has 2,508 WordCraft entries plus the shared catalog, with `one|few|other` plural rows. The catalog is an AI-assisted draft not yet reviewed by a native speaker; Bosnian proofing is not included; terminology: [`localization-bs.md`](localization-bs.md).
 Hindi (`hi-IN` system locales, `{"value":"hi"}`) is Devanagari script, drawn by the craft-fonts Noto Sans Devanagari interface face. Its craft-i18n catalog has 2,962 WordCraft entries plus the 889-entry shared catalog (`common.tsv`), an AI-assisted draft reviewed by a native speaker. Hindi proofing is not included, so the Hindi interface doesn't set the language of new documents.
+Bengali (`bn`), Marathi (`mr`), Telugu (`te`), Malayalam (`ml`) and Odia (`or`) follow their `-IN` system locales (`bn-BD` too) and `{"value":"bn"}` and so on. The interface text is drawn by the craft-fonts Noto Sans faces for each script. WordCraft entries plus shared ones: Bengali 3,241 plus 1,325; Marathi 3,229 plus 1,308; Telugu 3,242 plus 1,307; Malayalam 3,237 plus 1,309; Odia 3,236 plus 1,309. All five are AI-assisted drafts no native speaker has reviewed. None of them sets the language of new documents. Known gap: HarfRust draws the Bengali ra-phala (`্র`, as in `ত্র`) unjoined, although the face has the joined forms. The web build embeds no face for these scripts (nor for Hindi), so there it doesn't start in them by itself; they can still be chosen in Options.
 Hungarian follows `hu-HU` system locales and `{"value":"hu"}`, with a complete catalog of 2,419 entries: every key of
 the Russian catalog, built-in style names shown translated, plus the citation style names. Hungarian proofing is not included; terminology and conventions:
 [`localization-hu.md`](localization-hu.md).
@@ -292,6 +293,7 @@ WordCraft keeps 2,54 cm).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-24 | minor | Five Indian interface languages (Bengali `bn`, Marathi `mr`, Telugu `te`, Malayalam `ml` and Odia `or`): listed in `LANGUAGES`, system locales, saved preference and bundled-font tests, macOS bundle languages; `craft-i18n.rev` at 2ec83380 for their catalogs (craft-i18n#901, #1011); the web build no longer starts by itself in a language whose Indian script it has no face for (Hindi included) |
 | 2026-12-16 | trivial | Added a Swedish regression for the empty Recent message on Home and Open. No catalog changes (#10815). |
 | 2026-12-09 | trivial | `craft-i18n.rev` at 02f5956: Hindi gets the shared catalog (`locales/hi/common.tsv`, 889 rows: File, Home, Bold, Undo and the other menu words shared across the apps, craft-i18n#678) and 233 more WordCraft rows (craft-i18n#668); 71 WordCraft rows moved to the shared catalog, leaving 2,962 |
 | 2026-12-05 | trivial | RFC-0011 cutover confirmation (#7861): confirmed releases (`release.yml`, `nightly-unsigned.yml`, `checkout-craft-i18n`, Flatpak manifest) set `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`, and recorded the native release and `.wasm` size impact (raw, gzip-9, zstd) of English and the carry-over packs at `craft-i18n.rev` `217f413` |
