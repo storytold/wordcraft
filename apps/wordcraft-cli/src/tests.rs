@@ -1168,7 +1168,7 @@ fn collect_batch_files_expands_directories() {
     let plain = root.join("plain.docx");
     std::fs::write(&plain, b"x").unwrap();
     let (files, errors) = collect_batch_files(&[dir.clone(), plain, dir.join("missing.docx")]);
-    let names: Vec<String> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let names: Vec<String> = files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(names, ["plain.docx", "b.docx", "c.DOCX"], "sorted by full path: {files:?}");
     assert_eq!(errors.len(), 1, "missing operand is an error entry, not an abort");
 }
@@ -1186,7 +1186,7 @@ fn collect_batch_files_ignores_directory_symlink_cycles() {
     std::os::unix::fs::symlink(&root, root.join("sub").join("loop")).unwrap();
     std::os::unix::fs::symlink(root.join("sub"), root.join("again")).unwrap();
     let (files, errors) = collect_batch_files(&[root]);
-    let names: Vec<String> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let names: Vec<String> = files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(names, ["one.docx", "two.docx"], "files: {files:?} errors: {errors:?}");
     assert!(errors.is_empty(), "{errors:?}");
 }
@@ -1373,7 +1373,8 @@ fn collect_batch_files_skips_explicit_directory_symlink_operand() {
     }
 
     let (files, errors) = collect_batch_files(std::slice::from_ref(&file_link));
-    assert_eq!(files, vec![file_link]);
+    let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
+    assert_eq!(paths, vec![file_link]);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -1402,14 +1403,16 @@ fn collect_batch_files_resolves_explicit_ancestor_symlinks_but_skips_walked_and_
     // while `sub-link` discovered during the walk is still skipped (no loop or duplicate).
     let through_ancestor = link.join("nested");
     let (files, errors) = collect_batch_files(std::slice::from_ref(&through_ancestor));
-    assert_eq!(files, vec![through_ancestor.join("one.docx")]);
+    let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
+    assert_eq!(paths, vec![through_ancestor.join("one.docx")]);
     assert!(errors.is_empty(), "{errors:?}");
 
     // `link/nested/..` resolves physically to `real` via OS path resolution -> walked without
     // following `sub-link`.
     let through_parent = link.join("nested").join("..");
     let (files, errors) = collect_batch_files(std::slice::from_ref(&through_parent));
-    assert_eq!(files, vec![through_parent.join("nested").join("one.docx")]);
+    let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
+    assert_eq!(paths, vec![through_parent.join("nested").join("one.docx")]);
     assert!(errors.is_empty(), "{errors:?}");
 }
 

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
@@ -19,6 +19,11 @@ use crate::commands::{escape_report_text, verdict_label};
 use crate::error::CliError;
 
 type Result<T> = std::result::Result<T, CliError>;
+
+/// Mirror of `wordcraft_validate`'s default `Limits::input_bytes` (512 MiB) so batch workers
+/// enforce the same pre-read and in-read byte ceiling directly on their verified file handle
+/// without re-opening by pathname through `validate_path`.
+const VALIDATE_INPUT_LIMIT_BYTES: usize = 512 << 20;
 
 /// Heuristic per-worker sizing baseline in MiB (`input_bytes` 512 MiB + `total_bytes` 512 MiB —
 /// the validator's two raw byte limits, not a hard ceiling on total live heap across input bytes,
@@ -137,18 +142,22 @@ pub(crate) struct BatchConfig {
     pub(crate) spawn_error_at: Option<usize>,
 }
 
-/// Classification of a filesystem operand or walked entry under one shared link policy:
+/// Classification of a filesystem operand under the batch link policy:
 /// - Real directories are traversed recursively.
-/// - Directory symlinks are skipped when they are an operand's final component (after stripping
-///   trailing separators and `.`) or when discovered during recursive walks; explicitly supplied
-///   ancestor path components (for example `/tmp/...` or `link/nested`) undergo normal OS
-///   resolution.
-/// - Regular files and symlinks to regular files are validated.
+/// - Directory symlinks are skipped both as an operand's final component (after stripping trailing
+///   separators and `.`) and when discovered during recursive walks; explicitly supplied ancestor
+///   path components (for example `/tmp/...` or `link/nested`) undergo normal OS resolution.
+/// - Explicit file operands (regular files and symlinks to regular files) are validated regardless
+///   of where a symlink operand's target lives.
+/// - Walk-discovered `*.docx` file symlinks are governed separately by tree containment (see
+///   [`collect_docx`]): a discovered symlinked `*.docx` is admitted only when its canonicalized
+///   target lies inside the canonicalized selected tree root, and escaping links are skipped
+///   silently.
 /// - Broken symlinks and metadata failures yield per-path IO errors.
 enum PathKind {
     RealDir,
     DirSymlink,
-    File,
+    File(std::fs::Metadata),
     Other,
 }
 
@@ -160,38 +169,139 @@ fn strip_trailing_dot_and_sep(path: &Path) -> PathBuf {
     if normalized.as_os_str().is_empty() { path.to_path_buf() } else { normalized }
 }
 
-/// Classify `path`'s final component without following a final directory symlink regardless of
-/// trailing `/` or `/.` spelling (using `symlink_metadata` on the normalized final component, and
-/// only resolving symlink targets to distinguish regular-file links from directory links).
-/// Explicitly supplied ancestor components undergo normal OS path resolution.
+/// Classify an explicit operand's final component without following a final directory symlink
+/// regardless of trailing `/` or `/.` spelling (using `symlink_metadata` on the normalized final
+/// component, and only resolving symlink targets to distinguish regular-file links from directory
+/// links). For regular files and symlinks to regular files, returns the target object's
+/// [`std::fs::Metadata`] so discovery binds object identity without a second lookup. Explicitly
+/// supplied ancestor components undergo normal OS path resolution.
 fn classify_path(path: &Path) -> std::io::Result<PathKind> {
     let probe = strip_trailing_dot_and_sep(path);
     let lmd = std::fs::symlink_metadata(&probe)?;
-    let ft = lmd.file_type();
-    if ft.is_symlink() {
+    if lmd.file_type().is_symlink() {
         let md = std::fs::metadata(path)?;
         return Ok(if md.is_dir() {
             PathKind::DirSymlink
         } else if md.is_file() {
-            PathKind::File
+            PathKind::File(md)
         } else {
             PathKind::Other
         });
     }
-    let final_ft = if probe.as_os_str() != path.as_os_str() {
+    let final_md = if probe.as_os_str() != path.as_os_str() {
         // Re-check the caller's exact spelling so trailing `/` or `/.` on a regular file still
         // yields the OS's `ENOTDIR` error instead of classifying it as a readable file.
-        std::fs::symlink_metadata(path)?.file_type()
+        std::fs::symlink_metadata(path)?
     } else {
-        ft
+        lmd
     };
+    let final_ft = final_md.file_type();
     Ok(if final_ft.is_dir() {
         PathKind::RealDir
     } else if final_ft.is_file() {
-        PathKind::File
+        PathKind::File(final_md)
     } else {
         PathKind::Other
     })
+}
+
+/// Identity of the filesystem object approved during batch discovery.
+///
+/// On Unix, binds to the target object's `(dev, ino)` plus its observed size and modification
+/// timestamp (`len`, `mtime`, `mtime_nsec`) via [`std::os::unix::fs::MetadataExt`] from the
+/// metadata discovery already obtained. On other platforms, uses the strongest `std`-only
+/// identity available: canonical target path, length, and modification timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    len: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(not(unix))]
+    canonical_path: PathBuf,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: std::time::SystemTime,
+}
+
+impl FileIdentity {
+    #[cfg(unix)]
+    fn from_unix_metadata(md: &std::fs::Metadata) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !md.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        Ok(Self { dev: md.dev(), ino: md.ino(), len: md.len(), mtime: md.mtime(), mtime_nsec: md.mtime_nsec() })
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(_path: &Path, md: &std::fs::Metadata) -> std::io::Result<Self> {
+        Self::from_unix_metadata(md)
+    }
+
+    #[cfg(unix)]
+    fn from_canonical_metadata(_canonical: PathBuf, md: &std::fs::Metadata) -> std::io::Result<Self> {
+        Self::from_unix_metadata(md)
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(path: &Path, md: &std::fs::Metadata) -> std::io::Result<Self> {
+        let canonical = std::fs::canonicalize(path)?;
+        Self::from_canonical_metadata(canonical, md)
+    }
+
+    #[cfg(not(unix))]
+    fn from_canonical_metadata(canonical_path: PathBuf, md: &std::fs::Metadata) -> std::io::Result<Self> {
+        if !md.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        let modified = md.modified()?;
+        Ok(Self { canonical_path, len: md.len(), modified })
+    }
+
+    #[cfg(unix)]
+    fn verify_opened(&self, _path: &Path, opened_md: &std::fs::Metadata) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if opened_md.is_file()
+            && opened_md.dev() == self.dev
+            && opened_md.ino() == self.ino
+            && opened_md.len() == self.len
+            && opened_md.mtime() == self.mtime
+            && opened_md.mtime_nsec() == self.mtime_nsec
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("file changed between discovery and validation"))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn verify_opened(&self, path: &Path, opened_md: &std::fs::Metadata) -> std::io::Result<()> {
+        if !opened_md.is_file() {
+            return Err(std::io::Error::other("file changed between discovery and validation"));
+        }
+        let opened_modified = opened_md.modified().map_err(|e| std::io::Error::other(format!("cannot verify file identity: {e}")))?;
+        let opened_canonical = std::fs::canonicalize(path).map_err(|e| std::io::Error::other(format!("cannot verify file identity: {e}")))?;
+        if opened_canonical == self.canonical_path && opened_md.len() == self.len && opened_modified == self.modified {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("file changed between discovery and validation"))
+        }
+    }
+}
+
+/// One admitted batch file paired with the object identity approved during discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchFile {
+    pub(crate) path: PathBuf,
+    pub(crate) identity: FileIdentity,
 }
 
 /// Render a native filesystem path as an injective UTF-8 identifier for batch text and JSONL rows:
@@ -257,33 +367,54 @@ pub(crate) type BatchOutcome = (PathBuf, std::result::Result<wordcraft_validate:
 /// A per-path collection error captured before validation begins.
 pub(crate) type BatchError = (PathBuf, String);
 
-/// Expand batch operands into the sorted work list plus per-operand errors under the single
-/// directory-link policy ([`classify_path`]): real directories contribute every `*.docx` under
-/// them recursively (case-insensitive extension); directory symlinks are skipped as an operand's
-/// final target and during walks (explicitly supplied ancestor components undergo normal OS
-/// resolution); regular files and symlinks to regular files contribute themselves; unreadable,
-/// broken-symlink, or missing operands become error entries that never abort the batch.
-pub(crate) fn collect_batch_files(operands: &[PathBuf]) -> (Vec<PathBuf>, Vec<BatchError>) {
+/// Expand batch operands into the sorted `(path, identity)` work list plus per-operand errors
+/// under the split operand vs walk-discovered link policy ([`PathKind`], [`collect_docx`]):
+/// - Real directories are canonicalized once per directory operand and walked recursively for
+///   `*.docx` files (case-insensitive extension).
+/// - Directory symlinks are skipped as an operand's final target and during walks (explicitly
+///   supplied ancestor components undergo normal OS resolution).
+/// - Explicit regular-file operands and explicit symlinks to regular files are admitted with the
+///   target object's [`FileIdentity`], regardless of where the target lives.
+/// - Walk-discovered symlinked `*.docx` files are admitted only when their canonicalized target
+///   stays inside the canonicalized directory operand root; links escaping that tree are skipped
+///   silently.
+/// - Unreadable, broken-symlink, missing, or unidentifiable entries become error entries that
+///   never abort the batch.
+pub(crate) fn collect_batch_files(operands: &[PathBuf]) -> (Vec<BatchFile>, Vec<BatchError>) {
     let mut files = Vec::new();
     let mut errors: Vec<BatchError> = Vec::new();
     for op in operands {
         match classify_path(op) {
-            Ok(PathKind::RealDir) => collect_docx(op, 0, &mut files, &mut errors),
+            Ok(PathKind::RealDir) => match std::fs::canonicalize(op) {
+                Ok(canonical_root) => collect_docx(op, &canonical_root, 0, &mut files, &mut errors),
+                Err(e) => errors.push((op.clone(), format!("cannot read directory: {e}"))),
+            },
             Ok(PathKind::DirSymlink) => {}
-            Ok(PathKind::File) => files.push(op.clone()),
+            Ok(PathKind::File(md)) => match FileIdentity::from_metadata(op, &md) {
+                Ok(identity) => files.push(BatchFile { path: op.clone(), identity }),
+                Err(e) => errors.push((op.clone(), e.to_string())),
+            },
             Ok(PathKind::Other) => errors.push((op.clone(), "not a regular file or directory".to_string())),
             Err(e) => errors.push((op.clone(), e.to_string())),
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     errors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     (files, errors)
 }
 
-/// Recursively collect `*.docx` files under `dir`. Directory symlinks are never followed (so link
-/// cycles terminate); a symlinked regular `*.docx` file is collected. Unreadable directories and
-/// metadata errors become error outcomes rather than silent skips.
-fn collect_docx(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<BatchError>) {
+/// Recursively collect `*.docx` files under `dir` within the canonicalized directory operand root
+/// `canonical_root`.
+///
+/// Walk-discovered links are governed separately from explicit file operands:
+/// - Directory symlinks are never followed (so link cycles terminate).
+/// - A walk-discovered symlinked regular `*.docx` file is admitted only when its canonicalized
+///   target lies inside `canonical_root` (including subdirectories of the selected tree), carrying
+///   the target object's [`FileIdentity`]. A link escaping `canonical_root` is skipped silently,
+///   consistent with directory symlinks during walks.
+/// - Unreadable directories, broken symlinks, and metadata or identity failures become error
+///   outcomes rather than silent skips or unverified work items.
+fn collect_docx(dir: &Path, canonical_root: &Path, depth: usize, out: &mut Vec<BatchFile>, errors: &mut Vec<BatchError>) {
     if depth > 64 {
         errors.push((dir.to_path_buf(), "directory nesting limit exceeded".to_string()));
         return;
@@ -312,16 +443,54 @@ fn collect_docx(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut V
             }
         };
         if kind.is_dir() {
-            collect_docx(&path, depth + 1, out, errors);
+            collect_docx(&path, canonical_root, depth + 1, out, errors);
         } else if kind.is_symlink() {
-            match std::fs::metadata(&path) {
-                Ok(md) if md.is_file() && is_docx_path(&path) => out.push(path),
-                Ok(_) => {}
-                Err(e) => errors.push((path.clone(), format!("cannot read file metadata: {e}"))),
-            }
+            admit_walked_symlink(path, canonical_root, out, errors);
         } else if kind.is_file() && is_docx_path(&path) {
-            out.push(path);
+            admit_walked_file(&entry, path, out, errors);
         }
+    }
+}
+
+/// Admit a walk-discovered symlink iff it is a `*.docx` entry whose canonicalized target is a
+/// regular file inside `canonical_root`. Escaping links (and links to directories or non-`.docx`
+/// targets) are skipped silently; broken symlinks and metadata failures become error entries.
+fn admit_walked_symlink(path: PathBuf, canonical_root: &Path, out: &mut Vec<BatchFile>, errors: &mut Vec<BatchError>) {
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            errors.push((path, format!("cannot read file metadata: {e}")));
+            return;
+        }
+    };
+    if !canonical.starts_with(canonical_root) || !is_docx_path(&path) {
+        return;
+    }
+    let md = match std::fs::symlink_metadata(&canonical) {
+        Ok(md) => md,
+        Err(e) => {
+            errors.push((path, format!("cannot read file metadata: {e}")));
+            return;
+        }
+    };
+    if !md.is_file() {
+        return;
+    }
+    match FileIdentity::from_canonical_metadata(canonical, &md) {
+        Ok(identity) => out.push(BatchFile { path, identity }),
+        Err(e) => errors.push((path, format!("cannot read file metadata: {e}"))),
+    }
+}
+
+/// Admit a walk-discovered regular `*.docx` entry with its discovery-time [`FileIdentity`].
+fn admit_walked_file(entry: &std::fs::DirEntry, path: PathBuf, out: &mut Vec<BatchFile>, errors: &mut Vec<BatchError>) {
+    match entry.metadata() {
+        Ok(md) if md.is_file() => match FileIdentity::from_metadata(&path, &md) {
+            Ok(identity) => out.push(BatchFile { path, identity }),
+            Err(e) => errors.push((path, format!("cannot read file metadata: {e}"))),
+        },
+        Ok(_) => errors.push((path, "file changed during directory discovery".to_string())),
+        Err(e) => errors.push((path, format!("cannot read file metadata: {e}"))),
     }
 }
 
@@ -332,22 +501,22 @@ fn is_docx_path(path: &Path) -> bool {
 /// One deterministic item in the sorted batch emission schedule.
 enum BatchItem {
     Error(PathBuf, String),
-    File(PathBuf),
+    File(BatchFile),
 }
 
 /// Merge pre-sorted collection errors and files into one deterministic emission order matching
 /// stable sorting by native `PathBuf` (with errors before files on an identical path).
-fn merge_batch_items(files: Vec<PathBuf>, errors: Vec<BatchError>) -> Vec<BatchItem> {
+fn merge_batch_items(files: Vec<BatchFile>, errors: Vec<BatchError>) -> Vec<BatchItem> {
     let mut items = Vec::with_capacity(files.len() + errors.len());
     let mut f_iter = files.into_iter().peekable();
     let mut e_iter = errors.into_iter().peekable();
     while let (Some(e), Some(f)) = (e_iter.peek(), f_iter.peek()) {
-        if e.0 <= *f {
+        if e.0 <= f.path {
             if let Some((p, msg)) = e_iter.next() {
                 items.push(BatchItem::Error(p, msg));
             }
-        } else if let Some(p) = f_iter.next() {
-            items.push(BatchItem::File(p));
+        } else if let Some(file) = f_iter.next() {
+            items.push(BatchItem::File(file));
         }
     }
     items.extend(e_iter.map(|(p, msg)| BatchItem::Error(p, msg)));
@@ -364,6 +533,18 @@ struct BatchReportRow<'a> {
     path: &'a str,
     #[serde(flatten)]
     report: &'a wordcraft_validate::Report,
+}
+
+/// Typed JSONL row mirroring [`BatchReportRow`] for a verified file that exceeds
+/// [`VALIDATE_INPUT_LIMIT_BYTES`] (matching `wordcraft_validate::validate_path`'s `INCOMPLETE`
+/// report field-for-field and in exact field order).
+#[derive(Serialize)]
+struct BatchIncompleteRow<'a> {
+    path: &'a str,
+    verdict: wordcraft_validate::Verdict,
+    findings: &'a [wordcraft_validate::Finding],
+    coverage_notes: &'a [&'a str],
+    checks_run: &'a [&'static str],
 }
 
 /// Typed JSONL row for one unreadable or per-path error operand.
@@ -459,29 +640,59 @@ struct PreparedOutcome {
     line: Option<String>,
 }
 
-/// Format one validation outcome into a [`PreparedOutcome`] so the caller can drop the `Report`
-/// immediately.
-fn format_batch_outcome(path: &Path, outcome: &std::result::Result<wordcraft_validate::Report, String>, quiet: bool, json: bool) -> PreparedOutcome {
+/// Outcome of validating one verified file handle before line formatting.
+enum ValidatedFile {
+    Report(wordcraft_validate::Report),
+    /// Verified file exceeded [`VALIDATE_INPUT_LIMIT_BYTES`] without being read unbounded into
+    /// memory; formatted identically to `wordcraft_validate::validate_path`'s `INCOMPLETE` report.
+    Oversized {
+        note: String,
+    },
+}
+
+/// Format one finalized validation [`wordcraft_validate::Report`] into a [`PreparedOutcome`] so
+/// the caller can drop the `Report` immediately.
+fn format_batch_report(path: &Path, report: &wordcraft_validate::Report, quiet: bool, json: bool) -> PreparedOutcome {
     let path_id = format_native_path(path);
+    let verdict = report.verdict;
+    if quiet && verdict == wordcraft_validate::Verdict::Pass {
+        return PreparedOutcome { status: BatchStatus::Verdict(verdict), line: None };
+    }
+    let line = if json {
+        let mut row = serde_json::to_string(&BatchReportRow { path: &path_id, report }).unwrap_or_default();
+        row.push('\n');
+        row
+    } else {
+        let shown = escape_report_text(&path_id);
+        let word = verdict_label(verdict);
+        let n = report.findings.len();
+        let noun = if n == 1 { "finding" } else { "findings" };
+        format!("{shown}: {word} ({n} {noun})\n")
+    };
+    PreparedOutcome { status: BatchStatus::Verdict(verdict), line: Some(line) }
+}
+
+/// Format one oversized-file `INCOMPLETE` outcome identically to [`format_batch_report`].
+fn format_batch_oversized(path: &Path, note: &str, json: bool) -> PreparedOutcome {
+    let path_id = format_native_path(path);
+    let verdict = wordcraft_validate::Verdict::Incomplete;
+    let line = if json {
+        let mut row = serde_json::to_string(&BatchIncompleteRow { path: &path_id, verdict, findings: &[], coverage_notes: &[note], checks_run: &[] })
+            .unwrap_or_default();
+        row.push('\n');
+        row
+    } else {
+        let shown = escape_report_text(&path_id);
+        format!("{shown}: {} (0 findings)\n", verdict_label(verdict))
+    };
+    PreparedOutcome { status: BatchStatus::Verdict(verdict), line: Some(line) }
+}
+
+/// Format one verified-handle validation result into a [`PreparedOutcome`].
+fn format_batch_validated(path: &Path, outcome: &std::result::Result<ValidatedFile, String>, quiet: bool, json: bool) -> PreparedOutcome {
     match outcome {
-        Ok(report) => {
-            let verdict = report.verdict;
-            if quiet && verdict == wordcraft_validate::Verdict::Pass {
-                return PreparedOutcome { status: BatchStatus::Verdict(verdict), line: None };
-            }
-            let line = if json {
-                let mut row = serde_json::to_string(&BatchReportRow { path: &path_id, report }).unwrap_or_default();
-                row.push('\n');
-                row
-            } else {
-                let shown = escape_report_text(&path_id);
-                let word = verdict_label(verdict);
-                let n = report.findings.len();
-                let noun = if n == 1 { "finding" } else { "findings" };
-                format!("{shown}: {word} ({n} {noun})\n")
-            };
-            PreparedOutcome { status: BatchStatus::Verdict(verdict), line: Some(line) }
-        }
+        Ok(ValidatedFile::Report(report)) => format_batch_report(path, report, quiet, json),
+        Ok(ValidatedFile::Oversized { note }) => format_batch_oversized(path, note, json),
         Err(e) => format_batch_error(path, e, json),
     }
 }
@@ -646,16 +857,54 @@ impl<'a, W: Write> BatchSink<'a, W> {
     }
 }
 
+/// Open `file.path` once, verify the opened handle matches the discovery-approved [`FileIdentity`],
+/// enforce [`VALIDATE_INPUT_LIMIT_BYTES`] directly on that verified handle (mirroring
+/// `wordcraft_validate::validate_path`'s read semantics), and validate exactly the bytes read from
+/// that handle via `validate_bytes` / `validate_bytes_with_cache`.
+fn validate_verified_file(file: &BatchFile, cache: Option<&wordcraft_validate::PartCache>) -> std::io::Result<ValidatedFile> {
+    let handle = std::fs::File::open(&file.path)?;
+    let opened_md = handle.metadata()?;
+    file.identity.verify_opened(&file.path, &opened_md)?;
+
+    if opened_md.len() > VALIDATE_INPUT_LIMIT_BYTES as u64 {
+        return Ok(ValidatedFile::Oversized {
+            note: format!(
+                "{} is {} bytes, over the {}-byte examination limit; it was not examined",
+                file.path.display(),
+                opened_md.len(),
+                VALIDATE_INPUT_LIMIT_BYTES
+            ),
+        });
+    }
+
+    // Read with an explicit byte limit from the verified handle: a file that grows while being
+    // read, or that lies about its size, must not be pulled into memory unbounded.
+    let mut reader = handle.take(VALIDATE_INPUT_LIMIT_BYTES as u64 + 1);
+    let mut bytes = Vec::with_capacity(opened_md.len().min(1 << 20) as usize);
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() > VALIDATE_INPUT_LIMIT_BYTES {
+        return Ok(ValidatedFile::Oversized {
+            note: format!(
+                "{} grew past the {}-byte examination limit while being read; it was not examined",
+                file.path.display(),
+                VALIDATE_INPUT_LIMIT_BYTES
+            ),
+        });
+    }
+
+    let report = match cache {
+        Some(cache) => wordcraft_validate::validate_bytes_with_cache(&bytes, cache),
+        None => wordcraft_validate::validate_bytes(&bytes),
+    };
+    Ok(ValidatedFile::Report(report))
+}
+
 fn worker_loop(sync: &PoolSync, items: &[BatchItem], cache: Option<&wordcraft_validate::PartCache>, quiet: bool, json: bool) {
     let mut guard = AbortGuard { sync, armed: true };
     while let Some(idx) = sync.claim_next_file(items) {
-        let BatchItem::File(path) = &items[idx] else { continue };
-        let validated = match cache {
-            Some(cache) => wordcraft_validate::validate_path_with_cache(path, cache),
-            None => wordcraft_validate::validate_path(path),
-        };
-        let outcome = validated.map_err(|e| e.to_string());
-        let prepared = format_batch_outcome(path, &outcome, quiet, json);
+        let BatchItem::File(file) = &items[idx] else { continue };
+        let outcome = validate_verified_file(file, cache).map_err(|e| e.to_string());
+        let prepared = format_batch_validated(&file.path, &outcome, quiet, json);
         drop(outcome);
         sync.publish_ready(idx, prepared);
     }
@@ -666,6 +915,16 @@ fn worker_loop(sync: &PoolSync, items: &[BatchItem], cache: Option<&wordcraft_va
 pub(crate) fn run_batch_to<W: Write>(operands: &[PathBuf], config: BatchConfig, out: &mut W) -> Result<u8> {
     let started = std::time::Instant::now();
     let (files, errors) = collect_batch_files(operands);
+    run_batch_plan(files, errors, config, started, out)
+}
+
+fn run_batch_plan<W: Write>(
+    files: Vec<BatchFile>,
+    errors: Vec<BatchError>,
+    config: BatchConfig,
+    started: std::time::Instant,
+    out: &mut W,
+) -> Result<u8> {
     let workers = config.jobs.min(files.len());
     let items = merge_batch_items(files, errors);
     let sync = PoolSync::new(workers.saturating_mul(2).max(1));
@@ -723,7 +982,10 @@ pub(crate) fn render_batch(outcomes: &[BatchOutcome], quiet: bool, json: bool, e
     let mut out = Vec::new();
     let mut summary = BatchSummary::default();
     for (path, r) in outcomes {
-        let prepared = format_batch_outcome(path, r, quiet, json);
+        let prepared = match r {
+            Ok(report) => format_batch_report(path, report, quiet, json),
+            Err(err) => format_batch_error(path, err, json),
+        };
         summary.record_status(prepared.status);
         if let Some(line) = prepared.line {
             let _ = out.write_all(line.as_bytes());
