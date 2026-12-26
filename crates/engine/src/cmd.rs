@@ -146,15 +146,17 @@ pub fn sel_result(s: &Session) -> CmdResult {
 
 /// The paragraphs the selection covers: those between its ends (not the next one when it ends at
 /// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
-/// column), just the cells' own.
+/// column), just the cells' own. A block of lines also covers its last line's paragraph when its
+/// corner there is at that paragraph's start.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
+    let block = s.column_segments();
     if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
+        && let Some(segs) = block
     {
         return segs.iter().map(|(a, _)| a.path.clone()).collect();
     }
     let (a, b) = s.sel.ordered();
-    s.doc.para_paths_in(&a, &b)
+    if block.is_some() { s.doc.paths_between(&a, &b) } else { s.doc.para_paths_in(&a, &b) }
 }
 
 /// Capture anchored boxes before an ordinary physical deletion. Links can keep a removed

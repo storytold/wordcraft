@@ -142,8 +142,12 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     }
     // The proofing language goes on the block's pieces and leaves the block as it is, like character
     // formatting. A block without text takes it at its corner, like any other edit.
-    let marks_block = id == "review.language" && super::format::column_rows(s).is_some();
-    if matches!(id, "caret.set" | "select.collapse") || (mutates && !marks_block && !id.starts_with("format.") && !id.starts_with("para.")) {
+    // Both multilevel commands format the selected paragraphs together, like para.numbering.
+    let keeps_block = id.starts_with("format.")
+        || id.starts_with("para.")
+        || matches!(id, "list.define" | "list.multilevelPreset")
+        || (id == "review.language" && super::format::column_rows(s).is_some());
+    if matches!(id, "caret.set" | "select.collapse") || (mutates && !keeps_block) {
         s.column_mode = false;
     }
     // Extending the selection (Shift+arrows, Shift+click, a drag) goes on from where it really
@@ -205,7 +209,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         }
         "format.clear" => per_row(s, |s, _| super::format::clear(s, true), v, &segs),
         "format.changeCase" | "format.resetChar" => per_row(s, run, v, &segs),
-        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" || marks_block => run(s, v),
+        _ if keeps_block || id == "select.column" => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             // A paste that replaces a block of words keeps what is around them, as it does for
