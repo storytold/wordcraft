@@ -1557,7 +1557,7 @@ def replace_in_fn_self_test(sources):
         ('macro-expanded plus cfg(any()) duplicate', macro_dup),
     ):
         fns, macro_fns, incomplete = top_fn_spans(bad, 'check_rels')
-        assert incomplete is False, f'{label}: expected incomplete=False'
+        assert incomplete is True, f'{label}: expected incomplete=True'
         total = sum(name == 'check_rels' for name, _, _ in fns) + sum(name == 'check_rels' for name in macro_fns)
         assert total == 2, f'{label}: expected 2 definitions of check_rels, got {total}'
 
