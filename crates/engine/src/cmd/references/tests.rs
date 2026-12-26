@@ -590,6 +590,42 @@ fn header_fields_session(doc: wordcraft_doc::Document, instrs: &[&str]) -> (Sess
     (s, hdr)
 }
 
+/// #12082: refreshing a document on open reaches table cells and other stories
+/// without editing paragraphs that contain only locked or unrelated fields.
+#[test]
+fn opening_refreshes_only_unlocked_dates_and_times_in_each_story() {
+    let (mut s, header) = header_fields_session(wordcraft_doc::Document::from_text("Body"), &["time", "CREATEDATE"]);
+    let mut table = wordcraft_doc::Table::new(1, 2, 200.0);
+    for (cell, locked) in table.rows[0].cells.iter_mut().zip([false, true]) {
+        let mut p = Paragraph::new();
+        let field = InlineObject::Field { instr: "DATE".into(), result: "stale".into(), locked, dirty: true, code: false, form: String::new() };
+        p.insert_object(0, field, &CharProps::default()).unwrap();
+        cell.blocks = vec![para_block(p)];
+    }
+    s.doc.body.push(std::sync::Arc::new(Block::Table(table)));
+    let before = s.doc.clone();
+    refresh_date_fields(&mut s.doc);
+    let body = story_fields(&s, StoryRef::Body);
+    let header = story_fields(&s, StoryRef::Part(header));
+    for story in [body, header] {
+        assert!(!story[0].1.is_empty() && story[0].1 != "stale");
+        assert_eq!(story[1].1, "stale");
+    }
+    assert!(std::sync::Arc::ptr_eq(&before.body[0], &s.doc.body[0]));
+    let old_cells = &before.body[1].as_table().unwrap().rows[0].cells;
+    let new_cells = &s.doc.body[1].as_table().unwrap().rows[0].cells;
+    assert!(std::sync::Arc::ptr_eq(&old_cells[1].blocks[0], &new_cells[1].blocks[0]));
+    assert!(matches!(new_cells[0].blocks[0].as_para().unwrap().object_at(0), Some(InlineObject::Field { dirty: false, .. })));
+    assert!(
+        before.body[1].as_table().unwrap().rows[0].cells[0].blocks[0]
+            .as_para()
+            .unwrap()
+            .objects
+            .iter()
+            .any(|o| matches!(o, InlineObject::Field { result, .. } if result == "stale"))
+    );
+}
+
 /// SUBJECT, KEYWORDS, COMMENTS, LASTSAVEDBY and REVNUM show the document properties, and
 /// NUMCHARS counts the body's characters without spaces; the counts take a `\*` format.
 #[test]
