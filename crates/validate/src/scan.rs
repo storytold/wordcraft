@@ -9314,7 +9314,7 @@ mod tests {
     }
 
     #[test]
-    fn fld_char_present_non_operative_type_pairs_in_order_while_absent_and_canonical_keep_checking() {
+    fn fld_char_nonoperative_type_suppresses_part_wide_absent_type_is_not_a_balance_event() {
         let scan_fields = |doctype: &str, body_runs: &str| {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
@@ -9326,8 +9326,9 @@ mod tests {
 
         // 1. A fldChar with entity-tainted (or otherwise rejected) w:fldCharType enters the
         //    ordered field matcher as a noncanonical balance event that can pair with an open
-        //    canonical begin or supply a possible opening for a later end, without cancelling an
-        //    earlier depth-0 canonical end (#8926).
+        //    canonical begin or supply a possible opening for a later end (#8926). The report
+        //    layer additionally applies upstream's part-wide suppression: any noncanonical
+        //    event withholds both field-balance reports for the part (port ruling).
         let tainted_unclosed =
             scan_fields(r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#, r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&e;"/>"#);
         assert!(
@@ -9345,8 +9346,8 @@ mod tests {
         let tainted_after_extra_end =
             scan_fields(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="&b;"/>"#);
         assert!(
-            tainted_after_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
-            "entity-tainted w:fldCharType after depth-0 end must not suppress extra end: {tainted_after_extra_end:?}"
+            !tainted_after_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType after depth-0 end suppresses the extra-end report part-wide (upstream gate, port ruling): {tainted_after_extra_end:?}"
         );
 
         let rejected_char_ref = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&#1;"/>"#);
@@ -9355,7 +9356,9 @@ mod tests {
             "present-but-rejected w:fldCharType must suppress unclosed begin: {rejected_char_ref:?}"
         );
 
-        // 2. fldChar with NO w:fldCharType attribute + unbalanced canonical markers keeps firing.
+        // 2. fldChar with NO w:fldCharType attribute is not a balance event at all (the
+        //    operative-type selection returns none), so unbalanced canonical markers keep
+        //    firing: the absent marker neither pairs nor suppresses.
         let absent_with_unclosed_begin = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar/>"#);
         assert!(
             absent_with_unclosed_begin.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
@@ -9838,25 +9841,30 @@ mod tests {
             format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="xyz"/><w:fldChar w:fldCharType="begin"/>"#);
         let xyz_b_full = format!("{xyz_b_open}</w:r></w:p></w:body></w:document>");
 
-        // Row 1 & 2: [end xyz] limit 5 (only end seen) and limit 6 (both seen) -> E+b
+        // Rows 1 & 2: [end xyz] limit 5 (only end seen) and limit 6 (both seen). Port
+        // ruling: the extra-end report is upstream's completion-gated form, so a truncated
+        // walk withholds it -> I+b (events note), no FLD finding.
         for limit in [5usize, 6] {
             let limits = crate::Limits { events: limit, ..crate::Limits::default() };
             let (_, rep) = scan_fld_xml(&end_xyz_full, limits);
-            assert_eq!(rep.verdict, crate::Verdict::Fail, "limit {limit}: {rep:?}");
-            assert!(has_fld_extra(&rep, 1), "limit {limit}: {rep:?}");
+            assert_eq!(rep.verdict, crate::Verdict::Incomplete, "limit {limit}: {rep:?}");
+            assert!(!has_any_fld(&rep), "limit {limit}: {rep:?}");
             assert!(rep.coverage_notes.iter().any(|n| n.contains("XML events")), "limit {limit}: {rep:?}");
             assert!(!has_pairing_note(&rep), "limit {limit}: {rep:?}");
         }
-        // Row 3: [end xyz] malformed EOF after both -> E
+        // Row 3: [end xyz] malformed EOF after both -> P (extra-end report withheld on an
+        // incomplete walk, port ruling; the malformed stop alone does not downgrade the
+        // scan_part verdict, cf. row 8)
         let (scan_m, rep_m) = scan_fld_xml(&end_xyz_open, crate::Limits::default());
         assert!(scan_m.malformed.is_some());
-        assert_eq!(rep_m.verdict, crate::Verdict::Fail, "{rep_m:?}");
-        assert!(has_fld_extra(&rep_m, 1), "{rep_m:?}");
+        assert_eq!(rep_m.verdict, crate::Verdict::Pass, "{rep_m:?}");
+        assert!(!has_any_fld(&rep_m), "{rep_m:?}");
         assert!(!has_pairing_note(&rep_m), "{rep_m:?}");
-        // Row 4: [end xyz] complete -> E
+        // Row 4: [end xyz] complete -> P (the later noncanonical spelling suppresses the
+        // extra-end report part-wide, upstream #8850 gate)
         let (_, rep_c) = scan_fld_xml(&end_xyz_full, crate::Limits::default());
-        assert_eq!(rep_c.verdict, crate::Verdict::Fail, "{rep_c:?}");
-        assert!(has_fld_extra(&rep_c, 1), "{rep_c:?}");
+        assert_eq!(rep_c.verdict, crate::Verdict::Pass, "{rep_c:?}");
+        assert!(!has_any_fld(&rep_c), "{rep_c:?}");
 
         // Row 5: [xyz begin] limit 5 and limit 6 -> I+b
         for limit in [5usize, 6] {
@@ -9872,10 +9880,11 @@ mod tests {
         assert_eq!(rep_xm.verdict, crate::Verdict::Incomplete, "{rep_xm:?}");
         assert!(!has_any_fld(&rep_xm), "{rep_xm:?}");
         assert!(has_pairing_note(&rep_xm), "{rep_xm:?}");
-        // Row 7: [xyz begin] complete -> U
+        // Row 7: [xyz begin] complete -> P (the noncanonical spelling suppresses the
+        // unclosed-begin report part-wide, upstream gate, port ruling)
         let (_, rep_xc) = scan_fld_xml(&xyz_b_full, crate::Limits::default());
-        assert_eq!(rep_xc.verdict, crate::Verdict::Fail, "{rep_xc:?}");
-        assert!(has_fld_unclosed(&rep_xc, 1), "{rep_xc:?}");
+        assert_eq!(rep_xc.verdict, crate::Verdict::Pass, "{rep_xc:?}");
+        assert!(!has_any_fld(&rep_xc), "{rep_xc:?}");
 
         // Row 8: [begin] [Begin] malformed EOF while second paragraph open -> P (hold released!)
         let held_eof = format!(
@@ -9930,8 +9939,11 @@ mod tests {
             r#"<w:fldChar w:fldCharType="&b;"/><w:fldChar w:fldCharType="end"/>"#
         )));
         assert!(!has_any_fld(&scan_dt("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&#1;"/>"#)));
+        // Port ruling: a tainted w:fldCharType anywhere in the part suppresses both
+        // field-balance reports part-wide (upstream gate); an absent w:fldCharType is not
+        // a balance event and suppresses nothing.
         let r13 = scan_dt(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="&b;"/>"#);
-        assert!(has_fld_extra(&r13, 1), "{r13:?}");
+        assert!(!has_any_fld(&r13), "{r13:?}");
         assert!(has_fld_unclosed(&scan_dt("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar/>"#), 1));
         assert!(has_fld_extra(&scan_dt("", r#"<w:fldChar/><w:fldChar w:fldCharType="end"/>"#), 1));
         assert!(has_fld_unclosed(&scan_dt("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/>"#), 1));
@@ -9961,7 +9973,6 @@ mod tests {
         #[derive(Clone, Copy)]
         enum WExpect {
             Pass,
-            Unclosed,
         }
         let check = |label: &str, body_template: &str, unresolved_exp: WExpect, resolved_exp: WExpect, provisional: bool| {
             let tag = if provisional { " [PROVISIONAL †]" } else { "" };
@@ -9976,26 +9987,25 @@ mod tests {
                     WExpect::Pass => {
                         assert!(!has_any_fld(&rep), "{label}{tag} ({mode}): expected no FLD-UNBALANCED, got {rep:?}");
                     }
-                    WExpect::Unclosed => {
-                        assert!(has_fld_unclosed(&rep, 1), "{label}{tag} ({mode}): expected U1, got {rep:?}");
-                    }
                 }
             }
         };
 
-        // Row 1: [u:T([b]) END], [b u:T([END])] -> P (resolved U)
+        // Rows 1-2: [u:T([b]) END], [b u:T([END])] -> P (resolved P under the port: the
+        // noncanonical "END" spelling suppresses the unclosed-begin report part-wide,
+        // upstream gate, port ruling; the matcher still scopes the begin to the box)
         check(
             "4D [u:T([b]) END]",
             r#"<w:p><w:r><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="END"/></w:r></w:p>"#,
             WExpect::Pass,
-            WExpect::Unclosed,
+            WExpect::Pass,
             false,
         );
         check(
             "4D [b u:T([END])]",
             r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="END"/></w:r></w:p></u:txbxContent></w:r></w:p>"#,
             WExpect::Pass,
-            WExpect::Unclosed,
+            WExpect::Pass,
             false,
         );
         // Row 3: [u:T([b]) e], [b u:T([e])] -> P (resolved P)
@@ -10110,23 +10120,26 @@ mod tests {
                 WExpect::Pass,
                 false,
             );
-            // Step-0 Addendum D2 row 1: [T([b]) u:T([X]) e] -> U unresolved, P resolved (all 7 X, independent of Q1!)
+            // Step-0 Addendum D2 row 1: [T([b]) u:T([X]) e] -> P in both modes under the
+            // port (the X fldChar is itself w:-resolved, so its noncanonical event is
+            // visible in both modes and suppresses the report part-wide, upstream gate)
             check(
                 "4D D2 [T([b]) u:T([X]) e]",
                 &format!(
                     r#"<w:p><w:r><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:txbxContent><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
                 ),
-                WExpect::Unclosed,
+                WExpect::Pass,
                 WExpect::Pass,
                 false,
             );
-            // Step-0 Addendum D2 row 2: [b T([u:T([X]) e])] -> U unresolved, P resolved (all 7 X, independent of Q1!)
+            // Step-0 Addendum D2 row 2: [b T([u:T([X]) e])] -> P in both modes under the port
+            // (same visibility as row 1)
             check(
                 "4D D2 [b T([u:T([X]) e])]",
                 &format!(
                     r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:txbxContent><w:p><w:r><u:txbxContent><w:p><w:r><w:fldChar w:fldCharType="{x}"/></w:r></w:p></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent></w:r></w:p>"#
                 ),
-                WExpect::Unclosed,
+                WExpect::Pass,
                 WExpect::Pass,
                 false,
             );
@@ -10487,7 +10500,12 @@ mod tests {
         }
         let xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#);
         let (_, rep) = scan_fld_xml(&xml, crate::Limits::default());
-        if expected_unclosed == 0 && expected_extra == 0 {
+        // Port ruling: any noncanonical fldCharType in the part sets the part-wide flag and
+        // upstream's gates suppress both field-balance reports, whatever the matcher counted.
+        if events.iter().any(|&ev| matches!(ev, FldEv::CapBegin | FldEv::OtherX)) {
+            assert_eq!(rep.verdict, crate::Verdict::Pass, "XML gated mismatch on {events:?}: {rep:?}");
+            assert!(!has_any_fld(&rep), "XML gated mismatch on {events:?}: {rep:?}");
+        } else if expected_unclosed == 0 && expected_extra == 0 {
             assert_eq!(rep.verdict, crate::Verdict::Pass, "XML mismatch on {events:?}: {rep:?}");
         } else {
             assert_eq!(rep.verdict, crate::Verdict::Fail, "XML mismatch on {events:?}: {rep:?}");

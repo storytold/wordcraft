@@ -3105,10 +3105,13 @@ fn fld_noncanonical_pair_in_other_paragraph_does_not_hide_unclosed_begin() {
     assert!(report.coverage_notes.is_empty(), "{report:?}");
 }
 
-/// Regression test for #8926 probe (2): a canonical `end` at depth 0 followed later by a
-/// noncanonical `xyz` marker must not be hidden, whether in another paragraph or the same one.
+/// Port re-alignment (#12027 rebase onto #12018): a canonical `end` at depth 0 followed
+/// later by a noncanonical `xyz` marker IS hidden, whether in another paragraph or the
+/// same one — upstream's part-wide noncanonical suppression governs the extra-end report
+/// (upstream gated form kept outright, port ruling). This reverses the pre-port #8926
+/// probe (2) expectation.
 #[test]
-fn fld_noncanonical_after_extra_end_does_not_hide_extra_end() {
+fn fld_noncanonical_after_extra_end_hides_extra_end_under_upstream_gate() {
     for (label, body) in [
         (
             "separate paragraphs",
@@ -3119,17 +3122,37 @@ fn fld_noncanonical_after_extra_end_does_not_hide_extra_end() {
         let mut d = Doc::minimal();
         d.set_document(body);
         let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
-        assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(!has(&report, "FLD-UNBALANCED"), "{label}: {report:?}");
     }
 }
 
-/// Additional scoping invariants for #8926: the ordered per-part matcher still reports unrelated
-/// canonical imbalances beside noncanonical fields, while multi-paragraph canonical fields and
-/// single-field misspelled separators across paragraphs keep passing.
+/// Port re-alignment (#12027 rebase onto #12018): upstream's part-wide noncanonical
+/// suppression governs both field-balance reports, so a noncanonical event anywhere in
+/// the part withholds the reports the #8926 matcher scoped per paragraph/owner; purely
+/// canonical imbalances still fail, and valid fields keep passing.
 #[test]
-fn fld_noncanonical_scoping_keeps_unrelated_imbalances_failing_and_valid_fields_passing() {
+fn fld_noncanonical_suppression_is_part_wide_while_canonical_imbalances_still_fail() {
     let fail_cases = [
+        (
+            "unclosed canonical begin (no noncanonical marker anywhere)",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            "1 unclosed w:fldChar begin(s)",
+        ),
+        ("canonical extra end (no noncanonical marker anywhere)", r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#, "1 w:fldChar end(s)"),
+    ];
+    for (label, body, expected_msg) in fail_cases {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let finding = assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+        assert!(finding.message.contains(expected_msg), "{label}: unexpected finding message: {}", finding.message);
+    }
+
+    // Cases that failed under the pre-port scoped matcher: every one carries a
+    // noncanonical event, so the ported part-wide gate suppresses the report.
+    let suppressed_cases = [
         (
             "Begin+end before unclosed begin",
             concat!(
@@ -3158,13 +3181,12 @@ fn fld_noncanonical_scoping_keeps_unrelated_imbalances_failing_and_valid_fields_
             "1 unclosed w:fldChar begin(s)",
         ),
     ];
-    for (label, body, expected_msg) in fail_cases {
+    for (label, body, _) in suppressed_cases {
         let mut d = Doc::minimal();
         d.set_document(body);
         let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
-        let finding = assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
-        assert!(finding.message.contains(expected_msg), "{label}: unexpected finding message: {}", finding.message);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(!has(&report, "FLD-UNBALANCED"), "{label}: {report:?}");
     }
 
     let pass_cases = [

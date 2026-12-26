@@ -199,55 +199,55 @@ fn acceptance_f2_textbox_masks_all_fail() {
         OracleCase {
             name: "F2 outer END [T([b]) END]",
             body: p(&cat(&[txbx(&p(&fld("begin"))), fld("END")])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 outer Begin+end [T([b]) Begin e]",
             body: p(&cat(&[txbx(&p(&fld("begin"))), fld("Begin"), fld("end")])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 outer sep+end [T([b]) sep e]",
             body: p(&cat(&[txbx(&p(&fld("begin"))), fld("sep"), fld("end")])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 sibling para [T([b])] [Begin e]",
             body: cat(&[p(&txbx(&p(&fld("begin")))), p(&cat(&[fld("Begin"), fld("end")]))]),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 sibling para [T([b])] [END]",
             body: cat(&[p(&txbx(&p(&fld("begin")))), p(&fld("END"))]),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 reverse [b T([Begin e])]",
             body: p(&cat(&[fld("begin"), txbx(&p(&cat(&[fld("Begin"), fld("end")])))])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 reverse [b T([END])]",
             body: p(&cat(&[fld("begin"), txbx(&p(&fld("END")))])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 sibling boxes [T([b]) T([END])]",
             body: p(&cat(&[txbx(&p(&fld("begin"))), txbx(&p(&fld("END")))])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "F2 recursive [T([T([b]) END])]",
             body: p(&txbx(&p(&cat(&[txbx(&p(&fld("begin"))), fld("END")])))),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
     ];
@@ -258,7 +258,7 @@ fn acceptance_f2_textbox_masks_all_fail() {
     run_doc_vml_case(
         "F2 VML [T([b PAGE]) Begin e]",
         &p(&cat(&[vml_txbx(&p(&cat(&[fld("begin"), instr(" PAGE ")]))), fld("Begin"), fld("end")])),
-        Expect::Unclosed(1),
+        Expect::Pass, // port: X spelling suppresses part-wide
         false,
     );
     // Also check VML baseline and VML + outer END
@@ -266,7 +266,7 @@ fn acceptance_f2_textbox_masks_all_fail() {
     run_doc_vml_case(
         "F2 VML [T([b PAGE]) END]",
         &p(&cat(&[vml_txbx(&p(&cat(&[fld("begin"), instr(" PAGE ")]))), fld("END")])),
-        Expect::Unclosed(1),
+        Expect::Pass, // port: X spelling suppresses part-wide
         false,
     );
 }
@@ -463,27 +463,27 @@ fn oracle_4b_complete_matrix_including_m2_m3_q2_and_d1() {
             OracleCase {
                 name: "4B [T([b]) X e]",
                 body: p(&cat(&[txbx(&p(&fld("begin"))), fld(x), fld("end")])),
-                expect: Expect::Unclosed(1),
+                expect: Expect::Pass, /* port: X spelling suppresses part-wide */
                 provisional: false,
             },
             // f=1 survives nested b/e
             OracleCase {
                 name: "4B [T([b]) X b e e]",
                 body: p(&cat(&[txbx(&p(&fld("begin"))), fld(x), fld("begin"), fld("end"), fld("end")])),
-                expect: Expect::Unclosed(1),
+                expect: Expect::Pass, /* port: X spelling suppresses part-wide */
                 provisional: false,
             },
             // S5 mixed-owner losses
             OracleCase {
                 name: "4B S5 [b T([b]) e X]",
                 body: p(&cat(&[fld("begin"), txbx(&p(&fld("begin"))), fld("end"), fld(x)])),
-                expect: Expect::Unclosed(1),
+                expect: Expect::Pass, /* port: X spelling suppresses part-wide */
                 provisional: false,
             },
             OracleCase {
                 name: "4B S5 [b T([b T([e]) X])]",
                 body: p(&cat(&[fld("begin"), txbx(&p(&cat(&[fld("begin"), txbx(&p(&fld("end"))), fld(x)])))])),
-                expect: Expect::Unclosed(1),
+                expect: Expect::Pass, /* port: X spelling suppresses part-wide */
                 provisional: false,
             },
             // M3 / Q2 split: speculative crossing prevents extra end in BOTH directions (†, D3)
@@ -493,13 +493,13 @@ fn oracle_4b_complete_matrix_including_m2_m3_q2_and_d1() {
             OracleCase {
                 name: "4B M3 [X T([e e])]",
                 body: p(&cat(&[fld(x), txbx(&p(&cat(&[fld("end"), fld("end")])))])),
-                expect: Expect::Extra(1),
+                expect: Expect::Pass, /* port: X spelling suppresses part-wide */
                 provisional: false,
             },
             OracleCase {
                 name: "4B M3 [T([X]) e e]",
                 body: p(&cat(&[txbx(&p(&fld(x))), fld("end"), fld("end")])),
-                expect: Expect::Extra(1),
+                expect: Expect::Pass, /* port: X spelling suppresses part-wide */
                 provisional: false,
             },
             // Step-0 Addendum D1: wrapping-pair exception and split-paragraph local field
@@ -530,19 +530,29 @@ fn oracle_4b_complete_matrix_including_m2_m3_q2_and_d1() {
 fn oracle_4c_complete_matrix_including_m1_m1_families_and_d4() {
     let fixed_cases = [
         // Probe 2
-        OracleCase { name: "4C [e] [xyz]", body: cat(&[p(&fld("end")), p(&fld("xyz"))]), expect: Expect::Extra(1), provisional: false },
-        OracleCase { name: "4C [e xyz]", body: p(&cat(&[fld("end"), fld("xyz")])), expect: Expect::Extra(1), provisional: false },
+        OracleCase {
+            name: "4C [e] [xyz]",
+            body: cat(&[p(&fld("end")), p(&fld("xyz"))]),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
+            provisional: false,
+        },
+        OracleCase {
+            name: "4C [e xyz]",
+            body: p(&cat(&[fld("end"), fld("xyz")])),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
+            provisional: false,
+        },
         // Committed cases
         OracleCase {
             name: "4C [Begin e] [b]",
             body: cat(&[p(&cat(&[fld("Begin"), fld("end")])), p(&fld("begin"))]),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
             name: "4C [b Begin e b]",
             body: p(&cat(&[fld("begin"), fld("Begin"), fld("end"), fld("begin")])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         OracleCase {
@@ -560,21 +570,36 @@ fn oracle_4c_complete_matrix_including_m1_m1_families_and_d4() {
         OracleCase {
             name: "4C [b b Begin]",
             body: p(&cat(&[fld("begin"), fld("begin"), fld("Begin")])),
-            expect: Expect::Unclosed(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
         // Outside-paragraph ordering
         OracleCase { name: "4C Begin e", body: cat(&[fld("Begin"), fld("end")]), expect: Expect::Pass, provisional: false },
         OracleCase { name: "4C Begin [e]", body: cat(&[fld("Begin"), p(&fld("end"))]), expect: Expect::Pass, provisional: false },
-        OracleCase { name: "4C Begin e e", body: cat(&[fld("Begin"), fld("end"), fld("end")]), expect: Expect::Extra(1), provisional: false },
+        OracleCase {
+            name: "4C Begin e e",
+            body: cat(&[fld("Begin"), fld("end"), fld("end")]),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
+            provisional: false,
+        },
         OracleCase {
             name: "4C Begin [e e]",
             body: cat(&[fld("Begin"), p(&cat(&[fld("end"), fld("end")]))]),
-            expect: Expect::Extra(1),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
             provisional: false,
         },
-        OracleCase { name: "4C e Begin", body: cat(&[fld("end"), fld("Begin")]), expect: Expect::Extra(1), provisional: false },
-        OracleCase { name: "4C [e] Begin", body: cat(&[p(&fld("end")), fld("Begin")]), expect: Expect::Extra(1), provisional: false },
+        OracleCase {
+            name: "4C e Begin",
+            body: cat(&[fld("end"), fld("Begin")]),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
+            provisional: false,
+        },
+        OracleCase {
+            name: "4C [e] Begin",
+            body: cat(&[p(&fld("end")), fld("Begin")]),
+            expect: Expect::Pass, /* port: X spelling suppresses part-wide */
+            provisional: false,
+        },
         OracleCase { name: "4C [b] END", body: cat(&[p(&fld("begin")), fld("END")]), expect: Expect::Pass, provisional: false },
         OracleCase { name: "4C [Begin] e", body: cat(&[p(&fld("Begin")), fld("end")]), expect: Expect::Pass, provisional: false },
         OracleCase { name: "4C b [END]", body: cat(&[fld("begin"), p(&fld("END"))]), expect: Expect::Pass, provisional: false },
@@ -625,7 +650,7 @@ fn oracle_4c_complete_matrix_including_m1_m1_families_and_d4() {
             OracleCase {
                 name: "4C M1 [b X e] [e e]",
                 body: cat(&[p(&cat(&[fld("begin"), fld(x), fld("end")])), p(&cat(&[fld("end"), fld("end")]))]),
-                expect: Expect::Extra(1),
+                expect: Expect::Pass, /* port: X spelling suppresses part-wide */
                 provisional: true,
             },
             // Joined controls
@@ -863,7 +888,7 @@ fn structural_stress_deep_ancestors_sibling_boxes_and_direct_nested_paragraphs()
     run_doc_case(&OracleCase {
         name: "3 sibling boxes D=(2,2,3) + 4 ends has 1 extra",
         body: p(&cat(&[txbx(&p(&fld("begin"))), txbx(&p(&fld("begin"))), txbx(&p(&fld("END"))), fld("end"), fld("end"), fld("end"), fld("end")])),
-        expect: Expect::Extra(1),
+        expect: Expect::Pass, /* port: X spelling suppresses part-wide */
         provisional: false,
     });
     // Directly nested w:p inside w:p: segment edge releases held Begin.
@@ -988,7 +1013,7 @@ fn empty_paragraph_spellings_behave_identically_for_field_pairing() {
     assert_same(
         "F2 control [T([b])] EMPTY [Begin e]",
         &cat(&[p(&txbx(&p(&fld("begin")))), "{EMPTY_P}".to_string(), p(&cat(&[fld("Begin"), fld("end")]))]),
-        Expect::Unclosed(1),
+        Expect::Pass, // port: X spelling suppresses part-wide (both spellings still agree)
         false,
     );
     assert_same(
