@@ -274,7 +274,8 @@ impl<'a> Builder<'a> {
     /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps,
     /// `twin_height` when a fallback char keeps a Times New Roman twin's line height).
     pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, twin_height: bool) -> u32 {
-        let r = wordcraft_fonts::word::resolve_in(self.db, lookup_family_in(self.db, self.env.doc, &rc.font), rc.bold, rc.italic);
+        let family = lookup_family_in(self.db, self.env.doc, &rc.font);
+        let r = wordcraft_fonts::word::resolve_in(self.db, family, rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
         let twin_height = twin_height && face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian();
         // The display list reads every run's format (link target, strike kind, underline colour,
@@ -308,9 +309,13 @@ impl<'a> Builder<'a> {
         // the height Word gives it.
         // So does an East Asian one: East Asian text takes the line of its own font (`w:eastAsia`).
         let ea_font = face_override.filter(|f| f.is_east_asian()).and_then(|_| east_asian_font(self.env.doc, rc));
-        let east_asian_line = || match ea_font {
-            Some(f) => wordcraft_fonts::word::east_asian_line(f, &wordcraft_fonts::word::resolve_in(self.db, f, rc.bold, rc.italic)),
-            None => wordcraft_fonts::word::east_asian_line(&rc.font, &r),
+        let east_asian_line = || {
+            let (font, family) = ea_font.map_or((rc.font.as_str(), family), |f| (f, lookup_script_family_in(self.db, self.env.doc, f)));
+            // The font table alternate drawing the text gives it its own line; Calibri or Cambria
+            // standing in for the font doesn't, installed or not.
+            let alternate = self.env.doc.settings.font_alt_names.iter().any(|(f, alt)| f.eq_ignore_ascii_case(font) && alt.trim() == family);
+            let font = if alternate { family } else { font };
+            wordcraft_fonts::word::east_asian_line(font, &wordcraft_fonts::word::resolve_in(self.db, font, rc.bold, rc.italic))
         };
         let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r).or_else(east_asian_line) {
             Some((a, d)) => (a * face.upem, d * face.upem),

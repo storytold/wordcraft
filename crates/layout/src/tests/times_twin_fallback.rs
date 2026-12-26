@@ -125,7 +125,7 @@ fn line_heights(db: &wordcraft_fonts::FontDb, text: &str, font: &str) -> Vec<f32
     para_layout(db, text, font).lines.iter().map(|l| l.height).collect()
 }
 
-fn line_height(db: &wordcraft_fonts::FontDb, text: &str, font: &str) -> f32 {
+pub(super) fn line_height(db: &wordcraft_fonts::FontDb, text: &str, font: &str) -> f32 {
     line_heights(db, text, font)[0]
 }
 
