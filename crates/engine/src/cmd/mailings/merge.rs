@@ -306,7 +306,10 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
     let (from, to) = merge_range(s, v)?;
     // A Labels merge without a template uses the same address sheets as New Document.
     // Keep an authored body, including a field with an empty result, on the ordinary merge path.
-    if s.merge.kind == "labels" && s.doc.parts.is_empty() && s.doc.body.len() == 1 && s.doc.body[0].as_para().is_some_and(|p| p == &Paragraph::new())
+    if s.merge.kind == "labels"
+        && s.doc.parts.is_empty()
+        && s.doc.body.len() == 1
+        && s.doc.body[0].as_para().is_some_and(|p| p.is_empty() && p.objects.is_empty() && p.section.is_none())
     {
         let sheets = super::labels::merge_labels(s, v, from..to)?;
         let mut out = s.doc.clone();

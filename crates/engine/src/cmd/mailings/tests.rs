@@ -889,6 +889,7 @@ fn blank_label_merge() -> Session {
 #[test]
 fn finish_labels_fills_three_sheets_instead_of_65_blank_pages() {
     let mut s = blank_label_merge();
+    s.run("format.bold", &json!({})).unwrap();
     let source = s.document_id();
     assert_eq!(s.run("mailings.finish", &json!({"records": "all"})).unwrap()["records"], 65);
     assert_eq!(s.print_layout(false).pages.len(), 3);

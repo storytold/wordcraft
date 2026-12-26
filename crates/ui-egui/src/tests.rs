@@ -3556,6 +3556,19 @@ fn finish_and_print_documents_ask_which_records() {
     }
 }
 
+#[test]
+fn a_label_product_alone_selects_the_sheets_without_a_record_prompt() {
+    for id in ["mailings.finish", "mailings.printDocuments"] {
+        let mut a = app();
+        a.run("mailings.start", json!({"kind": "labels"})).unwrap();
+        let rows: Vec<_> = (0..15).map(|i| json!({"FirstName": format!("Recipient{i}"), "Address": "Oak Street"})).collect();
+        a.run("mailings.recipients", json!({"rows": rows})).unwrap();
+        a.run(id, json!({"product": "a4-2x7"})).unwrap();
+        assert!(a.session.print_layout(false).pages.len() > 1, "{id}");
+        assert!(body_text(&a).contains("Recipient14"));
+    }
+}
+
 /// Envelopes, Labels and Finish & Merge open their result as a new document beside the
 /// unsaved one, like New, asking nothing.
 #[test]
