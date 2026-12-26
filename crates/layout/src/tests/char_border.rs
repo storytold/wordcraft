@@ -4,7 +4,7 @@ use crate::display::{DisplayOptions, Draw, page_display};
 use crate::{DocLayout, Document, LayoutCache, LayoutOptions, Path, Placed, Rect, Rgb, StoryRef, layout};
 use wordcraft_doc::Pos;
 use wordcraft_doc::para::InlineObject;
-use wordcraft_doc::props::{Border, LineSpacing};
+use wordcraft_doc::props::{Border, BorderStyle, LineSpacing};
 
 const WIDTH: f32 = 1.5;
 
@@ -243,5 +243,23 @@ fn a_character_border_takes_its_room_once_around_an_object() {
         let border = Border { space: 2.0, ..Border::single(WIDTH) };
         let grown = height(Some(border)) - height(None);
         assert!((grown - 2.0 * (WIDTH + border.space)).abs() < 0.01, "{object:?}: {grown}");
+    }
+}
+
+#[test]
+fn the_lines_of_a_compound_character_border_are_clear_of_the_letters() {
+    for style in [BorderStyle::Double, BorderStyle::Triple] {
+        let border = Border { style, space: 0.0, ..Border::single(WIDTH) };
+        let (para, lines) = boxes(&bordered("One two three", 4..7, border));
+        // How far the outer lines of the border reach from its centre.
+        let reach = crate::table::border_outset(Some(border));
+        let x = |at| para.x_of(0, at).unwrap();
+        let ((top, bottom), around) = (lines[0].0, lines[0].1[0]);
+        let line = &para.lines[0];
+        let (first, last) = (para.content_span(line, 4), para.content_span(line, 6));
+        let (left, right) = (around.x, around.right());
+        assert!(left - reach > x(4) - 0.01 && right + reach < x(7) + 0.01, "{style:?} beside the letters around it");
+        assert!(left + reach < first.0 + 0.01 && right - reach > last.0 + last.1 - 0.01, "{style:?} beside its own letters");
+        assert!(around.y - reach > top - 0.01 && around.bottom() + reach < bottom + 0.01, "{style:?} in its line");
     }
 }

@@ -1,7 +1,7 @@
 use super::glyphs::{Authors, check_box, text_color, upright_in_vertical};
 use super::objects::{graphic_draws, inline_rect, object_draws, spun};
 use super::options::DisplayOptions;
-use super::page::{char_box, rule_width, stroke_of};
+use super::page::{char_box, stroke_of};
 use super::paint::Stroke;
 use super::{
     Block, Border, ClKind, DeleteMark, Document, Draw, InlineObject, InsertMark, LineEnd, MItem, MarkFont, ParaLayout, Path, Rect, Rgb, SectionStart,
@@ -539,7 +539,7 @@ struct CharBox {
 
 impl CharBox {
     fn draw(&self, ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
-        let half = rule_width(&self.border) / 2.0;
+        let half = crate::table::border_axis_outset(&self.border, 1.0);
         // The runs sharing the border have its room at their ends; where they go on from or to another
         // line the side is drawn outside the text.
         let side = |closed: bool| if closed { half } else { -self.border.space - half };

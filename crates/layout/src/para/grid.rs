@@ -205,9 +205,10 @@ pub(super) fn border_room(b: &mut Builder<'_>, dropped: usize) -> Vec<(usize, f3
     rooms
 }
 
-/// The room a character border takes on each side of the text: its line and the space inside it.
+/// The room a character border takes on each side of the text: its line, as wide as it is drawn
+/// (a double or triple one is several), and the space inside it.
 pub(crate) fn char_border_room(b: &wordcraft_doc::props::Border) -> f32 {
-    crate::display::rule_width(b) + b.space.max(0.0)
+    2.0 * crate::table::border_axis_outset(b, 1.0) + b.space.max(0.0)
 }
 
 /// An area text wraps around.
