@@ -20,12 +20,11 @@ use craft::ui::runtime::env::{Env, Label, ThemeScope};
 use craft::ui::shell::{
     RecentFile, RecentSort, RecentView, ShellWords, StartAction, StartLayout, StartPlace, StartRecentCommands, StartScreen, Template,
 };
-use craft::ui::style::DataColor;
 use craft::ui::table::Table;
-use egui::{Color32, Ui};
+use egui::Ui;
 use serde_json::json;
 
-use super::{HOME_TEMPLATES, TEMPLATES, TemplateThumbs, error_line, heading, label, open_recent, thumbs};
+use super::{HOME_TEMPLATES, TEMPLATES, TemplateThumbs, error_line, heading, label, open_recent};
 use crate::WordApp;
 
 /// A template card for each of `list` (display label, `file.new` id), named in the interface language.
@@ -94,10 +93,8 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     }
     let mut actions = Vec::new();
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);
-    let store = thumbs::store(&ctx);
-    let region = app.session.region();
-    let (wide, high) = thumbs::page_aspect(&region);
     let source = TemplateThumbs::of(app, &ctx);
+    let mut templates = Vec::new();
     let (mut view, mut sort) = (RecentView::List, RecentSort::Opened);
     let out = StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &[])
         .layout(StartLayout::Greeting)
@@ -108,8 +105,8 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
             aligned(ui, |ui| {
                 let _ = Text::new(label(greeting)).role(TypeRole::PageTitle).show(ui);
             });
+            templates.extend(super::new_page::built_in_templates(ui, &cards, &source, true));
         })
-        .templates(&cards)
         // Keep both File pages' recent rows alike, inside the greeting's scroll area on Home.
         .max_recent(0)
         .section(StartPlace::AfterSections, |ui, _| {
@@ -127,12 +124,9 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
                 });
             });
         })
-        .picture_aspect(wide, high)
-        .card_zoom(1.0)
-        .page_paper(DataColor::new(Color32::WHITE))
-        .thumbnails(&store, &source)
         .show(ui);
     run_actions(app, out.actions);
+    run_actions(app, templates.into_iter().map(StartAction::UseTemplate).collect());
     run_actions(app, actions);
 }
 
@@ -281,9 +275,15 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             _ => {}
         }
     }
-    if lead.is_some() {
+    // The row that opened the menu can differ from the keyboard lead. The collection
+    // keeps that row available for the lifetime of the menu.
+    if let Some(path) = table.menu.as_ref().map(|menu| &menu.key).or(lead.as_ref()) {
         let _ = Menu::context(words.recent_menu.clone(), &table.response).show(ui, |ui, _| {
             let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
+            if MenuItem::new(tl!("Copy path").to_string()).show(ui).ran {
+                let result = app.run("ui.recentCopyPath", json!({"path": path.to_string_lossy()}));
+                app.backstage_state.open_error = result.err();
+            }
             let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
             let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
         });

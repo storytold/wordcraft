@@ -100,6 +100,8 @@ pub(crate) struct PersonalListing {
 /// template listing and the New page's search text.
 #[derive(Default)]
 pub(crate) struct BackstageState {
+    /// Ask for the first template's keyboard focus once, on the initial Home page only.
+    pub(crate) focus_on_launch: bool,
     /// Why the last attempt to open a recent document failed.
     pub(crate) open_error: Option<String>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
@@ -207,7 +209,11 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
         let _ = body.show(ui, |ui, _| {
             ui.add_space(page_band);
-            page_body(ui, app, &current);
+            if !craft::ui::runtime::measure::active(&ctx) && std::mem::take(&mut app.backstage_state.focus_on_launch) && current == "home" {
+                craft::ui::runtime::focus::request_first_in(&ctx, || page_body(ui, app, &current));
+            } else {
+                page_body(ui, app, &current);
+            }
         });
     });
     if choice.about.get() {

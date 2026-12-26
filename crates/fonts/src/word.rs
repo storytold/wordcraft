@@ -289,6 +289,29 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
     (resolved.substituted || one_em(line_metrics(&resolved.face), resolved.face.upem)).then_some(m)
 }
 
+/// The (ascent, descent) in em of a line with a run in MS Gothic, the font of a check box's symbols
+/// unless the document names another ([MS-DOCX] 2.6.3.28, 2.6.3.29): 1.3 em, the font's one em and
+/// the room an automatic line leaves around it. It isn't an open font. Without it a symbol face
+/// draws the box, and those faces' own lines differ (Apple Symbols' is 1 em, Noto Sans Symbols 2's
+/// 1.7 em), so a form would lay out differently on each computer. The two values are tuned against
+/// measurements of a proprietary word processor's output of one of our own documents.
+pub fn check_box_font_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
+    // The font's English and Japanese names. Japanese documents use the second. A charset name
+    // (`MS Gothic Cyr`) stands for the font itself.
+    const NAMES: [&str; 2] = ["MS Gothic", "ＭＳ ゴシック"];
+    let family = family.trim();
+    let base = charset_base_family(family);
+    if !NAMES.iter().any(|name| base.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    // Another face can have the run's name or either of these (the font table's alternate can map
+    // one to the other), embedded in the document or installed: one that isn't one em tall keeps
+    // its line.
+    let face = &resolved.face;
+    let named = face.named(family) || NAMES.iter().any(|name| face.named(name));
+    (!named || one_em(line_metrics(face), face.upem)).then_some((1.01, 0.29))
+}
+
 /// Is a line's (ascent, descent) one `upem` em tall?
 fn one_em((ascent, descent): (f64, f64), upem: f64) -> bool {
     upem > 0.0 && ((ascent + descent) / upem - 1.0).abs() < 0.005
@@ -1134,6 +1157,24 @@ mod tests {
         if symbol.substituted {
             assert_eq!(symbol_line("Symbol", &symbol), symbol_font_metrics("Symbol"));
         }
+    }
+
+    #[test]
+    fn another_face_under_the_check_box_fonts_name_keeps_its_own_line() {
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let db = FontDb::test_fonts();
+        let missing = resolve_with_db(&db, "MS Gothic", false, false);
+        assert!(check_box_font_line("MS Gothic", &missing).is_some());
+        // Not one em tall, as MS Gothic itself is.
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "MS Gothic".to_owned())]), 1);
+        let embedded = resolve_with_db(&db, "MS Gothic", false, false);
+        assert_eq!(check_box_font_line("MS Gothic", &embedded), None);
+        // By the Japanese name too, when a font table alternate maps it to the embedded face.
+        assert_eq!(check_box_font_line("ＭＳ ゴシック", &embedded), None);
+        // And a face embedded under a charset name, which has no other of the font's names.
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "MS Gothic Cyr".to_owned())]), 1);
+        let embedded = resolve_with_db(&db, "MS Gothic Cyr", false, false);
+        assert_eq!(check_box_font_line("MS Gothic Cyr", &embedded), None);
     }
 
     #[test]

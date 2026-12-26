@@ -626,10 +626,16 @@ impl DocLayout {
         })
     }
 
+    /// The first matching object on this page, including its header and footer.
+    /// A pointer miss here cannot be a hit on any other page (#7960).
+    pub fn find_object_on_page(&self, page: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
+        all_objects(self.pages.get(page)?, page).find(f)
+    }
+
     /// The first object matching `f`, looking on `page_hint` first (where the caret is: one page
     /// to scan, not the whole document).
     pub fn find_object(&self, page_hint: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
-        let on = |i: usize| self.pages.get(i).and_then(|p| all_objects(p, i).find(|o| f(o)));
+        let on = |i: usize| self.find_object_on_page(i, &f);
         on(page_hint).or_else(|| (0..self.pages.len()).filter(|i| *i != page_hint).find_map(on))
     }
 

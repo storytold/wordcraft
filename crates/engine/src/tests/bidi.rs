@@ -4,7 +4,7 @@
 use serde_json::json;
 use std::sync::Arc;
 use wordcraft_doc::props::Align;
-use wordcraft_doc::{Pos, StoryRef};
+use wordcraft_doc::{Path, Pos, StoryRef};
 
 use crate::Session;
 
@@ -31,6 +31,510 @@ fn props(s: &Session, i: usize) -> wordcraft_doc::props::ParaProps {
 fn caret_x(s: &mut Session) -> f32 {
     let l = s.layout();
     l.caret(&s.sel.focus).unwrap().x
+}
+
+#[test]
+fn right_arrow_moves_right_across_cells_with_rtl_text_without_bouncing() {
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 4, "cols": 4}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": "אבג"}));
+    let mut x = caret_x(&mut s);
+    let mut cols = Vec::new();
+    for step in 0..4 {
+        run(&mut s, "caret.right", json!({}));
+        let next = caret_x(&mut s);
+        assert!(next >= x - 0.01, "Right moved left at step {step}: {x:.1} -> {next:.1}, at {:?}", s.sel.focus);
+        x = next;
+        cols.push(s.sel.focus.path.cell().map(|(_, _, c)| c));
+    }
+    assert_eq!(cols, [Some(1), Some(1), Some(1), Some(2)], "Right crosses into the cell to the right");
+}
+
+fn cell_col(s: &Session) -> Option<usize> {
+    s.sel.focus.path.cell().map(|(_, _, c)| c)
+}
+
+#[test]
+fn left_arrow_moves_left_across_cells_with_rtl_text_without_bouncing() {
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 4, "cols": 4}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": "אבג"}));
+    let mut x = caret_x(&mut s);
+    for step in 0..2 {
+        run(&mut s, "caret.left", json!({}));
+        let next = caret_x(&mut s);
+        assert!(next <= x + 0.01, "Left moved right at step {step}: {x:.1} -> {next:.1}, at {:?}", s.sel.focus);
+        x = next;
+        let expected = 1 - step;
+        assert_eq!(cell_col(&s), Some(expected), "Left crosses into the cell to the left");
+    }
+}
+
+#[test]
+fn shift_right_extends_across_the_visual_cell_edge() {
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 4, "cols": 4}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": "אבג"}));
+    for _ in 0..3 {
+        run(&mut s, "caret.right", json!({}));
+    }
+    assert_eq!(s.sel.focus.off, 0, "at the start edge");
+    let anchor = s.sel.focus.clone();
+    run(&mut s, "caret.right", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, anchor, "Shift keeps the anchor in the cell");
+    assert!(s.sel.focus.off > 0, "Shift+Right takes the cell through its end mark, at {:?}", s.sel.focus);
+    assert_eq!(cell_col(&s), Some(1), "still the cell it started in, at {:?}", s.sel.focus);
+}
+
+#[test]
+fn arrows_follow_visual_order_in_a_right_to_left_table() {
+    let mut s = session("مرحبا", true);
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 4}));
+    let rtl = s.doc.body.iter().find_map(|b| b.as_table()).is_some_and(|t| t.props.bidi_visual);
+    assert!(rtl, "a table inserted in right-to-left text is right to left");
+    run(&mut s, "text.tab", json!({}));
+    assert_eq!(cell_col(&s), Some(1));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(cell_col(&s), Some(2), "Left moves to the cell visually on the left");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(cell_col(&s), Some(1), "Right returns to the middle cell");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(cell_col(&s), Some(0), "Right moves to the cell visually on the right");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(cell_col(&s), Some(0), "no cell lies right of the first visual cell");
+}
+
+/// The first and last paragraphs have no logical neighbour in one direction. That
+/// doesn't mean there is no cell on the side the arrow points to, also around a table
+/// that is alone in its cell.
+#[test]
+fn arrows_can_leave_the_first_and_last_rtl_paragraphs_of_a_story() {
+    use wordcraft_doc::{Block, CharProps, Document, Paragraph, Table};
+
+    for nested in [false, true] {
+        let mut t = Table::new(1, 3, 420.0);
+        for (col, cell) in t.rows[0].cells.iter_mut().enumerate() {
+            let mut p = Paragraph::with_text("אבג", CharProps::default());
+            p.props.bidi = Some(true);
+            cell.blocks = vec![Arc::new(Block::Para(p))];
+            if nested && col != 1 {
+                let mut inner = Table::new(1, 1, 120.0);
+                inner.rows[0].cells[0].blocks = std::mem::take(&mut cell.blocks);
+                cell.blocks = vec![Arc::new(Block::Table(inner))];
+            }
+        }
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(t))];
+        let mut s = Session::new(d);
+        let end = "אבג".len();
+        for (col, off, key, to) in [(0, 0, "caret.right", end), (2, end, "caret.left", 0)] {
+            let path = if nested { vec![0, 0, col, 0, 0, 0, 0] } else { vec![0, 0, col, 0] };
+            run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": path, "off": off}}));
+            assert_eq!(s.sel.focus.path.0, path);
+            run(&mut s, key, json!({}));
+            assert_eq!((cell_col(&s), s.sel.focus.off), (Some(1), to), "{key} enters the facing edge of the middle cell, nested: {nested}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_cell_steps_do_not_skip_paragraphs_in_the_next_cell() {
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    for i in 0..2 {
+        if i > 0 {
+            run(&mut s, "text.tab", json!({}));
+        }
+        run(&mut s, "text.insert", json!({"text":"first"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text":"last"}));
+    }
+    run(&mut s, "caret.set", json!({"pos": {"story":"body", "path":[0,0,0,1], "off":4}}));
+    let before = s.sel.focus.clone();
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus.path.0, [0, 0, 1, 0]);
+    assert_eq!(s.sel.focus.off, 0);
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, before);
+}
+
+#[test]
+fn right_arrow_steps_between_paragraphs_inside_one_cell() {
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 3}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": "אבג"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "דהו"}));
+    let cell = s.sel.focus.path.cell();
+    for _ in 0..3 {
+        run(&mut s, "caret.right", json!({}));
+    }
+    assert_eq!(s.sel.focus.path.0, [0, 0, 1, 1], "at the second paragraph's start edge");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus.path.cell(), cell, "Right stays in the cell");
+    assert_eq!(s.sel.focus.path.0, [0, 0, 1, 0], "and moves to the paragraph before it");
+}
+
+#[test]
+fn right_arrow_crosses_wrapped_lines_before_leaving_a_cell() {
+    let text = "אבגדהוזחטיכלמנסעפצקרשת אבגדהוזחטיכלמנסעפצקרשת";
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 3}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": text}));
+    run(&mut s, "table.columnWidth", json!({"width": 40.0}));
+    let cell = s.sel.focus.path.cell();
+    for _ in 0..200 {
+        if s.sel.focus.off == 0 {
+            break;
+        }
+        run(&mut s, "caret.right", json!({}));
+        assert_eq!(s.sel.focus.path.cell(), cell, "wrapped lines keep the caret in its cell");
+    }
+    assert_eq!(s.sel.focus.off, 0, "Right traversed the wrapped paragraph to its start");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(cell_col(&s), Some(2), "past the paragraph start edge Right enters the cell on the right");
+}
+
+#[test]
+fn arrows_skip_hidden_deletions_when_crossing_a_cell_edge() {
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 3}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": "אבגד"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "בג"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    let cell0 = json!({"story": "body", "path": [0, 0, 0, 0], "off": 0});
+    run(&mut s, "caret.set", json!({"pos": cell0}));
+    let mut reached = false;
+    for _ in 0..12 {
+        run(&mut s, "caret.right", json!({}));
+        let off = s.sel.focus.off;
+        // The hidden deletion ("בג") is bytes 2..6 of the paragraph.
+        assert!(off <= 2 || off >= 6, "caret stopped inside the hidden deletion at {off}");
+        if cell_col(&s) == Some(2) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Right crosses the cell holding the hidden deletion: {:?}", s.sel.focus);
+}
+
+#[test]
+fn arrows_cross_visual_neighbours_of_a_merged_cell() {
+    let cell = |r: u32, c: u32| json!({"story": "body", "path": [0, r, c, 0], "off": 0});
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 4}));
+    run(&mut s, "select.range", json!({"anchor": cell(0, 1), "focus": cell(0, 2)}));
+    run(&mut s, "table.merge", json!({}));
+    run(&mut s, "caret.set", json!({"pos": cell(0, 1)}));
+    run(&mut s, "text.insert", json!({"text": "אבג"}));
+    for _ in 0..3 {
+        run(&mut s, "caret.right", json!({}));
+    }
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(cell_col(&s), Some(2), "Right leaves the merged cell for the cell to its right");
+    run(&mut s, "caret.set", json!({"pos": json!({"story": "body", "path": [0, 0, 1, 0], "off": 6})}));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(cell_col(&s), Some(0), "Left leaves the merged cell for the cell to its left");
+}
+
+#[test]
+fn arrow_keys_cross_into_a_rotated_cell() {
+    let mut s = session("", false);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 3}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": "אבג"}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "table.textDirection", json!({"value": "down"}));
+    run(&mut s, "text.insert", json!({"text": "xy"}));
+    run(&mut s, "caret.set", json!({"pos": json!({"story": "body", "path": [0, 0, 1, 0], "off": 0})}));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(cell_col(&s), Some(2), "Right enters the rotated cell: {:?}", s.sel.focus);
+}
+
+/// A table of one row and three columns, right to left: the first column is at the right.
+fn rtl_row() -> (Session, u32) {
+    let mut s = session("مرحبا", true);
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 3}));
+    let table = s.sel.focus.path.0[0];
+    (s, table)
+}
+
+/// Up and Down in turned text go along it, so at the end of a cell they go on in document order.
+#[test]
+fn up_and_down_in_turned_text_leave_a_cell_of_a_right_to_left_table() {
+    let (mut s, table) = rtl_row();
+    let at = |col: u32, off: usize| json!({"pos": {"story": "body", "path": [table, 0, col, 0], "off": off}});
+    for col in 0..3 {
+        run(&mut s, "caret.set", at(col, 0));
+        run(&mut s, "para.ltr", json!({}));
+        run(&mut s, "table.textDirection", json!({"value": "down"}));
+        run(&mut s, "text.insert", json!({"text": "xy"}));
+    }
+    for (key, col, off) in [("caret.up", 2, 0), ("caret.down", 0, 2)] {
+        run(&mut s, "caret.set", at(col, off));
+        run(&mut s, key, json!({}));
+        assert_eq!(cell_col(&s), Some(1), "{key}: {:?}", s.sel.focus);
+    }
+}
+
+/// The text of a table in a cell is in that cell too.
+#[test]
+fn arrows_go_by_the_cell_that_holds_a_table() {
+    let (mut s, table) = rtl_row();
+    let at = |col: u32, off: usize| json!({"pos": {"story": "body", "path": [table, 0, col, 0], "off": off}});
+    for (col, text) in [(0, "one"), (1, ""), (2, "two")] {
+        run(&mut s, "caret.set", at(col, 0));
+        run(&mut s, "para.ltr", json!({}));
+        if !text.is_empty() {
+            run(&mut s, "text.insert", json!({"text": text}));
+        }
+        if col > 0 {
+            run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+        }
+    }
+    let press = |s: &mut Session, col: u32, off: usize, key: &str| {
+        run(s, "caret.set", at(col, off));
+        run(s, key, json!({}));
+        s.sel.focus.path.0.clone()
+    };
+    assert_eq!(press(&mut s, 0, 3, "caret.right"), [table, 0, 0, 0], "no cell is to the right, though the next one in the document holds a table");
+    assert_eq!(press(&mut s, 0, 0, "caret.left"), [table, 0, 1, 0, 0, 1, 0], "Left goes to the right column of the table in the cell on the left");
+    assert_eq!(press(&mut s, 2, 3, "caret.right"), [table, 0, 2, 1, 0, 0, 0], "Right goes from the text to the table below it in the same cell");
+    // The first cell of the table in the middle: the step leaves that table and the cell that holds it.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [table, 0, 1, 0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!((s.sel.focus.path.0.as_slice(), s.sel.focus.off), (&[table, 0, 2, 0][..], 3), "Left goes out to the text of the cell on the left");
+    // A file can have a cell that ends with a table.
+    s.doc.table_mut(StoryRef::Body, &Path(vec![table])).unwrap().rows[0].cells[1].blocks.pop();
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [table, 0, 1, 0, 0, 1, 0], "off": 0}}));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus.path.0, [table, 0, 0, 0], "Right goes out to the cell on the right");
+}
+
+/// The columns of a table in the next cell lie side by side. The caret enters the one that faces the old cell, also where its text ends a
+/// line higher than the text of the other one.
+#[test]
+fn an_arrow_enters_the_facing_column_of_a_table_in_the_next_cell() {
+    // The second line of the columns is beside the caret in the large text.
+    for (lines, size) in [((1, 1), 11), ((1, 2), 36), ((2, 1), 36)] {
+        let (mut s, table) = rtl_row();
+        let at = |path: &[u32], off: usize| Pos { story: StoryRef::Body, path: Path([&[table, 0], path].concat()), off };
+        for outer in [2, 0] {
+            run(&mut s, "caret.set", json!({"pos": at(&[outer, 0], 0)}));
+            run(&mut s, "para.ltr", json!({}));
+            run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+            for (inner, text, count) in [(0, "aa", lines.0), (1, "bb", lines.1)] {
+                run(&mut s, "caret.set", json!({"pos": at(&[outer, 0, 0, inner, 0], 0)}));
+                run(&mut s, "text.insert", json!({"text": text}));
+                for _ in 1..count {
+                    run(&mut s, "text.newParagraph", json!({}));
+                    run(&mut s, "text.insert", json!({"text": text}));
+                }
+            }
+        }
+        run(&mut s, "caret.set", json!({"pos": at(&[1, 0], 0)}));
+        run(&mut s, "para.ltr", json!({}));
+        run(&mut s, "format.size", json!({"size": size}));
+        run(&mut s, "text.insert", json!({"text": "x"}));
+        let line = |count: u32| if size > 11 { count - 1 } else { 0 };
+        for (key, off, to) in [("caret.left", 0, at(&[2, 0, 0, 1, line(lines.1)], 2)), ("caret.right", 1, at(&[0, 0, 0, 0, line(lines.0)], 0))] {
+            run(&mut s, "caret.set", json!({"pos": at(&[1, 0], off)}));
+            run(&mut s, key, json!({}));
+            assert_eq!(s.sel.focus, to, "{key}, with {lines:?} lines in the columns");
+        }
+    }
+}
+
+/// A line can be lower than a point, and the caret still enters that line and not the one above it.
+#[test]
+fn an_arrow_enters_a_line_of_less_than_a_point() {
+    let (mut s, table) = rtl_row();
+    let at = |col: u32, para: u32, off: usize| Pos { story: StoryRef::Body, path: Path(vec![table, 0, col, para]), off };
+    run(&mut s, "caret.set", json!({"pos": at(0, 0, 0)}));
+    run(&mut s, "para.ltr", json!({}));
+    run(&mut s, "text.insert", json!({"text": "one"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "two"}));
+    run(&mut s, "para.lineSpacing", json!({"exactly": 0.7}));
+    // The middle of the large text is below both lines, so the last one is the nearest.
+    run(&mut s, "caret.set", json!({"pos": at(1, 0, 0)}));
+    run(&mut s, "para.ltr", json!({}));
+    run(&mut s, "format.size", json!({"size": 48}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, at(0, 1, 0));
+}
+
+/// Turned text in a table of the next cell is beside the caret too, also with upright text elsewhere in that cell.
+#[test]
+fn an_arrow_enters_turned_text_beside_the_caret_in_a_table_of_the_next_cell() {
+    let (mut s, table) = rtl_row();
+    let at = |path: &[u32], off: usize| Pos { story: StoryRef::Body, path: Path([&[table, 0], path].concat()), off };
+    for (outer, facing) in [(2, 1), (0, 0)] {
+        run(&mut s, "caret.set", json!({"pos": at(&[outer, 0], 0)}));
+        run(&mut s, "para.ltr", json!({}));
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+        for inner in 0..2 {
+            run(&mut s, "caret.set", json!({"pos": at(&[outer, 0, 0, inner, 0], 0)}));
+            if inner == facing {
+                run(&mut s, "table.textDirection", json!({"value": "down"}));
+            }
+            run(&mut s, "text.insert", json!({"text": "ab"}));
+        }
+    }
+    run(&mut s, "caret.set", json!({"pos": at(&[1, 0], 0)}));
+    run(&mut s, "para.ltr", json!({}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    let mut went = Vec::new();
+    for (key, off) in [("caret.left", 0), ("caret.right", 1)] {
+        run(&mut s, "caret.set", json!({"pos": at(&[1, 0], off)}));
+        run(&mut s, key, json!({}));
+        went.push((s.sel.focus.path.0.clone(), s.sel.focus.off));
+    }
+    assert_eq!((went[0].0.as_slice(), went[1].0.as_slice()), (&at(&[2, 0, 0, 1, 0], 0).path.0[..], &at(&[0, 0, 0, 0, 0], 0).path.0[..]), "{went:?}");
+}
+
+/// A row can go on over pages, and the cell beside the caret may have no text on the caret's page. The caret enters that cell's
+/// nearest line at the edge that faces the old cell.
+#[test]
+fn an_arrow_enters_a_cell_with_text_on_another_page_only() {
+    let (mut s, table) = rtl_row();
+    let at = |col: u32, para: u32, off: usize| json!({"pos": {"story": "body", "path": [table, 0, col, para], "off": off}});
+    for (col, lines) in [(0, 2), (1, 60), (2, 2)] {
+        run(&mut s, "caret.set", at(col, 0, 0));
+        run(&mut s, "para.ltr", json!({}));
+        for line in 0..lines {
+            if line > 0 {
+                run(&mut s, "text.newParagraph", json!({}));
+            }
+            run(&mut s, "text.insert", json!({"text": "text"}));
+        }
+    }
+    let page = |s: &mut Session| s.layout().caret_on(&s.sel.focus, s.page_hint).map(|c| c.page);
+    run(&mut s, "caret.set", at(1, 59, 4));
+    assert_eq!(page(&mut s), Some(1), "the row is on two pages");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!((s.sel.focus.path.0.as_slice(), s.sel.focus.off), (&[table, 0, 0, 1][..], 0), "the left end of the last line on the right");
+    // The left end of a right-to-left paragraph is its last position.
+    run(&mut s, "caret.set", at(1, 59, 4));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "para.rtl", json!({}));
+    run(&mut s, "text.insert", json!({"text": "אבג"}));
+    assert_eq!(page(&mut s), Some(1));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!((s.sel.focus.path.0.as_slice(), s.sel.focus.off), (&[table, 0, 2, 1][..], 4), "the right end of the last line on the left");
+}
+
+/// An indented line begins at some distance from the edge where the caret comes in, and a line above or below it can be nearer.
+#[test]
+fn an_arrow_enters_a_cell_at_the_line_beside_the_caret() {
+    let (mut s, table) = rtl_row();
+    let at = |col: u32, para: u32, off: usize| Pos { story: StoryRef::Body, path: Path(vec![table, 0, col, para]), off };
+    let plain = json!({"left": 0, "right": 0});
+    for (col, first, second) in [(0, plain.clone(), json!({"left": 36})), (1, plain.clone(), plain.clone()), (2, json!({"right": 36}), plain)] {
+        run(&mut s, "caret.set", json!({"pos": at(col, 0, 0)}));
+        run(&mut s, "para.ltr", json!({}));
+        run(&mut s, "text.insert", json!({"text": "one"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text": "two"}));
+        run(&mut s, "para.indents", second);
+        run(&mut s, "caret.set", json!({"pos": at(col, 0, 0)}));
+        run(&mut s, "para.indents", first);
+    }
+    for (key, start, to) in [("caret.right", at(1, 1, 3), at(0, 1, 0)), ("caret.left", at(1, 0, 0), at(2, 0, 3))] {
+        run(&mut s, "caret.set", json!({"pos": start}));
+        run(&mut s, key, json!({}));
+        assert_eq!(s.sel.focus, to, "{key}");
+    }
+}
+
+/// A row that goes on in the next column of text has two parts on one page.
+#[test]
+fn an_arrow_stays_in_the_part_of_the_row_that_holds_the_caret() {
+    let (mut s, table) = rtl_row();
+    run(&mut s, "layout.columns", json!({"count": 2}));
+    let at = |col: u32, off: usize| Pos { story: StoryRef::Body, path: Path(vec![table, 0, col, 0]), off };
+    let lines = ["ab"; 60].join("\n");
+    for col in 0..3 {
+        run(&mut s, "caret.set", json!({"pos": at(col, 0)}));
+        run(&mut s, "para.ltr", json!({}));
+        run(&mut s, "text.insert", json!({"text": lines}));
+    }
+    let place = |s: &mut Session, off: usize| s.layout().caret(&at(1, off)).map(|c| (c.page, c.top)).unwrap();
+    let (start, end) = (place(&mut s, 30 * 3), place(&mut s, 59 * 3));
+    assert!(start.0 == end.0 && end.1 < start.1, "the row goes on in the next column of the page: {start:?} {end:?}");
+    run(&mut s, "caret.set", json!({"pos": at(1, lines.len())}));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, at(0, 59 * 3), "the last line of the cell on the right");
+}
+
+/// The end of a line on the screen can be in the middle of its text. Where the arrow has nowhere to go, the caret stays there.
+#[test]
+fn an_arrow_with_nowhere_to_go_leaves_the_caret_in_mixed_text() {
+    // In the last cell of a row, whose text before it is on the other side.
+    for (rtl_table, dir, text, key, off) in [(false, "para.rtl", "abc אבג", "caret.right", 3), (true, "para.ltr", "אבג abc", "caret.left", 6)] {
+        let mut s = session(if rtl_table { "مرحبا" } else { "text" }, rtl_table);
+        run(&mut s, "caret.docStart", json!({}));
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 3}));
+        let table = s.sel.focus.path.0[0];
+        let at = |off: usize| Pos { story: StoryRef::Body, path: Path(vec![table, 0, 2, 0]), off };
+        run(&mut s, "caret.set", json!({"pos": at(0)}));
+        run(&mut s, dir, json!({}));
+        run(&mut s, "text.insert", json!({"text": text}));
+        run(&mut s, "caret.set", json!({"pos": at(off)}));
+        run(&mut s, key, json!({}));
+        assert_eq!(s.sel.focus, at(off), "{key} in a table, right to left: {rtl_table}");
+    }
+    // At the start of the document.
+    let mut s = session("abc אבג", true);
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 3));
+}
+
+/// The same with the text on the page after, where a hidden deletion comes first.
+#[test]
+fn an_arrow_skips_a_hidden_paragraph_in_a_cell_that_starts_on_the_next_page() {
+    let mut s = session(&["مرحبا"; 26].join("\n"), true);
+    run(&mut s, "caret.set", json!({"pos": Pos::body(25, 0)}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 3}));
+    let at = |col: u32, para: u32, off: usize| Pos { story: StoryRef::Body, path: Path(vec![25, 0, col, para]), off };
+    // The lines on both sides are too high for what is left of the first page.
+    for col in [0, 2] {
+        run(&mut s, "caret.set", json!({"pos": at(col, 0, 0)}));
+        run(&mut s, "para.ltr", json!({}));
+        run(&mut s, "format.size", json!({"size": 300}));
+        run(&mut s, "text.insert", json!({"text": "a"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text": "b"}));
+    }
+    run(&mut s, "caret.set", json!({"pos": at(1, 0, 0)}));
+    run(&mut s, "para.ltr", json!({}));
+    run(&mut s, "text.insert", json!({"text": "text"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    for col in [0, 2] {
+        run(&mut s, "select.range", json!({"anchor": at(col, 0, 0), "focus": at(col, 1, 0)}));
+        run(&mut s, "text.delete", json!({}));
+    }
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    let page = |s: &mut Session, pos: Pos| s.layout().caret(&pos).map(|c| c.page);
+    for (key, off, to) in [("caret.right", 4, at(0, 1, 0)), ("caret.left", 0, at(2, 1, 1))] {
+        assert_eq!((page(&mut s, at(1, 0, 0)), page(&mut s, to.clone())), (Some(1), Some(2)), "the text beside begins a page later");
+        run(&mut s, "caret.set", json!({"pos": at(1, 0, off)}));
+        run(&mut s, key, json!({}));
+        assert_eq!(s.sel.focus, to, "{key}: the first line that is shown, at the facing edge");
+    }
 }
 
 #[test]

@@ -311,6 +311,12 @@ pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", sever
 /// `PROP-DUP-NAME`: the same custom-property name twice in `docProps/custom.xml`, compared
 /// case-insensitively (ECMA-376 §22.3; MS-OI29500 §22.3.2.2(g)).
 pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `COREPROP-TIMESTAMP`: a `dcterms:modified` or `dcterms:created` element typed
+/// `dcterms:W3CDTF` in the package-relationship-selected core-properties part whose verbatim
+/// (untrimmed) value falls in its carrier's measured refusal table (Windows Word, `word-com-probe2.ps1`,
+/// archived in `reubgr/word-oracles` `archive/8425-boundary-artifacts` `f6bdbf7830ea7b0eaa342f45c94ef349976625f5`).
+/// Values outside each carrier's measured table abstain without a finding.
+pub(crate) const COREPROP_TIMESTAMP: RuleSpec = RuleSpec { id: "COREPROP-TIMESTAMP", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
 /// duplicate definition. Inferred (the compare/merge residue class).
 pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
@@ -405,7 +411,7 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 60 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
@@ -459,6 +465,7 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &STYLE_ID_LENGTH,
     &FONT_DUP_NAME,
     &PROP_DUP_NAME,
+    &COREPROP_TIMESTAMP,
     &NUM_DANGLING,
     &COMMENTEX_LINK,
     &FLD_UNBALANCED,
@@ -816,6 +823,15 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
     doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalPublic),
 ];
 
+/// Tracks `COREPROP-TIMESTAMP` abstention coverage notes emitted into [`Acc::coverage`] so
+/// multi-bucket notes compact in place under note-budget pressure and any unpreserved summary
+/// folds into the surviving truncation marker instead of silently dropping an abstention name.
+struct CorepropAbstainNotes {
+    slot_start: Option<usize>,
+    slot_count: usize,
+    summary: String,
+}
+
 /// Sealed report accumulator. All mutable collections (`findings`, `coverage`, `checks`,
 /// `incomplete`, `rule_counts`, `unknown_unreadable`) are private to `grades`, and no accessor
 /// exposes `findings` outside this module. Findings can enter `findings` exclusively through
@@ -831,6 +847,12 @@ pub(crate) struct Acc {
     /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
     dml_coordinate_errors: usize,
     incomplete: bool,
+    /// Whether `coverage` has already overflowed `limits.notes` and installed the exhaustion
+    /// marker in its final slot.
+    notes_exhausted: bool,
+    /// Active `COREPROP-TIMESTAMP` abstention note group for on-demand compaction and marker
+    /// preservation under note-budget pressure.
+    coreprop_abstains: Option<CorepropAbstainNotes>,
     pub(crate) limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
     /// An entry was found whose identity could not be recovered. It could be any part, so no
@@ -927,7 +949,7 @@ impl Acc {
     fn allow(&mut self, rule: &'static str) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*2,field.incomplete*1,field.rule_counts*1";
+            collections: "field.coverage*3,field.incomplete*1,field.rule_counts*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -939,8 +961,14 @@ impl Acc {
         if *count >= cap {
             if *count == cap {
                 self.incomplete = true;
+                let msg = format!("more than {cap} {rule} findings were found; further ones were not recorded");
                 if self.coverage.len() < self.limits.notes {
-                    self.coverage.push(format!("more than {cap} {rule} findings were found; further ones were not recorded"));
+                    self.coverage.push(msg);
+                } else {
+                    *count = cap.saturating_add(1);
+                    if !self.notes_exhausted && !self.coverage.iter().any(|n| n == &msg) {
+                        self.note(msg);
+                    }
                 }
             }
             return false;
@@ -1035,13 +1063,47 @@ impl Acc {
         crate::evidence_audit_tests::record_doctype_shape(cell);
     }
 
-    /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
-    /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
-    /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
-    pub(crate) fn note(&mut self, message: String) {
+    /// Compact multi-slot `COREPROP-TIMESTAMP` abstention bucket notes in place into a single
+    /// combined summary note so extra bucket notes cannot displace other disclosures under
+    /// note-budget pressure. Returns `true` when at least one slot was freed.
+    fn compact_coreprop_abstains(&mut self) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*5,field.incomplete*1";
+            collections: "field.coverage*3";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        let Some(group) = self.coreprop_abstains.as_mut() else {
+            return false;
+        };
+        let Some(start) = group.slot_start else {
+            return false;
+        };
+        if group.slot_count <= 1 {
+            return false;
+        }
+        let end = start.saturating_add(group.slot_count);
+        if end > self.coverage.len() {
+            return false;
+        }
+        if let Some(slot) = self.coverage.get_mut(start) {
+            *slot = group.summary.clone();
+        }
+        self.coverage.drain(start + 1..end);
+        group.slot_count = 1;
+        true
+    }
+
+    /// Mark the note budget exhausted and install (or refresh) the deterministic truncation
+    /// marker in the final slot. If `COREPROP-TIMESTAMP` abstentions do not survive in an earlier
+    /// slot, fold their compact summary into the marker so no abstaining value's name is lost.
+    fn install_exhaustion_marker(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*2,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1049,17 +1111,100 @@ impl Acc {
         }
 
         const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
-        if self.coverage.len() >= self.limits.notes {
-            self.incomplete = true;
-            if self.limits.notes > 0 {
-                let last = self.coverage.len() - 1;
-                if self.coverage[last] != MARKER {
-                    self.coverage[last] = MARKER.to_string();
+        self.incomplete = true;
+        self.notes_exhausted = true;
+        if self.limits.notes == 0 {
+            return;
+        }
+        let Some(last) = self.coverage.len().checked_sub(1) else {
+            return;
+        };
+        let suffix = match self.coreprop_abstains.as_mut() {
+            Some(group) => {
+                if let Some(start) = group.slot_start
+                    && last >= start
+                    && last < start.saturating_add(group.slot_count)
+                {
+                    group.slot_start = None;
+                    group.slot_count = 0;
+                }
+                if group.slot_start.is_none() { Some(group.summary.as_str()) } else { None }
+            }
+            None => None,
+        };
+        if let Some(slot) = self.coverage.get_mut(last) {
+            match suffix {
+                Some(summary) => {
+                    let expected_len = MARKER.len() + 2 + summary.len();
+                    if slot.len() != expected_len || !slot.starts_with(MARKER) || !slot.ends_with(summary) {
+                        *slot = format!("{MARKER}; {summary}");
+                    }
+                }
+                None => {
+                    if slot != MARKER {
+                        *slot = MARKER.to_string();
+                    }
                 }
             }
+        }
+    }
+
+    /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
+    /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
+    /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
+    pub(crate) fn note(&mut self, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*3";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        if self.notes_exhausted || (self.coverage.len() >= self.limits.notes && !self.compact_coreprop_abstains()) {
+            self.install_exhaustion_marker();
+            return;
+        }
+        if self.coverage.len() >= self.limits.notes {
+            self.install_exhaustion_marker();
             return;
         }
         self.coverage.push(message);
+    }
+
+    /// Record `COREPROP-TIMESTAMP` abstention coverage notes alongside their compact single-note
+    /// summary. Below the note budget every per-bucket note is emitted in order; under pressure
+    /// the group collapses to `summary` (1 slot) or folds into the surviving exhaustion marker so
+    /// no abstaining timestamp value's name is lost and no later truncation disclosure is displaced.
+    pub(crate) fn note_coreprop_abstains(&mut self, notes: &mut [String], summary: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*4,field.incomplete*1";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        if notes.is_empty() {
+            return;
+        }
+        self.incomplete = true;
+        if self.notes_exhausted || self.coverage.len() >= self.limits.notes {
+            self.coreprop_abstains = Some(CorepropAbstainNotes { slot_start: None, slot_count: 0, summary });
+            self.install_exhaustion_marker();
+            return;
+        }
+        let start = self.coverage.len();
+        if start.saturating_add(notes.len()) <= self.limits.notes {
+            let slot_count = notes.len();
+            self.coverage.extend(notes.iter_mut().map(std::mem::take));
+            self.coreprop_abstains = Some(CorepropAbstainNotes { slot_start: Some(start), slot_count, summary });
+        } else {
+            self.coverage.push(summary.clone());
+            self.coreprop_abstains = Some(CorepropAbstainNotes { slot_start: Some(start), slot_count: 1, summary });
+        }
     }
 
     /// Record a coverage note only if an identical note has not already been recorded.
