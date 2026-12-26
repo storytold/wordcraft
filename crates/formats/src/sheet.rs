@@ -382,16 +382,20 @@ impl Grid {
             return Err(over);
         }
         // Counted before the rows are filled up with empty cells: a value in the last column of each of 100,000 rows would
-        // become 100 million cells. The cells are in order, so the last of a row's gives its length.
+        // become 100 million cells. The cells are in order, so the last of a row's gives its length. The header row, the
+        // first filled one, is left out at whatever width it has.
+        let header = self.rows.map(|(first, _)| first);
         let mut cells = self.cells.keys().peekable();
         let mut total = 0usize;
         while let Some((row, col)) = cells.next() {
-            if cells.peek().is_none_or(|(next, _)| next != row) {
+            if Some(*row) != header && cells.peek().is_none_or(|(next, _)| next != row) {
                 total = total.saturating_add(*col as usize + 1);
             }
         }
-        if total > MAX_CELLS + MAX_COLS {
-            return Err(format!("the sheet can't have more than {MAX_CELLS} cells"));
+        if total > MAX_CELLS {
+            return Err(format!(
+                "the sheet can't have more than {MAX_CELLS} cells under its header row, counting the empty ones before a row's last filled cell"
+            ));
         }
         Ok(grid_to_rows(&self.cells))
     }
@@ -449,6 +453,12 @@ mod tests {
         let sparse = |records: u32| rows(&(0..=records).map(|row| (row, 999, "v")).collect::<Vec<_>>());
         assert_eq!(sparse(4_000).unwrap().len(), 4_001);
         assert!(sparse(4_001).unwrap_err().contains("4000000 cells"));
+        // A narrow header row leaves no more room under it.
+        let mut narrow = vec![(0, 0, "Name")];
+        narrow.extend((1..=4_000).map(|row| (row, 999, "v")));
+        assert_eq!(rows(&narrow).unwrap().len(), 4_001);
+        narrow.push((4_001, 0, "Lost"));
+        assert!(rows(&narrow).unwrap_err().contains("4000000 cells"));
     }
 
     /// An `.ods` package whose body is `tables` (`table:table` elements).
