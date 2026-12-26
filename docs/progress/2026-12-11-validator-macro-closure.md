@@ -1,0 +1,1 @@
+- 2026-12-11 · The validator's observation audit checks both the rejection of a macro that produces a package pattern and the rejection of a macro call in a closure parameter (#9426).
