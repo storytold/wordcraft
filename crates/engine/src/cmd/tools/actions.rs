@@ -469,6 +469,23 @@ pub(super) fn customize_ribbon(s: &mut Session, v: &Value) -> CmdResult {
         asked = true;
         l.qat_move(&req(x, "command")?, by(x)?).map_err(e)?;
     }
+    // The toolbar is read from a file before it is written to one, so both in one call copy
+    // the imported toolbar. Paths stay inside the automation roots ([`crate::io`]).
+    if let Some(x) = v.get("qatImport") {
+        asked = true;
+        let path = x.as_str().ok_or_else(|| e("`qatImport` is the path of a Quick Access Toolbar file".into()))?;
+        let bytes = crate::io::read_file_capped(path, crate::ribbon::MAX_QAT_FILE, "Quick Access Toolbar file").map_err(CmdError::Failed)?;
+        let text = String::from_utf8(bytes).map_err(|_| CmdError::Failed(format!("{path}: this is not a Quick Access Toolbar file")))?;
+        let read = l.qat_from_file(&reg, &text).map_err(|why| CmdError::Failed(format!("{path}: {why}")))?;
+        out.insert("imported".into(), json!(read.commands));
+        out.insert("skipped".into(), json!(read.skipped));
+    }
+    if let Some(x) = v.get("qatExport") {
+        asked = true;
+        let path = x.as_str().ok_or_else(|| e("`qatExport` is the path to save the Quick Access Toolbar to".into()))?;
+        crate::io::write_file(path, l.qat_file().as_bytes()).map_err(CmdError::Failed)?;
+        out.insert("exported".into(), json!(path));
+    }
     out.insert("tabs".into(), serde_json::to_value(l.tabs().as_ref()).unwrap_or(Value::Null));
     out.insert("qat".into(), json!(l.qat()));
     if !asked {

@@ -140,6 +140,10 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+    /// Read the Quick Access Toolbar from the picked file (`import`) or save it there, through
+    /// `tools.customizeRibbon` (#5890).
+    #[cfg(not(target_arch = "wasm32"))]
+    Toolbar { import: bool },
 }
 
 /// What to do once Save As has written the document.
@@ -480,6 +484,11 @@ impl WordApp {
                     self.status(msg);
                 }
                 r
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Toolbar { import } => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                crate::dialogs::dialogs_ribbon::finish_toolbar_file(self, import, &path)
             }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
