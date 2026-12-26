@@ -632,6 +632,9 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
         .build(&c.pattern)
         .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))?;
+    let locked_starts = std::cell::LazyCell::new(|| {
+        s.doc.control_ranges(story).into_iter().filter(|r| !r.control.lock.can_edit()).map(|r| r.start).collect::<std::collections::HashSet<_>>()
+    });
     let pieces = with_rep.then(|| {
         let index = |name: &str| re.group_info().to_index(regex_automata::PatternID::ZERO, name);
         find_pattern::resolve_names(find_pattern::parse_replace(&f.replace, &opts), &index)
@@ -776,6 +779,11 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 // Equal strings alone cannot tell a swap of two object markers from an identity.
                 let same_objects = in_place && rep.is_some() && objects.len() == found.matches(OBJ).count();
                 let identity = !objects.is_empty() && same_objects && rep.as_ref() == Some(&find_pattern::as_inserted(&captured(m.range())));
+                // Deletion may remove a whole read-only control. Putting it back around
+                // replacement text would edit it. Skip before counting or curling later quotes.
+                if !identity && objects.iter().any(|(_, pos)| locked_starts.contains(pos)) {
+                    continue;
+                }
                 let keep = smart && same_objects && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {

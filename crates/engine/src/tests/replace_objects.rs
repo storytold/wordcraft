@@ -103,3 +103,19 @@ fn repeated_match_keeps_ranges_only_around_the_first_equation() {
     objects.push(equation);
     assert_eq!(s.doc.body[0].as_para().unwrap().objects, objects);
 }
+
+#[test]
+fn retained_read_only_control_skips_only_its_match() {
+    use wordcraft_doc::control::{ContentControl, ControlLock};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"old old"}));
+    let control = ContentControl { lock: ControlLock::ContentLocked, ..Default::default() };
+    s.doc.insert_object(&Pos::body(0, 3), InlineObject::ControlEnd, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    let params = json!({"text":"(\u{fffc}?)old(\u{fffc}?)","with":"${1}new${2}","regex":true});
+    run(&mut s, "caret.set", json!({"pos":Pos::body(0,0)}));
+    run(&mut s, "edit.find", params.clone());
+    assert_eq!(run(&mut s, "edit.replace", params.clone())["replaced"], 0);
+    assert_eq!(run(&mut s, "edit.replaceAll", params)["replaced"], 1);
+    assert_eq!(s.doc.body[0].as_para().unwrap().text, "\u{fffc}old\u{fffc} new");
+}
