@@ -653,7 +653,8 @@ impl PreferencesModel for OptionsModel<'_> {
         let advanced = page_of("advanced", tl!("Advanced"), groups);
 
         let agents = PageSpec::custom("agents", tl!("Agents"));
-        vec![general, display, proofing, save, language, accessibility, advanced, agents]
+        let models = PageSpec::custom("models", tl!("Models"));
+        vec![general, display, proofing, save, language, accessibility, advanced, agents, models]
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -787,6 +788,9 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
+        if page == "models" {
+            return crate::models::page(self.app, ui);
+        }
         if page != "agents" {
             return false;
         }
@@ -804,6 +808,9 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn reset_page(&mut self, page: &str) {
+        if page == "models" && !crate::models::injected(self.app) {
+            self.app.ui.models = Default::default();
+        }
         for (key, value) in self.defaults(page) {
             self.set(key, value);
         }

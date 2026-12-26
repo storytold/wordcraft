@@ -3,6 +3,7 @@ use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow}; // PLAN: assumed ribbon-w8 adds the craft-menu dependency and passes the `RibbonRow`
 use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::Divider;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::MenuItem;
 
@@ -25,6 +26,38 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(crate::icons::spec("wordCount"))
                 .show(ui);
         });
+        let skills = app.ui.models.skill_list();
+        SplitButton::<u8>::command(
+            CommandRef::with_params("ui.aiCheck", json!({"pane": true})),
+            SplitMenu::Body(Box::new(move |ui, _| {
+                MenuItem::command(CommandRef::with_params("ui.aiCheck", json!({"scope": "paragraph"})))
+                    .label(tl!("Check This Paragraph").to_string())
+                    .show(ui);
+                MenuItem::command(CommandRef::with_params("ui.aiCheck", json!({"scope": "chapter"})))
+                    .label(tl!("Check This Chapter").to_string())
+                    .show(ui);
+                MenuItem::command(CommandRef::with_params("ui.aiCheck", json!({"scope": "document"})))
+                    .label(tl!("Check Whole Document").to_string())
+                    .show(ui);
+                Divider::horizontal().show(ui);
+                for skill in &skills {
+                    MenuItem::command(CommandRef::with_params("ui.checkerSkill", json!({"skill": skill.key})))
+                        .label(skill.name.clone())
+                        .radio_mark(skill.current)
+                        .show(ui);
+                }
+                Divider::horizontal().show(ui);
+                MenuItem::command(CommandRef::with_params("ui.backstage", json!({"value": true, "page": "options", "pane": "models"})))
+                    .label(tl!("Models and Skills…").to_string())
+                    .show(ui);
+            })),
+        )
+        .label(tl!("AI Grammar\nChecker").to_string())
+        .tooltip(tl!("Check a paragraph, a chapter or the document with your AI model").to_string())
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("AI Grammar Checker"))]))
+        .icon(IconId::new("checkErrors"))
+        .arrangement(Arrangement::Stacked)
+        .show(ui);
     });
     row.group(RibbonGroup::new("review.speech", tl!("Speech").to_string(), crate::icons::spec("readAloud")), |ui| {
         Button::command(CommandRef::new("review.readAloud"))

@@ -136,6 +136,9 @@ pub(crate) enum AfterPick {
     Recipients,
     /// Add every picked font file (#582, #1789).
     Font,
+    /// Add the picked file to the checker skills of File › Options › Models.
+    #[cfg(not(target_arch = "wasm32"))]
+    Skill,
     /// Import the picked Word bibliography file (`b:Sources`: Word's `Sources.xml`) into the
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
@@ -480,6 +483,11 @@ impl WordApp {
                     self.status(msg);
                 }
                 r
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Skill => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                crate::models::picked(self, path)
             }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -864,6 +872,13 @@ impl WordApp {
             Asked::Done(result) => result,
             Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
         }
+    }
+
+    /// Pick a checker skill to add in File › Options › Models.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_skill_file(&mut self) {
+        let req = PickRequest::open("skill").filter(tl!("Markdown and text files"), &["md", "txt"]);
+        let _ = self.ask_file(req, AfterPick::Skill);
     }
 
     /// Pick one or more font files to add (Add Font…).
