@@ -1899,16 +1899,33 @@ fn ordinary_formatting_with_childless_variants_leaves_no_grammar_note() {
 }
 
 #[test]
-fn chart_reference_with_an_extension_formula_is_not_missing_its_formula() {
+fn chart_reference_missing_formula_emits_required_child_without_extension_suppression() {
+    // Base behaviour (no unmeasured `c15:formulaRef` suppression): a `c:strRef` lacking `c:f`
+    // emits exactly one GRAMMAR-REQUIRED-CHILD warning both in a filtered-series extension and
+    // in a plain series reference.
     let series = |ext: &str| {
         chart_doc(&format!(
             r#"<c:barChart><c:barDir/><c:axId/><c:axId/><c:extLst><c:ext uri="{{02D57815-91ED-43cb-92C2-25804820EDAC}}" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c15:filteredBarSeries><c15:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:strRef><c:extLst><c:ext uri="{{02D57815-91ED-43cb-92C2-25804820EDAC}}">{ext}</c:ext></c:extLst></c:strRef></c:tx></c15:ser></c15:filteredBarSeries></c:ext></c:extLst></c:barChart>"#
         ))
     };
-    let filtered = validate(&series("<c15:formulaRef><c15:sqref>Sheet1!$C$1</c15:sqref></c15:formulaRef>"));
-    assert!(grammar_findings(&filtered).is_empty(), "{:?}", filtered.findings);
-    // Any other extension leaves the reference without a formula.
-    let other = validate(&series("<c15:other/>"));
-    let hits = rule_findings(&other, "GRAMMAR-REQUIRED-CHILD");
-    assert!(hits.len() == 1 && hits[0].message.contains("c:strRef") && hits[0].message.contains("c:f"), "{hits:?}");
+    for (label, doc) in [
+        ("filtered series with c15:formulaRef", series("<c15:formulaRef><c15:sqref>Sheet1!$C$1</c15:sqref></c15:formulaRef>")),
+        ("filtered series with c15:other", series("<c15:other/>")),
+        (
+            "plain series reference missing c:f",
+            chart_doc(
+                r#"<c:barChart><c:barDir/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef/></c:tx></c:ser><c:axId/><c:axId/></c:barChart>"#,
+            ),
+        ),
+    ] {
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
+        assert!(hits[0].message.contains("c:strRef") && hits[0].message.contains("c:f"), "{label}: {:?}", hits[0]);
+    }
+    let valid = validate(&chart_doc(
+        r#"<c:barChart><c:barDir/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:f>Sheet1!$B$1</c:f></c:strRef></c:tx></c:ser><c:axId/><c:axId/></c:barChart>"#,
+    ));
+    assert!(grammar_findings(&valid).is_empty(), "{:?}", valid.findings);
 }
