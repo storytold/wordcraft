@@ -3867,3 +3867,36 @@ fn coreprop_real_xml_decl_encoding_agrees_across_bom_multiplicity() {
         }
     }
 }
+
+#[test]
+fn coreprop_whitespace_only_part_matches_diagnostics_across_bom_multiplicity() {
+    for (label, ws) in [("LF", "\n"), ("CR", "\r"), ("TAB", "\t"), ("SP", " "), ("mixed CRLF+TAB+SP", "\r\n\t "), ("mixed SP+TAB+CR+LF", " \t\r\n")] {
+        let plain = coreprop_validate_raw_core(ws.as_bytes().to_vec());
+        assert_eq!(plain.verdict, Verdict::Fail, "{label} plain: {plain:?}");
+        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert!(!has(&plain, "XML-INVALID-CHAR"), "{label} plain must not emit XML-INVALID-CHAR: {plain:?}");
+        let malformed = assert_finding(&plain, "XML-MALFORMED", Some("docProps/core.xml"));
+        assert!(malformed.message.contains("has no document element"), "{label} plain: {}", malformed.message);
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(ws, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                let tag = format!("whitespace-only {label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+
+        // Three BOMs still agree across all three encodings (text before the document element, no XML-INVALID-CHAR).
+        let bom3 = coreprop_encode_variants(ws, 3);
+        let first = coreprop_validate_raw_core(bom3[0].1.clone());
+        assert!(!has(&first, "XML-INVALID-CHAR"), "{label} bom=3: {first:?}");
+        assert_finding(&first, "XML-MALFORMED", Some("docProps/core.xml"));
+        for (enc, bytes) in bom3.into_iter().skip(1) {
+            let rep = coreprop_validate_raw_core(bytes);
+            let tag = format!("whitespace-only {label} ({enc}, bom=3)");
+            assert_reports_grade_identically(&tag, &rep, &first);
+            assert_eq!(rep.checks_run, first.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+}

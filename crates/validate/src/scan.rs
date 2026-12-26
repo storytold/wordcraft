@@ -1014,17 +1014,22 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
 }
 
 /// Detect BOM-less UTF-16BE or UTF-16LE when the byte stream begins with zero or more XML 1.0
-/// whitespace code units (` `, `\t`, `\r`, `\n`) followed by `<`.
+/// whitespace code units (` `, `\t`, `\r`, `\n`) followed by `<`, or consists solely of one or
+/// more complete XML 1.0 whitespace code units.
 fn bomless_utf16_encoding(bytes: &[u8]) -> Option<WireEncoding> {
     let is_xml_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
-    let (units, _) = bytes.as_chunks::<2>();
+    let (units, remainder) = bytes.as_chunks::<2>();
     match bytes {
-        [0x00, _, ..] => {
-            units.iter().find(|&&[hi, lo]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [0x00, b'<']).then_some(WireEncoding::Utf16Be)
-        }
-        [_, 0x00, ..] => {
-            units.iter().find(|&&[lo, hi]| !(hi == 0x00 && is_xml_ws(lo))).is_some_and(|&unit| unit == [b'<', 0x00]).then_some(WireEncoding::Utf16Le)
-        }
+        [0x00, _, ..] => match units.iter().find(|&&[hi, lo]| !(hi == 0x00 && is_xml_ws(lo))) {
+            Some(&[0x00, b'<']) => Some(WireEncoding::Utf16Be),
+            None if remainder.is_empty() => Some(WireEncoding::Utf16Be),
+            _ => None,
+        },
+        [_, 0x00, ..] => match units.iter().find(|&&[lo, hi]| !(hi == 0x00 && is_xml_ws(lo))) {
+            Some(&[b'<', 0x00]) => Some(WireEncoding::Utf16Le),
+            None if remainder.is_empty() => Some(WireEncoding::Utf16Le),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -7722,12 +7727,21 @@ mod tests {
                 assert_eq!(decoded_prefix(&surrogate).as_deref(), Some(xml.as_str()), "surrogate prefix={prefix:?}, le={le}");
             }
         }
-        // Stray NUL in UTF-8, NUL-prefixed bytes, and whitespace-only pairs without `<` stay UTF-8.
+        // Whitespace-only UTF-16LE/BE streams (even length, no `<` following) also decode as
+        // UTF-16 so malformed-part diagnostics agree across 0/1/2 BOMs.
+        for ws in [" ", "\t", "\r", "\n", "\r\n\t "] {
+            for le in [true, false] {
+                let raw = to_utf16(ws, le);
+                assert_eq!(decode_strict(&raw), Ok(ws.to_string()), "ws={ws:?}, le={le}");
+                assert_eq!(decoded_prefix(&raw).as_deref(), Some(ws), "ws={ws:?}, le={le}");
+            }
+        }
+        // Stray NUL in UTF-8, NUL-prefixed bytes, odd-length whitespace pairs without `<`, and empty stay UTF-8.
         assert_eq!(decode_strict(b" \0<r/>"), Ok(" \0<r/>".to_string()));
         assert_eq!(decode_strict(b"\0 <r/>"), Ok("\0 <r/>".to_string()));
         assert_eq!(decode_strict(&[0x00, 0x00, 0x00, b'<']), Ok("\0\0\0<".to_string()));
-        assert_eq!(decode_strict(&[0x00, b'\n']), Ok("\0\n".to_string()));
-        assert_eq!(decode_strict(&[b'\n', 0x00]), Ok("\n\0".to_string()));
+        assert_eq!(decode_strict(&[0x00, 0x00]), Ok("\0\0".to_string()));
+        assert_eq!(decode_strict(&[b'\n', 0x00, b'a']), Ok("\n\0a".to_string()));
         assert_eq!(decode_strict(b""), Ok(String::new()));
     }
 
