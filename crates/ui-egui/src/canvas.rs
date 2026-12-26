@@ -310,6 +310,22 @@ pub struct CanvasState {
     pub(crate) paste_event_consumed_same_frame: bool,
     /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
     pub(crate) mod_shift_v_pressed: bool,
+    /// A Keep Text Only / Merge Formatting command waiting for its paste event (#10255).
+    pub(crate) paste_request: Option<PasteRequest>,
+}
+
+/// A paste asked of the platform with `ViewportCommand::RequestPaste` because the system clipboard
+/// cannot be opened (#10255). It lives only as long as the platform can still answer it: see
+/// `keys::tick_paste_request` and `keys::take_paste_variant`.
+pub(crate) struct PasteRequest {
+    /// The command the next paste event completes instead of ordinary Paste.
+    pub(crate) variant: &'static str,
+    /// Input time (seconds) when the paste was asked for.
+    pub(crate) since: f64,
+    /// Asked for since the last tick: that frame's input came before the request went out.
+    pub(crate) fresh: bool,
+    /// The page has been the paste target since the request.
+    pub(crate) page_seen: bool,
 }
 
 type PreviewPage = (wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>);
@@ -562,6 +578,7 @@ impl Default for CanvasState {
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
             mod_shift_v_pressed: false,
+            paste_request: None,
         }
     }
 }

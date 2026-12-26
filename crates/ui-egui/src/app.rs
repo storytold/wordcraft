@@ -494,6 +494,7 @@ impl WordApp {
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
         self.canvas.take_focus_after_pass(&ctx);
+        crate::keys::tick_paste_request(self, &ctx);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active

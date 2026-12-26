@@ -11,6 +11,12 @@ fn paste_target(canvas_focused: bool, backstage: bool, dialog: bool) -> bool {
 }
 
 impl WordApp {
+    /// Whether a paste belongs in the document now ([`paste_target`]).
+    pub(crate) fn page_is_paste_target(&mut self, ctx: &egui::Context) -> bool {
+        // PLAN(canvas-w9): cv.A10 `CanvasState::focused(&self, &egui::Context) -> bool`
+        paste_target(self.canvas.focused(ctx), self.ui.backstage, self.modal_open())
+    }
+
     /// Select the picture or icon the person just inserted or pasted, so it shows its handles.
     /// `insert.picture` leaves the caret after it, which scripts and agents keep so their next
     /// typing doesn't replace it (#965).
@@ -81,10 +87,15 @@ impl WordApp {
             self.canvas.paste_wait_since = None;
             return;
         }
-        // PLAN(canvas-w9): cv.A10 `CanvasState::focused(&self, &egui::Context) -> bool`
-        if paste_target(self.canvas.focused(ctx), self.ui.backstage, self.modal_open()) {
-            let _ = self.run("edit.paste", json!({}));
+        if self.page_is_paste_target(ctx) {
+            if let Some(variant) = crate::keys::take_paste_variant(self, ctx) {
+                let text = ClipboardHandle::of(ctx).read_text().ok().flatten().unwrap_or_default();
+                let _ = self.run(variant, json!({"text": text}));
+            } else {
+                let _ = self.run("edit.paste", json!({}));
+            }
         } else {
+            self.canvas.paste_request = None;
             log::debug!("pasted content ignored: the document is not the edit target");
         }
     }
