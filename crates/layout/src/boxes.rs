@@ -5,7 +5,7 @@ use super::floats::{
 };
 use super::flow::again;
 use super::page::{PageFrame, margin_y};
-use super::placed::Placed;
+use super::placed::{Placed, unturn_point};
 use super::table_flow::below;
 use super::{
     Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
@@ -61,6 +61,30 @@ struct ParagraphSpacing<'a> {
     sum_paragraph_spacing: bool,
 }
 
+/// The [`table::ParaSpacing`] of a cell's paragraphs as they are laid out.
+#[derive(Default)]
+struct SpacingLog {
+    rooms: table::ParaSpacing,
+    /// The last paragraph's entry.
+    last: Option<(StoryRef, Path)>,
+}
+
+impl SpacingLog {
+    /// The next paragraph took back `by` of the space after the last one (contextual spacing).
+    fn take_back(&mut self, by: f32) {
+        if let Some([_, below]) = self.last.as_ref().and_then(|last| self.rooms.rooms.get_mut(last)) {
+            *below -= by;
+        }
+    }
+
+    fn add(&mut self, para: (StoryRef, Path), room: [f32; 2]) {
+        self.last = (room != [0.0; 2]).then(|| para.clone());
+        if self.last.is_some() {
+            self.rooms.insert(para, room);
+        }
+    }
+}
+
 struct TableBlockContext<'ctx, 'state, 'doc> {
     ctx: &'ctx mut Ctx<'doc>,
     story: StoryRef,
@@ -76,6 +100,7 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     float_tables: &'state mut Vec<Rect>,
     table_areas: &'state mut Vec<Rect>,
     page_table_wraps: &'state mut Vec<WrapArea>,
+    spacing: &'state mut table::ParaSpacing,
     previous_after: &'state mut f32,
     previous_style: &'state mut Option<(String, bool)>,
 }
@@ -144,6 +169,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         float_tables,
         table_areas,
         page_table_wraps,
+        spacing,
         previous_after,
         previous_style,
     } = input;
@@ -174,12 +200,13 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         None => (layout.x, below(exclusions, *y, layout.x, layout.x + layout.width)),
     };
     let mut row_y = ty;
-    for row in &layout.rows {
+    for (ri, row) in layout.rows.iter().enumerate() {
         for item in &row.items {
             let mut item = item.clone();
             item.translate(tx, row_y);
             items.push(item);
         }
+        spacing.nest(row, (story, path, ri), t.rows.get(ri).is_some_and(crate::table_flow::is_exact_height));
         row_y += row.height;
     }
     if t.props.float.is_none() {
@@ -296,6 +323,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let mut reach_above = 0.0f32;
     let mut table_areas = Vec::new();
     let mut page_table_wraps = Vec::new();
+    let mut spacing = SpacingLog::default();
     let mut y = 0.0f32;
     let mut prev_after = 0.0f32;
     let mut prev_after_auto = false;
@@ -345,6 +373,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     float_tables.push(r);
                     continue;
                 }
+                let own_after = prev_after;
                 let (ctxl, before) = paragraph_spacing(ParagraphSpacing {
                     index: i,
                     listed,
@@ -360,6 +389,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     y: &mut y,
                     sum_paragraph_spacing: ctx.doc.settings.sum_paragraph_spacing,
                 });
+                spacing.take_back(own_after - prev_after);
                 // Paragraph-relative floats start above the effective space before, as in the
                 // body path. Keep text and wrap exclusions relative to the text's actual top.
                 // A paragraph going on from a shared line has its origin at that line's top.
@@ -485,6 +515,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
                 y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
+                // What a row split at a page's end needs to know of a cell's paragraph.
+                let above = if taken.is_some() { 0.0 } else { applied.max(0.0) + edges.top };
+                spacing.add((story, Path(path)), [above, edges.bottom + after]);
                 prev_after = after;
                 prev_after_auto = pl.rp.after_auto;
                 prev_listed = listed;
@@ -506,6 +539,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     float_tables: &mut float_tables,
                     table_areas: &mut table_areas,
                     page_table_wraps: &mut page_table_wraps,
+                    spacing: &mut spacing.rooms,
                     previous_after: &mut prev_after,
                     previous_style: &mut prev_style,
                 }) {
@@ -518,7 +552,17 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    BoxLayout {
+        items,
+        height: y.max(0.0),
+        reach_above,
+        floats_bottom,
+        last_top: last_top.max(0.0),
+        mark_top,
+        table_areas,
+        page_table_wraps,
+        spacing: spacing.rooms,
+    }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -628,6 +672,8 @@ pub(crate) struct BoxLayout {
     /// Where the last paragraph's last line starts when that line holds only the paragraph mark,
     /// after a closing line break (`text<w:br/>¶`).
     pub(crate) mark_top: Option<f32>,
+    /// The spacing of a cell's paragraphs, those of its nested tables included.
+    pub(crate) spacing: table::ParaSpacing,
 }
 
 /// How a floating table placed by an offset stands from it.
@@ -1077,6 +1123,54 @@ pub(crate) fn push_para(
         box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
     }
     y + h
+}
+
+/// What [`push_para`] draws around a paragraph's lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParaEdge {
+    Shade,
+    Top,
+    Bottom,
+    Side,
+}
+
+/// The shading and borders [`push_para`] placed around the lines at `items[k]`, each given to
+/// `found` with its index: the shading right before the lines, the borders right after them. Those
+/// of a nested table's cell can follow, so a top or bottom border is known by its place.
+pub(crate) fn para_edges(items: &[Placed], k: usize, mut found: impl FnMut(usize, ParaEdge)) {
+    let Some(Placed::Lines { para: pl, l0, l1, x, y, turn, .. }) = items.get(k) else { return };
+    if pl.rp.shading.is_none() && pl.rp.borders.is_none() {
+        return;
+    }
+    let shared = *l0 == 0 && pl.shares_line();
+    let (Some(first), Some(last)) = (pl.lines.get(*l0), l1.checked_sub(1).and_then(|k| pl.lines.get(k))) else { return };
+    let Some(own) = pl.lines.get(if shared { 1 } else { *l0 }).filter(|_| !shared || *l1 > 1) else { return };
+    if let Some(shade) = pl.rp.shading
+        && let Some(i) = k.checked_sub(1)
+        && matches!(items.get(i), Some(Placed::Fill { color, .. }) if *color == shade)
+    {
+        found(i, ParaEdge::Shade);
+    }
+    let Some(b) = pl.rp.borders else { return };
+    let out = |b: Border| b.space + b.width / 2.0;
+    let sides = [
+        (b.top, ParaEdge::Top, b.top.map(|b| own.top - first.top - out(b))),
+        (b.bottom, ParaEdge::Bottom, b.bottom.map(|b| last.top + last.height - first.top + out(b))),
+        (b.left, ParaEdge::Side, None),
+        (b.right, ParaEdge::Side, None),
+    ];
+    let mut i = k + 1;
+    for (side, edge, at) in sides {
+        let Some(side) = side.filter(Border::is_visible) else { continue };
+        let Some(Placed::Rule { x0, y0, x1, y1, border }) = items.get(i) else { return };
+        // Along the lines and down from the first of them, turned text's too.
+        let ((u0, v0), (u1, v1)) = (unturn_point(*turn, *x, *y, *x0, *y0), unturn_point(*turn, *x, *y, *x1, *y1));
+        let here = at.map_or((u0 - u1).abs() < 0.01, |at| (v0 - at).abs() < 0.05 && (v1 - at).abs() < 0.05);
+        if here && *border == side {
+            found(i, edge);
+            i += 1;
+        }
+    }
 }
 
 /// Neighbouring paragraphs with the same shading are one band, as Word draws them (#10496): a

@@ -190,9 +190,12 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
             shift.get_mut(cell.content.clone()).into_iter().flatten().for_each(|d| *d = al.dy);
         }
     }
+    let below = row.bottom.clamp(0.0, room.max(0.0));
+    let clips = table::ClippedCells::of(row, row.items.iter().zip(shift.iter().copied()), own.unwrap_or(usize::MAX));
     for (it, &dy) in row.items.iter().zip(&shift) {
         let Placed::Cell { rect, table, row: r, story, .. } = it else { continue };
-        if Some(table.0.len()) <= own {
+        // One in a nested cell that cuts it off above the cut stays with that cell.
+        if Some(table.0.len()) <= own || clips.around(*story, &table.0).is_some_and(|bottom| bottom <= room - below + 0.01) {
             continue;
         }
         let rect = Rect { y: rect.y - dy, ..*rect };
@@ -204,7 +207,6 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
             *bottom = bottom.min(rect.bottom());
         }
     }
-    let below = row.bottom.clamp(0.0, room.max(0.0));
     let mut bands: Vec<(f32, f32)> = bands.into_values().flatten().collect();
     // From the lowest top up: once the cut moves up to a row, the rows starting below it are
     // wholly under it, and a row the old cut ran through still runs through the new one.
@@ -265,7 +267,7 @@ fn painted_content_span(item: &Placed) -> Option<(f32, f32)> {
     }
 }
 
-fn is_exact_height(row: &wordcraft_doc::Row) -> bool {
+pub(crate) fn is_exact_height(row: &wordcraft_doc::Row) -> bool {
     row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|height| height > 0.0)
 }
 
@@ -412,6 +414,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
             // At an unobstructed region's top, retain the ordinary oversized-row fallback.
+            // On purpose not as Word for a row that its paragraph spacing makes taller than a
+            // column: Word passes over the page's other columns and starts it on the next page.
+            // Here it starts in the next column, as any other row does.
             // If a drawing shortened or moved the band, check the content and repeated headers.
             let unobstructed_top = bottom >= pb.bottom && pb.y <= top;
             let fits_band = || {
@@ -514,7 +519,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // Like Word, repeated header rows don't stay alone at the bottom of a page: when the first row
     // after them can't start under them there, or starts there but moves on with the rows it is
     // kept with (#6870), the table starts on the next page. Before Word 2013 layout
-    // (compatibility mode 15) they do (measured in modes 12 and 14).
+    // (compatibility mode 15) they do (measured in modes 12 and 14). On purpose not as Word: above
+    // a row that its paragraph spacing makes taller than a page, Word leaves the header alone on
+    // a page in every mode, and mode 15 leaves it out on the next. Here the row starts under it.
     let first = header_rows.len();
     if !header_rows.is_empty()
         && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT
@@ -624,11 +631,15 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
+            // Its first lines can't move on from here to get more room. Raised for the room on this
+            // page only: a row that moves on after all starts the next one as it was.
+            let raised = if !first_part && !obstructed && (splittable || too_tall_to_keep) { table::raise_first_lines(cur, room) } else { None };
+            let cur = raised.as_ref().unwrap_or(cur);
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
-                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)),
+                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_empty_row(cur, room)),
             };
             match split {
                 Some((a, b)) => {
@@ -638,8 +649,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 }
                 // Like Word, a row that does not fit on an empty page, or under the header rows
                 // repeated there, can run into the bottom margin. A drawing boundary requires
-                // another fragment before the rest of the row can be placed.
-                None if !obstructed && (pb.at_top() || fresh) => break,
+                // another fragment before the rest of the row can be placed. One that is never
+                // split, of an exact height or a header, keeps its height: a header is as tall
+                // where it is repeated.
+                None if !obstructed && (pb.at_top() || fresh) => {
+                    let ended = if splittable || too_tall_to_keep { table::end_with_page(cur, room) } else { None };
+                    rest = ended.or(raised).or(rest);
+                    break;
+                }
                 None => {}
             }
             let next = rest.as_ref().unwrap_or(row);
