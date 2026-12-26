@@ -8,6 +8,7 @@ pub mod citations;
 pub mod column;
 pub mod connectors;
 pub mod controls;
+pub(crate) mod copy_picture;
 pub mod defaults;
 pub mod design;
 pub mod draw;

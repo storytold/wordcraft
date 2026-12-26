@@ -8372,6 +8372,363 @@ fn copy_and_paste_selected_custom_text_box_duplicates_dimensions_styling_and_tex
     assert!(fill.is_some());
 }
 
+/// The PNG inside a copy's HTML `<img src="data:image/png;base64,...">`, decoded.
+fn first_png_of_html(html: &str) -> image::RgbaImage {
+    let at = html.find("data:image/png;base64,").expect("a PNG data URL in the HTML") + "data:image/png;base64,".len();
+    let b64: String = html[at..].chars().take_while(|c| *c != '"').collect();
+    let bytes = crate::cmd::insert::base64_decode(&b64).expect("base64");
+    image::load_from_memory(&bytes).expect("a PNG").to_rgba8()
+}
+
+/// A copied shape reaches the HTML and RTF as a picture of it, its own size, while the session's
+/// copy keeps the editable shape (#3146).
+#[test]
+fn copied_shape_is_a_picture_in_html_and_rtf_and_a_shape_when_pasted_back() {
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 40.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    assert!(crate::cmd::objects::object_selection(&s).is_some());
+    let r = run(&mut s, "edit.copy", json!({}));
+
+    let html = r["html"].as_str().unwrap();
+    assert!(html.contains("<img"), "{html}");
+    let img = first_png_of_html(html);
+    assert!(img.width() > 0 && img.height() > 0);
+    // Default 1.0 pt outline adds 0.5 pt overhang on each side (101 x 41 at 2x = 202 x 82).
+    assert_eq!((img.width(), img.height()), (202, 82));
+    assert!(img.pixels().any(|p| p.0[..3] == [0xFF, 0, 0]));
+    let attr = |name: &str| -> f32 {
+        let at = html.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
+        html[at..].split('"').next().unwrap().parse().unwrap()
+    };
+    assert!((attr("width") * 41.0 - attr("height") * 101.0).abs() < 100.0, "{html}");
+    let rtf = r["rtf"].as_str().unwrap();
+    assert!(rtf.contains("\\pict") && rtf.contains("\\pngblip"), "{rtf}");
+
+    // The session's own copy is still the shape, not the picture.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "edit.paste", json!({}));
+    let para = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(para.objects.len(), 2);
+    assert!(para.objects.iter().all(|o| matches!(o, wordcraft_doc::InlineObject::Shape { .. })));
+}
+
+/// A shape beside text in a copied paragraph: the text stays in the HTML and the shape is a picture.
+#[test]
+fn copied_paragraph_with_a_shape_keeps_its_text_in_html() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Before after"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 7)}));
+    run(&mut s, "insert.shape", json!({"kind": "ellipse", "width": 30.0, "height": 30.0, "fill": "0000FF"}));
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+    let html = r["html"].as_str().unwrap();
+    assert!(html.contains("Before") && html.contains("after"), "{html}");
+    assert!(html.contains("<img"), "{html}");
+    assert!(first_png_of_html(html).pixels().any(|p| p.0[..3] == [0, 0, 0xFF]));
+}
+
+/// A text box and a shape in a table cell are pictures in the copy's HTML too (#3146).
+#[test]
+fn copied_text_box_and_shape_in_a_table_cell_are_pictures_in_html() {
+    let mut s = s();
+    run(&mut s, "insert.textBox", json!({"text": "Boxed", "width": 120.0, "height": 60.0}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    assert!(first_png_of_html(&html).pixels().any(|p| p.0[..3] != [0xFF, 0xFF, 0xFF]), "the text box is drawn");
+
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut s, "caret.set", json!({"pos": Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 1, 0]), off: 0 }}));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 20.0, "height": 20.0, "fill": "00FF00"}));
+    run(&mut s, "select.all", json!({}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    assert!(first_png_of_html(&html).pixels().any(|p| p.0[..3] == [0, 0xFF, 0]), "{html}");
+}
+
+/// A rotated shape and a zero-height connector line render into the copy's HTML (#3146).
+#[test]
+fn copied_rotated_shape_and_zero_height_connector_render_into_html() {
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 40.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.rotation", json!({"degrees": 90.0}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    assert!(img.height() > img.width(), "90-degree rotated 100x40 becomes 40x100: {}x{}", img.width(), img.height());
+    assert!(((img.width() as f32 / img.height() as f32) - 0.4).abs() < 0.02, "{}x{}", img.width(), img.height());
+    assert!(img.pixels().any(|p| p.0[..3] == [0xFF, 0, 0]));
+
+    let mut s = self::s();
+    run(&mut s, "insert.shape", json!({"kind": "straightConnector", "width": 100.0, "height": 0.0, "stroke": "0000FF"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    assert!(img.width() > img.height() && img.pixels().any(|p| p.0[..3] == [0, 0, 0xFF]));
+}
+
+/// Copying a shape ignores the document's watermark, page colour, and page picture (#3146).
+#[test]
+fn copied_shape_ignores_watermark_and_page_picture() {
+    let mut s = s();
+    let mut green_png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255])))
+        .write_to(&mut std::io::Cursor::new(&mut green_png), image::ImageFormat::Png)
+        .unwrap();
+    s.doc.media.insert("bg.png".into(), std::sync::Arc::new(green_png));
+    s.doc.settings.page_color = Some(wordcraft_doc::Rgb(0, 0, 255));
+    s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "tile".into(), title: String::new() });
+    s.doc.settings.watermark =
+        Some(wordcraft_doc::Watermark { text: "CONFIDENTIAL".into(), color: wordcraft_doc::Rgb(255, 0, 0), ..Default::default() });
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 80.0, "height": 40.0, "fill": "FFFFFF", "stroke": "000000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    // Inside the white interior (away from the black border), pixels stay pure white.
+    assert_eq!(img.get_pixel(img.width() / 2, img.height() / 2).0[..3], [255, 255, 255]);
+}
+
+/// A thin line with a large centered arrowhead keeps enough vertical room for the whole head (#3146).
+#[test]
+fn copied_thin_line_with_large_arrowhead_keeps_full_arrowhead_bounds() {
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "straightConnector", "width": 100.0, "height": 0.0, "stroke": "000000", "arrow": "end"}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(wordcraft_doc::InlineObject::Shape { stroke_width, extra, .. }) = p.objects.first_mut()
+    {
+        *stroke_width = 0.75;
+        extra.end_style.width = wordcraft_doc::connector::ArrowSize::Large;
+        extra.end_style.length = wordcraft_doc::connector::ArrowSize::Large;
+        p.touch();
+    }
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    // Large arrowhead width = 5 * arrow_unit(0.75) = 10 pt => 20 px at 2x scale.
+    assert!(img.height() >= 20, "expected >= 20 px height for 10pt arrowhead, got {}x{}", img.width(), img.height());
+}
+
+/// Shadows, glows, and outlines expand the PNG bounds and shift the replacement image's origin (#3146).
+#[test]
+fn copied_shape_with_shadow_and_outline_expands_bounds_and_adjusts_placement() {
+    use wordcraft_doc::para::{Anchor, Wrap};
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 60.0, "height": 30.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.wrap", json!({"wrap": "inFrontOfText"}));
+    run(&mut s, "shape.outline", json!({"color": "000000", "width": 8.0}));
+    run(&mut s, "shape.effects", json!({"shadow": "offsetBottomRight"}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(f) = p.objects[0].float_mut()
+    {
+        f.h_rel = Anchor::Page;
+        f.v_rel = Anchor::Page;
+        f.h_align = None;
+        f.v_align = None;
+        f.x = 100.0;
+        f.y = 120.0;
+    }
+
+    let (a, b) = s.sel.ordered();
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    let count = crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d);
+    assert_eq!(count, 1);
+
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { w, h, float, .. } = &p.objects[0] else { panic!("expected image") };
+    // 8 pt stroke adds 4 pt left/top; offsetBottomRight shadow adds extra right/bottom overhang.
+    assert!(*w > 68.0 && *h > 38.0, "expanded size {w}x{h}");
+    assert_eq!(float.wrap, Wrap::InFrontOfText);
+    assert!((float.x - 96.0).abs() < 0.01, "x shifted left by 4pt stroke half-width: {}", float.x);
+    assert!((float.y - 116.0).abs() < 0.01, "y shifted up by 4pt stroke half-width: {}", float.y);
+    assert_eq!(float.effect, [0.0; 4]);
+}
+
+/// A drawing sized by `rel_w`/`rel_h` renders at its resolved layout size and clears relative flags (#3146).
+#[test]
+fn copied_relative_sized_shape_uses_resolved_layout_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 40.0, "height": 20.0, "fill": "00AA00"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.wrap", json!({"wrap": "inFrontOfText"}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(f) = p.objects[0].float_mut()
+    {
+        f.rel_w = Some(RelSize { from: SizeFrom::Margin, pct: 50_000 });
+    }
+    s.touch();
+    let _ = s.layout();
+
+    let (a, b) = s.sel.ordered();
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    assert_eq!(crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d), 1);
+
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { w, float, .. } = &p.objects[0] else { panic!("expected image") };
+    assert!(*w > 200.0, "expected ~234pt resolved margin share instead of stored 40pt, got {w}");
+    assert!(float.rel_w.is_none() && float.rel_h.is_none());
+}
+
+/// Copying a linked text-box follower alone still renders its overflow text from predecessors (#3146).
+#[test]
+fn copied_linked_text_box_follower_renders_overflow_text() {
+    let mut s = s();
+    let long = (0..12).map(|i| format!("Line{i}OverflowToken")).collect::<Vec<_>>().join(" ");
+    run(&mut s, "insert.textBox", json!({"text": long, "width": 90.0, "height": 40.0}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "insert.textBox", json!({"text": "", "width": 120.0, "height": 60.0}));
+    run(&mut s, "select.objects", json!({"index": 0}));
+    run(&mut s, "shape.link", json!({"target": 1}));
+
+    // Copy ONLY the follower text box.
+    run(&mut s, "select.objects", json!({"index": 1}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    let mut dark_interior = false;
+    for y in 6..img.height().saturating_sub(6) {
+        for x in 6..img.width().saturating_sub(6) {
+            let px = img.get_pixel(x, y).0;
+            if px[0] < 128 && px[1] < 128 && px[2] < 128 {
+                dark_interior = true;
+                break;
+            }
+        }
+        if dark_interior {
+            break;
+        }
+    }
+    assert!(dark_interior, "follower box PNG should contain overflow text from predecessor");
+}
+
+/// Many drawings in one copy stay within the operation raster and 16 MiB transfer budgets (#3146).
+#[test]
+fn copied_many_drawings_respect_operation_and_transfer_budgets() {
+    let mut s = s();
+    for _ in 0..70 {
+        run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 40.0, "height": 20.0, "fill": "336699"}));
+    }
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+    let html = r["html"].as_str().unwrap();
+    let rtf = r["rtf"].as_str().unwrap();
+    assert!(html.len() <= crate::cmd::paste::MAX_PASTE_BYTES);
+    assert!(rtf.len() <= crate::cmd::paste::MAX_PASTE_BYTES);
+    assert!(html.matches("data:image/png;base64,").count() <= 64);
+}
+
+/// An unrelated oversized image in the source document does not exhaust the drawing copy budget (#3146).
+#[test]
+fn copied_shape_ignores_unrelated_source_media_for_transfer_budget() {
+    let mut s = s();
+    s.doc.media.insert("unrelated.png".into(), Arc::new(vec![0u8; 9 << 20]));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 60.0, "height": 30.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+
+    let r = run(&mut s, "edit.copy", json!({}));
+    let html = r["html"].as_str().unwrap();
+    assert!(html.contains("<img"), "shape should still render despite unrelated 9 MiB source media: {html}");
+}
+
+/// A rotated floating drawing shifts its replacement image offset by `spin_pad` plus `pad` when unaligned (#3146).
+#[test]
+fn copied_rotated_floating_shape_adjusts_placement_for_rotated_bounds() {
+    use wordcraft_doc::para::{Anchor, FloatAlign};
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 40.0, "fill": "FF0000", "stroke": "none"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.wrap", json!({"wrap": "inFrontOfText"}));
+    run(&mut s, "arrange.rotation", json!({"degrees": 90.0}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0]) {
+        if let Some(wordcraft_doc::InlineObject::Shape { stroke, .. }) = p.objects.first_mut() {
+            *stroke = None;
+        }
+        if let Some(f) = p.objects[0].float_mut() {
+            f.h_rel = Anchor::Page;
+            f.v_rel = Anchor::Page;
+            f.h_align = None;
+            f.v_align = None;
+            f.x = 50.0;
+            f.y = 80.0;
+        }
+    }
+
+    let (a, b) = s.sel.ordered();
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    assert_eq!(crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d), 1);
+
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { w, h, float, .. } = &p.objects[0] else { panic!("expected image") };
+    // 100x40 rotated 90 deg has spin_pad (-30, +30), preserving center at (100, 100) for the 40x100 PNG.
+    assert!((*w - 40.0).abs() < 0.01 && (*h - 100.0).abs() < 0.01, "got {w}x{h}");
+    assert!((float.x - 80.0).abs() < 0.01 && (float.y - 50.0).abs() < 0.01, "got ({}, {})", float.x, float.y);
+    assert_eq!(float.rot, 0.0);
+
+    // Aligned axes keep their original x/y offset untouched.
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(f) = p.objects[0].float_mut()
+    {
+        f.h_align = Some(FloatAlign::Center);
+        f.v_align = Some(FloatAlign::Start);
+        f.x = 50.0;
+        f.y = 80.0;
+    }
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    assert_eq!(crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d), 1);
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { float, .. } = &p.objects[0] else { panic!("expected image") };
+    assert_eq!((float.x, float.y), (50.0, 80.0));
+}
+
+/// Copying a drawing alongside media whose RTF exceeds 16 MiB while HTML fits still succeeds and updates the clipboard (#3146).
+#[test]
+fn copied_drawing_with_oversized_rtf_and_usable_html_succeeds() {
+    let mut s = s();
+    // 9 MiB image fits in HTML (~12 MiB base64 <= 16 MiB) while its RTF (~18 MiB hex) exceeds MAX_PASTE_BYTES.
+    let key = s.doc.add_media(vec![0x89, b'P', b'N', b'G'], "png");
+    *s.doc.media.get_mut(&key).unwrap() = Arc::new(vec![b'A'; 9 << 20]);
+    let pic = wordcraft_doc::InlineObject::Image {
+        media: key,
+        w: 20.0,
+        h: 20.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0]) {
+        p.insert_object(0, pic, &wordcraft_doc::CharProps::default()).unwrap();
+    }
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 40.0, "height": 20.0, "fill": "00AA00"}));
+    run(&mut s, "select.all", json!({}));
+
+    let r = run(&mut s, "edit.cut", json!({}));
+    assert!(s.clipboard.is_some(), "session clipboard should be updated");
+    let html = r["html"].as_str().unwrap().to_string();
+    assert!(html.len() <= crate::cmd::paste::MAX_PASTE_BYTES, "HTML fits: {}", html.len());
+    assert!(r.get("rtf").is_none(), "RTF over the cap is left out of the result");
+    assert_eq!(html.matches("data:image/png;base64,").count(), 2, "both image and rendered drawing appear in HTML");
+    // The returned bundle goes straight into an explicit Paste Special as HTML.
+    let mut other = Session::new(wordcraft_doc::Document::new());
+    let pasted = other.run("edit.pasteSpecial", &json!({"text": r["text"], "html": html, "as": "html"}));
+    assert!(pasted.is_ok(), "Paste Special accepts the copy's own bundle: {pasted:?}");
+}
+
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).
 #[test]
 fn cut_and_copy_with_bare_caret_beside_object_change_nothing() {
