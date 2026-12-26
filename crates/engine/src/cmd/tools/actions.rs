@@ -172,6 +172,12 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
             if id == "tools.macros" {
                 continue;
             }
+            // Raw Action Pen strokes are not replayed from a macro: their page points resolve
+            // against the layout, so a reflow could turn a stored stroke into a different edit.
+            // Refuse the playback visibly instead of silently omitting a requested step.
+            if id == "draw.actionPenStroke" {
+                return Err(CmdError::Failed("a macro cannot replay a raw Action Pen stroke".into()));
+            }
             s.run(id, params).map_err(|error| {
                 // A failed step has already dropped its own queue: what is left is the earlier
                 // steps' Normal template changes, which a failed macro never writes.

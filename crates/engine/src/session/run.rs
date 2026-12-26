@@ -23,6 +23,11 @@ struct SuccessContext<'a> {
     sel_before: &'a Selection,
     edit_after_before: Option<Selection>,
     results_selection_before: Option<(Pos, Pos)>,
+    /// Whether the connector reroute (run before the protected-region check) moved a connector.
+    rerouted: bool,
+    /// Whether that reroute's layout refresh already touched the document (so `finish_success`
+    /// does not touch it a second time for the same change).
+    reroute_touched: bool,
 }
 
 struct ElsewhereContext {
@@ -38,18 +43,27 @@ struct ElsewhereContext {
 }
 
 impl Session {
-    fn leave_math_for_command(&mut self, id: &str) {
+    /// Leave an active equation editing session, putting the selection after the equation.
+    /// Shared by the command that moves out of an equation and gesture commands that write a
+    /// selection of their own.
+    pub(crate) fn leave_math(&mut self) {
         self.math_left = false;
-        if self.math.is_some()
-            && (id.starts_with("text.")
-                || id.starts_with("caret.")
-                || id.starts_with("select.")
-                || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
-            && let Some(m) = self.math.take()
-        {
+        if let Some(m) = self.math.take() {
             let off = m.at.off + wordcraft_doc::para::OBJ.len_utf8();
             self.sel = Selection::caret(Pos { off, ..m.at });
             self.math_left = true;
+        }
+    }
+
+    fn leave_math_for_command(&mut self, id: &str) {
+        if id.starts_with("text.")
+            || id.starts_with("caret.")
+            || id.starts_with("select.")
+            || (id.starts_with("edit.paste") && id != "edit.pasteFormat")
+        {
+            self.leave_math();
+        } else {
+            self.math_left = false;
         }
     }
 
@@ -122,6 +136,8 @@ impl Session {
     fn run_command(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         // The document the command starts in, and the first id a document it opens can have.
         let home = self.document_id;
+        self.selection_only_edit = false;
+        self.gesture_refused = false;
         let mark = document_id_mark();
         // Every dispatch starts from an unclassified outcome. Early returns (unknown, disabled,
         // protected) leave it at the default.
@@ -236,10 +252,15 @@ impl Session {
         }
         let step_depth = self.undo_steps_so_far();
         // Only the paste right after a tracked cut makes it a move. A command that fails
-        // changed nothing, so the move it would have dropped is put back (below).
+        // changed nothing, so the move it would have dropped is put back (below). Undo and Redo
+        // are settled further down by what history restored: a step that only moved the
+        // selection keeps the cut's pending link, a step that restored content ends it.
         let move_before = self.pending_move.clone();
-        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
-        {
+        let undo_or_redo = matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo");
+        // Undo, Undo Actions and Redo are pure commands with no `before_doc` snapshot, so keep
+        // the pre-command document for the pending-cut check below.
+        let undo_baseline = self.undo_baseline(undo_or_redo);
+        if spec.mutates && !undo_or_redo && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial") {
             self.pending_move = None;
         }
         let sel_before = self.sel.clone();
@@ -273,6 +294,10 @@ impl Session {
             }
         };
         let elsewhere = self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark));
+        // Glued connectors follow the shapes they join. The reroute writes connector geometry,
+        // so it runs before the protected-region check below: a reroute that changes content
+        // outside the editable exceptions then fails the command and rolls back like any other.
+        let (rerouted, reroute_touched) = self.reroute_before_check(id, spec.mutates, result.is_ok(), elsewhere, &before_doc);
         // Restrict Editing: outside the exceptions nothing may change.
         if !elsewhere
             && result.is_ok()
@@ -318,27 +343,37 @@ impl Session {
         if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
             result = Err(e);
         }
+        let preserve_pending_move = self.selection_only_edit || self.gesture_refused;
         match &result {
-            Ok(_) => self.finish_success(SuccessContext {
-                id,
-                spec,
-                before_doc: &before_doc,
-                pending_before: &pending_before,
-                math_bold_before,
-                document_id_before,
-                replaces_document,
-                dirty_before,
-                rev_restore,
-                pushed,
-                step_depth,
-                mutates,
-                ime_caret_before,
-                rev_before,
-                sel_before: &sel_before,
-                edit_after_before,
-                results_selection_before,
-            }),
+            Ok(_) => {
+                self.finish_success(SuccessContext {
+                    id,
+                    spec,
+                    before_doc: &before_doc,
+                    pending_before: &pending_before,
+                    math_bold_before,
+                    document_id_before,
+                    replaces_document,
+                    dirty_before,
+                    rev_restore,
+                    pushed,
+                    step_depth,
+                    mutates,
+                    ime_caret_before,
+                    rev_before,
+                    sel_before: &sel_before,
+                    edit_after_before,
+                    results_selection_before,
+                    rerouted,
+                    reroute_touched,
+                });
+                if preserve_pending_move {
+                    self.pending_move = move_before;
+                }
+                self.settle_tracked_move_after_undo(undo_baseline.as_ref());
+            }
             Err(e) => {
+                self.selection_only_edit = false;
                 self.forget_note(spec.mutates, noted_before);
                 self.edit_after = edit_after_before;
                 self.ime_edit_outcome = ImeEditOutcome::default();
@@ -402,6 +437,70 @@ impl Session {
         result
     }
 
+    /// Glued connectors follow the shapes they join: reroute them before the protected-region
+    /// check, so a reroute that changes content outside the editable exceptions fails the command
+    /// and rolls back like any other protected change. Returns whether a connector moved, and
+    /// whether the layout refresh for the command's own change already touched the document.
+    fn reroute_before_check(&mut self, id: &str, mutates: bool, ok: bool, elsewhere: bool, before_doc: &Option<RunSnapshot>) -> (bool, bool) {
+        // A recognised gesture (a circle, a caret, a cross-out) moves the selection or the text; it
+        // never moves a drawing, so it takes no connector finalizer. A stale connector outside an
+        // editable exception therefore cannot refuse a legitimate text edit, and a circle never
+        // rewrites a connector's stored frame.
+        if !ok
+            || elsewhere
+            || !mutates
+            || self.gesture_refused
+            || self.selection_only_edit
+            || id == "draw.actionPenStroke"
+            || !crate::cmd::connectors::reroutes_after(id)
+        {
+            return (false, false);
+        }
+        let touched = before_doc.as_ref().is_some_and(|(before, ..)| !self.doc.same_content(before));
+        if touched {
+            // The layout the connectors are rerouted against is the new one.
+            self.touch();
+        }
+        (crate::cmd::connectors::reroute(self), touched)
+    }
+
+    /// The pre-command document a history command (Undo, Undo Actions, Redo) restores from, for
+    /// the pending-cut check; `None` when there is no pending link to keep or end.
+    /// Prune unreferenced text boxes and keep the document nonempty after a mutating command.
+    /// A selection-only gesture changed no content and takes no cleanup, so pruning an
+    /// unreferenced text box or adding the empty paragraph never writes protected content the
+    /// region check has already passed.
+    fn cleanup_document(&mut self, selection_only: bool) {
+        if !selection_only {
+            self.doc.ensure_nonempty();
+            self.doc.prune_text_boxes();
+        }
+    }
+
+    fn undo_baseline(&self, undo_or_redo: bool) -> Option<Document> {
+        if undo_or_redo && self.pending_move.is_some() { Some(self.doc.clone()) } else { None }
+    }
+
+    /// Undo/Redo that restores content ends the pending link from a tracked cut to its paste;
+    /// one that only restored the selection (an Action Pen step) leaves the link for the next paste.
+    fn settle_tracked_move_after_undo(&mut self, baseline: Option<&Document>) {
+        if let Some(before) = baseline
+            && !self.doc.same_content(before)
+        {
+            self.pending_move = None;
+        }
+    }
+
+    /// Marks a pushed selection-only step, or clears a step a joined content edit turned into
+    /// an edit. Kept out of `finish_success` so its cognitive complexity stays bounded.
+    fn note_selection_only_step(&mut self, selection_only: bool, pushed: bool, no_op: bool, mutates: bool, rerouted: bool) {
+        if selection_only && pushed && !no_op && !rerouted {
+            self.mark_selection_only_step();
+        } else if mutates && !pushed && !selection_only && !no_op {
+            self.clear_selection_only_step();
+        }
+    }
+
     /// Restore the previous Repeat target and discard macro steps for an edit that rolled back.
     /// A failed caret or selection command only needs to discard its macro step.
     fn forget_note(&mut self, mutates: bool, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
@@ -420,7 +519,10 @@ impl Session {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
-        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
+        // An Action Pen stroke's raw page points resolve against the layout it was drawn on:
+        // repeating or replaying it after a reflow could edit different text, so it is never
+        // recorded or kept as the last command.
+        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat" | "draw.actionPenStroke")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
         // A password never lands in a recorded macro or Repeat.
@@ -435,7 +537,7 @@ impl Session {
         if record && let Some((_, steps)) = self.recording.as_mut() {
             steps.push((id.to_string(), kept()));
         }
-        if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
+        if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat" | "draw.actionPenStroke") {
             self.last_command = Some((id.to_string(), kept()));
         }
         previous_steps
@@ -490,15 +592,22 @@ impl Session {
             sel_before,
             edit_after_before,
             results_selection_before,
+            rerouted,
+            reroute_touched,
         } = context;
-        let mut no_op = false;
-        if spec.mutates {
+        let mut selection_only = std::mem::take(&mut self.selection_only_edit);
+        let refused = std::mem::take(&mut self.gesture_refused);
+        let mut no_op = refused;
+        let mut content_changed = false;
+        if spec.mutates && !refused {
             // Formatting changed while tracking becomes a formatting revision.
             if let Some((before, ..)) = before_doc {
                 crate::cmd::fmt_revisions::record(self, id, before);
             }
-            self.doc.ensure_nonempty();
-            self.doc.prune_text_boxes();
+            self.cleanup_document(selection_only);
+            // Cleanup (pruning unreferenced text boxes, adding the nonempty paragraph) is a
+            // content change even when the gesture itself only moved the selection.
+            content_changed = before_doc.as_ref().is_some_and(|(doc, ..)| !self.doc.same_content(doc));
             // Whether the command left the document, the selection and the formatting
             // waiting at the caret as they were. A command that replaces the document —
             // a mail merge, a comparison — is not an edit of this one, whatever the new
@@ -515,12 +624,10 @@ impl Session {
                 _ => false,
             };
             let changed = !unchanged(self);
-            if changed {
+            if changed && (!selection_only || content_changed) && !reroute_touched {
                 // The layout the connectors are rerouted against is the new one.
                 self.touch();
             }
-            // Glued connectors follow the shapes they join.
-            let rerouted = crate::cmd::connectors::reroutes_after(id) && crate::cmd::connectors::reroute(self);
             if rerouted {
                 self.touch();
             }
@@ -553,10 +660,21 @@ impl Session {
                 }
             }
         }
+        if rerouted || content_changed {
+            // A connector reroute or content cleanup changed the document: report and record it
+            // as content, not a selection-only gesture.
+            selection_only = false;
+        }
         self.clamp_selection();
         let edit_after = self.edit_after.take().unwrap_or_else(|| self.sel.clone());
         self.edit_after = edit_after_before;
-        if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText") && self.undo_steps_so_far() == step_depth {
+        self.note_selection_only_step(selection_only, pushed, no_op, mutates, rerouted);
+        if spec.mutates
+            && !no_op
+            && !selection_only
+            && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText")
+            && self.undo_steps_so_far() == step_depth
+        {
             self.record_edit_location(pushed, id == "document.setText", sel_before, &edit_after);
         }
         if id == "document.setText" {
@@ -578,7 +696,7 @@ impl Session {
         // A command that changed nothing is not an edit (#23), so it is not an IME
         // state change either: otherwise Backspace at the document start would still
         // signal an application change and move the settled IME revision.
-        if !ime_outcome.classified && mutates && !no_op {
+        if !ime_outcome.classified && mutates && !no_op && !selection_only {
             ime_outcome.state_changed = true;
         }
         ime_outcome.selection_changed = self.current_ime_caret_state() != ime_caret_before;
@@ -588,7 +706,11 @@ impl Session {
             self.ime_state_seen = Some(caret);
             self.reset_ime_state_revision();
         }
-        if !self.ime_origin && !no_op && (ime_outcome.content_changed || ime_outcome.state_changed || (!ime_outcome.classified && mutates)) {
+        if !self.ime_origin
+            && !no_op
+            && !selection_only
+            && (ime_outcome.content_changed || ime_outcome.state_changed || (!ime_outcome.classified && mutates))
+        {
             self.pending_ime_application_change = true;
         }
         if sel_before.focus.story == StoryRef::Body && self.in_header_footer() {
@@ -603,7 +725,7 @@ impl Session {
         if !spec.mutates && self.sel != *sel_before {
             self.typing_open = false;
         }
-        if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo") {
+        if spec.mutates && !no_op && !selection_only && !matches!(id, "edit.undo" | "edit.redo") {
             self.note_edit();
         }
         // Outline view: collapsed headings follow edits; the caret stays where it shows.

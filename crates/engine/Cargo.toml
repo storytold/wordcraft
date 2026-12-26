@@ -18,6 +18,7 @@ test-support = []
 craft-mime.workspace = true
 craft-keymap.workspace = true
 craft-codepage.workspace = true
+craft-geom.workspace = true
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }
 wordcraft-fonts = { workspace = true }

@@ -40,6 +40,7 @@ impl Session {
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
+            selection_only: false,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -49,6 +50,21 @@ impl Session {
         // The newest step is what a joined command merges into.
         self.join_anchor = true;
         true
+    }
+
+    /// Mark the newest step as selection-only, so Undo/Redo keep a saved document clean even
+    /// after the save changed the document's core revision.
+    pub(super) fn mark_selection_only_step(&mut self) {
+        if let Some(last) = self.history.last_mut() {
+            Arc::make_mut(last).selection_only = true;
+        }
+    }
+
+    /// A content edit joined this step, so it is no longer selection-only.
+    pub(super) fn clear_selection_only_step(&mut self) {
+        if let Some(last) = self.history.last_mut() {
+            Arc::make_mut(last).selection_only = false;
+        }
     }
 
     /// Record the edit range and body-replacement status on the newest undo step so Undo/Redo
@@ -93,6 +109,7 @@ impl Session {
             edit_before: Some(sel.clone()),
             edit_after: Some(self.sel.clone()),
             replaces_body: false,
+            selection_only: false,
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
@@ -247,7 +264,12 @@ impl Session {
     /// value as it went (a slider in a pane) undoes in one go.
     pub fn merge_undo_since(&mut self, mark: u64) {
         let keep = mark.saturating_sub(self.undo_evicted).saturating_add(1);
-        self.history.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
+        let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+        let truncated = self.history.len() > keep;
+        self.history.truncate(keep);
+        if truncated && let Some(last) = self.history.last_mut() {
+            Arc::make_mut(last).selection_only = false;
+        }
     }
 
     /// Takes back every step recorded since `mark` and drops them from redo, so a cancelled gesture leaves no trace.
@@ -293,10 +315,18 @@ impl Session {
             c.add_exceptions(&mut self.prefs.autocorrect);
         }
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
+        let content_changed = !self.doc.same_content(&u.doc);
+        let mut doc = u.doc;
+        if u.selection_only {
+            // A selection-only step must not undo a save's metadata: keep the current stamps
+            // and view zoom while restoring only the text and selection.
+            doc.core = self.doc.core.clone();
+            doc.settings.zoom = self.doc.settings.zoom;
+        }
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
-            doc: std::mem::replace(&mut self.doc, u.doc),
+            doc: std::mem::replace(&mut self.doc, doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
@@ -305,6 +335,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            selection_only: u.selection_only,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -315,7 +346,9 @@ impl Session {
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
         self.refresh_math_session();
-        self.touch();
+        if content_changed && !u.selection_only {
+            self.touch();
+        }
         true
     }
 
@@ -330,10 +363,18 @@ impl Session {
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
+        let content_changed = !self.doc.same_content(&u.doc);
+        let mut doc = u.doc;
+        if u.selection_only {
+            // A selection-only step must not undo a save's metadata: keep the current stamps
+            // and view zoom while restoring only the text and selection.
+            doc.core = self.doc.core.clone();
+            doc.settings.zoom = self.doc.settings.zoom;
+        }
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
-            doc: std::mem::replace(&mut self.doc, u.doc),
+            doc: std::mem::replace(&mut self.doc, doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
@@ -342,6 +383,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            selection_only: u.selection_only,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -351,7 +393,9 @@ impl Session {
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
         self.refresh_math_session();
-        self.touch();
+        if content_changed && !u.selection_only {
+            self.touch();
+        }
         true
     }
 

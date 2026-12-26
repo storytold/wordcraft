@@ -267,6 +267,12 @@ pub struct Session {
     /// The running command left the equation being edited before it ran (see [`Session::run`]),
     /// so Left/Right don't open the equation the caret now sits next to (#4138).
     pub(crate) math_left: bool,
+    /// The running command's only change was a selection move (an Action Pen selection or
+    /// caret gesture): it keeps its undo step but marks no unsaved changes.
+    pub(crate) selection_only_edit: bool,
+    /// The running gesture refused to edit (a paragraph break a control does not take): the
+    /// dispatch must not run content cleanup or connector rerouting.
+    pub(crate) gesture_refused: bool,
     /// Equations are typed in LaTeX rather than the linear format.
     pub math_latex: bool,
     /// Text typed into equations is normal (non-math) text.

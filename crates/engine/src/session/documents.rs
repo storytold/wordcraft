@@ -297,6 +297,8 @@ impl Session {
             ribbon: _,
             editing_lang: _,
             math_left: _,
+            selection_only_edit: _,
+            gesture_refused: _,
             math_latex: _,
             math_normal_text: _,
             last_highlight: _,
