@@ -98,3 +98,12 @@ fn a_nested_fixed_tables_cells_widths_size_the_column_around_it() {
         assert!(right(4) > 200.0 && right(4) <= right(1), "grid {grid:?}: the nested table ends at {}, its cell at {}", right(4), right(1));
     }
 }
+
+#[test]
+fn empty_cells_asking_for_more_than_the_tables_width_shrink_like_ones_with_text() {
+    crate::test_fonts();
+    let mut t = table(&["", ""], &[&[150.0, 150.0]]);
+    (t.props.width, t.grid) = (Some(200.0), vec![60.0, 140.0]);
+    let (got, _) = columns(t);
+    assert!((got[0] - got[1]).abs() < 0.1 && (got[0] + got[1] - 200.0).abs() < 0.1, "{got:?}");
+}

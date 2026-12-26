@@ -747,9 +747,9 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     if !t.props.fixed {
         // Measuring lays paragraphs out once more; it mustn't count their equations twice.
         let eq_count = ctx.eq_count;
-        let content = column_content(ctx, t, style, depth, &grid);
+        let (content, any) = column_content(ctx, t, style, depth, &grid);
         ctx.eq_count = eq_count;
-        if let Some(content) = content {
+        if any || asked.is_some() {
             autofit(&mut grid, &content, t, avail, asked.as_deref());
             // Never wider than the room it had, however long an unbreakable word.
             let fitted: f32 = grid.iter().sum();
@@ -2200,8 +2200,8 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
 
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
 /// longest line. A cell spanning columns shares what they lack between them; nested tables count
-/// with their own. `None` when every cell is empty.
-fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, depth: usize, grid: &[f32]) -> Option<Vec<(f32, f32)>> {
+/// with their own. Also returns whether any cell holds something.
+fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, depth: usize, grid: &[f32]) -> (Vec<(f32, f32)>, bool) {
     let margins_def = default_margins(t, style);
     // The grid's width once: counting it walks every row.
     let ncols = grid_cols(t);
@@ -2237,7 +2237,7 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
             c.1 += (need.1 - have_hi).max(0.0) / n;
         }
     }
-    any.then_some(cols)
+    (cols, any)
 }
 
 // Share a span's extra minimum in preferred-column proportions. Each column keeps
@@ -2291,8 +2291,8 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
                 } else {
                     let style = table_style(ctx, nt);
                     let weights = preferred_grid(nt, width);
-                    let cols = column_content(ctx, nt, style.as_ref(), depth + 1, &weights).unwrap_or_default();
-                    let (l, h) = cols.iter().fold((0.0, 0.0), |(l, h), c| (l + c.0, h + c.1));
+                    let (cols, any) = column_content(ctx, nt, style.as_ref(), depth + 1, &weights);
+                    let (l, h) = cols.iter().filter(|_| any).fold((0.0, 0.0), |(l, h), c| (l + c.0, h + c.1));
                     (width.max(l), width.max(h))
                 }
             }
