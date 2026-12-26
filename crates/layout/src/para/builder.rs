@@ -310,8 +310,8 @@ impl<'a> Builder<'a> {
             Some((a, d)) => (a * face.upem, d * face.upem),
             // A character Times New Roman's metric twin lacks that Times New Roman covers: Word
             // sets it in Times New Roman, so the line is as tall as the twin's, not the taller
-            // fallback. Characters Times New Roman lacks too, East Asian fallback faces, and the
-            // real Times New Roman keep the fallback face's height.
+            // fallback. Characters Times New Roman lacks too, and East Asian fallback faces, keep
+            // the fallback face's height.
             None if twin_height => {
                 let (a, d) = wordcraft_fonts::word::line_metrics(&r.face);
                 let k = face.upem / r.face.upem.max(1.0);
@@ -930,10 +930,10 @@ fn pair_with_next(g: &wordcraft_fonts::ShapedGlyph, plain_advance: f64) -> f32 {
     added - before
 }
 
-/// Metric twins of Times New Roman (not Times New Roman itself: when the real font is installed
-/// there is no twin coverage gap).
+/// Times New Roman and its metric twins. The real font can have the coverage gap too: the free
+/// 2.82 release lacks Greek Extended and much else that the release Word comes with covers.
 pub(crate) fn is_times_twin(family: &str) -> bool {
-    !family.trim().eq_ignore_ascii_case("Times New Roman") && wordcraft_fonts::word::metric_compatible("Times New Roman", family)
+    wordcraft_fonts::word::metric_compatible("Times New Roman", family)
 }
 
 /// Characters Times New Roman covers, so a character its metric twin lacks ("₽", "‒",
