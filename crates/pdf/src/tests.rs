@@ -2480,6 +2480,44 @@ fn bookmark_destination_is_the_page_of_its_start() {
 }
 
 #[test]
+fn pdf_link_to_a_bookmark_after_a_column_break_uses_its_column() {
+    use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object};
+    use wordcraft_doc::Pos;
+
+    let mut p = Paragraph::with_text("\u{e}Second column\nThe target", CharProps::default());
+    p.insert_text(0, "Jump", &CharProps { link: Some("#target".into()), ..Default::default() }).unwrap();
+    let at = p.text.find("target").unwrap();
+    p.insert_object(at, InlineObject::BookmarkStart { name: "target".into() }, &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.last_section.columns.count = 2;
+    d.body = vec![para_block(p)];
+
+    let (bytes, lay) = export_and_layout(&d, &PdfOptions::default()).unwrap();
+    let [page] = lay.pages.as_slice() else { panic!("both columns should fit on one page") };
+    let first = lay.caret(&Pos::body(0, 0)).unwrap();
+    let caret = lay.caret(&Pos::body(0, at)).unwrap();
+    let column = page.body.x + d.last_section.column_boxes()[1].0;
+    assert!(first.x < column && column < caret.x && first.top < caret.top, "the bookmark is inside column two, below its first line");
+
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let raw = pdf.pages()[0].raw();
+    let annotations = raw.get::<Array>(b"Annots").unwrap();
+    let link = annotations.iter::<Dict>().next().unwrap();
+    assert!(link.get::<Name>(b"Subtype").is_some_and(|n| n.as_str() == "Link"));
+    let dest = link.get::<Array>(b"Dest").unwrap();
+    let mut parts = dest.raw_iter();
+    assert_eq!(parts.next().unwrap().as_obj_ref().map(Into::into), raw.obj_id());
+    assert!(matches!(parts.next(), Some(MaybeRef::NotRef(Object::Name(n))) if n.as_str() == "XYZ"));
+    let mut coordinate = || match parts.next() {
+        Some(MaybeRef::NotRef(Object::Number(n))) => n.as_f64() as f32,
+        _ => panic!("expected a destination coordinate"),
+    };
+    let (x, y) = (coordinate(), coordinate());
+    assert!((y - (page.h - caret.top)).abs() < 0.01, "the link should reach the bookmark's line");
+    assert!((x - column).abs() < 0.01, "destination x {x} should be at the column edge {column}");
+}
+
+#[test]
 fn only_web_and_mail_links_become_uri_actions() {
     // A script, file, data or UNC target exports as plain text, as in the other exporters (#3717).
     let links = [
@@ -5702,4 +5740,162 @@ fn viewer_preferences_update_leaves_unexpected_files_alone() {
     for case in cases {
         assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
     }
+}
+
+/// Original synthetic document: a covered cell, then the first drawn `dup` on page two.
+fn duplicate_bookmark_document() -> Document {
+    use wordcraft_doc::props::VMerge;
+
+    let mut links = Paragraph::new();
+    for (text, name) in [("Exact", "#dup"), (" Folded", "#DUP")] {
+        links.insert_text(links.len(), text, &CharProps { link: Some(name.into()), ..Default::default() }).unwrap();
+    }
+    let mark = |p: &mut Paragraph, name: &str| {
+        p.insert_object(p.len(), InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+    };
+    let mut t = Table::new(2, 1, 400.0);
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    let mut top = Paragraph::with_text("Top cell", CharProps::default());
+    mark(&mut top, "same");
+    t.rows[0].cells[0].blocks = vec![para_block(top)];
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    let mut covered = Paragraph::new();
+    for name in ["dup", "Dup", "lost", "lost"] {
+        mark(&mut covered, name);
+    }
+    t.rows[1].cells[0].blocks = vec![para_block(covered)];
+    let mut visible = Paragraph::with_text("Visible target", CharProps::default());
+    visible.props.page_break_before = Some(true);
+    mark(&mut visible, "dup");
+    mark(&mut visible, "same");
+    let mut d = Document::new();
+    d.body = vec![para_block(links), Arc::new(Block::Table(t)), para_block(visible)];
+    d
+}
+
+#[test]
+fn duplicate_bookmark_in_undrawn_cell_falls_back_to_drawn_one() {
+    let d = duplicate_bookmark_document();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    assert_eq!(lay.pages.len(), 2);
+    let pages: Vec<usize> = (0..lay.pages.len()).collect();
+    let outlined = HashSet::new();
+    let ex = Exporter {
+        doc: &d,
+        lay: &lay,
+        opts: &PdfOptions::default(),
+        out_index: pages.iter().enumerate().map(|(o, p)| (*p, (o, Fit::of(&lay.pages[*p], None)))).collect(),
+        fonts: HashMap::new(),
+        font_error: None,
+        outlined: &outlined,
+        cmaps: HashMap::new(),
+        images: HashMap::new(),
+        vectors: HashMap::new(),
+        tags: Vec::new(),
+        tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(&d),
+        at: (0, 0),
+        links: Vec::new(),
+        last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
+        bookmarks: std::cell::OnceCell::new(),
+    };
+    assert_eq!(ex.bookmark("dup").map(|b| b.0), Some(1), "skip the undrawn first occurrence");
+    assert_eq!(ex.bookmark("DUP"), ex.bookmark("dup"), "the folded index skips undrawn candidates too");
+    assert!(ex.bookmark("Dup").is_none(), "an exact but undrawn name still takes precedence over a folded match");
+    assert!(ex.bookmark("lost").is_none(), "neither duplicate has a destination");
+    assert!(ex.bookmark("absent").is_none());
+    assert_eq!(ex.bookmark("same").map(|b| b.0), Some(0), "the first drawn duplicate still wins");
+}
+
+#[test]
+fn pdf_link_to_duplicate_bookmark_skips_undrawn_cell() {
+    use hayro_syntax::object::{Array, Dict};
+
+    let d = duplicate_bookmark_document();
+    let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2);
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("both links have annotations");
+    let destinations: Vec<_> = annotations.iter::<Dict>().filter_map(|a| a.get::<Array>(b"Dest")).collect();
+    assert_eq!(destinations.len(), 2, "both duplicate-name links have a destination");
+    for dest in destinations {
+        let linked_page = dest.raw_iter().next().unwrap().as_obj_ref().map(Into::into);
+        assert_eq!(linked_page, pdf.pages()[1].raw().obj_id(), "the link points at the drawn bookmark on page 2");
+    }
+}
+
+/// The paragraph with the first of two bookmarks begins on a page that is left out, and ends on the exported one.
+#[test]
+fn pdf_link_goes_to_the_duplicate_bookmark_whose_own_line_is_exported() {
+    let mut split = Paragraph::with_text(&"This paragraph goes on. ".repeat(150), CharProps::default());
+    let mut target = Paragraph::with_text("The target", CharProps::default());
+    for (p, own) in [(&mut split, "begins_before"), (&mut target, "own_line")] {
+        for name in ["dup", own] {
+            p.insert_object(0, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+        }
+    }
+    let mut d = Document::new();
+    d.body = vec![para_block(split), para_block(target)];
+    let [dup, before, own] = second_page_link_heights(d, ["#dup", "#begins_before", "#own_line"]);
+    assert_eq!(dup, own, "the second one is on the exported page");
+    assert!(before > own, "a name that is there once goes to the rest of its paragraph");
+}
+
+/// Unlike a continued paragraph, a repeated table header shows the bookmark's own line again.
+#[test]
+fn pdf_link_to_duplicate_bookmark_in_repeated_table_header() {
+    let mut header = Paragraph::with_text("First\nSecond", CharProps::default());
+    let mut body = Paragraph::with_text("Body", CharProps::default());
+    for (p, at, own) in [(&mut header, "First\n".len(), "header"), (&mut body, 0, "body")] {
+        for name in ["dup", own] {
+            p.insert_object(at, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+        }
+    }
+    header.insert_object(0, InlineObject::BookmarkStart { name: "top".into() }, &CharProps::default()).unwrap();
+    // One body row per column. In two columns the header repeats at a different height
+    // on the first page too, because the paragraph above it is only in the first column.
+    let [header, body] = [header, body].map(para_block);
+    for columns in [1, 2] {
+        let mut table = Table::new(columns + 2, 1, 400.0 / columns as f32);
+        table.rows[0].props.header = true;
+        table.rows[0].cells[0].blocks = vec![header.clone()];
+        table.rows[columns + 1].cells[0].blocks = vec![body.clone()];
+        for row in &mut table.rows[1..] {
+            row.props.height = Some(360.0);
+            row.props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+        }
+        let mut d = Document::new();
+        d.last_section.columns.count = columns as u32;
+        d.body = vec![para_block(Paragraph::with_text("Before", CharProps::default())), Arc::new(Block::Table(table))];
+        let [dup, folded, top, header, body] = second_page_link_heights(d, ["#dup", "#DUP", "#top", "#header", "#body"]);
+        assert_eq!(dup, header, "the repeated header comes before the body row");
+        assert_eq!(folded, header);
+        assert!(top > header && header > body, "the bookmark is on the header's second line");
+    }
+}
+
+fn second_page_link_heights<const N: usize>(mut d: Document, targets: [&str; N]) -> [f64; N] {
+    use hayro_syntax::object::{Array, Dict, MaybeRef, Object, String as PdfString};
+
+    let mut links = Paragraph::new();
+    for name in targets {
+        links.insert_text(links.len(), name, &CharProps { link: Some(name.into()), ..Default::default() }).unwrap();
+    }
+    d.body.push(para_block(links));
+    let all = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert_eq!(all.pages().len(), 2);
+    let second = export(&d, &PdfOptions { pages: Some(vec![1]), compress: false, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(second).unwrap();
+    assert_eq!(pdf.pages().len(), 1);
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("the links are on the exported page");
+    targets.map(|target| {
+        let link = annotations.iter::<Dict>().find(|a| a.get::<PdfString>(b"Contents").is_some_and(|c| c.as_ref() == target.as_bytes()));
+        let dest = link.and_then(|a| a.get::<Array>(b"Dest")).unwrap_or_else(|| panic!("{target} has a destination"));
+        // [page /XYZ x y zoom]
+        assert_eq!(dest.raw_iter().next().unwrap().as_obj_ref().map(Into::into), pdf.pages()[0].raw().obj_id());
+        let Some(MaybeRef::NotRef(Object::Number(y))) = dest.raw_iter().nth(3) else { panic!("{target} has a height") };
+        y.as_f64()
+    })
 }
