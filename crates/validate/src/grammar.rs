@@ -350,8 +350,9 @@ impl GFrame {
 pub(crate) struct Opened {
     /// The element's grammar frame (`None`: unmodelled in this scope).
     pub frame: Option<GFrame>,
-    /// The element fell back to union membership and a candidate variant has child
-    /// slots, so a cardinality check was really lost and the caller should note it.
+    /// The element fell back to union membership and at least one candidate variant
+    /// carries a surviving cardinality check (a required clause or finite named limit
+    /// that its Transitional override does not veto), so the caller should note it.
     pub fallback: bool,
 }
 
@@ -429,10 +430,13 @@ pub(crate) fn child_frame(parent: &Parent<'_>, ns: Option<&[u8]>, local: &str, s
             }),
             fallback: false,
         },
-        // Where every candidate is childless (`w:jc`, `w:spacing`, table `w:left`) there was no
-        // cardinality to check, so an ordinary document must not be told that one was skipped.
+        // Invariant: emit the "cardinality not checked" coverage note iff at least one
+        // candidate variant can actually emit a cardinality finding (`GRAMMAR-REQUIRED-CHILD`
+        // or `GRAMMAR-CHILD-TOO-MANY`) after the Transitional veto. Childless elements and
+        // elements whose every candidate slot is min-0/unbounded remain in union-fallback mode
+        // (`GFrame.fallback == true`) without emitting a misleading note.
         None => Opened {
-            fallback: candidates.iter().any(|(k, m)| !m.children.is_empty() || transitional_type_model(k).is_some_and(|o| !o.children.is_empty())),
+            fallback: candidates.iter().any(|(k, m)| has_surviving_cardinality(m, transitional_type_model(k))),
             frame: Some(GFrame {
                 name: elem.name,
                 type_key: elem.canonical,
@@ -650,6 +654,72 @@ fn max_occurs_of(model: &TypeModel, child: &str) -> Option<MaxOccurs> {
     if found { Some(MaxOccurs::Limited(total)) } else { None }
 }
 
+/// Minimum required occurrences for `group` in `model`, matching [`required_violations`]:
+/// returns `None` when the group is absent, has minimum 0, or has any nullable branch
+/// (an optional single-element branch or an all-optional sequence branch).
+fn choice_group_required_min(model: &TypeModel, group: &str) -> Option<u16> {
+    let mut min: u16 = 0;
+    let mut has_seq = false;
+    let mut seq_optional = true;
+    let mut single_optional = false;
+    for c in model.children {
+        if c.choice_group != Some(group) {
+            continue;
+        }
+        let is_seq = c.compositor == Compositor::Sequence;
+        min = min.max(c.min);
+        has_seq = has_seq || is_seq;
+        seq_optional = seq_optional && !(is_seq && c.min >= 1);
+        single_optional = single_optional || (!is_seq && c.min == 0);
+    }
+    if min < 1 || single_optional || (has_seq && seq_optional) { None } else { Some(min) }
+}
+
+/// Whether a Transitional override vetoes a Strict finite limit of `strict_max` on `child`
+/// at the crossing count `strict_max + 1`: true when the override makes `child` unbounded,
+/// widens its combined finite limit above `strict_max`, or drops its explicit slot while
+/// still permitting `child` via `<any>`.
+fn max_limit_vetoed(over: Option<&TypeModel>, child: &str, strict_max: u16) -> bool {
+    let n = u32::from(strict_max) + 1;
+    over.is_some_and(|o| match max_occurs_of(o, child) {
+        Some(MaxOccurs::Unbounded) => true,
+        Some(MaxOccurs::Limited(tm)) => n <= u32::from(tm),
+        // No slot of this name in the override: permitted via `<any>`, which carries no per-name cap.
+        None => member_of(o, child),
+    })
+}
+
+/// Whether `model` (as vetoed by its Transitional override `over`, if any) can emit a
+/// cardinality finding (`GRAMMAR-REQUIRED-CHILD` or `GRAMMAR-CHILD-TOO-MANY`):
+///
+/// - a Strict required clause (non-choice slot with `min >= 1`, or non-nullable choice
+///   group with `min >= 1`) survives [`judge`]'s Transitional veto, OR
+/// - a named Strict child slot (`name != "<any>"`) has a combined finite limit via
+///   [`max_occurs_of`] that [`max_limit_vetoed`] does not widen away.
+///
+/// Transitional overrides act only as vetoes and never introduce standalone cardinality
+/// checks, so an override alone cannot make this true.
+fn has_surviving_cardinality(model: &TypeModel, over: Option<&TypeModel>) -> bool {
+    for c in model.children {
+        if let Some(group) = c.choice_group {
+            if let Some(min) = choice_group_required_min(model, group)
+                && over.is_none_or(|o| choice_group_required_min(o, group) == Some(min))
+            {
+                return true;
+            }
+        } else if c.min >= 1 && over.is_none_or(|o| o.children.iter().any(|oc| oc.choice_group.is_none() && oc.name == c.name && oc.min == c.min)) {
+            return true;
+        }
+        if c.name != "<any>"
+            && let Some(MaxOccurs::Limited(max)) = max_occurs_of(model, c.name)
+            && !max_limit_vetoed(over, c.name, max)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether any candidate model for a fallback element permits `child`: the
 /// union of every variant's slots, in both Strict and Transitional profiles.
 fn union_member(frame: &GFrame, child: &str) -> bool {
@@ -712,21 +782,13 @@ pub(crate) fn judge_child(frame: &mut GFrame, child: &str, part: &str, child_pat
     }
     if let Some(MaxOccurs::Limited(max)) = max_occurs_of(model, child) {
         let n = frame.count(child);
-        if n == u32::from(max) + 1 {
-            let vetoed = over.is_some_and(|o| match max_occurs_of(o, child) {
-                Some(MaxOccurs::Unbounded) => true,
-                Some(MaxOccurs::Limited(tm)) => n <= u32::from(tm),
-                // No slot of this name in the override: permitted via `<any>`, which carries no per-name cap.
-                None => member_of(o, child),
-            });
-            if !vetoed {
-                let path = child_path();
-                acc.add_grammar(
-                    &GRAMMAR_CHILD_TOO_MANY,
-                    Some(part.to_string()),
-                    format!("{} at {path} in {part} has at least {n} {child} elements; {} allows at most {max}", frame.name, model.key),
-                );
-            }
+        if n == u32::from(max) + 1 && !max_limit_vetoed(over, child, max) {
+            let path = child_path();
+            acc.add_grammar(
+                &GRAMMAR_CHILD_TOO_MANY,
+                Some(part.to_string()),
+                format!("{} at {path} in {part} has at least {n} {child} elements; {} allows at most {max}", frame.name, model.key),
+            );
         }
     }
 }
@@ -1535,8 +1597,9 @@ mod tests {
     #[test]
     fn judge_child_fallback_uses_union_without_cardinality() {
         let opened = child_frame(&Parent::Unmodelled, Some(NS_W.as_bytes()), "sdtContent", GrammarScope::Wml);
-        assert!(opened.fallback);
+        assert!(!opened.fallback, "w:sdtContent has only min-0/unbounded candidate slots, so no coverage note should fire");
         let mut frame = opened.frame.expect("fallback frame");
+        assert!(frame.is_fallback(), "w:sdtContent under an unmodelled parent still runs in union-fallback mode");
         let mut acc = Acc::default();
         judge_child(&mut frame, "w:p", "word/document.xml", || "w:document/w:body[1]/w:sdtContent[1]/w:p[1]".to_string(), &mut acc);
         judge_child(&mut frame, "w:tc", "word/document.xml", || "w:document/w:body[1]/w:sdtContent[1]/w:tc[1]".to_string(), &mut acc);
@@ -1767,5 +1830,203 @@ mod tests {
         let capped_single = render_segments(std::iter::once(utf8_seg.as_str()), 40);
         assert!(capped_single.len() <= 40, "capped len {}", capped_single.len());
         assert!(capped_single.ends_with(PATH_TRUNCATION_MARKER), "{capped_single}");
+    }
+
+    #[test]
+    fn fallback_note_predicate_matches_acceptance_sets_and_positive_control() {
+        // Childless multi-variant formatting/table names stay quiet while still entering fallback mode.
+        for local in ["jc", "spacing", "left", "right"] {
+            let opened = child_frame(&Parent::Unmodelled, Some(NS_W.as_bytes()), local, GrammarScope::Wml);
+            assert!(!opened.fallback, "w:{local} is childless and must not emit a fallback note");
+            assert!(opened.frame.as_ref().is_some_and(GFrame::is_fallback), "w:{local} stays in fallback mode");
+        }
+
+        // Min-0/unbounded multi-variant names stay quiet while still entering union-fallback mode.
+        for local in ["endnote", "footnote", "moveFrom", "moveTo", "sdtContent"] {
+            let opened = child_frame(&Parent::Unmodelled, Some(NS_W.as_bytes()), local, GrammarScope::Wml);
+            assert!(!opened.fallback, "w:{local} has no surviving cardinality clause and must not emit a fallback note");
+            assert!(opened.frame.as_ref().is_some_and(GFrame::is_fallback), "w:{local} stays in fallback mode");
+        }
+        for scope in [GrammarScope::Theme, GrammarScope::Chart] {
+            let opened = child_frame(&Parent::Unmodelled, Some(NS_A.as_bytes()), "ext", scope);
+            assert!(!opened.fallback, "a:ext has no surviving cardinality clause and must not emit a fallback note");
+            assert!(opened.frame.as_ref().is_some_and(GFrame::is_fallback), "a:ext stays in fallback mode");
+        }
+
+        // Positive controls: w:rPr (surviving finite named limits) and w:rPrChange (surviving required clause + limit) keep the note.
+        for local in ["rPr", "rPrChange"] {
+            let opened = child_frame(&Parent::Unmodelled, Some(NS_W.as_bytes()), local, GrammarScope::Wml);
+            assert!(opened.fallback, "w:{local} has surviving cardinality clauses and must keep the fallback note");
+            assert!(opened.frame.as_ref().is_some_and(GFrame::is_fallback), "w:{local} runs in fallback mode");
+        }
+    }
+
+    #[test]
+    fn has_surviving_cardinality_respects_transitional_veto_and_choice_nullability() {
+        static EMPTY: TypeModel = TypeModel { key: "x:CT_Empty", children: &[] };
+        static REQ_SLOT: TypeModel = TypeModel {
+            key: "x:CT_Req",
+            children: &[ChildSpec {
+                name: "x:a",
+                min: 1,
+                max: MaxOccurs::Unbounded,
+                compositor: Compositor::Sequence,
+                choice_group: None,
+                position: 0,
+            }],
+        };
+        static OPT_SLOT: TypeModel = TypeModel {
+            key: "x:CT_Req",
+            children: &[ChildSpec {
+                name: "x:a",
+                min: 0,
+                max: MaxOccurs::Unbounded,
+                compositor: Compositor::Sequence,
+                choice_group: None,
+                position: 0,
+            }],
+        };
+        static REQ_CHOICE: TypeModel = TypeModel {
+            key: "x:CT_Choice",
+            children: &[ChildSpec {
+                name: "x:a",
+                min: 1,
+                max: MaxOccurs::Unbounded,
+                compositor: Compositor::Choice,
+                choice_group: Some("g1"),
+                position: 0,
+            }],
+        };
+        static NULLABLE_CHOICE: TypeModel = TypeModel {
+            key: "x:CT_Choice",
+            children: &[
+                ChildSpec { name: "x:a", min: 1, max: MaxOccurs::Unbounded, compositor: Compositor::Choice, choice_group: Some("g1"), position: 0 },
+                ChildSpec { name: "x:b", min: 0, max: MaxOccurs::Unbounded, compositor: Compositor::Choice, choice_group: Some("g1"), position: 1 },
+            ],
+        };
+        static NULLABLE_SEQ_CHOICE: TypeModel = TypeModel {
+            key: "x:CT_SeqChoice",
+            children: &[
+                ChildSpec { name: "x:a", min: 1, max: MaxOccurs::Unbounded, compositor: Compositor::Choice, choice_group: Some("g1"), position: 0 },
+                ChildSpec { name: "x:b", min: 0, max: MaxOccurs::Unbounded, compositor: Compositor::Sequence, choice_group: Some("g1"), position: 1 },
+            ],
+        };
+        static FINITE_ONE: TypeModel = TypeModel {
+            key: "x:CT_Fin",
+            children: &[ChildSpec {
+                name: "x:a",
+                min: 0,
+                max: MaxOccurs::Limited(1),
+                compositor: Compositor::Sequence,
+                choice_group: None,
+                position: 0,
+            }],
+        };
+        static FINITE_TWO: TypeModel = TypeModel {
+            key: "x:CT_Fin",
+            children: &[ChildSpec {
+                name: "x:a",
+                min: 0,
+                max: MaxOccurs::Limited(2),
+                compositor: Compositor::Sequence,
+                choice_group: None,
+                position: 0,
+            }],
+        };
+        static ANY_OPT_FINITE: TypeModel = TypeModel {
+            key: "x:CT_AnyOptFin",
+            children: &[ChildSpec {
+                name: "<any>",
+                min: 0,
+                max: MaxOccurs::Limited(1),
+                compositor: Compositor::Sequence,
+                choice_group: None,
+                position: 0,
+            }],
+        };
+        static ANY_REQ: TypeModel = TypeModel {
+            key: "x:CT_AnyReq",
+            children: &[ChildSpec {
+                name: "<any>",
+                min: 1,
+                max: MaxOccurs::Unbounded,
+                compositor: Compositor::Sequence,
+                choice_group: None,
+                position: 0,
+            }],
+        };
+
+        // Required clause: survives alone or when override shares it; vetoed when override omits or relaxes it.
+        assert!(has_surviving_cardinality(&REQ_SLOT, None));
+        assert!(has_surviving_cardinality(&REQ_SLOT, Some(&REQ_SLOT)));
+        assert!(!has_surviving_cardinality(&REQ_SLOT, Some(&OPT_SLOT)));
+        assert!(!has_surviving_cardinality(&REQ_SLOT, Some(&EMPTY)));
+
+        // Choice groups: nullable branches never fire; override making a choice nullable vetoes it.
+        assert!(has_surviving_cardinality(&REQ_CHOICE, None));
+        assert!(has_surviving_cardinality(&REQ_CHOICE, Some(&REQ_CHOICE)));
+        assert!(!has_surviving_cardinality(&REQ_CHOICE, Some(&NULLABLE_CHOICE)));
+        assert!(!has_surviving_cardinality(&NULLABLE_CHOICE, None));
+        assert!(!has_surviving_cardinality(&NULLABLE_SEQ_CHOICE, None));
+
+        // Finite named limit: survives when override does not widen it; vetoed by Unbounded, larger finite cap, or `<any>`.
+        assert!(has_surviving_cardinality(&FINITE_ONE, None));
+        assert!(has_surviving_cardinality(&FINITE_ONE, Some(&FINITE_ONE)));
+        assert!(has_surviving_cardinality(&FINITE_TWO, Some(&FINITE_ONE)));
+        assert!(has_surviving_cardinality(&FINITE_ONE, Some(&EMPTY)));
+        assert!(!has_surviving_cardinality(&FINITE_ONE, Some(&OPT_SLOT)));
+        assert!(!has_surviving_cardinality(&FINITE_ONE, Some(&FINITE_TWO)));
+        assert!(!has_surviving_cardinality(&FINITE_ONE, Some(&ANY_OPT_FINITE)));
+
+        // `<any>`: finite max is never judged as a named cap, whereas `min >= 1` is a required clause.
+        assert!(!has_surviving_cardinality(&ANY_OPT_FINITE, None));
+        assert!(has_surviving_cardinality(&ANY_REQ, None));
+
+        // Override alone can never introduce standalone cardinality checks on an empty Strict model.
+        assert!(!has_surviving_cardinality(&EMPTY, Some(&REQ_SLOT)));
+        assert!(!has_surviving_cardinality(&EMPTY, Some(&FINITE_ONE)));
+    }
+
+    #[test]
+    fn has_surviving_cardinality_matches_runtime_checks_across_all_types() {
+        let make_frame = |model: &'static TypeModel| GFrame {
+            name: "x:probe",
+            type_key: model.key,
+            model: Some(model),
+            fallback: false,
+            counts: Vec::new(),
+            total: 0,
+            unknown: 0,
+            capped: false,
+            child_set_incomplete: false,
+            last_position: None,
+            seq_position: None,
+            order_reported: false,
+        };
+        for model in TYPES {
+            let over = transitional_type_model(model.key);
+            let can_require = !judge(model, over, &make_frame(model)).is_empty();
+            let can_too_many = model.children.iter().any(|c| {
+                if c.name == "<any>" {
+                    return false;
+                }
+                let Some(MaxOccurs::Limited(max)) = max_occurs_of(model, c.name) else {
+                    return false;
+                };
+                let mut f = make_frame(model);
+                for _ in 0..=max {
+                    f.observe(c.name);
+                }
+                let mut acc = Acc::default();
+                judge_child(&mut f, c.name, "p.xml", || "p".to_string(), &mut acc);
+                acc.finish().findings.iter().any(|hit| hit.rule == "GRAMMAR-CHILD-TOO-MANY")
+            });
+            assert_eq!(
+                has_surviving_cardinality(model, over),
+                can_require || can_too_many,
+                "predicate disagrees with runtime cardinality checks for {}",
+                model.key
+            );
+        }
     }
 }
