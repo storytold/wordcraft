@@ -826,6 +826,7 @@ fn shared_base64_preserves_command_payload_bytes() {
     assert_eq!(super::objects::base64_decode("-___"), Some(vec![251, 255, 255]));
     assert_eq!(super::objects::base64_decode("Z g\n"), Some(b"f".to_vec()));
     assert_eq!(super::objects::base64_decode("!!!!"), None);
+    assert_eq!(super::objects::base64_decode("A"), None);
 }
 
 /// Each paragraph of `lines` bookmarked whole, as Word keys them (`K0`, `K1`...).
@@ -963,4 +964,69 @@ fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
     s.sel = Selection::caret(Pos::body(2, 0));
     s.run("edit.paste", &json!({})).unwrap();
     assert_eq!(bullets(&s), [true, true, true, false]);
+}
+
+/// #11736: `insert.textFromFile` and `insert.object` take a file's bytes as base64 `data` (with
+/// `path` only naming its format), reading through `file.open`'s reader: empty bytes act as a
+/// blank document (#1384), bad base64 is a parameter error before the document changes, and a
+/// missing `path` is refused.
+#[test]
+fn text_from_file_and_object_accept_base64_data() {
+    let docx = wordcraft_docx::write(&wordcraft_doc::Document::from_text("From docx bytes")).unwrap();
+    let docx_b64 = base64_encode(&docx);
+    let txt_b64 = base64_encode(b"From txt bytes");
+
+    for id in ["insert.textFromFile", "insert.object"] {
+        // DOCX bytes on a path that does not exist on disk.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Before "));
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run(id, &json!({"path": "does-not-exist.docx", "data": docx_b64})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Before From docx bytes", "{id}");
+
+        // Plain-text bytes use `path`'s extension for format detection.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Start: "));
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run(id, &json!({"path": "missing.txt", "data": txt_b64})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Start: From txt bytes", "{id}");
+
+        // Empty bytes behave as a blank document (#1384), leaving existing text intact.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Keep"));
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run(id, &json!({"path": "empty.docx", "data": ""})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep", "{id}");
+
+        // Bad base64 fails as a parameter error before modifying the selection or document.
+        for bad in ["not base64!", "A"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("Keep selected"));
+            s.run("select.text", &json!({"text": "selected"})).unwrap();
+            let sel_before = s.sel.clone();
+            let err = s.run(id, &json!({"path": "note.docx", "data": bad})).unwrap_err();
+            assert!(matches!(err, CmdError::Params(ref m) if m == "bad base64"), "{id} ({bad}): {err:?}");
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep selected", "{id} ({bad})");
+            assert_eq!(s.sel, sel_before, "{id} ({bad})");
+        }
+
+        // `path` is still required to name the file format.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Keep"));
+        let err = s.run(id, &json!({"data": txt_b64})).unwrap_err();
+        assert!(matches!(err, CmdError::Params(_)), "{id}: {err:?}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep", "{id}");
+    }
+}
+
+/// #11736: when both `path` and `data` are passed, `data` is read instead of the file at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn text_from_file_and_object_prefer_data_over_path() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-insert-data-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("source.txt");
+    std::fs::write(&path, "From disk").unwrap();
+    let data = base64_encode(b"From data");
+    for id in ["insert.textFromFile", "insert.object"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run(id, &json!({"path": path.to_string_lossy(), "data": data})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "From data", "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

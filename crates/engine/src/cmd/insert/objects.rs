@@ -156,6 +156,9 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
             buf &= (1 << n) - 1;
         }
     }
+    if n == 6 {
+        return None;
+    }
     Some(out)
 }
 
