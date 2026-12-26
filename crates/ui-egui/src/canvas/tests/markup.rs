@@ -294,6 +294,47 @@ fn margin_handles_of_another_sections_page_are_disabled() {
     assert!(h.get_by_label("Left Margin").accesskit_node().is_disabled(), "another section's margins are not editable");
 }
 
+/// #11957: the disabled margin handles of another section's page cover the whole canvas, but they leave its presses to
+/// the page and the scroll bar under them: a click there moves the caret, and the scroll bar still drags.
+#[test]
+fn a_page_of_another_section_takes_clicks_and_the_scroll_bar_drags() {
+    use egui_kittest::kittest::NodeT;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    for text in ["Two", "Three"] {
+        a.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+        a.run("text.insert", json!({"text": text})).unwrap();
+    }
+    let target = a.session.sel.focus.clone();
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("edit.goto", json!({"page": 1})).unwrap();
+    let mut h = window(a);
+
+    // Scroll to the last page, leaving the caret in the first section.
+    let line = h.state_mut().session.layout().caret(&target).expect("the last section's text is laid out");
+    let page_h = h.state().canvas.shown.pages[0].rect.height();
+    h.state_mut().canvas.view.offset.1 += f64::from(page_h) * line.page as f64;
+    h.run_steps(4);
+    assert!(h.state().canvas.shown.pages.iter().all(|p| p.page != 0), "the caret's page is scrolled out of view");
+    assert!(h.get_by_label("Left Margin").accesskit_node().is_disabled(), "another section's margins are not editable");
+
+    let bar = h.get_by_label("Vertical scroll bar").rect();
+    let before = h.state().canvas.view.offset.1;
+    drag_between(&mut h, bar.center(), bar.center() - vec2(0.0, bar.height() / 8.0));
+    assert!(h.state().canvas.view.offset.1 < before, "the scroll bar drags over another section's page");
+
+    h.state_mut().canvas.view.offset.1 = before;
+    h.run_steps(4);
+    let at = page_to_screen(h.state_mut(), line.page, line.x, line.top + line.height * 0.5).expect("the last section's text is on screen");
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(button(at, egui::PointerButton::Primary, pressed));
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.sel.focus, target, "the click moves the caret to the other section's text");
+}
+
 /// Tab stops on the ruler: the corner selector picks the kind, a click sets a stop, dragging
 /// moves it, dragging it off clears it, and each gesture is one undo step.
 #[test]
