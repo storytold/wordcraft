@@ -104,6 +104,7 @@ craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "c09
 craft-rtf = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0", features = ["doc"] }
 craft-doc-binary = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-flow = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
+craft-svg = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0", features = ["tree-render"] }
 craft-odf = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0", features = ["text"] }
 craft-markdown = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-html = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0", features = ["flow"] }
@@ -136,6 +137,9 @@ zeroize = "1"
 # Unix open flags (O_NONBLOCK for the engine's checked file reads, #3666); already in the lock as a
 # dependency of other crates.
 libc = "0.2"
+
+# Mermaid diagram rendering for imported Markdown (#4131); MIT.
+mermaid-svg = "0.8.0"
 
 # time
 

@@ -595,6 +595,28 @@ mod tests {
         s.run(TOGGLE, &json!({})).unwrap();
     }
 
+    /// A Markdown file with a Mermaid diagram opens with the diagram rendered, shows its own
+    /// source in Markdown Source view, and saving after an edit writes the fence back.
+    #[test]
+    fn a_mermaid_markdown_file_keeps_its_source_and_saves_after_edits() {
+        let md = "# Diagram\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\nEnd.\n";
+        let (mut s, path) = open_file("mermaid", "own.md", md.as_bytes());
+        assert_eq!(s.doc.media.len(), 1, "the diagram is rendered as a picture when opened");
+        assert!(!body_text(&s).contains("A --> B"), "no raw diagram syntax in the document text");
+        s.run(TOGGLE, &json!({})).unwrap();
+        let src = s.md_source.as_ref().unwrap();
+        assert_eq!(src.text, md, "Markdown Source view shows the file's own source");
+        assert!(!src.loses_content);
+        s.run(TOGGLE, &json!({"value": false})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": "\nMore."})).unwrap();
+        s.run("file.save", &json!({})).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        done(&path);
+        assert!(saved.contains("```mermaid\nflowchart TD\n  A --> B\n```"), "{saved}");
+        assert!(saved.contains("More."), "{saved}");
+    }
+
     /// Verifies source text exceeding limit is refused with CmdError::Failed.
     #[test]
     fn a_text_too_long_is_refused() {

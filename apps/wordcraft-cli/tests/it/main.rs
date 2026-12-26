@@ -12,6 +12,7 @@ mod inspect_language;
 mod malloc_tuning;
 mod man_and_completions;
 mod mcp_roots;
+mod mermaid;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod non_utf8_args;
 mod password_env;
