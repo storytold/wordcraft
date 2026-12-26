@@ -149,6 +149,10 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(
             r#"{"width": pt} (every column the selection covers, the caret cell's without one; the table's preferred width is cleared so the columns get exactly this)"#,
         )),
+        t(CommandSpec::new("table.columnWidths", "Column Widths", "Table Layout › Cell Size", super::table_resize::column_widths)
+            .params(r#"{"widths": [pt, ...], "story"?: StoryRef, "table"?: Path} (the whole table's grid widths in logical column order, keeping the same total width. Optional story and table check the caret's table.)"#)),
+        t(CommandSpec::new("table.columnWidthsState", "Read Column Widths", "Table Layout › Cell Size", super::table_resize::column_widths_state)
+            .params(r#"{} (the caret's table's drawn grid widths in points, logical column order, and its total width, story and path)"#).pure()),
         t(CommandSpec::new("table.rowHeight", "Table Row Height", "Table Layout › Cell Size", |s, v| {
             let h = p::req_f32(v, "height")?.clamp(1.0, 1584.0);
             let rule = match p::str(v, "rule") {

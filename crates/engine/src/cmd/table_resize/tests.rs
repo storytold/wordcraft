@@ -69,6 +69,77 @@ fn column_drags_stop_at_the_minimum_width() {
     assert!((t.grid[0] + t.grid[1] - (a.w + b.w)).abs() < 1.0);
 }
 
+#[test]
+fn all_column_widths_start_from_drawn_geometry_and_keep_the_total_in_both_directions() {
+    for rtl in [false, true] {
+        let mut s = table_session(2, 4);
+        let story = s.sel.focus.story;
+        let (path, _, _) = s.sel.focus.path.cell().unwrap();
+        let t = s.doc.table_mut(story, &path).unwrap();
+        t.props.bidi_visual = rtl;
+        t.props.width_pct = Some(80.0);
+        t.grid = vec![50.0, 75.0, 60.0, 90.0];
+        for row in &mut t.rows {
+            for (cell, pct) in row.cells.iter_mut().zip([10.0, 40.0, 20.0, 30.0]) {
+                cell.props.width = None;
+                cell.props.width_pct = Some(pct);
+            }
+        }
+        t.rows[1].cells[0].props.span = 2;
+        t.rows[1].cells[0].props.width_pct = Some(50.0);
+        t.rows[1].cells.remove(1);
+        s.touch();
+        let before = s.doc.clone();
+        let undo = s.undo_steps_so_far();
+        let state = s.run("table.columnWidthsState", &json!({})).unwrap();
+        let widths: Vec<f32> = serde_json::from_value(state["widths"].clone()).unwrap();
+        assert_eq!(widths.len(), 4);
+        for (c, w) in widths.iter().enumerate() {
+            assert!((cell_rect(&mut s, 0, c).w - w).abs() < 0.05, "{rtl}, {c}: {w}");
+        }
+        assert_eq!(s.undo_steps_so_far(), undo, "reading geometry is not an edit");
+        let cm = 72.0 / 2.54;
+        let desired = vec![cm, widths[0] + widths[1] - cm, cm, widths[2] + widths[3] - cm];
+        s.run("table.columnWidths", &json!({"widths": desired, "story": state["story"], "table": state["table"]})).unwrap();
+        let changed = first_table(&s);
+        assert!(changed.props.fixed);
+        assert_eq!(changed.grid, desired);
+        assert_eq!(changed.rows[1].cells[0].span(), 2);
+        assert!(changed.rows.iter().flat_map(|row| row.cells.iter()).all(|c| c.props.width_pct.is_none()));
+        assert!((changed.rows[1].cells[0].props.width.unwrap() - (desired[0] + desired[1])).abs() < 0.05);
+        let drawn: Vec<f32> = (0..4).map(|c| cell_rect(&mut s, 0, c).w).collect();
+        assert!((drawn.iter().sum::<f32>() - widths.iter().sum::<f32>()).abs() < 0.05);
+        for (w, want) in drawn.iter().zip(&desired) {
+            assert!((w - want).abs() < 0.05, "{rtl}: {drawn:?} should be {desired:?}");
+        }
+        assert_eq!(s.undo_steps_so_far(), undo + 1);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc, before);
+    }
+}
+
+#[test]
+fn all_column_widths_refuse_invalid_or_stale_requests_before_editing() {
+    let mut s = table_session(1, 2);
+    let state = s.run("table.columnWidthsState", &json!({})).unwrap();
+    let widths: Vec<f32> = serde_json::from_value(state["widths"].clone()).unwrap();
+    let before = s.doc.clone();
+    let undo = s.undo_steps_so_far();
+    let total = widths.iter().sum::<f32>();
+    for bad in [
+        json!({"widths": [total]}),
+        json!({"widths": [0.0, total]}),
+        json!({"widths": [1.0, total - 1.0]}),
+        json!({"widths": [widths[0] + 30.0, widths[1]]}),
+        json!({"widths": ["30", total - 30.0]}),
+        json!({"widths": widths, "table": [999]}),
+    ] {
+        assert!(s.run("table.columnWidths", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_steps_so_far(), undo);
+    }
+}
+
 /// Dragging a row's bottom border sets its height ("at least"), and the row grows.
 #[test]
 fn a_row_border_drag_sets_the_row_height() {

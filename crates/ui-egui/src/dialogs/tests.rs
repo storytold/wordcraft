@@ -113,6 +113,71 @@ fn confirm(h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId) {
     h.run_steps(3);
 }
 
+#[test]
+fn column_widths_dialog_adjusts_adjacent_columns_without_changing_the_total() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("");
+    app.run("file.options", json!({"region": "de-DE", "units": "centimeters"})).unwrap();
+    app.run("layout.size", json!({"name": "A4"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 4})).unwrap();
+    app.run("ui.tab", json!({"tab": "Table Layout"})).unwrap();
+    let state = app.session.run("table.columnWidthsState", &json!({})).unwrap();
+    let initial: Vec<f32> = serde_json::from_value(state["widths"].clone()).unwrap();
+    let before = app.session.doc.clone();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(2560.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    let launcher = h.get_by_role_and_label(Role::Button, "Column Widths…");
+    assert!(!launcher.accesskit_node().is_disabled());
+    launcher.click();
+    crate::test_harness::frames(&mut h, 4);
+    assert!(is_open(h.state(), "columnWidths"));
+    let widths =
+        |h: &egui_kittest::Harness<'_, WordApp>| serde_json::from_value::<Vec<f32>>(fields_of(h.state(), "columnWidths")["widths"].clone()).unwrap();
+    let edit = |h: &mut egui_kittest::Harness<'_, WordApp>, column: usize| {
+        let label = crate::i18n::fmt(tl!("Column {number}:"), &[("number", &column.to_string())]);
+        h.get_by_role_and_label(Role::SpinButton, &label).click();
+        crate::test_harness::frame(h);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("1 cm".into()));
+        crate::test_harness::frame(h);
+        h.key_press(egui::Key::Tab);
+        crate::test_harness::frames(h, 3);
+    };
+    edit(&mut h, 1);
+    let first = widths(&h);
+    let cm = 72.0 / 2.54;
+    assert!((first[0] - cm).abs() < 0.05);
+    assert!((first[0] + first[1] - initial[0] - initial[1]).abs() < 0.05);
+    assert_eq!(&first[2..], &initial[2..]);
+    assert!(
+        h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite) && n.label().is_some_and(|label| label.contains("adjusted to")))
+            .next()
+            .is_some(),
+        "the automatic neighbouring width change is announced"
+    );
+    edit(&mut h, 3);
+    let final_widths = widths(&h);
+    assert_eq!(&final_widths[..2], &first[..2]);
+    assert!((final_widths[2] - cm).abs() < 0.05);
+    assert!((final_widths[3] + final_widths[2] - initial[3] - initial[2]).abs() < 0.05);
+    assert_eq!(h.state().session.doc, before, "the table is not edited until OK");
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    crate::test_harness::frames(&mut h, 4);
+    assert!(!is_open(h.state(), "columnWidths"));
+    let table = h.state().session.doc.body.iter().find_map(|block| block.as_table()).unwrap();
+    assert_eq!(table.grid, final_widths);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.doc, before);
+}
+
 fn cancel(h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId) {
     let ctx = h.ctx.clone();
     h.state_mut().dialog_host.cancel_by_id(&ctx, id);

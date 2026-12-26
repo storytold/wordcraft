@@ -446,6 +446,7 @@ fn controls(tab: &str) -> Vec<Control> {
             m("AutoFit", "table.autofit"),
             c("Distribute Rows", "table.distributeRows"),
             c("Distribute Columns", "table.distributeColumns"),
+            c("Column Widths…", "table.columnWidths"),
             c("Sort", "table.sort"),
             c("Repeat Header Rows", "table.repeatHeader"),
             c("Convert to Text", "table.toText"),
