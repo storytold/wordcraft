@@ -2691,7 +2691,7 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1";
+        collections: "field.entries*1,field.entry_index*1,field.first*1";
         scope: "package entry identity and retained entry reference; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
         fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
@@ -2701,11 +2701,8 @@ pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a 
     #[cfg(test)]
     crate::resolution_tests::record_entry_by_name_call();
 
-    let n = name.trim_start_matches('/');
-    Resolution::discovered(
-        pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
-        !pkg.entries_truncated && !pkg.identity_incomplete,
-    )
+    let key = name.trim_start_matches('/').to_ascii_lowercase();
+    Resolution::discovered(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), !pkg.entries_truncated && !pkg.identity_incomplete)
 }
 
 /// Whether the part at `name` is present in the package but its content could not be read. A

@@ -2027,3 +2027,364 @@ fn cr8303_cr6_e_reached_part_sidecar_beyond_cap_is_discovery_loss() {
     assert!(matches!(check_xml(&loaded, &mut Acc::with_limits(hidden_limits)).compat, Compat::DiscoveryIncomplete));
     assert!(matches!(compat(&padding), Compat::Off), "unrelated padding resolves to Compat::Off");
 }
+
+fn entry_resolution_key(res: Resolution<&package::Entry>) -> Resolution<(*const package::Entry, &str, usize)> {
+    match res {
+        Resolution::One(e) => Resolution::One((std::ptr::from_ref(e), e.name.as_str(), e.offset)),
+        Resolution::Absent => Resolution::Absent,
+        Resolution::Ambiguous(r) => Resolution::Ambiguous(r),
+        Resolution::Unknown(r) => Resolution::Unknown(r),
+    }
+}
+
+fn rels_part_key(rp: Option<&RelsPart>) -> Option<(*const RelsPart, &str, usize)> {
+    rp.map(|r| (std::ptr::from_ref(r), r.name.as_str(), r.rels.len()))
+}
+
+fn linear_scan_entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a package::Entry> {
+    let n = name.trim_start_matches('/');
+    Resolution::discovered(
+        pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
+        !pkg.entries_truncated && !pkg.identity_incomplete,
+    )
+}
+
+fn linear_scan_has_collapsed(pkg: &Package, name: &str) -> bool {
+    let n = name.trim_start_matches('/');
+    pkg.collapsed_names.iter().any(|c| c.eq_ignore_ascii_case(n))
+}
+
+fn linear_scan_owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&'a package::Entry> {
+    let want = rels_part_name(owner);
+    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner)));
+    };
+    let mut target: Option<&str> = None;
+    for r in &rp.rels {
+        if r.is_effective_external() || r.role.kind() != Some(kind) {
+            continue;
+        }
+        if let Some(t) = r.target_abs.as_deref() {
+            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+                return Resolution::Ambiguous("distinct official targets compete");
+            }
+            target = Some(t);
+        }
+    }
+    match target {
+        Some(name) => match linear_scan_entry_by_name(pkg, name) {
+            Resolution::One(entry) => Resolution::One(entry),
+            Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
+            Resolution::Unknown(reason) => Resolution::Unknown(reason),
+            Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+        },
+        None => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
+    }
+}
+
+fn zip_with_stored_entries(dirs: &[&str], files: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    use zip::CompressionMethod;
+    use zip::write::SimpleFileOptions;
+
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for dir in dirs {
+        w.add_directory(*dir, opts).unwrap();
+    }
+    for (name, bytes) in files {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(bytes).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn assert_entry_by_name_matches_scan() {
+    let ct = common::content_types_xml(&[], &[]);
+    let pkg_rels = common::package_rels_xml();
+    let doc = common::document_xml("<w:p/>");
+    let empty_rels = common::rels_xml("");
+    let queries =
+        ["word/twin.xml", "word/TWIN.XML", "/word/twin.xml", "///WORD/Twin.xml", "word/dir/", "/WORD/DIR/", "word/missing.xml", "/word/missing.xml"];
+    let dir_queries = ["word/twin.xml", "/WORD/Twin.XML", "word/dironly.xml", "/WORD/DIRONLY.XML"];
+
+    for upper_first in [false, true] {
+        let (first_twin, second_twin) = if upper_first { ("word/TWIN.XML", "word/twin.xml") } else { ("word/twin.xml", "word/TWIN.XML") };
+        let raw = zip_with_stored_entries(
+            &["word/dir/"],
+            &[
+                ("[Content_Types].xml", &ct),
+                ("_rels/.rels", &pkg_rels),
+                ("word/document.xml", &doc),
+                ("word/_rels/document.xml.rels", &empty_rels),
+                (first_twin, b"<first/>"),
+                (second_twin, b"<second/>"),
+            ],
+        );
+        let mut pkg = package::load(&raw, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert!(pkg.entries.iter().any(|e| e.is_dir && e.name == "word/dir/"));
+        assert_entry_queries_match_scan(&mut pkg, &queries, first_twin, "/WORD/DIR/");
+
+        // Same-name `is_dir = true` entries (one ahead of non-dir case twins, one directory-only)
+        // must be skipped by both linear scan and indexed lookup.
+        pkg.entries.insert(
+            0,
+            package::Entry {
+                name: "word/Twin.XML".to_string(),
+                offset: 900,
+                bytes: None,
+                is_dir: true,
+                decoded: None,
+                decode_error: None,
+                content_unavailable: false,
+            },
+        );
+        pkg.entries.push(package::Entry {
+            name: "word/DirOnly.xml".to_string(),
+            offset: 901,
+            bytes: None,
+            is_dir: true,
+            decoded: None,
+            decode_error: None,
+            content_unavailable: false,
+        });
+        pkg.rebuild_entry_index();
+        assert_entry_queries_match_scan(&mut pkg, &dir_queries, first_twin, "/WORD/DIRONLY.XML");
+    }
+}
+
+fn assert_entry_queries_match_scan(pkg: &mut Package, queries: &[&str], first_twin: &str, dir_query: &str) {
+    for (truncated, identity) in [(false, false), (true, false), (false, true), (true, true)] {
+        pkg.entries_truncated = truncated;
+        pkg.identity_incomplete = identity;
+        for &q in queries {
+            assert_eq!(
+                entry_resolution_key(entry_by_name(pkg, q)),
+                entry_resolution_key(linear_scan_entry_by_name(pkg, q)),
+                "entry_by_name mismatch (trunc={truncated}, id={identity}, q={q})"
+            );
+        }
+        assert!(matches!(entry_by_name(pkg, "/WORD/Twin.XML"), Resolution::One(e) if !e.is_dir && e.name == first_twin));
+        let complete = !truncated && !identity;
+        assert_eq!(matches!(entry_by_name(pkg, dir_query), Resolution::Absent), complete);
+        assert_eq!(matches!(entry_by_name(pkg, dir_query), Resolution::Unknown(_)), !complete);
+    }
+}
+
+fn assert_collapsed_and_part_refs_match_scan() {
+    let empty_pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(empty_pkg.collapsed_names.is_empty());
+    for q in ["word/_rels/document.xml.rels", "/WORD/_RELS/document.xml.rels", "word/document.xml", ""] {
+        assert_eq!(package::has_collapsed_name(&empty_pkg, q), linear_scan_has_collapsed(&empty_pkg, q));
+        assert!(!package::has_collapsed_name(&empty_pkg, q));
+    }
+
+    let ct = common::content_types_xml(&[], &[]);
+    let pkg_rels = common::package_rels_xml();
+    let doc_ref = common::document_xml(r#"<w:p><w:hyperlink r:id="rMissing"/></w:p>"#);
+    let empty_rels = common::rels_xml("");
+    let raw = zip_with_stored_entries(
+        &[],
+        &[
+            ("[Content_Types].xml", &ct),
+            ("_rels/.rels", &pkg_rels),
+            ("word/document.xml", &doc_ref),
+            ("WORD/_rels/document.xml.rels", &empty_rels),
+            ("WORD/_rels/document.xml.xels", &empty_rels),
+            ("word/charts/Chart1.xml", b"<c/>"),
+            ("word/charts/Chart1.xmx", b"<c/>"),
+        ],
+    );
+    let raw = common::replace_all(&raw, b"WORD/_rels/document.xml.xels", b"WORD/_rels/document.xml.rels");
+    let raw = common::replace_all(&raw, b"word/charts/Chart1.xmx", b"word/charts/Chart1.xml");
+    let collapsed_pkg = package::load(&raw, &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(collapsed_pkg.collapsed_names.contains("WORD/_rels/document.xml.rels"));
+    assert!(collapsed_pkg.collapsed_names.contains("word/charts/Chart1.xml"));
+    assert!(!collapsed_pkg.collapsed_names.contains("word/document.xml"));
+    for q in [
+        "word/_rels/document.xml.rels",
+        "WORD/_RELS/DOCUMENT.XML.RELS",
+        "/word/_rels/document.xml.rels",
+        "///WORD/_rels/Document.xml.rels",
+        "word/charts/chart1.xml",
+        "/WORD/CHARTS/CHART1.XML",
+        "word/_rels/other.xml.rels",
+        "/word/_rels/other.xml.rels",
+    ] {
+        assert_eq!(package::has_collapsed_name(&collapsed_pkg, q), linear_scan_has_collapsed(&collapsed_pkg, q), "collapsed mismatch for {q}");
+    }
+    let rels_name = rels_part_name("word/document.xml");
+    assert_eq!(
+        package::has_collapsed_name(&collapsed_pkg, &rels_name),
+        collapsed_pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&rels_name))
+    );
+    assert!(package::has_collapsed_name(&collapsed_pkg, &rels_name));
+    let xml_collapsed = check_xml(&collapsed_pkg, &mut Acc::with_limits(Limits::default()));
+    let mut refs_acc = Acc::with_limits(Limits::default());
+    assert!(check_part_refs(&collapsed_pkg, &xml_collapsed, &mut refs_acc).skipped);
+    assert!(!refs_acc.finish().findings.iter().any(|f| f.rule == "REL-REF-MISSING"));
+
+    // Site 3: check_part_refs rels-presence test on empty-reference parts with case-variant .rels.
+    let doc_empty = common::document_xml("<w:p/>");
+    for with_rels in [false, true] {
+        let mut files: Vec<(&str, &[u8])> = vec![("[Content_Types].xml", &ct), ("_rels/.rels", &pkg_rels), ("word/document.xml", &doc_empty)];
+        if with_rels {
+            files.push(("WORD/_RELS/document.xml.rels", &empty_rels));
+        }
+        let pkg_site3 = package::load(&zip_with_stored_entries(&[], &files), &mut Acc::with_limits(Limits::default())).unwrap();
+        let want = rels_part_name("word/document.xml");
+        assert_eq!(package::rels_part(&pkg_site3, &want).is_some(), pkg_site3.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want)));
+        assert_eq!(package::rels_part(&pkg_site3, &want).is_some(), with_rels);
+        let xml_site3 = check_xml(&pkg_site3, &mut Acc::with_limits(Limits::default()));
+        let completion = check_part_refs(&pkg_site3, &xml_site3, &mut Acc::with_limits(Limits::default()));
+        assert_eq!(completion.active, with_rels);
+    }
+}
+
+fn assert_rels_and_owner_rel_part_match_scan() {
+    let ct = common::content_types_xml(
+        &[],
+        &[
+            ("/word/Styles_Upper.xml", CT_STYLES),
+            ("/word/Styles_Lower.xml", CT_STYLES),
+            ("/word/fn_a.xml", common::CT_FOOTNOTES),
+            ("/word/fn_b.xml", common::CT_FOOTNOTES),
+            ("/word/header_upper_only.xml", common::CT_HEADER),
+            ("/word/num_lower_only.xml", common::CT_NUMBERING),
+        ],
+    );
+    let pkg_rels = common::package_rels_xml();
+    let doc = common::document_xml("<w:p/>");
+    let upper_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rS" Type="{CR6_REL_NS}/styles" Target="styles_upper.xml"/>
+           <Relationship Id="rF1" Type="{CR6_REL_NS}/footnotes" Target="fn_a.xml"/>
+           <Relationship Id="rF2" Type="{CR6_REL_NS}/footnotes" Target="fn_b.xml"/>
+           <Relationship Id="rC" Type="{CR6_REL_NS}/comments" Target="missing_comments.xml"/>
+           <Relationship Id="rH" Type="{CR6_REL_NS}/header" Target="header_upper_only.xml"/>"#
+    ));
+    let lower_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rS" Type="{CR6_REL_NS}/styles" Target="styles_lower.xml"/>
+           <Relationship Id="rN" Type="{CR6_REL_NS}/numbering" Target="num_lower_only.xml"/>"#
+    ));
+    let styles_xml = format!(r#"<w:styles {NS}/>"#).into_bytes();
+    let fn_xml = format!(r#"<w:footnotes {NS}/>"#).into_bytes();
+    let hdr_xml = format!(r#"<w:hdr {NS}/>"#).into_bytes();
+    let num_xml = format!(r#"<w:numbering {NS}/>"#).into_bytes();
+
+    for upper_first in [false, true] {
+        let rels_pair: [(&str, &[u8]); 2] = if upper_first {
+            [("WORD/_rels/document.xml.rels", &upper_rels), ("word/_rels/document.xml.rels", &lower_rels)]
+        } else {
+            [("word/_rels/document.xml.rels", &lower_rels), ("WORD/_rels/document.xml.rels", &upper_rels)]
+        };
+        let raw = zip_with_stored_entries(
+            &[],
+            &[
+                ("[Content_Types].xml", &ct),
+                ("_rels/.rels", &pkg_rels),
+                ("word/document.xml", &doc),
+                rels_pair[0],
+                rels_pair[1],
+                ("word/Styles_Upper.xml", &styles_xml),
+                ("word/styles_upper.xml", &styles_xml),
+                ("word/Styles_Lower.xml", &styles_xml),
+                ("word/styles_lower.xml", &styles_xml),
+                ("word/fn_a.xml", &fn_xml),
+                ("word/fn_b.xml", &fn_xml),
+                ("word/header_upper_only.xml", &hdr_xml),
+                ("word/num_lower_only.xml", &num_xml),
+                ("word/no_rels.xml", &hdr_xml),
+            ],
+        );
+        let mut pkg = package::load(&raw, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case("word/_rels/document.xml.rels")).count(), 2);
+        let expected_first_rels = if upper_first { "WORD/_rels/document.xml.rels" } else { "word/_rels/document.xml.rels" };
+        for q in [
+            "word/_rels/document.xml.rels",
+            "WORD/_RELS/DOCUMENT.XML.RELS",
+            "word/_rels/Document.xml.rels",
+            "/word/_rels/document.xml.rels",
+            "word/_rels/no_rels.xml.rels",
+        ] {
+            assert_eq!(
+                rels_part_key(package::rels_part(&pkg, q)),
+                rels_part_key(pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(q))),
+                "rels_part mismatch (upper_first={upper_first}, q={q})"
+            );
+        }
+        assert_eq!(package::rels_part(&pkg, "WORD/_RELS/DOCUMENT.XML.RELS").map(|r| r.name.as_str()), Some(expected_first_rels));
+        assert_owner_rel_part_states_match_scan(&mut pkg, upper_first);
+    }
+}
+
+fn assert_owner_rel_part_states_match_scan(pkg: &mut Package, upper_first: bool) {
+    for (truncated, identity) in [(false, false), (true, false), (false, true), (true, true)] {
+        pkg.entries_truncated = truncated;
+        pkg.identity_incomplete = identity;
+        for owner in ["word/document.xml", "/WORD/document.xml", "word/no_rels.xml", "/WORD/no_rels.xml"] {
+            for kind in ["styles", "numbering", "header", "footnotes", "comments", "endnotes"] {
+                assert_eq!(
+                    entry_resolution_key(owner_rel_part(pkg, owner, kind)),
+                    entry_resolution_key(linear_scan_owner_rel_part(pkg, owner, kind)),
+                    "owner_rel_part mismatch (upper_first={upper_first}, trunc={truncated}, id={identity}, owner={owner}, kind={kind})"
+                );
+            }
+        }
+    }
+    pkg.entries_truncated = false;
+    pkg.identity_incomplete = false;
+    let expected_styles = if upper_first { "word/Styles_Upper.xml" } else { "word/Styles_Lower.xml" };
+    assert!(matches!(owner_rel_part(pkg, "/WORD/document.xml", "styles"), Resolution::One(e) if e.name == expected_styles));
+    if upper_first {
+        assert!(matches!(owner_rel_part(pkg, "word/document.xml", "header"), Resolution::One(e) if e.name == "word/header_upper_only.xml"));
+        assert!(matches!(owner_rel_part(pkg, "word/document.xml", "numbering"), Resolution::Absent));
+        assert!(matches!(owner_rel_part(pkg, "word/document.xml", "footnotes"), Resolution::Ambiguous(_)));
+    } else {
+        assert!(matches!(owner_rel_part(pkg, "word/document.xml", "numbering"), Resolution::One(e) if e.name == "word/num_lower_only.xml"));
+        assert!(matches!(owner_rel_part(pkg, "word/document.xml", "header"), Resolution::Absent));
+    }
+}
+
+fn assert_owner_rel_part_dtd_external_matches_scan() {
+    let ct = common::content_types_xml(&[], &[("/word/styles.xml", CT_STYLES)]);
+    let pkg_rels = common::package_rels_xml();
+    let doc = common::document_xml("<w:p/>");
+    let dtd_rels = cr6_rels(
+        r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#,
+        "",
+        &format!(r#"<Relationship Id="rS" Type="{CR6_REL_NS}/styles" Target="styles.xml"/>"#),
+    );
+    let styles_xml = format!(r#"<w:styles {NS}/>"#).into_bytes();
+    let raw = zip_with_stored_entries(
+        &[],
+        &[
+            ("[Content_Types].xml", &ct),
+            ("_rels/.rels", &pkg_rels),
+            ("word/document.xml", &doc),
+            ("WORD/_rels/document.xml.rels", &dtd_rels),
+            ("word/styles.xml", &styles_xml),
+        ],
+    );
+    let pkg_dtd = package::load(&raw, &mut Acc::with_limits(Limits::default())).unwrap();
+    let dtd_rel = &package::rels_part(&pkg_dtd, "word/_rels/document.xml.rels").unwrap().rels[0];
+    assert!(!dtd_rel.external && dtd_rel.dtd_defaulted_external && dtd_rel.is_effective_external());
+    assert_eq!(
+        entry_resolution_key(owner_rel_part(&pkg_dtd, "word/document.xml", "styles")),
+        entry_resolution_key(linear_scan_owner_rel_part(&pkg_dtd, "word/document.xml", "styles"))
+    );
+    assert!(
+        !matches!(owner_rel_part(&pkg_dtd, "word/document.xml", "styles"), Resolution::One(_)),
+        "DTD-defaulted external relationship must be ignored by owner_rel_part"
+    );
+}
+
+/// PR #8303 finding 11: pin result equivalence between the restored indexed lookups
+/// (`entry_by_name`, `has_collapsed_name`, `rels_part`, `owner_rel_part`, and `check_part_refs`'s
+/// collapsed/rels predicates) and their inline linear-scan forms across boundary cases.
+#[test]
+fn indexed_lookups_match_linear_scans_on_boundary_cases() {
+    assert_entry_by_name_matches_scan();
+    assert_collapsed_and_part_refs_match_scan();
+    assert_rels_and_owner_rel_part_match_scan();
+    assert_owner_rel_part_dtd_external_matches_scan();
+}
