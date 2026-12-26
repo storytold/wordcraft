@@ -29,9 +29,25 @@ fn a_word_part_after_a_hyphen_overruns_a_justified_line_by_a_third() {
     let end = |t: &str| first_line(t, Align::Left, 400.0).1;
     let (natural, part) = (end(&whole), end(&whole) - end(&before));
     let text = format!("{whole} {}", "tail ".repeat(30));
-    for (overrun, fits) in [(part / 3.0 - 0.1, true), (part / 3.0 + 0.1, false)] {
+    for (overrun, fits) in [(part / 3.0 - 0.005, true), (part / 3.0 + 0.005, false)] {
         let line = first_line(&text, Align::Justify, natural - overrun).0;
-        assert_eq!(line.trim_end(), if fits { &whole } else { &before }, "overrun {overrun:.2} of {part:.2}");
+        assert_eq!(line.trim_end(), if fits { &whole } else { &before }, "overrun {overrun:.3} of {part:.2}");
+    }
+}
+
+/// The part of a word before an optional hyphen has the same exact limit, its hyphen included.
+#[test]
+fn a_hyphenated_part_overruns_a_justified_line_by_no_more_than_a_word() {
+    let before = "a ".repeat(12);
+    let end = |t: &str| first_line(t, Align::Left, 400.0).1;
+    let natural = end(&format!("{before}nnnnnn-"));
+    // Its spaces shrink by a quarter at most, which is less than the word's share here.
+    let room = (end(&format!("{before}n")) - end(&format!("{}n", "a".repeat(12)))) / 4.0;
+    let part = format!("{before}nnnnnn\u{ad}");
+    let text = format!("{part}nnnnnn {}", "tail ".repeat(30));
+    for (overrun, fits) in [(room - 0.005, true), (room + 0.005, false)] {
+        let line = first_line(&text, Align::Justify, natural - overrun).0;
+        assert_eq!(line, if fits { &*part } else { &*before }, "overrun {overrun:.3}");
     }
 }
 

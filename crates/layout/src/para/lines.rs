@@ -1249,8 +1249,11 @@ impl Scan {
         } else {
             0.0
         };
+        // Word keeps to the limit of the shrinking spaces: text a hundredth of a point past it wraps
+        // (docxide-pdf `squeeze-keep-slack`), so there only a thousandth is left for rounding.
+        let limit = self.right_edge + (shrink + 0.001).max(0.01);
         let fits = absorbs
-            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + (shrink + 0.001).max(0.01)
+            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= limit
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
         if !fits && pl.is_edit_boundary(c.start) {
@@ -1281,7 +1284,7 @@ impl Scan {
             return true;
         }
         if c.break_after {
-            self.note_break(bk, pl, c, shrink);
+            self.note_break(bk, pl, c, limit);
         }
         self.j += 1;
         false
@@ -1348,8 +1351,9 @@ impl Scan {
         self.end = if self.j >= n { LineEnd::Para } else { LineEnd::Wrap };
     }
 
-    /// The cluster (already on the line) is followed by a break opportunity, or a hyphenation point.
-    fn note_break(&mut self, bk: &mut Breaker, pl: &ParaLayout, c: &Cluster, shrink: f32) {
+    /// The cluster (already on the line) is followed by a break opportunity, or a hyphenation point,
+    /// where the line may end if its hyphen stays within `limit`.
+    fn note_break(&mut self, bk: &mut Breaker, pl: &ParaLayout, c: &Cluster, limit: f32) {
         let j = self.j;
         if pl.hyph_after.binary_search(&(j as u32)).is_err() {
             self.last_break = Some(j);
@@ -1360,7 +1364,7 @@ impl Scan {
             self.kept_w = self.space_w - (self.x - self.word_from);
         } else if self.hyph_ok
             && !pl.clusters.get(j + 1).is_some_and(|n| n.kind == ClKind::Text && n.g1 <= n.g0)
-            && self.x - line_end_kern(pl, j) + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= self.right_edge + shrink + 0.01
+            && self.x - line_end_kern(pl, j) + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= limit
         {
             self.last_break = Some(j);
         }
