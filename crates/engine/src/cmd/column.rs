@@ -218,6 +218,13 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             s.prefs.paste_adjusts_spacing = adjusts;
             r
         }
+        // A correction is for whole paragraphs, those the block goes through. Its pieces are
+        // places in the text as it was, so the block ends.
+        "review.correctAll" | "review.finishCorrections" | "review.takeCorrection" => {
+            let r = run(s, v)?;
+            s.column = None;
+            Ok(r)
+        }
         _ if mutates => {
             let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
             s.sel = Selection::caret(at);
