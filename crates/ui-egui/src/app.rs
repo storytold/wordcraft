@@ -431,6 +431,8 @@ impl WordApp {
             ctx.request_repaint_after(wait);
         }
         self.report_dirty();
+        let confined = self.agent_roots().is_some();
+        self.recent_details.settle_moves(&mut self.ui.recent, confined, ctx);
         self.save_prefs_step(ctx);
     }
 

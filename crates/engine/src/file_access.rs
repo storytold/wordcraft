@@ -277,6 +277,17 @@ pub(crate) fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
     }
 }
 
+/// Identity for a file the desktop just opened or saved. Do not retain local
+/// filesystem identifiers in automation sessions or when the volume supplies
+/// no usable file number.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn opened_file_identity(path: &Path) -> Option<(u64, u64)> {
+    if current().is_some() {
+        return None;
+    }
+    file_identity(path).ok().filter(|&(_, number)| number != 0)
+}
+
 /// Only accept `canonicalize` (for on-disk case/normalization) when `canon` stays in
 /// `resolved_folder` and refers to the same entry (#9292, #9368, #9396). On Unix and Windows, file
 /// identity (`(dev, ino)`, or volume serial number and file index) covers case folding, Unicode
