@@ -594,7 +594,7 @@ impl<'e> Breaker<'e> {
     /// tallest picture on it (which sits on the baseline).
     fn extents(&self, pl: &ParaLayout, (c0, c1): (usize, usize)) -> Extents {
         let rp = &self.rp;
-        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
+        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, underlined: false, single: 0.0 };
         let mut any = false;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
@@ -615,7 +615,8 @@ impl<'e> Breaker<'e> {
             let holds_text = object.is_some_and(|o| pl.text_objects.contains(&o));
             // So it does below an underlined picture, whose underline is drawn there (Word, 40 pt
             // pictures alone on their lines: 3.3 pt more with Tahoma 16 pt, 5.1 pt with Arial 24 pt).
-            let holds_text = holds_text || (object.is_some() && st.rc.underline != wordcraft_doc::props::Underline::None);
+            // That is no text: the line's spacing treats it as pictures only (`measure`).
+            let underlined = object.is_some() && st.rc.underline != wordcraft_doc::props::Underline::None;
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
             let (a, d, single_h) = if check_box {
@@ -659,6 +660,7 @@ impl<'e> Breaker<'e> {
             // descent) and a check box. A line break ending the line is no text.
             ex.text |=
                 math || check_box || holds_text || !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
+            ex.underlined |= underlined;
         }
         if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
             && let Some(st) = pl.styles.get(self.mark_style as usize)
@@ -672,7 +674,7 @@ impl<'e> Breaker<'e> {
     /// The line's height, baseline and text extent.
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
-        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
+        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, underlined, single } = self.extents(pl, range);
         let mut text_natural = asc + desc;
         let font_desc = desc;
         desc = desc.max(obj_desc);
@@ -703,7 +705,9 @@ impl<'e> Breaker<'e> {
             || (self.lines.len() == 1 && self.lines.first().is_some_and(|l| l.end == LineEnd::PageBreak && break_only(l.c0, l.c1)));
         let labelled = label_here && pl.label.is_some();
         let at_least = matches!(rp.line_spacing, LineSpacing::AtLeast(_)) && self.grid.is_none() && !labelled;
-        let pictures_alone = !text && obj_asc + obj_desc > 0.0 && (spacing.is_some() || at_least);
+        // Pictures and no text; an underline keeps the font's descent below them, so they are not alone.
+        let pictures_only = !text && obj_asc + obj_desc > 0.0 && (spacing.is_some() || at_least);
+        let pictures_alone = pictures_only && !underlined;
         let below = if pictures_alone { obj_desc } else { desc };
         let text_pictures = if pictures_alone {
             obj_asc + obj_desc
@@ -750,7 +754,7 @@ impl<'e> Breaker<'e> {
         let last = range.1.checked_sub(1).and_then(|k| pl.clusters.get(k)).map(|c| c.kind);
         let wrapped = range.1 < self.n && !matches!(last, Some(ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak));
         let line_spacing = match rp.line_spacing {
-            LineSpacing::Multiple(m) if pictures_alone && wrapped && !labelled && !self.layout_2013 => LineSpacing::Multiple(m.min(1.0)),
+            LineSpacing::Multiple(m) if pictures_only && wrapped && !labelled && !self.layout_2013 => LineSpacing::Multiple(m.min(1.0)),
             other => other,
         };
         // Document grid: the line takes whole line pitches, its text centred in them.
@@ -944,6 +948,9 @@ struct Extents {
     obj_desc: f32,
     /// Whether the line holds text besides its pictures (spaces and tabs don't count).
     text: bool,
+    /// Whether a picture on the line is underlined: the font's descent stays below it for the
+    /// underline, though the line holds no text.
+    underlined: bool,
     /// The tallest of its runs' own heights (ascent plus descent): the multiple's leading.
     single: f32,
 }

@@ -322,25 +322,28 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         };
         let double = rc.double_strike || del_mark == Some(DeleteMark::DoubleStrikethrough);
         let struck = rc.strike || double || ins_mark == Some(InsertMark::Strikethrough) || del_mark == Some(DeleteMark::Strikethrough);
-        let spans = if underline != Underline::None || struck { line.spans(run_start, end_k) } else { Vec::new() };
-        for (x0, x1) in spans.into_iter().map(|(a, b)| (x + a, x + b)).filter(|(a, b)| b > a) {
-            if underline != Underline::None {
-                let uy = base - st.shift + st.size * 0.12;
-                let ucolor = rc.underline_color.unwrap_or(color);
-                if underline == Underline::Words {
-                    let words = word_spans(pl, line, (run_start, end_k), x, (x0, x1));
-                    for (a, b) in words {
-                        out.push(Draw::Line { x0: a, y0: uy, x1: b, y1: uy, width: thick, color: ucolor, stroke: Stroke::Solid, alpha, text_bg });
+        let parts = underline_parts(ctx, (run_start, end_k), st, underline != Underline::None);
+        for (k0, k1, ushift) in parts {
+            let spans = if underline != Underline::None || struck { line.spans(k0, k1) } else { Vec::new() };
+            for (x0, x1) in spans.into_iter().map(|(a, b)| (x + a, x + b)).filter(|(a, b)| b > a) {
+                if underline != Underline::None {
+                    let uy = base - ushift + st.size * 0.12;
+                    let ucolor = rc.underline_color.unwrap_or(color);
+                    if underline == Underline::Words {
+                        let words = word_spans(pl, line, (k0, k1), x, (x0, x1));
+                        for (a, b) in words {
+                            out.push(Draw::Line { x0: a, y0: uy, x1: b, y1: uy, width: thick, color: ucolor, stroke: Stroke::Solid, alpha, text_bg });
+                        }
+                    } else {
+                        let w = if underline == Underline::Thick { thick * 2.0 } else { thick };
+                        out.push(Draw::Line { x0, y0: uy, x1, y1: uy, width: w, color: ucolor, stroke: stroke_of(underline), alpha, text_bg });
                     }
-                } else {
-                    let w = if underline == Underline::Thick { thick * 2.0 } else { thick };
-                    out.push(Draw::Line { x0, y0: uy, x1, y1: uy, width: w, color: ucolor, stroke: stroke_of(underline), alpha, text_bg });
                 }
-            }
-            if struck {
-                let sy = base - st.shift - st.size * 0.28;
-                let stroke = if double { Stroke::Double } else { Stroke::Solid };
-                out.push(Draw::Line { x0, y0: sy, x1, y1: sy, width: thick, color, stroke, alpha, text_bg });
+                if struck {
+                    let sy = base - st.shift - st.size * 0.28;
+                    let stroke = if double { Stroke::Double } else { Stroke::Solid };
+                    out.push(Draw::Line { x0, y0: sy, x1, y1: sy, width: thick, color, stroke, alpha, text_bg });
+                }
             }
         }
         // Emphasis marks (Font › Emphasis mark): one over (or under) each character.
@@ -355,6 +358,40 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             }
         }
     }
+}
+
+/// The clusters of a run each underline spans, with how far above the baseline it is drawn from.
+///
+/// An inline picture stays on its run's baseline, raised or lowered only by its position, not by
+/// superscript or subscript: its underline goes below the picture. So in such a run the pictures
+/// are underlined apart from the text, whatever the kind of underline.
+fn underline_parts(
+    ctx: &LineContext<'_, '_, '_>,
+    (k0, k1): (usize, usize),
+    st: &crate::para::StyleRun,
+    underlined: bool,
+) -> Vec<(usize, usize, f32)> {
+    let (pl, rc) = (ctx.pl, &st.rc);
+    let is_picture = |k: usize| {
+        pl.clusters.get(k).is_some_and(
+            |c| matches!(c.kind, ClKind::Object(o) if c.adv > 0.0 && ctx.para.and_then(|p| p.objects.get(o)).is_some_and(InlineObject::is_drawing)),
+        )
+    };
+    let mut parts: Vec<(usize, usize, f32)> = Vec::new();
+    if underlined && rc.vert_align != wordcraft_doc::props::VertAlign::Baseline && (k0..k1).any(is_picture) {
+        let picture_shift = if rc.position.is_finite() { rc.position.clamp(-1584.0, 1584.0) } else { 0.0 };
+        for k in (k0..k1).filter(|k| pl.clusters.get(*k).is_some_and(|c| c.kind != ClKind::Marker)) {
+            let shift = if is_picture(k) { picture_shift } else { st.shift };
+            match parts.last_mut() {
+                Some(part) if part.2 == shift => part.1 = k + 1,
+                _ => parts.push((k, k + 1, shift)),
+            }
+        }
+    }
+    if parts.is_empty() {
+        parts.push((k0, k1, st.shift));
+    }
+    parts
 }
 
 /// An emphasis mark `mark` for a character centred at `cx` on baseline `base`, in a font of
