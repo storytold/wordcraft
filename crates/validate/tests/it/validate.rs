@@ -246,6 +246,8 @@ fn truncated_encrypted_package_is_not_zip() {
         let start = move_directory_sector_last(&mut f, ss, nth);
         cut.push(f[..start + keep].to_vec());
         if version == V4 {
+            // Cut between two entries, before that of `EncryptionInfo`.
+            cut.push(f[..start + 2 * 128].to_vec());
             // A writer that does not pad the last sector ends the file after the last entry.
             intact.push(f[..start + 3 * 128].to_vec());
         }

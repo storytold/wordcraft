@@ -526,10 +526,16 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     };
     // `craft_cfb` opens a file cut inside its directory, without the entries after the cut, which
     // could include `EncryptionInfo`. Without the partial last sector, such a file no longer opens.
-    // A last sector of whole directory entries (128 bytes) may be one its writer did not pad.
+    // A last sector of whole directory entries (128 bytes) may be one its writer did not pad, or a
+    // cut between two entries. `craft_cfb` ignores a link to a missing entry, so pad the sector with
+    // zeros: a lost entry that is still linked then reads as one linking to the root, and the open fails.
     const ENTRY: usize = 128;
-    let last = bytes.len() % cf.sector_size();
-    let directory_whole = last.is_multiple_of(ENTRY) || bytes.get(..bytes.len() - last).is_some_and(|b| craft_cfb::CompoundFile::open(b).is_ok());
+    let sector = cf.sector_size();
+    let last = bytes.len() % sector;
+    let opens = |b: &[u8]| craft_cfb::CompoundFile::open(b).is_ok();
+    let directory_whole = last == 0
+        || bytes.get(..bytes.len() - last).is_some_and(opens)
+        || (last.is_multiple_of(ENTRY) && opens(&[bytes, &vec![0; sector - last]].concat()));
     let complete = |name: &str, least: u64| {
         let stream = cf.find(name).ok().and_then(|id| Some((id, cf.entry(id)?.size)));
         stream.is_some_and(|(id, size)| size >= least && cf.copy_stream_range(id, 0, size, std::io::sink()).is_ok())
