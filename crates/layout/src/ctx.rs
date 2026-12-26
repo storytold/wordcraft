@@ -83,7 +83,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) header_tables: HashMap<(usize, u32, bool), Vec<Rect>>,
     /// Heights of text boxes that resize to fit their text, by story, width and page fields,
     /// worked out once per matching layout context ([`textbox::fitted_height`]).
-    pub(crate) fitted: HashMap<(u32, u32, (u32, u32, u32, u32, u64, wordcraft_doc::section::NumFormat)), Option<f32>>,
+    pub(crate) fitted: Journaled<(u32, u32, (u32, u32, u32, u32, u64, wordcraft_doc::section::NumFormat)), Option<f32>>,
     /// Each body float's latest placement: on which page and with what wrap area, when it is
     /// above its anchor paragraph with text before it ([`EarlyFloats`]).
     pub(crate) floats_above: HashMap<(usize, usize), Option<(usize, WrapArea)>>,
@@ -94,8 +94,75 @@ pub(crate) struct Ctx<'a> {
     /// Items re-placed as repeated table header rows so far, in the whole layout (see
     /// [`MAX_HEADER_ITEMS`]).
     pub(crate) header_repeats: usize,
+    /// While a table is laid out: the column widths autofit gave the tables in it (and it), so a
+    /// table measured or laid out again from the same widths isn't fitted again
+    /// ([`crate::table::FittedColumns`]).
+    pub(crate) fitted_columns: Option<crate::table::FittedColumns>,
+    /// The text boxes shown while turned table cells are laid out, to show them again when a
+    /// cell is laid out again ([`textbox::Takes`]).
+    pub(crate) takes: textbox::Takes,
 }
 
+/// A map that keeps the order its keys were added in, so that the keys added since a point can
+/// be taken out again ([`Ctx::measure`]).
+pub(crate) struct Journaled<K, V> {
+    map: HashMap<K, V>,
+    added: Vec<K>,
+}
+
+impl<K, V> Default for Journaled<K, V> {
+    fn default() -> Self {
+        Journaled { map: HashMap::new(), added: Vec::new() }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> Journaled<K, V> {
+    pub(crate) fn get(&self, k: &K) -> Option<&V> {
+        self.map.get(k)
+    }
+
+    pub(crate) fn contains_key(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Add `v` under `k` (a key not there yet).
+    pub(crate) fn insert(&mut self, k: K, v: V) {
+        if self.map.insert(k.clone(), v).is_none() {
+            self.added.push(k);
+        }
+    }
+
+    /// Where the keys added from now on start, for [`Journaled::rollback`].
+    pub(crate) fn mark(&self) -> usize {
+        self.added.len()
+    }
+
+    /// Take out the keys added since `mark`.
+    pub(crate) fn rollback(&mut self, mark: usize) {
+        for k in self.added.drain(mark.min(self.added.len())..) {
+            self.map.remove(&k);
+        }
+    }
+}
+
+/// What laying something out changes in the state the layout kept carries on with: list numbers,
+/// the equation count, the text-box budget, linked boxes' chains split, the heights of text boxes
+/// that resize to fit their text, and a header's floats placed on the page. Taken before a layout
+/// made only to measure and put back after it ([`Ctx::measure`]), so the layout kept counts,
+/// splits, sizes and places everything itself, once, in its own state.
+pub(crate) struct Retained {
+    counters: Counters,
+    eq_count: u32,
+    boxes: wordcraft_doc::BoxBudget,
+    splits: usize,
+    fitted: usize,
+    pin: Option<(usize, usize, HashSet<(Vec<u32>, usize)>)>,
+}
 /// A paragraph going on from the line of the one before, whose mark is hidden (#3986): a copy of
 /// the document's, which keeps its revision, given the space before that puts its text on that
 /// line's baseline.
@@ -472,6 +539,47 @@ impl Ctx<'_> {
         out
     }
 
+    /// The state the layout carries on with, to go back to with [`Ctx::rewind`]; `measuring`
+    /// marks the layouts until then as ones that only measure ([`wordcraft_doc::BoxBudget`]).
+    pub(crate) fn retained(&mut self, measuring: bool) -> Retained {
+        Retained {
+            counters: self.counters.clone(),
+            eq_count: self.eq_count,
+            boxes: if measuring { self.boxes.start_measuring() } else { self.boxes.clone() },
+            splits: self.chains.mark(),
+            fitted: self.fitted.mark(),
+            pin: self.pin.as_ref().map(|p| (p.behind.len(), p.front.len(), p.seen.clone())),
+        }
+    }
+
+    /// Go back to `r` ([`Ctx::retained`]): what was counted, split, sized and placed since is
+    /// forgotten (the text-box work done stays counted).
+    pub(crate) fn rewind(&mut self, r: Retained) {
+        (self.counters, self.eq_count) = (r.counters, r.eq_count);
+        self.boxes.restore(r.boxes);
+        self.chains.rollback(r.splits);
+        self.fitted.rollback(r.fitted);
+        if let (Some(p), Some((behind, front, seen))) = (self.pin.as_mut(), r.pin) {
+            p.behind.truncate(behind);
+            p.front.truncate(front);
+            p.seen = seen;
+        }
+    }
+
+    /// Keep what was laid out since `r` ([`Ctx::retained`] made measuring): the layouts after it
+    /// are only no longer ones that measure.
+    pub(crate) fn keep(&mut self, r: Retained) {
+        self.boxes.stop_measuring(&r.boxes);
+    }
+
+    /// Run `f` as a layout made only to measure: the state the layout kept carries on with is
+    /// left as it was ([`Retained`]).
+    pub(crate) fn measure<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let r = self.retained(true);
+        let out = f(self);
+        self.rewind(r);
+        out
+    }
     /// The height of text box `id`, `w` wide, when it resizes to fit its text (once per layout).
     fn fitted_height(&mut self, id: u32, w: f32) -> Option<f32> {
         let key = (id, w.to_bits(), self.fields.page_key());
@@ -673,6 +781,8 @@ mod tests {
             hf: Arc::new(HfLinks::new(doc.sections())),
             alphas: Default::default(),
             header_repeats: 0,
+            fitted_columns: None,
+            takes: Default::default(),
         };
 
         ctx.fitted_boxes(&p);

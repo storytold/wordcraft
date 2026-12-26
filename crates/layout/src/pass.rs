@@ -118,7 +118,7 @@ fn new_ctx<'a>(
         stacked_marks: Vec::new(),
         mirror: false,
         table_keys: Vec::new(),
-        fitted: HashMap::new(),
+        fitted: Default::default(),
         header_tables: HashMap::new(),
         footer_wraps: HashMap::new(),
         pin: None,
@@ -126,6 +126,8 @@ fn new_ctx<'a>(
         hf: Arc::new(HfLinks::new(doc.sections())),
         alphas: Default::default(),
         header_repeats: 0,
+        fitted_columns: None,
+        takes: Default::default(),
     }
 }
 

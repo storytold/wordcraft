@@ -35,16 +35,34 @@ pub const MAX_TEXT_BOX_DEPTH: usize = 4;
 /// shapes all show that same box, or chains of boxes each showing the next many times, would
 /// otherwise grow exponentially.) Outermost boxes aren't capped: their number is the document's
 /// (or its pages', for headers), so the work stays linear and no box is left blank for budget.
-#[derive(Debug, Default)]
+/// A layout that only measures ([`BoxBudget::start_measuring`]) gives the boxes it counted back
+/// when it is done ([`BoxBudget::restore`]), so the layout kept can show them all; the expanding
+/// it did stays counted as work, never given back, and measuring stops at
+/// [`BoxBudget::MAX_NESTED_WORK`]: that bounds the work of measuring inside an outermost box
+/// however many times it is measured. The layout kept never gives boxes back (a turned table cell
+/// laid out again shows the boxes its first layout showed without expanding them again:
+/// `wordcraft_layout`'s `Takes`), so it expands at most [`BoxBudget::MAX_NESTED`] inside an
+/// outermost box, and only measuring is refused for work: whether the layout kept shows a box
+/// doesn't depend on how much measuring went before. The work inside an outermost box is at most
+/// `MAX_NESTED_WORK + MAX_NESTED`.
+#[derive(Debug, Default, Clone)]
 pub struct BoxBudget {
     open: Vec<u32>,
     nested: usize,
     total: usize,
+    /// Boxes expanded inside the outermost box, by layouts that only measure too: never given back.
+    work: usize,
+    /// Layouts that only measure under way.
+    measuring: usize,
 }
 
 impl BoxBudget {
     /// Boxes expanded inside one outermost box.
     pub const MAX_NESTED: usize = 64;
+    /// Boxes expanded inside one outermost box, counting layouts that only measure, past which
+    /// those layouts expand no more: a few layouts of each of [`BoxBudget::MAX_NESTED`] boxes (a
+    /// turned table cell is measured for its column and its row before it is laid out).
+    pub const MAX_NESTED_WORK: usize = 8 * Self::MAX_NESTED;
 
     /// Start expanding text box story `id`; false if it mustn't be (pair a true with `leave`).
     pub fn enter(&mut self, id: u32) -> bool {
@@ -52,11 +70,12 @@ impl BoxBudget {
             return false;
         }
         if self.open.is_empty() {
-            self.nested = 0;
-        } else if self.nested >= Self::MAX_NESTED {
+            (self.nested, self.work) = (0, 0);
+        } else if self.nested >= Self::MAX_NESTED || (self.measuring > 0 && self.work >= Self::MAX_NESTED_WORK) {
             return false;
         } else {
             self.nested += 1;
+            self.work += 1;
         }
         self.total += 1;
         self.open.push(id);
@@ -76,5 +95,83 @@ impl BoxBudget {
     /// Boxes expanded so far.
     pub fn total(&self) -> usize {
         self.total
+    }
+
+    /// Whether a layout that only measures is under way.
+    pub fn measuring(&self) -> bool {
+        self.measuring > 0
+    }
+
+    /// Start a layout that only measures: the budget as it is now, to go back to with
+    /// [`BoxBudget::restore`] when it is done.
+    pub fn start_measuring(&mut self) -> BoxBudget {
+        let now = self.clone();
+        self.measuring += 1;
+        now
+    }
+
+    /// End the layout that only measures started at `then` ([`BoxBudget::start_measuring`])
+    /// keeping what it counted: it turns out to be the layout kept.
+    pub fn stop_measuring(&mut self, then: &BoxBudget) {
+        self.measuring = then.measuring;
+    }
+
+    /// Go back to `then` (an earlier copy of the budget): the boxes counted and open, and the
+    /// layouts measuring, are as they were then. The work done stays counted.
+    pub fn restore(&mut self, then: BoxBudget) {
+        let work = self.work;
+        *self = then;
+        self.work = work;
+    }
+
+    /// What decides which boxes [`BoxBudget::enter`] lets in from here: the boxes open, and inside
+    /// an outermost box the boxes counted in it and, while measuring, the work done in it
+    /// (nothing outside boxes).
+    pub fn admission(&self) -> (Vec<u32>, usize, Option<usize>) {
+        if self.open.is_empty() { (Vec::new(), 0, None) } else { (self.open.clone(), self.nested, (self.measuring > 0).then_some(self.work)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BoxBudget;
+
+    /// Expand `n` boxes inside the open outermost box; how many it lets in.
+    fn expand(budget: &mut BoxBudget, n: usize) -> usize {
+        (0..n)
+            .filter(|k| {
+                let entered = budget.enter(2 + *k as u32);
+                if entered {
+                    budget.leave();
+                }
+                entered
+            })
+            .count()
+    }
+
+    #[test]
+    fn measuring_gives_boxes_back_but_not_the_work() {
+        let mut budget = BoxBudget::default();
+        assert!(budget.enter(1));
+        let mut shown = 0;
+        for _ in 0..BoxBudget::MAX_NESTED_WORK {
+            let then = budget.start_measuring();
+            shown = expand(&mut budget, BoxBudget::MAX_NESTED);
+            budget.restore(then);
+            if shown == 0 {
+                break;
+            }
+        }
+        assert_eq!(shown, 0, "the work allowance runs out however often the counts are given back");
+        // The layout kept still shows its boxes, MAX_NESTED of them: only measuring is refused
+        // for the work, and the layout kept gives nothing back.
+        assert_eq!(expand(&mut budget, BoxBudget::MAX_NESTED + 1), BoxBudget::MAX_NESTED);
+        assert_eq!(expand(&mut budget, 1), 0, "the layout kept stops at MAX_NESTED");
+        budget.leave();
+        // A new outermost box has its own allowance.
+        assert!(budget.enter(1));
+        let then = budget.start_measuring();
+        assert_eq!(expand(&mut budget, BoxBudget::MAX_NESTED + 1), BoxBudget::MAX_NESTED);
+        budget.restore(then);
     }
 }
