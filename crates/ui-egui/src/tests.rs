@@ -4681,6 +4681,69 @@ fn a_paste_onto_the_focused_page_inserts_one_picture() {
     assert_eq!(object_count(h.state_mut()), 1, "once");
 }
 
+/// The browser's paste of another program's formatted copy (#4537): eframe's event carries the text, and the formats
+/// arrive as an offer. They paste once, with the formatting, and only where the text goes.
+#[test]
+fn a_browser_paste_keeps_the_formatting_offered_with_its_text() {
+    use craft::platform::clipboard::{Clipboard, EventClipboard, Flavor, HTML, TEXT};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let ctrl = egui::Modifiers { ctrl: !cfg!(target_os = "macos"), mac_cmd: cfg!(target_os = "macos"), command: true, ..Default::default() };
+    let v = |modifiers| egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers };
+    let paste = || egui::Event::Paste("word".into());
+    let offer = || vec![Flavor::new(HTML, b"<b>word</b>".to_vec()), Flavor::new(TEXT, b"word".to_vec())];
+    // (what, events, offers queued by them, the document afterwards, whether the caret is in bold)
+    let cases = [
+        ("Mod+V", vec![v(ctrl), paste()], 1, "word", true),
+        ("the browser's menu", vec![paste()], 1, "word", true),
+        ("Mod+V held, its offers arriving over two frames", vec![v(ctrl), paste(), paste()], 2, "word", true),
+        ("text alone", vec![v(ctrl), paste()], 0, "word", false),
+    ];
+    for (what, events, offers, want, bold) in cases {
+        for (dialog, ignored) in [(false, false), (true, false), (false, true)] {
+            let (clock, late) = (std::sync::Arc::new(AtomicU64::new(0)), std::rc::Rc::new(std::cell::RefCell::new(None)));
+            let (pass, out) = (clock.clone(), late.clone());
+            let spec = move || {
+                let pass = pass.clone();
+                let clipboard = EventClipboard::new(move || pass.load(Ordering::Relaxed), |_| Ok(0));
+                *out.borrow_mut() = Some(clipboard.late_offers());
+                crate::test_harness::install_spec().clipboard(Clipboard::new(clipboard))
+            };
+            let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+            let frame = |h: &mut egui_kittest::Harness<'static, WordApp>, events: Vec<egui::Event>| {
+                clock.fetch_add(1, Ordering::Relaxed);
+                h.input_mut().events.extend(events);
+                h.step();
+            };
+            for _ in 0..6 {
+                frame(&mut h, Vec::new());
+            }
+            if dialog {
+                h.state_mut().run("ui.dialog", json!({"name": "find"})).unwrap();
+                frame(&mut h, Vec::new());
+                frame(&mut h, Vec::new());
+            }
+            // The paste event that follows Mod+Shift+V, which pasted formatting, is dropped (#5616).
+            h.state_mut().canvas.ignore_next_paste = ignored;
+            for _ in 0..offers {
+                late.borrow().as_ref().unwrap().offer(offer());
+            }
+            let held = if events.len() > 1 { ctrl } else { egui::Modifiers::NONE };
+            let mut events = events.clone();
+            events.insert(0, egui::Event::ModifiersChanged(held));
+            frame(&mut h, events);
+            frame(&mut h, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+            for _ in 0..3 {
+                frame(&mut h, Vec::new());
+            }
+            let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+            let is_bold = h.state_mut().run("format.state", json!({})).unwrap()["bold"] == json!(true);
+            // A dropped or misdirected paste leaves the document alone.
+            let (want, bold) = if dialog || ignored { ("", false) } else { (want, bold) };
+            assert_eq!((text.trim_end(), is_bold), (want, bold), "{what}, dialog: {dialog}, ignored: {ignored}");
+        }
+    }
+}
+
 /// A pending Change Picture replaces the selected image instead of inserting (#147).
 #[test]
 fn change_picture_replaces_instead_of_inserting() {

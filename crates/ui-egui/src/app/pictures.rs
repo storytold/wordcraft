@@ -74,7 +74,9 @@ impl WordApp {
     /// ignores a picture). `arrived` holds in every pass of the frame, so this runs once per
     /// frame, from `frame_input`.
     pub(crate) fn paste_arrived(&mut self, ctx: &egui::Context) {
-        if !ClipboardHandle::of(ctx).arrived() {
+        let clipboard = ClipboardHandle::of(ctx);
+        // Formats offered with their text belong to the paste event that carries the text, and that one pastes (#4537).
+        if !clipboard.arrived() || clipboard.has(&[craft::platform::clipboard::TEXT]) {
             return;
         }
         if std::mem::take(&mut self.canvas.ignore_next_paste) {
