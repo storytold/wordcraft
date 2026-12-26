@@ -23227,10 +23227,11 @@ fn stacked_marks_past_the_bottom_draw_no_label() {
     assert_eq!(l.caret(&Pos::body(marks + 1, 0)).unwrap().page, 1, "End still starts page 2");
 }
 
-/// An empty mark after a text paragraph that itself closes a continuous section takes no room,
-/// as after any text: only marks after an empty mark stack (#3907 review).
+/// An empty mark alone in its section keeps its line and the space after it; one after its
+/// section's text takes no room. Word's PDFs of docxide-pdf `case94` and `case95`, which differ
+/// only in whether the text above closes a section of its own.
 #[test]
-fn an_empty_mark_after_a_text_section_mark_stays_quiet() {
+fn an_empty_mark_alone_in_a_continuous_section_keeps_its_line() {
     use wordcraft_doc::section::{SectionProps, SectionStart};
     let gap = |text_closes: bool| {
         let mut d = Document::from_text("Start\n\nEnd");
@@ -23238,12 +23239,14 @@ fn an_empty_mark_after_a_text_section_mark_stays_quiet() {
         if text_closes {
             d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = cont();
         }
-        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = cont();
+        let mark = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        mark.section = cont();
+        mark.props.space_after = Some(30.0);
         d.last_section.start = SectionStart::Continuous;
         let l = lay(&d);
         l.caret(&Pos::body(2, 0)).unwrap().top - l.caret(&Pos::body(0, 0)).unwrap().top
     };
-    assert!((gap(true) - gap(false)).abs() < 0.01, "text closing a section: {}, plain text: {}", gap(true), gap(false));
+    assert!(gap(true) > gap(false) + 30.0, "alone in its section: {}, after text: {}", gap(true), gap(false));
 }
 
 /// An empty list paragraph closing a continuous section takes no room, but as a list item it still
@@ -23343,15 +23346,16 @@ fn an_empty_list_mark_closing_a_continuous_section_takes_the_space_after_above()
 /// dpkruse's Genuine Steps Certificate (#3907 review): a bulleted text paragraph closes a
 /// two-column continuous section, then an empty bulleted paragraph closes another. Word draws no
 /// bullet for the empty one wherever the text above ends, down to the foot of the page.
+/// Neither does one keeping its line under a single column.
 #[test]
 fn an_empty_bulleted_mark_after_a_bulleted_section_closer_draws_no_bullet() {
     use wordcraft_doc::ListKind;
     use wordcraft_doc::section::{SectionProps, SectionStart};
-    for filler in (40..140).step_by(3) {
+    for (cols, filler) in [1, 2].into_iter().flat_map(|cols| (40..140).step_by(3).map(move |filler| (cols, filler))) {
         let mut d = Document::from_text(&format!("{}file this form\n\nFailure to comply", "Instructions\n".repeat(filler)));
         let id = Arc::make_mut(&mut d.numbering).add_list(ListKind::Bullet);
         let mut two = SectionProps { start: SectionStart::Continuous, ..Default::default() };
-        two.columns.count = 2;
+        two.columns.count = cols;
         for i in [filler, filler + 1] {
             let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
             p.section = Some(Box::new(two.clone()));
@@ -23365,13 +23369,13 @@ fn an_empty_bulleted_mark_after_a_bulleted_section_closer_draws_no_bullet() {
             .flat_map(|page| &page.items)
             .filter(|it| matches!(it, Placed::Lines { path, para, .. } if *path == Path::top(filler + 1) && para.label.is_some()))
             .count();
-        assert_eq!(bullets, 0, "{filler} lines above: the empty mark draws no bullet");
+        assert_eq!(bullets, 0, "{cols} columns, {filler} lines above: the empty mark draws no bullet");
         let text = l
             .pages
             .iter()
             .flat_map(|page| &page.items)
             .any(|it| matches!(it, Placed::Lines { path, para, .. } if *path == Path::top(filler) && para.label.is_some()));
-        assert!(text, "{filler} lines above: the text closer keeps its bullet");
+        assert!(text, "{cols} columns, {filler} lines above: the text closer keeps its bullet");
     }
 }
 
