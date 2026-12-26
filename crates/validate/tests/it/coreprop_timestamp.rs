@@ -3220,3 +3220,139 @@ fn coreprop_timestamp_alternate_content_skipped_timestamps_are_recorded() {
     assert_eq!(pressured.coverage_notes.len(), 10_000);
     assert_abstain_note("pressured mc:AlternateContent", &pressured, "docProps/core.xml", "dcterms:created", "appears inside mc:AlternateContent");
 }
+
+#[test]
+fn coreprop_timestamp_alternate_content_respects_direct_child_scope() {
+    let wrap_mc_dc = |inner: &str| {
+        format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                "{inner}",
+                r#"</cp:coreProperties>"#,
+            ),
+            inner = inner,
+        )
+    };
+    let assert_out_of_scope_pass = |label: &str, inner: &str| {
+        let rep = validate(&doc_with_core_xml(&wrap_mc_dc(inner)));
+        assert_eq!(rep.verdict, Verdict::Pass, "{label}: {rep:?}");
+        assert!(rep.findings.is_empty(), "{label}: {:?}", rep.findings);
+        assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {rep:?}");
+        assert!(
+            !rep.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP")),
+            "{label} should not emit COREPROP-TIMESTAMP note: {:?}",
+            rep.coverage_notes
+        );
+    };
+
+    // Negative controls: ordinary (non-MC) ancestor separates the candidate from cp:coreProperties,
+    // so selecting the MC branch would still not yield a direct child of cp:coreProperties.
+    assert_out_of_scope_pass(
+        "Fallback-inside-description (empty created)",
+        r#"<dc:description><mc:AlternateContent><mc:Fallback><dcterms:created xsi:type="dcterms:W3CDTF"/></mc:Fallback></mc:AlternateContent></dc:description>"#,
+    );
+    assert_out_of_scope_pass(
+        "Fallback-inside-description (paired modified)",
+        r#"<dc:description><mc:AlternateContent><mc:Fallback><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></mc:Fallback></mc:AlternateContent></dc:description>"#,
+    );
+    assert_out_of_scope_pass(
+        "description-inside-Fallback (empty created)",
+        r#"<mc:AlternateContent><mc:Fallback><dc:description><dcterms:created xsi:type="dcterms:W3CDTF"/></dc:description></mc:Fallback></mc:AlternateContent>"#,
+    );
+    assert_out_of_scope_pass(
+        "description-inside-Fallback (paired modified)",
+        r#"<mc:AlternateContent><mc:Fallback><dc:description><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></dc:description></mc:Fallback></mc:AlternateContent>"#,
+    );
+    // MC-wrappers-removed control restores Pass with no coverage notes at all.
+    for (label, inner) in [
+        ("MC wrappers removed (empty created)", r#"<dc:description><dcterms:created xsi:type="dcterms:W3CDTF"/></dc:description>"#),
+        (
+            "MC wrappers removed (paired modified)",
+            r#"<dc:description><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></dc:description>"#,
+        ),
+    ] {
+        let rep = validate(&doc_with_core_xml(&wrap_mc_dc(inner)));
+        assert_eq!(rep.verdict, Verdict::Pass, "{label}: {rep:?}");
+        assert!(rep.findings.is_empty(), "{label}: {:?}", rep.findings);
+        assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {rep:?}");
+        assert!(rep.coverage_notes.is_empty(), "{label}: {:?}", rep.coverage_notes);
+    }
+
+    // Ordinary ancestor sandwiched between outer and inner MC blocks, stray mc:Fallback outside
+    // mc:AlternateContent, and foreign-namespace Fallback inside mc:Fallback stay out of scope.
+    assert_out_of_scope_pass(
+        "description between nested mc:AlternateContent",
+        concat!(
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"><dc:description>"#,
+            r#"<mc:AlternateContent><mc:Fallback><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></mc:Fallback></mc:AlternateContent>"#,
+            r#"</dc:description></mc:Choice></mc:AlternateContent>"#,
+        ),
+    );
+    assert_out_of_scope_pass(
+        "stray mc:Fallback outside mc:AlternateContent",
+        r#"<mc:Fallback><mc:AlternateContent><mc:Fallback><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></mc:Fallback></mc:AlternateContent></mc:Fallback>"#,
+    );
+    assert_out_of_scope_pass(
+        "foreign-namespace Fallback inside mc:Fallback",
+        r#"<mc:AlternateContent><mc:Fallback><x:Fallback xmlns:x="urn:not-mc"><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></x:Fallback></mc:Fallback></mc:AlternateContent>"#,
+    );
+    assert_out_of_scope_pass(
+        "non-wrapper MC-namespace element inside mc:Fallback",
+        r#"<mc:AlternateContent><mc:Fallback><mc:Unknown><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></mc:Unknown></mc:Fallback></mc:AlternateContent>"#,
+    );
+
+    // Closing an ordinary ancestor restores direct-branch tracking for subsequent siblings
+    // (both inside the same mc:Fallback and in a following mc:AlternateContent).
+    for (label, inner) in [
+        (
+            "sibling after description inside same Fallback",
+            concat!(
+                r#"<mc:AlternateContent><mc:Fallback>"#,
+                r#"<dc:description><dcterms:created xsi:type="dcterms:W3CDTF"/></dc:description>"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+                r#"</mc:Fallback></mc:AlternateContent>"#,
+            ),
+        ),
+        (
+            "direct AlternateContent following description-wrapped AlternateContent",
+            concat!(
+                r#"<dc:description><mc:AlternateContent><mc:Fallback><dcterms:created xsi:type="dcterms:W3CDTF"/></mc:Fallback></mc:AlternateContent></dc:description>"#,
+                r#"<mc:AlternateContent><mc:Fallback><dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified></mc:Fallback></mc:AlternateContent>"#,
+            ),
+        ),
+        (
+            "candidate nested inside another candidate inside Fallback",
+            concat!(
+                r#"<mc:AlternateContent><mc:Fallback>"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF"><dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created></dcterms:modified>"#,
+                r#"</mc:Fallback></mc:AlternateContent>"#,
+            ),
+        ),
+    ] {
+        let rep = validate(&doc_with_core_xml(&wrap_mc_dc(inner)));
+        assert_eq!(rep.verdict, Verdict::Incomplete, "{label}: {rep:?}");
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {rep:?}");
+        assert_abstain_note(label, &rep, "docProps/core.xml", "dcterms:modified", "appears inside mc:AlternateContent");
+        assert!(
+            !rep.coverage_notes.iter().any(|n| n.contains("dcterms:created")),
+            "{label} must not record nested dcterms:created abstain: {:?}",
+            rep.coverage_notes
+        );
+    }
+
+    // Nested MC wrappers alone (with no ordinary ancestor) still abstain on both empty and paired candidates.
+    let nested_mc_empty = concat!(
+        r#"<mc:AlternateContent><mc:Choice Requires="w14">"#,
+        r#"<mc:AlternateContent><mc:Fallback><dcterms:created xsi:type="dcterms:W3CDTF"/></mc:Fallback></mc:AlternateContent>"#,
+        r#"</mc:Choice></mc:AlternateContent>"#,
+    );
+    let rep_nested_mc = validate(&doc_with_core_xml(&wrap_mc_dc(nested_mc_empty)));
+    assert_eq!(rep_nested_mc.verdict, Verdict::Incomplete, "nested MC empty created: {rep_nested_mc:?}");
+    assert!(!rep_nested_mc.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_nested_mc:?}");
+    assert_abstain_note("nested MC empty created", &rep_nested_mc, "docProps/core.xml", "dcterms:created", "appears inside mc:AlternateContent");
+}

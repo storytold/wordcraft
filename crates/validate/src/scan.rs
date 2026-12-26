@@ -6463,12 +6463,23 @@ fn is_core_properties_root(id: &ElemId<'_>) -> bool {
     id.ns == Some(NS_CORE_PROPS.as_bytes()) && id.local == "coreProperties"
 }
 
+/// Whether an element identity is a Markup Compatibility wrapper (`mc:AlternateContent`,
+/// `mc:Choice`, or `mc:Fallback`) whose unwrapping leaves its children at the enclosing depth.
+fn is_mc_wrapper(id: &ElemId<'_>) -> bool {
+    id.ns == Some(NS_MC.as_bytes()) && matches!(id.local.as_str(), "AlternateContent" | "Choice" | "Fallback")
+}
+
 /// Streaming state for [`parse_coreprops_timestamps`].
 struct CorePropsWalk {
     depth: usize,
     roots: usize,
     in_root: bool,
     foreign_root: bool,
+    /// Shallowest open non-MC ancestor depth strictly below `cp:coreProperties` (`>= 2`).
+    /// While `Some(_)`, an ordinary element separates any descendant from the core root,
+    /// so candidates inside skipped `mc:AlternateContent` branches lie outside the direct-child
+    /// carrier contract.
+    ordinary_ancestor_depth: Option<usize>,
     alt_skipped_created: usize,
     alt_skipped_modified: usize,
     active: Option<CoreTimestamp>,
@@ -6504,21 +6515,27 @@ impl CorePropsWalk {
             AuxOpen::Skip => {
                 if self.depth == 1 {
                     self.foreign_root = true;
-                } else if self.in_root
-                    && let Some(kind) = skipped_alt_core_timestamp_kind(e, res)?
-                {
-                    self.record_alt_skipped(kind);
+                } else if self.in_root && self.ordinary_ancestor_depth.is_none() {
+                    let id = resolve_elem(res, e.name());
+                    if !is_mc_wrapper(&id) {
+                        if let Some(kind) = skipped_alt_core_timestamp_kind(&id, e, res)? {
+                            self.record_alt_skipped(kind);
+                        }
+                        self.ordinary_ancestor_depth = Some(self.depth);
+                    }
                 }
             }
             AuxOpen::Process(id, attrs) => {
                 if self.depth == 1 {
                     self.in_root = is_core_properties_root(&id);
                     self.foreign_root = !self.in_root;
-                } else if self.depth == 2
-                    && self.in_root
-                    && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
-                {
-                    self.active = Some(CoreTimestamp::new(kind));
+                } else if self.in_root {
+                    if self.depth == 2
+                        && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
+                    {
+                        self.active = Some(CoreTimestamp::new(kind));
+                    }
+                    self.ordinary_ancestor_depth.get_or_insert(self.depth);
                 }
             }
         }
@@ -6553,10 +6570,11 @@ impl CorePropsWalk {
             AuxOpen::Skip => {
                 if self.depth == 0 {
                     self.foreign_root = true;
-                } else if self.in_root
-                    && let Some(kind) = skipped_alt_core_timestamp_kind(e, res)?
-                {
-                    self.record_alt_skipped(kind);
+                } else if self.in_root && self.ordinary_ancestor_depth.is_none() {
+                    let id = resolve_elem(res, e.name());
+                    if let Some(kind) = skipped_alt_core_timestamp_kind(&id, e, res)? {
+                        self.record_alt_skipped(kind);
+                    }
                 }
             }
             AuxOpen::Process(id, attrs) => {
@@ -6590,9 +6608,13 @@ impl CorePropsWalk {
             alt.close(local);
         }
         guard.leave();
+        if self.ordinary_ancestor_depth == Some(self.depth) {
+            self.ordinary_ancestor_depth = None;
+        }
         self.depth = self.depth.saturating_sub(1);
         if self.depth == 0 {
             self.in_root = false;
+            self.ordinary_ancestor_depth = None;
         }
         finished
     }
@@ -6881,6 +6903,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
             roots: 0,
             in_root: false,
             foreign_root: false,
+            ordinary_ancestor_depth: None,
             alt_skipped_created: 0,
             alt_skipped_modified: 0,
             active: None,
@@ -6999,13 +7022,12 @@ fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: us
 /// Identify a `dcterms:created` or `dcterms:modified` element skipped under `mc:AlternateContent`
 /// whose `xsi:type` resolves to `{NS_DCTERMS}W3CDTF`.
 /// Returns `None` if reading attributes fails (malformed XML).
-fn skipped_alt_core_timestamp_kind(e: &BytesStart<'_>, res: &NamespaceResolver) -> Option<Option<CoreTimestampKind>> {
-    let id = resolve_elem(res, e.name());
+fn skipped_alt_core_timestamp_kind(id: &ElemId<'_>, e: &BytesStart<'_>, res: &NamespaceResolver) -> Option<Option<CoreTimestampKind>> {
     if id.ns != Some(NS_DCTERMS.as_bytes()) || !matches!(id.local.as_str(), "created" | "modified") {
         return Some(None);
     }
     let attrs = attrs_of(e)?;
-    Some(core_timestamp_kind(&id, &attrs, res))
+    Some(core_timestamp_kind(id, &attrs, res))
 }
 
 /// Match `dcterms:created` or `dcterms:modified` carrying `xsi:type` resolved to `{NS_DCTERMS}W3CDTF`.
