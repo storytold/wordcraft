@@ -189,11 +189,28 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .show(ui);
     });
     row.group(RibbonGroup::new("view.macros", tl!("Macros").to_string(), IconId::new("macros").into()), |ui| {
-        Button::command(CommandRef::new("tools.macros"))
-            .label(tl!("Macros").to_string())
-            .icon(IconId::new("macros"))
-            .arrangement(Arrangement::Stacked)
-            .show(ui);
+        // One big button keeps the Window group from folding (V1.14). The dropdown stays where it
+        // was; the same four tools also have a Home group, but the macro entry remains here.
+        SplitButton::<bool>::command(
+            CommandRef::new("tools.macros"),
+            SplitMenu::Body(Box::new(|ui, _| {
+                for (label, id) in [
+                    ("Macros…", "tools.macros"),
+                    ("Apply Heading Styles", "tools.applyHeadingStyles"),
+                    ("Clean Manual Numbering", "tools.cleanManualNumbering"),
+                    ("Clean Unused Styles", "tools.cleanUnusedStyles"),
+                    ("Select All Tables", "tools.selectAllTables"),
+                ] {
+                    // Explicit one-line tooltip: without it the command's registered location and
+                    // label are appended below the row's own label, which reads as a shifted tip.
+                    MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).tooltip(tl!(label).to_string()).show(ui);
+                }
+            })),
+        )
+        .label(tl!("Macros").to_string())
+        .icon(IconId::new("macros"))
+        .arrangement(Arrangement::Stacked)
+        .show(ui);
     });
     row.group(RibbonGroup::new("view.templates", tl!("Templates").to_string(), crate::icons::spec("documentTemplate")), |ui| {
         Button::command(CommandRef::new("tools.templates"))
