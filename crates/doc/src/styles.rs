@@ -523,6 +523,23 @@ pub const HEADING_BLUE: Rgb = Rgb(0x0F, 0x47, 0x61);
 /// names a missing font. Both constants name the same family.
 pub const BODY_FONT: &str = "Inter";
 pub const HEADING_FONT: &str = "Inter";
+
+/// Font families for a new built-in style sheet. These are local to the
+/// sheet and don't change the defaults for other documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontTheme {
+    /// Document defaults and Heading 3 through Heading 9.
+    pub body: String,
+    /// Title, Heading 1 and Heading 2.
+    pub heading: String,
+}
+
+impl Default for FontTheme {
+    fn default() -> Self {
+        Self { body: BODY_FONT.into(), heading: HEADING_FONT.into() }
+    }
+}
+
 /// The font of text that no run, style or document default names a font for: Word draws it in
 /// Times New Roman, so a file that names no font anywhere opens as it does in Word (#10367). New
 /// documents name [`BODY_FONT`] in their defaults, so they never fall back to it.
@@ -551,8 +568,16 @@ impl StyleSheet {
 
     /// The built-in style set used for new documents.
     pub fn builtin() -> Self {
+        Self::builtin_with_theme(&FontTheme::default())
+    }
+
+    /// Build the same styles with a host's choice of body and heading families.
+    /// The family names become ordinary font properties in the returned sheet.
+    pub fn builtin_with_theme(theme: &FontTheme) -> Self {
+        let body = theme.body.as_str();
+        let heading = theme.heading.as_str();
         let mut s = StyleSheet {
-            default_chr: CharProps { font: Some(BODY_FONT.into()), size: Some(12.0), kern: Some(1.0), lang: Some("en-US".into()), ..chr() },
+            default_chr: CharProps { font: Some(body.into()), size: Some(12.0), kern: Some(1.0), lang: Some("en-US".into()), ..chr() },
             default_para: ParaProps {
                 space_after: Some(8.0),
                 space_before: Some(0.0),
@@ -585,15 +610,15 @@ impl StyleSheet {
             ..p_style()
         });
         let heads: [(f32, f32, f32, Option<bool>, Rgb, &str); 9] = [
-            (20.0, 18.0, 4.0, None, HEADING_BLUE, HEADING_FONT),
-            (16.0, 8.0, 4.0, None, HEADING_BLUE, HEADING_FONT),
-            (14.0, 8.0, 4.0, None, HEADING_BLUE, BODY_FONT),
-            (12.0, 4.0, 2.0, Some(true), HEADING_BLUE, BODY_FONT),
-            (12.0, 4.0, 2.0, None, HEADING_BLUE, BODY_FONT),
-            (12.0, 2.0, 0.0, Some(true), Rgb(0x59, 0x59, 0x59), BODY_FONT),
-            (12.0, 2.0, 0.0, None, Rgb(0x59, 0x59, 0x59), BODY_FONT),
-            (12.0, 0.0, 0.0, Some(true), Rgb(0x27, 0x27, 0x27), BODY_FONT),
-            (12.0, 0.0, 0.0, None, Rgb(0x27, 0x27, 0x27), BODY_FONT),
+            (20.0, 18.0, 4.0, None, HEADING_BLUE, heading),
+            (16.0, 8.0, 4.0, None, HEADING_BLUE, heading),
+            (14.0, 8.0, 4.0, None, HEADING_BLUE, body),
+            (12.0, 4.0, 2.0, Some(true), HEADING_BLUE, body),
+            (12.0, 4.0, 2.0, None, HEADING_BLUE, body),
+            (12.0, 2.0, 0.0, Some(true), Rgb(0x59, 0x59, 0x59), body),
+            (12.0, 2.0, 0.0, None, Rgb(0x59, 0x59, 0x59), body),
+            (12.0, 0.0, 0.0, Some(true), Rgb(0x27, 0x27, 0x27), body),
+            (12.0, 0.0, 0.0, None, Rgb(0x27, 0x27, 0x27), body),
         ];
         for (i, (size, before, after, italic, c, font)) in heads.into_iter().enumerate() {
             let n = i + 1;
@@ -623,7 +648,7 @@ impl StyleSheet {
             based_on: Some("Normal".into()),
             next: Some("Normal".into()),
             para: ParaProps { space_after: Some(4.0), contextual_spacing: Some(true), line_spacing: Some(LineSpacing::Multiple(1.0)), ..para() },
-            chr: CharProps { font: Some(HEADING_FONT.into()), size: Some(28.0), spacing: Some(-0.5), kern: Some(14.0), ..chr() },
+            chr: CharProps { font: Some(heading.into()), size: Some(28.0), spacing: Some(-0.5), kern: Some(14.0), ..chr() },
             priority: Some(10),
             quick: true,
             ..p_style()
@@ -1068,6 +1093,25 @@ mod tests {
         let json = serde_json::to_value(ParaProps { adjust_right_indent: Some(false), ..Default::default() }).unwrap();
         assert_eq!(json["adjustRightIndent"], false);
         assert_eq!(serde_json::from_value::<ParaProps>(json).unwrap().adjust_right_indent, Some(false));
+    }
+
+    /// #7104: a host can choose the families for one sheet without changing
+    /// the defaults of the next document it creates.
+    #[test]
+    fn builtin_font_theme_separates_body_and_heading_styles() {
+        let theme = FontTheme { body: "Body face".into(), heading: "Heading face".into() };
+        let sheet = StyleSheet::builtin_with_theme(&theme);
+        let font = |style: &str| sheet.resolve_char(Some(style), &CharProps::default()).font;
+        assert_eq!(font("Normal"), theme.body);
+        assert_eq!(font("Title"), theme.heading);
+        for level in 1..=9 {
+            let expected = if level <= 2 { &theme.heading } else { &theme.body };
+            assert_eq!(&font(&format!("Heading{level}")), expected);
+        }
+        let defaults = StyleSheet::builtin();
+        assert_eq!(defaults.default_chr.font.as_deref(), Some(BODY_FONT));
+        assert_eq!(defaults.resolve_char(Some("Heading1"), &CharProps::default()).font, HEADING_FONT);
+        assert_eq!(defaults, StyleSheet::builtin_with_theme(&FontTheme::default()));
     }
 
     #[test]
