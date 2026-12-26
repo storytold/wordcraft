@@ -1010,3 +1010,163 @@ fn batch_unsearchable_directory_matches_base_raw_error_for_regular_file() {
         assert_eq!(link_row["error"], format!("cannot read file metadata: {raw_err}"));
     }
 }
+
+/// End-to-end check for Item 3: walking the short relative root `long` with six nested 180-byte
+/// directory names (scaled on larger-PATH_MAX hosts) reports the prior single directory error
+/// (`ENAMETOOLONG`) and exits 1 for both the empty-tail and populated-tail (two documents +
+/// dangling text symlink) variants across jobs, cache, and output formats.
+#[cfg(unix)]
+#[test]
+fn batch_overlong_descendant_matches_base_single_directory_error() {
+    let scratch = Scratch::new("overlong-desc");
+    let sample = scratch.0.join("sample.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &sample.to_string_lossy()]).output().unwrap().status.success());
+
+    let seg = "a".repeat(180);
+    let levels: usize = if cfg!(target_vendor = "apple") { 6 } else { 24 };
+
+    // Build `long/<seg>/<seg>/...` via relative child commands from `scratch.0`.
+    let mut create_script = String::from("mkdir long && cd long");
+    for _ in 0..levels {
+        create_script.push_str(&format!(" && mkdir {seg} && cd {seg}"));
+    }
+    assert!(Command::new("/bin/sh").args(["-c", &create_script]).current_dir(&scratch.0).status().unwrap().success());
+
+    struct OverlongDirCleanup {
+        base: PathBuf,
+        seg: String,
+        levels: usize,
+    }
+    impl Drop for OverlongDirCleanup {
+        fn drop(&mut self) {
+            let mut script = String::from("cd long");
+            for _ in 0..self.levels {
+                script.push_str(&format!(" && mv {} x && cd x", self.seg));
+            }
+            let _ = Command::new("/bin/sh").args(["-c", &script]).current_dir(&self.base).status();
+        }
+    }
+    let _cleanup = OverlongDirCleanup { base: scratch.0.clone(), seg: seg.clone(), levels };
+
+    // Find the first relative path under `long` where `std::fs::read_dir` fails (`ENAMETOOLONG`).
+    let mut rel_err = PathBuf::from("long");
+    for _ in 0..levels {
+        rel_err.push(&seg);
+        let probe =
+            Command::new("/bin/sh").args(["-c", "test -d \"$1\"", "sh", &rel_err.to_string_lossy()]).current_dir(&scratch.0).status().unwrap();
+        if !probe.success() {
+            break;
+        }
+    }
+    // Derive the host's exact OS error text for `ENAMETOOLONG`.
+    let enamed = std::fs::read_dir(scratch.0.join("long").join(&seg).join(&seg).join(&seg).join(&seg).join(&seg).join(&seg))
+        .err()
+        .or_else(|| std::fs::read_dir(scratch.0.join(&rel_err)).err())
+        .expect("overlong descendant must fail read_dir")
+        .to_string();
+
+    let assert_matches = |label: &str| {
+        for (jobs, cache) in [("1", "off"), ("4", "on")] {
+            let text_out = cli()
+                .args(["validate", "long", "--jobs", jobs])
+                .current_dir(&scratch.0)
+                .env("WORDCRAFT_VALIDATE_PART_CACHE", cache)
+                .output()
+                .unwrap();
+            assert_eq!(text_out.status.code(), Some(1), "{label} text jobs={jobs} cache={cache}");
+            assert!(text_out.stderr.is_empty(), "{label}: {}", String::from_utf8_lossy(&text_out.stderr));
+            let text = String::from_utf8(text_out.stdout).unwrap();
+            let tlines: Vec<&str> = text.lines().collect();
+            assert_eq!(tlines.len(), 2, "{label} text: {text}");
+            assert_eq!(tlines[0], format!("{}: ERROR cannot read directory: {enamed}", rel_err.display()), "{label}");
+            assert!(tlines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{label}: {text}");
+
+            let json_out = cli()
+                .args(["validate", "long", "--json", "--jobs", jobs])
+                .current_dir(&scratch.0)
+                .env("WORDCRAFT_VALIDATE_PART_CACHE", cache)
+                .output()
+                .unwrap();
+            assert_eq!(json_out.status.code(), Some(1), "{label} json jobs={jobs} cache={cache}");
+            assert!(json_out.stderr.is_empty());
+            let jsonl = String::from_utf8(json_out.stdout).unwrap();
+            let jlines: Vec<&str> = jsonl.lines().collect();
+            assert_eq!(jlines.len(), 2, "{label} json: {jsonl}");
+            let row: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+            assert_eq!(row["path"], rel_err.to_string_lossy().as_ref(), "{label}");
+            assert_eq!(row["error"], format!("cannot read directory: {enamed}"), "{label}");
+            let summary: serde_json::Value = serde_json::from_str(jlines[1]).unwrap();
+            assert_eq!(summary["summary"]["files"], 1, "{label}");
+            assert_eq!(summary["summary"]["errors"], 1, "{label}");
+        }
+    };
+
+    // Variant 1: empty tail directory.
+    assert_matches("empty tail");
+
+    // Variant 2: populate tail directory with two documents and a dangling text link.
+    let mut populate = String::from("cd long");
+    for _ in 0..levels {
+        populate.push_str(&format!(" && cd {seg}"));
+    }
+    populate.push_str(" && cp \"$1\" one.docx && cp \"$1\" two.docx && ln -s missing-target dangling.txt");
+    assert!(Command::new("/bin/sh").args(["-c", &populate, "sh", &sample.to_string_lossy()]).current_dir(&scratch.0).status().unwrap().success());
+    assert_matches("populated tail");
+}
+
+/// End-to-end check for Item 4: 65 nested `x` directories with mode `000` on the last reports
+/// `directory nesting limit exceeded` (never `cannot read directory: Permission denied`), and
+/// restoring read access yields byte-identical rows, counts, and exit status.
+#[cfg(unix)]
+#[test]
+fn batch_depth_limit_precedence_matches_base_for_mode_000_and_readable_65th_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("depth-limit-000");
+    let root = scratch.0.join("root");
+    let mut deepest = root.clone();
+    for _ in 0..65 {
+        deepest.push("x");
+    }
+    std::fs::create_dir_all(&deepest).unwrap();
+
+    struct RestorePerms {
+        path: PathBuf,
+        original: std::fs::Permissions,
+    }
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, self.original.clone());
+        }
+    }
+    let original = std::fs::metadata(&deepest).unwrap().permissions();
+    let restore = RestorePerms { path: deepest.clone(), original };
+    std::fs::set_permissions(&deepest, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let root_s = root.to_string_lossy().into_owned();
+    let (text_locked, err_tl, code_tl) = run_batch(&[&root_s, "--jobs", "1"], "on");
+    let (json_locked, err_jl, code_jl) = run_batch(&[&root_s, "--json", "--jobs", "1"], "on");
+
+    drop(restore);
+
+    let (text_open, err_to, code_to) = run_batch(&[&root_s, "--jobs", "1"], "on");
+    let (json_open, err_jo, code_jo) = run_batch(&[&root_s, "--json", "--jobs", "1"], "on");
+
+    assert_eq!((code_tl, err_tl.as_str(), code_jl, err_jl.as_str()), (Some(1), "", Some(1), ""));
+    assert_eq!((code_to, err_to.as_str(), code_jo, err_jo.as_str()), (Some(1), "", Some(1), ""));
+    assert_eq!(text_locked, text_open, "mode 000 and readable 65th dir must produce identical text output");
+    assert_eq!(json_locked, json_open, "mode 000 and readable 65th dir must produce identical JSONL output");
+
+    let text = String::from_utf8(text_locked).unwrap();
+    let tlines: Vec<&str> = text.lines().collect();
+    assert_eq!(tlines.len(), 2, "{text}");
+    assert_eq!(tlines[0], format!("{}: ERROR directory nesting limit exceeded", deepest.display()));
+    assert!(tlines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{text}");
+
+    let jsonl = String::from_utf8(json_locked).unwrap();
+    let jlines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(jlines.len(), 2, "{jsonl}");
+    let row: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+    assert_eq!(row["path"], deepest.to_string_lossy().as_ref());
+    assert_eq!(row["error"], "directory nesting limit exceeded");
+}

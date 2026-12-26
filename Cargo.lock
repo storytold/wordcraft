@@ -8965,7 +8965,7 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "thiserror 2.0.21",
- "winapi-util",
+ "winx",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",

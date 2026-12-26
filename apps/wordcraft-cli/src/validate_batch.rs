@@ -25,6 +25,9 @@ type Result<T> = std::result::Result<T, CliError>;
 /// without re-opening by pathname through `validate_path`.
 const VALIDATE_INPUT_LIMIT_BYTES: usize = 512 << 20;
 
+/// Maximum recursive directory nesting depth for batch walks (matching base `fb22f5b3b`).
+const MAX_DIR_DEPTH: usize = 64;
+
 /// Heuristic per-worker sizing baseline in MiB (`input_bytes` 512 MiB + `total_bytes` 512 MiB —
 /// the validator's two raw byte limits, not a hard ceiling on total live heap across input bytes,
 /// inflated buffers, decoded UTF-8 strings, scan facts, and queued output).
@@ -334,15 +337,247 @@ impl StatI64 for u64 {
     }
 }
 
+/// Windows 128-bit object identity abstraction (`FILE_ID_INFO`) and fail-closed probe boundary.
+///
+/// Microsoft documents that `GetFileInformationByHandle`'s 64-bit `(nFileIndexHigh, nFileIndexLow)`
+/// can be nonunique on ReFS, where objects carry 128-bit file identifiers. Rejecting zero alone
+/// cannot establish identity there. Both per-file verification and directory-handle comparison
+/// therefore require the full 64-bit volume serial number and non-zero 128-bit file ID from
+/// `FILE_ID_INFO`, and fail closed with `ErrorKind::Unsupported` whenever only a legacy 64-bit
+/// index or an all-zero / unavailable ID is available.
+#[cfg(any(windows, test))]
+pub(crate) mod windows_identity {
+    use std::io;
+
+    /// Raw `FILE_ID_INFO` fields queried from an open Windows handle (64-bit volume serial number
+    /// and 128-bit `FILE_ID_128`). `None` signals that `FILE_ID_INFO` is unavailable (for example
+    /// only a legacy 64-bit `BY_HANDLE_FILE_INFORMATION` index is reachable), which fails closed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct WindowsRawFileIdInfo {
+        pub(crate) volume_serial_number: u64,
+        pub(crate) file_id: [u8; 16],
+    }
+
+    /// Validated 128-bit Windows filesystem object identifier shared by file and directory checks.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct WindowsObjectId {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    impl WindowsObjectId {
+        pub(crate) fn from_probe(probe: Option<WindowsRawFileIdInfo>, object_kind: &str) -> io::Result<Self> {
+            match probe {
+                Some(raw) => {
+                    if raw.file_id == [0u8; 16] {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("cannot establish 128-bit {object_kind} identity on this filesystem"),
+                        ));
+                    }
+                    Ok(Self { volume_serial_number: raw.volume_serial_number, file_id: raw.file_id })
+                }
+                None => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("cannot establish 128-bit {object_kind} identity: FILE_ID_INFO is unavailable"),
+                )),
+            }
+        }
+    }
+
+    /// Per-file Windows object identity combining the full 64-bit volume serial, 128-bit file ID,
+    /// byte length, and last-write timestamp.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct WindowsFileIdentity {
+        id: WindowsObjectId,
+        len: u64,
+        last_write_time: Option<u64>,
+    }
+
+    impl WindowsFileIdentity {
+        pub(crate) fn from_probe(probe: Option<WindowsRawFileIdInfo>, len: u64, last_write_time: Option<u64>) -> io::Result<Self> {
+            let id = WindowsObjectId::from_probe(probe, "file")?;
+            Ok(Self { id, len, last_write_time })
+        }
+
+        pub(crate) fn verify_probe(&self, probe: io::Result<Option<WindowsRawFileIdInfo>>, len: u64, last_write_time: Option<u64>) -> io::Result<()> {
+            let opened = probe
+                .and_then(|p| Self::from_probe(p, len, last_write_time))
+                .map_err(|e| io::Error::other(format!("cannot verify file identity: {e}")))?;
+            if opened == *self { Ok(()) } else { Err(io::Error::other("file changed between discovery and validation")) }
+        }
+    }
+
+    /// Query a live Windows handle for `FILE_ID_INFO`.
+    ///
+    /// Workspace lints enforce `unsafe_code = "forbid"` and no safe crate in `Cargo.lock` wraps
+    /// `GetFileInformationByHandleEx(FileIdInfo)`. Until a safe `FILE_ID_INFO` helper is provided
+    /// (for example in `storytold/craft-libs`), this fails closed by returning `Ok(None)` rather
+    /// than relying on the 64-bit `GetFileInformationByHandle` index.
+    #[cfg(windows)]
+    pub(crate) fn query_handle_file_id(_handle: &std::fs::File) -> io::Result<Option<WindowsRawFileIdInfo>> {
+        Ok(None)
+    }
+}
+
+/// Windows directory-enumeration root preservation and handle-binding policy.
+///
+/// `cap-primitives 4.0.3`'s `read_base_dir` reconstructs a path via `GetFinalPathNameByHandleW`
+/// and strips exactly four characters, turning extended UNC roots (`\\?\UNC\server\share\tree`)
+/// into relative paths (`UNC\server\share\tree`). This module validates and preserves all rooted
+/// Windows directory forms end-to-end without stripping `\\?\`, rejects malformed/unrooted/device
+/// forms, and fails closed whenever enumeration cannot be bound to the open directory handle.
+#[cfg(any(windows, test))]
+pub(crate) mod windows_enum_path {
+    use std::io;
+
+    const BS: u16 = b'\\' as u16;
+    const FS: u16 = b'/' as u16;
+    const Q: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+    const STAR: u16 = b'*' as u16;
+    const RBRACE: u16 = b'}' as u16;
+
+    /// Classification of a validated rooted Windows directory path.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum WindowsRootKind {
+        /// Verbatim extended UNC root: `\\?\UNC\<server>\<share>[\<rest>]`.
+        ExtendedUnc,
+        /// Verbatim extended drive root: `\\?\<drive>:\[<rest>]`.
+        ExtendedLocal,
+        /// Verbatim extended volume GUID root: `\\?\Volume{<guid>}\[<rest>]`.
+        ExtendedVolume,
+        /// Plain UNC root: `\\<server>\<share>[\<rest>]`.
+        PlainUnc,
+        /// Plain drive-rooted local path: `<drive>:\[<rest>]`.
+        PlainLocal,
+    }
+
+    /// A validated rooted Windows directory path in UTF-16 code units, preserving UNC and
+    /// extended prefixes end-to-end.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct ValidatedWindowsEnumPath {
+        pub(crate) kind: WindowsRootKind,
+        pub(crate) wide: Vec<u16>,
+    }
+
+    fn is_ascii_letter(u: u16) -> bool {
+        (u16::from(b'A')..=u16::from(b'Z')).contains(&u) || (u16::from(b'a')..=u16::from(b'z')).contains(&u)
+    }
+
+    fn starts_with_ascii_ci(slice: &[u16], ascii: &[u8]) -> bool {
+        slice.len() >= ascii.len() && slice.iter().zip(ascii.iter()).all(|(&u, &b)| u <= 0x7f && (u as u8).eq_ignore_ascii_case(&b))
+    }
+
+    fn is_valid_host_or_share(seg: &[u16]) -> bool {
+        !seg.is_empty() && seg != [DOT] && seg != [DOT, DOT] && !seg.iter().any(|&u| matches!(u, COLON | Q | STAR))
+    }
+
+    fn validate_rest_segments(rest: &[u16]) -> io::Result<()> {
+        let trimmed = rest.strip_suffix(&[BS]).unwrap_or(rest);
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        for seg in trimmed.split(|&u| u == BS) {
+            if seg.is_empty() || seg == [DOT] || seg == [DOT, DOT] {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid component in Windows directory path"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_unc_tail(tail: &[u16]) -> io::Result<()> {
+        let mut split = tail.splitn(3, |&u| u == BS);
+        let server = split.next().unwrap_or(&[]);
+        let share = split.next().unwrap_or(&[]);
+        if !is_valid_host_or_share(server) || !is_valid_host_or_share(share) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed Windows UNC directory root"));
+        }
+        if let Some(rest) = split.next() {
+            validate_rest_segments(rest)?;
+        }
+        Ok(())
+    }
+
+    fn strip_volume_guid_prefix(after: &[u16]) -> Option<&[u16]> {
+        if !starts_with_ascii_ci(after, b"Volume{") {
+            return None;
+        }
+        let close = after[7..].iter().position(|&u| u == RBRACE)?;
+        let guid = &after[7..7 + close];
+        if guid.is_empty() || guid.contains(&BS) {
+            return None;
+        }
+        let after_brace = &after[7 + close + 1..];
+        after_brace.strip_prefix(&[BS])
+    }
+
+    /// Validate a UTF-16 Windows directory path (for example from `GetFinalPathNameByHandleW`),
+    /// preserving extended UNC, extended local, extended volume, plain UNC, and plain local roots
+    /// without stripping `\\?\`, and failing closed on relative, mangled, device, or malformed
+    /// paths.
+    pub(crate) fn normalize_windows_enum_path(wide: &[u16]) -> io::Result<ValidatedWindowsEnumPath> {
+        if wide.is_empty() || wide.contains(&0) || wide.contains(&FS) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Windows directory path"));
+        }
+        if let Some(after) = wide.strip_prefix(&[BS, BS, Q, BS]) {
+            if starts_with_ascii_ci(after, b"UNC\\") {
+                validate_unc_tail(&after[4..])?;
+                return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::ExtendedUnc, wide: wide.to_vec() });
+            }
+            if after.len() >= 3 && is_ascii_letter(after[0]) && after[1] == COLON && after[2] == BS {
+                validate_rest_segments(&after[3..])?;
+                return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::ExtendedLocal, wide: wide.to_vec() });
+            }
+            if let Some(rest) = strip_volume_guid_prefix(after) {
+                validate_rest_segments(rest)?;
+                return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::ExtendedVolume, wide: wide.to_vec() });
+            }
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported or malformed extended Windows directory root"));
+        }
+        if wide.starts_with(&[BS, BS, DOT, BS]) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "refusing to enumerate Windows device namespace path"));
+        }
+        if wide.len() >= 3 && wide[0] == BS && wide[1] == BS && !matches!(wide[2], Q | DOT | BS) {
+            validate_unc_tail(&wide[2..])?;
+            return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::PlainUnc, wide: wide.to_vec() });
+        }
+        if wide.len() >= 3 && is_ascii_letter(wide[0]) && wide[1] == COLON && wide[2] == BS {
+            validate_rest_segments(&wide[3..])?;
+            return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::PlainLocal, wide: wide.to_vec() });
+        }
+        Err(io::Error::new(io::ErrorKind::InvalidData, "unrooted or malformed Windows directory path"))
+    }
+
+    /// Enforce handle-binding for Windows directory enumeration.
+    ///
+    /// When native handle-bound enumeration (`GetFileInformationByHandleEx(FileFullDirectoryInfo)`
+    /// or `NtQueryDirectoryFile`) is unavailable, UNC roots cannot be bound to the open directory
+    /// handle via pathname-based `std::fs::read_dir` (remote SMB/DFS paths are not locked against
+    /// server-side swaps by a local handle), so UNC roots fail closed with a directory error.
+    pub(crate) fn verify_windows_enum_binding(validated: &ValidatedWindowsEnumPath, handle_bound_enumeration: bool) -> io::Result<()> {
+        if handle_bound_enumeration {
+            return Ok(());
+        }
+        match validated.kind {
+            WindowsRootKind::ExtendedUnc | WindowsRootKind::PlainUnc => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "cannot bind Windows UNC directory enumeration to the open handle"))
+            }
+            WindowsRootKind::ExtendedLocal | WindowsRootKind::PlainLocal | WindowsRootKind::ExtendedVolume => Ok(()),
+        }
+    }
+}
+
 /// Identity of the filesystem object approved during batch discovery.
 ///
 /// Binds validation to the discovered filesystem object, not to a content snapshot:
 /// - On Unix, captures `(dev, ino, len, mtime, mtime_nsec)` from the approved object's metadata or
 ///   `fstatat` result and verifies against `fstat` on the worker's opened handle.
-/// - On Windows, captures `(volume_serial_number, file_index, file_size, last_write_time)` via
-///   `GetFileInformationByHandle` on an open handle to the approved object and verifies against
-///   `GetFileInformationByHandle` on the worker's opened handle (never re-deriving a pathname
-///   after open).
+/// - On Windows, requires the full 64-bit volume serial number and non-zero 128-bit file ID
+///   (`FILE_ID_INFO`) together with byte length and last-write timestamp on the open handle
+///   (never re-deriving a pathname after open, and failing closed whenever only the legacy 64-bit
+///   `GetFileInformationByHandle` index is available).
 /// - On other platforms where no stable object identifier is available, discovery and verification
 ///   fail closed with an I/O error rather than validating unverified bytes.
 ///
@@ -361,14 +596,10 @@ pub(crate) struct FileIdentity {
     mtime: i64,
     #[cfg(unix)]
     mtime_nsec: i64,
+    #[cfg(all(unix, test))]
+    simulate_unsupported: bool,
     #[cfg(windows)]
-    volume_serial_number: u64,
-    #[cfg(windows)]
-    file_index: u64,
-    #[cfg(windows)]
-    len: u64,
-    #[cfg(windows)]
-    last_write_time: Option<u64>,
+    win: windows_identity::WindowsFileIdentity,
     #[cfg(not(any(unix, windows)))]
     _unconstructible: (),
 }
@@ -380,7 +611,15 @@ impl FileIdentity {
         if !md.is_file() {
             return Err(std::io::Error::other("not a regular file"));
         }
-        Ok(Self { dev: md.dev(), ino: md.ino(), len: md.len(), mtime: md.mtime(), mtime_nsec: md.mtime_nsec() })
+        Ok(Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            #[cfg(test)]
+            simulate_unsupported: false,
+        })
     }
 
     #[cfg(unix)]
@@ -394,24 +633,30 @@ impl FileIdentity {
             len: st.st_size.into_stat_u64(),
             mtime: st.st_mtime.into_stat_i64(),
             mtime_nsec: st.st_mtime_nsec.into_stat_i64(),
+            #[cfg(test)]
+            simulate_unsupported: false,
         })
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn simulated_unsupported_for_test() -> Self {
+        Self { dev: 0, ino: 0, len: 0, mtime: 0, mtime_nsec: 0, simulate_unsupported: true }
     }
 
     #[cfg(windows)]
     fn from_windows_handle(handle: &std::fs::File, md: &std::fs::Metadata) -> std::io::Result<Self> {
-        const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
-        if !md.is_file() || md.file_type().is_symlink() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if !md.is_file() || md.file_type().is_symlink() || (md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0) {
             return Err(std::io::Error::other("not a regular file"));
         }
-        let info = winapi_util::file::information(winapi_util::HandleRef::from_file(handle))?;
-        if info.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        let file_index = info.file_index();
-        if file_index == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot establish file identity on this filesystem"));
-        }
-        Ok(Self { volume_serial_number: info.volume_serial_number(), file_index, len: info.file_size(), last_write_time: info.last_write_time() })
+        let probe = windows_identity::query_handle_file_id(handle)?;
+        let last_write = match md.last_write_time() {
+            0 => None,
+            t => Some(t),
+        };
+        let win = windows_identity::WindowsFileIdentity::from_probe(probe, md.file_size(), last_write)?;
+        Ok(Self { win })
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -422,6 +667,10 @@ impl FileIdentity {
     #[cfg(unix)]
     fn verify_opened(&self, _handle: &std::fs::File, opened_md: &std::fs::Metadata) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(test)]
+        if self.simulate_unsupported {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot verify file identity: 128-bit FILE_ID_INFO is unavailable"));
+        }
         if opened_md.is_file()
             && opened_md.dev() == self.dev
             && opened_md.ino() == self.ino
@@ -437,11 +686,16 @@ impl FileIdentity {
 
     #[cfg(windows)]
     fn verify_opened(&self, handle: &std::fs::File, opened_md: &std::fs::Metadata) -> std::io::Result<()> {
-        if !opened_md.is_file() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if !opened_md.is_file() || opened_md.file_type().is_symlink() || (opened_md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0) {
             return Err(std::io::Error::other("file changed between discovery and validation"));
         }
-        let opened = Self::from_windows_handle(handle, opened_md).map_err(|e| std::io::Error::other(format!("cannot verify file identity: {e}")))?;
-        if opened == *self { Ok(()) } else { Err(std::io::Error::other("file changed between discovery and validation")) }
+        let last_write = match opened_md.last_write_time() {
+            0 => None,
+            t => Some(t),
+        };
+        self.win.verify_probe(windows_identity::query_handle_file_id(handle), opened_md.file_size(), last_write)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -613,7 +867,7 @@ mod unix_walk {
     use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, openat, readlinkat, statat};
     use rustix::io::Errno;
 
-    use super::{BatchError, BatchFile, FileIdentity, StatU64, is_docx_path, strip_trailing_dot_and_sep};
+    use super::{BatchError, BatchFile, FileIdentity, MAX_DIR_DEPTH, StatU64, is_docx_path, strip_trailing_dot_and_sep};
     #[cfg(test)]
     use super::{DiscoveryHookPoint, TestDiscoveryControls};
 
@@ -774,8 +1028,20 @@ mod unix_walk {
         Ok(candidate)
     }
 
+    /// Check whether the accumulated descendant pathname `path` itself exceeds the OS pathname
+    /// limit (`ENAMETOOLONG`). Descriptor-relative `openat(dirfd, short_name)` can otherwise walk
+    /// past `PATH_MAX` where base `fb22f5b3b`'s `std::fs::read_dir(&path)` emitted one directory
+    /// error (`ENAMETOOLONG`) and stopped. Acting ONLY on `Errno::NAMETOOLONG` from `lstat` never
+    /// follows symlinks and keeps short relative paths under deep CWDs unaffected.
+    fn path_name_too_long(path: &Path) -> Option<std::io::Error> {
+        match statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NAMETOOLONG) => Some(std::io::Error::from(Errno::NAMETOOLONG)),
+            _ => None,
+        }
+    }
+
     fn collect_dir_fd(dir_fd: OwnedFd, parent: Option<&DirFrame<'_>>, dir_path: &Path, depth: usize, ctx: &mut WalkCtx<'_, '_>) {
-        if depth > 64 {
+        if depth > MAX_DIR_DEPTH {
             ctx.errors.push((dir_path.to_path_buf(), "directory nesting limit exceeded".to_string()));
             return;
         }
@@ -825,6 +1091,14 @@ mod unix_walk {
         };
         match kind {
             FileType::Directory => {
+                if depth >= MAX_DIR_DEPTH {
+                    ctx.errors.push((path, "directory nesting limit exceeded".to_string()));
+                    return;
+                }
+                if let Some(e) = path_name_too_long(&path) {
+                    ctx.errors.push((path, format!("cannot read directory: {e}")));
+                    return;
+                }
                 #[cfg(test)]
                 ctx.fire_hook(DiscoveryHookPoint::DescendDir(&path));
                 match open_dir_for_read_nofollow(frame.fd, raw_name) {
@@ -841,6 +1115,10 @@ mod unix_walk {
     /// Admit a walk-discovered regular `*.docx` entry via `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`.
     /// Discovery-time OS failures emit the raw `e.to_string()` (matching base's worker error text).
     fn admit_walked_file(dir_fd: BorrowedFd<'_>, raw_name: &CStr, preloaded: Option<Stat>, path: PathBuf, ctx: &mut WalkCtx<'_, '_>) {
+        if let Some(e) = path_name_too_long(&path) {
+            ctx.errors.push((path, e.to_string()));
+            return;
+        }
         #[cfg(test)]
         ctx.fire_hook(DiscoveryHookPoint::StatWalkedFile(&path));
         let st = match preloaded {
@@ -866,6 +1144,10 @@ mod unix_walk {
     /// Admit a walk-discovered symlink iff it is an eligible `*.docx` regular-file link whose
     /// target is reached strictly inside the selected directory handle.
     fn admit_walked_symlink(frame: &DirFrame<'_>, raw_name: &CStr, path: PathBuf, ctx: &mut WalkCtx<'_, '_>) {
+        if let Some(e) = path_name_too_long(&path) {
+            ctx.errors.push((path, format!("cannot read file metadata: {e}")));
+            return;
+        }
         // Step 0: preserve base's metadata check for broken and non-candidate links without
         // canonicalizing the root or link target. This metadata is used only for eligibility,
         // never for `FileIdentity`.
@@ -1127,14 +1409,15 @@ use unix_walk::collect_real_dir;
 
 #[cfg(windows)]
 mod windows_walk {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::File;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt as StdOpenOptionsExt;
     use std::path::{Component, Path, PathBuf};
 
-    use cap_primitives::fs::{OpenOptions, OpenOptionsExt, open, open_dir_nofollow, read_base_dir, read_link_contents};
+    use cap_primitives::fs::{OpenOptions, OpenOptionsExt, open, open_dir_nofollow, read_link_contents};
 
-    use super::{BatchError, BatchFile, FileIdentity, is_docx_path, strip_trailing_dot_and_sep};
+    use super::{BatchError, BatchFile, FileIdentity, MAX_DIR_DEPTH, is_docx_path, strip_trailing_dot_and_sep, windows_enum_path, windows_identity};
     #[cfg(test)]
     use super::{DiscoveryHookPoint, TestDiscoveryControls};
 
@@ -1224,13 +1507,9 @@ mod windows_walk {
         Ok(dir)
     }
 
-    fn dir_handle_id(dir: &File) -> std::io::Result<(u64, u64)> {
-        let info = winapi_util::file::information(winapi_util::HandleRef::from_file(dir))?;
-        let idx = info.file_index();
-        if idx == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot establish directory identity on this filesystem"));
-        }
-        Ok((info.volume_serial_number(), idx))
+    fn dir_handle_id(dir: &File) -> std::io::Result<windows_identity::WindowsObjectId> {
+        let probe = windows_identity::query_handle_file_id(dir)?;
+        windows_identity::WindowsObjectId::from_probe(probe, "directory")
     }
 
     fn resolve_canonical_root(root_path: &Path, root_dir: &File) -> std::io::Result<PathBuf> {
@@ -1244,6 +1523,27 @@ mod windows_walk {
         Ok(canon)
     }
 
+    /// Enumerate an open Windows directory handle without `cap_primitives::fs::read_base_dir`'s
+    /// four-character strip (which mangles `\\?\UNC\server\share\tree` into relative
+    /// `UNC\server\share\tree`). Validates and preserves the root end-to-end, fails closed for
+    /// UNC roots whose pathname-based `read_dir` cannot be bound to `dir`, and confirms 128-bit
+    /// `FILE_ID_INFO` directory identity before reading local directories.
+    fn read_windows_dir_bound(dir: &File) -> std::io::Result<std::fs::ReadDir> {
+        let raw_path = winx::file::get_file_path(dir)?;
+        let wide: Vec<u16> = raw_path.as_os_str().encode_wide().collect();
+        let validated = windows_enum_path::normalize_windows_enum_path(&wide)?;
+        windows_enum_path::verify_windows_enum_binding(&validated, false)?;
+
+        let expected_id = dir_handle_id(dir)?;
+        let enum_path = PathBuf::from(OsString::from_wide(&validated.wide));
+        let check_dir =
+            std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(&enum_path)?;
+        if dir_handle_id(&check_dir)? != expected_id {
+            return Err(std::io::Error::other("directory changed during discovery"));
+        }
+        std::fs::read_dir(&enum_path)
+    }
+
     fn open_entry_nofollow(dir: &File, name: &OsStr) -> std::io::Result<File> {
         let mut opts = OpenOptions::new();
         opts.access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
@@ -1251,11 +1551,11 @@ mod windows_walk {
     }
 
     fn collect_dir_handle(frame: &DirFrame<'_>, dir_path: &Path, depth: usize, ctx: &mut WalkCtx<'_, '_>) {
-        if depth > 64 {
+        if depth > MAX_DIR_DEPTH {
             ctx.errors.push((dir_path.to_path_buf(), "directory nesting limit exceeded".to_string()));
             return;
         }
-        let read = match read_base_dir(frame.dir) {
+        let read = match read_windows_dir_bound(frame.dir) {
             Ok(r) => r,
             Err(e) => {
                 ctx.errors.push((dir_path.to_path_buf(), format!("cannot read directory: {e}")));
@@ -1270,30 +1570,38 @@ mod windows_walk {
                     continue;
                 }
             };
-            let name = entry.file_name();
-            let path = dir_path.join(&name);
-            let kind = match entry.file_type() {
-                Ok(k) => k,
-                Err(e) => {
-                    ctx.errors.push((path, format!("cannot read file metadata: {e}")));
-                    continue;
-                }
-            };
-            if kind.is_dir() {
-                #[cfg(test)]
-                ctx.fire_hook(DiscoveryHookPoint::DescendDir(&path));
-                match open_dir_nofollow(frame.dir, Path::new(&name)) {
-                    Ok(child_dir) => {
-                        let child_frame = DirFrame { dir: &child_dir, rel_from_root: frame.rel_from_root.join(&name) };
-                        collect_dir_handle(&child_frame, &path, depth + 1, ctx);
-                    }
-                    Err(e) => ctx.errors.push((path, format!("cannot read directory: {e}"))),
-                }
-            } else if kind.is_symlink() {
-                admit_walked_symlink(frame, &name, path, ctx);
-            } else if kind.is_file() && is_docx_path(&path) {
-                admit_walked_file(frame.dir, &name, path, ctx);
+            dispatch_entry(frame, &entry, dir_path, depth, ctx);
+        }
+    }
+
+    fn dispatch_entry(frame: &DirFrame<'_>, entry: &std::fs::DirEntry, dir_path: &Path, depth: usize, ctx: &mut WalkCtx<'_, '_>) {
+        let name = entry.file_name();
+        let path = dir_path.join(&name);
+        let kind = match entry.file_type() {
+            Ok(k) => k,
+            Err(e) => {
+                ctx.errors.push((path, format!("cannot read file metadata: {e}")));
+                return;
             }
+        };
+        if kind.is_dir() {
+            if depth >= MAX_DIR_DEPTH {
+                ctx.errors.push((path, "directory nesting limit exceeded".to_string()));
+                return;
+            }
+            #[cfg(test)]
+            ctx.fire_hook(DiscoveryHookPoint::DescendDir(&path));
+            match open_dir_nofollow(frame.dir, Path::new(&name)) {
+                Ok(child_dir) => {
+                    let child_frame = DirFrame { dir: &child_dir, rel_from_root: frame.rel_from_root.join(&name) };
+                    collect_dir_handle(&child_frame, &path, depth + 1, ctx);
+                }
+                Err(e) => ctx.errors.push((path, format!("cannot read directory: {e}"))),
+            }
+        } else if kind.is_symlink() {
+            admit_walked_symlink(frame, &name, path, ctx);
+        } else if kind.is_file() && is_docx_path(&path) {
+            admit_walked_file(frame.dir, &name, path, ctx);
         }
     }
 

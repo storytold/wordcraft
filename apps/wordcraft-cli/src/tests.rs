@@ -1612,9 +1612,9 @@ fn atomic_replace_preserving_mtime(scratch: &Path, tag: &str, target: &Path, con
     let orig_mtime = before.modified().unwrap();
     assert_eq!(before.len(), contents.len() as u64, "same-length replacement precondition");
     #[cfg(windows)]
-    let before_file_index = {
+    let before_win_id = {
         let f = std::fs::File::open(target).unwrap();
-        winapi_util::file::information(winapi_util::HandleRef::from_file(&f)).unwrap().file_index()
+        crate::validate_batch::windows_identity::query_handle_file_id(&f).unwrap()
     };
 
     let tmp = scratch.join(format!(".replacement-{tag}.tmp"));
@@ -1634,15 +1634,18 @@ fn atomic_replace_preserving_mtime(scratch: &Path, tag: &str, target: &Path, con
     #[cfg(windows)]
     {
         let f = std::fs::File::open(target).unwrap();
-        let after_file_index = winapi_util::file::information(winapi_util::HandleRef::from_file(&f)).unwrap().file_index();
-        assert_ne!(after_file_index, before_file_index, "replacement must have a distinct file index");
+        let after_win_id = crate::validate_batch::windows_identity::query_handle_file_id(&f).unwrap();
+        if let (Some(before), Some(after)) = (before_win_id, after_win_id) {
+            assert_ne!(after, before, "replacement must have a distinct 128-bit FILE_ID_INFO");
+        }
     }
 }
 
 /// Replacing a discovered file with a different filesystem object between collection and worker
-/// execution — including an equal-length, equal-mtime replacement at the same path on both Unix
-/// and Windows — must yield a per-file IO-error entry, never a verdict computed from the
-/// replacement bytes (with or without the shared part cache, in both text and JSONL modes).
+/// execution — including an equal-length, equal-mtime replacement at the same path — must yield a
+/// per-file IO-error entry, never a verdict computed from the replacement bytes (with or without
+/// the shared part cache, in both text and JSONL modes). On Windows without a safe `FILE_ID_INFO`
+/// provider, discovery fails closed with IO errors and zero verdicts.
 #[test]
 fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict() {
     use crate::validate_batch::{BatchConfig, collect_batch_files, run_batch_collected_to};
@@ -1673,6 +1676,29 @@ fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict(
     };
 
     let (collected, errors) = collect_batch_files(std::slice::from_ref(&tree));
+    #[cfg(windows)]
+    if collected.is_empty() && !errors.is_empty() {
+        // Without a safe 128-bit `FILE_ID_INFO` wrapper under `forbid(unsafe_code)`, Windows
+        // discovery fails closed rather than relying on the 64-bit index: verify zero verdicts.
+        for use_cache in [false, true] {
+            let json_cfg = BatchConfig { jobs: 2, quiet: false, json: true, use_cache, spawn_error_at: None };
+            let mut json_out = Vec::new();
+            let code = run_batch_collected_to(collected.clone(), errors.clone(), json_cfg, &mut json_out).unwrap();
+            assert_eq!(code, 1);
+            let jsonl = String::from_utf8(json_out).unwrap();
+            let jlines: Vec<&str> = jsonl.lines().collect();
+            for line in &jlines[..jlines.len() - 1] {
+                let row: Value = serde_json::from_str(line).unwrap();
+                assert!(row.get("error").and_then(Value::as_str).is_some(), "{row}");
+                assert!(row.get("verdict").is_none(), "fail-closed error must never carry a verdict: {row}");
+            }
+            let summary: Value = serde_json::from_str(jlines.last().unwrap()).unwrap();
+            assert_eq!(summary["summary"]["passed"], 0);
+            assert_eq!(summary["summary"]["failed"], 0);
+            assert_eq!(summary["summary"]["errors"], errors.len());
+        }
+        return;
+    }
     assert!(errors.is_empty(), "{errors:?}");
     let expected_errors = if cfg!(unix) { 4 } else { 3 };
     assert_eq!(collected.len(), expected_errors + 1, "{collected:?}");
@@ -2162,4 +2188,394 @@ fn validate_help_documents_symlink_policy_split() {
     assert!(help.contains("Explicit") && help.contains("file-symlink"), "{help}");
     assert!(help.contains("walk-discovered") && help.contains("within the walked folder"), "{help}");
     assert!(help.contains("exits") && help.contains("0 files"), "{help}");
+}
+
+/// Item 1 abstraction-boundary coverage: Windows identity requires a full 64-bit volume serial
+/// and non-zero 128-bit `FILE_ID_INFO` for both per-file verification and directory comparisons.
+/// Legacy 64-bit / unsupported IDs and all-zero 128-bit IDs fail closed (`ErrorKind::Unsupported`),
+/// while distinct 128-bit IDs with identical low 64 bits (ReFS collision shape), identical byte
+/// length, and identical write time fail verification and compare unequal.
+#[test]
+fn windows_file_id_128_rejects_unsupported_zero_and_distinct_ids_with_equal_len_and_time() {
+    use crate::validate_batch::windows_identity::{WindowsFileIdentity, WindowsObjectId, WindowsRawFileIdInfo};
+
+    // 1. Legacy 64-bit / unavailable FILE_ID_INFO (`None`) fails closed for both file and directory checks.
+    let err_dir = WindowsObjectId::from_probe(None, "directory").unwrap_err();
+    assert_eq!(err_dir.kind(), std::io::ErrorKind::Unsupported);
+    let err_file = WindowsFileIdentity::from_probe(None, 128, Some(999)).unwrap_err();
+    assert_eq!(err_file.kind(), std::io::ErrorKind::Unsupported);
+
+    // 2. All-zero 128-bit file ID fails closed for both file and directory checks.
+    let zero_probe = Some(WindowsRawFileIdInfo { volume_serial_number: 0x1122_3344_5566_7788, file_id: [0u8; 16] });
+    assert_eq!(WindowsObjectId::from_probe(zero_probe, "directory").unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(WindowsFileIdentity::from_probe(zero_probe, 128, Some(999)).unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+
+    // 3. ReFS 64-bit collision shape: identical 64-bit volume serial, identical low 64 bits of the
+    //    128-bit file ID, identical length, and identical write time, differing ONLY in the upper
+    //    64 bits of the 128-bit file ID.
+    let vol = 0x1122_3344_5566_7788;
+    let id_a = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 1];
+    let id_b = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 2];
+    let probe_a = Some(WindowsRawFileIdInfo { volume_serial_number: vol, file_id: id_a });
+    let probe_b = Some(WindowsRawFileIdInfo { volume_serial_number: vol, file_id: id_b });
+
+    let dir_a = WindowsObjectId::from_probe(probe_a, "directory").unwrap();
+    let dir_b = WindowsObjectId::from_probe(probe_b, "directory").unwrap();
+    assert_ne!(dir_a, dir_b, "directory comparison must distinguish 128-bit file IDs sharing low 64 bits");
+
+    let file_a = WindowsFileIdentity::from_probe(probe_a, 4096, Some(133_500_000_000_000_000)).unwrap();
+    file_a.verify_probe(Ok(probe_a), 4096, Some(133_500_000_000_000_000)).unwrap();
+    let mismatch = file_a.verify_probe(Ok(probe_b), 4096, Some(133_500_000_000_000_000)).unwrap_err();
+    assert!(mismatch.to_string().contains("file changed between discovery and validation"), "{mismatch}");
+
+    // 4. Full 64-bit volume serial distinction (same low 32 bits, differing upper 32 bits) with
+    //    identical 128-bit file ID, length, and write time.
+    let probe_other_vol = Some(WindowsRawFileIdInfo { volume_serial_number: 0x99AA_BBCC_5566_7788, file_id: id_a });
+    assert_ne!(dir_a, WindowsObjectId::from_probe(probe_other_vol, "directory").unwrap());
+    assert!(file_a.verify_probe(Ok(probe_other_vol), 4096, Some(133_500_000_000_000_000)).is_err());
+
+    // 5. Length or write-time change with matching 128-bit ID fails verification.
+    assert!(file_a.verify_probe(Ok(probe_a), 4097, Some(133_500_000_000_000_000)).is_err());
+    assert!(file_a.verify_probe(Ok(probe_a), 4096, Some(133_500_000_000_000_001)).is_err());
+    assert!(file_a.verify_probe(Ok(probe_a), 4096, None).is_err());
+
+    // 6. Worker-time unsupported/zero/I/O probe fails closed with "cannot verify file identity:".
+    for bad in [Ok(None), Ok(zero_probe), Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))] {
+        let err = file_a.verify_probe(bad, 4096, Some(133_500_000_000_000_000)).unwrap_err();
+        assert!(err.to_string().starts_with("cannot verify file identity:"), "{err}");
+    }
+}
+
+/// Item 1 batch-runner seam: when identity verification fails closed as unsupported on a real
+/// readable PASS or FAIL document, batch mode emits a per-file I/O error with NO verdict and
+/// exits 1 (both text and JSONL, cache on and off).
+#[cfg(unix)]
+#[test]
+fn batch_unsupported_file_identity_fails_closed_with_io_error_and_no_verdict() {
+    use crate::validate_batch::{BatchConfig, BatchFile, FileIdentity, run_batch_collected_to};
+
+    let scratch = BatchScratch::new("unsupported-id");
+    let good = scratch.0.join("a-good.docx");
+    let bad = scratch.0.join("b-bad.docx");
+    std::fs::write(&good, validate_fixture_zip(&[])).unwrap();
+    std::fs::write(&bad, b"not a zip").unwrap();
+
+    let collected = vec![
+        BatchFile { path: good, identity: FileIdentity::simulated_unsupported_for_test() },
+        BatchFile { path: bad, identity: FileIdentity::simulated_unsupported_for_test() },
+    ];
+
+    for use_cache in [false, true] {
+        let text_cfg = BatchConfig { jobs: 2, quiet: false, json: false, use_cache, spawn_error_at: None };
+        let mut text_out = Vec::new();
+        assert_eq!(run_batch_collected_to(collected.clone(), Vec::new(), text_cfg, &mut text_out).unwrap(), 1);
+        let text = String::from_utf8(text_out).unwrap();
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), 3, "{text}");
+        assert!(tlines[0].contains("a-good.docx: ERROR cannot verify file identity"), "{}", tlines[0]);
+        assert!(tlines[1].contains("b-bad.docx: ERROR cannot verify file identity"), "{}", tlines[1]);
+        assert!(tlines[2].starts_with("2 files: 0 passed, 0 failed, 0 incomplete, 2 errors"), "{text}");
+
+        let json_cfg = BatchConfig { jobs: 2, quiet: false, json: true, use_cache, spawn_error_at: None };
+        let mut json_out = Vec::new();
+        assert_eq!(run_batch_collected_to(collected.clone(), Vec::new(), json_cfg, &mut json_out).unwrap(), 1);
+        let jsonl = String::from_utf8(json_out).unwrap();
+        let jlines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(jlines.len(), 3, "{jsonl}");
+        for line in &jlines[..2] {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert!(row.get("error").and_then(Value::as_str).is_some_and(|e| e.contains("cannot verify file identity")), "{row}");
+            assert!(row.get("verdict").is_none(), "unsupported identity must never emit a verdict: {row}");
+        }
+        let summary: Value = serde_json::from_str(jlines[2]).unwrap();
+        assert_eq!(summary["summary"]["files"], 2);
+        assert_eq!(summary["summary"]["passed"], 0);
+        assert_eq!(summary["summary"]["failed"], 0);
+        assert_eq!(summary["summary"]["incomplete"], 0);
+        assert_eq!(summary["summary"]["errors"], 2);
+    }
+}
+
+/// Item 2 abstraction-boundary coverage: Windows enumeration root preservation across extended
+/// UNC, extended local, extended volume GUID, plain UNC, and plain local forms; fail-closed
+/// rejection of mangled (`UNC\server\share\tree`), relative, malformed, and device paths; and
+/// fail-closed binding policy for UNC roots when native handle-bound enumeration is unavailable.
+#[test]
+fn windows_enum_path_preserves_roots_and_fails_closed_on_mangled_or_unbound_roots() {
+    use crate::validate_batch::windows_enum_path::{WindowsRootKind, normalize_windows_enum_path, verify_windows_enum_binding};
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+
+    let valid_cases = [
+        (r"\\?\UNC\server\share\tree", WindowsRootKind::ExtendedUnc),
+        (r"\\?\UNC\server\share", WindowsRootKind::ExtendedUnc),
+        (r"\\?\UNC\server\share\", WindowsRootKind::ExtendedUnc),
+        (r"\\?\unc\FileSrv\Docs\sub\dir", WindowsRootKind::ExtendedUnc),
+        (r"\\?\C:\Users\alice\tree", WindowsRootKind::ExtendedLocal),
+        (r"\\?\C:\", WindowsRootKind::ExtendedLocal),
+        (r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\tree", WindowsRootKind::ExtendedVolume),
+        (r"\\server\share\tree", WindowsRootKind::PlainUnc),
+        (r"\\server\share", WindowsRootKind::PlainUnc),
+        (r"C:\Users\alice\tree", WindowsRootKind::PlainLocal),
+        (r"C:\", WindowsRootKind::PlainLocal),
+    ];
+
+    for (raw, expected_kind) in valid_cases {
+        let wide = to_wide(raw);
+        let validated = normalize_windows_enum_path(&wide).unwrap_or_else(|e| panic!("expected valid root for `{raw}`: {e}"));
+        assert_eq!(validated.kind, expected_kind, "root kind for `{raw}`");
+        assert_eq!(validated.wide, wide, "root prefix and path must be preserved end-to-end for `{raw}`");
+
+        // Under native handle-bound enumeration, all validated roots are accepted.
+        verify_windows_enum_binding(&validated, true).unwrap_or_else(|e| panic!("handle-bound enum should accept `{raw}`: {e}"));
+
+        // Without native handle-bound enumeration, UNC roots MUST fail closed (never claiming a
+        // patched path-based `read_dir` is bound to the open handle).
+        match expected_kind {
+            WindowsRootKind::ExtendedUnc | WindowsRootKind::PlainUnc => {
+                let err = verify_windows_enum_binding(&validated, false).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "UNC root `{raw}` must fail closed");
+            }
+            WindowsRootKind::ExtendedLocal | WindowsRootKind::PlainLocal | WindowsRootKind::ExtendedVolume => {
+                verify_windows_enum_binding(&validated, false).unwrap();
+            }
+        }
+    }
+
+    // Extended UNC containing an unpaired UTF-16 surrogate preserves all code units verbatim.
+    let mut wide_surrogate = to_wide(r"\\?\UNC\server\share\dir-");
+    wide_surrogate.push(0xD800);
+    let validated_surrogate = normalize_windows_enum_path(&wide_surrogate).unwrap();
+    assert_eq!(validated_surrogate.kind, WindowsRootKind::ExtendedUnc);
+    assert_eq!(validated_surrogate.wide, wide_surrogate);
+
+    // Mangled (including cap-primitives 4.0.3's `UNC\server\share\tree`), relative, drive-relative,
+    // device-namespace, and malformed paths MUST fail closed.
+    let invalid_cases = [
+        "",
+        r"UNC\server\share\tree",
+        r"relative\tree",
+        r"\root-relative\tree",
+        r"C:drive-relative\tree",
+        r"\\?\UNC\",
+        r"\\?\UNC\server",
+        r"\\?\UNC\server\",
+        r"\\?\UNC\\share",
+        r"\\?\UNC\.\share",
+        r"\\?\UNC\server\..",
+        r"\\?\UNC\server\share\..\escape",
+        r"\\?\UNC\server\share\a\\b",
+        r"\\?\UNC\server/share\tree",
+        r"\\?\",
+        r"\\?\C:",
+        r"\\?\C:rel",
+        r"\\?\C:\dir\..\escape",
+        r"\\?\C:\dir\.\sub",
+        r"\\?\Volume{}\tree",
+        r"\\?\Volume{abc}",
+        r"\\.\C:\tree",
+        r"\\.\pipe\wordcraft",
+        r"\\server",
+        r"\\server\",
+        r"\\server\share\..\escape",
+        r"C:/Users/alice/tree",
+    ];
+    for raw in invalid_cases {
+        let err = normalize_windows_enum_path(&to_wide(raw)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "malformed/unrooted `{raw}` must fail closed: {err}");
+    }
+
+    // Embedded NUL must fail closed.
+    let mut with_nul = to_wide(r"\\?\C:\dir");
+    with_nul.push(0);
+    assert_eq!(normalize_windows_enum_path(&with_nul).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+}
+
+/// Item 3 regression (unit): walking a short root with nested 180-byte directory names crossing
+/// the OS pathname limit emits one directory error (`ENAMETOOLONG`) at the first unrepresentable
+/// descendant and exits 1 for both empty-tail and populated-tail variants (matching base).
+#[cfg(unix)]
+#[test]
+fn batch_overlong_descendant_reports_single_directory_error_matching_base() {
+    use crate::validate_batch::{BatchConfig, run_batch_to};
+    use std::os::fd::AsFd;
+
+    let scratch = BatchScratch::new("overlong-descendant");
+    let root = scratch.0.join("long");
+    std::fs::create_dir(&root).unwrap();
+
+    // Six 180-byte segments on macOS (PATH_MAX = 1024; 1090 bytes at level 6) matches the review
+    // reproducer verbatim; scale segments on larger PATH_MAX Unix hosts (e.g. Linux 4096).
+    let seg = "a".repeat(180);
+    let levels = if cfg!(target_vendor = "apple") { 6 } else { 24 };
+
+    // Build nested directories via `openat` + `mkdirat` so construction never depends on CWD.
+    struct OverlongCleanup {
+        root: PathBuf,
+        seg: String,
+        levels: usize,
+    }
+    impl Drop for OverlongCleanup {
+        fn drop(&mut self) {
+            // Rename each long segment to "x" top-down using openat so `Scratch::drop` can remove it.
+            let Ok(mut cur) = rustix::fs::openat(
+                rustix::fs::CWD,
+                &self.root,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            ) else {
+                return;
+            };
+            for _ in 0..self.levels {
+                if rustix::fs::renameat(&cur, self.seg.as_str(), &cur, "x").is_err() {
+                    break;
+                }
+                match rustix::fs::openat(
+                    &cur,
+                    "x",
+                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                ) {
+                    Ok(next) => cur = next,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _cleanup = OverlongCleanup { root: root.clone(), seg: seg.clone(), levels };
+
+    let mut cur_fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        &root,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let mut expected_err_path = root.clone();
+    let mut first_unrepresentable = None;
+    for _ in 0..levels {
+        rustix::fs::mkdirat(&cur_fd, seg.as_str(), rustix::fs::Mode::RWXU).unwrap();
+        expected_err_path.push(&seg);
+        if first_unrepresentable.is_none() && std::fs::read_dir(&expected_err_path).is_err() {
+            first_unrepresentable = Some(expected_err_path.clone());
+        }
+        cur_fd = rustix::fs::openat(
+            &cur_fd,
+            seg.as_str(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+    }
+    let err_dir = first_unrepresentable.expect("nested 180-byte chain must cross OS pathname limit");
+    let base_err = std::fs::read_dir(&err_dir).unwrap_err().to_string();
+
+    // Variant 1: empty tail directory -> 1 directory error, exit 1 (both text and JSONL).
+    let assert_single_dir_error = |label: &str| {
+        let mut text_out = Vec::new();
+        let text_cfg = BatchConfig { jobs: 2, quiet: false, json: false, use_cache: false, spawn_error_at: None };
+        assert_eq!(run_batch_to(std::slice::from_ref(&root), text_cfg, &mut text_out).unwrap(), 1, "{label}");
+        let text = String::from_utf8(text_out).unwrap();
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), 2, "{label}: {text}");
+        assert_eq!(tlines[0], format!("{}: ERROR cannot read directory: {base_err}", err_dir.display()), "{label}");
+        assert!(tlines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{label}: {text}");
+
+        let mut json_out = Vec::new();
+        let json_cfg = BatchConfig { jobs: 2, quiet: false, json: true, use_cache: true, spawn_error_at: None };
+        assert_eq!(run_batch_to(std::slice::from_ref(&root), json_cfg, &mut json_out).unwrap(), 1, "{label}");
+        let jsonl = String::from_utf8(json_out).unwrap();
+        let jlines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(jlines.len(), 2, "{label}: {jsonl}");
+        let row: Value = serde_json::from_str(jlines[0]).unwrap();
+        assert_eq!(row["path"], err_dir.to_string_lossy().as_ref(), "{label}");
+        assert_eq!(row["error"], format!("cannot read directory: {base_err}"), "{label}");
+        let summary: Value = serde_json::from_str(jlines[1]).unwrap();
+        assert_eq!(summary["summary"]["files"], 1, "{label}");
+        assert_eq!(summary["summary"]["errors"], 1, "{label}");
+    };
+    assert_single_dir_error("empty tail");
+
+    // Variant 2: populate the tail directory with two documents and a dangling text symlink;
+    // head must STILL emit the exact same single directory error (not three errors).
+    let pass_bytes = validate_fixture_zip(&[]);
+    for doc_name in ["one.docx", "two.docx"] {
+        let fd = rustix::fs::openat(
+            cur_fd.as_fd(),
+            doc_name,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let mut f = std::fs::File::from(fd);
+        f.write_all(&pass_bytes).unwrap();
+    }
+    rustix::fs::symlinkat("missing-target", cur_fd.as_fd(), "dangling.txt").unwrap();
+    assert_single_dir_error("populated tail");
+}
+
+/// Item 4 regression (unit): with 65 nested `x` directories and mode `000` on the 65th, depth
+/// limit precedence reports `directory nesting limit exceeded` (matching base and fix1) rather
+/// than `cannot read directory: Permission denied`; restoring read access gives identical output.
+#[cfg(unix)]
+#[test]
+fn batch_depth_limit_takes_precedence_over_unreadable_65th_directory() {
+    use crate::validate_batch::{BatchConfig, run_batch_to};
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = BatchScratch::new("depth-precedence");
+    let root = scratch.0.join("root");
+    let mut deepest = root.clone();
+    for _ in 0..65 {
+        deepest.push("x");
+    }
+    std::fs::create_dir_all(&deepest).unwrap();
+
+    struct RestorePerms {
+        path: PathBuf,
+        original: std::fs::Permissions,
+    }
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, self.original.clone());
+        }
+    }
+    let original = std::fs::metadata(&deepest).unwrap().permissions();
+    let restore = RestorePerms { path: deepest.clone(), original: original.clone() };
+    std::fs::set_permissions(&deepest, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let run_pair = || {
+        let mut text_out = Vec::new();
+        let text_cfg = BatchConfig { jobs: 1, quiet: false, json: false, use_cache: false, spawn_error_at: None };
+        let tcode = run_batch_to(std::slice::from_ref(&root), text_cfg, &mut text_out).unwrap();
+        let mut json_out = Vec::new();
+        let json_cfg = BatchConfig { jobs: 1, quiet: false, json: true, use_cache: false, spawn_error_at: None };
+        let jcode = run_batch_to(std::slice::from_ref(&root), json_cfg, &mut json_out).unwrap();
+        (tcode, String::from_utf8(text_out).unwrap(), jcode, String::from_utf8(json_out).unwrap())
+    };
+
+    let (tcode_locked, text_locked, jcode_locked, json_locked) = run_pair();
+    drop(restore);
+    let (tcode_open, text_open, jcode_open, json_open) = run_pair();
+
+    for (label, tcode, text, jcode, jsonl) in
+        [("mode 000", tcode_locked, &text_locked, jcode_locked, &json_locked), ("readable", tcode_open, &text_open, jcode_open, &json_open)]
+    {
+        assert_eq!((tcode, jcode), (1, 1), "{label}");
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), 2, "{label}: {text}");
+        assert_eq!(tlines[0], format!("{}: ERROR directory nesting limit exceeded", deepest.display()), "{label}");
+        assert!(tlines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{label}: {text}");
+
+        let jlines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(jlines.len(), 2, "{label}: {jsonl}");
+        let row: Value = serde_json::from_str(jlines[0]).unwrap();
+        assert_eq!(row["path"], deepest.to_string_lossy().as_ref(), "{label}");
+        assert_eq!(row["error"], "directory nesting limit exceeded", "{label}");
+        let summary: Value = serde_json::from_str(jlines[1]).unwrap();
+        assert_eq!(summary["summary"]["files"], 1, "{label}");
+        assert_eq!(summary["summary"]["errors"], 1, "{label}");
+    }
+    assert_eq!(text_locked.lines().next(), text_open.lines().next(), "mode 000 and readable text rows must match");
+    assert_eq!(json_locked.lines().next(), json_open.lines().next(), "mode 000 and readable JSONL rows must match");
 }
