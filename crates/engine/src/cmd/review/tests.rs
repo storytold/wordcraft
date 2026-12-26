@@ -1188,6 +1188,78 @@ fn resolving_a_comment_handles_mixed_state_and_broken_parent_links() {
     }
 }
 
+/// #8951: a resolved discussion refuses new replies without changing the document or undo stack
+/// until it is reopened, while unrelated open discussions still accept replies.
+#[test]
+fn replying_to_a_resolved_comment_is_refused_until_reopened() {
+    let mut s = Session::new(Document::from_text("first second"));
+    s.view.proofing = false;
+    s.run("select.text", &json!({"text": "first"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.run("select.text", &json!({"text": "second"})).unwrap();
+    let other = s.run("review.newComment", &json!({"text": "other"})).unwrap()["id"].as_u64().unwrap() as u32;
+
+    s.run("review.resolveComment", &json!({"id": root, "value": true})).unwrap();
+    let before = (s.doc.clone(), s.undo_depth(), s.dirty);
+
+    for target in [root, reply] {
+        let err = s.run("review.reply", &json!({"id": target, "text": "too late"}));
+        assert!(matches!(err, Err(crate::CmdError::Disabled(_))), "resolved target {target}: {err:?}");
+        assert_eq!((s.doc.clone(), s.undo_depth(), s.dirty), before, "refused reply leaves state unchanged");
+    }
+
+    // Missing required `text` still fails parameter validation rather than claiming disabled.
+    assert!(matches!(s.run("review.reply", &json!({"id": root})), Err(crate::CmdError::Params(_))));
+
+    // An unrelated open comment still accepts replies.
+    let other_reply = s.run("review.reply", &json!({"id": other, "text": "still open"})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert!(!s.doc.comments[&other_reply].resolved);
+
+    // Reopening allows replies again; resolving re-enables the refusal, and Undo/Redo track it.
+    s.run("review.resolveComment", &json!({"id": root, "value": false})).unwrap();
+    let reopened_reply = s.run("review.reply", &json!({"id": reply, "text": "after reopen"})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert!(!s.doc.comments[&reopened_reply].resolved);
+    assert_eq!(s.doc.comments[&reopened_reply].parent, Some(reply));
+
+    s.run("review.resolveComment", &json!({"id": root, "value": true})).unwrap();
+    assert!(s.doc.comments[&reopened_reply].resolved);
+    assert!(matches!(s.run("review.reply", &json!({"id": reopened_reply, "text": "blocked again"})), Err(crate::CmdError::Disabled(_))));
+
+    s.run("edit.undo", &json!({})).unwrap();
+    let after_undo = s.run("review.reply", &json!({"id": root, "text": "after undo"})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert!(!s.doc.comments[&after_undo].resolved);
+}
+
+/// #8951: in imported comments with mixed resolved flags, missing parents or a parent cycle,
+/// replying to any comment with a resolved ancestor is refused without looping until reopened.
+#[test]
+fn replying_under_a_resolved_ancestor_is_refused_with_mixed_flags_or_cycles() {
+    use wordcraft_doc::Comment;
+    for parent in [None, Some(99), Some(2)] {
+        let mut doc = Document::new();
+        doc.comments.insert(0, Comment { resolved: true, parent, ..Default::default() });
+        doc.comments.insert(1, Comment { parent: Some(0), ..Default::default() });
+        doc.comments.insert(2, Comment { parent: Some(1), ..Default::default() });
+        doc.comments.insert(3, Comment { parent: Some(99), ..Default::default() });
+        let mut s = Session::new(doc);
+        let before = s.doc.clone();
+
+        for target in [0u32, 1, 2] {
+            let err = s.run("review.reply", &json!({"id": target, "text": "blocked"}));
+            assert!(matches!(err, Err(crate::CmdError::Disabled(_))), "parent={parent:?}, target={target}: {err:?}");
+            assert_eq!(s.doc, before, "parent={parent:?}, target={target}");
+        }
+
+        let open_reply = s.run("review.reply", &json!({"id": 3, "text": "open branch"})).unwrap()["id"].as_u64().unwrap() as u32;
+        assert!(!s.doc.comments[&open_reply].resolved);
+
+        s.run("review.resolveComment", &json!({"id": 1, "value": false})).unwrap();
+        let unblocked = s.run("review.reply", &json!({"id": 2, "text": "reopened"})).unwrap()["id"].as_u64().unwrap() as u32;
+        assert!(!s.doc.comments[&unblocked].resolved);
+    }
+}
+
 /// A parent cycle (possible in a hostile file) doesn't hang Delete; both comments go.
 #[test]
 fn deleting_a_comment_in_a_parent_cycle_ends() {
