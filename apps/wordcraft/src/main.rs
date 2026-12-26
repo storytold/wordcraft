@@ -854,8 +854,6 @@ fn main() -> eframe::Result {
         None => Store::in_memory(),
     };
     let (settings, report) = prefs::open(prefs::enabled(), &mut placement);
-    #[cfg(windows)]
-    main_window::restore(&mut placement);
     if report.has_problems() {
         log::warn!("preferences: {report:?}");
     }
@@ -930,6 +928,10 @@ fn main() -> eframe::Result {
     let windowless = Arc::new(std::sync::atomic::AtomicBool::new(!x11));
     let windowless_in_app = windowless.clone();
     let creator: eframe::AppCreator<'static> = Box::new(move |cc| {
+        // Winit sets DPI awareness when it creates the event loop. Read physical
+        // monitor bounds after that, before the runtime opens a document window.
+        #[cfg(windows)]
+        main_window::restore(&mut placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let ctx = cc.egui_ctx.clone();
         let _ = repaint.set(ctx.clone());
         let wake = {
