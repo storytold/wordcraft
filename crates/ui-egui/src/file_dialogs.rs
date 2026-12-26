@@ -128,7 +128,7 @@ pub(crate) enum AfterPick {
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
-    PrintPdf { settings: Value },
+    PrintPdf { document: u64, settings: Value },
     /// Save this embedded object's file there (#8823), if the window still shows `document`. The
     /// bytes are taken when the dialog opens, so a selection change meanwhile can't swap the file.
     Embedded { document: u64, bytes: std::sync::Arc<Vec<u8>> },
@@ -550,8 +550,13 @@ impl WordApp {
                 }
                 r
             }
-            AfterPick::PrintPdf { settings } => {
+            AfterPick::PrintPdf { document, settings } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
                 let mut params = settings;
                 params["path"] = json!(path);
                 let r = self.run("file.printPdf", params);
@@ -834,16 +839,24 @@ impl WordApp {
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print
     /// settings choose.
     pub(crate) fn print_pdf_dialog(&mut self) {
+        let _ = self.pick_print_pdf();
+    }
+
+    pub(crate) fn pick_print_pdf(&mut self) -> Result<Value, String> {
         let name = format!("{}.pdf", self.title_stem());
         let settings = match self.print.pdf_params(crate::printing::printer_name(&self.printing.settings)) {
             Ok(settings) => settings,
             Err(error) => {
-                self.status(error);
-                return;
+                self.status(error.clone());
+                return Err(error);
             }
         };
         let req = PickRequest::save("export").file_name(name).suggested_extension("pdf").filter(tl!("PDF"), &["pdf"]);
-        let _ = self.ask_file(req, AfterPick::PrintPdf { settings });
+        match self.ask_file(req, AfterPick::PrintPdf { document: self.session.document_id(), settings }) {
+            Asked::Pending => Ok(json!({"pending": "printPdf"})),
+            Asked::Done(result) => result,
+            Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
+        }
     }
 
     pub(crate) fn open_dialog(&mut self) {

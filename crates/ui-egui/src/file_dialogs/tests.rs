@@ -1695,3 +1695,44 @@ fn in_the_browser_an_embedded_download_never_holds_up_closing_the_document() {
     assert!(a.closing.is_none(), "the Close ran once the document's save finished");
     assert!(!a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Unsaved words."));
 }
+
+/// #6121: a toolbar command has no path. Only the interactive request should ask for one.
+#[test]
+fn print_to_pdf_asks_for_a_path_and_keeps_the_print_settings() {
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    assert!(a.execute("file.printPdf", json!({})).is_err());
+    assert!(files.requests().is_empty());
+
+    a.run("file.printPdf", json!({})).unwrap();
+    assert_eq!(request(&files, 0).kind, PickKind::Save);
+    answer(&files, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["cancelled"], true);
+
+    let dir = scratch("toolbar-print-pdf");
+    let path = dir.join("sheets.pdf");
+    a.print.settings.copies = 2;
+    a.run("file.printPdf", json!({})).unwrap();
+    a.print.settings.copies = 1;
+    answer(&files, Some(path.to_str().unwrap()));
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(result["copies"], 2);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    assert!(a.session.dirty && a.session.path.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn print_to_pdf_never_prints_a_different_document_after_a_switch() {
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.run("file.printPdf", json!({})).unwrap();
+    a.session.add_document(wordcraft_doc::Document::from_text("Other document"));
+    let dir = scratch("toolbar-print-switched");
+    let path = dir.join("existing.pdf");
+    std::fs::write(&path, b"keep").unwrap();
+    answer(&files, Some(path.to_str().unwrap()));
+    assert!(a.poll_file_dialog().unwrap().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(dir);
+}
