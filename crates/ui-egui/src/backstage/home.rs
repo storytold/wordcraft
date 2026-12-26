@@ -4,13 +4,13 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use craft::behavior::{ColumnKey, ColumnWidth, Flow, IconId, Proposal, SelectionChange, keyed};
+use craft::behavior::{ColumnKey, ColumnWidth, Flow, IconId, ItemSource, Proposal, SelectionChange, keyed};
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, ColumnSpec, CommandSet as _, Commands as _, Gap, Props as _, Remember as _, SelectMode, Show as _,
-    ShowCollection as _, ShowContainer as _, Sizing, clicked,
+    ActivateOn, Bind, BodyCx, CollectionEvent, CollectionResponse, ColumnSpec, CommandSet as _, Commands as _, Entry, Gap, Props as _, Remember as _,
+    SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, Trigger, clicked,
 };
 use craft::ui::display::{Badge, Elide, Picture, PictureSize, Shade, Text};
 use craft::ui::list::{LeadColumn, ListRow, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, TrailingFace, TrailingPart};
@@ -21,6 +21,7 @@ use craft::ui::shell::{
     RecentFile, RecentSort, RecentView, ShellWords, StartAction, StartLayout, StartPlace, StartRecentCommands, StartScreen, Template,
 };
 use craft::ui::table::Table;
+use craft::ui::tile_grid::{Tile, TileGrid, TilePartEvent};
 use egui::Ui;
 use serde_json::json;
 
@@ -199,12 +200,25 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     let recent = super::recent::files(ui, app);
     let env = Env::of(ui);
     let words = env.words::<ShellWords>();
-    // A single collection has a label, not a tab switcher.
-    let mut badge = Badge::new(label("Recent")).variant(Variant::look(Emphasis::Solid, Tone::Accent));
-    let gap = env.tokens.space.gap.inline;
-    let size = badge.measure_in(ui, Proposal::Ideal) + egui::vec2(2.0 * gap, gap);
-    let (_, rect) = ui.allocate_space(egui::vec2(size.x.min(ui.available_width()), size.y));
-    let _ = badge.show_at(ui, rect);
+    let grid = &mut app.backstage_state.recent_grid;
+    super::Row::new().gap(Gap::Inline).show(ui, |ui, _| {
+        let mut badge = Badge::new(label("Recent")).variant(Variant::look(Emphasis::Solid, Tone::Accent));
+        let gap = env.tokens.space.gap.inline;
+        let size = badge.measure_in(ui, Proposal::Ideal) + egui::vec2(2.0 * gap, gap);
+        let (_, rect) = ui.allocate_space(egui::vec2(size.x.min(ui.available_width()), size.y));
+        let _ = badge.show_at(ui, rect);
+        if !recent.is_empty() {
+            let entries = [
+                Entry::new(false, words.list_view.clone()).icon(IconId::new("list")).checked(!*grid),
+                Entry::new(true, words.grid_view.clone()).icon(IconId::new("layout_grid")).checked(*grid),
+            ];
+            let current = if *grid { words.grid_view.clone() } else { words.list_view.clone() };
+            let button = Button::new(current).trailing_icon(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW)).show(ui);
+            if let Some(value) = Menu::new(words.view.clone()).values().opened_by(&button.response, Trigger::Click).pick(ui, &entries).picked {
+                *grid = value;
+            }
+        }
+    });
     if recent.is_empty() {
         let empty = label("Documents you open will show up here.");
         let _ = Text::new(empty).shade(Shade::Muted).show(ui);
@@ -221,6 +235,56 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
         }
     }
 
+    let files = keyed(&recent, |file: &RecentFile| file.path.clone()).with_text(|file| Cow::Borrowed(file.name.as_str()));
+    let response = if *grid {
+        recent_actions(recent_grid(ui, &recent, &files), &mut lead, &mut actions, |event| matches!(event, TilePartEvent::Action(0)))
+    } else {
+        recent_actions(
+            recent_table(ui, &recent, &files),
+            &mut lead,
+            &mut actions,
+            |event| matches!(event, RowEvent::Trailing { part, .. } if *part == REMOVE),
+        )
+    };
+    if lead.is_some() {
+        let _ = Menu::context(words.recent_menu.clone(), &response).show(ui, |ui, _| {
+            let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
+            let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
+            let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
+        });
+    }
+    *cx.keep::<Option<PathBuf>>() = lead;
+    actions
+}
+
+fn recent_grid(ui: &mut Ui, recent: &[RecentFile], files: &dyn ItemSource<PathBuf>) -> CollectionResponse<PathBuf, TilePartEvent> {
+    let env = Env::of(ui);
+    let words = env.words::<ShellWords>();
+    TileGrid::<PathBuf>::new(label("Recent"))
+        .card()
+        .thumb_size(ThumbSize::Large)
+        .detail_line()
+        .select(SelectMode::Single)
+        .deletable(true)
+        .activate(ActivateOn::Click)
+        .sizing(Sizing::FillWidth)
+        .natural_height(true)
+        .show_items(ui, files, &mut |path, _| {
+            let Some(file) = recent.iter().find(|f| &f.path == path) else { return Tile::new(Label::Empty) };
+            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let remove = words.remove_recent.fill(&[("name", file.name.as_str())]);
+            Tile::new(file.name.clone())
+                .detail(folder)
+                .thumb(ThumbAspect::new(15, 16), super::recent::file_icon(file))
+                .tooltip(path.display().to_string())
+                .action_named(IconId::new("close"), StartRecentCommands::Remove, remove)
+        })
+        .response
+}
+
+fn recent_table(ui: &mut Ui, recent: &[RecentFile], files: &dyn ItemSource<PathBuf>) -> CollectionResponse<PathBuf, RowEvent> {
+    let env = Env::of(ui);
+    let words = env.words::<ShellWords>();
     let modified = label("Last Modified");
     // Reserve the same row height independently of the decorative file type icon.
     let row_height = ThumbSize::Custom(ThumbPoints::new(env.tokens.size.thumb.lg.round() as u16));
@@ -231,15 +295,14 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
         ColumnSpec::new(NAME, label("Name"), ColumnWidth::fill(1.0)),
         ColumnSpec::new(MODIFIED, modified.clone(), ColumnWidth::Fixed(date_width)),
     ];
-    let files = keyed(&recent, |file: &RecentFile| file.path.clone()).with_text(|file| Cow::Borrowed(file.name.as_str()));
-    let table = Table::<PathBuf>::new(label("Recent"), columns)
+    Table::<PathBuf>::new(label("Recent"), columns)
         .header(false)
         .select(SelectMode::Single)
         .deletable(true)
         .activate(ActivateOn::Click)
         .sizing(Sizing::FillWidth)
         .natural_height(true)
-        .show_items(ui, &files, &mut |path, icx| {
+        .show_items(ui, files, &mut |path, icx| {
             let Some(file) = recent.iter().find(|f| &f.path == path) else { return ListRow::new(Label::Empty) };
             let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
             let remove = words.remove_recent.fill(&[("name", file.name.as_str())]);
@@ -261,27 +324,27 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
                 &[("name", file.name.as_str()), ("folder", folder.as_str()), ("column", modified.as_str()), ("date", date.as_str())],
             );
             row.cell(MODIFIED, date.clone()).cell_muted(MODIFIED).accessible_name(name)
-        });
-    for event in table.events {
+        })
+}
+
+fn recent_actions<E>(
+    collection: CollectionResponse<PathBuf, E>,
+    lead: &mut Option<PathBuf>,
+    actions: &mut Vec<StartAction>,
+    remove: impl Fn(&E) -> bool,
+) -> egui::Response {
+    for event in collection.events {
         match event {
             CollectionEvent::Activate(path) => {
-                lead = Some(path.clone());
+                *lead = Some(path.clone());
                 actions.push(StartAction::OpenRecent(path));
             }
-            CollectionEvent::LeadMoved { key, .. } => lead = Some(key),
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } if !keys.is_empty() => lead = keys.into_iter().last(),
+            CollectionEvent::LeadMoved { key, .. } => *lead = Some(key),
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } if !keys.is_empty() => *lead = keys.into_iter().last(),
             CollectionEvent::Delete(paths) => actions.extend(paths.into_iter().map(StartAction::RemoveRecent)),
-            CollectionEvent::Item(path, RowEvent::Trailing { part, .. }) if part == REMOVE => actions.push(StartAction::RemoveRecent(path)),
+            CollectionEvent::Item(path, event) if remove(&event) => actions.push(StartAction::RemoveRecent(path)),
             _ => {}
         }
     }
-    if lead.is_some() {
-        let _ = Menu::context(words.recent_menu.clone(), &table.response).show(ui, |ui, _| {
-            let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
-            let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
-            let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
-        });
-    }
-    *cx.keep::<Option<PathBuf>>() = lead;
-    actions
+    collection.response
 }
