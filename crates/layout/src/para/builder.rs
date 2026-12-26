@@ -12,6 +12,8 @@ use wordcraft_fonts::{ShapeContext, word};
 pub(super) struct Builder<'a> {
     pub(super) env: &'a ParaEnv<'a>,
     pub(super) db: &'a wordcraft_fonts::FontDb,
+    /// The paragraph has `w:textAlignment="top"` (see [`StyleRun::line_extent`]).
+    pub(super) top: bool,
     pub(super) styles: Vec<StyleRun>,
     /// Hash of a style's format → (index in `styles`, small caps, twin fallback height), see `style`.
     pub(super) style_index: std::collections::HashMap<u64, Vec<(u32, bool, bool)>>,
@@ -815,14 +817,14 @@ impl<'a> Builder<'a> {
         let bears_height = |c: &&Cluster| !matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab);
         let style = added.iter().find(bears_height).unwrap_or(first).style;
         let (first_a, first_d, shift) = self.styles.get(style as usize).map_or((0.0, 0.0, 0.0), |s| {
-            let (a, d) = s.line_extent(false);
+            let (a, d) = s.line_extent(self.top);
             (a, d, s.shift)
         });
         let (max_a, max_d, max_h) = added
             .iter()
             .filter(bears_height)
             .map(|c| {
-                let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), |s| s.line_extent(false));
+                let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), |s| s.line_extent(self.top));
                 let ca = a.max(c.obj_h + shift);
                 let cd = d.max(c.obj_d);
                 let ch = if c.run_h > 0.0 { c.run_h } else { ca + cd };
@@ -1181,6 +1183,8 @@ impl Builder<'_> {
         let shift = lead(w - base_w);
         let ascent = cl.iter().filter_map(|c| self.styles.get(c.style as usize)).map(|s| s.ascent).fold(0.0f32, f32::max);
         let base_notice = self.clusters.get(ci)?.font_notice;
+        let base_style = self.clusters.get(ci).and_then(|c| self.styles.get(c.style as usize));
+        let growth = base_style.filter(|_| self.top).map_or(0.0, StyleRun::top_aligned_growth);
         let notice = self.merge_font_notices(std::iter::once(base_notice).chain(cl.iter().map(|cluster| cluster.font_notice)));
         let c = self.clusters.get_mut(ci)?;
         c.font_notice = notice;
@@ -1188,7 +1192,7 @@ impl Builder<'_> {
             g.dx += shift;
         }
         c.adv = w;
-        c.obj_h = raise + ascent;
+        c.obj_h = raise + ascent + growth;
         c.run_h = 0.0;
         Some(RubyLayout { cluster: ci, glyphs, text: ruby.to_string(), ranges, raise })
     }

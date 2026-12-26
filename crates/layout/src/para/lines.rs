@@ -646,7 +646,7 @@ impl<'e> Breaker<'e> {
                 // keeps the tallest individual component height so multiple spacing does not sum
                 // independently maximised ascent and descent extents.
                 let (a, d) = st.line_extent(top);
-                let a = a.max(c.obj_h + st.shift + if top { st.top_aligned_growth() } else { 0.0 });
+                let a = a.max(c.obj_h + st.shift);
                 let d = d.max(c.obj_d);
                 let h = if c.run_h > 0.0 { c.run_h } else { a + d };
                 (a, d, h)

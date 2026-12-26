@@ -86,3 +86,37 @@ fn lowered_text_makes_a_top_aligned_line_taller() {
         assert!((lower - low - 10.0).abs() < 0.01, "{text:?}: {low} to {lower} for 10 pt more");
     }
 }
+
+/// A field whose result takes a second font is one cluster: a top-aligned line of it is as tall as
+/// the same lowered text outside a field, whatever the spacing.
+#[test]
+fn a_lowered_field_makes_a_top_aligned_line_as_tall_as_its_text() {
+    use wordcraft_doc::para::InlineObject;
+    // The font lacks the second letter.
+    let result = "A\u{180}";
+    for (position, spacing) in [(-3.0, 1.0), (-3.0, 2.0), (-24.0, 1.0), (-24.0, 2.0)] {
+        let c = CharProps { font: Some("JetBrains Mono".into()), size: Some(12.0), position: Some(position), ..Default::default() };
+        let height = |field: bool| {
+            let mut p = Paragraph::with_text(if field { "" } else { result }, c.clone());
+            if field {
+                let field = InlineObject::Field {
+                    instr: "MERGEFIELD v".into(),
+                    result: result.into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                };
+                p.insert_object(0, field, &c).unwrap();
+            }
+            p.props.text_alignment = Some(TextAlignment::Top);
+            p.props.line_spacing = Some(LineSpacing::Multiple(spacing));
+            let mut d = Document::new();
+            d.body = vec![wordcraft_doc::para_block(p)];
+            let l = super::lay(&d);
+            l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.lines[0].height) } else { None }).unwrap()
+        };
+        let (text, field) = (height(false), height(true));
+        assert!((field - text).abs() < 0.01, "{position} pt at {spacing}: field {field}, text {text}");
+    }
+}

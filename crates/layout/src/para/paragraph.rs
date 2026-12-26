@@ -751,6 +751,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     let b = Builder {
         env,
         db,
+        top: rp.text_alignment == Some(wordcraft_doc::props::TextAlignment::Top),
         styles: Vec::new(),
         style_index: Default::default(),
         glyphs: Vec::new(),
