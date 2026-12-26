@@ -191,6 +191,10 @@ pub fn upright_in_vertical(c: char) -> bool {
     UPRIGHT.get(i).is_some_and(|&(first, _)| first <= c)
 }
 
+pub(super) fn vertical_punctuation(ch: char) -> bool {
+    matches!(ch, '「' | '」' | '（' | '）' | '：')
+}
+
 /// #6320: a face may already have a vertical drawing of a bracket or colon.
 /// The glyph is upright in the finished column. Keep the ordinary glyph and
 /// orientation if the face has no alternate or shaping changes the glyph count.
@@ -222,8 +226,10 @@ pub(super) fn upright_east_asian(items: Vec<Draw>) -> Vec<Draw> {
                 let part = text.get(r.clone()).unwrap_or_default();
                 let ch = part.chars().next();
                 let mut up = ch.is_some_and(upright_in_vertical);
-                if matches!(part, "「" | "」" | "（" | "）" | "：")
+                if ch.is_some_and(vertical_punctuation) && part.chars().count() == 1
                     && *gid != 0
+                    // Deletion markup replaces the glyph but keeps the original text for extraction.
+                    && *gid != face.glyph_for('#')
                     && let Some(form) = *forms.entry((face.id(), *gid, ch)).or_insert_with(|| vertical_form(face, part, *gid))
                 {
                     *gid = form;
@@ -316,7 +322,7 @@ mod tests {
                 continue;
             }
             substitutions += 1;
-            let draws = upright_east_asian(vec![Draw::Glyphs {
+            let glyph = Draw::Glyphs {
                 face,
                 size: 12.0,
                 glyphs: vec![(base, 10.0, 20.0)],
@@ -329,7 +335,14 @@ mod tests {
                 ranges: std::iter::once(0..text.len()).collect(),
                 text_bg: None,
                 x_scale: 1.0,
-            }]);
+            };
+            let mut deleted = glyph.clone();
+            if let Draw::Glyphs { glyphs, .. } = &mut deleted {
+                glyphs[0].0 = face.glyph_for('#');
+            }
+            let deletion = upright_east_asian(vec![deleted]);
+            assert!(matches!(deletion.as_slice(), [Draw::Glyphs { glyphs, .. }] if glyphs[0].0 == face.glyph_for('#')));
+            let draws = upright_east_asian(vec![glyph]);
             let [Draw::Rotated { items, spin, .. }] = draws.as_slice() else { panic!("{ch} should stand upright") };
             assert_eq!((spin.deg + 90.0).rem_euclid(360.0), 0.0, "counter the column turn");
             let [Draw::Glyphs { glyphs, text: original, ranges, .. }] = items.as_slice() else { panic!("expected one drawing") };
