@@ -98,8 +98,10 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// [`write`], calling `check` once the new bytes are ready, just before they replace (or create)
 /// the destination (and again before retries or fallbacks): an error from it leaves the
-/// destination as it was. Returns the new file's metadata as it was put in place (a rename keeps
-/// its size and modified time).
+/// destination as it was. A `conditional` save makes only one replacing rename attempt and does
+/// not retry transient Windows rename errors, so retries cannot widen the window between
+/// `check` and replacement; ordinary saves retry them with short backoff. Returns the new
+/// file's metadata as it was put in place (a rename keeps its size and modified time).
 pub(super) fn write_checked(
     path: &Path,
     bytes: &[u8],
@@ -2045,10 +2047,12 @@ fn try_rename(
     from: &Path,
     to: &Path,
     stop_if_vacant: bool,
+    conditional: bool,
     check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     ops: &impl SaveOps,
 ) -> Result<(), RenameFailure> {
-    let attempt = RenameAttempt { from, to, stop_if_vacant, delays_ms: ops.rename_retry_delays_ms() };
+    let delays_ms: &[u64] = if conditional { &[] } else { ops.rename_retry_delays_ms() };
+    let attempt = RenameAttempt { from, to, stop_if_vacant, delays_ms };
     retry_rename_with(
         attempt,
         |e| ops.is_retryable_rename_error(e),
@@ -2175,7 +2179,7 @@ impl Temporary {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
         let replacing = fs::symlink_metadata(destination).is_ok();
-        let err = match try_rename(&self.path, destination, replacing, check, ops) {
+        let err = match try_rename(&self.path, destination, replacing, save.conditional, check, ops) {
             Ok(()) => {
                 self.committed = true;
                 clear_undeletable_in_place_dest(destination);
@@ -2223,7 +2227,7 @@ impl Temporary {
         {
             return Err(self.discard_reporting(err, ops));
         }
-        let leftover_dir = match self.try_backup_rename(destination, save.recovery_root, check, ops) {
+        let leftover_dir = match self.try_backup_rename(destination, save.recovery_root, save.conditional, check, ops) {
             BackupRename::Committed => {
                 clear_undeletable_in_place_dest(destination);
                 return Ok(meta);
@@ -2275,10 +2279,11 @@ impl Temporary {
         &mut self,
         destination: &Path,
         recovery_root: Option<&Path>,
+        conditional: bool,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         ops: &impl SaveOps,
     ) -> BackupRename {
-        let holder = match self.move_destination_aside(destination, check, ops) {
+        let holder = match self.move_destination_aside(destination, conditional, check, ops) {
             Ok(holder) => holder,
             Err(MoveAside::Untouched(leftover_dir)) => return BackupRename::DestinationUntouched { leftover_dir },
             Err(MoveAside::Failed(e)) => return BackupRename::Failed(e),
@@ -2386,6 +2391,7 @@ impl Temporary {
     fn move_destination_aside(
         &self,
         destination: &Path,
+        conditional: bool,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         ops: &impl SaveOps,
     ) -> Result<BackupHolder, MoveAside> {
@@ -2404,7 +2410,7 @@ impl Temporary {
             return Err(MoveAside::Untouched(leftover));
         }
         let file = dir.join("backup.orig");
-        match try_rename(destination, &file, false, check, ops) {
+        match try_rename(destination, &file, false, conditional, check, ops) {
             Ok(()) => Ok(BackupHolder { dir, file }),
             Err(RenameFailure::Check { err: check_err, .. }) => {
                 let _ = ops.remove_dir(&dir);
@@ -2918,6 +2924,114 @@ mod tests {
         assert!(keep_permissions_on(true, Err(io::Error::other("io failure"))).is_err());
         assert!(keep_permissions_on(false, Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
         assert_eq!(filter_kept_windows_attributes(0x2 | 0x4 | 0x20 | 0x1), 0x2 | 0x4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_save_preserves_hidden_and_system_attributes() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const HIDDEN_AND_SYSTEM: u32 = 0x2 | 0x4;
+        let d = Scratch::new();
+        let path = d.target();
+        let mut file = OpenOptions::new().write(true).create_new(true).attributes(HIDDEN_AND_SYSTEM).open(&path).unwrap();
+        file.write_all(b"Original bytes.").unwrap();
+        drop(file);
+        let before = fs::metadata(&path).unwrap();
+        assert_eq!(before.file_attributes() & HIDDEN_AND_SYSTEM, HIDDEN_AND_SYSTEM);
+        assert!(!before.permissions().readonly());
+
+        write_checked(&path, b"Replacement bytes.", FallbackPolicy::ReplaceOnly, true, None, |_| Ok(())).unwrap();
+
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Replacement bytes.");
+        assert_eq!(after.file_attributes() & HIDDEN_AND_SYSTEM, HIDDEN_AND_SYSTEM);
+        assert!(!after.permissions().readonly());
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn conditional_save_stops_after_one_attempt_on_sharing_error_while_ordinary_save_retries() {
+        use std::cell::Cell;
+        struct SharingOnceOps {
+            attempts: Cell<usize>,
+        }
+        impl SaveOps for SharingOnceOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                let n = self.attempts.get();
+                self.attempts.set(n + 1);
+                if n == 0 {
+                    Err(io::Error::from_raw_os_error(32)) // ERROR_SHARING_VIOLATION
+                } else {
+                    fs::rename(from, to)
+                }
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn rename_retry_delays_ms(&self) -> &'static [u64] {
+                &[0, 0, 0]
+            }
+            fn is_retryable_rename_error(&self, e: &io::Error) -> bool {
+                is_transient_rename_error(true, e)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original bytes.").unwrap();
+
+        // Conditional save: a temporary sharing error stops after 1 replacing attempt.
+        let mut conditional_temp = Temporary::create(&path, true).unwrap();
+        conditional_temp.file().unwrap().write_all(b"Conditional edit.").unwrap();
+        let staged_path = conditional_temp.path.clone();
+        let checks = Cell::new(0usize);
+        let mut ops = SharingOnceOps { attempts: Cell::new(0) };
+        let err = conditional_temp
+            .commit_with_ops(
+                &path,
+                SavePolicy { fallback: FallbackPolicy::AtomicOnly, conditional: true, recovery_root: None },
+                &mut |_| {
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                },
+                &mut ops,
+            )
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(ops.attempts.get(), 1);
+        assert_eq!(checks.get(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
+        assert!(!staged_path.exists());
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+
+        // Ordinary save: the same temporary sharing error retries and completes replacement.
+        let mut ordinary_temp = Temporary::create(&path, true).unwrap();
+        ordinary_temp.file().unwrap().write_all(b"Ordinary edit.").unwrap();
+        let mut ops = SharingOnceOps { attempts: Cell::new(0) };
+        ordinary_temp
+            .commit_with_ops(
+                &path,
+                SavePolicy { fallback: FallbackPolicy::AtomicOnly, conditional: false, recovery_root: None },
+                &mut |_| Ok(()),
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(ops.attempts.get(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"Ordinary edit.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
 
     #[test]
