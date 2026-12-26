@@ -264,6 +264,24 @@ fn cross_reference_dialog_lists_targets_and_inserts_a_ref_field() {
     assert_eq!(CrossRefForm::read(&a, "table").params(), None);
 }
 
+/// #1758: the dialog can insert a chapter and sequence number without the label,
+/// even with a colon between the two numbers.
+#[test]
+fn cross_reference_dialog_inserts_just_the_caption_number() {
+    let mut a = app("Chapter\nSketch\nSee ");
+    a.run("select.text", json!({"text": "Chapter"})).unwrap();
+    a.run("styles.apply", json!({"style": "Heading 1"})).unwrap();
+    a.run("select.text", json!({"text": "Sketch"})).unwrap();
+    a.run("references.caption", json!({"label": "Figure", "chapter": 1, "separator": ":", "text": "Sketch"})).unwrap();
+    a.run("caret.docEnd", json!({})).unwrap();
+    let mut f = CrossRefForm::read(&a, "figure");
+    f.show = f.shows().iter().find(|(_, label)| *label == "Only number").unwrap().0.to_string();
+    a.run("insert.crossReference", f.params().unwrap()).unwrap();
+    a.run("references.updateFields", json!({})).unwrap();
+    let text = a.session.doc.plain_text(StoryRef::Body);
+    assert!(text.ends_with("See 1:1"), "{text}");
+}
+
 /// #2940: a label made with Insert Caption › New Label is a Reference type of the
 /// Cross-reference dialog, whether the document has a caption with it yet or came with one.
 #[test]

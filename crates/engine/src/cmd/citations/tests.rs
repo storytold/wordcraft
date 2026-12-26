@@ -169,6 +169,84 @@ fn index_and_figures() {
     assert!(fields(&s).contains(&(format!("REF {name} \\h"), "Figure 1".to_string())), "{:?}", fields(&s));
 }
 
+/// #1758: the number alone is a live bookmark within a single paragraph, even when the
+/// number is a letter. A DOCX round trip and a preceding caption change its value.
+#[test]
+fn caption_number_only_follows_renumbering_after_docx_round_trip() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First\nRock\nSee "));
+    s.run("select.text", &json!({"text": "Rock"})).unwrap();
+    s.run("references.caption", &json!({"label": "Photo Plate", "format": "upperLetter", "text": "Rock"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    let params = json!({"to": "label:Photo Plate", "target": "Photo Plate A", "show": "numberOnly"});
+    let result = s.run("insert.crossReference", &params).unwrap();
+    assert_eq!(result["inserted"], "A", "the sentence supplies its own label");
+    s.run("text.insert", &json!({"text": " and "})).unwrap();
+    s.run("insert.crossReference", &params).unwrap();
+    let mut label = params.clone();
+    label["show"] = json!("number");
+    s.run("text.insert", &json!({"text": " / "})).unwrap();
+    s.run("insert.crossReference", &label).unwrap();
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let mut s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+    s.run("select.text", &json!({"text": "First"})).unwrap();
+    s.run("references.caption", &json!({"label": "Photo Plate", "format": "upperLetter", "text": "First"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Photo Plate B: Rock"), "{text}");
+    assert!(text.ends_with("See B and B / Photo Plate B"), "{text}");
+    let refs: Vec<_> = fields(&s).into_iter().filter(|(instr, _)| instr.starts_with("REF ")).collect();
+    assert_eq!(refs[0].0, refs[1].0, "the second reference reuses the number bookmark");
+    assert_ne!(refs[0].0, refs[2].0, "the longer reference has its own bookmark");
+}
+
+#[test]
+fn caption_number_only_keeps_the_chapter_across_an_earlier_reference_boundary() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Chapter\nSketch\nSee "));
+    s.run("select.text", &json!({"text": "Chapter"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("select.text", &json!({"text": "Sketch"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "chapter": 1, "separator": ":", "text": "Sketch"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    let mut params = json!({"to": "figure", "target": "Figure 1", "show": "number"});
+    s.run("insert.crossReference", &params).unwrap();
+    s.run("text.insert", &json!({"text": " / "})).unwrap();
+    params["show"] = json!("numberOnly");
+    let inserted = s.run("insert.crossReference", &params).unwrap();
+    assert!(inserted["inserted"].as_str().unwrap().contains(':'));
+    s.run("references.updateFields", &json!({})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.ends_with(inserted["inserted"].as_str().unwrap()), "{text}");
+    let (name, _) = s.doc.bookmarks().into_iter().next().unwrap();
+    assert!(s.run("insert.crossReference", &json!({"to": "bookmark", "target": name, "show": "numberOnly"})).is_err());
+}
+
+/// #1758: a reference made while the sequence was a paragraph of its own still points
+/// to just that number when the label and number are joined and the DOCX reopened.
+#[test]
+fn caption_number_only_reuses_an_imported_bookmark_after_joining_the_paragraphs() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Sketch\nSee "));
+    s.run("references.caption", &json!({"label": "Figure"})).unwrap();
+    let mut start = s.sel.focus.clone();
+    start.off -= wordcraft_doc::para::OBJ.len_utf8();
+    let number = s.doc.split_paragraph(&start).unwrap();
+    let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..number.clone() };
+    s.run("select.range", &json!({"anchor": number, "focus": end})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "_Ref123"})).unwrap();
+    s.run("caret.set", &json!({"pos": number})).unwrap();
+    s.run("text.backspace", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "bookmark", "target": "_Ref123"})).unwrap();
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let mut s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " and "})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "figure", "target": "Figure 1", "show": "numberOnly"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Figure 1") && text.ends_with("See 1 and 1"), "{text}");
+    assert_eq!(s.doc.bookmarks().len(), 1, "both references should use the existing bookmark");
+}
+
 /// #2940: a caption with a label of the person's own (Insert Caption › New Label) is a
 /// cross-reference type of its own, `label:<Name>`, next to Figure, Table and Equation.
 #[test]
