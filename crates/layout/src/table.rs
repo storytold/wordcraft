@@ -8,7 +8,7 @@ use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
-use crate::boxes::BoxContext;
+use crate::boxes::{BoxContext, keep_in_cell};
 use crate::floats::align_in;
 use crate::para::{CellText, ClKind, ParaLayout};
 use crate::{BoxInput, BoxLayout, Ctx, FloatAlign, Placed, ViewMode, layout_box};
@@ -449,7 +449,9 @@ pub(crate) struct FloatPlace {
     /// Word 2013 layout (compatibility mode 15).
     pub(crate) modern: bool,
     /// How far in from the area's left and right a centred or right-aligned one is fitted.
-    insets: (f32, f32),
+    pub(crate) insets: (f32, f32),
+    /// The outer edges of the cell it is nested in: an offset doesn't move it past them.
+    pub(crate) cell_edges: Option<(f32, f32)>,
 }
 
 impl FloatPlace {
@@ -457,13 +459,16 @@ impl FloatPlace {
     pub(crate) fn of(ctx: &Ctx, t: &Table, in_cell: bool) -> Self {
         let (shift, overhang) = (float_offset_shift(ctx, t, in_cell), float_overhang(ctx, t));
         let modern = ctx.doc.settings.effective_compat_mode() >= 15;
-        Self { shift, overhang, modern, insets: if modern && !t.props.bidi_visual { (-shift, overhang) } else { (0.0, 0.0) } }
+        Self { shift, overhang, modern, insets: if modern && !t.props.bidi_visual { (-shift, overhang) } else { (0.0, 0.0) }, cell_edges: None }
     }
 
     /// The left edge of a table `w` wide placed in `area` (its start and extent) by `offset` or `align`.
     pub(crate) fn x(&self, (start, extent): (f32, f32), offset: f32, w: f32, align: Option<FloatAlign>) -> f32 {
         let (left, right) = match align {
-            None => return align_in((start, extent), offset, w, None) - self.shift,
+            None => {
+                let x = align_in((start, extent), offset, w, None) - self.shift;
+                return self.cell_edges.map_or(x, |(left, right)| keep_in_cell(x, w, left, right));
+            }
             Some(FloatAlign::Start | FloatAlign::Inside) => (0.0, 0.0),
             Some(_) => self.insets,
         };
