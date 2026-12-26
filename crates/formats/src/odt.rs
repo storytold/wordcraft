@@ -135,7 +135,9 @@ fn with_ptab_stops(doc: &Document) -> std::borrow::Cow<'_, Document> {
 }
 
 /// Adds to paragraph `b`, in a text column `width` points wide, a stop for each of its positional
-/// tabs, replacing any stop of its own at the same place.
+/// tabs, replacing any stop of its own at the same place. When the paragraph has no plain tab
+/// characters, resolved stops before a positional tab's stop are cleared so the exported plain
+/// tab cannot stop on them first.
 fn add_ptab_stops(b: &mut Arc<Block>, styles: &StyleSheet, width: f32) {
     let Block::Para(p) = Arc::make_mut(b) else { return };
     let rp = styles.resolve_para(&p.props);
@@ -150,6 +152,17 @@ fn add_ptab_stops(b: &mut Arc<Block>, styles: &StyleSheet, width: f32) {
         })
         .collect();
     let tabs = p.props.tabs.get_or_insert_with(Vec::new);
+    if !p.text.contains('\t') {
+        let furthest = stops.iter().map(|s| s.pos).fold(f32::NEG_INFINITY, f32::max);
+        for t in &rp.tabs {
+            // Clear inherited/resolved stops between the paragraph start and the positional tab's
+            // stop so the exported plain tab cannot land on them first.
+            if t.pos >= 0.0 && t.pos < furthest - 0.5 {
+                tabs.retain(|x| (x.pos - t.pos).abs() >= 0.5);
+                tabs.push(TabStop { pos: t.pos, align: TabAlign::Clear, leader: TabLeader::None });
+            }
+        }
+    }
     for stop in stops {
         // Layout ignores the paragraph's own stops for a positional tab, so a stop of its own at
         // the same place gives way to the positional tab's alignment and leader.
@@ -185,4 +198,59 @@ pub fn export_template(doc: &Document) -> Result<Vec<u8>, String> {
 
 pub fn export_flat(doc: &Document) -> Result<Vec<u8>, String> {
     craft_odf::text::export_flat(&odf_model(doc)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::para::Paragraph;
+    use wordcraft_doc::props::CharProps;
+
+    fn header_ptab_doc(prefix: &str) -> (Document, f32) {
+        let mut d = Document::from_text("Body");
+        d.last_section.page_w = 595.28;
+        d.last_section.page_h = 841.89;
+        d.last_section.margin_left = 72.0;
+        d.last_section.margin_right = 72.0;
+        let width = d.last_section.text_width();
+        let mut p = Paragraph::with_text(prefix, CharProps::default());
+        p.props.style = Some("Header".into());
+        let n = p.len();
+        p.insert_object(
+            n,
+            InlineObject::PositionalTab { align: PTabAlign::Right, relative_to: PTabBase::Margin, leader: TabLeader::None },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let n = p.len();
+        p.insert_text(n, "Page 1", &CharProps::default()).unwrap();
+        d.parts.insert(1, wordcraft_doc::Part { kind: PartKind::Header, blocks: vec![Arc::new(Block::Para(p))], ..Default::default() });
+        d.last_section.headers.default = Some(1);
+        (d, width)
+    }
+
+    #[test]
+    fn ptab_stops_clear_header_style_stops_when_no_plain_tab() {
+        let (d, width) = header_ptab_doc("Title");
+        let out = with_ptab_stops(&d);
+        let p = out.parts.get(&1).and_then(|part| part.blocks.first()).and_then(|b| b.as_para()).unwrap();
+        let tabs = p.props.tabs.as_deref().unwrap_or_default();
+        assert!(tabs.iter().any(|t| (t.pos - 234.0).abs() < 0.5 && t.align == TabAlign::Clear), "expected Clear at 234 pt: {tabs:?}");
+        assert!(tabs.iter().any(|t| (t.pos - width).abs() < 0.5 && t.align == TabAlign::Right), "expected Right at {width}: {tabs:?}");
+        let resolved = out.styles.resolve_para(&p.props);
+        assert!(resolved.tabs.iter().any(|t| (t.pos - width).abs() < 0.5 && t.align == TabAlign::Right), "{:?}", resolved.tabs);
+        assert!(!resolved.tabs.iter().any(|t| t.pos >= 0.0 && t.pos < width - 0.5), "{:?}", resolved.tabs);
+    }
+
+    #[test]
+    fn ptab_stops_keep_header_style_stops_when_plain_tab_present() {
+        let (d, width) = header_ptab_doc("Title\tCenter");
+        let out = with_ptab_stops(&d);
+        let p = out.parts.get(&1).and_then(|part| part.blocks.first()).and_then(|b| b.as_para()).unwrap();
+        let tabs = p.props.tabs.as_deref().unwrap_or_default();
+        assert!(!tabs.iter().any(|t| t.align == TabAlign::Clear), "unexpected Clear stop: {tabs:?}");
+        assert!(tabs.iter().any(|t| (t.pos - width).abs() < 0.5 && t.align == TabAlign::Right), "expected Right at {width}: {tabs:?}");
+        let resolved = out.styles.resolve_para(&p.props);
+        assert!(resolved.tabs.iter().any(|t| (t.pos - 234.0).abs() < 0.5 && t.align == TabAlign::Center), "{:?}", resolved.tabs);
+    }
 }
