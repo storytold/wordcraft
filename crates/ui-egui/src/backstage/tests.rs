@@ -373,6 +373,34 @@ fn recovery_warning_and_paused_comment_are_both_visible_after_command_feedback()
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
+fn recovery_actions_wait_while_another_document_has_a_pending_restore() {
+    use egui_kittest::kittest::NodeT;
+
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    let app = h.state_mut();
+    let target = app.session.document_id();
+    let id = app.session.recovery_documents()[0].id.clone();
+    app.session.run("file.recover", &json!({"restore": id})).unwrap();
+    app.session.run("file.new", &json!({})).unwrap();
+    settle_recovery(&mut h);
+    h.state_mut().run("file.recover", json!({})).unwrap();
+    h.run_steps(4);
+    for action in ["Refresh", "Restore", "Discard…"] {
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, action).accesskit_node().is_disabled(), "{action}");
+    }
+    h.state_mut().run("view.switchWindows", json!({"id": target})).unwrap();
+    settle_recovery(&mut h);
+    h.state_mut().run("file.recover", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(!h.get_by_label("Refresh").accesskit_node().is_disabled());
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn recovery_page_keeps_dismissed_copies_and_confirms_discard() {
     let (app, root) = recovery_app();
     let mut h = recovery_harness(app);

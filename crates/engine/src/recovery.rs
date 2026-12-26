@@ -64,6 +64,15 @@ impl Session {
         }
         false
     }
+    /// The worker may be idle while the session is waiting to apply a loaded
+    /// copy to the blank document that requested it.
+    pub fn recovery_waiting_for_document(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(r) = &self.recovery {
+            return matches!(r.command, CommandState::AwaitingRestore);
+        }
+        false
+    }
     pub fn recovery_retained_backup_count(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = &self.recovery {
@@ -235,6 +244,11 @@ impl Session {
         if restore.is_some() || discard.is_some() || reclaim.is_some() || v.get("refresh").is_some() {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                // A new explicit request would replace the pending restore's result.
+                // Polls and background work can still run while it waits.
+                if self.recovery_waiting_for_document() {
+                    return Err(CmdError::Failed("Switch back to the document where you started recovery to finish restoring it.".into()));
+                }
                 let request =
                     Request { document: self.document_id(), revision: self.rev(), replace: self.is_untouched_blank() && self.password.is_none() };
                 // Only listed copies: never one an open document keeps.

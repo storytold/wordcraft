@@ -646,6 +646,29 @@ fn delayed_restore_lands_in_the_document_that_asked_for_it() {
 }
 
 #[test]
+fn a_refresh_cannot_replace_the_result_of_a_restore_waiting_for_its_document() {
+    let t = Temp::new();
+    let id = new_id().unwrap();
+    Store::new(t.0.clone()).unwrap().save(snapshot(&id, "Saved draft")).unwrap();
+    let mut s = session(&t.0);
+    let target = s.document_id();
+    s.run("file.recover", &json!({"restore": id})).unwrap();
+    s.run("file.new", &json!({})).unwrap();
+    settle(&mut s);
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["busy"], true);
+    let refresh = s.run("file.recover", &json!({"refresh": true}));
+    s.close_document(target).unwrap();
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(result["busy"], false);
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+    assert!(refresh.is_err(), "only a poll can proceed while the restore is pending");
+    s.run("file.recover", &json!({"refresh": true})).unwrap();
+    settle(&mut s);
+    assert!(s.run("file.recover", &json!({})).unwrap()["error"].is_null());
+}
+
+#[test]
 fn opening_protected_file_and_password_save_never_leave_plaintext_copies() {
     let t = Temp::new();
     let original = t.0.join("protected.docx");
