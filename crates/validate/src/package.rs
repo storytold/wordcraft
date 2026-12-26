@@ -507,12 +507,15 @@ fn build_reachable_trimmed(reachable: &HashSet<String>) -> HashSet<String> {
     }
 }
 
-/// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
-/// package)? A storage of that name does not count. Any open error means "not known to be encrypted". `craft_cfb` bounds its allocations.
+/// Is the input a compound file holding a complete `EncryptedPackage` stream (an encrypted package:
+/// password-protected or rights-managed)? A file cut short can still open as a compound file, but it
+/// is damage. So the stream must be there in full, and so must `EncryptionInfo` when present (a
+/// rights-managed package has none). Any error means "not known to be encrypted". Streams are walked
+/// into a sink, never allocated; `craft_cfb` bounds every chain by the input's length.
 fn is_encrypted_package(bytes: &[u8]) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "-";
+        collections: "field.bytes*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -521,10 +524,21 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
         return false;
     };
-    cf.has_stream("EncryptedPackage")
+    // `craft_cfb` opens a file cut inside its directory, without the entries after the cut, which
+    // could include `EncryptionInfo`. Without the partial last sector, such a file no longer opens.
+    // A last sector of whole directory entries (128 bytes) may be one its writer did not pad.
+    const ENTRY: usize = 128;
+    let last = bytes.len() % cf.sector_size();
+    let directory_whole = last.is_multiple_of(ENTRY) || bytes.get(..bytes.len() - last).is_some_and(|b| craft_cfb::CompoundFile::open(b).is_ok());
+    let complete = |name: &str, least: u64| {
+        let stream = cf.find(name).ok().and_then(|id| Some((id, cf.entry(id)?.size)));
+        stream.is_some_and(|(id, size)| size >= least && cf.copy_stream_range(id, 0, size, std::io::sink()).is_ok())
+    };
+    // An `EncryptedPackage` starts with the size of what it holds, 8 bytes.
+    directory_whole && complete("EncryptedPackage", 8) && (cf.find("EncryptionInfo").is_err() || complete("EncryptionInfo", 0))
 }
 
-/// Report an input that is not a readable zip: a password-protected package is only unexamined
+/// Report an input that is not a readable zip: an encrypted package is only unexamined
 /// (Incomplete), anything else is `PKG-NOT-ZIP`.
 fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     observation_contract! {
@@ -536,7 +550,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
         package_loss: "independent";
     }
     if is_encrypted_package(bytes) {
-        acc.note("the file is password-protected (an encrypted package); its contents were not examined".to_string());
+        acc.note("the file is encrypted (an encrypted package); its contents were not examined".to_string());
         acc.set_incomplete();
         return;
     }
@@ -544,7 +558,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for an encrypted package): every
 /// other problem becomes a finding or a coverage note.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
