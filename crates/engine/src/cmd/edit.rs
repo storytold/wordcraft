@@ -1087,16 +1087,20 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
     let mut objects = f.objects.iter().peekable();
     let text = f.rep.as_deref().unwrap_or_default();
     let mut start = 0;
-    for (index, (end, separator)) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))).enumerate() {
+    // Whether an earlier replacement paragraph already holds content: the drop cap
+    // follows the split position, not the paragraph index (see split_paragraph, which
+    // clears the tail's cap only when the split is past offset zero).
+    let mut content_before = false;
+    for (end, separator) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))) {
         let part = &text[start..end];
         let mut p = Paragraph::new();
         if let Some(dest) = destination {
             p.props.clone_from(&dest.props);
             p.mark.clone_from(&dest.mark);
         }
-        if index > 0 {
-            // Only the paragraph the replacement starts in keeps its drop cap: a split
-            // clears it from every paragraph that follows (see split_paragraph).
+        if content_before {
+            // A split past offset zero clears the drop cap from every paragraph that
+            // follows, and a later empty paragraph does not bring it back.
             p.props.drop_cap = None;
             p.props.drop_cap_margin = None;
             p.props.drop_cap_distance = None;
@@ -1126,6 +1130,9 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
             p.insert_object(p.len(), obj.clone(), src.props_of_char(pos.off))?;
         }
         p.insert_text(p.len(), &part[from..], props)?;
+        if !p.text.is_empty() || !p.objects.is_empty() {
+            content_before = true;
+        }
         start = end + separator.len();
         fragment.blocks.push(Block::Para(p));
     }

@@ -209,6 +209,28 @@ fn split_replacement_keeps_the_drop_cap_on_the_first_paragraph_only() {
 }
 
 #[test]
+fn split_replacement_at_offset_zero_keeps_the_drop_cap_on_the_content_paragraph() {
+    // The reviewer's scenario: the replacement opens with a paragraph break, so the
+    // original content lands whole in the second paragraph — a split at offset zero,
+    // which split_paragraph answers by keeping the tail's drop cap.
+    let mut s = with_note("A", 0);
+    let p = s.doc.para_mut(s.sel.focus.story, &s.sel.focus.path).unwrap();
+    p.props.drop_cap = Some(2);
+    p.props.drop_cap_margin = Some(true);
+    p.props.drop_cap_distance = Some(6.0);
+    p.props.drop_cap_font = Some("Calibri".into());
+    run(&mut s, "edit.replaceAll", json!({"text":"^gA","with":"^p^&"}));
+    assert_eq!(s.doc.body.len(), 2);
+    let second = s.doc.body[1].as_para().unwrap();
+    assert_eq!(second.text, "\u{fffc}A");
+    assert_eq!(
+        (second.props.drop_cap, second.props.drop_cap_margin, second.props.drop_cap_distance, second.props.drop_cap_font.clone()),
+        (Some(2), Some(true), Some(6.0), Some("Calibri".into())),
+        "the paragraph holding the original content keeps its drop cap"
+    );
+}
+
+#[test]
 fn identity_match_over_a_deletion_locked_control_does_not_fail_replace_all() {
     use wordcraft_doc::control::{ContentControl, ControlLock};
     let mut s = s();
