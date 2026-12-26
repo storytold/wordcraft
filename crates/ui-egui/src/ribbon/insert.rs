@@ -63,6 +63,7 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("Tables", crate::tl!("Tables"), IconId::new("table").into()), |ui| {
+        let last_size = ui.scope_id().with("table-preview-size");
         let closed = menu_button(
             ui,
             Button::new(crate::tl!("Table")).icon(IconId::new("table")).tooltip(crate::tl!("Add a Table")).arrangement(Arrangement::Stacked),
@@ -78,9 +79,14 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     }
                     app.canvas.table_preview = None;
                     cx.request_close();
-                } else {
-                    // The page shows the hovered table until a square is picked.
-                    app.canvas.table_preview = out.hovered;
+                } else if !ui.is_sizing_pass() {
+                    // The page consumes its preview every frame. Keep the last size in the gaps
+                    // between squares, where the picker has no hovered cell, until the pointer leaves.
+                    let inside = ui.input(|i| i.pointer.hover_pos().is_some_and(|point| out.response.rect.contains(point)));
+                    let previous = ui.data(|data| data.get_temp::<Option<(usize, usize)>>(last_size)).flatten();
+                    let size = if inside { out.hovered.or(previous) } else { out.hovered };
+                    app.canvas.table_preview = size;
+                    ui.data_mut(|data| data.insert_temp(last_size, size));
                 }
                 Divider::horizontal().show(ui);
                 MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "insertTable"}))).label(crate::tl!("Insert Table…")).show(ui);
@@ -97,6 +103,7 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         .closed;
         // A closed menu leaves no preview behind: its body no longer runs to clear it.
         if closed.is_some() {
+            ui.data_mut(|data| data.remove::<Option<(usize, usize)>>(last_size));
             app.canvas.table_preview = None;
         }
     });
