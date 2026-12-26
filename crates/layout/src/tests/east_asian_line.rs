@@ -82,6 +82,8 @@ fn text_in_a_font_table_alternate_takes_its_line() {
     assert_eq!(ea("SimSun", &alternates), ea("LineProbeAlternate", &[]));
     // One without the characters doesn't draw them, so they keep the missing font's line.
     assert_eq!(ea("SimSun", &[("SimSun", "Inter")]), ea("SimSun", &[]));
+    let run = |alternates| line_heights("\u{3FF32}", "SimSun", None, alternates);
+    assert_eq!(run(&[("SimSun", "Inter")]), run(&[]));
 }
 
 #[test]

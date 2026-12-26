@@ -317,8 +317,8 @@ impl<'a> Builder<'a> {
             // The font table alternate drawing the text gives it its own line; Calibri or Cambria
             // standing in for the font doesn't, installed or not.
             let resolve = |f: &str| wordcraft_fonts::word::resolve_in(self.db, f, rc.bold, rc.italic);
-            // East Asian text goes to a fallback face where the alternate lacks its characters.
-            let draws = || ea_font.is_none() || resolve(family).face.id() == face.id();
+            // Text goes to a fallback face where the alternate lacks its characters.
+            let draws = || resolve(family).face.id() == face.id();
             let alternate = self.env.doc.settings.font_alt_names.iter().any(|(f, alt)| f.eq_ignore_ascii_case(font) && alt.trim() == family);
             resolve(if alternate && draws() { family } else { font }).east_asian_line
         };
