@@ -383,6 +383,13 @@ pub(crate) fn track_delete_as(s: &mut Session, a: &Pos, b: &Pos, rid: u32) -> Re
             if del.is_none() {
                 let own = ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == author);
                 if own {
+                    // Cancelling our own inserted mark also cancels the section split.
+                    if a.story == StoryRef::Body
+                        && path.depth() == 0
+                        && let Some(start) = s.doc.para(a.story, path).and_then(|p| p.section.as_ref()).map(|sec| sec.start)
+                    {
+                        s.doc.section_mut(path.last() + 1).start = start;
+                    }
                     join_next_para(s, a.story, path)?;
                 } else {
                     let p = s.doc.para_mut(a.story, path)?;

@@ -91,11 +91,13 @@ fn resolve_para(
         if story == StoryRef::Body
             && path.0.len() == 1
             && let Some(start) = section_start
-            && crate::cmd::has_next_para(s, story, path)
+            && s.doc.body.get(path.last() + 1).is_some()
         {
             // A rejected insertion restores the start of the section that was
             // split. Accepting a deletion keeps the following start (#11824).
-            if empty {
+            // A table cannot be joined to the paragraph. Remove only the break
+            // and keep the paragraph separating it from preceding content.
+            if empty || !crate::cmd::has_next_para(s, story, path) {
                 s.doc.remove_section_break(path.last());
             }
             if !accept {

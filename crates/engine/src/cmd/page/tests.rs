@@ -253,6 +253,25 @@ fn tracked_section_breaks_restore_the_previous_section_on_rejection() {
     }
 }
 
+#[test]
+fn cancelling_a_tracked_section_break_restores_the_start_even_before_a_table() {
+    for table in [false, true] {
+        let mut s = doc();
+        s.doc.last_section.start = SectionStart::EvenPage;
+        s.sel = Selection::caret(Pos::body(1, 1));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+        if table {
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.run("review.rejectAll", &json!({})).unwrap();
+        } else {
+            s.run("text.backspace", &json!({})).unwrap();
+        }
+        assert_eq!(s.doc.sections().len(), 1);
+        assert_eq!(s.doc.last_section.start, SectionStart::EvenPage);
+    }
+}
+
 /// #852: a continuous section break with text selected goes before the selection and keeps
 /// it, as in Word; it used to delete the text, so the first section came out empty. Saved and
 /// opened again, both sections' text lays out on page 1, the second below the first.
