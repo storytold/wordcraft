@@ -1595,3 +1595,252 @@ fn batch_closed_stdout_preserves_verdict_and_other_write_errors_fail_with_1() {
         "pending BufWriter bytes must be discarded without a second write after BrokenPipe"
     );
 }
+
+/// Atomically replace `target` with a newly created file holding `contents` so the replacement is a
+/// distinct filesystem object (new inode on Unix, new content/size on every platform).
+fn atomic_replace_file(scratch: &Path, tag: &str, target: &Path, contents: &[u8]) {
+    let tmp = scratch.join(format!(".replacement-{tag}.tmp"));
+    std::fs::write(&tmp, contents).unwrap();
+    std::fs::rename(&tmp, target).unwrap();
+}
+
+/// Replacing a discovered file with a different filesystem object between collection and worker
+/// execution must yield a per-file IO-error entry, never a verdict computed from the replacement
+/// bytes (with or without the shared part cache, in both text and JSONL modes).
+#[test]
+fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict() {
+    use crate::validate_batch::{BatchConfig, collect_batch_files, run_batch_collected_to};
+
+    let scratch = BatchScratch::new("swapped-path");
+    let tree = scratch.0.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let pass_bytes = validate_fixture_zip(&[]);
+    let fail_bytes = b"not a zip";
+
+    let pass_swapped = tree.join("a-pass-swapped.docx");
+    let fail_swapped = tree.join("b-fail-swapped.docx");
+    let unchanged = tree.join("c-unchanged.docx");
+    std::fs::write(&pass_swapped, &pass_bytes).unwrap();
+    std::fs::write(&fail_swapped, fail_bytes).unwrap();
+    std::fs::write(&unchanged, &pass_bytes).unwrap();
+
+    #[cfg(unix)]
+    let retargeted_link = {
+        let link = tree.join("d-link-retargeted.docx");
+        std::os::unix::fs::symlink(&unchanged, &link).unwrap();
+        link
+    };
+
+    let (collected, errors) = collect_batch_files(std::slice::from_ref(&tree));
+    assert!(errors.is_empty(), "{errors:?}");
+    let expected_errors = if cfg!(unix) { 3 } else { 2 };
+    assert_eq!(collected.len(), expected_errors + 1, "{collected:?}");
+
+    // Swap after discovery: PASS -> FAIL, FAIL -> PASS, and (on Unix) retarget the in-tree link
+    // to an outside failing document.
+    atomic_replace_file(&scratch.0, "pass-to-fail", &pass_swapped, fail_bytes);
+    atomic_replace_file(&scratch.0, "fail-to-pass", &fail_swapped, &pass_bytes);
+    #[cfg(unix)]
+    {
+        let outside = scratch.0.join("outside-fail.docx");
+        std::fs::write(&outside, fail_bytes).unwrap();
+        std::fs::remove_file(&retargeted_link).unwrap();
+        std::os::unix::fs::symlink(&outside, &retargeted_link).unwrap();
+    }
+
+    for use_cache in [false, true] {
+        let text_cfg = BatchConfig { jobs: 2, quiet: false, json: false, use_cache, spawn_error_at: None };
+        let mut text_out = Vec::new();
+        let code = run_batch_collected_to(collected.clone(), errors.clone(), text_cfg, &mut text_out).unwrap();
+        assert_eq!(code, 1);
+        let text = String::from_utf8(text_out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), expected_errors + 2, "{text}");
+        assert!(lines[0].contains("a-pass-swapped.docx: ERROR "), "swapped PASS->FAIL must error: {}", lines[0]);
+        assert!(lines[1].contains("b-fail-swapped.docx: ERROR "), "swapped FAIL->PASS must error: {}", lines[1]);
+        assert!(lines[2].contains("c-unchanged.docx: PASS (0 findings)"), "unchanged file must still PASS: {}", lines[2]);
+        #[cfg(unix)]
+        assert!(lines[3].contains("d-link-retargeted.docx: ERROR "), "retargeted symlink must error: {}", lines[3]);
+        assert!(
+            lines.last().unwrap().starts_with(&format!("{} files: 1 passed, 0 failed, 0 incomplete, {expected_errors} errors", expected_errors + 1)),
+            "{text}"
+        );
+
+        let json_cfg = BatchConfig { jobs: 2, quiet: false, json: true, use_cache, spawn_error_at: None };
+        let mut json_out = Vec::new();
+        let code = run_batch_collected_to(collected.clone(), errors.clone(), json_cfg, &mut json_out).unwrap();
+        assert_eq!(code, 1);
+        let jsonl = String::from_utf8(json_out).unwrap();
+        let jlines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(jlines.len(), expected_errors + 2, "{jsonl}");
+        for idx in [0, 1] {
+            let row: Value = serde_json::from_str(jlines[idx]).unwrap();
+            assert!(row.get("error").and_then(Value::as_str).is_some(), "expected error row at {idx}: {row}");
+            assert!(row.get("verdict").is_none(), "swapped file must never carry a verdict: {row}");
+        }
+        let ok_row: Value = serde_json::from_str(jlines[2]).unwrap();
+        assert_eq!(ok_row["verdict"], "Pass");
+        #[cfg(unix)]
+        {
+            let link_row: Value = serde_json::from_str(jlines[3]).unwrap();
+            assert!(link_row.get("error").and_then(Value::as_str).is_some(), "{link_row}");
+            assert!(link_row.get("verdict").is_none(), "{link_row}");
+        }
+        let summary: Value = serde_json::from_str(jlines.last().unwrap()).unwrap();
+        assert_eq!(summary["summary"]["passed"], 1);
+        assert_eq!(summary["summary"]["failed"], 0);
+        assert_eq!(summary["summary"]["incomplete"], 0);
+        assert_eq!(summary["summary"]["errors"], expected_errors);
+    }
+}
+
+/// Walk-discovered `.docx` file symlinks are admitted only when their canonical target stays inside
+/// the canonicalized directory operand tree (including subdirectories); escaping links (including
+/// sibling-prefix traps and chains via directory symlinks) are skipped silently without error
+/// entries, while explicit file-symlink operands pointing outside remain admitted.
+#[cfg(unix)]
+#[test]
+fn collect_batch_files_enforces_tree_containment_for_walked_symlinks_only() {
+    use crate::validate_batch::collect_batch_files;
+
+    let scratch = BatchScratch::new("symlink-containment");
+    let root = scratch.0.clone();
+    let tree = root.join("tree");
+    let sub = tree.join("sub");
+    let outside = root.join("outside");
+    let prefix_sibling = root.join("tree-sibling");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&prefix_sibling).unwrap();
+
+    let real = tree.join("real.docx");
+    let nested = sub.join("nested.docx");
+    let outside_doc = outside.join("secret.docx");
+    let prefix_doc = prefix_sibling.join("trap.docx");
+    for f in [&real, &nested, &outside_doc, &prefix_doc] {
+        std::fs::write(f, b"x").unwrap();
+    }
+
+    // Escaping walk-discovered links: must be skipped silently.
+    std::os::unix::fs::symlink(&outside_doc, tree.join("escape-outside.docx")).unwrap();
+    std::os::unix::fs::symlink(&prefix_doc, tree.join("escape-prefix.docx")).unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("dir-escape")).unwrap();
+    std::os::unix::fs::symlink(tree.join("dir-escape").join("secret.docx"), tree.join("escape-via-dir.docx")).unwrap();
+
+    // In-tree walk-discovered links: must remain admitted.
+    let link_sibling = tree.join("in-tree-sibling.docx");
+    let link_sub = tree.join("in-tree-sub.docx");
+    let link_up = sub.join("in-tree-up.docx");
+    std::os::unix::fs::symlink(&real, &link_sibling).unwrap();
+    std::os::unix::fs::symlink(&nested, &link_sub).unwrap();
+    std::os::unix::fs::symlink(&real, &link_up).unwrap();
+
+    let (files, errors) = collect_batch_files(std::slice::from_ref(&tree));
+    let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
+    assert!(errors.is_empty(), "escaping links must be skipped silently without errors: {errors:?}");
+    let mut expected = vec![link_sibling, link_sub, real, link_up, nested];
+    expected.sort();
+    assert_eq!(paths, expected);
+
+    // Explicit symlink operand pointing to an outside regular file remains admitted.
+    let explicit_outside_link = root.join("explicit-outside.docx");
+    std::os::unix::fs::symlink(&outside_doc, &explicit_outside_link).unwrap();
+    let (explicit_files, explicit_errors) = collect_batch_files(std::slice::from_ref(&explicit_outside_link));
+    let explicit_paths: Vec<PathBuf> = explicit_files.into_iter().map(|f| f.path).collect();
+    assert_eq!(explicit_paths, vec![explicit_outside_link]);
+    assert!(explicit_errors.is_empty(), "{explicit_errors:?}");
+}
+
+/// A verified file exceeding the 512 MiB input limit yields the exact same `INCOMPLETE` verdict,
+/// text row, and JSONL report bytes in batch mode as `wordcraft_validate::validate_path`, without
+/// reading the oversized file into memory.
+#[cfg(unix)]
+#[test]
+fn batch_oversized_file_matches_validate_path_incomplete_report() {
+    use crate::validate_batch::{BatchConfig, format_native_path, run_batch_to};
+
+    let scratch = BatchScratch::new("oversized");
+    let big = scratch.0.join("oversized.docx");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len((512 << 20) + 1).unwrap();
+    drop(f);
+
+    let single = wordcraft_validate::validate_path(&big).unwrap();
+    assert_eq!(single.verdict, wordcraft_validate::Verdict::Incomplete);
+    let single_compact = serde_json::to_string(&single).unwrap();
+
+    let path_id = format_native_path(&big);
+    let expected_prefix = format!("{{\"path\":{},", serde_json::to_string(&path_id).unwrap());
+
+    for use_cache in [false, true] {
+        let mut text_out = Vec::new();
+        let text_cfg = BatchConfig { jobs: 1, quiet: false, json: false, use_cache, spawn_error_at: None };
+        assert_eq!(run_batch_to(std::slice::from_ref(&big), text_cfg, &mut text_out).unwrap(), 1);
+        let text = String::from_utf8(text_out).unwrap();
+        let text_lines: Vec<&str> = text.lines().collect();
+        assert_eq!(text_lines[0], format!("{path_id}: INCOMPLETE (0 findings)"));
+        assert!(text_lines[1].starts_with("1 files: 0 passed, 0 failed, 1 incomplete, 0 errors"), "{text}");
+
+        let mut json_out = Vec::new();
+        let json_cfg = BatchConfig { jobs: 1, quiet: false, json: true, use_cache, spawn_error_at: None };
+        assert_eq!(run_batch_to(std::slice::from_ref(&big), json_cfg, &mut json_out).unwrap(), 1);
+        let jsonl = String::from_utf8(json_out).unwrap();
+        let json_lines: Vec<&str> = jsonl.lines().collect();
+        assert!(json_lines[0].starts_with(&expected_prefix), "{}", json_lines[0]);
+        assert_eq!(format!("{{{}", &json_lines[0][expected_prefix.len()..]), single_compact);
+    }
+}
+
+/// Explicit file and file-symlink operands swapped, retargeted, replaced by a directory, or
+/// removed between discovery and worker open all yield per-file IO-error entries rather than a
+/// verdict from a different object.
+#[cfg(unix)]
+#[test]
+fn batch_swapped_explicit_operands_and_dir_replacement_emit_io_errors() {
+    use crate::validate_batch::{BatchConfig, collect_batch_files, run_batch_collected_to};
+
+    let scratch = BatchScratch::new("swapped-explicit");
+    let pass_bytes = validate_fixture_zip(&[]);
+    let fail_bytes = b"not a zip";
+
+    let target_a = scratch.0.join("target-a.docx");
+    let target_b = scratch.0.join("target-b.docx");
+    let op_link = scratch.0.join("01-explicit-link.docx");
+    let op_to_dir = scratch.0.join("02-replaced-with-dir.docx");
+    let op_deleted = scratch.0.join("03-deleted.docx");
+    std::fs::write(&target_a, &pass_bytes).unwrap();
+    std::fs::write(&target_b, fail_bytes).unwrap();
+    std::os::unix::fs::symlink(&target_a, &op_link).unwrap();
+    std::fs::write(&op_to_dir, &pass_bytes).unwrap();
+    std::fs::write(&op_deleted, &pass_bytes).unwrap();
+
+    let operands = vec![op_link.clone(), op_to_dir.clone(), op_deleted.clone()];
+    let (collected, errors) = collect_batch_files(&operands);
+    assert_eq!(collected.len(), 3, "{collected:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // Retarget explicit symlink operand to a failing outside file; replace another with a
+    // directory (which File::open succeeds on under Unix); delete the third.
+    std::fs::remove_file(&op_link).unwrap();
+    std::os::unix::fs::symlink(&target_b, &op_link).unwrap();
+    std::fs::remove_file(&op_to_dir).unwrap();
+    std::fs::create_dir(&op_to_dir).unwrap();
+    std::fs::remove_file(&op_deleted).unwrap();
+
+    let cfg = BatchConfig { jobs: 2, quiet: false, json: true, use_cache: true, spawn_error_at: None };
+    let mut out = Vec::new();
+    let code = run_batch_collected_to(collected, errors, cfg, &mut out).unwrap();
+    assert_eq!(code, 1);
+    let jsonl = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 4, "{jsonl}");
+    for line in &lines[..3] {
+        let row: Value = serde_json::from_str(line).unwrap();
+        assert!(row.get("error").and_then(Value::as_str).is_some(), "{row}");
+        assert!(row.get("verdict").is_none(), "{row}");
+    }
+    let summary: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(summary["summary"]["errors"], 3);
+    assert_eq!(summary["summary"]["passed"], 0);
+    assert_eq!(summary["summary"]["failed"], 0);
+}

@@ -730,3 +730,84 @@ fn many_file_batch_peak_rss_stays_bounded() {
         "64-file batch peak RSS ({rss_64} bytes) grew by {growth} bytes over 8-file peak RSS ({rss_8} bytes), exceeding {max_allowed_growth}-byte bound"
     );
 }
+
+/// End-to-end symlink containment policy:
+/// - a walk-discovered `.docx` symlink pointing outside the selected tree (including through a
+///   sibling directory with a matching path prefix) is skipped silently with no row and no error;
+/// - a walk-discovered `.docx` symlink pointing inside the selected tree (including subdirectories)
+///   is validated;
+/// - an explicitly named symlink operand pointing to an outside regular file is still validated.
+#[cfg(unix)]
+#[test]
+fn batch_walk_skips_escaping_file_symlinks_but_validates_in_tree_and_explicit_symlinks() {
+    let scratch = Scratch::new("symlink-escape");
+    let tree = scratch.0.join("tree");
+    let sub = tree.join("sub");
+    let outside = scratch.0.join("outside");
+    let prefix_sibling = scratch.0.join("tree-sibling");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&prefix_sibling).unwrap();
+
+    let good = tree.join("a-good.docx");
+    let nested = sub.join("b-nested.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &good.to_string_lossy()]).output().unwrap().status.success());
+    std::fs::copy(&good, &nested).unwrap();
+
+    // Outside targets intentionally FAIL validation: any leak through the walk would change exit
+    // status to 1 and add a FAIL row.
+    let outside_fail = outside.join("outside-fail.docx");
+    let prefix_fail = prefix_sibling.join("prefix-fail.docx");
+    std::fs::write(&outside_fail, failing_docx("outside")).unwrap();
+    std::fs::write(&prefix_fail, failing_docx("prefix")).unwrap();
+
+    let escape_link = tree.join("c-escape.docx");
+    let prefix_link = tree.join("d-prefix-escape.docx");
+    let in_tree_link = tree.join("e-in-tree.docx");
+    std::os::unix::fs::symlink(&outside_fail, &escape_link).unwrap();
+    std::os::unix::fs::symlink(&prefix_fail, &prefix_link).unwrap();
+    std::os::unix::fs::symlink(&nested, &in_tree_link).unwrap();
+
+    let tree_s = tree.to_string_lossy().into_owned();
+    let (text_bytes, text_err, text_code) = run_batch(&[&tree_s, "--jobs", "2"], "on");
+    assert_eq!((text_code, text_err.as_str()), (Some(0), ""), "{}", String::from_utf8_lossy(&text_bytes));
+    let text = String::from_utf8(text_bytes).unwrap();
+    let text_lines: Vec<&str> = text.lines().collect();
+    assert_eq!(text_lines.len(), 4, "3 in-tree rows + summary: {text}");
+    assert!(!text.contains("c-escape.docx") && !text.contains("d-prefix-escape.docx"), "{text}");
+    assert!(text.contains("a-good.docx: PASS") && text.contains("e-in-tree.docx: PASS") && text.contains("b-nested.docx: PASS"), "{text}");
+    assert!(text_lines[3].starts_with("3 files: 3 passed, 0 failed, 0 incomplete, 0 errors"), "{text}");
+
+    let (json_bytes, json_err, json_code) = run_batch(&[&tree_s, "--json", "--jobs", "2"], "on");
+    assert_eq!((json_code, json_err.as_str()), (Some(0), ""));
+    let json_lines = split_lf_lines(&json_bytes);
+    assert_eq!(json_lines.len(), 4, "{}", String::from_utf8_lossy(&json_bytes));
+    let expected_walk = [&good, &in_tree_link, &nested];
+    for (idx, path) in expected_walk.iter().enumerate() {
+        let single = cli().args(["validate", "--json", &path.to_string_lossy()]).output().unwrap();
+        assert_batch_json_row_matches_single_file_raw(json_lines[idx], &single.stdout, path);
+    }
+
+    // Explicit symlink operand pointing to an outside regular file is still validated (both in
+    // batch mode and as a single-file invocation).
+    let explicit_outside = scratch.0.join("explicit-outside.docx");
+    std::os::unix::fs::symlink(&outside_fail, &explicit_outside).unwrap();
+    let explicit_s = explicit_outside.to_string_lossy().into_owned();
+    let good_s = good.to_string_lossy().into_owned();
+
+    let single = cli().args(["validate", "--json", &explicit_s]).output().unwrap();
+    assert_eq!(single.status.code(), Some(1));
+    let single_val: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(single_val["verdict"], "Fail");
+
+    let (exp_json, exp_err, exp_code) = run_batch(&[&explicit_s, &good_s, "--json", "--jobs", "1"], "on");
+    assert_eq!((exp_code, exp_err.as_str()), (Some(1), ""));
+    let exp_lines = split_lf_lines(&exp_json);
+    assert_eq!(exp_lines.len(), 3, "{}", String::from_utf8_lossy(&exp_json));
+    let mut exp_order = [&explicit_outside, &good];
+    exp_order.sort();
+    for (idx, path) in exp_order.iter().enumerate() {
+        let one = cli().args(["validate", "--json", &path.to_string_lossy()]).output().unwrap();
+        assert_batch_json_row_matches_single_file_raw(exp_lines[idx], &one.stdout, path);
+    }
+}

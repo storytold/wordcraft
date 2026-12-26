@@ -918,6 +918,14 @@ pub(crate) fn run_batch_to<W: Write>(operands: &[PathBuf], config: BatchConfig, 
     run_batch_plan(files, errors, config, started, out)
 }
 
+/// Test seam for running the worker pool and ordered emitter over an already-collected
+/// `(files, errors)` plan so swapped-path tests can deterministically replace files between
+/// discovery and worker execution.
+#[cfg(test)]
+pub(crate) fn run_batch_collected_to<W: Write>(files: Vec<BatchFile>, errors: Vec<BatchError>, config: BatchConfig, out: &mut W) -> Result<u8> {
+    run_batch_plan(files, errors, config, std::time::Instant::now(), out)
+}
+
 fn run_batch_plan<W: Write>(
     files: Vec<BatchFile>,
     errors: Vec<BatchError>,
