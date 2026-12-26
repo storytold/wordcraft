@@ -395,6 +395,33 @@ fn lists_keep_the_entries_another_process_added() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #11245: two processes share a full Bullet Library. One defines a new bullet, which drops the last one;
+/// the other then defines that last one again. Its save keeps both, and drops the oldest of the rest.
+#[test]
+fn a_bullet_defined_again_survives_another_process_dropping_it() {
+    let dir = store_dir("bullets-full");
+    let ctx = crate::test_harness::context();
+    let plain = |i: u32| crate::dialogs_bullet::DefineBulletForm::plain(&char::from_u32(0x4E00 + i).unwrap().to_string());
+    let chars = |ids: &[u32]| ids.iter().map(|&i| plain(i).ch).collect::<Vec<_>>();
+    let library = |p: &Prefs| crate::bullet_library::shown(&p.bullet_library).into_iter().map(|d| d.ch).collect::<Vec<_>>();
+    let full = crate::bullet_library::MAX_ENTRIES as u32;
+    let mut seed = app().with_settings(open(&dir));
+    for i in (0..full).rev() {
+        crate::bullet_library::add(&mut seed.ui.bullet_library, &plain(i));
+    }
+    assert!(matches!(seed.flush_prefs(), Some(Ok(()))));
+    let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    crate::bullet_library::add(&mut first.ui.bullet_library, &plain(full));
+    first.save_prefs_step(&ctx);
+    crate::bullet_library::add(&mut second.ui.bullet_library, &plain(full - 1));
+    second.save_prefs_step(&ctx);
+    second.save_prefs_step(&ctx);
+    let kept: Vec<u32> = [full - 1, full].into_iter().chain(0..full - 2).collect();
+    assert_eq!(library(open(&dir).lock().get()), chars(&kept), "in the file");
+    assert_eq!(library(&second.prefs()), chars(&kept), "shown by the later process");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #11245: the Bullet Library is kept across restarts. Saved entries that are no bullet are dropped
 /// with their repeats, and the rest of the settings load.
 #[test]

@@ -13,7 +13,7 @@ use crate::dialogs_bullet::{ALIGNMENTS, DefineBulletForm};
 pub(crate) const BUILTIN: [&str; 7] = ["•", "○", "▪", "◆", "\u{27A2}", "✓", "–"];
 
 /// How many bullets the library keeps; adding to a full library drops the last one.
-const MAX_ENTRIES: usize = 64;
+pub(crate) const MAX_ENTRIES: usize = 64;
 
 /// The saved library: `None` is the built-in one.
 pub(crate) type Saved = Option<Vec<DefineBulletForm>>;

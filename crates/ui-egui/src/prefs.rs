@@ -284,12 +284,15 @@ impl Settings for Prefs {
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
+            // Most recently defined first: a bullet defined again here stays even if the other process's full
+            // library dropped it.
+            ["bulletLibrary"] => MergeRule::Recent { cap: crate::bullet_library::MAX_ENTRIES, key: whole_entry },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
             ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },
             ["editing", "autocorrect", "removed" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
             | ["fontPicker", "favorites"]
             | ["ribbon", "qat"]
-            | ["captionLabels" | "bulletLibrary" | "inkPens" | "dictionary"] => MergeRule::Entries { key: whole_entry },
+            | ["captionLabels" | "inkPens" | "dictionary"] => MergeRule::Entries { key: whole_entry },
             _ => MergeRule::Whole,
         }
     }
