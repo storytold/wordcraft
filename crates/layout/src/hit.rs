@@ -892,9 +892,13 @@ impl DocLayout {
         let Some(l) = l else {
             // Turned text alone, in a vertical section or in cells: the place in line with the caret, at the end of the text next
             // to the page that it leaves. The height is one within that text, where `hit` knows the cell.
-            let spans =
-                items_of(p, pos.story).filter(|it| matches!(it, Placed::Lines { story, .. } if *story == pos.story)).map(Placed::vertical_span);
-            let y = if dir < 0 { spans.fold(0.0, |y, (_, bottom)| bottom.max(y)) - 1.0 } else { spans.fold(p.h, |y, (top, _)| top.min(y)) + 1.0 };
+            let lines = items_of(p, pos.story).filter(|it| matches!(it, Placed::Lines { story, .. } if *story == pos.story));
+            let turned: Vec<Rect> = lines.filter_map(Placed::turned_bounds).collect();
+            // The text nearest to `gx` says where: with an indent it ends before the text beside it.
+            let beside = |r: &Rect| (r.x - gx).max(gx - r.x - r.w).max(0.0);
+            let nearest = turned.iter().map(beside).fold(f32::INFINITY, f32::min);
+            let spans = turned.iter().filter(|r| beside(r) <= nearest);
+            let y = if dir < 0 { spans.fold(0.0, |y: f32, r| y.max(r.y + r.h)) - 1.0 } else { spans.fold(p.h, |y: f32, r| y.min(r.y)) + 1.0 };
             return self.hit(np, gx, y, pos.story).map(|to| (to, gx));
         };
         let off = l.para.off_at_x(l.li, gx - l.x);

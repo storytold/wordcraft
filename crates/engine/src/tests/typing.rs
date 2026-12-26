@@ -2730,26 +2730,32 @@ fn keys_that_change_the_page_go_to_turned_text_and_on_from_it() {
 #[test]
 fn keys_that_change_the_page_come_to_the_turned_text_in_line_with_the_caret() {
     let upright = json!({"text": "Upright text that goes on to the right side of the page"});
-    let mut s = s();
-    run(&mut s, "text.insert", upright.clone());
-    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
-    run(&mut s, "layout.textDirection", json!({"value": "down"}));
-    for _ in 0..12 {
-        run(&mut s, "text.insert", json!({"text": "Text"}));
-        run(&mut s, "text.newParagraph", json!({}));
-    }
-    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
-    run(&mut s, "layout.textDirection", json!({"value": "horizontal"}));
-    run(&mut s, "text.insert", upright.clone());
-    for (key, page, off) in [("caret.down", 0, 0), ("caret.up", 2, 4)] {
-        run(&mut s, "caret.set", json!({"page": page, "x": 400, "y": 80}));
-        let caret = |s: &mut Session| s.layout().caret_on(&s.sel.focus, s.page_hint).unwrap();
-        let from = caret(&mut s).x;
-        run(&mut s, key, json!({}));
-        let to = caret(&mut s);
-        // The lines are 25 points apart.
-        assert!(to.page == 1 && (to.x + to.width / 2.0 - from).abs() < 13.0, "{key} from {from} to a line at {} on page {}", to.x, to.page);
-        assert_eq!(s.sel.focus.off, off, "{key}");
+    // Every second line has an indent at its end, so it ends higher on the page than the ones beside it.
+    for indented in [0, 1] {
+        let mut s = s();
+        run(&mut s, "text.insert", upright.clone());
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+        run(&mut s, "layout.textDirection", json!({"value": "down"}));
+        for line in 0..12 {
+            run(&mut s, "para.indents", json!({"right": if line % 2 == indented { 72 } else { 0 }}));
+            run(&mut s, "text.insert", json!({"text": "Text"}));
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+        run(&mut s, "layout.textDirection", json!({"value": "horizontal"}));
+        run(&mut s, "para.indents", json!({"right": 0}));
+        run(&mut s, "text.insert", upright.clone());
+        for (key, page, off) in [("caret.down", 0, 0), ("caret.up", 2, 4)] {
+            run(&mut s, "caret.set", json!({"page": page, "x": 400, "y": 80}));
+            let caret = |s: &mut Session| s.layout().caret_on(&s.sel.focus, s.page_hint).unwrap();
+            let from = caret(&mut s).x;
+            run(&mut s, key, json!({}));
+            let to = caret(&mut s);
+            let case = format!("{key}, every second line indented from line {indented} on");
+            // The lines are 25 points apart.
+            assert!(to.page == 1 && (to.x + to.width / 2.0 - from).abs() < 13.0, "{case}: from {from} to a line at {} on page {}", to.x, to.page);
+            assert_eq!(s.sel.focus.off, off, "{case}");
+        }
     }
 
     let mut s = self::s();
