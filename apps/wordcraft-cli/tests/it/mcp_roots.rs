@@ -239,7 +239,15 @@ fn mcp_with_a_home_folder_as_root_leaves_the_settings_alone() {
     let folders = Folders::new("home");
     let base = folders.0.clone();
     let (settings, launcher) = (base.join("settings"), base.join("launcher"));
-    for (dir, file) in [(&settings, "config.toml"), (&launcher, "apps.json")] {
+    // The profile of a Nightly window, which the CLI itself never uses.
+    let nightly = base.join(if cfg!(windows) {
+        "ArtCraft/Nightly/wordcraft"
+    } else if cfg!(target_os = "macos") {
+        "Library/Application Support/ai.storyteller.wordcraft.nightly"
+    } else {
+        ".local/share/ai.storyteller.wordcraft.nightly"
+    });
+    for (dir, file) in [(&settings, "config.toml"), (&launcher, "apps.json"), (&nightly, "config.toml")] {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(file), "mine").unwrap();
     }
@@ -247,6 +255,9 @@ fn mcp_with_a_home_folder_as_root_leaves_the_settings_alone() {
         ("CRAFT_FLAGS", std::ffi::OsString::from("-AI-MCP")),
         ("WORDCRAFT_PROFILE_DIR", settings.clone().into_os_string()),
         ("CRAFT_MCP_DIR", launcher.clone().into_os_string()),
+        ("HOME", base.clone().into_os_string()),
+        ("LOCALAPPDATA", base.clone().into_os_string()),
+        ("XDG_DATA_HOME", std::ffi::OsString::new()),
     ];
     let save = |id, path: PathBuf| execute(id, "file.saveAs", json!({"path": s(&path)}));
     let args = ["--headless".into(), "--automation-read-root".into(), s(&base), "--automation-write-root".into(), s(&base)];
@@ -256,12 +267,14 @@ fn mcp_with_a_home_folder_as_root_leaves_the_settings_alone() {
         save(4, launcher.join("apps.json")),
         tool(5, "open_document", json!({"path": s(&settings.join("config.toml"))})),
         save(6, base.join("out/notes.txt")),
+        save(7, nightly.join("config.toml")),
     ];
     let out = mcp_with(&args, &requests, &env);
     let replies = String::from_utf8_lossy(&out.stdout);
     assert_eq!(std::fs::read_to_string(settings.join("config.toml")).unwrap(), "mine", "{replies}");
     assert_eq!(std::fs::read_to_string(launcher.join("apps.json")).unwrap(), "mine", "{replies}");
-    assert_eq!(replies.matches("settings are not open to agents").count(), 3, "{replies}");
+    assert_eq!(std::fs::read_to_string(nightly.join("config.toml")).unwrap(), "mine", "{replies}");
+    assert_eq!(replies.matches("settings are not open to agents").count(), 4, "{replies}");
     assert!(base.join("out/notes.txt").is_file(), "the rest of the root is open: {replies}");
 }
 

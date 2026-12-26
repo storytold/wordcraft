@@ -249,10 +249,11 @@ config works across the suite) keep the agent to the folders you give it:
 - A refused path is an ordinary tool error the agent can read and correct, for example
   `automation path rejected: outside the write root /work/project/out: /etc/x.docx` or
   `automation filesystem access is not granted: write authority is absent: /work/project/out/x.docx`.
-- A root that contains WordCraft's settings folder or the suite's `ArtCraft` settings folder (a home folder, say)
-  opens neither for reading nor for writing: what is saved there decides what agents may do (#10028). `font.add`,
-  `font.remove` and `review.addToDictionary` still work with such a root, as the app itself keeps the fonts and the
-  dictionary there.
+- A root that contains a WordCraft settings folder (the stable app's, the Nightly's or a Flatpak's, whichever is
+  running) or the suite's `ArtCraft` settings folder (a home folder, say) opens neither for reading nor for writing:
+  what is saved there decides what agents may do (#10028). `font.add`, `font.remove` and `review.addToDictionary` still
+  work with such a root, as the app itself keeps the fonts and the dictionary there, and the personal templates in the
+  settings folder's `Templates` can be listed and opened, not changed.
 - The roots must be existing folders; a missing one stops the server with an error. Each flag is
   given once (`--flag <dir>` or `--flag=<dir>`).
 

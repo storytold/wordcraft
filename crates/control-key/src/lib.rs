@@ -34,6 +34,37 @@ fn settings_dir_with(chosen: Option<&PathBuf>, mut env: impl FnMut(&str) -> Opti
     platform_settings_dir_for(env)
 }
 
+/// The app's package id, which names its Flatpak's data folder.
+const PACKAGE_ID: &str = "ai.storyteller.wordcraft";
+/// The Nightly's, which names its profile folder as well (`craft_nightly::canonical_profile_root`).
+const NIGHTLY_PACKAGE_ID: &str = "ai.storyteller.wordcraft.nightly";
+
+/// The settings folders of every WordCraft the user may have, whichever this process is: the stable app's, the Nightly
+/// profile's and, on Linux, those of their Flatpaks with the Flatpak's whole data folder. [`settings_dir`] may be yet
+/// another one (`WORDCRAFT_PROFILE_DIR`).
+pub fn all_settings_dirs(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let folder = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = folder("HOME");
+    if cfg!(target_os = "macos") {
+        let support = home.map(|h| h.join("Library/Application Support"));
+        return support.iter().flat_map(|s| [s.join("WordCraft"), s.join(NIGHTLY_PACKAGE_ID)]).collect();
+    }
+    if cfg!(windows) {
+        let local = folder("LOCALAPPDATA").or_else(|| folder("USERPROFILE").map(|p| p.join("AppData").join("Local")));
+        let nightly = local.map(|l| l.join("ArtCraft").join("Nightly").join("wordcraft"));
+        return folder("APPDATA").map(|a| a.join("WordCraft")).into_iter().chain(nightly).collect();
+    }
+    // The home folder's own as well as the `XDG` ones: in a Flatpak those are the sandbox's, not the native app's.
+    let bases = |xdg: &str, default: &str| folder(xdg).filter(|d| d.is_absolute()).into_iter().chain(home.as_ref().map(|h| h.join(default)));
+    let mut dirs: Vec<PathBuf> = bases("XDG_CONFIG_HOME", ".config").map(|c| c.join("wordcraft")).collect();
+    dirs.extend(bases("XDG_DATA_HOME", ".local/share").map(|d| d.join(NIGHTLY_PACKAGE_ID)));
+    if let Some(home) = &home {
+        let (stable, nightly) = (home.join(".var/app").join(PACKAGE_ID), home.join(".var/app").join(NIGHTLY_PACKAGE_ID));
+        dirs.extend([stable.join("config/wordcraft"), stable, nightly.join("data").join(NIGHTLY_PACKAGE_ID), nightly]);
+    }
+    dirs
+}
+
 /// The platform's own folder, when nothing chose one (see [`settings_dir`]).
 #[cfg(test)]
 fn platform_settings_dir() -> Option<PathBuf> {
@@ -102,6 +133,35 @@ mod tests {
             assert!(use_settings_dir(PathBuf::from("/chosen/profile")).is_ok());
             assert_eq!(settings_dir().as_deref(), Some(std::path::Path::new("/chosen/profile")));
             assert!(use_settings_dir(PathBuf::from("/other")).is_err(), "the folder is selected once");
+        }
+    }
+
+    #[test]
+    fn all_settings_dirs_are_the_stable_the_nightly_and_the_flatpaks() {
+        let env = |name: &str| matches!(name, "HOME" | "APPDATA" | "LOCALAPPDATA").then(|| std::ffi::OsString::from("/home/a"));
+        let expected: &[&str] = if cfg!(target_os = "macos") {
+            &["Library/Application Support/WordCraft", "Library/Application Support/ai.storyteller.wordcraft.nightly"]
+        } else if cfg!(windows) {
+            &["WordCraft", "ArtCraft/Nightly/wordcraft"]
+        } else {
+            &[
+                ".config/wordcraft",
+                ".local/share/ai.storyteller.wordcraft.nightly",
+                ".var/app/ai.storyteller.wordcraft/config/wordcraft",
+                ".var/app/ai.storyteller.wordcraft",
+                ".var/app/ai.storyteller.wordcraft.nightly/data/ai.storyteller.wordcraft.nightly",
+                ".var/app/ai.storyteller.wordcraft.nightly",
+            ]
+        };
+        let expected: Vec<PathBuf> = expected.iter().map(|d| Path::new("/home/a").join(d)).collect();
+        assert_eq!(all_settings_dirs(env), expected);
+        assert!(all_settings_dirs(|_| None).is_empty());
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            // A sandbox's folders don't hide the native app's.
+            let sandbox = |name: &str| if name.starts_with("XDG_") { Some("/box".into()) } else { env(name) };
+            let found = all_settings_dirs(sandbox);
+            assert!(expected.iter().all(|d| found.contains(d)), "{found:?}");
+            assert!(found.contains(&PathBuf::from("/box/wordcraft")) && found.contains(&PathBuf::from("/box/ai.storyteller.wordcraft.nightly")));
         }
     }
 
