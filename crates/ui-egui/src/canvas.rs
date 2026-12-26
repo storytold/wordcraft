@@ -904,6 +904,20 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     } else {
         show_pages(app, ui, &layout, full);
     }
+    let touch_rect = if !app.modal_open()
+        && !app.ui.backstage
+        && app.session.view.draw.mode == wordcraft_engine::cmd::draw::DrawMode::Select
+        && app.canvas.table_tool.is_none()
+    {
+        Some(app.canvas.shown.view)
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let point_factor = app.ui.touchpad_scroll_speed.touchpad_factor();
+    #[cfg(target_arch = "wasm32")]
+    let point_factor = app.ui.scroll_speed.wheel_factor();
+    crate::touch::set_canvas_target(ui.ctx(), touch_rect, point_factor);
 }
 
 /// The page view and everything shown over it.
