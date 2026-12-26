@@ -90,6 +90,7 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
         "xml" if opts.word2003 => Some(wordcraft_docx::write_wordml2003(doc).map_err(|e| e.to_string())),
         "xml" => Some(wordcraft_docx::write_flat(doc).map_err(|e| e.to_string())),
         "png" => Some(render_png(doc, 0, 2.0, opts)),
+        "jxl" => Some(render_page_image(doc, 0, 2.0, opts).and_then(|img| img.to_jxl())),
         "pdf" => Some(export_pdf(doc, opts, |_| {})),
         "htm" | "html" | "xhtml" | "rtf" => {
             let with_pictures = with_chart_pictures(doc);
@@ -169,6 +170,11 @@ pub(crate) fn page_image_options(opts: &crate::io::ExportOptions) -> wordcraft_r
 /// Render page `page` as PNG at `scale` px/pt. With Print Markup's comments the page has its
 /// markup area with the comments in balloons (page images always show tracked changes).
 pub fn render_png(doc: &Document, page: usize, scale: f32, opts: &crate::io::ExportOptions) -> Result<Vec<u8>, String> {
+    render_page_image(doc, page, scale, opts).map(|img| img.to_png())
+}
+
+/// The pixels of [`render_png`], for any page image format.
+fn render_page_image(doc: &Document, page: usize, scale: f32, opts: &crate::io::ExportOptions) -> Result<wordcraft_render::Rendered, String> {
     let out = crate::cmd::references::output_fields(doc);
     let doc = out.as_ref().unwrap_or(doc);
     let lo = wordcraft_layout::LayoutOptions {
@@ -188,8 +194,7 @@ pub fn render_png(doc: &Document, page: usize, scale: f32, opts: &crate::io::Exp
             return Err(report.refusal());
         }
     }
-    let img = wordcraft_render::render_page(doc, p, scale, &page_image_options(opts));
-    Ok(img.to_png())
+    Ok(wordcraft_render::render_page(doc, p, scale, &page_image_options(opts)))
 }
 
 /// Supply an absent or unreadable PDF creation date without changing the document or advancing

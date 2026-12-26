@@ -17270,7 +17270,7 @@ fn headless_ui_requests_stay_bounded() {
     assert!(size < 4 << 20, "queued {size} bytes");
 }
 
-/// `file.exportPng` writes only to `.png` paths, so automation can't replace other files with
+/// `file.exportPng` writes only to page image paths, so automation can't replace other files with
 /// page images (#3696).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -17291,6 +17291,59 @@ fn export_png_refuses_a_path_that_is_not_png() {
         s.run("file.exportPng", &json!({"path": target.to_string_lossy()})).unwrap();
         assert!(std::fs::read(&target).unwrap().starts_with(b"\x89PNG"), "{name} is not a PNG");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Width and height from a bare JPEG XL codestream's size header: two bits choose how many bits
+/// hold each side less one, lowest bit first.
+#[cfg(not(target_arch = "wasm32"))]
+fn jxl_size(bytes: &[u8]) -> (u32, u32) {
+    let mut at = 16;
+    let mut read = |count: usize| {
+        let bit = |i: usize| u32::from(bytes[i / 8] >> (i % 8) & 1);
+        let value = (0..count).map(|i| bit(at + i) << i).sum::<u32>();
+        at += count;
+        value
+    };
+    assert_eq!(read(1), 0, "a size written out in full");
+    let selector = read(2) as usize;
+    let height = read([9, 13, 18, 30][selector]) + 1;
+    assert_eq!(read(3), 0, "no fixed aspect ratio");
+    let selector = read(2) as usize;
+    (read([9, 13, 18, 30][selector]) + 1, height)
+}
+
+/// A `.jxl` path gets the page as JPEG XL, the PNG's size, from the export and from a save (which
+/// stays a copy). A page of less than 2 pixels a side, which JPEG XL can't be written from, is
+/// refused and leaves no file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_page_exports_as_jpeg_xl_at_the_png_size() {
+    let dir = scratch_dir("export-jxl");
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Hello"}));
+    let png = s.run("file.exportPng", &json!({"path": at("page.png")})).unwrap();
+    let jxl = s.run("file.exportPng", &json!({"path": at("PAGE.JXL")})).unwrap();
+    s.run("file.save", &json!({"path": at("saved.jxl")})).unwrap();
+    assert!(s.dirty && s.path.is_none(), "a page image is a copy of the document");
+    let size = |r: &serde_json::Value| (r["width"].as_u64().unwrap() as u32, r["height"].as_u64().unwrap() as u32);
+    assert_eq!(size(&jxl), size(&png));
+    for name in ["PAGE.JXL", "saved.jxl"] {
+        let bytes = std::fs::read(at(name)).unwrap();
+        assert!(bytes.starts_with(b"\xff\x0a"), "{name} is not a JPEG XL");
+        assert_eq!(jxl_size(&bytes), size(&png), "{name}");
+    }
+
+    // Page Setup keeps room for text on a page; a file can hold a smaller one.
+    let mut doc = wordcraft_doc::Document::new();
+    (doc.last_section.page_w, doc.last_section.page_h) = (7.2, 7.2);
+    let mut s = Session::new(doc);
+    let tiny = s.run("file.exportPng", &json!({"path": at("tiny.png"), "scale": 0.1})).unwrap();
+    assert!(size(&tiny).0 < 2, "{tiny}");
+    let refused = s.run("file.exportPng", &json!({"path": at("tiny.jxl"), "scale": 0.1})).unwrap_err().to_string();
+    assert!(refused.contains("at least 2"), "{refused}");
+    assert!(!dir.join("tiny.jxl").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

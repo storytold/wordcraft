@@ -455,7 +455,7 @@ fn escape_output_path(path: &str) -> String {
     escape_text(path, !cfg!(windows))
 }
 
-/// A metric-font note for a PDF or PNG (stderr): `word` is drawn in `used`, which measures differently.
+/// A metric-font note for a PDF or page image (stderr): `word` is drawn in `used`, which measures differently.
 fn report_missing_metric_font(io: &mut Io, word: &str, used: &str) {
     errln!(
         io,
@@ -501,14 +501,14 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let o = unicode(&a.output)?.to_owned();
     // Before the input is opened: a wrong output type is a usage error, not a file error.
     let lower_output = o.to_ascii_lowercase();
-    let to_png = lower_output.ends_with(".png");
+    let to_image = wordcraft_engine::io::is_page_image(&o);
     let to_pdf = lower_output.ends_with(".pdf");
     let extension = &output_extension(&lower_output);
     if a.flatten_radio_controls && !wordcraft_engine::io::is_word_package(extension) {
         return Err(CliError::Usage("convert: --flatten-radio-controls needs a .docx, .docm, .dotx or .dotm output".into()));
     }
-    if a.strict && !to_png && !to_pdf {
-        return Err(CliError::Usage("convert: --strict needs a .pdf or .png output".into()));
+    if a.strict && !to_image && !to_pdf {
+        return Err(CliError::Usage("convert: --strict needs a .pdf, .png or .jxl output".into()));
     }
     // `--format` names a kind of .xml file only: any other output would ignore it or refuse it after the input was read.
     if a.format.is_some() && !lower_output.ends_with(".xml") {
@@ -521,7 +521,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         update_fields(&mut s, io)?;
     }
     // Refuse before writing when the output cannot preserve editable radio groups and flattening was not requested.
-    if !a.flatten_radio_controls && !to_png && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, &o, &json!({"path": o})).is_err() {
+    if !a.flatten_radio_controls && !to_image && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, &o, &json!({"path": o})).is_err() {
         return Err(CliError::Failed(if wordcraft_engine::io::is_word_package(extension) {
             "convert: Word files cannot keep editable radio groups. Convert to ODT, or add --flatten-radio-controls to write locked radio labels"
                 .into()
@@ -531,7 +531,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
             )
         }));
     }
-    let r = if to_png {
+    let r = if to_image {
         s.run("file.exportPng", &json!({"path": o, "page": 1, "markup": a.markup, "strict": a.strict}))
     } else {
         let mut params = json!({"path": o, "markup": a.markup, "strict": a.strict});
@@ -554,9 +554,9 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     };
     let saved = match r {
         Ok(saved) => saved,
-        Err(e) => return Err(if a.strict { refusal(&mut s, e, a.markup, to_png.then_some(1)) } else { engine_error(e) }),
+        Err(e) => return Err(if a.strict { refusal(&mut s, e, a.markup, to_image.then_some(1)) } else { engine_error(e) }),
     };
-    if to_png {
+    if to_image {
         for (word, used) in wordcraft_engine::cmd::font::first_page_metric_font_notices(&s, a.markup) {
             report_missing_metric_font(io, word, &used);
         }
@@ -746,7 +746,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // The script's saves come first, then the command line's, in the order given.
     let mut outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).collect();
     outputs.extend(cli_saves);
-    // Before any save runs, each output's folder and type are checked, and a non-PNG output is serialized once. That
+    // Before any save runs, each output's folder and type are checked, and an output that is not a page image is serialized once. That
     // does not test that the folder is writable, so a save can still fail after an earlier output has been written. The
     // error then names the output that failed; the saves that completed stay, and their confirmations are on stdout.
     for out in &outputs {
@@ -757,7 +757,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         if Path::new(out).is_dir() {
             return Err(CliError::Failed(escape_text(&format!("{out}: is a folder, not a file"), false)));
         }
-        if !out.to_ascii_lowercase().ends_with(".png") {
+        if !wordcraft_engine::io::is_page_image(out) {
             let flatten = flattens_radios(&a, out);
             // Say which flag does the job here, not the library's own parameters.
             if !flatten && wordcraft_engine::cmd::file::radio_export_warning(&s.doc, out, &json!({"path": out})).is_err() {
@@ -774,7 +774,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         }
     }
     for out in outputs {
-        let r = if out.to_ascii_lowercase().ends_with(".png") {
+        let r = if wordcraft_engine::io::is_page_image(&out) {
             let mut v = json!({"path": out});
             if let Some(n) = a.page {
                 v["page"] = json!(n);

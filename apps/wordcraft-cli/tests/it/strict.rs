@@ -303,7 +303,7 @@ fn strict_with_another_output_type_exits_2_before_the_input_is_read() {
         let r = convert(&missing, &d.join(out), true);
         assert_eq!(r.status.code(), Some(2));
         let text = stderr(&r);
-        assert!(text.contains("--strict needs a .pdf or .png output"), "{text}");
+        assert!(text.contains("--strict needs a .pdf, .png or .jxl output"), "{text}");
         assert!(!d.join(out).exists());
     }
     // Without --strict the same command fails on the missing input.
