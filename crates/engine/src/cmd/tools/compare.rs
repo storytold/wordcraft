@@ -3768,13 +3768,12 @@ fn emit_same_multi(
         };
         slices.push((slice, props));
     }
-    let mut text = String::with_capacity(text_b.len());
-    let mut runs = Vec::with_capacity(slices.len());
-    for (s, props) in slices {
-        text.push_str(s);
-        runs.push((s.len(), props));
+    // Append without normalizing the accumulated paragraph: `append_text_runs` normalizes the
+    // whole paragraph on every call, which makes a paragraph built token by token quadratic.
+    // `word_diff` normalizes and touches `p` once after all appends finish.
+    for (slice, props) in slices {
+        append_text_segment(p, slice, &props);
     }
-    p.append_text_runs(&text, runs);
 }
 
 /// Append plain text (dropping any `OBJ` sentinel) at the end of `p` in O(1) amortized time;
