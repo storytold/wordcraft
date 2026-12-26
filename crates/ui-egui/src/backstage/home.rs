@@ -49,10 +49,18 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 app.backstage_state.open_error = failed;
             }
             StartAction::RemoveRecent(path) => {
-                let _ = app.run("ui.recentRemove", json!({"path": path.to_string_lossy()}));
+                let result = app.run("ui.recentRemove", json!({"path": path.to_string_lossy()}));
+                recent_saved(app, result);
             }
             StartAction::ClearRecent => {
-                let _ = app.run("ui.recentClear", json!({}));
+                let result = app.run("ui.recentClear", json!({}));
+                // Focus was on the button, which is gone from the next draw, and the status bar is
+                // hidden here: say what happened.
+                if let Ok(r) = &result {
+                    let count = r["removed"].as_u64().unwrap_or(0).to_string();
+                    crate::announce::say(app, crate::i18n::fmt(tl!("Removed {count} documents from the recent list"), &[("count", &count)]));
+                }
+                recent_saved(app, result);
             }
             StartAction::UseTemplate(id) => {
                 let _ = app.run("file.new", json!({"template": id}));
@@ -62,6 +70,27 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
             // Pins, folders and reveal are not part of File.
             _ => {}
         }
+    }
+}
+
+/// Keeps for the page a failed save of the Recent list after a removal or clear: until a save
+/// works the change holds for this run only, and the status bar is hidden here.
+fn recent_saved(app: &mut WordApp, result: Result<serde_json::Value, String>) {
+    let Ok(r) = result else { return };
+    app.backstage_state.recent_save_error = (r["saved"] == false).then(|| {
+        let error = r["saveError"].as_str().unwrap_or_default();
+        crate::i18n::fmt(tl!("Couldn't save the Recent list: {error}"), &[("error", error)])
+    });
+}
+
+/// The Home and Open pages' error lines. The settings store retries a failed save by itself, so the
+/// Recent list's warning goes once the store has nothing left to write.
+fn error_lines(ui: &mut Ui, app: &mut WordApp) {
+    if app.backstage_state.recent_save_error.is_some() && app.settings.as_ref().is_some_and(|s| !s.lock().is_dirty()) {
+        app.backstage_state.recent_save_error = None;
+    }
+    for error in [&app.backstage_state.open_error, &app.backstage_state.recent_save_error].into_iter().flatten() {
+        error_line(ui, error);
     }
 }
 
@@ -88,9 +117,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     } else {
         "Good evening"
     };
-    if let Some(error) = app.backstage_state.open_error.clone() {
-        error_line(ui, &error);
-    }
+    error_lines(ui, app);
     let mut actions = Vec::new();
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);
     let source = TemplateThumbs::of(app, &ctx);
@@ -151,9 +178,7 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
     if app.object_pick_pending() && clicked(&Button::new(label("Continue Insert Object…")).id_salt("open-recover-object").show(ui)) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "object"}));
     }
-    if let Some(error) = app.backstage_state.open_error.clone() {
-        error_line(ui, &error);
-    }
+    error_lines(ui, app);
     let actions = recent_list(ui, app);
     run_actions(app, actions);
 }
@@ -281,6 +306,11 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
             let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
         });
+    }
+    // The whole list can be emptied without knowing a row's menu has the command (#3324).
+    let clear = Button::new(label("Clear All")).id_salt("recent-clear-all").tooltip(tl!("Remove every document from the Recent list.").to_owned());
+    if clicked(&clear.show(ui)) {
+        actions.push(StartAction::ClearRecent);
     }
     *cx.keep::<Option<PathBuf>>() = lead;
     actions

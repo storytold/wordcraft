@@ -575,6 +575,65 @@ fn recent_rows_can_be_removed_one_by_one_or_all_at_once() {
     assert!(recent_row(&h, "beta.docx").is_none());
 }
 
+/// #3324: the Recent list's own Clear All button empties the list on both File pages, by pointer
+/// and by keyboard, with no row's menu opened first. An empty list offers no such button.
+#[test]
+fn the_recent_list_has_a_clear_all_button_of_its_own() {
+    use egui::accesskit::Role;
+    for (page, by_keyboard) in [("open", false), ("home", true)] {
+        let mut a = new_app();
+        a.ui.recent = vec!["/tmp/alpha.docx".into(), "/tmp/beta.docx".into()];
+        let mut h = file_page(a, page);
+        h.run_steps(3);
+        let button = h.get_by_role_and_label(Role::Button, "Clear All");
+        if by_keyboard {
+            button.focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+        } else {
+            button.click();
+        }
+        h.run_steps(4);
+        assert!(h.state().ui.recent.is_empty(), "{page}: Clear All empties the list");
+        assert!(h.state().ui.backstage, "{page}: clearing opens nothing");
+        assert!(recent_row(&h, "alpha.docx").is_none() && recent_row(&h, "beta.docx").is_none(), "{page}: no row is left");
+        assert!(h.query_by_role_and_label(Role::Button, "Clear All").is_none(), "{page}: nothing is left to clear");
+    }
+}
+
+/// A failed save of the Recent list shows on the page until the store's own retry works; another
+/// error on the page stays.
+#[test]
+fn the_recent_save_warning_goes_when_a_retried_save_works() {
+    use craft::settings::{Location, OpenOptions, SettingsStore, SharedSettings};
+    let dir = std::env::temp_dir().join(format!("wc-recent-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = OpenOptions::new(Location::Dir(dir.clone())).debounce(std::time::Duration::ZERO);
+    let (store, _) = SettingsStore::<crate::prefs::Prefs>::open_with(options);
+    let config = store.path().expect("a store on disk").to_path_buf();
+    let mut a = new_app().with_settings(SharedSettings::new(store));
+    a.ui.recent = vec!["/tmp/alpha.docx".into()];
+    // A folder where the settings file goes makes every write fail.
+    std::fs::create_dir_all(&config).unwrap();
+    let mut h = file_page(a, "open");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Clear All").click();
+    h.run_steps(4);
+    let warning = h.state().backstage_state.recent_save_error.clone().expect("the failed save is kept");
+    h.get_by_label(warning.as_str());
+    h.state_mut().backstage_state.open_error = Some("Another error".into());
+
+    std::fs::remove_dir(&config).unwrap();
+    let started = std::time::Instant::now();
+    while h.state().backstage_state.recent_save_error.is_some() && started.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        h.run_steps(2);
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label(warning.as_str()).is_none(), "the retried save ends the warning");
+    h.get_by_label("Another error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #260, #262: the Info fields once lost typed text when File was left by Escape (or the
 /// browser's Save) before the field lost focus, and dropped the document's last editor and
 /// title or author. Typing now lands in the document as it happens, one undo step per field,
