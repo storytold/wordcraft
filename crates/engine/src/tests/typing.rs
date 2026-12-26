@@ -2820,6 +2820,12 @@ fn up_and_down_enter_the_nearest_row_of_turned_cells() {
 /// The two turned cells of a tall row move as whole lines. On each page the other cell has a box but no text.
 #[test]
 fn up_and_down_find_text_beside_the_blank_part_of_a_split_row() {
+    check_split_row_entry(false);
+    // The first line can start above its cell and the last end below its cell.
+    check_split_row_entry(true);
+}
+
+fn check_split_row_entry(overhang: bool) {
     use wordcraft_layout::Placed;
 
     let mut s = s();
@@ -2830,8 +2836,15 @@ fn up_and_down_find_text_beside_the_blank_part_of_a_split_row() {
     run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
     run(&mut s, "text.insert", json!({"text": "First"}));
     run(&mut s, "para.indents", json!({"right": 240}));
+    if overhang {
+        run(&mut s, "para.indents", json!({"left": -12}));
+    }
     run(&mut s, "caret.set", json!({"pos": cell(1, 0)}));
     run(&mut s, "text.insert", json!({"text": "Last"}));
+    if overhang {
+        run(&mut s, "para.align", json!({"value": "right"}));
+        run(&mut s, "para.indents", json!({"right": -12}));
+    }
     run(&mut s, "table.rowHeight", json!({"height": 720, "rule": "atLeast"}));
     run(&mut s, "table.selectTable", json!({}));
     run(&mut s, "table.textDirection", json!({"value": "down"}));
@@ -2862,7 +2875,7 @@ fn up_and_down_find_text_beside_the_blank_part_of_a_split_row() {
         run(&mut s, key, json!({}));
         landed.push(s.sel.focus.clone());
     }
-    assert_eq!(landed, [cell(0, 0), cell(1, "Last".len())], "enter the split row, not the ends of the document");
+    assert_eq!(landed, [cell(0, 0), cell(1, "Last".len())], "enter the split row, not the ends of the document (overhang: {overhang})");
 }
 
 /// The pages after the last text can hold endnotes alone. There is no text to go on to, so the keys go to the end, as on a last

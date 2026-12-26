@@ -422,15 +422,19 @@ fn turned_entry(layout: &DocLayout, page_idx: usize, story: StoryRef, gx: f32, d
     let point = entry.map(|r| (gx.max(r.x).min(r.right()), inside(r)));
     let cell = point.and_then(|(x, y)| story_cell_at(page, story, x, y));
     // In that cell or a vertical section, an indent can end the nearest line before the one beside it.
-    let Some((path, _, para, li, turn)) = lines
-        .into_iter()
+    let (path, para, li, turn) = lines
+        .iter()
         .filter(|(path, ..)| cell.is_none_or(|(table, row, col)| in_cell(path, table, row, col)))
         .min_by(|(_, a, ..), (_, b, ..)| dx(a).total_cmp(&dx(b)).then_with(|| edge(a, b)))
-    else {
-        // A split row can leave all of this cell's text on the other page. Find the nearest text on this one.
-        let (x, y) = point?;
-        return layout.hit(page_idx, x, y, story);
-    };
+        .map(|&(path, _, para, li, turn)| (path, para, li, turn))
+        .or_else(|| {
+            // A split row can leave this cell's text on the other page. Let the hit choose the
+            // nearest line on this one, not how far along it to go.
+            let (x, y) = point?;
+            let hit = layout.hit(page_idx, x, y, story)?;
+            let &(path, _, para, _, turn) = lines.iter().find(|(path, ..)| *path == &hit.path)?;
+            Some((path, para, para.line_of(hit.off), turn))
+        })?;
     // Take the outermost caret on that line. It can be past the cell edge, where a click could land in another row.
     let right = (dir < 0) == (turn == TextDirection::Down);
     let carets = para.line_carets(li).into_iter().filter_map(|(off, x)| x.map(|x| (off, x)));
