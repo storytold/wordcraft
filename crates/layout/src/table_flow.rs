@@ -245,7 +245,7 @@ fn merged_content_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
 
 fn painted_content_span(item: &Placed) -> Option<(f32, f32)> {
     match item {
-        Placed::Cell { .. } | Placed::Object { .. } => None,
+        Placed::Cell { .. } | Placed::Object { .. } | Placed::Overflow { .. } => None,
         Placed::Rule { x0, y0, x1, y1, border } => {
             let (dx, dy) = (x1 - x0, y1 - y0);
             let length = dx.hypot(dy);
@@ -746,6 +746,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
 
 fn placed_intersects(item: &Placed, rect: &Rect) -> bool {
     match item {
+        Placed::Overflow { .. } => false,
         Placed::Lines { para, l0, l1, x, y, .. } => para.lines.get(*l0..*l1).is_some_and(|lines| {
             lines.iter().enumerate().any(|(offset, line)| {
                 if para.label.is_some() && *l0 + offset == 0 {

@@ -26,8 +26,9 @@ pub(crate) struct Chains {
     /// Box → (chain, place in it).
     member: HashMap<u32, (usize, usize)>,
     chains: Vec<Vec<u32>>,
-    /// Each chain's text split over its boxes: per box, items in its unturned frame.
-    flows: HashMap<usize, Vec<Vec<Placed>>>,
+    /// Each chain's text split over its boxes: per box, items in its unturned frame; and the
+    /// text no box shows, as the box it is cut off in and how deep it runs there.
+    flows: HashMap<usize, (Vec<Vec<Placed>>, Option<(usize, f32)>)>,
     /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
     /// page ([`chain_pages`]): their text is split at the size they have there.
     pages: Arc<ChainPages>,
@@ -118,8 +119,13 @@ fn lay(ctx: &mut Ctx, id: u32, blocks: &Blocks, len: f32, vert: TextVert, depth:
 pub(crate) fn box_items(ctx: &mut Ctx, id: u32, rect: Rect, depth: usize) -> Vec<Placed> {
     let body = ctx.doc.parts.get(&id).map(|p| p.body).unwrap_or_default();
     let (len, across) = frame(&body, rect.w, rect.h);
+    // How deep the text runs, when the box drops lines of it.
+    let mut cut = None;
     let items = match chain_share(ctx, id, depth) {
-        Some(items) => items,
+        Some((items, left)) => {
+            cut = left;
+            items
+        }
         None => {
             if !ctx.boxes.enter(id) {
                 return Vec::new();
@@ -129,10 +135,31 @@ pub(crate) fn box_items(ctx: &mut Ctx, id: u32, rect: Rect, depth: usize) -> Vec
             ctx.boxes.leave();
             // Text that doesn't fit inside the margins is hidden, as in Word; a box that resizes
             // to fit its text shows it all (#743).
-            if body.auto_fit { inner } else { fit_box(inner, across) }
+            if body.auto_fit {
+                inner
+            } else {
+                // A first line taller than the box stays and is drawn: nothing is cut off then.
+                let (needed, lines) = (extent(&inner), line_total(&inner));
+                let fitted = fit_box(inner, across);
+                if line_total(&fitted) < lines {
+                    cut = Some(needed);
+                }
+                fitted
+            }
         }
     };
-    place(items, &body, rect, across)
+    let mut items = place(items, &body, rect, across);
+    if let Some(needed) = cut {
+        let story = shown_story(ctx, id);
+        let text = ctx.doc.parts.get(&story).map(|p| crate::placed::excerpt(&p.blocks)).unwrap_or_default();
+        items.push(Placed::Overflow { rect, kind: "textbox", needed, available: across, text });
+    }
+    items
+}
+
+/// The lines `items` show.
+fn line_total(items: &[Placed]) -> usize {
+    items.iter().map(|it| if let Placed::Lines { l0, l1, .. } = it { l1.saturating_sub(*l0) } else { 0 }).sum()
 }
 
 /// The height of a `w` wide text box `id` that resizes to fit its text (`a:spAutoFit`): its text's
@@ -188,6 +215,8 @@ fn extent(items: &[Placed]) -> f32 {
     for it in items {
         let b = match it {
             _ if it.turned_bounds().is_some() => it.turned_bounds().map_or(0.0, |r| r.bottom()),
+            // a marker of text cut off takes no room
+            Placed::Overflow { .. } => continue,
             Placed::Lines { para, l0, l1, y, .. } => {
                 let (Some(first), Some(last)) = (para.lines.get(*l0), l1.checked_sub(1).and_then(|k| para.lines.get(k))) else { continue };
                 y + last.top + last.height - first.top
@@ -384,7 +413,7 @@ pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) 
 }
 
 /// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked.
-fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<Vec<Placed>> {
+fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<(Vec<Placed>, Option<f32>)> {
     ctx.chains.build(ctx.doc);
     let (ci, k) = *ctx.chains.member.get(&id)?;
     if !ctx.chains.flows.contains_key(&ci) {
@@ -392,7 +421,8 @@ fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<Vec<Placed>> {
         let flow = flow(ctx, &chain, depth);
         ctx.chains.flows.insert(ci, flow);
     }
-    Some(ctx.chains.flows.get(&ci).and_then(|f| f.get(k)).cloned().unwrap_or_default())
+    let (flow, left) = ctx.chains.flows.get(&ci)?;
+    Some((flow.get(k).cloned().unwrap_or_default(), left.filter(|(at, _)| *at == k).map(|(_, needed)| needed)))
 }
 
 /// Where a box's text starts: the line holding byte `byte` of paragraph `path`.
@@ -469,11 +499,13 @@ fn flow_key(len: f32, vert: TextVert) -> (i32, TextVert) {
     ((len * 20.0).round() as i32, vert)
 }
 
-/// Split the text of `chain`'s first box over its boxes.
-fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
-    let Some(&head) = chain.first() else { return Vec::new() };
+/// Split the text of `chain`'s first box over its boxes. Text left after the last box that takes
+/// any is shown by none: the place of that box in the chain, and how deep its text runs from
+/// the box's top.
+fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> (Vec<Vec<Placed>>, Option<(usize, f32)>) {
+    let Some(&head) = chain.first() else { return (Vec::new(), None) };
     if !ctx.boxes.enter(head) {
-        return vec![Vec::new(); chain.len()];
+        return (vec![Vec::new(); chain.len()], None);
     }
     let ids: BTreeSet<u32> = chain.iter().copied().collect();
     let sizes = chain_sizes(ctx, &ids);
@@ -489,6 +521,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     let mut out = Vec::with_capacity(chain.len());
     // Where the next box's text starts: `Some(None)` at the beginning, `None` when all is shown.
     let mut start: Option<Option<Cut>> = Some(None);
+    let mut left = None;
     for id in chain {
         let Some(cut) = start.take() else {
             out.push(Vec::new());
@@ -526,7 +559,9 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
                 }
             },
         };
+        let needed = extent(&items);
         let (kept, next) = fit_flow(items, across);
+        left = next.is_some().then_some((out.len(), needed));
         start = next.map(Some);
         out.push(kept);
     }
@@ -534,7 +569,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         (ctx.counters, ctx.eq_count) = a;
     }
     ctx.boxes.leave();
-    out
+    (out, left)
 }
 
 /// Where `cut` is in a layout: the top of the line holding its byte.
@@ -577,6 +612,7 @@ fn from_y(items: Vec<Placed>, top: f32) -> Vec<Placed> {
             | Placed::Graphic { rect, .. }
             | Placed::Clip { rect, .. }
             | Placed::Cell { rect, .. }
+            | Placed::Overflow { rect, .. }
             | Placed::Object { rect, .. }
                 if rect.y >= lim =>
             {
