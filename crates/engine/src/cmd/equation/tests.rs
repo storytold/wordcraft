@@ -1484,8 +1484,8 @@ fn a_new_equation_leaves_other_references_alone() {
     assert!(body_lines(&s).iter().any(|l| l.ends_with("aboveabove")), "{:?} {}", body_lines(&s), last(&s));
 }
 
-/// An unknown built-in is refused, also at an equation that could be numbered; so is a header,
-/// whose fields aren't counted.
+/// An unknown built-in is refused, also at an equation that could be numbered; so are a header and
+/// a text box, and an equation too deep to stand inside one more table.
 #[test]
 fn a_numbered_equation_is_refused_where_it_cannot_work() {
     let mut s = session();
@@ -1496,6 +1496,19 @@ fn a_numbered_equation_is_refused_where_it_cannot_work() {
     s.run("insert.createHeader", &json!({})).unwrap();
     assert!(s.sel.focus.story != StoryRef::Body);
     assert!(numbered(&mut s, json!({"linear": "a"})).is_err());
+    let mut s = session();
+    s.run("insert.textBox", &json!({})).unwrap();
+    assert!(s.sel.focus.story != StoryRef::Body);
+    assert!(numbered(&mut s, json!({"linear": "a"})).is_err());
+    let mut s = session();
+    for _ in 0..13 {
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    while s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).is_ok() {}
+    s.run("equation.exit", &json!({})).unwrap();
+    let before = s.doc.clone();
+    assert!(numbered(&mut s, json!({})).is_err());
+    assert_eq!(s.doc, before);
 }
 
 /// With Track Changes on, rejecting the insertion takes the number out with the equation, so it

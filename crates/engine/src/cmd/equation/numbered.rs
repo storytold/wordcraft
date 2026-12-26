@@ -7,10 +7,10 @@
 //! a display equation.
 
 use wordcraft_doc::props::{Align, Border, Borders, CharProps, ParaProps, VAlign};
-use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, StoryRef, Table, para_block};
+use wordcraft_doc::{Block, Document, Paragraph, Path, StoryRef, Table, para_block};
 
 use super::{
-    Arg, CmdError, CmdResult, ImeEditOutcome, InlineObject, MNode, OBJ, Pos, Selection, Session, Value, edit_at, equation_at_caret,
+    Arg, CmdError, CmdResult, ImeEditOutcome, InlineObject, MNode, OBJ, Pos, Selection, Session, Value, check_nesting, edit_at, equation_at_caret,
     insert_nodes_as_equation, json, nodes_from, p, parse_linear, result, with_eq, without_number,
 };
 use crate::cmd::insert::{insert_block_at_caret, table_width_at_caret};
@@ -21,12 +21,10 @@ const SEQUENCE: &str = "Equation";
 /// Room for the number at each side, points: "(12.34)" in 12 pt text.
 const NUMBER_WIDTH: f32 = 54.0;
 
-/// Why no equation can be numbered at the caret: headers, footers, notes and comments aren't
-/// counted, so the number would stay empty.
+/// Why no equation can be numbered at the caret: only the body's numbers are counted, keep their
+/// chapter and can be referred to everywhere, so elsewhere one could stay empty or out of reach.
 pub(super) fn uncounted(s: &Session) -> Option<&'static str> {
-    let StoryRef::Part(id) = s.sel.focus.story else { return None };
-    let text_box = s.doc.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox);
-    (!text_box).then_some("equations are numbered in the body and its text boxes only")
+    (s.sel.focus.story != StoryRef::Body).then_some("equations are numbered in the body text only")
 }
 
 /// Insert a numbered equation, or number the one at the caret when it has its paragraph to itself.
@@ -74,6 +72,10 @@ fn number_existing(s: &mut Session, at: &Pos, v: &Value, edit: bool) -> CmdResul
     // Moving it into the table is a deletion and an insertion, which would have to be tracked.
     if s.doc.settings.track_changes {
         return Err(CmdError::Disabled("turn off Track Changes to number an equation already in the document".into()));
+    }
+    // The table around it takes some of the nesting an equation may have.
+    if let Some(InlineObject::Equation { math, .. }) = s.doc.para_at(at).and_then(|p| p.object_at(at.off)) {
+        check_nesting(&[], &math.nodes, &Pos { path: cell(&at.path, 1), ..at.clone() })?;
     }
     s.math = None;
     let number = number_paragraph(s, v)?;
