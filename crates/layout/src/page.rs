@@ -651,9 +651,11 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
     // make the body lay out again.
     let track = std::mem::replace(&mut ctx.track_totals, false);
     let counters = ctx.counters.clone();
+    let eq_count = ctx.eq_count;
     let (h, ..) =
         with_pin(ctx, id, sect, 1, None, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, None)).height);
     ctx.counters = counters.clone();
+    ctx.eq_count = eq_count;
     let top = sect.page_h - sect.footer - h;
     // Placed as `headers_footers` draws it, so page- or margin-relative floats measure their reach
     // above the footer's text where they are actually drawn (#11692).
@@ -661,6 +663,7 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
     let (laid, ..) =
         with_pin(ctx, id, sect, 1, None, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame))));
     ctx.counters = counters;
+    ctx.eq_count = eq_count;
     ctx.track_totals = track;
     // Flow-table strokes extend above their cell boxes. Floating decorations keep their wrap rules.
     let flow_cells: Vec<_> = laid

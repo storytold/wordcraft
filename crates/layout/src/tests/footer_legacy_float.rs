@@ -233,3 +233,47 @@ fn page_anchored_footer_table_does_not_advance_body_list_counters() {
         .collect();
     assert_eq!(labels, ["1.", "2."]);
 }
+
+#[test]
+fn footer_equation_does_not_shift_body_equation_numbers() {
+    use crate::Arc;
+    use crate::math::MItem;
+    use wordcraft_doc::math::{Math, parse_linear};
+    use wordcraft_doc::props::TableFloat;
+    use wordcraft_doc::{Block, InlineObject, Table};
+
+    let eq_para = || {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Equation { linear: "a=b#".into(), display: true, math: Math { nodes: parse_linear("a=b#"), ..Default::default() } },
+            &Default::default(),
+        )
+        .unwrap();
+        p
+    };
+
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    d.body.push(para_block(eq_para()));
+    let mut t = Table::new(1, 1, 200.0);
+    t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 760.0, ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![para_block(eq_para())];
+    let id = d.add_part(PartKind::Footer, vec![para_block(eq_para()), Arc::new(Block::Table(t))]);
+    d.last_section.footers.default = Some(id);
+    let l = lay(&d);
+    let numbers: Vec<String> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { story: StoryRef::Body, para, l0: 0, .. } => Some(para),
+            _ => None,
+        })
+        .flat_map(|para| para.maths.iter())
+        .filter_map(|(_, m)| {
+            let all: String = m.items.iter().filter_map(|it| if let MItem::Glyphs { text, .. } = it { Some(text.as_str()) } else { None }).collect();
+            all.rfind('(').map(|at| all[at..].to_string())
+        })
+        .collect();
+    assert_eq!(numbers, ["(1)"]);
+}
