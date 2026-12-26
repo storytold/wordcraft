@@ -1,8 +1,9 @@
 //! Column (block) selection: Alt+drag, or Ctrl+Shift+F8 then the arrow keys, selects the same
 //! horizontal range on a run of lines. Copy and Cut take one line per block row, Delete /
-//! Backspace remove just the block, character formatting applies to each row's piece, paragraph
-//! formatting to the paragraphs it touches. Typing or pasting first deletes the block; any other
-//! edit collapses it to its top-left corner. Any ordinary caret move or selection drops it.
+//! Backspace remove just the block, character formatting and the proofing language apply to each
+//! row's piece, paragraph formatting to the paragraphs it touches. Typing or pasting first deletes
+//! the block; any other edit collapses it to its top-left corner. Any ordinary caret move or
+//! selection drops it.
 //! Whole table cells that aren't one run of the text (part of a column, `CellRange`) are a block
 //! of their paragraphs: edits and formatting go cell by cell; table commands take the cells.
 //! Extending the selection from one cell into another (Shift+arrows, Shift+click, a drag) makes
@@ -139,7 +140,10 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         extend_to(s, to);
         return result(s);
     }
-    if matches!(id, "caret.set" | "select.collapse") || (mutates && !id.starts_with("format.") && !id.starts_with("para.")) {
+    // The proofing language goes on the block's pieces and leaves the block as it is, like character
+    // formatting. A block without text takes it at its corner, like any other edit.
+    let marks_block = id == "review.language" && super::format::column_rows(s).is_some();
+    if matches!(id, "caret.set" | "select.collapse") || (mutates && !marks_block && !id.starts_with("format.") && !id.starts_with("para.")) {
         s.column_mode = false;
     }
     // Extending the selection (Shift+arrows, Shift+click, a drag) goes on from where it really
@@ -192,15 +196,27 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             Ok(r)
         }
         "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
+            let before = super::anchored_text_boxes_before_delete(s);
             delete(s, &segs)?;
+            if let Some(before) = before {
+                super::repair_deleted_text_boxes(s, &before);
+            }
             super::sel_result(s)
         }
-        "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs),
-        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
+        "format.clear" => per_row(s, |s, _| super::format::clear(s, true), v, &segs),
+        "format.changeCase" | "format.resetChar" => per_row(s, run, v, &segs),
+        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" || marks_block => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
+            // A paste that replaces a block of words keeps what is around them, as it does for
+            // an ordinary selection (#6931): the text is gone once deleted, so decide first.
+            let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
             delete(s, &segs)?;
-            run(s, v)
+            let adjusts = s.prefs.paste_adjusts_spacing;
+            s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
+            let r = run(s, v);
+            s.prefs.paste_adjusts_spacing = adjusts;
+            r
         }
         _ if mutates => {
             let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
@@ -222,11 +238,11 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// Copy: one paragraph per block row (formatting kept); the plain text joins rows with newlines.
+/// Copy: one paragraph per block row (formatting kept); the plain text is the fragment's clipboard
+/// text ([`Fragment::clipboard_text`]), a line per row.
 fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     let mut blocks = Vec::new();
     let mut parts = std::collections::BTreeMap::new();
-    let mut rows = Vec::new();
     for (a, b) in segs {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         let frag = if a.path == b.path && a.story == b.story && a != b { s.doc.copy_range(&a, &b) } else { Fragment::default() };
@@ -241,12 +257,14 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
             })
             .unwrap_or_else(|| Paragraph::with_text("", CharProps::default()));
         para.section = None;
-        rows.push(row_text(s, &a, &b));
         blocks.push(Block::Para(para));
     }
-    let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
-    let f = Fragment::new(blocks, parts, media);
+    // The boxes the rows' boxes link to are marked, so a cut box pasted back keeps its link (#10051).
+    let f = s.doc.with_link_marks(Fragment::new(blocks, parts, media));
+    // The plain text is the fragment's own, so a paste that hands it back matches the saved
+    // fragment and keeps its formatting and links.
+    let text = f.clipboard_text();
     super::edit::copy_result(s, f, text)
 }
 

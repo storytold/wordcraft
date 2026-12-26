@@ -1,7 +1,6 @@
 //! File tab (Backstage): new, open, save, export, print, properties; document inspection.
 
 use serde_json::{Value, json};
-use std::sync::Arc;
 use wordcraft_doc::{Block, Document, StoryRef};
 
 use super::{pos_json, sel_result};
@@ -96,9 +95,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
-            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
+            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "flattenRadioControls"?: bool (a Word package copy only: a document with radio groups, which Word and RTF files cannot keep editable, is refused unless this and `copy` are both set; the copy then holds locked labels. An .xml or .rtf file is always refused), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
             .pure(),
-        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save)}"#).pure(),
+        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save), "flattenRadioControls"?: bool (as file.save: needed with `copy` to save radio groups to a Word package as locked labels)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
@@ -134,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("file.printPdf", "Print to PDF", "File › Print", crate::print::print_pdf_to_file)
             .params(
-                r#"{"path": string, "pagesPerSheet"?: 1 | 2 | 4 | 6 | 9 | 16 | "booklet" | "bookletReverse", "range"?: "all" | "current" | "selection" (the pages the selection touches) | "custom", "pages"?: "1-3,5" (implies custom), "parity"?: "all" | "odd" | "even", "copies"?: 1-999, "collate"?: bool (default true), "paper"?: "none" | "Letter" | "Legal" | "A4" | … (a Layout › Size name: scale every page to this paper, centred; the document keeps its size), "compress"?: bool (default true: compress the PDF's content streams; false writes the same pages uncompressed, which is larger)"#,
+                r#"{"path": string, "pagesPerSheet"?: 1 | 2 | 4 | 6 | 9 | 16 | "booklet" | "bookletReverse", "range"?: "all" | "current" | "selection" (the pages the selection touches) | "custom", "pages"?: "1-3,5" (implies custom), "parity"?: "all" | "odd" | "even", "copies"?: 1-999, "collate"?: bool (default true), "paper"?: "none" | Layout › Size name | [width,height] in points (scale every page to this paper, centred; the document keeps its size), "compress"?: bool (default true: compress the PDF's content streams; false writes the same pages uncompressed, which is larger)"#,
             )
             .pure(),
         CommandSpec::new("file.print", "Print", "File", |s, _| {
@@ -187,7 +186,11 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"text": s.doc.final_text(story)}))
         })
         .pure(),
-        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph).params(r#"{"path": [n], "story"?: Story}"#).pure(),
+        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph)
+            .params(
+                r#"{"path": [n], "story"?: Story} → {"paragraph": Paragraph, "resolved": ResolvedPara, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
+            )
+            .pure(),
         CommandSpec::new("document.selection", "Selection", "Agents", |s, _| {
             let mut r = sel_result(s)?;
             if let Some(o) = r.as_object_mut() {
@@ -226,20 +229,10 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
         "letter" => crate::sample::letter(),
         "resume" => crate::sample::resume(),
         "report" => crate::sample::report(),
-        _ => normal_document(s),
+        _ => s.normal_document(),
     };
     s.add_document(doc);
     sel_result(s)
-}
-
-/// A blank document on the Normal template: the region's paper (#838), written in the editing
-/// language (the templates' text is English).
-pub(crate) fn normal_document(s: &Session) -> Document {
-    let mut d = s.blank_document();
-    if let Some(lang) = s.prefs.default_language.as_ref().or(s.editing_lang.as_ref()) {
-        Arc::make_mut(&mut d.styles).default_chr.lang = Some(lang.clone());
-    }
-    d
 }
 
 /// Open a document, using the saved proofing default only for plain text and Markdown. A file
@@ -273,6 +266,10 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
+    } else if s.view.fit.is_empty() {
+        // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
+        // active, open them at 100% regardless of the previous page layout.
+        super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
@@ -293,7 +290,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in
 /// `data`, the same ones `read_document` decodes), else the head of the file at `path`.
 /// `FileText::from_bytes` keeps it only when it can be written back as it is.
-fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
+pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     if let Some(data) = p::str(v, "data") {
         // `read_document` has already refused a text it cannot decode.
         return super::insert::base64_decode(data).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default();
@@ -303,7 +300,14 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let max = u64::try_from(super::md_source::MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-        crate::io::read_file_head(path, max).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default()
+        match crate::io::read_file_head(path, max) {
+            Ok(bytes) => super::md_source::FileText::from_bytes(&bytes),
+            Err(_) => {
+                // Neither the path nor the I/O error text: both can carry a filename.
+                log::warn!("file.open: cannot read the head of the Markdown file");
+                super::md_source::FileText::default()
+            }
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -317,25 +321,24 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
 /// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
 /// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
 /// in the editing language.
-fn read_document(s: &Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
+fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
         if bytes.is_empty() {
-            (normal_document(s), false)
+            (s.normal_document(), false)
         } else {
             crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
-        (normal_document(s), false)
+        (s.normal_document(), false)
     } else {
         crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-    if let Some(lang) = s.prefs.default_language.as_ref().or(s.editing_lang.as_ref())
-        && matches!(ext.as_str(), "txt" | "text" | "md" | "markdown")
-    {
-        Arc::make_mut(&mut doc.styles).default_chr.lang = Some(lang.clone());
+    // They also take the Normal template's formatting (#4237).
+    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+        s.apply_normal_to_import(&mut doc);
     }
     Ok((doc, encrypted))
 }
@@ -395,7 +398,9 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
             s.clear_recovery_before_password()?;
         }
         s.password = password;
-        s.dirty = true;
+        // Counted, not only `dirty`: the password is part of what a save writes, so a save tells
+        // whether it has it (#8349 review). Not a new text revision: other windows keep their selections.
+        s.note_password_change();
     }
     Ok(json!({"encrypted": s.password.is_some()}))
 }
@@ -432,6 +437,13 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         check_copy_destination(s, &path)?;
     }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
+    let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
+    if radio_warning.is_some() {
+        crate::file_access::check_write(&path.to_string_lossy()).map_err(CmdError::Params)?;
+        if p::bool(v, "ifUnchanged") == Some(true) || s.path.as_deref().is_some_and(|open| radio_copy_is_open_file(open, &path)) {
+            return Err(CmdError::Params("Export the radio choices to a separate file.".into()));
+        }
+    }
     // AutoSave (`ifUnchanged`) never writes over the document's own file once another program has
     // changed it since the document was read from it or last saved to it: that program's changes
     // would be lost without a word (#7069). Checked again just before the new bytes replace the
@@ -496,22 +508,59 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
     let mut metric_font_notices = None;
+    let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
+    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
+    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
+    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
+    let own_file = s.path.as_deref() == Some(path.as_path());
+    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
+    let saves_document =
+        own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+    #[cfg(not(target_arch = "wasm32"))]
+    let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
+    #[cfg(not(target_arch = "wasm32"))]
+    let allow_in_place = allow_in_place_save(as_copy, encrypted, saves_document, &ext, recovery_root.is_some());
+    #[cfg(target_arch = "wasm32")]
+    let allow_in_place = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let target = crate::io::DocumentSaveTarget { allow_in_place, recovery_root: recovery_root.as_deref() };
+    #[cfg(not(target_arch = "wasm32"))]
+    let recovery_events_before = crate::io::recovery_record_events();
+    #[cfg(not(target_arch = "wasm32"))]
     let written = match &exact {
-        Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
+        Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, target),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
             crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
                 metric_font_notices = Some(notices);
                 stamp
             })
         }
-        None => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
+        None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, target),
     };
-    let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
+    #[cfg(not(target_arch = "wasm32"))]
+    if recovery_root.is_some() && (written.is_err() || crate::io::recovery_record_events() != recovery_events_before) {
+        // Rescan only when the save kept or registered a recovery record, or failed.
+        s.request_recovery_refresh();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let written = match &exact {
+        Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, allow_in_place),
+        None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+                metric_font_notices = Some(notices);
+                stamp
+            })
+        }
+        None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, allow_in_place),
+    };
     if written.is_err() || as_copy {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
+    if let Some(warning) = radio_warning {
+        result["warning"] = json!(warning);
+    }
     if let Some(notices) = metric_font_notices {
         result["metricFontNotices"] = json!(notices);
     }
@@ -519,12 +568,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         result["copy"] = json!(true);
         return Ok(result);
     }
-    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
-    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
-    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
-    let own_file = s.path.as_deref() == Some(path.as_path());
-    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
-    if own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()) {
+    if saves_document {
         s.path = Some(path.clone());
         s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.
@@ -551,12 +595,55 @@ fn is_word_2003_file(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Backed-up in-place fallback is only enabled for ordinary unencrypted document saves when a
+/// recovery store is active so headless CLI/MCP runs never write profile backups implicitly.
+#[cfg(not(target_arch = "wasm32"))]
+fn allow_in_place_save(as_copy: bool, encrypted: bool, saves_document: bool, ext: &str, has_recovery: bool) -> bool {
+    !as_copy && !encrypted && saves_document && ext != "pdf" && has_recovery
+}
+
 fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     if p::str(v, "path").is_none() {
         s.push_ui_request(json!({"open": "saveAs"}));
         return Ok(json!({"saved": false}));
     }
     save(s, v)
+}
+
+fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
+    if open == output {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(open), Ok(output)) = (open.canonicalize(), output.canonicalize()) {
+        return open == output;
+    }
+    false
+}
+
+/// Guard a radio conversion before either the native or browser save mutates session state.
+pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &Value) -> Result<Option<&'static str>, String> {
+    // The writer's reading of the name, so a file named only `.rtf` or `.xml` is refused as it is written.
+    let ext = crate::io::ext_of(name);
+    let word_package = crate::io::is_word_package(&ext);
+    // RTF has no radio groups either, and a save to it adopts the RTF file as the document's own
+    // (#11444): refused like an .xml file, so the loss is never taken for a save.
+    if !(word_package || matches!(ext.as_str(), "xml" | "rtf")) || !doc.has_radio_controls() {
+        return Ok(None);
+    }
+    if !word_package || p::bool(params, "copy") != Some(true) || p::bool(params, "flattenRadioControls") != Some(true) {
+        let advice = if word_package {
+            "Save as ODT, or use File › Export to make a Word copy with locked radio choices (automation: set `copy` and `flattenRadioControls`)."
+                .to_string()
+        } else {
+            format!(
+                "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`); an .{ext} file cannot hold them."
+            )
+        };
+        let what = if ext == "rtf" { "RTF files" } else { "Word files" };
+        return Err(format!("{what} cannot keep editable radio groups. {advice}"));
+    }
+    Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
 }
 
 /// How a copy is written: Print Markup from the command's `markup`, else the File › Print
@@ -568,6 +655,7 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
         markup,
         comments: markup && s.prefs.markup.comments,
         word2003: p::str(v, "format") == Some(FORMAT_WORD_2003),
+        flatten_radio_controls: p::bool(v, "flattenRadioControls") == Some(true),
         numeral: s.view.numeral.resolve(crate::session::system_locale()),
         revisions: s.prefs.markup.clone(),
         strict: p::bool(v, "strict").unwrap_or(false),
@@ -864,7 +952,29 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
                     o["runs"] = json!(runs);
                 }
                 if !p.objects.is_empty() {
-                    o["objects"] = serde_json::to_value(&p.objects).unwrap_or(Value::Null);
+                    // Each with where it is: positions count an object as one placeholder character,
+                    // while `text` has the text it shows instead (a field's result) or nothing, so
+                    // without these nothing says where in the paragraph a piece of `text` is (#9928).
+                    // `off` is its position; `textAt` and `textLen` are the place and length of what
+                    // it shows in `text`. All in UTF-8 bytes, as positions are.
+                    let placeholder = wordcraft_doc::para::OBJ.len_utf8();
+                    let mut shown_before = 0;
+                    let objects: Vec<Value> = p
+                        .objects_with_offsets()
+                        .enumerate()
+                        .map(|(k, (off, ob))| {
+                            let shown = ob.plain_text().len();
+                            let mut j = serde_json::to_value(ob).unwrap_or(Value::Null);
+                            if let Some(m) = j.as_object_mut() {
+                                m.insert("off".into(), json!(off));
+                                m.insert("textAt".into(), json!(off - k * placeholder + shown_before));
+                                m.insert("textLen".into(), json!(shown));
+                            }
+                            shown_before += shown;
+                            j
+                        })
+                        .collect();
+                    o["objects"] = json!(objects);
                 }
                 if p.section.is_some() {
                     o["sectionBreak"] = json!(true);
@@ -926,7 +1036,25 @@ fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
     let story = super::story_param(s, v);
     let p = s.doc.para(story, &wordcraft_doc::Path(path)).ok_or_else(|| CmdError::Params("no paragraph there".into()))?;
     let resolved = s.doc.styles.resolve_para(&p.props);
-    Ok(json!({"paragraph": p, "resolved": resolved}))
+    let mut result = json!({"paragraph": p, "resolved": resolved});
+    let spans: Vec<_> = p
+        .run_ranges()
+        .filter(|(range, props)| !range.is_empty() && (props.ins.is_some() || props.del.is_some()))
+        .map(|(range, props)| {
+            let mut span = json!({"start": range.start, "end": range.end});
+            if let Some(id) = props.ins {
+                span["ins"] = json!(id);
+            }
+            if let Some(id) = props.del {
+                span["del"] = json!(id);
+            }
+            span
+        })
+        .collect();
+    if !spans.is_empty() {
+        result["revisionSpans"] = json!(spans);
+    }
+    Ok(result)
 }
 
 fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
@@ -941,4 +1069,21 @@ fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
         .collect();
     let caret = l.caret_on(&s.sel.focus, s.page_hint).map(|c| json!({"page": c.page, "x": c.x, "y": c.top, "h": c.height}));
     Ok(json!({"pages": pages, "caret": caret, "ms": l.ms}))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_saves_without_recovery_never_enable_in_place_profile_backups() {
+        let s = Session::new(Document::from_text("CLI doc"));
+        assert!(s.recovery_root().is_none());
+        assert!(!allow_in_place_save(false, false, true, "docx", s.recovery_root().is_some()));
+        assert!(allow_in_place_save(false, false, true, "docx", true));
+        assert!(!allow_in_place_save(true, false, true, "docx", true));
+        assert!(!allow_in_place_save(false, true, true, "docx", true));
+        assert!(!allow_in_place_save(false, false, true, "pdf", true));
+        assert!(!allow_in_place_save(false, false, false, "png", true));
+    }
 }

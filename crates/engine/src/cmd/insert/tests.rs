@@ -272,6 +272,23 @@ fn creating_a_header_is_an_undoable_protected_edit() {
     assert_eq!(s.undo_labels().len(), steps);
 }
 
+/// Going into a header or footer that is there and out again leaves a saved document saved, so
+/// closing it asks nothing.
+#[test]
+fn a_visit_to_an_existing_header_or_footer_leaves_no_unsaved_changes() {
+    let mut s = two_pages();
+    for (insert, edit) in [("insert.header", "insert.editHeader"), ("insert.footer", "insert.editFooter")] {
+        let made = s.run(insert, &json!({"text": "Draft"})).unwrap()["story"].as_u64().unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        s.dirty = false; // as a save leaves it
+        let entered = s.run(edit, &json!({"page": 1})).unwrap()["story"].as_u64().unwrap();
+        assert_eq!(entered, made, "{edit} enters the story that {insert} made");
+        assert!(s.in_header_footer(), "{edit} goes into the one that is there");
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        assert!(!s.dirty, "{edit} marked the document as edited");
+    }
+}
+
 /// #960 review: a new header still empty isn't saved, even while it is open; and one an Undo
 /// brings back after closing is taken away on the next close.
 #[cfg(not(target_arch = "wasm32"))]
@@ -503,6 +520,40 @@ fn date_pictures() {
     assert_eq!(date_picture("DATE"), None);
 }
 
+/// #8384: Word accepts `A/P` and `a/p` as day-period tokens and displays the same `AM`/`PM` as
+/// `am/pm` (Word's date-field reference). The token must not print as literal text.
+#[test]
+fn date_pictures_take_the_day_period_token() {
+    let at = |h: u32, m: u32, pic: &str| format_date_parts(pic, 2026, 10, 21, (h, m, 0), 0);
+
+    // Afternoon and morning, with the 12-hour clock's no-leading-zero hour.
+    assert_eq!(at(17, 27, "h:mm A/P"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm A/P"), "5:07 AM");
+    // Noon is PM, midnight is AM, and both show 12.
+    assert_eq!(at(12, 0, "h:mm A/P"), "12:00 PM");
+    assert_eq!(at(0, 0, "h:mm A/P"), "12:00 AM");
+
+    // Lowercase and mixed-case tokens are accepted and print the same day period.
+    assert_eq!(at(17, 27, "h:mm a/p"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm a/p"), "5:07 AM");
+    assert_eq!(at(17, 27, "h:mm A/p"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm a/P"), "5:07 AM");
+
+    // Quoted text stays literal.
+    assert_eq!(at(17, 27, "h:mm 'A/P'"), "5:27 A/P");
+
+    // The token is exactly three characters; the next one is not consumed.
+    assert_eq!(at(17, 27, "h:mm A/Px"), "5:27 PMx");
+    // A picture may begin with the token.
+    assert_eq!(at(17, 27, "A/P h:mm"), "PM 5:27");
+
+    // The existing `am/pm` token is unchanged, including noon and midnight.
+    assert_eq!(at(17, 27, "h:mm am/pm"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm am/pm"), "5:07 AM");
+    assert_eq!(at(12, 0, "h:mm am/pm"), "12:00 PM");
+    assert_eq!(at(0, 0, "h:mm am/pm"), "12:00 AM");
+}
+
 /// #1707: Insert ▸ Date & Time and DATE/TIME fields use the local civil date, time and
 /// weekday, not UTC's.
 #[test]
@@ -536,6 +587,178 @@ fn local_civil_date_follows_the_utc_offset() {
     for unix in [0, 1_793_401_200, u64::MAX] {
         assert!(crate::cmd::local_offset_secs(unix).abs() <= 26 * 3600);
     }
+}
+
+/// The width of the first table's columns together.
+fn new_table_width(s: &Session) -> f32 {
+    s.doc.body.iter().find_map(|b| b.as_table()).map_or(0.0, |t| t.grid.iter().sum())
+}
+
+/// #6303: as in Word, Insert Table splits the text width of the section the caret is in among
+/// the columns, not the first section's; in a section set in columns, the caret's column's.
+#[test]
+fn a_new_table_takes_the_width_of_the_caret_s_section_and_column() {
+    let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+    // A landscape second section: 9" of text, not the first section's 6.5".
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("text.insert", &json!({"text": "Portrait"})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("layout.orientation", &json!({"value": "landscape"})).unwrap();
+    let first = s.doc.sections().first().map(|(_, x)| x.text_width()).unwrap();
+    let here = crate::cmd::page::sect(&s).text_width();
+    assert!(close(first, 468.0) && close(here, 648.0), "{first} {here}");
+    s.run("insert.table", &json!({"rows": 2, "cols": 3})).unwrap();
+    assert!(close(new_table_width(&s), here), "{} in a section {here} wide", new_table_width(&s));
+
+    // Narrow margins first, wide ones where the caret is: the table stays within them.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.margins", &json!({"preset": "narrow"})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("layout.margins", &json!({"preset": "wide"})).unwrap();
+    let here = crate::cmd::page::sect(&s).text_width();
+    assert!(here < s.doc.sections().first().map(|(_, x)| x.text_width()).unwrap() - 100.0);
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert!(close(new_table_width(&s), here), "{} in a section {here} wide", new_table_width(&s));
+
+    // Two equal columns: one column's width.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.columns", &json!({"count": 2, "space": 36.0})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert!(close(new_table_width(&s), 216.0), "{}", new_table_width(&s));
+
+    // Unequal columns: the width of the column the caret is in.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.columns", &json!({"widths": [[144.0, 36.0], [288.0, 0.0]]})).unwrap();
+    s.run("text.insert", &json!({"text": "Left"})).unwrap();
+    s.run("layout.break", &json!({"kind": "column"})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert!(close(new_table_width(&s), 288.0), "{}", new_table_width(&s));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.columns", &json!({"widths": [[144.0, 36.0], [288.0, 0.0]]})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert!(close(new_table_width(&s), 144.0), "{}", new_table_width(&s));
+
+    // A single-section document is as before.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows": 1, "cols": 4})).unwrap();
+    assert!(close(new_table_width(&s), 468.0), "{}", new_table_width(&s));
+}
+
+/// #6303 review: Draft, Web and Outline views lay the text out in one column, but the table
+/// still takes the width of the column the caret is in on the printed page, in a left-to-right
+/// and in a right-to-left section.
+#[test]
+fn a_new_table_takes_the_caret_s_column_in_every_view() {
+    use wordcraft_layout::ViewMode;
+    let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+    for mode in [ViewMode::Print, ViewMode::Draft, ViewMode::Web, ViewMode::Outline] {
+        for rtl in [false, true] {
+            // The first column is 144 pt wide, the second 288, at either side.
+            let (first, second) = (144.0, 288.0);
+            for in_second in [false, true] {
+                let mut s = Session::new(wordcraft_doc::Document::new());
+                s.run("layout.columns", &json!({"widths": [[144.0, 36.0], [288.0, 0.0]]})).unwrap();
+                if rtl {
+                    s.run("layout.sectionRtl", &json!({"value": true})).unwrap();
+                }
+                if in_second {
+                    s.run("text.insert", &json!({"text": "First"})).unwrap();
+                    s.run("layout.break", &json!({"kind": "column"})).unwrap();
+                }
+                s.view.mode = mode;
+                s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+                let want = if in_second { second } else { first };
+                assert!(close(new_table_width(&s), want), "{mode:?} rtl={rtl} second={in_second}: {}", new_table_width(&s));
+            }
+        }
+    }
+}
+
+/// #6303 review: unequal columns with no space between them share an edge, where the caret
+/// stands at the start of the second column. The table takes the second column's width.
+#[test]
+fn a_new_table_at_the_start_of_a_touching_column_takes_that_column_s_width() {
+    let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.columns", &json!({"widths": [[144.0, 0.0], [324.0, 0.0]]})).unwrap();
+    s.run("text.insert", &json!({"text": "Left"})).unwrap();
+    s.run("layout.break", &json!({"kind": "column"})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert!(close(new_table_width(&s), 324.0), "{}", new_table_width(&s));
+}
+
+/// #6303 review: with a selection across a section break, Insert Table first deletes the
+/// selection; the table takes the width of the section it ends up in, whichever way the
+/// selection was made.
+#[test]
+fn a_new_table_replacing_a_selection_across_sections_takes_its_own_section_s_width() {
+    for backward in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "Portrait"})).unwrap();
+        s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+        s.run("layout.orientation", &json!({"value": "landscape"})).unwrap();
+        s.run("text.insert", &json!({"text": "Landscape"})).unwrap();
+        let widths: Vec<f32> = s.doc.sections().iter().map(|(_, x)| x.text_width()).collect();
+        assert_eq!(widths.len(), 2, "{widths:?}");
+        let last = s.doc.body.len() as u32 - 1;
+        let (a, b) = (Pos { story: StoryRef::Body, path: Path(vec![0]), off: 4 }, Pos { story: StoryRef::Body, path: Path(vec![last]), off: 4 });
+        s.sel = if backward { Selection { anchor: b, focus: a } } else { Selection { anchor: a, focus: b } };
+        let before = s.doc.plain_text(StoryRef::Body);
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        let at = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+        let own = s.doc.sections().get(s.doc.section_index_of(at)).map(|(_, x)| x.text_width()).unwrap();
+        assert!((new_table_width(&s) - own).abs() < 0.5, "backward={backward}: {} in a section {own} wide ({widths:?})", new_table_width(&s));
+        // Deleting the selection and inserting the table are one step to undo.
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), before, "backward={backward}");
+    }
+}
+
+/// #6303 review: in a right-to-left section the columns run leftwards, the first at the right.
+/// The table takes the width of the column the caret is in, read by its left edge.
+#[test]
+fn a_new_table_in_a_right_to_left_section_takes_its_column_s_width() {
+    let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+    for (widths, first, second) in [(json!([[144.0, 36.0], [288.0, 0.0]]), 144.0, 288.0), (json!([[144.0, 0.0], [324.0, 0.0]]), 144.0, 324.0)] {
+        // The first column, at the right.
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("layout.columns", &json!({"widths": widths})).unwrap();
+        s.run("layout.sectionRtl", &json!({"value": true})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        assert!(close(new_table_width(&s), first), "{widths}: first column, {}", new_table_width(&s));
+        // The second, at the left.
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("layout.columns", &json!({"widths": widths})).unwrap();
+        s.run("layout.sectionRtl", &json!({"value": true})).unwrap();
+        s.run("text.insert", &json!({"text": "First"})).unwrap();
+        s.run("layout.break", &json!({"kind": "column"})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        assert!(close(new_table_width(&s), second), "{widths}: second column, {}", new_table_width(&s));
+    }
+}
+
+/// #6303 review: the caret's column is read from the pages as they are once the selection is
+/// deleted, not as they were laid out before. A selection from a right-to-left section into a
+/// left-to-right one leaves the caret's paragraph in the left-to-right section's first column.
+#[test]
+fn a_new_table_replacing_a_selection_reads_the_caret_s_column_after_the_deletion() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.columns", &json!({"widths": [[144.0, 36.0], [288.0, 0.0]]})).unwrap();
+    s.run("layout.sectionRtl", &json!({"value": true})).unwrap();
+    s.run("text.insert", &json!({"text": "Right"})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("layout.sectionRtl", &json!({"value": false})).unwrap();
+    s.run("text.insert", &json!({"text": "Left"})).unwrap();
+    let last = s.doc.body.len() as u32 - 1;
+    s.sel = Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 2 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![last]), off: 2 },
+    };
+    // The pages as the window last drew them.
+    let _ = s.layout();
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert!(!crate::cmd::page::sect(&s).rtl, "the left-to-right section's properties are left");
+    assert!((new_table_width(&s) - 144.0).abs() < 0.5, "{}", new_table_width(&s));
 }
 
 /// Close Header and Footer restores the body selection, with or without a page argument.
@@ -603,4 +826,141 @@ fn shared_base64_preserves_command_payload_bytes() {
     assert_eq!(super::objects::base64_decode("-___"), Some(vec![251, 255, 255]));
     assert_eq!(super::objects::base64_decode("Z g\n"), Some(b"f".to_vec()));
     assert_eq!(super::objects::base64_decode("!!!!"), None);
+}
+
+/// Each paragraph of `lines` bookmarked whole, as Word keys them (`K0`, `K1`...).
+fn keyed(lines: &[&str]) -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&lines.join("\n")));
+    for (i, line) in lines.iter().enumerate() {
+        s.run("select.text", &json!({"text": line})).unwrap();
+        s.run("insert.bookmark", &json!({"name": format!("K{i}")})).unwrap();
+    }
+    s
+}
+
+/// The words of the paragraph each bookmark starts in, in order.
+fn bookmark_starts(s: &Session) -> Vec<(String, String)> {
+    let paths = s.doc.para_paths(StoryRef::Body);
+    bookmark_marks(s)
+        .into_iter()
+        .filter(|m| m.1)
+        .map(|(i, _, name)| {
+            let p = s.doc.para(StoryRef::Body, &paths[i]).unwrap();
+            (name, p.text.replace(wordcraft_doc::para::OBJ, ""))
+        })
+        .collect()
+}
+
+/// Paragraphs copied or cut and pasted in front of a bookmarked paragraph: its bookmark stays
+/// with its text, as in Word. The caret sits after the bookmark's start, and the paste split
+/// the paragraph there, so the start went onto the pasted paragraph.
+#[test]
+fn pasting_in_front_of_a_bookmarked_paragraph_leaves_its_bookmark() {
+    let lines = ["Upon termination return it", "Upon renewal bring it", "All personnel will keep it", "It is the duty to hold it", "Keep this copy"];
+    let mut s = keyed(&lines);
+    for (cmd, from, before) in [("edit.copy", "Upon termination", "Upon renewal"), ("edit.cut", "It is the duty", "All personnel")] {
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("select.text", &json!({"text": from})).unwrap();
+        s.run("select.paragraph", &json!({})).unwrap();
+        s.run(cmd, &json!({})).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("select.text", &json!({"text": before})).unwrap();
+        s.run("caret.left", &json!({})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+    }
+    let starts = bookmark_starts(&s);
+    for (i, line) in lines.iter().enumerate() {
+        let on: Vec<&str> = starts.iter().filter(|(n, _)| *n == format!("K{i}")).map(|(_, t)| t.as_str()).collect();
+        // The copy of the copied paragraph carries its bookmark too; every other stays alone.
+        assert!(!on.is_empty() && on.iter().all(|t| t == line), "K{i}: {starts:?}");
+        assert!(i == 0 || on.len() == 1, "K{i}: {starts:?}");
+    }
+    let order: Vec<String> = s.doc.plain_text(StoryRef::Body).lines().map(str::to_owned).collect();
+    assert_eq!(order, [lines[0], lines[0], lines[1], lines[3], lines[2], lines[4]], "the paste lands in front of the paragraph");
+}
+
+/// Whole paragraphs pasted in front of a heading, or inside it: the words after the paste keep the heading's style.
+/// They took the formatting of the paragraph that came after the copied ones, or of the last one pasted.
+#[test]
+fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
+    let look = |s: &Session| -> Vec<(String, Option<String>, Option<Align>)> {
+        let of = |path: &Path| s.doc.para(StoryRef::Body, path).unwrap();
+        s.doc
+            .para_paths(StoryRef::Body)
+            .iter()
+            .map(|p| (of(p).text.replace(wordcraft_doc::para::OBJ, ""), of(p).props.style.clone(), of(p).props.align))
+            .collect()
+    };
+    let heading = || Some("Heading1".to_owned());
+    for bookmarked in [false, true] {
+        for (from, lead, want) in [
+            // A whole paragraph; the one after it is right-aligned and isn't copied.
+            (0, 0, vec![("Alpha", None, None), ("Title", heading(), None)]),
+            (0, 2, vec![("TiAlpha", None, None), ("tle", heading(), None)]),
+            // Two paragraphs, the last without its mark: its words join the heading.
+            (1, 0, vec![("Alpha", None, None), ("BeTitle", heading(), None)]),
+        ] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta\nTitle\nEnd"));
+            s.run("select.text", &json!({"text": "Beta"})).unwrap();
+            s.run("para.alignRight", &json!({})).unwrap();
+            s.run("select.text", &json!({"text": "Title"})).unwrap();
+            s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+            if bookmarked {
+                s.run("insert.bookmark", &json!({"name": "_Toc1"})).unwrap();
+            }
+            s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 2 * from) };
+            s.run("edit.copy", &json!({})).unwrap();
+            s.sel = Selection::caret(Pos::body(2, if bookmarked { wordcraft_doc::para::OBJ.len_utf8() } else { 0 } + lead));
+            s.run("edit.paste", &json!({})).unwrap();
+            let want: Vec<_> = want.into_iter().map(|(t, style, align)| (t.to_owned(), style, align)).collect();
+            assert_eq!(look(&s)[2..4], want, "bookmarked: {bookmarked}, {lead} letters in");
+            let on = usize::from(lead == 0);
+            if bookmarked {
+                assert_eq!(bookmark_starts(&s), [("_Toc1".to_owned(), want[on].0.clone())]);
+            }
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(look(&s)[2], ("Title".to_owned(), heading(), None));
+            // Tracked and rejected, also a list in front of the bookmarked heading: all as it was.
+            let before = s.doc.body.clone();
+            s.doc.settings.track_changes = true;
+            let list = json!({"html": "<ul><li>a</li><li>b</li></ul>"});
+            for args in [Some(json!({})), bookmarked.then_some(list)].into_iter().flatten() {
+                s.sel = Selection::caret(Pos::body(2, if bookmarked { wordcraft_doc::para::OBJ.len_utf8() } else { 0 } + lead));
+                s.run("edit.paste", &args).unwrap();
+                s.run("review.rejectAll", &json!({})).unwrap();
+                assert!(s.doc.body == before, "bookmarked: {bookmarked}, {lead} letters in: {:?}", look(&s));
+            }
+        }
+    }
+
+    // Pasted right behind tracked typing: the paragraph's end is not part of that insertion.
+    for tracked in [true, false] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("AB\nNext"));
+        s.doc.settings.track_changes = true;
+        s.sel = Selection::caret(Pos::body(0, 1));
+        s.run("text.insert", &json!({"text": "x"})).unwrap();
+        s.doc.settings.track_changes = tracked;
+        s.run("edit.paste", &json!({"html": "<p>p</p><p>q</p>"})).unwrap();
+        s.run("review.rejectAll", &json!({})).unwrap();
+        let want: &[&str] = if tracked { &["AB", "Next"] } else { &["Ap", "qB", "Next"] };
+        assert_eq!(look(&s).iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), want);
+    }
+
+    // A list from a web page: its last item joins the heading and keeps its bullet. The list item
+    // after a copied one is not copied, so its bullet doesn't come along.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Title"));
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("edit.paste", &json!({"html": "<ul><li>a</li><li>b</li></ul>"})).unwrap();
+    let bullets = |s: &Session| -> Vec<bool> {
+        s.doc.para_paths(StoryRef::Body).iter().map(|p| s.doc.para(StoryRef::Body, p).unwrap().props.numbering.is_some()).collect()
+    };
+    assert_eq!((look(&s)[1].0.as_str(), bullets(&s)), ("bTitle", vec![true, true]));
+    let mut s = Session::new(wordcraft_doc::Document::from_text("a\nb\nTitle"));
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 1) };
+    s.run("para.bullets", &json!({})).unwrap();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 0) };
+    s.run("edit.copy", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos::body(2, 0));
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(bullets(&s), [true, true, true, false]);
 }
