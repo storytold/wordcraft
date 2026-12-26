@@ -5604,9 +5604,9 @@ fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
     observation_contract! {
         rules: "-";
         collections: "field.entry_names*1,field.rels*5,lookup.content_unavailable*1,type.HashMap*2,type.HashSet*2,type.Vec*3";
-        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification (target keys strip leading slashes to match part_reached and stored entry names); seeds from canonical relationships parts when _rels/.rels was unexamined";
+        scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification (target keys strip leading slashes to match part_reached and stored entry names); seeds from canonical relationships parts only when _rels/.rels itself was genuinely unexamined, unreadable, or lost to identity/suffix/duplicate loss";
         loss: "archive entry cap or incomplete relationship discovery";
-        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent; when the root relationships source was unexamined, seed from canonical relationships parts";
+        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent; when the root relationships source itself was unreadable, edges-incomplete, hidden by a reader-collapsed or unexamined duplicate, present in the unexamined suffix, or obscured by identity loss, seed from canonical relationships parts";
         package_loss: "independent";
     }
 
@@ -5615,14 +5615,17 @@ fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
     for (i, rp) in pkg.rels.iter().enumerate() {
         by_name.entry(rp.name.to_ascii_lowercase()).or_default().push(i);
     }
+    let root_in_suffix = pkg.rels_in_entry_suffix("_rels/.rels") || pkg.indexed_parts("_rels/.rels").iter().any(|v| v.entry_index.is_none());
     let root_unavailable = match package::content_unavailable(pkg, "_rels/.rels") {
         Resolution::One(unavailable) => unavailable,
         Resolution::Absent => false,
-        Resolution::Unknown(_) => true,
+        Resolution::Unknown(_) => pkg.identity_incomplete || root_in_suffix,
         Resolution::Ambiguous(_) => true,
     };
     let root_unexamined = root_unavailable
-        || part_has_unexamined_duplicate(pkg, "_rels/.rels")
+        || root_in_suffix
+        || pkg.has_reader_collapsed_duplicate("_rels/.rels")
+        || pkg.has_unexamined_duplicate("_rels/.rels")
         || by_name.get("_rels/.rels").is_some_and(|indices| indices.iter().any(|&i| pkg.rels[i].unreadable || pkg.rels[i].edges_incomplete));
     let mut set = HashSet::new();
     let mut pending: Vec<usize> = if root_unexamined {
@@ -14164,5 +14167,51 @@ mod cr8303_fix2_tests {
         let plain_report = validate_bytes(&plain_zip);
         assert_eq!(plain_report.verdict, Verdict::Pass);
         assert_eq!(RELS_BINDINGS_CACHE_BUILDS.with(std::cell::Cell::get), 0, "documents without contentPart refs must do 0 cache builds");
+    }
+
+    /// PR #8303 fix round 3: when `_rels/.rels` is absent from the examined prefix, genuine
+    /// identity loss (`pkg.identity_incomplete`) must preserve the `Unknown -> seed` fallback in
+    /// `established_custom_xml_targets`, whereas unrelated entry truncation alone (`entries_truncated`
+    /// with a complete suffix inventory proving `_rels/.rels` absent) must NOT seed.
+    #[test]
+    fn fix3_finding6_omitted_root_seeds_on_identity_incomplete_but_not_unrelated_truncation() {
+        const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/orphan.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE
+        )
+        .into_bytes();
+        let doc_xml = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let empty_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        let orphan_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let orphan_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rC" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let zip = zip_of(&[
+            ("[Content_Types].xml", ct.as_slice()),
+            ("word/document.xml", doc_xml.as_slice()),
+            ("word/_rels/document.xml.rels", empty_rels.as_slice()),
+            ("word/orphan.xml", orphan_xml.as_slice()),
+            ("word/_rels/orphan.xml.rels", orphan_rels.as_slice()),
+            ("customXml/item1.xml", b"<root/>"),
+        ]);
+
+        let mut acc = Acc::with_limits(Limits::default());
+        let mut pkg = package::load(&zip, &mut acc).expect("load package");
+        assert!(established_custom_xml_targets(&pkg).is_empty(), "absent root without loss must not seed");
+
+        // Unrelated entry truncation alone (suffix inventory proves `_rels/.rels` absent) must not seed.
+        pkg.entries_truncated = true;
+        assert!(established_custom_xml_targets(&pkg).is_empty(), "absent root with entries_truncated and empty suffix_rels must not seed");
+
+        // Genuine identity loss (`identity_incomplete`) preserves the Unknown -> seed fallback.
+        pkg.entries_truncated = false;
+        pkg.identity_incomplete = true;
+        assert!(
+            established_custom_xml_targets(&pkg).contains("customxml/item1.xml"),
+            "absent root under genuine identity_incomplete must preserve canonical sidecar seeding"
+        );
     }
 }

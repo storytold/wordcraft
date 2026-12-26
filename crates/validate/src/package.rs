@@ -557,6 +557,9 @@ pub(crate) struct Package {
     pub collapsed_names: HashSet<String>,
     /// Lowercased view of `collapsed_names`, populated only when `collapsed_names` is non-empty.
     collapsed_names_lower: HashSet<String>,
+    /// Decoded, leading-slash-trimmed names whose exact reader key collapsed multiple records
+    /// in the zip reader (hiding at least one body).
+    reader_collapsed_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
     settings_in_entry_suffix: bool,
@@ -1013,6 +1016,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         name_index,
         collapsed_names,
         collapsed_names_lower,
+        reader_collapsed_names,
         content_types,
         content_types_present,
         settings_in_entry_suffix,
@@ -1143,7 +1147,7 @@ impl Package {
     }
 
     /// Whether any `.rels` entry matching `name` (case-insensitive) lies in the unexamined entry suffix.
-    fn rels_in_entry_suffix(&self, name: &str) -> bool {
+    pub(crate) fn rels_in_entry_suffix(&self, name: &str) -> bool {
         observation_contract! {
             rules: "-";
             collections: "access.missing*1";
@@ -1155,6 +1159,24 @@ impl Package {
 
         let key = name.trim_start_matches('/').to_ascii_lowercase();
         self.suffix_rels.as_ref().is_none_or(|names| !names.missing(&key))
+    }
+
+    /// Whether the zip reader collapsed multiple archive records for `name` (case-insensitive,
+    /// leading `/` stripped) onto one exact reader key, hiding at least one body. Unlike
+    /// `collapsed_names`, a leading-slash pair whose distinct exact keys were both delivered by
+    /// the reader is not reported here.
+    pub(crate) fn has_reader_collapsed_duplicate(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.reader_collapsed_names*1";
+            scope: "exact-key reader-collapsed archive duplicates for one canonical part name";
+            loss: "zip reader collapsed identical decoded names onto one retained entry body";
+            fallback: "return true when at least one competing body was hidden by the reader";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/');
+        self.reader_collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(key))
     }
 
     /// Whether an unexamined record can contribute a competing body for this part.

@@ -4591,3 +4591,260 @@ fn fix2_finding9_past_cap_duplicate_styles_withholds_ref_style() {
     assert!(fix2_has_rule(&ctrl_styles_report, "REF-STYLE"), "unrelated padding dup must keep REF-STYLE: {ctrl_styles_report:?}");
     assert_eq!(ctrl_styles_report.verdict, Verdict::Incomplete, "unrelated padding dup styles control: {ctrl_styles_report:?}");
 }
+
+/// Shared fixture entries for PR #8303 fix round 3 finding-6 root-selection probes:
+/// a main document with empty relationships, a disconnected `word/orphan.xml`, and
+/// `word/_rels/orphan.xml.rels` as the only source of a `customXml` link to
+/// `../customXml/item1.xml` (generic `application/xml` with an internal-entity DOCTYPE).
+/// Caller supplies whichever root `_rels/.rels` entries (if any) and padding to include.
+fn fix3_disconnected_orphan_custom_xml_base() -> Vec<(String, Vec<u8>)> {
+    let ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/orphan.xml", common::CT_HEADER), ("/customXml/item1.xml", "application/xml")],
+    );
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let orphan_xml = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
+    let orphan_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("word/orphan.xml".to_string(), orphan_xml),
+        ("word/_rels/orphan.xml.rels".to_string(), orphan_rels),
+        ("customXml/item1.xml".to_string(), item),
+    ]
+}
+
+/// PR #8303 fix round 3, Probe A (Major): omitting `_rels/.rels` entirely and padding to 20,001
+/// distinct entries with only a `.bin` file past the entry cap must NOT seed canonical sidecars.
+/// The loader indexes every suffix `.rels` spelling, proving `_rels/.rels` is absent rather than
+/// unexamined, so `customXml/item1.xml`'s `XML-DOCTYPE` must stay `Warning / Incomplete` (matching
+/// base `ca71bcc95` and the unpadded control).
+#[test]
+fn fix3_finding6_probe_a_omitted_root_under_unrelated_truncation_stays_warning() {
+    // 1. Unpadded baseline (no `_rels/.rels` anywhere): DOCTYPE stays Warning.
+    let unpadded_entries = fix3_disconnected_orphan_custom_xml_base();
+    let unpadded = validate_bytes(&stored_zip(&unpadded_entries));
+    let f_unpadded = unpadded
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("unpadded: expected XML-DOCTYPE on customXml/item1.xml: {unpadded:?}"));
+    assert_eq!(
+        (f_unpadded.severity, f_unpadded.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "unpadded omitted root must keep Warning for disconnected customXml/item1.xml: {f_unpadded:?}"
+    );
+    assert!(!f_unpadded.message.contains("see corpus/EVIDENCE.md"), "unpadded must use UNMEASURED: {f_unpadded:?}");
+
+    // 2. Probe A: omitted `_rels/.rels`, padded to 20,001 distinct entries with only a `.bin`
+    //    entry past the 20,000-entry cap -> DOCTYPE stays Warning and verdict stays Incomplete.
+    let mut padded_entries = fix3_disconnected_orphan_custom_xml_base();
+    let pad = ENTRY_LIMIT + 1 - padded_entries.len();
+    push_bin_fillers(&mut padded_entries, pad);
+    assert_eq!(padded_entries.len(), ENTRY_LIMIT + 1);
+    let padded = validate_bytes(&stored_zip(&padded_entries));
+    let f_padded = padded
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("probe A: expected XML-DOCTYPE on customXml/item1.xml: {padded:?}"));
+    assert_eq!(
+        (f_padded.severity, f_padded.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "probe A: known-missing _rels/.rels under unrelated entry truncation must keep Warning: {f_padded:?}"
+    );
+    assert!(!f_padded.message.contains("see corpus/EVIDENCE.md"), "probe A must use UNMEASURED: {f_padded:?}");
+    assert_eq!(padded.verdict, Verdict::Incomplete, "probe A: expected Incomplete verdict: {padded:?}");
+}
+
+/// PR #8303 fix round 3, Probe B (Minor): including both `_rels/.rels` and `/_rels/.rels`, each
+/// readable and pointing only to `word/document.xml`, delivers both bodies with no reader-collapsed
+/// body loss and must NOT seed canonical sidecars. `customXml/item1.xml`'s `XML-DOCTYPE` must stay
+/// `Warning` both without padding and with unrelated past-cap padding (the package still Fails on
+/// `PKG-DUP-ENTRY`). A case-only pair (`_rels/.rels` + `_RELS/.RELS`) also stays `Warning`.
+#[test]
+fn fix3_finding6_probe_b_fully_read_slash_root_pair_stays_warning() {
+    let root_xml = common::package_rels_xml();
+
+    // 1. Probe B: `_rels/.rels` + `/_rels/.rels`, both readable, unpadded and padded past cap.
+    for (label, pad_to_cap_plus_one) in [("unpadded", false), ("padded past cap", true)] {
+        let mut entries = fix3_disconnected_orphan_custom_xml_base();
+        entries.push(("_rels/.rels".to_string(), root_xml.clone()));
+        entries.push(("/_rels/.rels".to_string(), root_xml.clone()));
+        if pad_to_cap_plus_one {
+            let pad = ENTRY_LIMIT + 1 - entries.len();
+            push_bin_fillers(&mut entries, pad);
+            assert_eq!(entries.len(), ENTRY_LIMIT + 1);
+        }
+        let report = validate_bytes(&stored_zip(&entries));
+        assert!(fix2_has_rule(&report, "PKG-DUP-ENTRY"), "probe B ({label}): expected PKG-DUP-ENTRY for slash-colliding root pair: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "probe B ({label}): package still fails on PKG-DUP-ENTRY: {report:?}");
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+            .unwrap_or_else(|| panic!("probe B ({label}): expected XML-DOCTYPE on customXml/item1.xml: {report:?}"));
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "probe B ({label}): fully read slash-collision root pair must keep DOCTYPE Warning: {f:?}"
+        );
+        assert!(!f.message.contains("see corpus/EVIDENCE.md"), "probe B ({label}) must use UNMEASURED: {f:?}");
+    }
+
+    // 2. Control: case-only pair (`_rels/.rels` + `_RELS/.RELS`), unpadded and padded past cap.
+    for (label, pad_to_cap_plus_one) in [("case-pair unpadded", false), ("case-pair padded", true)] {
+        let mut entries = fix3_disconnected_orphan_custom_xml_base();
+        entries.push(("_rels/.rels".to_string(), root_xml.clone()));
+        entries.push(("_RELS/.RELS".to_string(), root_xml.clone()));
+        if pad_to_cap_plus_one {
+            let pad = ENTRY_LIMIT + 1 - entries.len();
+            push_bin_fillers(&mut entries, pad);
+            assert_eq!(entries.len(), ENTRY_LIMIT + 1);
+        }
+        let report = validate_bytes(&stored_zip(&entries));
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on customXml/item1.xml: {report:?}"));
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: case-only root pair must keep DOCTYPE Warning: {f:?}"
+        );
+        assert!(!f.message.contains("see corpus/EVIDENCE.md"), "{label} must use UNMEASURED: {f:?}");
+    }
+}
+
+/// PR #8303 fix round 3 positive controls: narrowing `root_unexamined` must preserve seeding for
+/// genuinely unexamined or unreadable root records while still restricting seeding to canonical
+/// `.rels` parts.
+#[test]
+fn fix3_finding6_root_loss_and_malformed_root_controls() {
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let orphan_xml = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
+    let cx1_rels = common::rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let cx2_rels = common::rels_xml(&format!(r#"<Relationship Id="rC2" Type="{R_NS}/customXml" Target="../customXml/item2.xml"/>"#));
+
+    // 1. Malformed `_rels/.rels`: canonical `word/_rels/orphan.xml.rels` promotes `customXml/item1.xml`
+    //    to Error / Fail, while non-canonical `word/_rels/sub/orphan.xml.rels` keeps `customXml/item2.xml` Warning.
+    let ct_mal = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[
+            ("/word/orphan.xml", common::CT_HEADER),
+            ("/word/sub/orphan.xml", common::CT_HEADER),
+            ("/customXml/item1.xml", "application/xml"),
+            ("/customXml/item2.xml", "application/xml"),
+        ],
+    );
+    let mal_report = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct_mal),
+        ("_rels/.rels".to_string(), b"<Relationships><broken".to_vec()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("word/orphan.xml".to_string(), orphan_xml.clone()),
+        ("word/_rels/orphan.xml.rels".to_string(), cx1_rels),
+        ("word/sub/orphan.xml".to_string(), orphan_xml),
+        ("word/_rels/sub/orphan.xml.rels".to_string(), cx2_rels),
+        ("customXml/item1.xml".to_string(), item.clone()),
+        ("customXml/item2.xml".to_string(), item),
+    ]));
+    assert_eq!(mal_report.verdict, Verdict::Fail, "malformed root: {mal_report:?}");
+    let f_canon = mal_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("malformed root: expected XML-DOCTYPE on customXml/item1.xml: {mal_report:?}"));
+    assert_eq!((f_canon.severity, f_canon.evidence), (Severity::Error, Evidence::ByConstruction), "canonical sidecar must Error: {f_canon:?}");
+    assert!(f_canon.message.contains("see corpus/EVIDENCE.md"), "{f_canon:?}");
+    let f_noncanon = mal_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item2.xml"))
+        .unwrap_or_else(|| panic!("malformed root: expected XML-DOCTYPE on customXml/item2.xml: {mal_report:?}"));
+    assert_eq!(
+        (f_noncanon.severity, f_noncanon.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "non-canonical word/_rels/sub/orphan.xml.rels must stay Warning: {f_noncanon:?}"
+    );
+    assert!(!f_noncanon.message.contains("see corpus/EVIDENCE.md"), "{f_noncanon:?}");
+
+    // 2. Exact reader-collapsed duplicate `_rels/.rels` in prefix (actual body loss): must Error / Fail.
+    let mut dup_prefix_entries = fix3_disconnected_orphan_custom_xml_base();
+    dup_prefix_entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    dup_prefix_entries.push(("_rels/.xels".to_string(), common::rels_xml("")));
+    let dup_prefix_zip = common::replace_all(&stored_zip(&dup_prefix_entries), b"_rels/.xels", b"_rels/.rels");
+    let dup_prefix_report = validate_bytes(&dup_prefix_zip);
+    let f_dup_prefix = dup_prefix_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("reader-collapsed prefix root: expected XML-DOCTYPE: {dup_prefix_report:?}"));
+    assert_eq!(
+        (f_dup_prefix.severity, f_dup_prefix.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "reader-collapsed duplicate _rels/.rels must preserve Error: {f_dup_prefix:?}"
+    );
+    assert_eq!(dup_prefix_report.verdict, Verdict::Fail);
+
+    // 3. Split slash pair across the 20,000-entry cap (`_rels/.rels` in prefix, `/_rels/.rels` past cap):
+    //    second root body is unexamined in the suffix -> must Error / Fail.
+    let mut split_slash_entries = fix3_disconnected_orphan_custom_xml_base();
+    split_slash_entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    let pad = ENTRY_LIMIT - split_slash_entries.len();
+    push_bin_fillers(&mut split_slash_entries, pad);
+    split_slash_entries.push(("/_rels/.rels".to_string(), common::package_rels_xml()));
+    let split_slash_report = validate_bytes(&stored_zip(&split_slash_entries));
+    let f_split = split_slash_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("split slash root: expected XML-DOCTYPE: {split_slash_report:?}"));
+    assert_eq!(
+        (f_split.severity, f_split.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "unexamined suffix /_rels/.rels must preserve Error: {f_split:?}"
+    );
+    assert_eq!(split_slash_report.verdict, Verdict::Fail);
+
+    // 4. Hidden exact duplicate `_rels/.rels` past raw CD record 20,000 (`has_unexamined_duplicate`):
+    //    must Error / Fail.
+    let mut hidden_root_entries = fix3_disconnected_orphan_custom_xml_base();
+    hidden_root_entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    let pad = ENTRY_LIMIT - hidden_root_entries.len();
+    push_bin_fillers(&mut hidden_root_entries, pad);
+    hidden_root_entries.push(("_rels/.xels".to_string(), common::rels_xml("")));
+    let hidden_root_zip = common::replace_all(&stored_zip(&hidden_root_entries), b"_rels/.xels", b"_rels/.rels");
+    let hidden_root_report = validate_bytes(&hidden_root_zip);
+    let f_hidden = hidden_root_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("hidden suffix root dup: expected XML-DOCTYPE: {hidden_root_report:?}"));
+    assert_eq!(
+        (f_hidden.severity, f_hidden.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "hidden suffix duplicate _rels/.rels must preserve Error: {f_hidden:?}"
+    );
+    assert_eq!(hidden_root_report.verdict, Verdict::Fail);
+
+    // 5. Slash pair where `_rels/.rels` is readable and `/_rels/.rels` is malformed (`edges_incomplete`):
+    //    must Error / Fail even though the first root spelling is readable.
+    let mut mixed_slash_entries = fix3_disconnected_orphan_custom_xml_base();
+    mixed_slash_entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    mixed_slash_entries.push(("/_rels/.rels".to_string(), b"<Relationships><broken".to_vec()));
+    let mixed_slash_report = validate_bytes(&stored_zip(&mixed_slash_entries));
+    let f_mixed = mixed_slash_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("mixed slash root: expected XML-DOCTYPE: {mixed_slash_report:?}"));
+    assert_eq!(
+        (f_mixed.severity, f_mixed.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "malformed second slash-colliding root body must preserve Error: {f_mixed:?}"
+    );
+    assert_eq!(mixed_slash_report.verdict, Verdict::Fail);
+}
