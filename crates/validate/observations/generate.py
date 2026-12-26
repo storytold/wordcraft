@@ -330,6 +330,9 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('ownership.rs', 'parts', 'owners'),
         # Traversal state of the TIFF directory graph, not an observed definition set.
         ('tiff_admission.rs', 'chain_path', 'self.followed'),
+        # Cache single-flight claim tracking and aFChunk deferred-inflate target index, not observed definition sets.
+        ('cache.rs', 'is_in_flight', 'self.in_flight'),
+        ('package.rs', 'materialize_altchunk_deferred', 'altchunk_targets'),
     }
     for access in re.finditer(MEMBERSHIP, code):
         receiver=re.sub(r'\s+', '', access.group(1))

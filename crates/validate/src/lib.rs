@@ -25,6 +25,7 @@ macro_rules! observation_contract {
 // when adopting it into production checks.
 #[cfg(test)]
 mod budget;
+mod cache;
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
@@ -69,6 +70,8 @@ use std::path::Path;
 use craft_image_codecs::{self as codecs, CodecError, DecodeOptions, DecodeWarning, Format, Limits as CodecLimits};
 use serde::Serialize;
 
+use cache::{CachedRoot, FragKey, Fragment, Lookup};
+pub use cache::{PartCache, PartCacheStats};
 #[cfg(test)]
 use package::relationship_kind;
 use package::{Package, RelsPart, canonical_entry, entry_by_name, rels_part_name};
@@ -208,22 +211,34 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 
 /// [`validate_bytes`] with explicit [`Limits`] (used by the budget tests).
 pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
+    validate_bytes_cached(bytes, limits, None)
+}
+
+/// Validate a document held in memory through a shared [`PartCache`]. The report is identical to
+/// [`validate_bytes`]'s; parts the cache has seen before (same compressed bytes, name and role)
+/// are replayed rather than decompressed and scanned again.
+pub fn validate_bytes_with_cache(bytes: &[u8], cache: &PartCache) -> Report {
+    validate_bytes_cached(bytes, Limits::default(), Some(cache))
+}
+
+/// [`validate_bytes_limited`] through an optional part cache.
+pub(crate) fn validate_bytes_cached(bytes: &[u8], limits: Limits, cache: Option<&PartCache>) -> Report {
     let mut acc = Acc::with_limits(limits);
     if bytes.len() > limits.input_bytes {
         acc.note(format!("the input is {} bytes, over the {}-byte examination limit; it was not examined", bytes.len(), limits.input_bytes));
         acc.set_incomplete();
         return acc.finish();
     }
-    let Some(pkg) = package::load(bytes, &mut acc) else {
+    let Some(pkg) = package::load(bytes, &mut acc, cache) else {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
-    check_document(&pkg, &mut acc);
+    check_document(&pkg, &mut acc, cache);
     acc.finish()
 }
 
 /// Apply document checks after the package-wide prolog scan.
-fn check_document(pkg: &Package, acc: &mut Acc) {
+fn check_document(pkg: &Package, acc: &mut Acc, cache: Option<&PartCache>) {
     observation_contract! {
         rules: "BOOKMARK-UNPAIRED,COMMENT-RANGE-UNPAIRED,FLD-UNBALANCED,PARAID-DUP,PARAID-VALUE,STRUCT-DELTEXT,STRUCT-MOVE-UNPAIRED,STRUCT-TC-NO-P";
         collections: "field.content_parts*1";
@@ -265,7 +280,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         }
     }
     check_content_types(pkg, acc);
-    let xml = check_xml(pkg, acc);
+    let xml = check_xml(pkg, acc, cache);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
     if !pkg.roots_ambiguous && !profile_uncertain {
@@ -312,7 +327,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             None if matches!(entry.decode_error, Some(DecodeError::Malformed(_))) => {
                 entry.bytes.as_deref().and_then(scan::decoded_prefix).and_then(|text| scan::doctype_in_prolog(&text))
             }
-            None => None,
+            None => entry.cached.as_ref().and_then(|frag| frag.doctype),
         };
         if let Some(form) = declared {
             let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
@@ -651,19 +666,53 @@ fn diagram_definition_role(path: &str) -> Option<DoctypeRole> {
     }
 }
 
+/// Observe the first element's namespace and local name within `events` XML events.
+fn observe_root_element(text: &str, events: usize) -> Option<CachedRoot> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "root element observation for owner_roots_supported and PartCache fragments";
+        loss: "XML event budget or malformed XML";
+        fallback: "returns None when no root start/empty element is observed";
+        package_loss: "independent";
+    }
+
+    use quick_xml::{events::Event, name::ResolveResult};
+    let mut reader = xml::XmlReader::new(text);
+    let mut buf = Vec::new();
+    for _ in 0..events {
+        match reader.read_resolved_event_into(&mut buf) {
+            Ok((namespace, Event::Start(element) | Event::Empty(element))) => {
+                if matches!(namespace, ResolveResult::Unknown(_)) {
+                    return Some(CachedRoot::Unresolved);
+                }
+                let ns = match namespace {
+                    ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
+                    ResolveResult::Unbound | ResolveResult::Unknown(_) => String::new(),
+                };
+                let local = String::from_utf8_lossy(element.local_name().as_ref()).into_owned();
+                return Some(CachedRoot::Resolved(ns, local));
+            }
+            Ok((_, Event::Eof)) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
 /// Reject owner roots the Transitional scanner cannot interpret. Malformed or unavailable XML
 /// remains the ordinary XML check's responsibility; this gate checks only an observed root.
 fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "lookup.entry_by_name*1,type.Vec*1";
+        collections: "lookup.entry_by_name*1";
         scope: "every independently established main/glossary owner root; Transitional namespace and expected root element";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    use quick_xml::{events::Event, name::ResolveResult};
     let mut supported = true;
     for owner in owner_scopes(pkg) {
         let (name, expected) = match &owner {
@@ -672,40 +721,31 @@ fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
             OwnerContext::Fallback => continue,
         };
         let Resolution::One(entry) = entry_by_name(pkg, name) else { continue };
-        let Some(text) = entry.decoded.as_deref() else { continue };
-        let mut reader = xml::XmlReader::new(text);
-        let mut buf = Vec::new();
-        for _ in 0..acc.limits.events {
-            match reader.read_resolved_event_into(&mut buf) {
-                Ok((namespace, Event::Start(element) | Event::Empty(element))) => {
-                    let unresolved = matches!(namespace, ResolveResult::Unknown(_));
-                    let ns = match namespace {
-                        ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
-                        ResolveResult::Unbound | ResolveResult::Unknown(_) => String::new(),
-                    };
-                    let local = element.local_name();
-                    if unresolved {
-                        // An unresolved namespace neither satisfies nor fails the owner check.
-                        acc.note(format!(
-                            "{} has a root in a namespace that is not resolved (an undeclared prefix or a declaration that cannot be expanded); its ownership is unknown and document checks were not run",
-                            entry.name
-                        ));
-                        acc.set_incomplete();
-                        supported = false;
-                    } else if ns != NS_W || local.as_ref() != expected.as_bytes() {
-                        let actual = format!("{{{ns}}}{}", String::from_utf8_lossy(local.as_ref()));
-                        let profile =
-                            if ns == "http://purl.oclc.org/ooxml/wordprocessingml/main" { "the Strict OOXML profile is unsupported; " } else { "" };
-                        acc.note(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
-                        acc.set_incomplete();
-                        supported = false;
-                    }
-                    break;
-                }
-                Ok((_, Event::Eof)) | Err(_) => break,
-                _ => {}
+        let observed = match entry.decoded.as_deref() {
+            Some(text) => observe_root_element(text, acc.limits.events),
+            None => entry.cached.as_ref().and_then(|frag| frag.root_element.clone()),
+        };
+        let Some(root) = observed else { continue };
+        match root {
+            CachedRoot::Unresolved => {
+                // An unresolved namespace neither satisfies nor fails the owner check.
+                acc.note(format!(
+                    "{} has a root in a namespace that is not resolved (an undeclared prefix or a declaration that cannot be expanded); its ownership is unknown and document checks were not run",
+                    entry.name
+                ));
+                acc.set_incomplete();
+                supported = false;
             }
-            buf.clear();
+            CachedRoot::Resolved(ns, local) => {
+                if ns != NS_W || local != expected {
+                    let actual = format!("{{{ns}}}{local}");
+                    let profile =
+                        if ns == "http://purl.oclc.org/ooxml/wordprocessingml/main" { "the Strict OOXML profile is unsupported; " } else { "" };
+                    acc.note(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
+                    acc.set_incomplete();
+                    supported = false;
+                }
+            }
         }
     }
     supported
@@ -715,6 +755,18 @@ fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
 /// problem found inside the file is a finding. A file larger than the input budget is not read:
 /// it yields an `INCOMPLETE` report instead.
 pub fn validate_path(path: &Path) -> std::io::Result<Report> {
+    validate_path_cached(path, Limits::default(), None)
+}
+
+/// [`validate_path`] through a [`PartCache`] shared across a batch run. The report is identical
+/// to [`validate_path`]'s; parts the cache has seen before (same compressed bytes, name and role)
+/// are replayed rather than decompressed and scanned again.
+pub fn validate_path_with_cache(path: &Path, cache: &PartCache) -> std::io::Result<Report> {
+    validate_path_cached(path, Limits::default(), Some(cache))
+}
+
+/// [`validate_path`] with explicit limits and an optional part cache.
+fn validate_path_cached(path: &Path, limits: Limits, cache: Option<&PartCache>) -> std::io::Result<Report> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -724,7 +776,6 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         package_loss: "independent";
     }
 
-    let limits = Limits::default();
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.input_bytes as u64 {
         let mut acc = Acc::with_limits(limits);
@@ -743,7 +794,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         acc.set_incomplete();
         return Ok(acc.finish());
     }
-    Ok(validate_bytes_limited(&bytes, limits))
+    Ok(validate_bytes_cached(&bytes, limits, cache))
 }
 
 /// Validate `[Content_Types].xml` integrity: undeclared parts, duplicate main parts, and duplicate overrides/defaults.
@@ -1182,8 +1233,237 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// Scan one part into a fresh journaling fragment accumulator so cached scans match fresh ones.
+fn scan_fragment(e: &package::Entry, text: &str, role: scan::PartRole, limits: Limits, seed_unknown: bool) -> (scan::PartScan, Acc) {
+    let mut frag = Acc::with_fragment_journal(limits, seed_unknown);
+    let scanned = scan::scan_part(&e.name, text, role, &mut frag);
+    (scanned, frag)
+}
+
+/// Package a journaled fragment accumulator and its scan observations as a compacted [`Fragment`].
+fn fragment_of(scan: scan::PartScan, mut frag: Acc, text: &str, events: usize) -> Fragment {
+    let (journal, incomplete, dml_coordinate_extra) = frag.take_journal();
+    let mut fragment = Fragment {
+        scan,
+        journal,
+        incomplete,
+        dml_coordinate_extra,
+        invalid_char: scan::invalid_literal_char(text),
+        doctype: scan::doctype_in_prolog(text),
+        root_element: observe_root_element(text, events),
+    };
+    fragment.compact();
+    fragment
+}
+
+/// Content types of parts whose decoded text no cross-part check reads outside `check_doctypes`,
+/// `owner_roots_supported`, and `check_xml` (all of whose per-part observations are carried in
+/// [`Fragment`]). Together with [`is_scan_only_kind`], this is the whitelist for skipping a cached
+/// part's decompression entirely (`package::resolve_deferred`).
+fn is_scan_only_type(ct: &str) -> bool {
+    matches!(
+        ct,
+        package::MAIN_CONTENT_TYPE
+            | package::TEMPLATE_MAIN_CONTENT_TYPE
+            | package::MACRO_MAIN_CONTENT_TYPE
+            | package::MACRO_TEMPLATE_MAIN_CONTENT_TYPE
+            | package::HEADER_CONTENT_TYPE
+            | package::FOOTER_CONTENT_TYPE
+            | package::FOOTNOTES_CONTENT_TYPE
+            | package::ENDNOTES_CONTENT_TYPE
+            | package::GLOSSARY_CONTENT_TYPE
+            | package::THEME_CONTENT_TYPE
+            | package::CHART_CONTENT_TYPE
+    )
+}
+
+/// Official relationship kinds that may target a part whose decompression a cache hit skips.
+fn is_scan_only_kind(kind: &str) -> bool {
+    matches!(kind, "officeDocument" | "header" | "footer" | "footnotes" | "endnotes" | "glossaryDocument" | "theme" | "chart")
+}
+
+/// Build once-per-package normalized target indexes for deferred cache resolution in a single pass
+/// over `rels`: `(media_targets, non_scan_only_targets)`.
+pub(crate) fn deferred_rel_exclusions(rels: &[package::RelsPart]) -> (HashSet<String>, HashSet<String>) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,type.HashSet*4";
+        scope: "once-per-package relationship target index for media and scan-only cache guards";
+        loss: "none";
+        fallback: "every internal media or non-scan-only relationship target is recorded by normalized part name";
+        package_loss: "independent";
+    }
+
+    let mut media_targets = HashSet::new();
+    let mut non_scan_only_targets = HashSet::new();
+    for rp in rels {
+        for r in &rp.rels {
+            let Some(t) = r.target_abs.as_deref() else { continue };
+            let is_media = package::is_media_relationship(r);
+            let allowed = r.role.kind().is_some_and(is_scan_only_kind);
+            if is_media || !allowed {
+                let key = package::part_name_key(t);
+                if is_media && !allowed {
+                    media_targets.insert(key.clone());
+                    non_scan_only_targets.insert(key);
+                } else if is_media {
+                    media_targets.insert(key);
+                } else {
+                    non_scan_only_targets.insert(key);
+                }
+            }
+        }
+    }
+    (media_targets, non_scan_only_targets)
+}
+
+/// Whether `name`'s decoded text is read by nothing outside [`Fragment`]'s observations, using a
+/// pre-built `non_scan_only_targets` index from [`deferred_rel_exclusions`].
+pub(crate) fn is_scan_only_part_indexed(pkg: &Package, name: &str, non_scan_only_targets: &HashSet<String>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,type.HashSet*1";
+        scope: "O(1) conservative whitelist for skipping decompression on a PartCache hit";
+        loss: "none";
+        fallback: "returns false for any unrecognised content type or non-scan-only relationship target so the part is decompressed";
+        package_loss: "independent";
+    }
+
+    if !pkg.content_types.of(name).is_some_and(is_scan_only_type) {
+        return false;
+    }
+    if !non_scan_only_targets.is_empty() && non_scan_only_targets.contains(&package::part_name_key(name)) {
+        return false;
+    }
+    true
+}
+
+/// Whether `name`'s decoded text is read by nothing outside [`Fragment`]'s observations, so a
+/// cached fragment may stand in for decompressing it at all.
+#[cfg(test)]
+pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1";
+        scope: "conservative scan-only whitelist test wrapper over indexed relationship targets";
+        loss: "none";
+        fallback: "delegates to deferred_rel_exclusions and is_scan_only_part_indexed";
+        package_loss: "independent";
+    }
+
+    let (_, non_scan_only_targets) = deferred_rel_exclusions(&pkg.rels);
+    is_scan_only_part_indexed(pkg, name, &non_scan_only_targets)
+}
+
+/// Prepare cached/claimed fragments for `check_xml` before the in-order merge.
+///
+/// Every claim this validation takes is scanned and fulfilled before it waits on any in-flight
+/// claim held by another worker, so no wait cycle can form between batch workers.
+fn prepare_scans<'c>(
+    pkg: &Package,
+    roles: &HashMap<String, scan::PartRole>,
+    limits: Limits,
+    seed: bool,
+    cache: Option<&'c PartCache>,
+) -> Vec<Option<std::sync::Arc<Fragment>>> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entries*4,field.rels*1,type.HashMap*1,type.HashSet*1,type.Vec*5";
+        scope: "deadlock-free single-flight fragment preparation for PartCache";
+        loss: "cache budget rejection or abandoned peer claim";
+        fallback: "leaves slot None so check_xml scans the part uncached at merge time";
+        package_loss: "independent";
+    }
+
+    let Some(cache) = cache else {
+        return Vec::new();
+    };
+    let mut media_targets: Option<HashSet<String>> = None;
+    let mut plans: Vec<Option<Lookup<'c>>> = pkg
+        .entries
+        .iter()
+        .map(|e| {
+            if e.is_dir || e.decode_error.is_some() || !package::is_xml_part(pkg, &e.name) {
+                return None;
+            }
+            if let Some(fragment) = &e.cached {
+                return Some(Lookup::Hit(std::sync::Arc::clone(fragment)));
+            }
+            let (blob, _) = e.blob.as_ref()?;
+            let text = e.decoded.as_ref()?;
+            let targets = media_targets.get_or_insert_with(|| package::media_rel_targets(&pkg.rels));
+            if package::is_media_part_indexed(pkg, &e.name, targets) {
+                return None;
+            }
+            let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
+            cache.lookup_or_claim(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed), text.len())
+        })
+        .collect();
+    let mut ready: Vec<Option<std::sync::Arc<Fragment>>> = Vec::new();
+    ready.resize_with(pkg.entries.len(), || None);
+    for (idx, plan) in plans.iter_mut().enumerate() {
+        let (Some(e), Some(slot)) = (pkg.entries.get(idx), ready.get_mut(idx)) else { continue };
+        match plan.take() {
+            Some(Lookup::Hit(fragment)) => *slot = Some(fragment),
+            Some(Lookup::Claimed(claim)) => {
+                let (Some(text), Some((_, len))) = (&e.decoded, &e.blob) else { continue };
+                let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
+                let (scanned, frag) = scan_fragment(e, text, role, limits, seed);
+                let fragment = std::sync::Arc::new(fragment_of(scanned, frag, text, limits.events));
+                if claim.fulfil(*len, &fragment) {
+                    *slot = Some(fragment);
+                }
+            }
+            Some(Lookup::InFlight) => *plan = Some(Lookup::InFlight),
+            None => {}
+        }
+    }
+    for (idx, plan) in plans.iter().enumerate() {
+        if let (Some(Lookup::InFlight), Some(e), Some(slot)) = (plan, pkg.entries.get(idx), ready.get_mut(idx))
+            && let Some((blob, _)) = &e.blob
+        {
+            let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
+            *slot = cache.wait_for(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed));
+        }
+    }
+    ready
+}
+
+/// Obtain one part's scan and literal-character finding for `check_xml`, replaying a cached
+/// fragment if prepared or scanning the decoded text directly otherwise.
+fn take_scan(
+    e: &package::Entry,
+    role: scan::PartRole,
+    fragment: Option<std::sync::Arc<Fragment>>,
+    acc: &mut Acc,
+) -> Option<(scan::PartScan, Option<String>)> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.journal*1,field.scan*2";
+        scope: "replays a cached Fragment or runs scan_part directly into Acc";
+        loss: "none";
+        fallback: "uncached path runs scan_part directly";
+        package_loss: "independent";
+    }
+
+    if let Some(fragment) = fragment {
+        return Some(match std::sync::Arc::try_unwrap(fragment) {
+            Ok(owned) => {
+                acc.replay(owned.journal, owned.incomplete, owned.dml_coordinate_extra);
+                (owned.scan, owned.invalid_char)
+            }
+            Err(shared) => {
+                acc.absorb_fragment(&shared);
+                (shared.scan.clone(), shared.invalid_char.clone())
+            }
+        });
+    }
+    let text = e.decoded.as_ref()?;
+    Some((scan::scan_part(&e.name, text, role, acc), scan::invalid_literal_char(text)))
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
-fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
+fn check_xml(pkg: &Package, acc: &mut Acc, cache: Option<&PartCache>) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
         collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
@@ -1201,6 +1481,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    let mut ready = prepare_scans(pkg, &roles, acc.limits, acc.unknown_unreadable_seed(), cache);
     report_unknown_story_reachability(pkg, acc);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
@@ -1231,8 +1512,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
     let mut malformed: Vec<PendingMalformed> = Vec::new();
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
-        if !package::is_xml_part(pkg, &e.name) {
+    for (entry_idx, e) in pkg.entries.iter().enumerate() {
+        if e.is_dir || !package::is_xml_part(pkg, &e.name) {
             continue;
         }
         let l = e.name.to_ascii_lowercase();
@@ -1260,8 +1541,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             }
             continue;
         }
-        let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let Some((mut scanned, invalid_char)) = take_scan(e, role, ready.get_mut(entry_idx).and_then(Option::take), acc) else {
+            continue;
+        };
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -1354,7 +1636,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                 refs.push((e.name.clone(), scanned.refs));
             }
         }
-        if let Some(desc) = scan::invalid_literal_char(text) {
+        if let Some(desc) = invalid_char {
             acc.add(&XML_INVALID_CHAR, Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
@@ -2024,7 +2306,7 @@ fn flush_malformed(pkg: &Package, mut pending: Vec<PendingMalformed>, acc: &mut 
 /// Classify the story parts from their effective content type and the relationships that reach
 /// them, never from their file names or folder. Only parts reachable from the package root
 /// receive roles; declarations in orphan relationship sources cannot establish consumption.
-fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
+pub(crate) fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     observation_contract! {
         rules: "-";
         collections: "field.content_types*1,field.entries*1,field.reachable*2,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
@@ -2036,11 +2318,11 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
 
     let mut roles = HashMap::new();
     if let Resolution::One(main) = &pkg.main {
-        roles.insert(main.to_ascii_lowercase(), scan::PartRole::Main);
+        roles.insert(package::part_name_key(main), scan::PartRole::Main);
     }
     for e in pkg.entries.iter().filter(|e| !e.is_dir && pkg.reachable.contains(&e.name.to_ascii_lowercase())) {
         if let Some(role) = content_type_role(pkg.content_types.of(&e.name)) {
-            roles.entry(e.name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
+            roles.entry(package::part_name_key(&e.name)).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
         }
     }
     for rp in &pkg.rels {
@@ -2056,7 +2338,7 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
             if let Resolution::One(name) = package::canonical_entry(pkg, target) {
-                roles.entry(name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
+                roles.entry(package::part_name_key(&name)).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
             }
         }
     }
@@ -5067,8 +5349,8 @@ mod budget_tests {
     /// Exercise document diagnostics on DTD fixtures independently of the prolog policy.
     fn document_check_report(bytes: &[u8]) -> Report {
         let mut acc = Acc::default();
-        let pkg = package::load(bytes, &mut acc).unwrap();
-        check_document(&pkg, &mut acc);
+        let pkg = package::load(bytes, &mut acc, None).unwrap();
+        check_document(&pkg, &mut acc, None);
         acc.finish()
     }
 
@@ -7727,7 +8009,7 @@ mod budget_tests {
             ("[trash]/beef.dat", vec![0xff; 4]),
         ];
         let zip = tiny_zip(&entries);
-        let pkg = package::load(&zip, &mut Acc::default()).unwrap();
+        let pkg = package::load(&zip, &mut Acc::default(), None).unwrap();
         let mut control = Acc::default();
         check_content_types(&pkg, &mut control);
         let control = control.finish();
@@ -8585,7 +8867,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
             ("word/extra.xml", document()),
         ]);
-        let mut pkg = package::load(&zip, &mut Acc::default()).unwrap();
+        let mut pkg = package::load(&zip, &mut Acc::default(), None).unwrap();
         let mut control = Acc::default();
         check_dup_main(&pkg, &mut control);
         let control = control.finish();
@@ -8692,7 +8974,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
         ]);
         let mut acc = Acc::with_limits(Limits { part_bytes: 4096, ..Limits::default() });
-        let _ = package::load(&zip, &mut acc);
+        let _ = package::load(&zip, &mut acc, None);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(report.coverage_notes.iter().any(|n| n.contains("document.xml")), "{:?}", report.coverage_notes);
@@ -8703,7 +8985,7 @@ mod budget_tests {
     fn entry_cap_truncation_is_incomplete() {
         let zip = minimal_zip();
         let mut acc = Acc::with_limits(Limits { entries: 3, ..Limits::default() });
-        let _ = package::load(&zip, &mut acc);
+        let _ = package::load(&zip, &mut acc, None);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }
@@ -10040,7 +10322,7 @@ mod budget_tests {
             );
             let limits = Limits { entries: 4, ..Limits::default() };
             let mut acc = Acc::with_limits(limits);
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
             assert!(matches!(pkg.main, Resolution::Unknown(_)), "swap={swap}: main={:?}", pkg.main);
 
@@ -10069,7 +10351,7 @@ mod budget_tests {
                 b"word/pad.xml",
             );
             let mut acc = Acc::with_limits(Limits::default());
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(!pkg.directory_truncated);
             let report = validate_bytes_limited(&zip, Limits::default());
             if expect_main {
@@ -10113,7 +10395,7 @@ mod budget_tests {
             );
             let limits = Limits { entries: 5, ..Limits::default() };
             let mut acc = Acc::with_limits(limits);
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
             assert!(discovery_unavailable(&pkg, Some("word/document.xml")), "swap={swap}");
             assert!(discovery_unavailable(&pkg, None), "swap={swap}");
@@ -10151,7 +10433,7 @@ mod budget_tests {
             );
             let limits = Limits { entries: 4, ..Limits::default() };
             let mut acc = Acc::with_limits(limits);
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "gloss swap={swap}");
             assert!(discovery_unavailable(&pkg, Some("word/glossary/document.xml")), "gloss swap={swap}");
             assert!(discovery_unavailable(&pkg, None), "gloss swap={swap}");
@@ -10175,7 +10457,7 @@ mod budget_tests {
             b"word/pad.xml",
         );
         let mut acc = Acc::with_limits(Limits::default());
-        let pkg = package::load(&control, &mut acc).unwrap();
+        let pkg = package::load(&control, &mut acc, None).unwrap();
         assert!(!pkg.directory_truncated);
         assert!(!discovery_unavailable(&pkg, Some("word/document.xml")));
         assert!(!discovery_unavailable(&pkg, None));
@@ -10208,7 +10490,7 @@ mod budget_tests {
             );
             let limits = Limits { entries: 5, ..Limits::default() };
             let mut acc = Acc::with_limits(limits);
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
             assert!(!ownership_discovery_complete(&pkg), "swap={swap}");
             assert!(complete_internal_targets(&pkg).is_none(), "swap={swap}");
@@ -10232,7 +10514,7 @@ mod budget_tests {
                 ("word/_rels/document.xml.rels", doc_rel),
             ]);
             let mut acc = Acc::with_limits(Limits::default());
-            let pkg = package::load(&control, &mut acc).unwrap();
+            let pkg = package::load(&control, &mut acc, None).unwrap();
             assert!(!pkg.directory_truncated);
             assert!(ownership_discovery_complete(&pkg));
             assert!(complete_internal_targets(&pkg).is_some());
@@ -10275,7 +10557,7 @@ mod budget_tests {
             );
             let limits = Limits { entries: 4, ..Limits::default() };
             let mut acc = Acc::with_limits(limits);
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
             let report = validate_bytes_limited(&zip, limits);
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
@@ -10323,7 +10605,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
         ]);
         let mut acc = Acc::with_limits(Limits::default());
-        let trans_pkg = package::load(&trans_zip, &mut acc).unwrap();
+        let trans_pkg = package::load(&trans_zip, &mut acc, None).unwrap();
         assert!(matches!(package::entry_point_profile(&trans_pkg), Resolution::One(package::EntryPointProfile::Transitional)));
         let trans_report = validate_bytes_limited(&trans_zip, Limits::default());
         assert_eq!(trans_report.verdict, Verdict::Pass, "{trans_report:?}");
@@ -10336,7 +10618,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
         ]);
         let mut acc = Acc::with_limits(Limits::default());
-        let strict_pkg = package::load(&strict_zip, &mut acc).unwrap();
+        let strict_pkg = package::load(&strict_zip, &mut acc, None).unwrap();
         assert!(matches!(package::entry_point_profile(&strict_pkg), Resolution::One(package::EntryPointProfile::Strict)));
         let strict_report = validate_bytes_limited(&strict_zip, Limits::default());
         assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
@@ -10361,7 +10643,7 @@ mod budget_tests {
         ]);
         let limits = Limits { entries: 5, ..Limits::default() };
         let mut acc = Acc::with_limits(limits);
-        let pkg = package::load(&zip, &mut acc).unwrap();
+        let pkg = package::load(&zip, &mut acc, None).unwrap();
         assert!(pkg.entries_truncated);
         assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Transitional)));
         let report = validate_bytes_limited(&zip, limits);
@@ -10403,7 +10685,7 @@ mod budget_tests {
             );
             let limits = Limits { entries: 6, ..Limits::default() };
             let mut acc = Acc::with_limits(limits);
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5a swap={swap}");
             assert!(!matches!(pkg.glossary, Resolution::One(_)), "5a swap={swap}: glossary={:?}", pkg.glossary);
             let direct = package::glossary_part(&pkg.entries, &pkg.content_types, &pkg.rels, Some("word/document.xml"), false);
@@ -10432,7 +10714,7 @@ mod budget_tests {
             );
             let limits = Limits { entries: 4, ..Limits::default() };
             let mut acc = Acc::with_limits(limits);
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5b swap={swap}");
             assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5b swap={swap}: glossary={:?}", pkg.glossary);
             let report = validate_bytes_limited(&zip, limits);
@@ -10454,7 +10736,7 @@ mod budget_tests {
                 ("WORD/_RELS/document.xml.rels", second.clone()),
             ]);
             let mut acc = Acc::with_limits(Limits::default());
-            let pkg = package::load(&zip, &mut acc).unwrap();
+            let pkg = package::load(&zip, &mut acc, None).unwrap();
             assert!(!pkg.directory_truncated && !pkg.entries_truncated, "5c swap={swap}");
             assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5c swap={swap}: glossary={:?}", pkg.glossary);
         }
@@ -10472,7 +10754,7 @@ mod budget_tests {
             b"word/pad.xml",
         );
         let mut acc = Acc::with_limits(Limits { entries: 4, ..Limits::default() });
-        let pkg = package::load(&absent_trunc, &mut acc).unwrap();
+        let pkg = package::load(&absent_trunc, &mut acc, None).unwrap();
         assert!(pkg.directory_truncated && !pkg.entries_truncated);
         assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5d: glossary={:?}", pkg.glossary);
 
@@ -10484,7 +10766,7 @@ mod budget_tests {
             ("word/g1.xml", gloss_xml.clone()),
             ("word/_rels/document.xml.rels", rel_g1),
         ]);
-        let pkg = package::load(&rel_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        let pkg = package::load(&rel_control, &mut Acc::with_limits(Limits::default()), None).unwrap();
         assert_eq!(pkg.glossary, Resolution::One("word/g1.xml".to_string()));
 
         let fallback_control = tiny_zip(&[
@@ -10493,10 +10775,10 @@ mod budget_tests {
             ("word/document.xml", document()),
             ("word/glossary.xml", gloss_xml),
         ]);
-        let pkg = package::load(&fallback_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        let pkg = package::load(&fallback_control, &mut Acc::with_limits(Limits::default()), None).unwrap();
         assert_eq!(pkg.glossary, Resolution::One("word/glossary.xml".to_string()));
 
-        let pkg = package::load(&absent_trunc, &mut Acc::with_limits(Limits::default())).unwrap();
+        let pkg = package::load(&absent_trunc, &mut Acc::with_limits(Limits::default()), None).unwrap();
         assert_eq!(pkg.glossary, Resolution::Absent);
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
@@ -11239,7 +11521,7 @@ mod budget_tests {
         );
 
         let mut acc = Acc::default();
-        let pkg = package::load(&unresolved_zip, &mut acc).expect("minimal package loads");
+        let pkg = package::load(&unresolved_zip, &mut acc, None).expect("minimal package loads");
         assert!(pkg.content_types.incomplete, "unresolved <u:Relationship/> under <Types> must mark manifest incomplete");
 
         // A namespace-bound <Relationship/> under <Types> is neither recorded nor counted toward
@@ -11798,8 +12080,8 @@ mod round5_completeness_tests {
             &(rel("settings", "settings.xml") + &rel("customXmlProps", "props.xml")),
         );
         let mut setup = Acc::default();
-        let pkg = package::load(&bytes, &mut setup).unwrap();
-        let xml = check_xml(&pkg, &mut setup);
+        let pkg = package::load(&bytes, &mut setup, None).unwrap();
+        let xml = check_xml(&pkg, &mut setup, None);
 
         let mut control = Acc::default();
         check_custom_xml(&pkg, &xml, &mut control);
@@ -12198,7 +12480,7 @@ mod round6_tests {
     fn round6_custom_glossary_does_not_create_owner_scope() {
         let bytes = fixture("urn:vendor/glossaryDocument", "application/octet-stream", b"payload");
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         eprintln!("custom glossary scope: {:?}", owner_scopes(&pkg));
         assert!(!matches!(pkg.glossary, Resolution::One(_)));
         assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Main("word/document.xml".into())]);
@@ -12214,7 +12496,7 @@ mod round6_tests {
             format!(r#"<w:glossaryDocument xmlns:w="{NS_W}"/>"#).as_bytes(),
         );
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         assert_eq!(
             (match &pkg.glossary {
                 Resolution::One(name) => Some(name.as_str()),
@@ -12231,7 +12513,7 @@ mod round6_tests {
         assert!(relationship_role(package::relationship_kind("urn:vendor/comments")).is_none());
         let bytes = fixture("urn:vendor/comments", "application/octet-stream", &[0xff]);
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         assert!(!pkg.xml_parts.contains("word/vendor.dat"));
         assert!(matches!(entry_by_name(&pkg, "word/vendor.dat"), Resolution::One(entry) if entry.decode_error.is_none()));
     }
@@ -12256,7 +12538,7 @@ mod round6_tests {
             for (namespace, expected) in [("urn:vendor", 1), (NS_R, 0)] {
                 let bytes = fixture(&format!("{namespace}/{kind}"), ct, b"payload");
                 let mut acc = Acc::default();
-                let pkg = package::load(&bytes, &mut acc).unwrap();
+                let pkg = package::load(&bytes, &mut acc, None).unwrap();
                 if kind == "image" {
                     check_typed_image_refs(
                         &pkg,
@@ -12282,7 +12564,7 @@ mod round6_tests {
         for (namespace, expected) in [("urn:vendor", false), (NS_R, true)] {
             let bytes = fixture(&format!("{namespace}/image"), "application/octet-stream", b"payload");
             let mut acc = Acc::default();
-            let pkg = package::load(&bytes, &mut acc).unwrap();
+            let pkg = package::load(&bytes, &mut acc, None).unwrap();
             assert_eq!(relationship_targets(&pkg, "image").contains("word/vendor.dat"), expected);
         }
     }
@@ -12709,7 +12991,7 @@ mod round7_owner_discovery_tests {
         }
         let bytes = zip.finish().unwrap().into_inner();
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Fallback]);
         validate_bytes(&bytes)
     }
@@ -13096,5 +13378,718 @@ mod round8_fallback_contributor_tests {
             let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
             assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    //! Part-cache equivalence and contract tests: validating through a [`PartCache`] must produce
+    //! byte-identical reports to validating without one, never share across any difference in a
+    //! keyed input, never cache media parts, and preserve `check_doctypes` / `owner_roots_supported`
+    //! / `total_bytes` / `DML-COORDINATE` / `aFChunk` semantics even when decompression is skipped.
+
+    use super::*;
+
+    const CT_RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+    /// Build a zip (deflated unless `stored`) from `(name, bytes)` entries.
+    fn zip_of(entries: &[(String, Vec<u8>)], stored: bool) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        let method = if stored { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            w.start_file(name.as_str(), SimpleFileOptions::default().compression_method(method)).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    /// A package with document, header, styles, theme and footnotes wired through relationships.
+    fn package(body: &str, header: &str, header_ct: &str, styles: &str) -> Vec<(String, Vec<u8>)> {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{header_ct}"/><Override PartName="/word/styles.xml" ContentType="{}"/><Override PartName="/word/theme/theme1.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::STYLES_CONTENT_TYPE,
+            package::THEME_CONTENT_TYPE,
+            package::FOOTNOTES_CONTENT_TYPE
+        );
+        let root = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rH" Type="{REL}/header" Target="header1.xml"/><Relationship Id="rS" Type="{REL}/styles" Target="styles.xml"/><Relationship Id="rT" Type="{REL}/theme" Target="theme/theme1.xml"/><Relationship Id="rF" Type="{REL}/footnotes" Target="footnotes.xml"/></Relationships>"#
+        );
+        let document = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{body}<w:sectPr><w:headerReference w:type="default" r:id="rH"/></w:sectPr></w:body></w:document>"#
+        );
+        let styles = format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}">{styles}</w:styles>"#);
+        let theme = format!(r#"<?xml version="1.0"?><a:theme xmlns:a="{NS_A}" name="T"><a:themeElements/></a:theme>"#);
+        let footnotes = format!(
+            r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#
+        );
+        vec![
+            ("[Content_Types].xml".to_string(), ct.into_bytes()),
+            ("_rels/.rels".to_string(), root.into_bytes()),
+            ("word/document.xml".to_string(), document.into_bytes()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels.into_bytes()),
+            ("word/header1.xml".to_string(), header.as_bytes().to_vec()),
+            ("word/styles.xml".to_string(), styles.into_bytes()),
+            ("word/theme/theme1.xml".to_string(), theme.into_bytes()),
+            ("word/footnotes.xml".to_string(), footnotes.into_bytes()),
+        ]
+    }
+
+    fn header(body: &str) -> String {
+        format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p><w:r><w:t>{body}</w:t></w:r></w:p></w:hdr>"#)
+    }
+
+    const DUP_STYLES: &str = r#"<w:style w:type="paragraph" w:styleId="A"><w:name w:val="A"/></w:style><w:style w:type="paragraph" w:styleId="A"><w:name w:val="B"/></w:style>"#;
+
+    fn json(r: &Report) -> String {
+        serde_json::to_string(r).unwrap()
+    }
+
+    fn assert_equivalent(packages: &[Vec<u8>], limits: Limits) -> PartCache {
+        let cache = PartCache::new();
+        for (i, zip) in packages.iter().enumerate() {
+            let plain = validate_bytes_cached(zip, limits, None);
+            let cached = validate_bytes_cached(zip, limits, Some(&cache));
+            assert_eq!(json(&plain), json(&cached), "package {i} must report identically through the cache");
+        }
+        cache
+    }
+
+    fn set_crc(zip: &[u8], name: &str, crc: u32) -> Vec<u8> {
+        let mut out = zip.to_vec();
+        for (sig, nlen_at, name_at, crc_at) in [([0x50u8, 0x4B, 0x03, 0x04], 26usize, 30usize, 14usize), ([0x50, 0x4B, 0x01, 0x02], 28, 46, 16)] {
+            for i in 0..out.len().saturating_sub(46) {
+                if out[i..i + 4] != sig {
+                    continue;
+                }
+                let nlen = usize::from(u16::from_le_bytes([out[i + nlen_at], out[i + nlen_at + 1]]));
+                if out.get(i + name_at..i + name_at + nlen) == Some(name.as_bytes()) {
+                    out[i + crc_at..i + crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    fn common_replace(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut out = data.to_vec();
+        let mut i = 0;
+        while i + from.len() <= out.len() {
+            if &out[i..i + from.len()] == from {
+                out[i..i + from.len()].copy_from_slice(to);
+                i += from.len();
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Repeated parts (deflated and stored) report identically through the cache, scan-only parts
+    /// skip decompression, and text-read parts (styles) keep their text so cross-part checks run.
+    #[test]
+    fn batch_with_repeated_parts_reports_identically() {
+        for stored in [false, true] {
+            let a = zip_of(&package("<w:p/>", &header("Head \u{1} &#x1;"), package::HEADER_CONTENT_TYPE, DUP_STYLES), stored);
+            let b = zip_of(
+                &package("<w:p><w:r><w:t>other</w:t></w:r></w:p>", &header("Head \u{1} &#x1;"), package::HEADER_CONTENT_TYPE, DUP_STYLES),
+                stored,
+            );
+            for order in [vec![a.clone(), b.clone(), a.clone()], vec![b.clone(), a.clone(), b.clone(), a.clone()]] {
+                let cache = assert_equivalent(&order, Limits::default());
+                let stats = cache.stats();
+                assert!(stats.inflate_skips > 0, "scan-only parts must be served without decompression: {stats:?}");
+                assert!(stats.hits > stats.inflate_skips, "styles must hit with its text kept: {stats:?}");
+                let report = validate_bytes_cached(&a, Limits::default(), Some(&cache));
+                assert!(report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"));
+                let header_chars =
+                    report.findings.iter().filter(|f| f.rule == "XML-INVALID-CHAR" && f.part.as_deref() == Some("word/header1.xml")).count();
+                assert_eq!(header_chars, 2);
+            }
+        }
+    }
+
+    /// The path entry point reports identically with and without the cache.
+    #[test]
+    fn path_batch_reports_identically() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = zip_of(&package("<w:p/>", &header("Head"), package::HEADER_CONTENT_TYPE, DUP_STYLES), false);
+        let b = zip_of(&package("<w:p><w:r><w:t>x</w:t></w:r></w:p>", &header("Head"), package::HEADER_CONTENT_TYPE, ""), false);
+        for (name, bytes) in [("a.docx", &a), ("b.docx", &b), ("c.docx", &a)] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let cache = PartCache::new();
+        for name in ["a.docx", "b.docx", "c.docx"] {
+            let path = dir.join(name);
+            let plain = validate_path(&path).unwrap();
+            let cached = validate_path_with_cache(&path, &cache).unwrap();
+            assert_eq!(json(&plain), json(&cached), "{name}");
+        }
+        assert!(cache.stats().inflate_skips > 0, "{:?}", cache.stats());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same part name with different bytes never shares across packages or duplicate-name archives.
+    #[test]
+    fn same_name_different_bytes_never_shares() {
+        let one = zip_of(&package("<w:p/>", &header("one"), package::HEADER_CONTENT_TYPE, ""), false);
+        let two = zip_of(&package("<w:p/>", &header("two &#x2;"), package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        validate_bytes_cached(&one, Limits::default(), Some(&cache));
+        let before = cache.stats().hits;
+        let plain = validate_bytes_cached(&two, Limits::default(), None);
+        let cached = validate_bytes_cached(&two, Limits::default(), Some(&cache));
+        assert_eq!(json(&plain), json(&cached));
+        assert!(cached.findings.iter().any(|f| f.rule == "XML-INVALID-CHAR"));
+        assert_eq!(cache.stats().hits - before, 4, "{:?}", cache.stats());
+
+        let mut entries = package("<w:p/>", &header("kept?"), package::HEADER_CONTENT_TYPE, "");
+        entries.push(("word/header1.xmX".to_string(), header("other &#x3;").into_bytes()));
+        let dup = common_replace(&zip_of(&entries, false), b"word/header1.xmX", b"word/header1.xml");
+        let single_a = zip_of(&package("<w:p/>", &header("kept?"), package::HEADER_CONTENT_TYPE, ""), false);
+        let single_b = zip_of(&package("<w:p/>", &header("other &#x3;"), package::HEADER_CONTENT_TYPE, ""), false);
+        for warm in [&single_a, &single_b] {
+            let cache = PartCache::new();
+            validate_bytes_cached(warm, Limits::default(), Some(&cache));
+            let plain = validate_bytes_cached(&dup, Limits::default(), None);
+            let cached = validate_bytes_cached(&dup, Limits::default(), Some(&cache));
+            assert!(plain.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+            assert_eq!(json(&plain), json(&cached));
+        }
+    }
+
+    /// Same bytes under a different role never share (role is keyed in FragKey).
+    #[test]
+    fn same_bytes_different_role_never_shares() {
+        let as_header = zip_of(&package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, ""), false);
+        let as_footer = zip_of(&package("<w:p/>", &header("x"), package::FOOTER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        validate_bytes_cached(&as_header, Limits::default(), Some(&cache));
+        let before = cache.stats().hits;
+        let plain = validate_bytes_cached(&as_footer, Limits::default(), None);
+        let cached = validate_bytes_cached(&as_footer, Limits::default(), Some(&cache));
+        assert_eq!(json(&plain), json(&cached));
+        let as_comments = zip_of(&package("<w:p/>", &header("x"), package::COMMENTS_CONTENT_TYPE, ""), false);
+        let before_c = cache.stats().hits;
+        let plain_c = validate_bytes_cached(&as_comments, Limits::default(), None);
+        let cached_c = validate_bytes_cached(&as_comments, Limits::default(), Some(&cache));
+        assert_eq!(json(&plain_c), json(&cached_c));
+        assert_eq!(cache.stats().hits - before_c, 4, "re-typed part must miss while other 4 hit: {:?}", cache.stats());
+        assert!(cache.stats().hits > before);
+    }
+
+    /// Identical compressed bytes with a corrupted stored CRC never share.
+    #[test]
+    fn crc_near_miss_never_shares() {
+        let good = zip_of(&package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, ""), true);
+        let bad = set_crc(&good, "word/header1.xml", 0xDEAD_BEEF);
+        assert_ne!(good, bad);
+        let cache = assert_equivalent(&[good, bad.clone()], Limits::default());
+        let report = validate_bytes_cached(&bad, Limits::default(), Some(&cache));
+        assert!(report.coverage_notes.iter().any(|n| n.contains("word/header1.xml could not be decompressed")));
+        assert_ne!(report.verdict, Verdict::Pass);
+    }
+
+    /// Keyed scan limits and unknown-entry seed never share; package-level limits do.
+    #[test]
+    fn keyed_limits_and_seed_never_share() {
+        let zip = zip_of(&package(&"<w:p><w:r><w:t>&#x0;</w:t></w:r></w:p>".repeat(6), &header("x"), package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        for limits in [
+            Limits::default(),
+            Limits { findings_per_rule: 2, ..Limits::default() },
+            Limits { events: 40, ..Limits::default() },
+            Limits { notes: 1, ..Limits::default() },
+            Limits { depth: 3, ..Limits::default() },
+            Limits { facts: 1, ..Limits::default() },
+        ] {
+            let before = cache.stats().hits;
+            let plain = validate_bytes_cached(&zip, limits, None);
+            let cached = validate_bytes_cached(&zip, limits, Some(&cache));
+            assert_eq!(json(&plain), json(&cached));
+            assert_eq!(cache.stats().hits, before, "different scan budget must not hit: {limits:?}");
+        }
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+        let e = pkg.entries.iter().find(|e| e.name == "word/styles.xml").unwrap();
+        let (blob, _) = e.blob.as_ref().unwrap();
+        let role = story_roles(&pkg).get("word/styles.xml").copied().unwrap_or_default();
+        let limits = Limits::default();
+        assert!(cache.lookup(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, false), false).is_some());
+        assert!(cache.lookup(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, true), false).is_none());
+        assert!(cache.lookup(blob, "word/Styles.xml", limits.part_bytes, &FragKey::new(role, &limits, false), false).is_none());
+        assert!(cache.lookup(blob, &e.name, limits.part_bytes - 1, &FragKey::new(role, &limits, false), false).is_none());
+    }
+
+    /// Replaying a fragment that crosses `findings_per_rule` and `notes` into a partly-spent
+    /// accumulator produces byte-identical findings and coverage notes (including exact overflow
+    /// note count and truncation marker).
+    #[test]
+    fn replay_into_a_partly_spent_budget_matches() {
+        let limits = Limits { findings_per_rule: 3, notes: 4, ..Limits::default() };
+        let hdr = header("&#x0;").replace("<w:p>", &"<w:p><w:r><w:t>&#x0;</w:t></w:r></w:p><w:p>".repeat(6));
+        let quiet = zip_of(&package("<w:p/>", &hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let noisy = zip_of(&package(&"<w:p><w:r><w:t>&#x0;</w:t></w:r></w:p>".repeat(2), &hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = assert_equivalent(&[quiet, noisy.clone()], limits);
+        assert!(cache.stats().hits > 0, "{:?}", cache.stats());
+        let report = validate_bytes_cached(&noisy, limits, Some(&cache));
+        assert!(report.coverage_notes.iter().any(|n| n.contains("findings were found; further ones were not recorded")));
+        assert_eq!(json(&report), json(&validate_bytes_cached(&noisy, limits, None)));
+    }
+
+    /// A part targeted by a text-reading relationship keeps its decoded text even when its content
+    /// type is scan-only.
+    #[test]
+    fn a_text_read_target_is_never_left_without_text() {
+        let mut entries = package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, DUP_STYLES);
+        for (name, bytes) in entries.iter_mut() {
+            if name == "word/_rels/document.xml.rels" {
+                *bytes = String::from_utf8(bytes.clone()).unwrap().replace(r#"Target="styles.xml""#, r#"Target="header1.xml""#).into_bytes();
+            }
+        }
+        let zip = zip_of(&entries, false);
+        let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+        let hdr = pkg.entries.iter().find(|e| e.name == "word/header1.xml").unwrap();
+        assert!(hdr.cached.is_none() && hdr.decoded.is_some());
+        let doc = pkg.entries.iter().find(|e| e.name == "word/document.xml").unwrap();
+        assert!(doc.cached.is_some() && doc.decoded.is_none());
+    }
+
+    /// A text-reading relationship whose resolved target retains a leading slash (via percent-
+    /// decoded segments such as `/%2fword/header1.xml` or `sub/%2e%2e/%2fWORD/Header1.xml`) agrees
+    /// with package lookup: `scan_only_part` must return false so the styles reader still gets
+    /// decoded text on a warm cache hit and cached/uncached reports match byte-for-byte.
+    #[test]
+    fn text_read_target_with_percent_decoded_leading_slash_never_skips_inflate() {
+        let styles_in_header = format!(
+            r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Custom"><w:name w:val="Custom"/></w:style></w:styles>"#
+        );
+        let body = r#"<w:p><w:pPr><w:pStyle w:val="Custom"/></w:pPr><w:r><w:t>ok</w:t></w:r></w:p>"#;
+        for target in ["/%2fword/header1.xml", "/%2f%2fWORD/Header1.xml", "../%2fword/header%31.xml", "/a/%2e%2e/%2fword/header1.xml"] {
+            let mut entries = package(body, &styles_in_header, package::HEADER_CONTENT_TYPE, "");
+            for (name, bytes) in entries.iter_mut() {
+                if name == "word/_rels/document.xml.rels" {
+                    *bytes =
+                        String::from_utf8(bytes.clone()).unwrap().replace(r#"Target="styles.xml""#, &format!(r#"Target="{target}""#)).into_bytes();
+                }
+            }
+            let zip = zip_of(&entries, false);
+            let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+            let hdr = pkg.entries.iter().find(|e| e.name == "word/header1.xml").unwrap();
+            assert!(hdr.cached.is_none() && hdr.decoded.is_some(), "target {target} must keep decoded text on warm cache hit");
+            assert!(!scan_only_part(&pkg, &hdr.name), "scan_only_part must reject target {target}");
+            let doc = pkg.entries.iter().find(|e| e.name == "word/document.xml").unwrap();
+            assert!(doc.cached.is_some() && doc.decoded.is_none(), "main document still skips inflate for target {target}");
+        }
+    }
+
+    /// Two package entry-point declarations whose resolved targets differ in a leading slash
+    /// left by percent-decoding (e.g. `word/document.xml` vs `/%2fword/document.xml`) remain
+    /// competing targets (INCOMPLETE with ambiguity note, owner-dependent checks skipped) just as
+    /// on uncached base, while a case-only difference (`word/document.xml` vs `WORD/DOCUMENT.XML`)
+    /// still establishes a single owner (PASS). Supporting-part competing targets in
+    /// `owner_rel_part` likewise stay competing.
+    #[test]
+    fn leading_slash_competing_entry_points_stay_ambiguous_like_base() {
+        let minimal_with_rels = |pkg_rels: &str| {
+            let entries = vec![
+                (
+                    "[Content_Types].xml".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "_rels/.rels".to_string(),
+                    format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{pkg_rels}</Relationships>"#).into_bytes(),
+                ),
+                ("word/document.xml".to_string(), format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes()),
+            ];
+            zip_of(&entries, false)
+        };
+
+        let competing = minimal_with_rels(&format!(
+            r#"<Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{NS_R}/officeDocument" Target="/%2fword/document.xml"/>"#
+        ));
+        let plain = validate_bytes(&competing);
+        assert_eq!(plain.verdict, Verdict::Incomplete, "leading-slash twin must remain competing/INCOMPLETE: {plain:?}");
+        assert!(
+            plain.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument selection")),
+            "ambiguity coverage note must be recorded: {:?}",
+            plain.coverage_notes
+        );
+        let _ = assert_equivalent(&[competing.clone(), competing], Limits::default());
+
+        let case_only = minimal_with_rels(&format!(
+            r#"<Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{NS_R}/officeDocument" Target="WORD/DOCUMENT.XML"/>"#
+        ));
+        let ctrl = validate_bytes(&case_only);
+        assert_eq!(ctrl.verdict, Verdict::Pass, "case-only twin must establish single owner/PASS: {ctrl:?}");
+        assert!(
+            !ctrl.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument selection")),
+            "case-only twin must not record ambiguity: {:?}",
+            ctrl.coverage_notes
+        );
+        let _ = assert_equivalent(&[case_only.clone(), case_only], Limits::default());
+
+        let styles_competing = zip_of(
+            &[
+                (
+                    "[Content_Types].xml".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::STYLES_CONTENT_TYPE
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "_rels/.rels".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "word/_rels/document.xml.rels".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS1" Type="{NS_R}/styles" Target="styles.xml"/><Relationship Id="rS2" Type="{NS_R}/styles" Target="/%2fword/styles.xml"/></Relationships>"#
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "word/document.xml".to_string(),
+                    format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p></w:body></w:document>"#)
+                        .into_bytes(),
+                ),
+                (
+                    "word/styles.xml".to_string(),
+                    format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#)
+                        .into_bytes(),
+                ),
+            ],
+            false,
+        );
+        let styles_report = validate_bytes(&styles_competing);
+        assert_eq!(styles_report.verdict, Verdict::Incomplete, "competing styles leading-slash twin must remain INCOMPLETE: {styles_report:?}");
+        assert!(
+            styles_report.coverage_notes.iter().any(|n| n.contains("ambiguous styles selection")),
+            "styles ambiguity coverage note must be recorded: {:?}",
+            styles_report.coverage_notes
+        );
+        let _ = assert_equivalent(&[styles_competing.clone(), styles_competing], Limits::default());
+    }
+
+    /// Repeated undeclared prefixes are compacted before cache storage.
+    #[test]
+    fn repeated_undeclared_prefixes_are_cached_compacted() {
+        let hdr = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}">{}</w:hdr>"#, "<q:x/>".repeat(50_000));
+        let zip = zip_of(&package("<w:p/>", &hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+        assert!(cache.stats().hits > 0);
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+        let e = pkg.entries.iter().find(|e| e.name == "word/header1.xml").unwrap();
+        let frag = e.cached.as_ref().expect("header served from cache");
+        assert_eq!(frag.scan.unknown_prefixes, vec!["q".to_string()]);
+        assert!(frag.scan.unknown_prefixes.capacity() < 16);
+    }
+
+    /// A zero-byte or exhausted cache retains no unaccounted fragments and changes no reports.
+    #[test]
+    fn a_zero_or_full_cache_retains_no_unaccounted_fragments() {
+        let noisy: String = (0..40).map(|i| format!("<p{i}:x/>")).collect();
+        let mut entries = package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, DUP_STYLES);
+        for k in 0..200 {
+            entries.push((format!("word/extra{k}.xml"), format!(r#"<?xml version="1.0"?><r n="{k}">{noisy}</r>"#).into_bytes()));
+        }
+        let zip = zip_of(&entries, false);
+        let plain = json(&validate_bytes_cached(&zip, Limits::default(), None));
+        for (budget, warm) in [(0usize, false), (16 << 10, true)] {
+            let cache = PartCache::with_budget(budget);
+            if warm {
+                assert_eq!(json(&validate_bytes_cached(&zip, Limits::default(), Some(&cache))), plain);
+                assert!(cache.stats().inserts > 0);
+            }
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+            let roles = story_roles(&pkg);
+            let ready = prepare_scans(&pkg, &roles, acc.limits, acc.unknown_unreadable_seed(), Some(&cache));
+            if warm {
+                assert!(ready.iter().any(Option::is_some));
+            }
+            let unaccounted = ready.iter().flatten().filter(|f| !cache.retains_charged(f)).count();
+            assert_eq!(unaccounted, 0, "budget {budget}: {unaccounted} unaccounted fragments");
+            drop(ready);
+            assert_eq!(json(&validate_bytes_cached(&zip, Limits::default(), Some(&cache))), plain);
+        }
+    }
+
+    /// Concurrent validations sharing one cache scan each unique part identity at most once and
+    /// produce byte-identical reports regardless of thread interleaving.
+    #[test]
+    fn concurrent_validations_through_one_cache_match() {
+        let big = "<w:p><w:r><w:t>the quick brown fox jumps over the lazy dog</w:t></w:r></w:p>".repeat(1500);
+        let packages: Vec<Vec<u8>> = (0..3)
+            .map(|i| {
+                zip_of(
+                    &package(&format!("{big}<w:p><w:r><w:t>{i}</w:t></w:r></w:p>"), &header(&big), package::HEADER_CONTENT_TYPE, DUP_STYLES),
+                    false,
+                )
+            })
+            .collect();
+        let want: Vec<String> = packages.iter().map(|z| json(&validate_bytes_cached(z, Limits::default(), None))).collect();
+        let cache = PartCache::new();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (cache, packages, want) = (&cache, &packages, &want);
+                s.spawn(move || {
+                    for round in 0..3 {
+                        let i = (t + round) % packages.len();
+                        assert_eq!(json(&validate_bytes_cached(&packages[i], Limits::default(), Some(cache))), want[i], "thread {t} round {round}");
+                    }
+                });
+            }
+        });
+        let stats = cache.stats();
+        assert!(stats.hits > 0, "{stats:?}");
+        assert_eq!(stats.inserts, 7, "each unique part identity must be scanned once: {stats:?}");
+    }
+
+    /// `XML-DOCTYPE` and `owner_roots_supported` still run identically when a scan-only part skips
+    /// decompression on a cache hit.
+    #[test]
+    fn doctype_and_owner_root_survive_inflate_skip() {
+        let doc_with_dt = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE document [<!ENTITY x "y">]><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p/><w:sectPr><w:headerReference w:type="default" r:id="rH"/></w:sectPr></w:body></w:document>"#
+        );
+        let hdr_with_dt = format!(r#"<?xml version="1.0"?><!DOCTYPE hdr [<!ENTITY x "y">]><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#);
+        let mut entries = package("<w:p/>", &hdr_with_dt, package::HEADER_CONTENT_TYPE, "");
+        for (name, bytes) in &mut entries {
+            if name == "word/document.xml" {
+                *bytes = doc_with_dt.as_bytes().to_vec();
+            }
+        }
+        let zip = zip_of(&entries, false);
+        let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+        assert!(cache.stats().inflate_skips >= 2, "{:?}", cache.stats());
+        let cached_report = validate_bytes_with_cache(&zip, &cache);
+        let doctypes: Vec<_> = cached_report.findings.iter().filter(|f| f.rule == "XML-DOCTYPE").collect();
+        assert_eq!(doctypes.len(), 2, "both document and header DOCTYPEs must survive inflate-skip: {doctypes:?}");
+    }
+
+    /// Media parts (both standard raster images and files under `word/media/`) are never cached.
+    #[test]
+    fn media_parts_are_never_cached() {
+        let png_sig: Vec<u8> = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        let bad_png: Vec<u8> = b"not a valid png payload at all".to_vec();
+        let make_doc = |body: &str| {
+            let mut entries = package(body, &header("h"), package::HEADER_CONTENT_TYPE, "");
+            entries[0].1 = format!(
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{}"/><Override PartName="/word/theme/theme1.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE,
+                package::HEADER_CONTENT_TYPE,
+                package::STYLES_CONTENT_TYPE,
+                package::THEME_CONTENT_TYPE,
+                package::FOOTNOTES_CONTENT_TYPE
+            )
+            .into_bytes();
+            entries.push(("word/media/image1.png".to_string(), png_sig.clone()));
+            entries.push(("word/media/bad.png".to_string(), bad_png.clone()));
+            entries.push(("word/media/ignored.xml".to_string(), b"<r/>".to_vec()));
+            zip_of(&entries, true)
+        };
+        let a = make_doc("<w:p><w:r><w:t>one</w:t></w:r></w:p>");
+        let b = make_doc("<w:p><w:r><w:t>two</w:t></w:r></w:p>");
+        let cache = assert_equivalent(&[a.clone(), b.clone(), a.clone()], Limits::default());
+        assert_eq!(cache.stats().inserts, 6, "media parts must never be inserted into PartCache: {:?}", cache.stats());
+        let plain = validate_bytes(&a);
+        assert!(plain.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"));
+    }
+
+    /// Semantic media parts outside `word/media/` are never inserted into or hit from `PartCache`.
+    #[test]
+    fn xml_media_outside_conventional_folder_is_never_cached() {
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#.to_vec();
+        let make_doc = |body: &str| {
+            let mut entries = package(body, &header("h"), package::HEADER_CONTENT_TYPE, "");
+            entries[0].1 = format!(
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{}"/><Override PartName="/word/theme/theme1.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/><Override PartName="/pictures/icon.xml" ContentType="image/svg+xml"/><Override PartName="/graphics/untargeted.xml" ContentType="image/svg+xml"/></Types>"#,
+                package::MAIN_CONTENT_TYPE,
+                package::HEADER_CONTENT_TYPE,
+                package::STYLES_CONTENT_TYPE,
+                package::THEME_CONTENT_TYPE,
+                package::FOOTNOTES_CONTENT_TYPE
+            )
+            .into_bytes();
+            for (name, bytes) in &mut entries {
+                if name == "word/_rels/document.xml.rels" {
+                    let s = String::from_utf8(bytes.clone()).unwrap().replace(
+                        "</Relationships>",
+                        &format!(
+                            r#"<Relationship Id="rSvg" Type="{NS_R}/image" Target="../pictures/icon.xml"/><Relationship Id="rRoleOnly" Type="{NS_R}/image" Target="/%2fcustom/role-only.xml"/></Relationships>"#
+                        ),
+                    );
+                    *bytes = s.into_bytes();
+                }
+            }
+            entries.push(("pictures/icon.xml".to_string(), svg.clone()));
+            entries.push(("graphics/untargeted.xml".to_string(), svg.clone()));
+            entries.push(("custom/role-only.xml".to_string(), svg.clone()));
+            zip_of(&entries, true)
+        };
+        let a = make_doc("<w:p><w:r><w:t>one</w:t></w:r></w:p>");
+        let b = make_doc("<w:p><w:r><w:t>two</w:t></w:r></w:p>");
+        let cache = assert_equivalent(&[a.clone(), b.clone(), a.clone()], Limits::default());
+        assert_eq!(cache.stats().inserts, 6, "semantic XML media parts must never enter PartCache: {:?}", cache.stats());
+    }
+
+    /// An out-of-folder SVG with generic `application/xml` content type targeted by a Strict
+    /// OOXML media relationship in a Transitional document is excluded from `PartCache`.
+    #[test]
+    fn strict_image_relationship_outside_media_folder_is_never_cached() {
+        const NS_R_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="2" height="2"/></svg>"#.to_vec();
+        let make_doc = |body: &str| {
+            let mut entries = package(body, &header("h"), package::HEADER_CONTENT_TYPE, "");
+            for (name, bytes) in &mut entries {
+                if name == "word/_rels/document.xml.rels" {
+                    let s = String::from_utf8(bytes.clone()).unwrap().replace(
+                        "</Relationships>",
+                        &format!(
+                            r#"<Relationship Id="rStrictImg" Type="{NS_R_STRICT}/image" Target="../pictures/strict-icon.xml"/><Relationship Id="rStrictSlash" Type="{NS_R_STRICT}/image" Target="/%2fpictures/strict-slash.xml"/><Relationship Id="rStrictVid" Type="{NS_R_STRICT}/video" Target="../clips/strict-clip.xml"/></Relationships>"#
+                        ),
+                    );
+                    *bytes = s.into_bytes();
+                }
+            }
+            entries.push(("pictures/strict-icon.xml".to_string(), svg.clone()));
+            entries.push(("pictures/strict-slash.xml".to_string(), svg.clone()));
+            entries.push(("clips/strict-clip.xml".to_string(), svg.clone()));
+            zip_of(&entries, true)
+        };
+        let a = make_doc("<w:p><w:r><w:t>one</w:t></w:r></w:p>");
+        let b = make_doc("<w:p><w:r><w:t>two</w:t></w:r></w:p>");
+        let cache = assert_equivalent(&[a.clone(), b.clone(), a.clone()], Limits::default());
+        assert_eq!(cache.stats().inserts, 6, "Strict media relationship targets must never enter PartCache: {:?}", cache.stats());
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&a, &mut acc, None).unwrap();
+        assert!(package::is_media_part(&pkg, "pictures/strict-icon.xml"));
+        assert!(package::is_media_part(&pkg, "pictures/strict-slash.xml"));
+        assert!(package::is_media_part(&pkg, "clips/strict-clip.xml"));
+        assert!(!package::is_media_part(&pkg, "word/styles.xml"));
+    }
+
+    /// Deferred cache lookup never bypasses `limits.total_bytes`: a package with a smaller
+    /// `total_bytes` than a cached part's recorded decompressed length still reports the budget
+    /// exhaustion identically to uncached validation.
+    #[test]
+    fn deferred_total_bytes_budget_is_not_bypassed() {
+        let big_hdr = header(&"a".repeat(4000));
+        let zip = zip_of(&package("<w:p/>", &big_hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        let _ = validate_bytes_with_cache(&zip, &cache);
+        let tight = Limits { total_bytes: 3500, ..Limits::default() };
+        let plain = validate_bytes_cached(&zip, tight, None);
+        let cached = validate_bytes_cached(&zip, tight, Some(&cache));
+        assert_eq!(json(&plain), json(&cached));
+        assert!(
+            cached.coverage_notes.iter().any(|n| n.contains("total limit")),
+            "total_bytes limit note must not be bypassed by cache: {:?}",
+            cached.coverage_notes
+        );
+    }
+
+    /// `DML-COORDINATE` errors (including overflow counts past `findings_per_rule + 1`),
+    /// `checks_run` ordering, and deferred warnings replay byte-identically through `PartCache`.
+    #[test]
+    fn dml_coordinate_errors_and_warnings_survive_cache_replay() {
+        let arc_err = r#"<a:arcTo wR="1.5" hR="2.5" stAng="0" swAng="60000"/>"#;
+        let arc_warn = r#"<a:arcTo wR="100" hR="100" stAng="1.5" swAng="60000"/>"#;
+        let geom = |arcs: &str| {
+            format!(
+                r#"<w:p><w:r><w:drawing><a:graphic xmlns:a="{NS_A}"><a:graphicData><a:custGeom><a:pathLst><a:path>{arcs}</a:path></a:pathLst></a:custGeom></a:graphicData></a:graphic></w:drawing></w:r></w:p>"#
+            )
+        };
+        let hdr_dml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}">{}</w:hdr>"#, geom(&format!("{}{arc_warn}", arc_err.repeat(3))));
+        let quiet_body = "<w:p/>";
+        let busy_body = geom(&format!("{}{arc_warn}", arc_err.repeat(2)));
+        let pkg_a = zip_of(&package(quiet_body, &hdr_dml, package::HEADER_CONTENT_TYPE, ""), false);
+        let pkg_b = zip_of(&package(&busy_body, &hdr_dml, package::HEADER_CONTENT_TYPE, ""), false);
+        for limits in [Limits::default(), Limits { findings_per_rule: 3, notes: 4, ..Limits::default() }] {
+            let cache = assert_equivalent(&[pkg_a.clone(), pkg_b.clone(), pkg_a.clone(), pkg_b.clone()], limits);
+            assert!(cache.stats().inflate_skips > 0, "{:?}", cache.stats());
+            let r = validate_bytes_cached(&pkg_b, limits, Some(&cache));
+            assert!(r.checks_run.contains(&"DML-COORDINATE"), "{:?}", r.checks_run);
+            assert!(r.findings.iter().any(|f| f.rule == "DML-COORDINATE" && f.severity == Severity::Error), "{:?}", r.findings);
+        }
+    }
+
+    /// A valid UTF-8 part starting with ZIP local-header magic (`PK\x03\x04`) cached from an
+    /// earlier package is still materialized before XML classification when targeted by an
+    /// `aFChunk` relationship in a later package, so embedded-package exclusion matches uncached.
+    #[test]
+    fn altchunk_zip_magic_part_materializes_before_xml_classification() {
+        let fake_zip_xml = b"PK\x03\x04<w:p/>".to_vec();
+        let mut pkg1_entries = package("<w:p/>", &header("h"), package::HEADER_CONTENT_TYPE, "");
+        pkg1_entries.push(("word/chunk.xml".to_string(), fake_zip_xml.clone()));
+        let pkg1 = zip_of(&pkg1_entries, false);
+
+        let mut pkg2_entries = package(r#"<w:altChunk r:id="rChunk"/><w:p/>"#, &header("h"), package::HEADER_CONTENT_TYPE, "");
+        for (name, bytes) in &mut pkg2_entries {
+            if name == "word/_rels/document.xml.rels" {
+                let s = String::from_utf8(bytes.clone())
+                    .unwrap()
+                    .replace("</Relationships>", &format!(r#"<Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="chunk.xml"/></Relationships>"#));
+                *bytes = s.into_bytes();
+            }
+        }
+        pkg2_entries.push(("word/chunk.xml".to_string(), fake_zip_xml));
+        let pkg2 = zip_of(&pkg2_entries, false);
+
+        let cache = assert_equivalent(&[pkg1, pkg2.clone(), pkg2], Limits::default());
+        assert!(cache.stats().hits > 0, "{:?}", cache.stats());
+    }
+
+    /// A package with many distinct `customXml` parts and many external hyperlink relationships
+    /// exercises indexed relationship exclusion and `HashSet`-backed claim tracking, producing
+    /// byte-identical reports across cold and warm cached runs with cache hits and inflate skips.
+    #[test]
+    fn many_parts_and_external_relationships_cache_equivalently() {
+        let mut entries = package("<w:p/>", &header("h"), package::HEADER_CONTENT_TYPE, "");
+        let extra_rels: String = (0..500)
+            .map(|i| format!(r#"<Relationship Id="rExt{i}" Type="{NS_R}/hyperlink" Target="https://example.invalid/{i}" TargetMode="External"/>"#))
+            .collect();
+        for (name, bytes) in &mut entries {
+            if name == "word/_rels/document.xml.rels" {
+                let s = String::from_utf8(bytes.clone()).unwrap().replace("</Relationships>", &format!("{extra_rels}</Relationships>"));
+                *bytes = s.into_bytes();
+            }
+        }
+        for i in 0..500 {
+            entries.push((format!("customXml/item{i}.xml"), format!(r#"<?xml version="1.0"?><item id="{i}"/>"#).into_bytes()));
+        }
+        let zip = zip_of(&entries, true);
+        let cache = assert_equivalent(&[zip.clone(), zip], Limits::default());
+        let stats = cache.stats();
+        assert!(stats.inserts >= 500, "{stats:?}");
+        assert!(stats.hits >= 500, "{stats:?}");
+        assert!(stats.inflate_skips > 0, "{stats:?}");
     }
 }

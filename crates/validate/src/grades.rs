@@ -816,6 +816,30 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
     doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalPublic),
 ];
 
+/// One emission from a part scan, recorded in emission order so a cached fragment can be replayed
+/// through any package accumulator's budgets identically to a fresh scan.
+#[derive(Clone)]
+pub(crate) enum Emission {
+    /// A coverage note.
+    Note(String),
+    /// The note budget was exhausted; triggers the truncation marker on replay.
+    NoteOverflow,
+    /// A default-graded finding from a sealed [`RuleSpec`].
+    Add(&'static RuleSpec, Option<String>, String),
+    /// A site-graded finding from a sealed [`SiteGrade`].
+    AddGraded(&'static SiteGrade, Option<String>, String),
+    /// A proven default-graded finding from a sealed [`RuleSpec`].
+    AddProven(&'static RuleSpec, Option<String>, String),
+    /// An `XML-DOCTYPE` finding from a sealed [`DoctypeCell`].
+    AddDoctypeCell(&'static DoctypeCell, Option<String>, String),
+    /// A finding past the per-rule cap; replays the [`Acc::allow`] overflow path.
+    Overflow(&'static str),
+    /// Records that custom geometry was reached (`DML-COORDINATE` added to `checks_run` once).
+    RanDmlCoordinate,
+    /// A measured `DML-COORDINATE` Error finding within the `findings_per_rule + 1` emission cap.
+    DmlCoordinateError(String, String),
+}
+
 /// Sealed report accumulator. All mutable collections (`findings`, `coverage`, `checks`,
 /// `incomplete`, `rule_counts`, `unknown_unreadable`) are private to `grades`, and no accessor
 /// exposes `findings` outside this module. Findings can enter `findings` exclusively through
@@ -836,6 +860,17 @@ pub(crate) struct Acc {
     /// An entry was found whose identity could not be recovered. It could be any part, so no
     /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     unknown_unreadable: bool,
+    /// When `Some`, records emissions in order for fragment caching instead of mutating
+    /// `findings`/`coverage`.
+    journal: Option<Vec<Emission>>,
+    /// Number of `Emission::Note` items recorded in `journal`.
+    journal_notes: usize,
+    /// Whether `Emission::NoteOverflow` has already been recorded in `journal`.
+    journal_note_overflow: bool,
+    /// Number of `Emission::Overflow` items recorded in `journal`.
+    journal_overflows: usize,
+    /// Additional measured `DML-COORDINATE` errors counted past `findings_per_rule + 1` while journaling.
+    journal_dml_extra: usize,
 }
 
 impl Acc {
@@ -862,15 +897,19 @@ impl Acc {
     pub(crate) fn ran_dml_coordinate(&mut self) {
         observation_contract! {
             rules: "DML-COORDINATE";
-            collections: "-";
+            collections: "field.journal*1";
             scope: "report applicability for custom geometry";
             loss: "custom geometry may be absent from the scanned XML prefix";
             fallback: "record the rule once when the scanner reaches custom geometry";
             package_loss: "independent";
         }
         if !self.dml_coordinate_checked {
-            self.ran(DML_COORDINATE.id());
             self.dml_coordinate_checked = true;
+            if let Some(journal) = &mut self.journal {
+                journal.push(Emission::RanDmlCoordinate);
+            } else {
+                self.ran(DML_COORDINATE.id());
+            }
         }
     }
 
@@ -880,13 +919,23 @@ impl Acc {
     pub(crate) fn add_dml_coordinate_error(&mut self, part: String, message: String) {
         observation_contract! {
             rules: "DML-COORDINATE";
-            collections: "-";
+            collections: "field.journal*2";
             scope: "document-wide measured DML-COORDINATE error count and capped emission";
             loss: "per-rule finding cap";
             fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
             package_loss: "independent";
         }
         self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
+        if self.journal.is_some() {
+            if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Emission::DmlCoordinateError(part, message));
+                }
+            } else {
+                self.journal_dml_extra = self.journal_dml_extra.saturating_add(1);
+            }
+            return;
+        }
         if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
             self.add(&DML_COORDINATE, Some(part), message);
         }
@@ -911,6 +960,75 @@ impl Acc {
     /// conclusions are suppressed from here on (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     pub(crate) fn set_unknown_unreadable(&mut self) {
         self.unknown_unreadable = true;
+    }
+
+    /// Snapshot the unknown-entry suppression flag for fragment cache keying (`FragKey`).
+    pub(crate) fn unknown_unreadable_seed(&self) -> bool {
+        self.unknown_unreadable
+    }
+
+    /// Construct a journaling fragment accumulator seeded with `seed_unknown` for [`crate::PartCache`].
+    pub(crate) fn with_fragment_journal(limits: Limits, seed_unknown: bool) -> Acc {
+        observation_contract! {
+            rules: "-";
+            collections: "field.journal*1,type.Vec*1";
+            scope: "isolated journaling accumulator constructor for PartCache fragment scanning";
+            loss: "same per-part scan budgets as Acc::with_limits";
+            fallback: "replays all emissions into the package accumulator at merge time";
+            package_loss: "independent";
+        }
+
+        let mut acc = Acc::with_limits(limits);
+        if seed_unknown {
+            acc.set_unknown_unreadable();
+        }
+        acc.journal = Some(Vec::new());
+        acc
+    }
+
+    /// Extract the recorded journal, incomplete flag, and extra `DML-COORDINATE` error count
+    /// after a part scan finishes.
+    pub(crate) fn take_journal(&mut self) -> (Vec<Emission>, bool, usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,field.journal*1,type.Vec*1";
+            scope: "extracts recorded fragment emissions from a journaling Acc";
+            loss: "none";
+            fallback: "returns empty journal when journaling was not enabled";
+            package_loss: "independent";
+        }
+
+        (self.journal.take().unwrap_or_default(), self.incomplete, self.journal_dml_extra)
+    }
+
+    /// Record a finding into the fragment journal, bounding per-rule findings at `findings_per_rule`
+    /// and total overflow signals at `limits.notes.max(1)` so replay matches [`Acc::allow`] exactly.
+    fn record_journal_finding(&mut self, rule: &'static str, emission: Emission) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.journal*2,field.rule_counts*1";
+            scope: "fragment emission journal; bounded by findings_per_rule and notes";
+            loss: "per-rule finding cap or overflow-note budget";
+            fallback: "replays exact overflow signals through Acc::allow at merge time";
+            package_loss: "independent";
+        }
+
+        let cap = self.limits.findings_per_rule;
+        let count = self.rule_counts.entry(rule).or_insert(0);
+        if *count >= cap {
+            let max_overflows = self.limits.notes.max(1);
+            if self.journal_overflows < max_overflows {
+                self.journal_overflows += 1;
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Emission::Overflow(rule));
+                }
+            }
+            return;
+        }
+        *count += 1;
+        if let Some(journal) = &mut self.journal {
+            journal.push(emission);
+        }
     }
 
     /// Whether an absence-class finding must be suppressed because an entry of unknown identity
@@ -953,7 +1071,7 @@ impl Acc {
     pub(crate) fn add(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -961,6 +1079,10 @@ impl Acc {
         }
 
         if self.absence_suppressed(spec.id(), spec.severity()) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(spec.id(), Emission::Add(spec, part, message));
             return;
         }
         if !self.allow(spec.id()) {
@@ -976,7 +1098,7 @@ impl Acc {
     pub(crate) fn add_graded(&mut self, grade: &'static SiteGrade, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -984,6 +1106,10 @@ impl Acc {
         }
 
         if self.absence_suppressed(grade.rule(), grade.severity()) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(grade.rule(), Emission::AddGraded(grade, part, message));
             return;
         }
         if !self.allow(grade.rule()) {
@@ -998,13 +1124,17 @@ impl Acc {
     pub(crate) fn add_proven(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
             package_loss: "independent";
         }
 
+        if self.journal.is_some() {
+            self.record_journal_finding(spec.id(), Emission::AddProven(spec, part, message));
+            return;
+        }
         if !self.allow(spec.id()) {
             return;
         }
@@ -1017,7 +1147,7 @@ impl Acc {
     pub(crate) fn add_doctype_cell(&mut self, cell: &'static DoctypeCell, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1025,6 +1155,10 @@ impl Acc {
         }
 
         if self.absence_suppressed(XML_DOCTYPE_ID, cell.severity()) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(XML_DOCTYPE_ID, Emission::AddDoctypeCell(cell, part, message));
             return;
         }
         if !self.allow(XML_DOCTYPE_ID) {
@@ -1041,13 +1175,27 @@ impl Acc {
     pub(crate) fn note(&mut self, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*5,field.incomplete*1";
+            collections: "field.coverage*5,field.incomplete*1,field.journal*3";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
             package_loss: "independent";
         }
 
+        if self.journal.is_some() {
+            if self.journal_notes < self.limits.notes {
+                self.journal_notes += 1;
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Emission::Note(message));
+                }
+            } else if !self.journal_note_overflow {
+                self.journal_note_overflow = true;
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Emission::NoteOverflow);
+                }
+            }
+            return;
+        }
         const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
         if self.coverage.len() >= self.limits.notes {
             self.incomplete = true;
@@ -1060,6 +1208,72 @@ impl Acc {
             return;
         }
         self.coverage.push(message);
+    }
+
+    /// Apply the coverage-note overflow branch during fragment replay.
+    fn note_overflow(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*1,field.incomplete*1";
+            scope: "fragment replay helper for note-budget exhaustion";
+            loss: "coverage-note budget";
+            fallback: "marks Incomplete and sets truncation marker identically to Acc::note";
+            package_loss: "independent";
+        }
+
+        const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
+        self.incomplete = true;
+        if self.limits.notes > 0
+            && let Some(last) = self.coverage.last_mut()
+            && *last != MARKER
+        {
+            *last = MARKER.to_string();
+        }
+    }
+
+    /// Replay a cached fragment's ordered emission journal through this accumulator's budgets.
+    pub(crate) fn absorb_fragment(&mut self, frag: &crate::cache::Fragment) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,field.journal*1";
+            scope: "replays cached per-part emissions through the package accumulator";
+            loss: "per-rule finding cap or coverage-note budget";
+            fallback: "applies identical budget decisions as a fresh scan";
+            package_loss: "independent";
+        }
+
+        self.replay(frag.journal.iter().cloned(), frag.incomplete, frag.dml_coordinate_extra);
+    }
+
+    /// Replay one emission stream through this accumulator's budgets, then merge its incomplete bit
+    /// and any extra `DML-COORDINATE` error count past the emission cap.
+    pub(crate) fn replay(&mut self, journal: impl IntoIterator<Item = Emission>, incomplete: bool, dml_coordinate_extra: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "replays ordered emissions through sealed Acc entry points";
+            loss: "per-rule finding cap or coverage-note budget";
+            fallback: "applies identical budget decisions as a fresh scan";
+            package_loss: "independent";
+        }
+
+        self.incomplete |= incomplete;
+        for emission in journal {
+            match emission {
+                Emission::Note(note) => self.note(note),
+                Emission::NoteOverflow => self.note_overflow(),
+                Emission::Add(spec, part, message) => self.add(spec, part, message),
+                Emission::AddGraded(grade, part, message) => self.add_graded(grade, part, message),
+                Emission::AddProven(spec, part, message) => self.add_proven(spec, part, message),
+                Emission::AddDoctypeCell(cell, part, message) => self.add_doctype_cell(cell, part, message),
+                Emission::Overflow(rule) => {
+                    let _ = self.allow(rule);
+                }
+                Emission::RanDmlCoordinate => self.ran_dml_coordinate(),
+                Emission::DmlCoordinateError(part, message) => self.add_dml_coordinate_error(part, message),
+            }
+        }
+        self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(dml_coordinate_extra);
     }
 
     /// Record a coverage note only if an identical note has not already been recorded.
@@ -1249,7 +1463,7 @@ mod tests {
         }
         let bytes = buf.into_inner();
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         let mut roles = None;
         let mut alt_chunk = None;
         let mut custom_xml = None;
