@@ -15439,6 +15439,40 @@ fn paragraph_dialog_spacing_cancels_spacing_in_lines() {
     assert_eq!(rp(&s).space_after, 18.0, "lines given with the points stay");
 }
 
+#[test]
+fn modify_style_unset_restores_inheritance_and_undo() {
+    let mut s = s();
+    run(&mut s, "styles.create", json!({"name": "Child", "fromSelection": false}));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"bold": true}, "para": {"spaceAfter": 9}}));
+    run(&mut s, "styles.modify", json!({"style": "Child", "chr": {"bold": false, "italic": true}, "para": {"spaceAfter": 4}}));
+    let before = s.doc.styles.get("Child").unwrap().clone();
+    run(&mut s, "styles.modify", json!({"style": "Child", "unset": ["bold", "spaceAfter"]}));
+    let child = s.doc.styles.get("Child").unwrap();
+    assert!(child.chr.bold.is_none() && child.chr.bold_cs.is_none() && child.para.space_after.is_none());
+    assert_eq!(child.chr.italic, Some(true));
+    let (para, chr) = s.doc.styles.para_style_props("Child");
+    assert_eq!(para.space_after, Some(9.0));
+    assert_eq!(chr.bold, Some(true));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.styles.get("Child"), Some(&before));
+}
+
+#[test]
+fn modify_style_unset_is_atomic_and_works_for_character_styles() {
+    let mut s = s();
+    run(&mut s, "styles.modify", json!({"style": "Emphasis", "chr": {"bold": true, "boldCs": false}}));
+    let before = s.doc.styles.get("Emphasis").unwrap().clone();
+    for unset in [json!("bold"), json!(["bold", false]), json!(["bold", "spaceAfter"]), json!(["bold", "typo"]), json!(["fmtChange"])] {
+        assert!(s.run("styles.modify", &json!({"style": "Emphasis", "unset": unset, "name": "Other"})).is_err(), "{unset}");
+        assert_eq!(s.doc.styles.get("Emphasis"), Some(&before));
+    }
+    run(&mut s, "styles.modify", json!({"style": "Emphasis", "unset": ["bold"], "chr": {"size": 20}}));
+    let style = s.doc.styles.get("Emphasis").unwrap();
+    assert!(style.chr.bold.is_none());
+    assert_eq!(style.chr.bold_cs, Some(false));
+    assert_eq!(style.chr.size, Some(20.0));
+}
+
 /// Modify Style with Before/After in points: the style's spacing in lines, its own or from the
 /// style it is based on, no longer wins over them (a WPS Normal with `w:beforeLines="100"`
 /// set to 6 pt before is 6 pt on the page); lines given along with the points stay.

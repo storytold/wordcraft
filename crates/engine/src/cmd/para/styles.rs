@@ -432,6 +432,125 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
     })
 }
 
+/// Clear direct formatting without round-tripping unrelated properties through JSON.
+/// The shared keys apply to both layers of a paragraph style.
+fn unset_style_property(st: &mut Style, key: &str) -> Result<(), CmdError> {
+    let chr = &mut st.chr;
+    let para = &mut st.para;
+    match key {
+        "bold" => {
+            if chr.bold_cs == chr.bold {
+                chr.bold_cs = None;
+            }
+            chr.bold = None;
+        }
+        "italic" => {
+            if chr.italic_cs == chr.italic {
+                chr.italic_cs = None;
+            }
+            chr.italic = None;
+        }
+        "shading" => {
+            chr.shading = None;
+            if st.kind == StyleKind::Paragraph {
+                para.shading = None;
+            }
+        }
+        "snapToGrid" => {
+            chr.snap_to_grid = None;
+            if st.kind == StyleKind::Paragraph {
+                para.snap_to_grid = None;
+            }
+        }
+        "font" => chr.font = None,
+        "symFont" => chr.sym_font = None,
+        "size" => chr.size = None,
+        "underline" => chr.underline = None,
+        "underlineColor" => chr.underline_color = None,
+        "strike" => chr.strike = None,
+        "doubleStrike" => chr.double_strike = None,
+        "color" => chr.color = None,
+        "highlight" => chr.highlight = None,
+        "border" => chr.border = None,
+        "vertAlign" => chr.vert_align = None,
+        "caps" => chr.caps = None,
+        "smallCaps" => chr.small_caps = None,
+        "hidden" => chr.hidden = None,
+        "webHidden" => chr.web_hidden = None,
+        "spacing" => chr.spacing = None,
+        "scale" => chr.scale = None,
+        "position" => chr.position = None,
+        "kern" => chr.kern = None,
+        "emphasis" => chr.emphasis = None,
+        "ligatures" => chr.ligatures = None,
+        "outline" => chr.outline = None,
+        "shadow" => chr.shadow = None,
+        "emboss" => chr.emboss = None,
+        "engrave" => chr.engrave = None,
+        "textEffects" => chr.text_effects = None,
+        "lang" => chr.lang = None,
+        "noProof" => chr.no_proof = None,
+        "rtl" => chr.rtl = None,
+        "cs" => chr.cs = None,
+        "fontCs" => chr.font_cs = None,
+        "fontEa" => chr.font_ea = None,
+        "fontEaTheme" => chr.font_ea_theme = None,
+        "sizeCs" => chr.size_cs = None,
+        "boldCs" => chr.bold_cs = None,
+        "italicCs" => chr.italic_cs = None,
+        "langBidi" => chr.lang_bidi = None,
+        "langEa" => chr.lang_ea = None,
+        "eastAsianLayout" => chr.east_asian_layout = None,
+        _ if st.kind != StyleKind::Paragraph => return Err(CmdError::Params(format!("unknown character property `{key}`"))),
+        "numbering" => {
+            para.numbering = None;
+            st.numbering_from_base = false;
+        }
+        "align" => para.align = None,
+        "indentLeft" => para.indent_left = None,
+        "indentRight" => para.indent_right = None,
+        "indentFirst" => para.indent_first = None,
+        "indentLeftChars" => para.indent_left_chars = None,
+        "indentRightChars" => para.indent_right_chars = None,
+        "indentFirstChars" => para.indent_first_chars = None,
+        "spaceBefore" => para.space_before = None,
+        "spaceAfter" => para.space_after = None,
+        "spaceBeforeLines" => para.space_before_lines = None,
+        "spaceAfterLines" => para.space_after_lines = None,
+        "spaceBeforeAuto" => para.space_before_auto = None,
+        "spaceAfterAuto" => para.space_after_auto = None,
+        "lineSpacing" => para.line_spacing = None,
+        "contextualSpacing" => para.contextual_spacing = None,
+        "mirrorIndents" => para.mirror_indents = None,
+        "adjustRightIndent" => para.adjust_right_indent = None,
+        "keepNext" => para.keep_next = None,
+        "keepLines" => para.keep_lines = None,
+        "pageBreakBefore" => para.page_break_before = None,
+        "widowControl" => para.widow_control = None,
+        "outlineLevel" => para.outline_level = None,
+        "tabs" => para.tabs = None,
+        "borders" => para.borders = None,
+        "suppressHyphens" => para.suppress_hyphens = None,
+        "suppressLineNumbers" => para.suppress_line_numbers = None,
+        "bidi" => para.bidi = None,
+        "textDirection" => para.text_direction = None,
+        "dropCap" => para.drop_cap = None,
+        "dropCapMargin" => para.drop_cap_margin = None,
+        "dropCapDistance" => para.drop_cap_distance = None,
+        "dropCapFont" => para.drop_cap_font = None,
+        "frame" => para.frame = None,
+        "kinsoku" => para.kinsoku = None,
+        "wordWrap" => para.word_wrap = None,
+        "overflowPunct" => para.overflow_punct = None,
+        "topLinePunct" => para.top_line_punct = None,
+        "autoSpaceDe" => para.auto_space_de = None,
+        "autoSpaceDn" => para.auto_space_dn = None,
+        "textAlignment" => para.text_alignment = None,
+        _ => return Err(CmdError::Params(format!("unknown style property `{key}`"))),
+    }
+    Ok(())
+}
+
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
@@ -464,7 +583,8 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.styles.chain(&id).into_iter().fold((d.bold, d.bold_cs, d.italic, d.italic_cs), |(b, b_cs, i, i_cs), st| {
             (st.chr.bold.or(b), st.chr.bold_cs.or(b_cs), st.chr.italic.or(i), st.chr.italic_cs.or(i_cs))
         });
-    let st = Arc::make_mut(&mut s.doc.styles).get_mut(&id).ok_or_else(|| CmdError::Params("no such style".into()))?;
+    let mut updated = s.doc.styles.get(&id).cloned().ok_or_else(|| CmdError::Params("no such style".into()))?;
+    let st = &mut updated;
     if let Some(mut c) = chr {
         if eff_b_cs.filter(|&cs| Some(cs) != eff_b).is_none() {
             c.bold_cs = c.bold_cs.or(c.bold);
@@ -501,6 +621,18 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(n) = name {
         st.name = n;
     }
+    if let Some(unset) = v.get("unset") {
+        if !matches!(st.kind, StyleKind::Paragraph | StyleKind::Character) {
+            return Err(CmdError::Params("unset requires a paragraph or character style".into()));
+        }
+        let fields = unset.as_array().ok_or_else(|| CmdError::Params("unset must be an array of property names".into()))?;
+        for field in fields {
+            let key = field.as_str().ok_or_else(|| CmdError::Params("unset entries must be property names".into()))?;
+            unset_style_property(st, key)?;
+            numbering_changed |= key == "numbering";
+        }
+    }
+    *Arc::make_mut(&mut s.doc.styles).get_mut(&id).ok_or_else(|| CmdError::Params("no such style".into()))? = updated;
     if numbering_changed {
         crate::cmd::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
     }
