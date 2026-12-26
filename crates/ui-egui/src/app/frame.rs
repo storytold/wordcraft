@@ -22,6 +22,10 @@ impl WordApp {
         let dir = crate::chrome::interface_direction();
         let msg = i18n::fmt(crate::tl!("Couldn't open {path}: {error}"), &[("path", &craft::i18n::path(path, dir)), ("error", error)]);
         self.post_status(msg.clone(), STATUS_MS, Tone::Bad);
+        if self.ui.backstage {
+            // File has no status bar: its Home and Open pages show the error, until File closes.
+            self.backstage_state.open_error = Some(msg.clone());
+        }
         msg
     }
 
