@@ -288,3 +288,38 @@ fn mcp_with_both_roots_refuses_files_outside_them() {
     assert!(!inside.join("f.docx").exists());
     assert!(base.join("out/g.docx").is_file());
 }
+
+/// Fonts added in the desktop app are startup inputs for `run`, but headless `mcp` loads none: its read root does not
+/// cover the profile folder, so `font.list` must not name them.
+#[test]
+fn headless_mcp_does_not_load_the_profile_fonts() {
+    let folders = Folders::new("profile-fonts");
+    let profile = folders.0.join("profile");
+    std::fs::create_dir_all(profile.join("fonts")).unwrap();
+    let mut font = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+    let (name, family) = ("Source Sans 3", "Profile Face1");
+    for (from, to) in [(utf16(name), utf16(family)), (name.as_bytes().to_vec(), family.as_bytes().to_vec())] {
+        while let Some(at) = font.windows(from.len()).position(|w| w == from) {
+            font[at..at + from.len()].copy_from_slice(&to);
+        }
+    }
+    std::fs::write(profile.join("fonts/profile-only.ttf"), &font).unwrap();
+
+    // The same profile does reach `run`, so the folder below is a real source of added fonts.
+    let run = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .env("WORDCRAFT_PROFILE_DIR", &profile)
+        .env_remove("WORDCRAFT_NO_PREFS")
+        .args(["run", "--print", "--cmd", "font.list"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(String::from_utf8_lossy(&run.stdout).contains(family), "{}", String::from_utf8_lossy(&run.stdout));
+
+    let roots = ["--automation-read-root".to_string(), s(&folders.0.join("in")), "--automation-write-root".to_string(), s(&folders.0.join("out"))];
+    let env = [("CRAFT_FLAGS", std::ffi::OsString::from("-AI-MCP")), ("WORDCRAFT_PROFILE_DIR", profile.into_os_string())];
+    let out = mcp_with(&roots, &[execute(2, "font.list", json!({}))], &env);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"id\":2") && !stdout.contains(family) && !stdout.contains("profile-only"), "{stdout}");
+}

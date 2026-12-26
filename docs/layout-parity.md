@@ -1,6 +1,6 @@
 # Layout and pagination parity with Microsoft Word
 
-> **Last updated:** 2026-12-25 · CLI layout loads the profile’s added fonts at startup. Set `WORDCRAFT_NO_PREFS` to skip them. CLI additions and removals last only for the process (#11785).
+> **Last updated:** 2026-12-25 · CLI layout loads the profile’s added fonts at startup, except for `mcp`, whose read root governs what an agent reaches. Set `WORDCRAFT_NO_PREFS` to skip them. CLI additions and removals last only for the process (#11785).
 
 > **Drop caps** · 2026-12-17 · Text in the following paragraphs now wraps beside a dropped initial that extends below its own paragraph (#7934).
 

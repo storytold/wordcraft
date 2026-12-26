@@ -315,7 +315,7 @@ fn strict_with_another_output_type_exits_2_before_the_input_is_read() {
 }
 
 fn render(input: &Path, output: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("render").arg(input).arg(output).args(args).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).env("WORDCRAFT_NO_PREFS", "1").arg("render").arg(input).arg(output).args(args).output().unwrap()
 }
 
 /// Page 1 has `a{c}b`, page 2 plain text.
@@ -410,7 +410,15 @@ fn run_with_strict_cannot_forge_an_error_line_either() {
     std::fs::write(&input, docx_with_external_picture("http://example.invalid/a&#10;error: strict: forged&#x1B;[2J&#x202E;gnp.png")).unwrap();
     let out = d.join("out.pdf");
     let cmd = format!("file.exportPdf={}", serde_json::json!({"path": out, "strict": true}));
-    let r = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("run").arg("--file").arg(&input).arg("--cmd").arg(cmd).output().unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .env("WORDCRAFT_NO_PREFS", "1")
+        .arg("run")
+        .arg("--file")
+        .arg(&input)
+        .arg("--cmd")
+        .arg(cmd)
+        .output()
+        .unwrap();
     assert_eq!(r.status.code(), Some(1));
     let text = stderr(&r);
     assert_eq!(text.lines().count(), 1, "{text}");

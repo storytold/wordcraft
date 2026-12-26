@@ -673,7 +673,9 @@ impl FontDb {
                     }
                 }
             }
-            if p.is_file() && stored_ext(&p) {
+            // A session read has checked the entry's type already; a stat that fails now is
+            // reported below as the file's skipped reason, not dropped.
+            if stored_ext(&p) && (!persistent || p.is_file()) {
                 paths.push(p);
             }
         }
