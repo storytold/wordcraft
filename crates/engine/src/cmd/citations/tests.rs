@@ -556,6 +556,34 @@ fn fields(s: &Session) -> Vec<(String, String)> {
 }
 
 #[test]
+fn tracking_a_cross_reference_keeps_its_bookmark_separate_from_the_field() {
+    for protected in [false, true] {
+        let mut s = Session::new(Document::from_text("Kilns\nSee here."));
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        if protected {
+            s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+        } else {
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        }
+        s.run("select.text", &json!({"text": "here"})).unwrap();
+        s.run("insert.crossReference", &json!({"to": "heading", "target": "Kilns"})).unwrap();
+        let name = s.doc.bookmarks()[0].0.clone();
+        let mut reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        if protected {
+            reopened.run("review.restrict", &json!({"stop": true})).unwrap();
+        }
+        let mut accepted = Session::new(reopened.doc.clone());
+        accepted.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(accepted.doc.plain_text(StoryRef::Body), "Kilns\nSee Kilns.");
+        assert_eq!(fields(&accepted), [(format!("REF {name} \\h"), "Kilns".into())]);
+        assert_eq!(crate::cmd::references::bookmark_text(&accepted.doc, &name).as_deref(), Some("Kilns"));
+        reopened.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(reopened.doc.plain_text(StoryRef::Body), "Kilns\nSee here.");
+        assert!(fields(&reopened).is_empty());
+    }
+}
+
+#[test]
 fn cross_references_point_at_real_bookmarks() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns\nSee here."));
     s.run("caret.docStart", &json!({})).unwrap();

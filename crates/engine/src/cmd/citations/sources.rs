@@ -1,7 +1,7 @@
 use super::generated::update_generated;
 use super::render::{authors, cite, corporate};
 use super::styles::{CiteStyle, Order, style};
-use super::{CmdError, CmdResult, Document, InlineObject, Selection, Session, Source, StoryRef, Value, delete_selection, json, p, sort_key};
+use super::{CmdError, CmdResult, Document, InlineObject, Session, Source, StoryRef, Value, json, p, sort_key};
 
 /// The tag a new source gets, as Word makes it: the first three letters of the first author's
 /// name and the last two digits of the year (`Smi20`), with `1`, `2`… added while it is taken.
@@ -148,15 +148,12 @@ pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
     let pages = p::str(v, "pages").unwrap_or("").to_string();
     let st = style(&s.bib_style);
     let n = number_of(&s.doc, &bib_order(&s.doc, st, crate::cmd::default_lang(s)), &tag);
-    let props = s.typing_props();
-    let at = delete_selection(s)?;
     let instr = if pages.is_empty() { format!("CITATION {tag}") } else { format!("CITATION {tag} \\p {pages}") };
-    let end = s.doc.insert_object(
-        &at,
+    crate::cmd::insert_inline_field(
+        s,
         InlineObject::Field { instr, result: cite(&src, st.name, n, &pages), locked: false, dirty: false, code: false, form: String::new() },
-        &props,
+        s.typing_props(),
     )?;
-    s.sel = Selection::caret(end);
     // A new citation can renumber the others (numbered styles count in order of first citation).
     if st.numbered() {
         refresh_citations(s)?;

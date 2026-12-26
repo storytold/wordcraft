@@ -2,11 +2,20 @@ use super::*;
 
 #[test]
 fn rejecting_tracked_inline_fields_restores_the_original_text_after_reopening() {
-    for (command, params) in
-        [("insert.field", json!({"instr":"PAGE"})), ("insert.pageNumber", json!({"position":"current"})), ("insert.dateTime", json!({"update":true}))]
-    {
+    for (command, params) in [
+        ("insert.field", json!({"instr":"PAGE"})),
+        ("insert.pageNumber", json!({"position":"current"})),
+        ("insert.dateTime", json!({"update":true})),
+        ("mailings.insertField", json!({"field":"FirstName"})),
+        ("mailings.addressBlock", json!({})),
+        ("mailings.greetingLine", json!({})),
+        ("mailings.rules", json!({"rule":"NEXT"})),
+        ("insert.docProperty", json!({"name":"Title"})),
+        ("references.citation", json!({"source":{"author":"Rivera, Alex","title":"Shared Spaces","year":"2021"}})),
+    ] {
         for protected in [false, true] {
             let mut s = Session::new(wordcraft_doc::Document::from_text("Before text after"));
+            s.doc.core.title = "My title".into();
             if protected {
                 s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
             } else {

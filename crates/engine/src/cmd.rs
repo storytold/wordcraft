@@ -248,6 +248,19 @@ pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
     text::delete_text_selection_effect(s).map(|e| e.at)
 }
 
+/// Insert one field at the caret, tracking its object marker separately from any text it replaces.
+fn insert_inline_field(s: &mut Session, field: wordcraft_doc::InlineObject, props: CharProps) -> Result<(), CmdError> {
+    let at = delete_selection(s)?;
+    insert_inline_field_at(s, &at, field, props)
+}
+
+/// Cross-references may move the insertion point when they mark the target after deleting the selection.
+fn insert_inline_field_at(s: &mut Session, at: &Pos, field: wordcraft_doc::InlineObject, mut props: CharProps) -> Result<(), CmdError> {
+    mark_inline_insertion(s, &mut props);
+    s.sel = crate::Selection::caret(s.doc.insert_object(at, field, &props)?);
+    Ok(())
+}
+
 /// A new inline run takes the surrounding formatting, but never its revision
 /// history. Track the insertion itself, as for typed text (#11824).
 fn mark_inline_insertion(s: &mut Session, props: &mut CharProps) {

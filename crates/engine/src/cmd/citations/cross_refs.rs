@@ -1,4 +1,4 @@
-use super::{CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, delete_selection, json, p};
+use super::{CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, Pos, Session, StoryRef, Value, delete_selection, json, p};
 use crate::cmd::references::page_label;
 
 pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
@@ -37,12 +37,12 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
         ref_bookmark(s, &pos, show == "number", at)?
     };
     let instr = format!("{} {name} \\h", if show == "page" { "PAGEREF" } else { "REF" });
-    let end = s.doc.insert_object(
+    crate::cmd::insert_inline_field_at(
+        s,
         &at,
         InlineObject::Field { instr, result: result.clone(), locked: false, dirty: false, code: false, form: String::new() },
-        &props,
+        props,
     )?;
-    s.sel = Selection::caret(end);
     Ok(json!({"inserted": result}))
 }
 
