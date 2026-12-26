@@ -373,6 +373,8 @@ fn lists_keep_the_entries_another_process_added() {
     let dir = store_dir("lists-two-processes");
     let ctx = crate::test_harness::context();
     let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    let parked = second.session.document_id();
+    second.session.add_document(wordcraft_doc::Document::new());
     add_entries(&mut first, "A", "format.bold");
     // The font list merges as a whole, so only one process stars and uses a font.
     push_recent_font(&mut first.ui.font_picker.recent, "Font A");
@@ -390,5 +392,11 @@ fn lists_keep_the_entries_another_process_added() {
         assert!(a.iter().chain(b).all(|e| kept.contains(e)), "{list}: both processes' entries stay in the file: {kept:?}");
         assert!(a.iter().all(|e| shows.contains(e)), "{list}: the later process shows the earlier one's entries: {shows:?}");
     }
+    // A view parked before the merge must not write its old pen gallery back (#11710).
+    let merged = second.prefs().ink_pens;
+    second.session.switch_document(parked).unwrap();
+    second.save_prefs_step(&ctx);
+    assert_eq!(second.prefs().ink_pens, merged);
+    assert_eq!(open(&dir).lock().get().ink_pens, merged);
     let _ = std::fs::remove_dir_all(&dir);
 }
