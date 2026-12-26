@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::drop_budget::{self, DropBudget};
+use crate::drop_budget::{DropBudget, Refused};
 use craft::automation::control::ControlChannel;
 use craft::host::{Files, Host, Wake};
 use craft::platform::appearance::SystemReader;
@@ -195,6 +195,9 @@ fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardE
     Ok(index)
 }
 
+/// The reads of one drop that are not done yet.
+type Pending = Rc<Cell<u32>>;
+
 /// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously)
 /// and feed them through the intake.
 struct WebShell {
@@ -206,8 +209,9 @@ struct WebShell {
     author: Option<crate::prefs::HostAuthor>,
     /// Room for the dropped files being read.
     dropping: DropBudget,
-    /// The dropped files that were not read, each with why, until the user is told.
-    refused: Vec<(String, &'static str)>,
+    /// The dropped files that were not read, until the user is told: those of each drop, with the reads of that drop
+    /// that are not done. A drop without refused files has no entry.
+    refused: Vec<(Refused, Pending)>,
 }
 
 impl eframe::App for WebShell {
@@ -220,12 +224,22 @@ impl eframe::App for WebShell {
             self.app.status(msg);
         }
         self.app.logic(ctx);
-        // Told once the others of the drop are open: a document that opens clears the status line.
-        if self.dropping.is_idle() && !self.refused.is_empty() {
+        // A drop's refusals are told once the others of that drop are read and open (a document that opens clears the
+        // status line), whatever other drops are still reading.
+        let mut ready = Refused::default();
+        self.refused.retain_mut(|(refused, pending)| {
+            let done = pending.get() == 0;
+            if done {
+                ready.merge(std::mem::take(refused));
+            }
+            !done
+        });
+        if !ready.is_empty() {
             // That line holds one message: why another file wouldn't open keeps it until its time is up.
             if let Some(left) = self.app.open_failure_time_left() {
                 ctx.request_repaint_after(left);
-            } else if let Some((names, why)) = drop_budget::refusal(&std::mem::take(&mut self.refused)) {
+                self.refused.insert(0, (ready, Pending::default()));
+            } else if let Some((names, why)) = ready.message() {
                 self.app.report_open_failure(&names, why);
             }
         }
@@ -240,15 +254,18 @@ impl eframe::App for WebShell {
     /// output to the app and gives the coming passes the app's input. Files there is no room for are
     /// not read, and [`logic`](Self::logic) names them (#3684).
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let (mut refused, pending) = (Refused::default(), Pending::default());
         for f in std::mem::take(&mut raw.dropped_files) {
             let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
             let room = match self.dropping.room_for(f.web_file().map_or(f64::NAN, |file| file.size())) {
                 Ok(room) => room,
                 Err(why) => {
-                    self.refused.push((name, why));
+                    refused.push(name, why);
                     continue;
                 }
             };
+            pending.set(pending.get() + 1);
+            let pending = pending.clone();
             let sender = self.sender.clone();
             let wake = waker(ctx);
             wasm_bindgen_futures::spawn_local(async move {
@@ -261,8 +278,12 @@ impl eframe::App for WebShell {
                 }
                 // A read that failed queues nothing, so ask for the frame that may name the refused files.
                 drop(room);
+                pending.set(pending.get().saturating_sub(1));
                 wake();
             });
+        }
+        if !refused.is_empty() {
+            self.refused.push((refused, pending));
         }
         embed::before_input(ctx, |out| self.app.frame_input(out));
     }
