@@ -741,9 +741,18 @@ impl<'e> Breaker<'e> {
         // Keep the picture floor independent of list-label metrics.
         let natural = asc + desc;
         let pictures = if obj_asc > asc { obj_asc + desc } else { 0.0 };
+        // Before Word 2013 layout a wrapped line of only pictures takes no extra spacing: it holds
+        // neither the paragraph mark nor text (Word, 80 pt pictures one per line at double spacing:
+        // 80 pt apart in compatibility mode 14, 80 pt and the font's height in 15). A list label is text.
+        let last = range.1.checked_sub(1).and_then(|k| pl.clusters.get(k)).map(|c| c.kind);
+        let wrapped = range.1 < self.n && !matches!(last, Some(ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak));
+        let line_spacing = match rp.line_spacing {
+            LineSpacing::Multiple(m) if pictures_alone && wrapped && !labelled && !self.layout_2013 => LineSpacing::Multiple(m.min(1.0)),
+            other => other,
+        };
         // Document grid: the line takes whole line pitches, its text centred in them.
         let grid = self.grid.as_ref();
-        let (height, centred) = match (rp.line_spacing, grid) {
+        let (height, centred) = match (line_spacing, grid) {
             (LineSpacing::Multiple(m), Some(g)) => ((g.snap_height(natural) * m).max(g.snap_height(pictures)), true),
             (LineSpacing::AtLeast(v), Some(g)) => (g.snap_height(natural.max(pictures)).max(v), true),
             (LineSpacing::Multiple(m), None) => {
