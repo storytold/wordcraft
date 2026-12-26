@@ -53,6 +53,7 @@ mod resolution;
 #[cfg(test)]
 mod resolution_tests;
 use resolution::Resolution;
+mod establish;
 mod media_boundary;
 mod media_workspace;
 mod scan;
@@ -93,6 +94,14 @@ pub(crate) const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/w
 pub(crate) const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
 /// The OPC custom-XML datastore namespace (`ds:schemaRef`).
 pub(crate) const NS_DS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+/// The OPC custom-properties namespace (`docProps/custom.xml`).
+pub(crate) const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+/// The custom-property variant-types namespace (ECMA-376 Part 1 §22.4).
+pub(crate) const NS_VARIANT_TYPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
+/// The VML namespace (`urn:schemas-microsoft-com:vml`).
+pub(crate) const NS_V: &str = "urn:schemas-microsoft-com:vml";
+/// The Office VML namespace (`urn:schemas-microsoft-com:office:office`).
+pub(crate) const NS_O: &str = "urn:schemas-microsoft-com:office:office";
 
 /// Resource budgets shared by every check. Exhausting a budget stops the affected check, records a
 /// coverage note and makes the verdict [`Verdict::Incomplete`] rather than letting the run grow
@@ -194,11 +203,11 @@ pub(crate) use grades::{
     CUSTOMXML_SCHEMA, DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey,
     DoctypeRole, FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
     MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_WARN, MOVE_RANGE_COUNT, NOTE_DUP,
-    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES,
-    PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING,
-    REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID, STYLE_DUP_NAME,
-    STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED, XML_MALFORMED_REACHABLE,
-    XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
+    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, NUM_MARK_FINAL_PICTURE_BULLETS, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION,
+    PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES, PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING,
+    REL_DUP_ID, REL_REF_MISSING, REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID,
+    STYLE_DUP_NAME, STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED,
+    XML_MALFORMED_REACHABLE, XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
 };
 pub use grades::{Findings, Report};
 
@@ -235,9 +244,15 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     }
 
     let mut profile_uncertain = false;
+    // Disclose a known owner conflict even when the package profile prevents an XML scan.
+    let mut mark_final = establish::Establishment::begin(pkg);
+    if let Some(reason) = mark_final.early_owner_conflict() {
+        note_mark_final_picture_bullets_skipped(acc, &reason);
+    }
     if !pkg.roots_ambiguous {
         match package::entry_point_profile(pkg) {
             Resolution::Ambiguous(_) => {
+                mark_final.record_generic_exit(establish::GenericExit::MixedProfile);
                 acc.note(
                     "mixed Transitional/Strict officeDocument entry points leave the package profile uncertain; document checks were skipped"
                         .to_string(),
@@ -246,6 +261,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
                 return;
             }
             Resolution::One(package::EntryPointProfile::Strict) => {
+                mark_final.record_generic_exit(establish::GenericExit::StrictProfile);
                 // The XML scanner understands Transitional WML only. Running it on Strict markup would
                 // silently skip its elements and could manufacture a PASS without checking that profile.
                 acc.note("the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string());
@@ -262,14 +278,21 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
             Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent => {}
         }
         if !owner_roots_supported(pkg, acc) {
+            mark_final.record_generic_exit(establish::GenericExit::UnsupportedOwnerRoot);
             return;
         }
     }
     check_content_types(pkg, acc);
     let xml = check_xml(pkg, acc);
+    if mark_final.early_owner_conflict().is_none() {
+        mark_final.finish(pkg, &xml, acc.limits);
+    }
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
     check_core_properties(pkg, &xml, acc);
+    if mark_final.early_owner_conflict().is_none() {
+        check_mark_final_picture_bullets(&mark_final, acc);
+    }
     if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -997,7 +1020,7 @@ enum Compat {
     Unknown,
 }
 
-struct XmlScan {
+pub(crate) struct XmlScan {
     graph: PartGraph,
     parts: std::collections::BTreeMap<PartId, PartFacts>,
     compat: Compat,
@@ -1008,6 +1031,9 @@ struct PartFacts {
     name: String,
     syntax: Completeness,
     malformed: bool,
+    /// True when the part had no separately detected XML corruption (`XML-INVALID-CHAR` or
+    /// `XML-UNDECLARED-PREFIX`) during `check_xml`.
+    role_xml_clean: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -1042,6 +1068,8 @@ impl PartFacts {
             name: name.to_string(),
             syntax,
             malformed,
+            // Fails closed until `check_xml` supplies the corruption scan outcome.
+            role_xml_clean: false,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1213,11 +1241,27 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// Complete, well-formed XML syntax with no separately reported `XML-INVALID-CHAR` or
+/// `XML-UNDECLARED-PREFIX`. Either corruption signal withholds.
+fn xml_role_source_clean(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "complete, uncorrupted XML source gate for role-established reads";
+        loss: "unavailable, malformed, budget-truncated, invalid-character, or undeclared-prefix XML";
+        fallback: "return false so strict role consumers withhold on known XML corruption";
+        package_loss: "independent";
+    }
+
+    !entry.content_unavailable
+        && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete && p.role_xml_clean && !p.malformed)
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
+        collections: "access.prefix*1,access.retain_budget*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*2,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1331,19 +1375,24 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                 facts_pooled_part = Some(e.name.clone());
             }
         }
+        let invalid_char = scan::invalid_literal_char(text);
+        let role_xml_clean = scanned.unknown_prefixes.is_empty() && !scanned.invalid_char_ref && invalid_char.is_none();
         let references_complete = scanned.facts_complete && !refs_pooled_capped && pooled_refs.saturating_add(scanned.refs.len()) <= acc.limits.facts;
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(
-                &e.name,
-                scanned.facts,
-                scanned.syntax_complete,
-                scanned.malformed.is_some(),
-                !role.conflicting(),
-                references_complete,
-                drawing_refs_complete,
-            ),
+            PartFacts {
+                role_xml_clean,
+                ..PartFacts::new(
+                    &e.name,
+                    scanned.facts,
+                    scanned.syntax_complete,
+                    scanned.malformed.is_some(),
+                    !role.conflicting(),
+                    references_complete,
+                    drawing_refs_complete,
+                )
+            },
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -1397,7 +1446,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                 refs.push((e.name.clone(), scanned.refs));
             }
         }
-        if let Some(desc) = scan::invalid_literal_char(text) {
+        if let Some(desc) = invalid_char {
             acc.add(&XML_INVALID_CHAR, Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
@@ -3988,6 +4037,70 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
         return Resolution::Unknown(reason);
     }
     Resolution::discovered(first, !discovery_unavailable(pkg, None))
+}
+
+/// Check the package-level flag against the main document's numbering part using only the staged
+/// establishment answers.
+fn check_mark_final_picture_bullets(est: &establish::Establishment, acc: &mut Acc) {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "-";
+        scope: "the staged establishment answers for main, custom properties, and main numbering";
+        loss: "withheld or blocked establishment on main, custom properties, or numbering";
+        fallback: "withhold on unestablished evidence and mark Incomplete even when another conjunct is false";
+        package_loss: "independent";
+    }
+
+    if let Some(reason) = est.main_withheld() {
+        note_mark_final_picture_bullets_skipped(acc, &reason);
+        return;
+    }
+    let flag = est.flag();
+    let bullets = est.at_least_two_bullets();
+    if let establish::Answer::Withheld(reason) = flag {
+        note_mark_final_picture_bullets_skipped(acc, &reason);
+        return;
+    }
+    if let establish::Answer::Withheld(reason) = bullets {
+        note_mark_final_picture_bullets_skipped(acc, &reason);
+        return;
+    }
+    acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
+    if matches!(flag, establish::Answer::True) && matches!(bullets, establish::Answer::True) {
+        acc.add(
+            &NUM_MARK_FINAL_PICTURE_BULLETS,
+            est.numbering_part().map(str::to_owned),
+            "Word for Windows refuses to open a document with _MarkAsFinal set to boolean true and two or more picture bullets".to_string(),
+        );
+    }
+}
+
+fn note_mark_final_picture_bullets_skipped(acc: &mut Acc, reason: &str) {
+    acc.note(format!("NUM-MARK-FINAL-PICTURE-BULLETS was skipped because {reason}"));
+    acc.set_incomplete();
+}
+
+pub(crate) fn part_identity_competes(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1";
+        scope: "case-insensitive OPC part identity (leading slash stripped), including ZIP reader-collapsed records";
+        loss: "the entry list may be a prefix";
+        fallback: "only establishes observed collisions; callers separately require complete entry discovery";
+        package_loss: "independent";
+    }
+
+    let target = name.trim_start_matches('/');
+    pkg.collapsed_names.iter().any(|other| other.trim_start_matches('/').eq_ignore_ascii_case(target))
+        || pkg.entries.iter().filter(|entry| !entry.is_dir && entry.name.trim_start_matches('/').eq_ignore_ascii_case(target)).nth(1).is_some()
+}
+
+/// Reuse the XML syntax, budget, and corruption gate before extracting role facts.
+pub(crate) fn established_role_xml<'a>(xml: &XmlScan, entry: &'a package::Entry) -> Option<&'a str> {
+    if !xml_role_source_clean(xml, entry) {
+        return None;
+    }
+    entry.decoded.as_deref()
 }
 
 /// Verify numbering definitions and references in story and styles parts for each owner scope.
@@ -10869,6 +10982,174 @@ mod budget_tests {
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
 
+    /// Raw central-directory truncation (`directory_truncated = true` while `entries_truncated = false`
+    /// and `identity_incomplete = false`) leaves duplicate discovery incomplete, so
+    /// `established_role_part` must return unestablished and withhold `NUM-MARK-FINAL-PICTURE-BULLETS`.
+    #[test]
+    fn directory_truncated_withholds_mark_final_picture_bullets() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/numbering.xml" ContentType="{}"/><Override PartName="/docProps/custom.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::NUMBERING_CONTENT_TYPE,
+            package::CUSTOM_PROPERTIES_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let pkg_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{}" Target="docProps/custom.xml"/></Relationships>"#,
+            package::CUSTOM_PROPERTIES_REL,
+        )
+        .into_bytes();
+        let numbering_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rNum" Type="{}" Target="numbering.xml"/></Relationships>"#,
+            package::NUMBERING_REL,
+        )
+        .into_bytes();
+        let custom = br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property></Properties>"#.to_vec();
+        let numbering = format!(
+            r#"<w:numbering xmlns:w="{NS_W}" xmlns:v="urn:schemas-microsoft-com:vml"><w:numPicBullet w:numPicBulletId="1"><w:pict><v:oval/></w:pict></w:numPicBullet><w:numPicBullet w:numPicBulletId="2"><w:pict><v:oval/></w:pict></w:numPicBullet></w:numbering>"#
+        )
+        .into_bytes();
+
+        // Six deduplicated entries plus a seventh raw central-directory record duplicating
+        // `docProps/custom.xml` past the `entries: 6` raw directory cap.
+        let hidden_dup_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", pkg_rels.clone()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", numbering_rels.clone()),
+                ("word/numbering.xml", numbering.clone()),
+                ("docProps/custom.xml", custom.clone()),
+                ("docProps/xustom.xml", custom.clone()),
+            ]),
+            b"docProps/xustom.xml",
+            b"docProps/custom.xml",
+        );
+        let limits = Limits { entries: 6, ..Limits::default() };
+        let mut acc = Acc::with_limits(limits);
+        let pkg = package::load(&hidden_dup_zip, &mut acc).expect("package loads");
+        assert!(pkg.directory_truncated, "expected directory_truncated = true");
+        assert!(!pkg.entries_truncated, "expected entries_truncated = false");
+        assert!(!pkg.identity_incomplete, "expected identity_incomplete = false");
+
+        let capped = validate_bytes_limited(&hidden_dup_zip, limits);
+        assert_eq!(capped.verdict, Verdict::Incomplete, "{capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped.coverage_notes
+        );
+        assert!(
+            !capped.findings.iter().any(|f| f.rule == "NUM-MARK-FINAL-PICTURE-BULLETS"),
+            "must not emit NUM-MARK-FINAL-PICTURE-BULLETS under directory_truncated: {capped:?}"
+        );
+        assert!(!capped.checks_run.contains(&"NUM-MARK-FINAL-PICTURE-BULLETS"), "must not mark NUM-MARK-FINAL-PICTURE-BULLETS as run: {capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.starts_with("NUM-MARK-FINAL-PICTURE-BULLETS")),
+            "expected skip note for NUM-MARK-FINAL-PICTURE-BULLETS: {:?}",
+            capped.coverage_notes
+        );
+
+        // Control: an unrelated duplicate (`word/pad.xml`) under `entries: 7` also withholds when
+        // truncated, but reports the Error/Observed finding once discovery is complete.
+        let unrelated_dup_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", pkg_rels),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", numbering_rels),
+                ("word/numbering.xml", numbering),
+                ("docProps/custom.xml", custom),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let capped_unrelated = validate_bytes_limited(&unrelated_dup_zip, Limits { entries: 7, ..Limits::default() });
+        assert_eq!(capped_unrelated.verdict, Verdict::Incomplete, "{capped_unrelated:?}");
+        assert!(
+            !capped_unrelated.findings.iter().any(|f| f.rule == "NUM-MARK-FINAL-PICTURE-BULLETS"),
+            "must not emit NUM-MARK-FINAL-PICTURE-BULLETS under directory_truncated: {capped_unrelated:?}"
+        );
+        assert!(
+            !capped_unrelated.checks_run.contains(&"NUM-MARK-FINAL-PICTURE-BULLETS"),
+            "must not mark NUM-MARK-FINAL-PICTURE-BULLETS as run: {capped_unrelated:?}"
+        );
+
+        let full = validate_bytes_limited(&unrelated_dup_zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Fail, "{full:?}");
+        let finding = full
+            .findings
+            .iter()
+            .find(|f| f.rule == "NUM-MARK-FINAL-PICTURE-BULLETS")
+            .unwrap_or_else(|| panic!("expected NUM-MARK-FINAL-PICTURE-BULLETS under full discovery: {full:?}"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+
+    /// Reusing `ContentTypes::established` must still gate on `!pkg.content_types.incomplete`:
+    /// an earlier `Override` inside a declaration-capped `[Content_Types].xml` cannot establish
+    /// a role part when an unexamined trailing `Override` could conflict with it.
+    #[test]
+    fn incomplete_content_types_withholds_mark_final_picture_bullets() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/numbering.xml" ContentType="{}"/><Override PartName="/docProps/custom.xml" ContentType="{}"/><Default Extension="txt" ContentType="text/plain"/><Override PartName="/docProps/custom.xml" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::NUMBERING_CONTENT_TYPE,
+            package::CUSTOM_PROPERTIES_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let pkg_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{}" Target="docProps/custom.xml"/></Relationships>"#,
+            package::CUSTOM_PROPERTIES_REL,
+        )
+        .into_bytes();
+        let numbering_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rNum" Type="{}" Target="numbering.xml"/></Relationships>"#,
+            package::NUMBERING_REL,
+        )
+        .into_bytes();
+        let custom = br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property></Properties>"#.to_vec();
+        let numbering = format!(
+            r#"<w:numbering xmlns:w="{NS_W}" xmlns:v="urn:schemas-microsoft-com:vml"><w:numPicBullet w:numPicBulletId="1"><w:pict><v:oval/></w:pict></w:numPicBullet><w:numPicBullet w:numPicBulletId="2"><w:pict><v:oval/></w:pict></w:numPicBullet></w:numbering>"#
+        )
+        .into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", pkg_rels),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", numbering_rels),
+            ("word/numbering.xml", numbering),
+            ("docProps/custom.xml", custom),
+        ]);
+
+        // Cap at 6 entries/declarations: all 6 archive entries load cleanly (`entries_truncated = false`),
+        // the first 6 manifest declarations establish both role Overrides in the prefix, and the
+        // 7th (conflicting Override for `/docProps/custom.xml`) is truncated by the manifest cap.
+        let limits = Limits { entries: 6, ..Limits::default() };
+        let mut acc = Acc::with_limits(limits);
+        let pkg = package::load(&zip, &mut acc).expect("package loads");
+        assert!(!pkg.entries_truncated && !pkg.directory_truncated && !pkg.identity_incomplete);
+        assert!(pkg.content_types.incomplete, "expected content_types.incomplete = true");
+        assert!(
+            pkg.content_types.established("docProps/custom.xml", package::CUSTOM_PROPERTIES_CONTENT_TYPE),
+            "sanity: ContentTypes::established alone sees only the prefix Override"
+        );
+
+        let report = validate_bytes_limited(&zip, limits);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "NUM-MARK-FINAL-PICTURE-BULLETS"),
+            "must not emit NUM-MARK-FINAL-PICTURE-BULLETS when content_types.incomplete: {report:?}"
+        );
+        assert!(!report.checks_run.contains(&"NUM-MARK-FINAL-PICTURE-BULLETS"), "must not mark NUM-MARK-FINAL-PICTURE-BULLETS as run: {report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.starts_with("NUM-MARK-FINAL-PICTURE-BULLETS")),
+            "expected skip note for NUM-MARK-FINAL-PICTURE-BULLETS: {:?}",
+            report.coverage_notes
+        );
+    }
+
     /// Issue #10756 (site 1): raw central-directory truncation must gate `package::load`'s
     /// `discovery_complete` so a hidden duplicate `_rels/.rels` cannot invent `PKG-NO-MAIN`
     /// or certify a retained `officeDocument` target as `Resolution::One`.
@@ -13234,8 +13515,11 @@ mod round6_tests {
             "http://schemas.microsoft.com/office/2016/09/relationships",
         ] {
             for (kind, ct) in FIXED_REL_CONTENT_TYPES.iter().filter(|(k, _)| !matches!(*k, "header" | "footer")) {
-                // Pairing checks need a real owner root to pass the document-profile gate.
-                let body = if *kind == "glossaryDocument" { format!(r#"<w:glossaryDocument xmlns:w="{NS_W}"/>"#) } else { "<root/>".into() };
+                // Supply the expected root for parts whose contents are examined.
+                let body = match *kind {
+                    "glossaryDocument" | "numbering" => format!(r#"<w:{kind} xmlns:w="{NS_W}"/>"#),
+                    _ => "<root/>".into(),
+                };
                 let bytes = fixture(&format!("{namespace}/{kind}"), ct, body.as_bytes());
                 let report = validate_bytes(&bytes);
                 assert_eq!(report.verdict, Verdict::Pass, "{namespace}/{kind}: {report:?}");
@@ -13987,7 +14271,7 @@ mod round8_fallback_contributor_tests {
             assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
             assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
         }
-        assert_eq!(rule_ids.len(), 60);
+        assert_eq!(rule_ids.len(), 61);
         assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
         let mut site_keys = HashSet::new();
         for &(variant, grade) in grades::SITE_GRADES {

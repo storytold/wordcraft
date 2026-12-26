@@ -1,4 +1,7 @@
 {
+  "establish.rs::entry_discovery_complete": [
+    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated"
+  ],
   "grades.rs::set_unknown_unreadable": [
     "self . unknown_unreadable = true"
   ],

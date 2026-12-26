@@ -41,10 +41,19 @@ that.
 
 ## Calibration fixtures (binaries committed under `calibration/`)
 
-One defect per file, built by `make_calibration.py` on a rich valid
-control (tracked changes, comment, footnote, header, bookmark pair,
-custom style, embedded picture). Word for the web outcomes for every
-fixture are recorded in EVIDENCE.md.
+Fixtures `00`–`26` are built by `make_calibration.py` — one defect per
+file on a rich valid control (tracked changes, comment, footnote, header,
+bookmark pair, custom style, embedded picture). Word for the web outcomes
+for fixtures `00`–`26` are recorded in EVIDENCE.md (calibration batches 1
+and 2); it records no Word for the web outcome for the later fixtures.
+
+`30-markfinal-2bullets.docx` is not built by `make_calibration.py`, which
+builds only `00`–`26`. It is the clean-room synthetic S1 output
+(`S1-trigger.docx`, 4,583 bytes, SHA-256
+`11335475137fdd6048320d25367644fa2f00501f9f7fd94b060d54b050097ceb`) from
+`measurements/8261-markfinal-cleanroom/generate_fixtures.py` in
+`reubgr/word-oracles` at revision
+`bef68dbf3074e684b7bcb5706447d6edc94f2305` (branch `build/8261-cleanroom`).
 
 | File | Rule | Defect | Size (bytes) | SHA-256 |
 |---|---|---|---|---|
@@ -86,3 +95,4 @@ fixture are recorded in EVIDENCE.md.
 | `35-coreprop-modified-lowerz.docx` | COREPROP-TIMESTAMP | dcterms:modified 7-digit fraction with lowercase `z` | 1999 | `fd16e9b4733f9d5b1b61ede34c8893f1a0610b1b36b5c676fe6791767e5d82ef` |
 | `36-coreprop-modified-tab-leading.docx` | COREPROP-TIMESTAMP | dcterms:modified with leading literal TAB before canonical UTC | 1992 | `655dfe7ccf42ee54a873863414d4502e28a71e28d395c5f6bbe0464ff0cbba8c` |
 | `37-coreprop-created-frac9.docx` | COREPROP-TIMESTAMP | dcterms:created 9-digit fraction with Z (`2026-12-02T15:04:05.123456789Z`) | 2000 | `9c0ff27db86d034d15726b51ab85e137837d929214ae1a02b337d3ad5efd7015` |
+| `30-markfinal-2bullets.docx` | NUM-MARK-FINAL-PICTURE-BULLETS | _MarkAsFinal=true + two w:numPicBullet elements (clean-room synthetic) | 4583 | `11335475137fdd6048320d25367644fa2f00501f9f7fd94b060d54b050097ceb` |

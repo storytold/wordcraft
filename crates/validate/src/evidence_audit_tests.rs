@@ -3626,6 +3626,11 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         },
     },
     ProvenanceEntry {
+        rule: "NUM-MARK-FINAL-PICTURE-BULLETS",
+        variant: "default",
+        basis: Basis::Measured { probes: &["probe-8261-markfinal-2bullets-win"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
         rule: "NUM-DANGLING",
         variant: "default",
         basis: Basis::Inferred { rationale: "compare/merge residue class with missing list numbering definition", field_report: None },
