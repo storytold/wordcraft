@@ -2779,7 +2779,9 @@ fn keys_that_change_the_page_come_to_the_turned_text_in_line_with_the_caret() {
 #[test]
 fn up_and_down_enter_the_nearest_row_of_turned_cells() {
     let cell = |row, off| Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, row, 0, 0]), off);
-    for (turn, overhang) in [("down", None), ("down", Some(1)), ("up", Some(0))] {
+    for (turn, overhang) in
+        [("down", None), ("down", Some((1, "left"))), ("up", Some((0, "left"))), ("down", Some((1, "right"))), ("up", Some((0, "right")))]
+    {
         let mut s = s();
         let upright = json!({"text": "A line that reaches the middle of the page"});
         run(&mut s, "text.insert", upright.clone());
@@ -2788,9 +2790,10 @@ fn up_and_down_enter_the_nearest_row_of_turned_cells() {
         run(&mut s, "table.cellAlign", json!({"value": "bottomLeft"}));
         typ(&mut s, "First\tLast");
         run(&mut s, "table.cellAlign", json!({"value": "centerLeft"}));
-        if let Some(row) = overhang {
-            // A negative end indent takes the line past the cell's edge.
+        if let Some((row, align)) = overhang {
+            // A negative end indent takes the line past the cell's edge. Right alignment puts the text there too.
             run(&mut s, "caret.set", json!({"pos": cell(row, 0)}));
+            run(&mut s, "para.align", json!({"value": align}));
             run(&mut s, "para.indents", json!({"right": -12}));
         }
         run(&mut s, "table.selectTable", json!({}));
@@ -2812,6 +2815,54 @@ fn up_and_down_enter_the_nearest_row_of_turned_cells() {
         run(&mut s, "caret.up", json!({}));
         assert_eq!(s.sel.focus, last, "{turn}, overhang {overhang:?}");
     }
+}
+
+/// The two turned cells of a tall row move as whole lines. On each page the other cell has a box but no text.
+#[test]
+fn up_and_down_find_text_beside_the_blank_part_of_a_split_row() {
+    use wordcraft_layout::Placed;
+
+    let mut s = s();
+    let cell = |col, off| Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, 0, col, 0]), off);
+    let upright = json!({"text": "M".repeat(40)});
+    run(&mut s, "text.insert", upright.clone());
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut s, "text.insert", json!({"text": "First"}));
+    run(&mut s, "para.indents", json!({"right": 240}));
+    run(&mut s, "caret.set", json!({"pos": cell(1, 0)}));
+    run(&mut s, "text.insert", json!({"text": "Last"}));
+    run(&mut s, "table.rowHeight", json!({"height": 720, "rule": "atLeast"}));
+    run(&mut s, "table.selectTable", json!({}));
+    run(&mut s, "table.textDirection", json!({"value": "down"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "para.pageBreakBefore", json!({"value": true}));
+    run(&mut s, "text.insert", upright);
+
+    let layout = s.layout();
+    let mut landed = Vec::new();
+    for (key, page, x, part, blank, text) in [("caret.down", 0, 435, 1, 1, 0), ("caret.up", 3, 94, 2, 0, 1)] {
+        run(&mut s, "caret.set", json!({"page": page, "x": x, "y": 80}));
+        let from = layout.caret(&s.sel.focus).unwrap();
+        assert_eq!(from.page, page);
+        let items = &layout.pages[part].items;
+        assert!(
+            items.iter().any(|it| matches!(it, Placed::Cell { rect, cell, covered: false, .. }
+            if *cell == blank && from.x >= rect.x && from.x <= rect.right())),
+            "{key}: aligned with the blank cell"
+        );
+        let lines: Vec<_> = items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Body, path, turn, .. } => Some((path, turn.is_turned())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, [(&cell(text, 0).path, true)], "{key}: only the other cell has text on this page");
+        run(&mut s, key, json!({}));
+        landed.push(s.sel.focus.clone());
+    }
+    assert_eq!(landed, [cell(0, 0), cell(1, "Last".len())], "enter the split row, not the ends of the document");
 }
 
 /// The pages after the last text can hold endnotes alone. There is no text to go on to, so the keys go to the end, as on a last

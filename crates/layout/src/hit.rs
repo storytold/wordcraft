@@ -389,18 +389,26 @@ fn between(a: &Path, b: &Path, l: &Path) -> bool {
 
 /// Where Up or Down enters a page of turned text. In a table, use the near row first:
 /// vertical alignment can put another row's text closer to `gx`.
-fn turned_entry(page: &Page, story: StoryRef, gx: f32, dir: i32) -> Option<(f32, f32)> {
-    let lines: Vec<_> = items_of(page, story)
-        .filter_map(|it| match it {
-            Placed::Lines { story: s, path, .. } if *s == story => Some((path, it.turned_bounds()?)),
-            _ => None,
-        })
-        .collect();
+fn turned_entry(layout: &DocLayout, page_idx: usize, story: StoryRef, gx: f32, dir: i32) -> Option<Pos> {
+    let page = layout.pages.get(page_idx)?;
+    let mut lines = Vec::new();
+    for it in items_of(page, story) {
+        let Placed::Lines { story: s, path, para, l0, l1, x, y, turn } = it else { continue };
+        if *s != story || !turn.is_turned() {
+            continue;
+        }
+        let Some(first) = para.lines.get(*l0) else { continue };
+        for li in *l0..*l1 {
+            let Some(l) = para.lines.get(li) else { continue };
+            let r = crate::turn_rect(*turn, *x, *y, Rect::new(l.left, l.top - first.top, l.right - l.left, l.height));
+            lines.push((path, r, para, li, *turn));
+        }
+    }
     let edge = |a: &Rect, b: &Rect| if dir < 0 { b.bottom().total_cmp(&a.bottom()) } else { a.y.total_cmp(&b.y) };
     let dx = |r: &Rect| band_dist(gx, r.x, r.w);
     let inside = |r: &Rect| if dir < 0 { r.bottom() - 1.0 } else { r.y + 1.0 };
     // Use the physical cells, not the extent of their text: a negative end indent can take a line past its cell.
-    let entry = if lines.iter().all(|(path, _)| path.depth() > 0) {
+    let entry = if lines.iter().all(|(path, ..)| path.depth() > 0) {
         items_of(page, story)
             .filter_map(|it| match it {
                 Placed::Cell { story: s, rect, covered: false, .. } if *s == story => Some(rect),
@@ -411,20 +419,23 @@ fn turned_entry(page: &Page, story: StoryRef, gx: f32, dir: i32) -> Option<(f32,
         None
     };
     // The start of the line above or below may be just outside the table.
-    let x = entry.map_or(gx, |r| gx.max(r.x).min(r.right()));
-    let cell = entry.and_then(|r| story_cell_at(page, story, x, inside(r)));
+    let point = entry.map(|r| (gx.max(r.x).min(r.right()), inside(r)));
+    let cell = point.and_then(|(x, y)| story_cell_at(page, story, x, y));
     // In that cell or a vertical section, an indent can end the nearest line before the one beside it.
-    let line = lines
-        .iter()
-        .filter(|(path, _)| cell.is_none_or(|(table, row, col)| in_cell(path, table, row, col)))
-        .map(|(_, r)| r)
-        .min_by(|a, b| dx(a).total_cmp(&dx(b)).then_with(|| edge(a, b)))
-        .or(entry)?;
-    let y = match entry {
-        Some(r) if edge(line, r).is_lt() => inside(r),
-        _ => inside(line),
+    let Some((path, _, para, li, turn)) = lines
+        .into_iter()
+        .filter(|(path, ..)| cell.is_none_or(|(table, row, col)| in_cell(path, table, row, col)))
+        .min_by(|(_, a, ..), (_, b, ..)| dx(a).total_cmp(&dx(b)).then_with(|| edge(a, b)))
+    else {
+        // A split row can leave all of this cell's text on the other page. Find the nearest text on this one.
+        let (x, y) = point?;
+        return layout.hit(page_idx, x, y, story);
     };
-    Some((x, y))
+    // Take the outermost caret on that line. It can be past the cell edge, where a click could land in another row.
+    let right = (dir < 0) == (turn == TextDirection::Down);
+    let carets = para.line_carets(li).into_iter().filter_map(|(off, x)| x.map(|x| (off, x)));
+    let (off, _) = carets.min_by(|(_, a), (_, b)| if right { b.total_cmp(a) } else { a.total_cmp(b) })?;
+    Some(Pos { story, path: path.clone(), off })
 }
 
 /// The position in turned text (a table cell's text direction) of `story` under page point
@@ -931,8 +942,7 @@ impl DocLayout {
         let lines = page_lines(p, pos.story);
         let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top)) } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top)) };
         let Some(l) = l else {
-            let (x, y) = turned_entry(p, pos.story, gx, dir)?;
-            return self.hit(np, x, y, pos.story).map(|to| (to, gx));
+            return turned_entry(self, np, pos.story, gx, dir).map(|to| (to, gx));
         };
         let off = l.para.off_at_x(l.li, gx - l.x);
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
