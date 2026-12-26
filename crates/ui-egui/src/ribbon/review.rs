@@ -5,6 +5,7 @@ use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::MenuItem;
+use craft::ui::runtime::windows::WindowHost;
 
 use super::common::menu_button;
 use super::language::language_menu;
@@ -227,7 +228,7 @@ pub(super) fn developer(row: &mut RibbonRow<'_>, app: &mut WordApp) {
 }
 
 /// The Help tab.
-pub(super) fn help(row: &mut RibbonRow<'_>, _app: &mut WordApp) {
+pub(super) fn help(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("help.help", tl!("Help").to_string(), crate::icons::spec("help")), |ui| {
         Button::command(CommandRef::with_params("ui.dialog", json!({"name": "about"})))
             .label(tl!("Help").to_string())
@@ -239,6 +240,13 @@ pub(super) fn help(row: &mut RibbonRow<'_>, _app: &mut WordApp) {
             .icon(IconId::new("update"))
             .arrangement(Arrangement::Stacked)
             .show(ui);
+        if app.services.system_information {
+            let clicked =
+                Button::new(tl!("Copy System Information")).icon(IconId::new("properties")).arrangement(Arrangement::Stacked).show(ui).clicked();
+            if clicked && !WindowHost::of(ui.ctx()).injected_pass() {
+                app.open_system_information();
+            }
+        }
         Button::command(CommandRef::new("ui.discord"))
             .label(tl!("Community\nDiscord").to_string())
             .icon(IconId::new("discord"))

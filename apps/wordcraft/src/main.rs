@@ -115,6 +115,12 @@ impl App {
             self.app.set_chooser_parents(chooser_parents(frame, &self.dialog_windows));
         }
         self.app.ui(ui);
+        if self.app.system_information_needs_runtime()
+            && let Some(frame) = frame
+        {
+            self.app.collect_system_information(craft::ui::shell::app::runtime_diagnostics(frame));
+            ui.ctx().request_repaint();
+        }
         self.app.show_print_properties(ui.ctx());
         self.pump_file_panels(frame);
     }
@@ -400,6 +406,7 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     #[cfg(not(any(unix, windows)))]
     let make_default_app: Option<MakeDefault> = None;
     Services {
+        system_information: true,
         print: Some(spool),
         #[cfg(any(windows, unix))]
         print_papers: Some(wordcraft_ui_egui::native_print_papers),

@@ -12,6 +12,8 @@ pub struct PrintPaper {
 /// reach the app through the framework's host, not through here.
 #[derive(Default)]
 pub struct Services {
+    /// Desktop hosts enable the user-requested system information preview. Web hosts leave it off.
+    pub system_information: bool,
     /// Printing: the print job layer over the host's jobs (desktop printers, the browser's print
     /// dialog on the web).
     pub print: Option<craft::print::spool::Spool>,

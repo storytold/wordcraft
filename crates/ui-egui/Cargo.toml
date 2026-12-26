@@ -14,7 +14,7 @@ workspace = true
 craft = { workspace = true, features = [
     "ui", "automation", "automation-agents", "codepage", "keymap", "platform", "quit", "settings",
     "color", "color-ui", "control", "draw", "font-manager", "gpu", "menu", "pages", "print", "review", "table", "text",
-    "text-find", "web-api", "web-host", "window",
+    "text-find", "web-api", "web-host", "window", "platform-diagnostics", "platform-clipboard",
 ] }
 craft-html = { workspace = true }
 # Open With… checks that an embedded Office file is the kind its name says (`open_with.rs`).
