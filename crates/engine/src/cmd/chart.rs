@@ -416,17 +416,49 @@ fn edit(s: &mut Session, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> 
     edit_bound(s, &Value::Null, f)
 }
 
-/// Like [`edit`], but a submission that carries the chart and revision its form opened on
-/// (`chart` and `chart_revision`) edits only that chart, and only while it is unchanged. A
-/// selection moved elsewhere, or an intervening edit to the opening chart, refuses instead of
-/// editing the wrong chart or overwriting the edit. Commands without a binding keep addressing
-/// the selected chart.
+/// The binding a form captures when it opens on the chart at `pos`: the document it opened in,
+/// the chart's position, the paragraph's structural revision (`Paragraph::rev`, bumped by every
+/// mutation of the paragraph, including inserting, deleting or moving an object in it) and the
+/// chart model's revision (a hash of its serialised form). `None` when no editable chart sits at
+/// `pos`. A submission carrying this binding edits only that chart, and only while the binding
+/// still holds: the content hash alone cannot tell the opening chart from another chart with an
+/// identical model moved into its position, so the paragraph revision refuses after any
+/// structural change even when the model at the position is unchanged.
+pub fn chart_binding(s: &Session, pos: &wordcraft_doc::Pos) -> Option<Value> {
+    let para = s.doc.para_at(pos)?;
+    let InlineObject::Graphic { graphic, .. } = para.object_at(pos.off)? else { return None };
+    let spec = graphic.chart.as_deref()?;
+    Some(json!({
+        "chart": super::pos_json(pos),
+        "chart_revision": chart_revision_of(spec),
+        "chart_para_rev": para.rev,
+        "chart_document": s.document_id(),
+    }))
+}
+
+/// Like [`edit`], but a submission that carries the binding its form opened on edits only that
+/// chart, and only while the binding still holds. A selection moved elsewhere, or an intervening
+/// edit, move or replacement of the opening chart, refuses instead of editing the wrong chart or
+/// overwriting the edit. A supplied `chart` that is unreadable or does not match refuses too: it
+/// never falls back to the selected chart. Commands without a `chart` keep addressing the
+/// selected chart.
 fn edit_bound(s: &mut Session, v: &Value, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> CmdResult {
-    let bound = v.get("chart").and_then(super::parse_pos);
-    if let Some(bound) = bound {
+    if v.get("chart").is_some() {
+        let bound = super::parse_pos(v.get("chart").expect("checked above"))
+            .ok_or_else(|| CmdError::Params("`chart`: a chart position (the binding a form opened with)".into()))?;
         let revision =
             v.get("chart_revision").and_then(Value::as_u64).ok_or_else(|| CmdError::Params("`chart_revision` is required with `chart`".into()))?;
+        let para_rev =
+            v.get("chart_para_rev").and_then(Value::as_u64).ok_or_else(|| CmdError::Params("`chart_para_rev` is required with `chart`".into()))?;
+        let document =
+            v.get("chart_document").and_then(Value::as_u64).ok_or_else(|| CmdError::Params("`chart_document` is required with `chart`".into()))?;
+        if s.document_id() != document {
+            return Err(CmdError::Disabled("the form opened on another document; reopen the form".into()));
+        }
         let Some(para) = s.doc.para_at(&bound) else { return Err(CmdError::Disabled("the chart the form opened on is gone".into())) };
+        if para.rev != para_rev {
+            return Err(CmdError::Disabled("the chart's paragraph changed since the form opened; reopen the form".into()));
+        }
         let Some(InlineObject::Graphic { graphic, .. }) = para.object_at(bound.off) else {
             return Err(CmdError::Disabled("the chart the form opened on is gone".into()));
         };

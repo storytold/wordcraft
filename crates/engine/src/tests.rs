@@ -11486,24 +11486,64 @@ fn chart_axis_and_series_forms_bind_to_the_chart_they_opened_on() {
     select(&mut s, &pos_b);
     let a_before = first_chart(&s.doc).unwrap();
     let b_before = crate::cmd::chart::selected_chart(&s).unwrap();
-    assert!(s.run("chart.axis", &json!({"min": 42, "chart": crate::cmd::pos_json(&pos_a), "chart_revision": 0})).is_err());
+    let binding = crate::cmd::chart::chart_binding(&s, &pos_a).unwrap();
+    // A supplied chart without the rest of the binding refuses, and never falls back to B.
+    let mut partial = json!({"min": 42});
+    for (k, v) in binding.as_object().unwrap() {
+        if k != "chart_para_rev" && k != "chart_document" {
+            partial[k] = v.clone();
+        }
+    }
+    assert!(s.run("chart.axis", &partial).is_err(), "a partial binding must not fall back to the selected chart");
     assert!(s.run("chart.series", &json!({"index": 0, "fill": "FF0000", "chart": crate::cmd::pos_json(&pos_a), "chart_revision": 0})).is_err());
     assert_eq!(first_chart(&s.doc).unwrap(), a_before, "A is untouched by a stale submission while B is selected");
     assert_eq!(*crate::cmd::chart::selected_chart(&s).unwrap(), *b_before, "B is untouched too");
-    // An intervening edit to the opening chart makes its own submission stale too.
-    let revision = crate::cmd::chart::chart_revision(&s, &pos_a).unwrap();
-    run(&mut s, "chart.axis", json!({"min": 1, "chart": crate::cmd::pos_json(&pos_a), "chart_revision": revision}));
+    // The bound submission edits A, not the selected B.
+    let mut bound = json!({"min": 1});
+    for (k, v) in binding.as_object().unwrap() {
+        bound[k] = v.clone();
+    }
+    run(&mut s, "chart.axis", bound);
     assert_eq!(first_chart(&s.doc).unwrap().val_axis.min, Some(1.0), "the bound submission edited A, not the selected B");
     let after_first = first_chart(&s.doc).unwrap();
-    assert!(
-        s.run("chart.axis", &json!({"min": 99, "chart": crate::cmd::pos_json(&pos_a), "chart_revision": revision})).is_err(),
-        "the first submission moved the chart past the opening revision"
-    );
+    let mut stale = json!({"min": 99});
+    for (k, v) in binding.as_object().unwrap() {
+        stale[k] = v.clone();
+    }
+    assert!(s.run("chart.axis", &stale).is_err(), "the first submission moved the chart past the opening binding");
     assert_eq!(first_chart(&s.doc).unwrap(), after_first, "the stale submission did not overwrite the intervening edit");
     // Without a binding the commands keep addressing the selected chart.
     select(&mut s, &pos_a);
     run(&mut s, "chart.axis", json!({"min": 7}));
     assert_eq!(first_chart(&s.doc).unwrap().val_axis.min, Some(7.0));
+}
+
+/// Identical replacement while a form is open: the opening chart is deleted and a chart with
+/// the same model is inserted at its position. The model hash still matches, but the paragraph
+/// structural revision moved, so the stale submission refuses instead of editing the newcomer.
+#[test]
+fn chart_form_refuses_an_identical_chart_replacing_the_opening_chart() {
+    let mut s = s();
+    run(&mut s, "insert.chart", json!({"type": "line"}));
+    let pos = wordcraft_doc::Pos::body(0, 0);
+    let binding = crate::cmd::chart::chart_binding(&s, &pos).unwrap();
+    // Delete the opening chart (caret just after its object marker) and insert an identical one
+    // at the same position.
+    s.sel = crate::doc_state::Selection { anchor: wordcraft_doc::Pos::body(0, 1), focus: wordcraft_doc::Pos::body(0, 1) };
+    run(&mut s, "text.backspace", json!({}));
+    run(&mut s, "insert.chart", json!({"type": "line"}));
+    assert_eq!(
+        first_chart(&s.doc).unwrap(),
+        (*crate::cmd::chart::selected_chart(&s).unwrap()).clone(),
+        "sanity: an identical model now sits at the opening position"
+    );
+    let before = first_chart(&s.doc).unwrap();
+    let mut stale = json!({"min": 42});
+    for (k, v) in binding.as_object().unwrap() {
+        stale[k] = v.clone();
+    }
+    assert!(s.run("chart.axis", &stale).is_err(), "the paragraph changed since the form opened, though the model is identical");
+    assert_eq!(first_chart(&s.doc).unwrap(), before, "the replacement chart is untouched by the stale submission");
 }
 
 #[test]

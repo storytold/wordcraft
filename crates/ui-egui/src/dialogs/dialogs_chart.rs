@@ -193,12 +193,11 @@ pub struct ChartAxisForm {
     category: bool,
     #[serde(default)]
     categorical: bool,
-    /// The chart the form opened on, and its revision then: the submission edits only that
-    /// chart, and only while it is unchanged.
+    /// The binding the form opened on: document, chart position, paragraph structural revision
+    /// and chart model revision. The submission edits only that chart, and only while the
+    /// binding still holds.
     #[serde(default)]
     chart: Option<Value>,
-    #[serde(default)]
-    chart_revision: u64,
 }
 
 impl ChartAxisForm {
@@ -220,8 +219,7 @@ impl ChartAxisForm {
             category,
             // A scatter chart's category axis represents its numeric x values.
             categorical: category && c.kind != ChartType::Scatter,
-            chart: Some(wordcraft_engine::cmd::pos_json(&pos)),
-            chart_revision: wordcraft_engine::cmd::chart::chart_revision(&app.session, &pos).unwrap_or(0),
+            chart: wordcraft_engine::cmd::chart::chart_binding(&app.session, &pos),
         })
     }
 
@@ -240,8 +238,9 @@ impl ChartAxisForm {
         let side = if self.category { "category" } else { "value" };
         let mut params = json!({"side": side, "title": self.title.trim(), "gridlines": self.gridlines, "labels": self.labels, "line": self.line});
         if let Some(chart) = &self.chart {
-            params["chart"] = chart.clone();
-            params["chart_revision"] = json!(self.chart_revision);
+            for (k, v) in chart.as_object().expect("binding is an object") {
+                params[k] = v.clone();
+            }
         }
         if !self.categorical {
             params["min"] = bound(&self.min)?.unwrap_or(Value::Null);
@@ -316,12 +315,11 @@ pub struct ChartSeriesForm {
     opened_labels: bool,
     stroke_and_fill: bool,
     markers_and_smooth: bool,
-    /// The chart the form opened on, and its revision then: the submission edits only that
-    /// chart, and only while it is unchanged.
+    /// The binding the form opened on: document, chart position, paragraph structural revision
+    /// and chart model revision. The submission edits only that chart, and only while the
+    /// binding still holds.
     #[serde(default)]
     chart: Option<Value>,
-    #[serde(default)]
-    chart_revision: u64,
 }
 
 impl ChartSeriesForm {
@@ -348,8 +346,7 @@ impl ChartSeriesForm {
             opened_labels: labels,
             stroke_and_fill: !c.kind.is_round(),
             markers_and_smooth: wordcraft_engine::cmd::chart::has_line_markers(c.kind),
-            chart: Some(wordcraft_engine::cmd::pos_json(&pos)),
-            chart_revision: wordcraft_engine::cmd::chart::chart_revision(&app.session, &pos).unwrap_or(0),
+            chart: wordcraft_engine::cmd::chart::chart_binding(&app.session, &pos),
         })
     }
 
@@ -358,8 +355,9 @@ impl ChartSeriesForm {
         let mut v = serde_json::Map::new();
         v.insert("index".into(), json!(self.index));
         if let Some(chart) = &self.chart {
-            v.insert("chart".into(), chart.clone());
-            v.insert("chart_revision".into(), json!(self.chart_revision));
+            for (k, val) in chart.as_object().expect("binding is an object") {
+                v.insert(k.clone(), val.clone());
+            }
         }
         if self.stroke_and_fill {
             self.stroke_and_fill_params(&mut v)?;
