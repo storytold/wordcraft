@@ -2645,3 +2645,19 @@ fn undoing_new_comment_restores_the_selection() {
     assert!(s.doc == before, "the comment is gone");
     assert_eq!(s.selected_text(), "beta");
 }
+
+/// Bold that Backspace carried over (#6518) stays for the caret New Comment moves past the
+/// start anchor, so the next typed text is still bold.
+#[test]
+fn new_comment_at_a_caret_keeps_formatting_backspace_carried() {
+    // "ab Cd", "C" bold: Backspace the bold C, add a comment, X is bold.
+    let mut s = Session::new(Document::from_text("ab Cd"));
+    let at = |off: usize| json!({"block": 0, "off": off});
+    s.run("select.range", &json!({"anchor": at(3), "focus": at(4)})).unwrap();
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    s.run("caret.set", &json!({"pos": at(4)})).unwrap();
+    s.run("text.backspace", &json!({})).unwrap();
+    assert_eq!(s.waiting().and_then(|p| p.bold), Some(true), "Backspace carried the bold");
+    s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
+    assert_eq!(s.waiting().and_then(|p| p.bold), Some(true), "New Comment kept the carried bold");
+}

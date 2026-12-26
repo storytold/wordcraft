@@ -112,6 +112,12 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
             p.off += n;
         }
     };
+    // Formatting Backspace carried over to the caret moves with it (#6518).
+    if s.sel.is_collapsed()
+        && let Some(at) = s.pending_at.as_mut().filter(|at| **at == s.sel.focus)
+    {
+        shift(at);
+    }
     shift(&mut s.sel.anchor);
     shift(&mut s.sel.focus);
     if !s.balloons_shown() || !s.prefs.markup.comments {
