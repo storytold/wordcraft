@@ -53,6 +53,7 @@ mod revision_tip;
 pub(crate) mod rulers;
 mod source;
 mod story;
+pub(crate) mod style_markers;
 
 pub use balloons::{deselect_balloon, select_balloon};
 use context_menu::ContextAsk;
@@ -164,6 +165,10 @@ pub struct CanvasState {
     pub(crate) page_keys: PageKeys,
     /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
     pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
+    /// The style markers of the pages shown, kept until the layout changes (`style_markers`).
+    style_marks: Option<style_markers::Cache>,
+    /// The styles the document uses, by document and revision (`style_markers::styles_in_use`).
+    styles_used: Option<((u64, u64), std::rc::Rc<style_markers::UsedStyles>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
     /// page's draw list every frame (`cursor::caret_color_at`).
     pub(crate) caret_bg: Option<(u64, Color32)>,
@@ -502,6 +507,8 @@ impl Default for CanvasState {
             turning: None,
             page_keys: PageKeys::default(),
             page_bodies: None,
+            style_marks: None,
+            styles_used: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
             scroll_to_caret: true,
@@ -989,6 +996,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
             comment_mark::show(app, ui, layout, body);
             gridlines::show(app, ui, layout, body);
+            style_markers::show(app, ui, layout, body);
             hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
             strip_click = equation_frame::show(app, ui, layout, body);

@@ -84,6 +84,23 @@ fn level_row(ui: &mut Ui, caption: &str, value: &str, none: bool, tip: &str, not
     clicked
 }
 
+/// The paragraph and character formatting applied by hand at the caret, as text. A command that sets bold,
+/// italic, the size or the font for complex scripts along with the rest is named once.
+pub(super) fn direct_at_caret(app: &WordApp) -> Vec<String> {
+    let r = wordcraft_engine::cmd::inspector::inspect(&app.session);
+    [&r["paragraph"], &r["character"]].into_iter().flat_map(|level| direct_list(&without_twins(&level["direct"]))).collect()
+}
+
+/// The entries of `direct` less each complex-script one that says the same as its plain one.
+fn without_twins(direct: &Value) -> Value {
+    let Some(all) = direct.as_array() else { return Value::Null };
+    let twin = |d: &Value| {
+        let plain = d["prop"].as_str().and_then(|p| p.strip_suffix("Cs"));
+        plain.is_some_and(|plain| all.iter().any(|o| o["prop"] == plain && o["value"] == d["value"]))
+    };
+    all.iter().filter(|d| !twin(d)).cloned().collect()
+}
+
 /// Readable descriptions of the inspector's `direct` entries (`[{"prop", "value"}]`).
 fn direct_list(v: &Value) -> Vec<String> {
     v.as_array().map(|a| describe_props(a)).unwrap_or_default()
@@ -327,6 +344,13 @@ fn camel_words(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_complex_script_property_shows_only_when_it_differs() {
+        let direct = json!([{"prop": "bold", "value": true}, {"prop": "boldCs", "value": true},
+            {"prop": "size", "value": 20.0}, {"prop": "sizeCs", "value": 12.0}, {"prop": "italicCs", "value": true}]);
+        assert_eq!(direct_list(&without_twins(&direct)), ["Bold", "Size: 20 pt", "Complex-script size: 12 pt", "Complex-script italic"]);
+    }
 
     #[test]
     fn inspector_direct_formatting_preserves_script_specific_font_names() {

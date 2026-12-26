@@ -2,16 +2,19 @@ use std::borrow::Cow;
 
 use craft::behavior::{IconId, Selection, SelectionChange, keyed};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props, SelectMode, Show, ShowCollection, ShowContainer, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::menu::Menu;
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{IconSpec, StrokeWidth};
+use craft::ui::runtime::env::Env;
 use egui::Ui;
 use serde_json::{Value, json};
 
 use super::WordApp;
+use crate::canvas::style_markers;
 
 /// Items collected by Copy and Cut, newest first; clicking one pastes it at the caret.
 pub(super) fn clipboard(app: &mut WordApp, ui: &mut Ui) {
@@ -78,7 +81,10 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .get(&cur)
         .map(crate::i18n::style_name)
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
-    Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current_name)])).show(ui);
+    // "Subtitle + East Asian font: Times New Roman": the style, then what was formatted by hand on top of it.
+    let direct = super::inspector::direct_at_caret(app);
+    let current = if direct.is_empty() { current_name } else { format!("{current_name} + {}", direct.join(", ")) };
+    Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current)])).show(ui);
     Row::new().wrap(true).show(ui, |ui, _| {
         if Button::new(tl!("New Style…").to_owned()).show(ui).clicked() {
             // PLAN: assumed `dialogs::open(app, name, &Value) -> Option<DialogId>` (dg.A2, dialogs-w13)
@@ -97,13 +103,30 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
         let _ = app.run("styles.inspector", json!({}));
     }
+    let view = &app.session.view;
+    let markers = [
+        Some(("Style Markers", "styles.markers", view.style_markers)),
+        view.style_markers.then_some(("Style Names", "styles.markerNames", view.style_marker_names)),
+        Some(("Direct Formatting Markers", "styles.directMarkers", view.direct_markers)),
+    ];
+    for (label, id, on) in markers.into_iter().flatten() {
+        if let Some(&value) = Checkbox::new(Bind::given(on)).label(tl!(label).to_owned()).show(ui).events.committed() {
+            let _ = app.run(id, json!({"value": value}));
+        }
+    }
+    // While the markers show, the list is their key: only the styles in use (hidden ones too), each with its number
+    // and colour.
+    let used = app.session.view.style_markers.then(|| style_markers::styles_in_use(app));
+    let colors = Env::of(ui).tokens.color;
+    let palette = style_markers::palette(&colors.data.series, colors.surface.panel);
+    let numbers = app.session.view.style_markers.then(|| wordcraft_engine::cmd::style_markers::numbers(&app.session.doc.styles));
     let mut list: Vec<(String, String, bool, bool)> = app
         .session
         .doc
         .styles
         .styles
         .iter()
-        .filter(|s| !s.hidden && s.kind != wordcraft_doc::StyleKind::Table)
+        .filter(|s| s.kind != wordcraft_doc::StyleKind::Table && used.as_ref().map_or(!s.hidden, |used| used.ids.contains_key(&s.id)))
         .map(|s| (s.id.clone(), crate::i18n::style_name(s), s.kind == wordcraft_doc::StyleKind::Character, s.builtin))
         .collect();
     list.sort_by_key(|s| s.1.to_lowercase());
@@ -120,9 +143,17 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &source, &mut |key, _| {
-            let (_, name, is_char, _) = &list[*key];
+            let (id, name, is_char, _) = &list[*key];
             // The marker tells a character style from a paragraph style.
-            ListRow::new(name.clone()).trailing(if *is_char { "a" } else { "¶" })
+            let kind = if *is_char { "a" } else { "¶" };
+            let row = ListRow::new(name.clone());
+            match used.as_ref().zip(numbers.as_ref().and_then(|n| n.get(id.as_str()))) {
+                Some((used, &n)) => {
+                    let color = palette[used.place(n)];
+                    row.trailing(format!("{n} {kind}")).stripe(color, StrokeWidth::Heavy)
+                }
+                None => row.trailing(kind),
+            }
         });
     let mut asked = None;
     let mut picked_style = None;
