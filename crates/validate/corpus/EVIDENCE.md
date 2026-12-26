@@ -1002,7 +1002,13 @@ Word for Windows refuses to open a package whose established custom-properties
 part sets `_MarkAsFinal` to boolean `true` and whose established main
 numbering part contains two or more `w:numPicBullet` elements (`0x800A16A0`,
 “The file appears to be corrupted.”). The threshold is exactly two: one
-picture bullet opens cleanly. The refusal is **Windows-only** — the same
+picture bullet opens cleanly, per the issue #8261 evidence row “clean package +
+1 picture bullet + wired `_MarkAsFinal=true`” (opens; Windows oracle,
+control-gated). The issue's provenance note attributes its verdicts to verified
+builds in batches 35–41 of the Windows transplant bisection; it does not name
+the individual batch, package hash or Word build for this row. The one-bullet
+cell `M2` in iteration 1 below comes from a void run and is kept for context
+only. The refusal is **Windows-only** — the same
 minimal shape opens clean on Word for Mac — so the `Error` / `Observed` grade
 rests solely on the Windows oracle measurements below (no Mac record is cited
 for this grade).

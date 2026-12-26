@@ -200,10 +200,10 @@ enum ReadReason {
 impl ReadReason {
     fn message(self) -> &'static str {
         match self {
-            Self::MainXmlIncomplete => "the main document XML was not fully examined",
+            Self::MainXmlIncomplete => "the main document XML was not fully examined or contains reported XML corruption",
             Self::MainUnsupportedRoot => "the main document root element is not a supported Transitional w:document",
-            Self::CustomXmlIncomplete => "custom-properties XML was not fully examined",
-            Self::NumberingXmlIncomplete => "numbering XML was not fully examined",
+            Self::CustomXmlIncomplete => "custom-properties XML was not fully examined or contains reported XML corruption",
+            Self::NumberingXmlIncomplete => "numbering XML was not fully examined or contains reported XML corruption",
         }
     }
 }

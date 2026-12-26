@@ -43,8 +43,15 @@ that.
 
 One defect per file, built by `make_calibration.py` on a rich valid
 control (tracked changes, comment, footnote, header, bookmark pair,
-custom style, embedded picture). Word for the web outcomes for every
-fixture are recorded in EVIDENCE.md.
+custom style, embedded picture). Word for the web outcomes for fixtures
+`00`–`26` are recorded in EVIDENCE.md (calibration batches 1 and 2); it
+records no Word for the web outcome for the later fixtures.
+
+`30-markfinal-2bullets.docx` is not reproducible from
+`make_calibration.py`, which builds only `00`–`26`. The commit that added
+it identifies it as the clean-room synthetic `S1-trigger.docx` from
+`reubgr/word-oracles` branch `build/8261-cleanroom` (leg record `bef68dbf`)
+and names no generator, so none is established here.
 
 | File | Rule | Defect | Size (bytes) | SHA-256 |
 |---|---|---|---|---|

@@ -818,7 +818,7 @@ fn assert_s1_established_for_flag(report: &Report, flag: bool) {
 }
 
 #[test]
-fn n1_shadowed_duplicate_choice_preserves_established_pair() {
+fn n1_shadowed_duplicate_choice_withholds() {
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
 
     // First Choice requires w14 (2 bullets), second Choice requires the same w14 binding (1 bullet,
@@ -858,7 +858,7 @@ fn n1_shadowed_duplicate_choice_preserves_established_pair() {
 }
 
 #[test]
-fn n1_complementary_sibling_and_nested_alternate_blocks_establish_pair() {
+fn n1_complementary_sibling_and_nested_alternate_blocks_withhold_pair() {
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
 
     // Two sibling blocks sharing w14: one supplies the pair in Choice and empty Fallback, the other
@@ -996,7 +996,7 @@ fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_ne
 }
 
 #[test]
-fn n3_whitespace_character_data_inside_alternate_content_preserves_pair() {
+fn n3_whitespace_character_data_inside_alternate_content_withholds_pair() {
     let (prefix, b0, b1, suffix) = s1_numbering_parts();
 
     // Whitespace-only direct content in any XML serialization withholds under the conservative
