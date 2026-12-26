@@ -20816,10 +20816,14 @@ fn wrapped_inline_source_keeps_the_following_text_below_it_with_exact_spacing() 
     let mut d = Document::new();
     d.body = vec![wordcraft_doc::para_block(p)];
     let layout = lay(&d);
-    let para = layout.pages[0].items.iter().find_map(|item| match item {
-        Placed::Lines { para, .. } => Some(para),
-        _ => None,
-    }).unwrap();
+    let para = layout.pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Lines { para, .. } => Some(para),
+            _ => None,
+        })
+        .unwrap();
     let math = &para.maths[0].1;
     assert!(math.slots.iter().any(|slot| slot.y < 0.0));
     assert!(para.lines[0].baseline + math.descent <= para.lines[1].top + 0.01);
