@@ -31,6 +31,7 @@ mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
+mod start_failure;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1121,6 +1122,10 @@ fn main() -> eframe::Result {
     // The app is dropped by now: whatever it saved on the way out is in the store.
     if let Err(e) = exit_settings.lock().flush() {
         log::warn!("preferences: {e}");
+    }
+    // Say why instead of exiting silently (`start_failure`).
+    if let Err(e) = &result {
+        start_failure::report(e);
     }
     result
 }
