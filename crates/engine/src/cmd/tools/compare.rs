@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
@@ -3666,22 +3666,37 @@ fn tok_run_list<'a>(text: &str, runs: &TokRuns<'a>) -> Vec<(usize, &'a CharProps
     }
 }
 
-/// The portion of each run inside a token's byte range.
-fn token_slice<'a>(runs: &[(usize, &'a CharProps)], range: std::ops::Range<usize>) -> Vec<(usize, &'a CharProps)> {
-    let mut start = 0;
-    runs.iter()
-        .filter_map(|&(len, props)| {
-            let end = start + len;
-            let overlap = end.min(range.end).saturating_sub(start.max(range.start));
-            start = end;
-            (overlap > 0).then_some((overlap, props))
-        })
-        .collect()
+/// Consume a prefix of the remaining runs. A token can contain many tabs and many
+/// formatting changes, so each piece starts where the previous one ended.
+fn take_token_runs<'a>(runs: &mut VecDeque<(usize, &'a CharProps)>, mut len: usize) -> Vec<(usize, &'a CharProps)> {
+    let mut slice = Vec::new();
+    while len > 0 {
+        let Some((size, props)) = runs.pop_front() else { break };
+        let used = size.min(len);
+        slice.push((used, props));
+        if used < size {
+            runs.push_front((size - used, props));
+        }
+        len -= used;
+    }
+    slice
 }
 
-/// #12100: a matched word can include a different separator. Keep the word
-/// and any common trailing spaces matched. Only the changed part needs the
-/// two sides of the existing edit, so Reject All can recover the original.
+/// The gaps before, between and after the words used by CompareOptions::key.
+/// Include empty end gaps so a newly added leading or trailing separator lines up too.
+fn separators(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut start = 0;
+    text.split_whitespace().map(str::len).chain(std::iter::once(0)).map(move |word_len| {
+        let end = text.len() - text[start..].trim_start().len();
+        let gap = start..end;
+        start = end + word_len;
+        gap
+    })
+}
+
+/// #12100, #12163: when an adjacent word changed, Reject All must recover the original
+/// separators in a matched token, even tabs and no-break spaces inside it. The two sides
+/// have the same normalized words but may have different byte lengths.
 fn emit_separator_change(
     doc: &mut Document,
     ctx: &mut DiffCtx<'_>,
@@ -3690,32 +3705,34 @@ fn emit_separator_change(
     (b, runs_b): (&str, &TokRuns<'_>),
     fallback: (&CharProps, &CharProps),
 ) {
-    // The words match as compared, so they may differ in case (and in byte length): each side has
-    // its own word end.
-    let (prefix_a, prefix_b) = (a.trim_end().len(), b.trim_end().len());
-    let suffix: usize = a[prefix_a..].chars().rev().zip(b[prefix_b..].chars().rev()).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum();
-    let (end_a, end_b) = (a.len() - suffix, b.len() - suffix);
-    let (runs_a, runs_b) = (tok_run_list(a, runs_a), tok_run_list(b, runs_b));
-    let (del, ins, plain_revised) = (ctx.del, ctx.ins, ctx.plain_revised);
-    let mut same = |p: &mut Paragraph, range_a: std::ops::Range<usize>, range_b: std::ops::Range<usize>| {
-        let left = token_slice(&runs_a, range_a.clone());
-        let right = token_slice(&runs_b, range_b.clone());
-        emit_same_multi(doc, ctx, p, (&a[range_a], &left), (&b[range_b], &right), fallback, None);
-    };
-    same(p, 0..prefix_a, 0..prefix_b);
-    let old = token_slice(&runs_a, prefix_a..end_a);
-    // Plain revised text has no formatting of its own: the inserted bytes take that of the
-    // original run they stand at, like the matched pieces around them.
-    let new = if plain_revised {
-        let src = advance_run(&runs_a, &mut 0, &mut 0, prefix_a, fallback.0);
-        if end_b > prefix_b { vec![(end_b - prefix_b, src)] } else { Vec::new() }
-    } else {
-        token_slice(&runs_b, prefix_b..end_b)
-    };
-    emit_tok_runs(p, &a[prefix_a..end_a], &TokRuns::Multi(old.into_boxed_slice()), |props| CharProps { del: Some(del), ..strip_char_props(props) });
-    emit_tok_runs(p, &b[prefix_b..end_b], &TokRuns::Multi(new.into_boxed_slice()), |props| CharProps { ins: Some(ins), ..strip_char_props(props) });
-    if suffix > 0 {
-        same(p, end_a..a.len(), end_b..b.len());
+    let mut left = VecDeque::from(tok_run_list(a, runs_a));
+    let mut right = VecDeque::from(tok_run_list(b, runs_b));
+    let last = left.back().map_or(fallback.0, |&(_, props)| props);
+    let mut from_a = 0;
+    let mut from_b = 0;
+    let changes = separators(a).zip(separators(b)).filter(|(x, y)| a[x.clone()] != b[y.clone()]);
+    // The final empty pair flushes the remaining matched text, including any common suffix.
+    for (x, y) in changes.chain(std::iter::once((a.len()..a.len(), b.len()..b.len()))) {
+        let suffix: usize = a[x.clone()].chars().rev().zip(b[y.clone()].chars().rev()).take_while(|(c, d)| c == d).map(|(c, _)| c.len_utf8()).sum();
+        let (end_a, end_b) = (x.end - suffix, y.end - suffix);
+        let same_a = take_token_runs(&mut left, x.start - from_a);
+        let same_b = take_token_runs(&mut right, y.start - from_b);
+        if !same_b.is_empty() {
+            emit_same_multi(doc, ctx, p, (&a[from_a..x.start], &same_a), (&b[from_b..y.start], &same_b), fallback, None);
+        }
+        let old = take_token_runs(&mut left, end_a - x.start);
+        let new = take_token_runs(&mut right, end_b - y.start);
+        // Plain revised text takes the formatting of the original run at the insertion.
+        let src = old.first().or_else(|| left.front()).map_or(last, |&(_, props)| props);
+        emit_tok_runs(p, &a[x.start..end_a], &TokRuns::Multi(old.into_boxed_slice()), |props| CharProps {
+            del: Some(ctx.del),
+            ..strip_char_props(props)
+        });
+        emit_tok_runs(p, &b[y.start..end_b], &TokRuns::Multi(new.into_boxed_slice()), |props| CharProps {
+            ins: Some(ctx.ins),
+            ..strip_char_props(if ctx.plain_revised { src } else { props })
+        });
+        (from_a, from_b) = (end_a, end_b);
     }
 }
 

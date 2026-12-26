@@ -4345,6 +4345,13 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
         ("start old same\tend", "start new same\t end", true),
         ("start old same\t end", "start new same\tend", true),
         ("start old same\u{a0} end", "start new same\t end", true),
+        ("start old same\tend", "start new same\t\tend", true),
+        ("start old same\t\tend", "start new same\tend", true),
+        ("start old same\u{a0}end", "start new same\tend", true),
+        ("start old \tsame end", "start new \t\tsame end", true),
+        ("start old same\tend", "start new \tsame\u{a0}end", true),
+        ("start old \tsame\tx\u{a0}end\t ", "start new same\t\tx\tend ", true),
+        ("start old \u{212a}same\tend", "start new ksame\u{a0}end", false),
         // Case is ignored too, so the word is the revised one on both resolutions.
         ("start old Same end", "start new same\t end", false),
         ("start old Same\t end", "start new same end", false),
@@ -4370,7 +4377,7 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
             .unwrap();
             // Without the space after a tab, the word tokenizer keeps "same\tend"
             // together. Only check the matched word when both sides split here.
-            if before.ends_with(" end") && after.ends_with(" end") {
+            if before.ends_with(" end") == after.ends_with(" end") {
                 let p = s.doc.body[0].as_para().unwrap();
                 let word = p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1;
                 assert!(word.ins.is_none() && word.del.is_none(), "{before:?} → {after:?}");
