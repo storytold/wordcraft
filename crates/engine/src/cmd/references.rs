@@ -26,6 +26,8 @@ pub use fields::{
 pub(crate) use fields::{page_at, page_formats, page_label, page_text, refresh_template_fields};
 pub(super) use notes::note_options;
 use notes::{note, note_refs};
+pub(super) use numbers::in_merged_cell;
+pub(crate) use properties::bookmark_holds_equation;
 pub use properties::{bookmark_text, date_picture};
 #[cfg(test)]
 use toc::cached_toc_tabs;

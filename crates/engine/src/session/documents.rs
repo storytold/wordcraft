@@ -378,7 +378,7 @@ impl Session {
         } = d;
         swap(&mut self.doc, doc);
         swap(&mut self.sel, sel);
-        swap(&mut self.view, view);
+        self.swap_view_state(view);
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
@@ -719,7 +719,7 @@ impl Session {
             s.redo = redo;
             s.typing_open = typing_open;
             s.undo_evicted = evicted;
-            s.column = column;
+            (s.column, s.column_mode) = column;
         });
     }
 }

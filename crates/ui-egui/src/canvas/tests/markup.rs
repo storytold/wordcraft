@@ -1461,7 +1461,7 @@ fn the_rows_for_the_word_clicked_go_when_it_does() {
         change(&mut h);
         steps(&mut h, 3);
         assert!(menu_entry(&h, "Ignore All").is_none(), "{name}: the rows are gone");
-        assert!(menu_entry(&h, "Keep Text Only").is_some(), "{name}: the menu is still open");
+        assert!(menu_entry(&h, "Paste Special…").is_some(), "{name}: the menu is still open");
     }
 }
 
@@ -1477,7 +1477,7 @@ fn the_rows_for_the_word_at_the_caret_go_when_it_is_typed_into() {
     h.event(egui::Event::Text("x".into()));
     steps(&mut h, 3);
     assert_menu(&h, &["Ignore All"], false);
-    assert_menu(&h, &["Keep Text Only"], true);
+    assert_menu(&h, &["Paste Special…"], true);
 }
 
 /// The same word elsewhere has the same synonyms, but it is another word: Synonyms stays while the
@@ -1492,7 +1492,7 @@ fn the_synonyms_go_when_the_caret_goes_to_the_same_word_elsewhere() {
         steps(&mut h, 3);
         assert_menu(&h, &["Synonyms"], there);
     }
-    assert_menu(&h, &["Keep Text Only"], true);
+    assert_menu(&h, &["Paste Special…"], true);
 }
 
 /// The word clicked in a selection is told by more than its place and its synonyms: when an agent
@@ -1517,7 +1517,7 @@ fn the_rows_for_the_word_clicked_go_when_another_occurrence_takes_its_place() {
         steps(&mut h, 3);
         assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), format!("A {word} cat."), "{row}: the text");
         assert_menu(&h, &[row], false);
-        assert_menu(&h, &["Keep Text Only"], true);
+        assert_menu(&h, &["Paste Special…"], true);
     }
 }
 
@@ -1539,7 +1539,7 @@ fn the_rows_for_the_word_at_the_caret_go_when_the_text_of_its_paragraph_changes(
         steps(&mut h, 3);
         assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text.replacen(from, to, 1));
         assert_menu(&h, &[row], false);
-        assert_menu(&h, &["Keep Text Only"], true);
+        assert_menu(&h, &["Paste Special…"], true);
     }
 }
 

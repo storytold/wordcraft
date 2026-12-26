@@ -111,7 +111,7 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 });
             },
         )
-        .closed;
+        .and_then(|menu| menu.closed);
         // A closed menu leaves no preview behind: its body no longer runs to clear it.
         if closed.is_some() {
             ui.data_mut(|data| data.remove::<(egui::Rect, (usize, usize))>(last_hover));

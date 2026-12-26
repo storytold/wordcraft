@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
+use craft::keymap::Mods;
 use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
@@ -76,6 +77,20 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
             app.session.find.clear_results();
             app.nav_results_gen = None;
         }
+    }
+    // Enter goes to the next result and Shift+Enter to the previous one, as Find Next and Find Previous do (#5019). With
+    // Ctrl, Cmd or Alt held, Enter is another command's key (Page Break), and the field reports it all the same.
+    let step = match out.submit_mods {
+        Mods::NONE => Some("edit.findNext"),
+        Mods::SHIFT => Some("edit.findPrevious"),
+        _ => None,
+    };
+    if let Some(step) = step
+        && out.submitted
+        && !q.is_empty()
+    {
+        let _ = app.run(step, json!({"text": q}));
+        app.nav_results_gen = Some(app.session.find.results_gen);
     }
 }
 
@@ -163,13 +178,17 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
             None => ListRow::new(String::new()),
         },
     );
-    for at in out.events.iter().filter_map(picked_row) {
-        if let Some((a, b)) = results.get(at) {
-            // Also when the match is selected already: the search box went to it, or the row is picked again.
-            if app.run("select.range", json!({"anchor": a, "focus": b})).is_ok() {
-                crate::mini_toolbar::put_away(app);
-            }
-        }
+    // A click or Space on the selected row reports Picked without changing the list selection.
+    // The document selection may have moved since the last pick. Follow only the last event if
+    // the same gesture also activated the row.
+    let picked = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Picked { key, .. } => Some(*key),
+        _ => picked_row(event),
+    });
+    if let Some((a, b)) = picked.and_then(|at| results.get(at))
+        && app.run("select.range", json!({"anchor": a, "focus": b})).is_ok()
+    {
+        crate::mini_toolbar::put_away(app);
     }
 }
 
