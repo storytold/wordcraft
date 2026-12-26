@@ -2,22 +2,54 @@ use super::format::fmt;
 use super::{CmdError, CmdResult, LineSpacing, ListKind, NumRef, ParaProps, Session, Style, StyleKind, Value, json, p, sel_result};
 use std::sync::Arc;
 
+/// Split selected paragraphs into skipped blanks and paragraphs to format as a list.
+/// Blanks are skipped only beside text: a caret in an empty paragraph or a selection of
+/// only blank paragraphs still gets the list.
+pub(in crate::cmd) fn partition_list_paths(s: &Session) -> (wordcraft_doc::StoryRef, Vec<wordcraft_doc::Path>, Vec<wordcraft_doc::Path>) {
+    let story = s.sel.ordered().0.story;
+    let selected = crate::cmd::selected_paths(s);
+    let is_blank = |path: &wordcraft_doc::Path| s.doc.para(story, path).is_some_and(|x| x.is_empty());
+    let skip_blank = s.prefs.skip_blank_list_paragraphs && !selected.iter().all(is_blank);
+    let (blanks, targets) = selected.into_iter().partition(|path| skip_blank && is_blank(path));
+    (story, blanks, targets)
+}
+
+/// Remove direct list numbering and indents (and `ListParagraph` when unnumbered) from `p`.
+pub(super) fn clear_list_props(p: &mut ParaProps, keep_list_style: bool) {
+    p.numbering = Some(NumRef { num: 0, level: 0 });
+    p.indent_left = None;
+    p.indent_first = None;
+    p.indent_left_chars = None;
+    p.indent_first_chars = None;
+    if p.style.as_deref() == Some("ListParagraph") && !keep_list_style {
+        p.style = None;
+    }
+}
+
+/// Clear any existing list marker from skipped blank paragraphs so no old bullet or number stays
+/// among the new list.
+pub(in crate::cmd) fn clear_skipped_blanks(s: &mut Session, story: wordcraft_doc::StoryRef, blanks: &[wordcraft_doc::Path]) -> Result<(), CmdError> {
+    let keep_list_style = s.doc.styles.resolve_para(&ParaProps { style: Some("ListParagraph".into()), ..Default::default() }).numbering.is_some();
+    for path in blanks {
+        let para = s.doc.para(story, path);
+        if para.is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)) {
+            let para = s.doc.para_mut(story, path)?;
+            clear_list_props(&mut para.props, keep_list_style);
+            para.touch();
+        }
+    }
+    Ok(())
+}
+
 /// Toggle lists using effective paragraph numbering; an explicit off request removes numbering.
 pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
     let a = s.sel.ordered().0;
-    let selected = crate::cmd::selected_paths(s);
-    // Blanks are skipped only beside text: a caret in an empty paragraph starts a list there, and
-    // empty table cells selected on their own (a column for row numbers) are numbered.
-    let is_blank = |path: &wordcraft_doc::Path| s.doc.para(a.story, path).is_some_and(|x| x.is_empty());
-    let skip_blank = s.prefs.skip_blank_list_paragraphs && !selected.iter().all(is_blank);
-    let (blank_paths, list_paths): (Vec<_>, Vec<_>) = selected.iter().partition(|path| skip_blank && is_blank(path));
+    let (story, blank_paths, list_paths) = partition_list_paths(s);
     // Toggle: if every paragraph the list applies to already has this kind of list, remove it.
-    let current: Vec<Option<NumRef>> = list_paths
-        .iter()
-        .map(|p| s.doc.para(a.story, p).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0))
-        .collect();
+    let current: Vec<Option<NumRef>> =
+        list_paths.iter().map(|p| s.doc.para(story, p).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0)).collect();
     let same_kind = |n: &NumRef| {
         let want = wordcraft_doc::numbering::levels_for(kind);
         // Is the list's level `i` (with this list's own overrides) the preset's level `i`?
@@ -39,19 +71,9 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
         level_is(n.level, named) && (!named || !one_kind_throughout || level_is(0, true))
     };
     let remove = off || (!current.is_empty() && current.iter().all(|n| n.as_ref().is_some_and(same_kind)));
-    let keep_list_style = s.doc.styles.resolve_para(&ParaProps { style: Some("ListParagraph".into()), ..Default::default() }).numbering.is_some();
-    let clear_list = |p: &mut ParaProps| {
-        p.numbering = Some(NumRef { num: 0, level: 0 });
-        p.indent_left = None;
-        p.indent_first = None;
-        p.indent_left_chars = None;
-        p.indent_first_chars = None;
-        if p.style.as_deref() == Some("ListParagraph") && !keep_list_style {
-            p.style = None;
-        }
-    };
     if remove {
-        return fmt(s, &clear_list);
+        let keep_list_style = s.doc.styles.resolve_para(&ParaProps { style: Some("ListParagraph".into()), ..Default::default() }).numbering.is_some();
+        return fmt(s, &|p| clear_list_props(p, keep_list_style));
     }
     // Continue the list of the previous paragraph if it has the same kind; else a new list.
     let prev_num = s
@@ -69,17 +91,9 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
             _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
         },
     };
-    // A skipped blank that was in a list leaves it, so no old bullet is left among the new numbers.
-    for path in blank_paths {
-        let para = s.doc.para(a.story, path);
-        if para.is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)) {
-            let para = s.doc.para_mut(a.story, path)?;
-            clear_list(&mut para.props);
-            para.touch();
-        }
-    }
+    clear_skipped_blanks(s, story, &blank_paths)?;
     for path in list_paths {
-        let para = s.doc.para_mut(a.story, path)?;
+        let para = s.doc.para_mut(story, &path)?;
         let level = para.props.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
         para.props.numbering = Some(NumRef { num, level });
         para.props.indent_left = None;
