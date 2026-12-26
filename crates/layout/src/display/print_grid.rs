@@ -234,16 +234,26 @@ impl Edge {
     }
 }
 
-/// The edges of the table cells among a page's items, from the top down, and the borders that
-/// close a table whose last row has room for them.
+/// An outer edge of a vertical border: its place in the layout and as drawn, and how far it runs.
+struct Side {
+    x: f32,
+    drawn: f32,
+    top: f32,
+    bottom: f32,
+}
+
+/// The edges of the table cells among a page's items, from the top down, the borders that close a
+/// table whose last row has room for them, and the outer edges of the vertical borders, from left
+/// to right.
 pub(super) struct RowEdges {
     edges: Vec<Edge>,
     closing: HashSet<*const Placed>,
+    sides: Vec<Side>,
 }
 
 impl RowEdges {
     pub(super) fn new(doc: &Document, lists: [&[Placed]; 3]) -> RowEdges {
-        let (mut edges, mut closing) = (Vec::new(), HashSet::new());
+        let (mut edges, mut closing, mut sides) = (Vec::new(), HashSet::new(), Vec::new());
         for items in lists {
             // A cell comes right after its borders: going backwards, it is the last one met.
             let mut own: Option<Edge> = None;
@@ -259,12 +269,27 @@ impl RowEdges {
                     Placed::Rule { x0, y0, x1, y1, .. } if y0 == y1 && own.as_ref().is_some_and(|e| e.under(*y0, *x0, *x1)) => {
                         closing.insert(std::ptr::from_ref(it));
                     }
+                    Placed::Rule { x0, y0, x1, y1, border } if x0 == x1 && super::page::border_stroke(border.style) == Stroke::Solid => {
+                        let width = super::rule_width(border);
+                        let (left, thick) = (round(x0 - width / 2.0), whole(width));
+                        let side = |x, drawn| Side { x, drawn, top: *y0, bottom: *y1 };
+                        sides.extend([side(x0 - width / 2.0, left), side(x0 + width / 2.0, left + thick)]);
+                    }
                     _ => {}
                 }
             }
         }
         edges.sort_by(|a, b| a.y.total_cmp(&b.y));
-        RowEdges { edges, closing }
+        sides.sort_by(|a, b| a.x.total_cmp(&b.x));
+        RowEdges { edges, closing, sides }
+    }
+
+    /// Where a horizontal border at `y` that ends at `x` does so as drawn: at the outer edge of the
+    /// vertical border it meets there, which is rounded by its other edge.
+    fn end(&self, x: f32, y: f32) -> f32 {
+        let from = self.sides.partition_point(|s| s.x < x - Edge::NEAR);
+        let mut here = self.sides.iter().skip(from).take_while(|s| s.x <= x + Edge::NEAR);
+        here.find(|s| s.top - Edge::NEAR <= y && y <= s.bottom + Edge::NEAR).map_or_else(|| round(x), |s| s.drawn)
     }
 
     /// How far above `y` the horizontal border `it` there, `width` wide from `x0` to `x1`, starts.
@@ -284,9 +309,10 @@ impl RowEdges {
         let Draw::Line { x0, y0, x1, y1, width, stroke: Stroke::Solid, .. } = line else { return };
         let thick = whole(*width);
         if (*y0 - *y1).abs() < 0.01 {
-            *y0 = round(*y0 - self.above(it, *y0, (*x0, *x1), *width)) + thick / 2.0;
+            let y = *y0;
+            *y0 = round(y - self.above(it, y, (*x0, *x1), *width)) + thick / 2.0;
             *y1 = *y0;
-            (*x0, *x1) = (round(*x0), round(*x1));
+            (*x0, *x1) = (self.end(*x0, y), self.end(*x1, y));
         } else if (*x0 - *x1).abs() < 0.01 {
             *x0 = round(*x0 - *width / 2.0) + thick / 2.0;
             *x1 = *x0;

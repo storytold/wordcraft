@@ -343,3 +343,26 @@ fn borders_that_meet_go_by_their_own_rows() {
     let [_, closing, _, around, ..] = across.as_slice() else { panic!("{across:?}") };
     assert!((closing.0 - around.0).abs() < 0.01 && near(closing.2) && near(around.1), "{across:?}");
 }
+
+/// A horizontal border ends at the outer edges of the vertical ones it meets, wherever those are
+/// rounded to: Word's PDFs have the corner no wider than the vertical border.
+#[test]
+fn borders_close_at_the_corners() {
+    crate::test_fonts();
+    for width in [300.0, 300.1, 300.2, 300.35, 300.45] {
+        let line = Some(Border::single(2.1));
+        let mut table = Table::new(2, 2, width);
+        table.props.borders = Some(Borders { top: line, bottom: line, left: line, right: line, between: line, inside_v: line });
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(table))];
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        let (page, shown) = (&l.pages[0], ItemDisplay::new(&d, &l.pages[0]));
+        let (mut ends, mut edges) = (Vec::new(), Vec::new());
+        for it in page.items.iter().filter(|it| matches!(it, crate::Placed::Rule { .. })) {
+            let draws = shown.draws(it, &DisplayOptions { print_grid: true, ..Default::default() });
+            let [Draw::Line { x0, x1, width, .. }] = draws.as_slice() else { panic!("{draws:?}") };
+            if x0 == x1 { edges.extend([x0 - width / 2.0, x0 + width / 2.0]) } else { ends.extend([*x0, *x1]) }
+        }
+        assert!(!ends.is_empty() && ends.iter().all(|e| edges.contains(e)), "{width}: ends {ends:?}, edges {edges:?}");
+    }
+}
