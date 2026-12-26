@@ -335,8 +335,7 @@ fn stored_page_numbers_ignore_hidden_text_shown_in_the_editor() {
     }
 }
 
-#[test]
-fn stored_page_numbers_ignore_field_codes_shown_in_the_editor() {
+fn page_reference_after_empty_fields() -> Session {
     let mut doc = wordcraft_doc::Document::from_text("\nHeading");
     let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     for i in 0..200 {
@@ -355,6 +354,12 @@ fn stored_page_numbers_ignore_field_codes_shown_in_the_editor() {
     run(&mut s, "styles.apply", json!({"style": "Heading 1"}));
     run(&mut s, "caret.docEnd", json!({}));
     run(&mut s, "insert.crossReference", json!({"to": "heading", "target": "Heading", "show": "page"}));
+    s
+}
+
+#[test]
+fn stored_page_numbers_ignore_field_codes_shown_in_the_editor() {
+    let mut s = page_reference_after_empty_fields();
     let printed = field_results(&s, "PAGEREF");
     assert_eq!(printed, ["1"]);
     run(&mut s, "view.fieldCodes", json!({"value": true}));
@@ -362,6 +367,24 @@ fn stored_page_numbers_ignore_field_codes_shown_in_the_editor() {
     run(&mut s, "references.updateFields", json!({"all": true}));
     assert_eq!(field_results(&s, "PAGEREF"), printed);
     assert!(s.view.field_codes);
+}
+
+#[test]
+fn stored_page_numbers_ignore_individually_toggled_field_codes() {
+    let mut s = page_reference_after_empty_fields();
+    let printed = field_results(&s, "PAGEREF");
+    let anchor = wordcraft_doc::Pos::body(0, 0);
+    let end = s.doc.para_at(&anchor).unwrap().len();
+    s.sel = crate::Selection { anchor, focus: wordcraft_doc::Pos::body(0, end) };
+    run(&mut s, "fields.toggleCode", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    assert!(!s.view.field_codes);
+    assert!(s.layout().pages.len() > 1, "the codes push the heading onto another page");
+    assert_eq!(s.page_layout().pages.len(), 1, "the editor layout cannot supply stored page numbers");
+    assert!(s.layout().pages.len() > 1, "the editor keeps its own layout");
+    run(&mut s, "references.updateFields", json!({"all": true}));
+    assert_eq!(field_results(&s, "PAGEREF"), printed);
+    assert!(s.layout().pages.len() > 1, "the editor still shows the toggled codes");
 }
 
 /// Web Layout, Draft and Outline lay the document out as one continuous page; the page numbers

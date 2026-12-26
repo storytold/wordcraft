@@ -16,12 +16,13 @@ impl Session {
     /// [`Session::layout`] as Print Layout lays the document out, whatever view is showing: where
     /// page numbers stored in the document come from (#9871), since Web Layout, Draft and Outline
     /// have one continuous page. Showing hidden text or field codes is also a display choice
-    /// (#9899). The view's own layout stays cached beside it.
+    /// (#9899), including codes toggled one field at a time (#12138). The view's own layout stays
+    /// cached beside it.
     pub(crate) fn page_layout(&mut self) -> Arc<DocLayout> {
         let (mode, read_mode) = (self.view.mode, self.view.read_mode);
         (self.view.mode, self.view.read_mode) = (ViewMode::Print, false);
         let typing = self.typing_word();
-        let l = self.layout_with_visibility(typing, (false, false));
+        let l = self.layout_with_visibility(typing, (false, None));
         (self.view.mode, self.view.read_mode) = (mode, read_mode);
         l
     }
@@ -59,11 +60,11 @@ impl Session {
     }
     /// [`Session::layout`] with `typing` as the word being typed.
     fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>) -> Arc<DocLayout> {
-        let shown = (self.view.marks || self.prefs.marks.hidden, self.view.field_codes);
+        let shown = (self.view.marks || self.prefs.marks.hidden, Some(self.view.field_codes));
         self.layout_with_visibility(typing, shown)
     }
 
-    fn layout_with_visibility(&mut self, typing: Option<wordcraft_layout::TypingWord>, shown: (bool, bool)) -> Arc<DocLayout> {
+    fn layout_with_visibility(&mut self, typing: Option<wordcraft_layout::TypingWord>, shown: (bool, Option<bool>)) -> Arc<DocLayout> {
         let LayoutOptions { view: mode, web_width: width, read_height: height, .. } = self.view_layout_options();
         let spacing = if self.view.read_mode { self.view.read_line_spacing.map(f32::to_bits) } else { None };
         // Deletions in balloons depend on the view (the Comments pane, Read Mode, side by side), so
@@ -109,7 +110,8 @@ impl Session {
             proofing: self.view.proofing,
             numeral: self.view.numeral.resolve(SYSTEM_LOCALE.get().map(String::as_str)),
             comment_balloons: false,
-            field_codes: shown.1,
+            field_codes: shown.1.unwrap_or(false),
+            ignore_field_code_toggles: shown.1.is_none(),
             outline: outline.clone(),
             proof: wordcraft_layout::ProofOptions { grammar: self.prefs.mark_grammar, spelling: self.prefs.spelling() },
             typing_word: typing,

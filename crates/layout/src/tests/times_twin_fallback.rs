@@ -94,7 +94,7 @@ fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
         label: None,
         fields,
         show_hidden: false,
-        field_codes: false,
+        field_codes: Some(false),
         hide_deleted: Default::default(),
         table: None,
         proofing: None,

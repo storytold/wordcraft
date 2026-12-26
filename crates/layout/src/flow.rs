@@ -1833,7 +1833,7 @@ fn para_ahead_or_lay(ctx: &mut Ctx, p: &Paragraph, width: f32, label: Option<(St
                 label,
                 fields: &ctx.fields,
                 show_hidden: ctx.opts.show_hidden,
-                field_codes: ctx.opts.field_codes,
+                field_codes: ctx.opts.field_code_view(),
                 hide_deleted: ctx.opts.hides_deleted(StoryRef::Body),
                 table: None,
                 proofing: None,
