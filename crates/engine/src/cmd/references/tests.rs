@@ -285,12 +285,12 @@ fn below_caption_split_does_not_renumber_a_numbered_picture_paragraph() {
     s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
 
     let numbers = super::numbers::para_numbers(&s.doc);
-    let mut numbered: Vec<_> = numbers.keys().cloned().collect();
+    let mut numbered: Vec<_> = numbers.numbers.keys().cloned().collect();
     numbered.sort_by_key(|p| p.last());
     // The picture paragraph and the item after it are the only list items; the caption and the
     // continuation text are not, so the second item stays number 2.
     assert_eq!(numbered, [Path::top(0), Path::top(3)]);
-    assert!(format!("{:?}", numbers[&Path::top(3)]).contains("values: [2]"), "{:?}", numbers[&Path::top(3)]);
+    assert!(format!("{:?}", numbers.numbers[&Path::top(3)]).contains("values: [2]"), "{:?}", numbers.numbers[&Path::top(3)]);
 }
 
 /// #775: body STYLEREF fields show the nearest paragraph of the style before them.
@@ -1670,8 +1670,8 @@ fn output_counts_locked_seq_fields_and_not_deleted_ones() {
 }
 
 /// Printed or exported, a REF to a bookmark the document doesn't have shows Word's error
-/// (measured in Word for Windows: "Error! Reference source not found."); the editor and the
-/// document keep the stored result, and a REF showing "above" or "below" (`\p`) keeps it too.
+/// (measured in Word for Windows: "Error! Reference source not found."), also one showing
+/// "above" or "below" (`\p`); the editor and the document keep the stored result.
 #[test]
 fn output_shows_words_error_for_a_reference_to_a_missing_bookmark() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("See "));
@@ -1697,7 +1697,7 @@ fn output_shows_words_error_for_a_reference_to_a_missing_bookmark() {
             })
             .collect()
     };
-    assert_eq!(shown(&s.export_layout()), [REFERENCE_NOT_FOUND, "stale"]);
+    assert_eq!(shown(&s.export_layout()), [REFERENCE_NOT_FOUND, REFERENCE_NOT_FOUND]);
     assert_eq!(shown(&s.layout()), ["stale", "stale"], "the editor shows the stored result");
     assert_eq!(fields(&s).iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["stale", "stale"], "the document keeps it");
 }
@@ -1760,11 +1760,11 @@ fn full_context_ref_keeps_an_ancestor_when_the_label_contains_literal_percent_ze
     }
 }
 
-/// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
-/// compute, keeps its stored number when printed or exported rather than show the paragraph's
-/// text; a plain REF to the same bookmark is filled in.
+/// A REF showing the number (`\r`, `\n`, `\w`) of a bookmarked paragraph that has none shows
+/// 0 when printed or exported, as Word does, never the paragraph's text; a plain REF to the same
+/// bookmark shows the text.
 #[test]
-fn output_keeps_paragraph_number_references_as_stored() {
+fn output_shows_zero_for_number_references_to_an_unnumbered_paragraph() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Target heading\nRefs "));
     s.run("select.text", &json!({"text": "Target heading"})).unwrap();
     s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
@@ -1782,7 +1782,7 @@ fn output_keeps_paragraph_number_references_as_stored() {
         }
     }
     para.touch();
-    let out = output_fields(&s.doc).expect("the plain REF changes");
+    let out = output_fields(&s.doc).expect("the stale results change");
     let results: Vec<String> = out
         .para(StoryRef::Body, &last)
         .unwrap()
@@ -1793,7 +1793,7 @@ fn output_keeps_paragraph_number_references_as_stored() {
             _ => None,
         })
         .collect();
-    assert_eq!(results, ["2.1", "2.1", "2.1", "Target heading"]);
+    assert_eq!(results, ["0", "0", "0", "Target heading"]);
 }
 
 /// The results of the fields in the paragraph at `path` of `d`.

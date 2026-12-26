@@ -1,6 +1,6 @@
 use crate::cmd::table_formula::{FormulaBookmarks, evaluate_field_with_bookmarks};
 
-use super::numbers::{body_bookmark_paths, para_numbers, ref_number};
+use super::numbers::{body_bookmarks, para_numbers, ref_paragraph_result};
 use super::properties::{
     bookmark_ends_in_its_paragraph, bookmark_holds_equation, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg,
     new_property_value, set_summary_property, summary_property, text_result,
@@ -290,8 +290,11 @@ pub const REFERENCE_NOT_FOUND: &str = "Error! Reference source not found.";
 
 /// The fresh results of the body's unlocked REF fields as output shows them: the bookmark's
 /// text, or Word's error when the document lacks the bookmark (measured in Word for Windows);
-/// `\p` ("above" or "below") and the paragraph number switches `\r`, `\n` and `\w` keep the
-/// stored result, and so does a REF to a bookmark that ends in a later paragraph: Word shows such
+/// with `\r`, `\n` or `\w`, the number of the body paragraph the bookmark starts in, and with `\p`
+/// "above" or "below" (after the number with a number switch), as F9 computes them (Word's output
+/// computes them too, measured in Word for Windows; such a REF to a bookmark outside the body
+/// keeps its stored result, see [`ref_paragraph_result`] for the others). A REF showing the
+/// bookmark's text keeps its stored result when the bookmark ends in a later paragraph: Word shows such
 /// a bookmark's paragraphs as paragraphs of the result, which a field's one-paragraph result
 /// can't hold (measured in Word for Windows). A REF to a bookmark holding an equation keeps it too:
 /// a plain text result can't show the equation, only its linear source. A bookmark in a header,
@@ -309,13 +312,15 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
     }
     // A bookmark's text, `None` when it ends in a later paragraph.
     let mut texts: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+    // Built once, when a paragraph number or position is asked for.
+    let mut numbers = None;
     for path in doc.para_paths(StoryRef::Body) {
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        // The objects' offsets, found once for a paragraph that needs one.
+        let mut offsets: Option<Vec<usize>> = None;
         for (k, o) in p.objects.iter().enumerate() {
             let InlineObject::Field { instr, locked: false, .. } = o else { continue };
-            // `\r`, `\n` and `\w` show the bookmarked paragraph's number, which isn't computed
-            // here: those keep their stored result rather than print the paragraph's text.
-            if wordcraft_layout::fields::field_name(instr) != "REF" || ['p', 'r', 'n', 'w'].iter().any(|&sw| has_switch(instr, sw)) {
+            if wordcraft_layout::fields::field_name(instr) != "REF" {
                 continue;
             }
             let f = FieldCode::parse(instr);
@@ -324,6 +329,18 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
                 out.push((StoryRef::Body, path.clone(), k, error.to_string()));
                 continue;
             };
+            if let Some((number, position)) = paragraph_switches(instr) {
+                // Never the paragraph's text: what this can't work out keeps the stored result.
+                if start.story != StoryRef::Body || unsupported_number_switches(instr) {
+                    continue;
+                }
+                let numbers = numbers.get_or_insert_with(|| para_numbers(doc));
+                let off = offsets.get_or_insert_with(|| p.object_offsets()).get(k).copied();
+                if let Some(r) = off.and_then(|off| ref_paragraph_result(numbers, start, Some((&path, off)), number, position)) {
+                    out.push((StoryRef::Body, path.clone(), k, text_result(instr, r)));
+                }
+                continue;
+            }
             let text = texts.entry(target.to_string()).or_insert_with(|| {
                 let source = if start.story == StoryRef::Body { doc } else { stored };
                 (bookmark_ends_in_its_paragraph(source, target, start) && !bookmark_holds_equation(source, target, start))
@@ -426,6 +443,21 @@ pub(crate) fn output_fields_with(doc: &wordcraft_doc::Document, ref_error: &str)
     out
 }
 
+/// For a REF that shows where its bookmark's paragraph is rather than its text: its paragraph
+/// number switch (`\w`, `\r` or `\n`), if any, and whether it has `\p` (above or below). `None`
+/// for a REF that shows the bookmark's text.
+fn paragraph_switches(instr: &str) -> Option<(Option<char>, bool)> {
+    let number = ['w', 'r', 'n'].into_iter().find(|c| has_switch(instr, *c));
+    let position = has_switch(instr, 'p');
+    (number.is_some() || position).then_some((number, position))
+}
+
+/// Whether a paragraph-number REF has `\d` (a separator) or `\t` (the number without its text),
+/// which aren't supported: it keeps its stored result.
+fn unsupported_number_switches(instr: &str) -> bool {
+    has_switch(instr, 'd') || has_switch(instr, 't')
+}
+
 /// Whether `instr` has the one-letter switch `\sw`, also run together with another (`\p\h`).
 fn has_switch(instr: &str, sw: char) -> bool {
     instr.split('\\').skip(1).any(|s| {
@@ -507,9 +539,10 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // The document properties as the fields read and set them (`SUBJECT "New subject"`): a field
     // after one that sets a property shows the new value.
     let mut core = s.doc.core.clone();
-    // Build each body lookup once, only when a supported numeric REF needs it.
+    // Build each lookup once, only when a REF to a paragraph's number or position needs it.
     let mut numbers = None;
-    let mut bookmark_paths = None;
+    let mut body_marks = None;
+    let mut part_marks: Option<std::collections::HashSet<String>> = None;
     let formula_bookmarks = FormulaBookmarks::default();
     let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
@@ -522,6 +555,8 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             continue;
         }
         let mut updates: Vec<(usize, String)> = Vec::new();
+        // The objects' offsets, found once for a paragraph that needs one.
+        let mut offsets: Option<Vec<usize>> = None;
         for (k, o) in p.objects.iter().enumerate() {
             let InlineObject::Field { instr, result, locked: false, .. } = o else { continue };
             // A table formula reads the cells around its own cell again.
@@ -541,39 +576,32 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             let name = wordcraft_layout::fields::field_name(instr);
             match name.as_str() {
                 "DATE" | "TIME" | "CREATEDATE" | "SAVEDATE" | "PRINTDATE" => {
-                    let lang = field_lang(&s.doc, p, k);
-                    let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
-                    let created = s.doc.core.created.trim();
-                    // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new
-                    // document, never saved, has no creation date yet and saving stamps now. A
-                    // file opened without one, or with one that can't be read, keeps any result
-                    // it already has; when inserted with none, it shows today's date (the date
-                    // a save would stamp).
-                    let text = if name == "CREATEDATE"
-                        && let Some((unix, offset)) = created_at(created)
-                    {
-                        crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
-                    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
-                        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
-                    } else {
-                        continue;
-                    };
-                    updates.push((k, text_result(instr, text)));
+                    if let Some(text) = date_field_result(s, p, k, &name, instr, result) {
+                        updates.push((k, text));
+                    }
                 }
                 "REF" | "PAGEREF" => {
                     let f = FieldCode::parse(instr);
                     let target = f.args.first().map(|s| s.split('\\').next().unwrap_or("").trim_matches('"')).unwrap_or("");
                     let r = if name == "REF" {
-                        if has_switch(instr, 'p') {
-                            None
-                        } else if let Some(sw) = ['w', 'r', 'n'].into_iter().find(|c| has_switch(instr, *c)) {
-                            if has_switch(instr, 'd') || has_switch(instr, 't') {
+                        if let Some((number, position)) = paragraph_switches(instr) {
+                            let marks = body_marks.get_or_insert_with(|| body_bookmarks(&s.doc));
+                            let Some(start) = marks.get(target) else {
+                                // Word's error for a bookmark the document lacks; one outside the
+                                // body keeps the stored result.
+                                let parts = part_marks.get_or_insert_with(|| part_bookmarks(&s.doc).into_iter().map(|(n, _)| n).collect());
+                                if !parts.contains(target) {
+                                    updates.push((k, REFERENCE_NOT_FOUND.to_string()));
+                                }
+                                continue;
+                            };
+                            if unsupported_number_switches(instr) {
                                 continue; // Preserve cached results for unsupported delimiter/text switches.
                             }
                             let numbers = numbers.get_or_insert_with(|| para_numbers(&s.doc));
-                            let from = (story == StoryRef::Body).then_some(&path);
-                            let paths = bookmark_paths.get_or_insert_with(|| body_bookmark_paths(&s.doc));
-                            paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw))
+                            let off = offsets.get_or_insert_with(|| p.object_offsets()).get(k).copied();
+                            let from = if story == StoryRef::Body { off.map(|off| (&path, off)) } else { None };
+                            ref_paragraph_result(numbers, start, from, number, position)
                         } else {
                             updated_ref(&s.doc, target, result, [&set, &last_set])
                         }
@@ -761,6 +789,27 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
     Some((u64::try_from(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp()).ok()?, 0))
 }
 
+/// What F9 puts in the `DATE`, `TIME`, `CREATEDATE`, `SAVEDATE` or `PRINTDATE` field `name`
+/// at object `k` of `p` (its result now `result`); `None` keeps the result it has.
+fn date_field_result(s: &Session, p: &wordcraft_doc::Paragraph, k: usize, name: &str, instr: &str, result: &str) -> Option<String> {
+    let lang = field_lang(&s.doc, p, k);
+    let pic = date_picture(instr).unwrap_or_else(|| default_picture(name, lang.as_deref()));
+    let created = s.doc.core.created.trim();
+    // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new document,
+    // never saved, has no creation date yet and saving stamps now. A file opened without one, or
+    // with one that can't be read, keeps any result it already has; when inserted with none, it
+    // shows today's date (the date a save would stamp).
+    let text = if name == "CREATEDATE"
+        && let Some((unix, offset)) = created_at(created)
+    {
+        crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
+    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
+        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
+    } else {
+        return None;
+    };
+    Some(text_result(instr, text))
+}
 /// Word's default date or time picture when a field instruction carries no `\@` picture switch.
 fn default_picture(name: &str, lang: Option<&str>) -> String {
     let us_english = lang.is_none_or(|tag| matches!(tag.trim().to_ascii_lowercase().as_str(), "" | "en" | "en-us" | "en_us"));
