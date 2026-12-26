@@ -710,11 +710,13 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// Find the control's own mark, skipping objects and the contents of nested controls. A
-/// tracked deletion can precede the live mark. Use it only when no live mark exists.
+/// tracked deletion or a link with the same glyph can precede the live mark. Prefer an unlinked
+/// live mark, then a linked one, then a tracked-deleted one.
 fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<(Pos, usize)> {
     let start = r.content_start();
     let mut depth = 0usize;
     let mut deleted = None;
+    let mut linked = None;
     let mut single = None;
     let mut multiple = false;
     for path in s.doc.paths_between(&start, &r.end) {
@@ -743,15 +745,18 @@ fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<(P
                         continue;
                     }
                     let mark = (Pos { story: start.story, path: path.clone(), off: base + offset }, ch.len_utf8());
-                    if props.del.is_none() {
+                    if props.del.is_some() {
+                        deleted.get_or_insert(mark);
+                    } else if props.link.is_some() {
+                        linked.get_or_insert(mark);
+                    } else {
                         return Some(mark);
                     }
-                    deleted.get_or_insert(mark);
                 }
             }
         }
     }
-    deleted.or(if multiple { None } else { single })
+    linked.or(deleted).or(if multiple { None } else { single })
 }
 
 fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<(), CmdError> {
@@ -765,7 +770,8 @@ fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<()
     let mark = if r.control.showing_placeholder { None } else { checkbox_mark(s, r, [*checked_char, *unchecked_char]) };
     let mut props = if let Some((at, _)) = &mark {
         let para = s.doc.para_at(at).ok_or_else(|| CmdError::Failed("no paragraph at the check box".into()))?;
-        content_props(&s.doc, para.props_of_char(at.off))
+        // The new mark is live even when the one it replaces was a tracked deletion.
+        CharProps { del: None, ..content_props(&s.doc, para.props_of_char(at.off)) }
     } else {
         replacement_props(s, r)
     };
