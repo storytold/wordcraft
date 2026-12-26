@@ -3090,7 +3090,7 @@ fn right_to_left_glyphs_stay_where_layout_put_them() {
     let h = f64::from(page.h);
     let db = wordcraft_fonts::FontDb::global();
     let mut want = Vec::new();
-    for item in wordcraft_layout::display::page_display(&d, page, &DisplayOptions::default()) {
+    for item in wordcraft_layout::display::page_display(&d, page, &PdfOptions::default().display_options()) {
         let Draw::Glyphs { face, size, glyphs, .. } = item else { continue };
         let scale = f64::from(size) / face.upem.max(1.0);
         for (g, x, y) in glyphs {
@@ -4056,7 +4056,8 @@ fn scaled_letters_are_stretched_not_spaced() {
         assert!((wsx / wsy - 2.0).abs() < 1e-3, "scaled letters are twice as wide: {wsx} {wsy}");
         assert!((wsy - sy).abs() < 1e-3, "and as high");
         let (x0, w0) = (plain[0].0, wide[0].0);
-        assert!(((wx - w0) - 2.0 * (x - x0)).abs() < 0.01, "pen positions follow the doubled advances: {wide:?} {plain:?}");
+        // Both sets of advances are rounded to the print grid's quarter points.
+        assert!(((wx - w0) - 2.0 * (x - x0)).abs() < 0.6, "pen positions follow the doubled advances: {wide:?} {plain:?}");
     }
 }
 

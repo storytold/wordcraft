@@ -382,6 +382,8 @@ struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc> {
 
 fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
     let WarpedText { doc, lines, rect, warp, opts, authors, alpha } = input;
+    // Letters put on the print grid before they are stretched would stand unevenly apart.
+    let opts = &DisplayOptions { print_grid: false, ..opts.clone() };
     let mut raw = Vec::new();
     for it in lines {
         item(doc, it, opts, authors, alpha, &mut raw);
@@ -571,6 +573,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                     authors,
                     alpha,
                     down: *turn == TextDirection::Down,
+                    grid: false,
                 },
                 &mut items,
             );
@@ -592,7 +595,8 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             out.push(Draw::Turned { x: *x, y: *y, turn: *turn, items });
         }
         Placed::Lines { story, path, para, l0, l1, x, y, .. } => {
-            lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
+            let (range, origin) = (*l0..*l1, (*x, *y));
+            lines(LineRender { doc, story: *story, path, pl: para, range, origin, opts, authors, alpha, down: false, grid: opts.print_grid }, out)
         }
     }
 }
