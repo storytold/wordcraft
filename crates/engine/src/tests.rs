@@ -8422,7 +8422,7 @@ fn fallback_plain_text_extracts_text_box_story_when_body_contains_paragraph_mark
     let part = wordcraft_doc::Part {
         kind: wordcraft_doc::PartKind::TextBox,
         blocks: vec![std::sync::Arc::new(wordcraft_doc::Block::Para(part_p))],
-        body: Default::default(),
+        ..Default::default()
     };
     f.blocks = vec![wordcraft_doc::Block::Para(p)];
     f.parts.insert(100, part);

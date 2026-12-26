@@ -541,3 +541,103 @@ fn a_window_view_put_back_follows_the_spelling_setting() {
     s.put_view(held);
     assert!(s.view.proofing);
 }
+
+fn save_and_reopen_header_fixture(session: &mut Session, name: &str) -> wordcraft_doc::Document {
+    let dir = temp_dir(name);
+    let path = dir.join("document.docx");
+    assert_eq!(run(session, "file.save", json!({"path": path.to_string_lossy()}))["saved"], true);
+    let reopened = wordcraft_docx::read(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    reopened
+}
+
+#[test]
+fn explicit_blank_headers_and_footers_survive_save_after_part_id_reuse() {
+    for (create, insert, footer) in [("insert.createHeader", "insert.header", false), ("insert.createFooter", "insert.footer", true)] {
+        for release in ["close", "undo"] {
+            let mut session = s();
+            let temporary = if release == "close" {
+                let created = run(&mut session, create, json!({"page": 0}));
+                run(&mut session, "insert.closeHeader", json!({}));
+                created
+            } else {
+                let created = run(&mut session, create, json!({}));
+                assert!(session.undo());
+                created
+            };
+            let id = u32::try_from(temporary["story"].as_u64().unwrap()).unwrap();
+            assert!(!session.doc.parts.contains_key(&id));
+            assert_eq!(run(&mut session, insert, json!({"text": ""}))["story"], id);
+
+            let reopened = save_and_reopen_header_fixture(&mut session, &format!("explicit-blank-{footer}-{release}"));
+            let mut reopened_session = Session::new(reopened);
+            run(&mut reopened_session, "insert.closeHeader", json!({}));
+            let last = &reopened_session.doc.last_section;
+            let part = if footer { last.footers.default } else { last.headers.default }.expect("the explicit blank story is saved");
+            assert!(reopened_session.doc.parts.contains_key(&part));
+            assert_eq!(reopened_session.doc.plain_text(StoryRef::Part(part)), "");
+            run(&mut session, "insert.closeHeader", json!({}));
+            assert!(session.doc.parts.contains_key(&id));
+        }
+    }
+}
+
+#[test]
+fn original_temporary_header_restored_by_undo_is_still_cleaned_up() {
+    let mut session = s();
+    let id = u32::try_from(run(&mut session, "insert.createHeader", json!({}))["story"].as_u64().unwrap()).unwrap();
+    run(&mut session, "insert.closeHeader", json!({}));
+    assert!(!session.doc.parts.contains_key(&id));
+    assert!(session.undo());
+    assert_eq!(session.doc.last_section.headers.default, Some(id));
+    assert!(session.redo());
+    assert!(!session.doc.parts.contains_key(&id));
+    assert!(session.undo());
+
+    let reopened = save_and_reopen_header_fixture(&mut session, "undo-temporary-header");
+    assert!(reopened.last_section.headers.default.is_none());
+    assert!(!reopened.parts.values().any(|part| part.kind == wordcraft_doc::PartKind::Header));
+    assert!(session.doc.parts.contains_key(&id), "Save filters a copy");
+    run(&mut session, "insert.closeHeader", json!({}));
+    assert!(!session.doc.parts.contains_key(&id), "Close also removes the restored temporary part");
+
+    run(&mut session, "insert.createHeader", json!({}));
+    run(&mut session, "text.insert", json!({"text": "Keep this header"}));
+    run(&mut session, "insert.closeHeader", json!({}));
+    let reopened = save_and_reopen_header_fixture(&mut session, "nonempty-temporary-header");
+    let part = reopened.last_section.headers.default.expect("a written header is saved");
+    assert_eq!(reopened.plain_text(StoryRef::Part(part)), "Keep this header");
+}
+
+#[test]
+fn explicit_blank_first_page_override_does_not_inherit_the_earlier_header_after_save() {
+    use wordcraft_doc::{Paragraph, PartKind, SectionProps, para_block};
+
+    let mut doc = wordcraft_doc::Document::new();
+    let inherited = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Earlier header", Default::default()))]);
+    let own = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Own header", Default::default()))]);
+    let mut earlier = SectionProps { title_page: true, ..Default::default() };
+    earlier.headers.first = Some(inherited);
+    let mut first_body = Paragraph::with_text("First section", Default::default());
+    first_body.section = Some(Box::new(earlier));
+    doc.body = vec![para_block(first_body), para_block(Paragraph::with_text("Second section", Default::default()))];
+    doc.last_section.title_page = true;
+    doc.last_section.headers.first = Some(own);
+
+    let mut session = Session::new(doc);
+    let second = session.layout().pages.iter().position(|page| page.section == 1).expect("the second section starts on a new page");
+    let temporary = run(&mut session, "insert.createFooter", json!({"page": second}));
+    let reused = u32::try_from(temporary["story"].as_u64().unwrap()).unwrap();
+    run(&mut session, "insert.closeHeader", json!({}));
+    assert!(!session.doc.parts.contains_key(&reused));
+    assert_eq!(run(&mut session, "insert.editHeader", json!({"page": second}))["story"], own);
+    run(&mut session, "insert.removeHeader", json!({}));
+    assert_eq!(session.doc.last_section.headers.first, Some(reused));
+
+    let reopened = save_and_reopen_header_fixture(&mut session, "explicit-blank-first-page-override");
+    let earlier = reopened.sections()[0].1.headers.first.expect("the earlier header is untouched");
+    assert_eq!(reopened.plain_text(StoryRef::Part(earlier)), "Earlier header");
+    let blank = reopened.last_section.headers.first.expect("the blank override still suppresses inheritance");
+    assert_ne!(blank, earlier);
+    assert_eq!(reopened.plain_text(StoryRef::Part(blank)), "");
+}

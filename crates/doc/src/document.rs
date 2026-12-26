@@ -1,7 +1,7 @@
 use super::block::{Block, Blocks, BoxBudget};
 use super::compare::{para_block, same_blocks, same_bytes, same_glossary, same_parts};
 use super::error::{DocError, Result};
-use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, TextBody, free_id};
+use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, free_id};
 use super::position::{Path, Pos, StoryRef};
 use super::props::VMerge;
 use super::settings::{CoreProps, CustomProp, Settings};
@@ -489,7 +489,7 @@ impl Document {
     pub fn try_add_part(&mut self, kind: PartKind, blocks: Blocks) -> Result<u32> {
         let id = free_id(self.parts.keys().next_back().copied(), self.parts.keys().copied(), 1)
             .ok_or_else(|| DocError::Invalid("no free part id".into()))?;
-        let mut part = Part { kind, blocks, body: TextBody::default() };
+        let mut part = Part { kind, blocks, ..Part::default() };
         if part.blocks.is_empty() {
             part.blocks.push(para_block(Paragraph::new()));
         }

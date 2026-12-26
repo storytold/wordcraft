@@ -59,13 +59,23 @@ impl NoteSeparators {
 }
 
 /// A secondary story.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Part {
     pub kind: PartKind,
     pub blocks: Blocks,
     /// A text box's text direction, alignment and link (unused by other parts).
     #[serde(default, skip_serializing_if = "TextBody::is_default")]
     pub body: TextBody,
+    /// An implicit header or footer is discarded on Close or Save while it is empty.
+    /// Undo restores this with the part, but new and imported parts start unmarked.
+    #[serde(skip)]
+    pub temporary_header_footer: bool,
+}
+
+impl PartialEq for Part {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.blocks == other.blocks && self.body == other.body
+    }
 }
 
 /// How a text box shows its text (Shape Format › Text): which way it runs, where it sits between
