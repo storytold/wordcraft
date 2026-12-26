@@ -20,7 +20,7 @@ mod tools;
 
 pub(super) use format::drop_direct_indents;
 use format::{align, asian_typography, cancel_line_spacing, cur, direction, line_spacing, ls, set_align, set_props, tog};
-pub use format::{cur as selection_para, fmt, indent, outdent};
+pub use format::{cur as selection_para, fmt, indent, outdent, resolve_at};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 use lists::{list, restart_numbering};
 pub(crate) use outline::{ensure_builtin_style, ensure_heading_style, set_heading};

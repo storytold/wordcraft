@@ -3000,7 +3000,8 @@ fn line_spacing_rows(h: &mut Harness) -> Vec<(String, Option<egui::accesskit::To
         .collect();
     h.key_press(egui::Key::Escape);
     crate::test_harness::frames(h, 3);
-    assert!(rows.len() > 1, "the menu lists its presets: {rows:?}");
+    let labels: Vec<&str> = rows.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(labels, ["1", "1.15", "1.5", "2", "2.5", "3"], "the menu lists its presets: {rows:?}");
     rows
 }
 
@@ -3028,6 +3029,43 @@ fn line_spacing_menu_marks_the_preset_just_chosen() {
     click_button(&mut h, "Line and Paragraph Spacing");
     click_row(&mut h, "1.15");
     assert_eq!(marked_line_spacing(&mut h), ["1.15"], "the mark moves with the next choice");
+}
+
+/// #9995: every preset is marked when it is the paragraph's spacing, and only it.
+#[test]
+fn line_spacing_menu_marks_each_preset_when_it_is_current() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    for (v, label) in [(1.0, "1"), (1.15, "1.15"), (1.5, "1.5"), (2.0, "2"), (2.5, "2.5"), (3.0, "3")] {
+        h.state_mut().run("para.lineSpacing", json!({"value": v})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(marked_line_spacing(&mut h), [label], "spacing {v} is marked");
+    }
+}
+
+/// #9995: a paragraph in a table is laid out with its table style's spacing (Table Grid: single), so
+/// that is the preset marked, not the document default (1.15); a selection that covers body text and
+/// the cell, which differ, marks none.
+#[test]
+fn line_spacing_menu_marks_the_table_style_spacing_in_a_cell() {
+    use wordcraft_doc::Pos;
+    use wordcraft_engine::Selection;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+    let cell = app.session.sel.focus.clone();
+    assert!(cell.path.cell().is_some(), "the caret is in the new table's cell");
+    // The table goes in beside the text; find the text's block.
+    let text = (0..4)
+        .find(|&i| app.session.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(i)).is_some())
+        .expect("the body text is still there");
+    let mut h = tab_harness(app, "Home");
+    assert_eq!(marked_line_spacing(&mut h), ["1"], "the cell has Table Grid's single spacing");
+    h.state_mut().session.set_selection(Selection::caret(Pos::body(text, 0)));
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(marked_line_spacing(&mut h), ["1.15"], "the body text has the document default");
+    h.state_mut().session.set_selection(Selection { anchor: Pos::body(text, 3), focus: cell });
+    crate::test_harness::frames(&mut h, 2);
+    assert_no_line_spacing_marked(&mut h, "the body text and the cell differ");
 }
 
 /// #9995: the mark is the caret paragraph's spacing, so it changes as the caret moves between paragraphs.

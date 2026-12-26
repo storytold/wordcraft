@@ -189,14 +189,19 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
 
 /// The line spacing multiple every selected paragraph shares (the caret's paragraph when nothing is
 /// selected): `None` when they differ, or when the spacing is a height in points (At least, Exactly).
+/// Each paragraph is resolved as layout does, with its table's style, so a cell shows the spacing its
+/// text has. Multiples within 0.005 (half the last digit a preset shows) count as the same.
 fn shared_line_multiple(s: &wordcraft_engine::Session) -> Option<f32> {
     use wordcraft_doc::props::LineSpacing;
     let story = s.sel.focus.story;
-    let of = |p: &wordcraft_doc::Paragraph| s.doc.styles.resolve_para(&p.props).line_spacing;
-    let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| s.doc.para(story, &path)).map(of);
-    let first = each.next().or_else(|| s.doc.para_at(&s.sel.focus).map(of))?;
+    let of = |path: &wordcraft_doc::Path| {
+        let para = s.doc.para(story, path)?;
+        Some(wordcraft_engine::cmd::para::resolve_at(&s.doc, story, path, &para.props).line_spacing)
+    };
+    let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| of(&path));
+    let first = each.next().or_else(|| of(&s.sel.focus.path))?;
     match first {
-        LineSpacing::Multiple(m) if each.all(|other| other == first) => Some(m),
+        LineSpacing::Multiple(m) if each.all(|other| matches!(other, LineSpacing::Multiple(o) if (o - m).abs() < 0.005)) => Some(m),
         _ => None,
     }
 }
