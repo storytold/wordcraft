@@ -217,6 +217,13 @@ fn a_character_border_around_spaces_stays_in_its_line() {
 }
 
 #[test]
+fn a_character_border_stays_in_a_line_of_exact_height() {
+    let mut d = bordered("One two", 0..7, Border::single(WIDTH));
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.line_spacing = Some(LineSpacing::Exactly(9.0));
+    assert_eq!(heights_inside_lines(&d).len(), 1);
+}
+
+#[test]
 fn a_character_border_is_clear_of_mixed_direction_text() {
     // Text that ends in the other direction than it starts in, in either paragraph direction.
     for (text, bidi) in [("abc אבג", false), ("שלום 123", true), ("abc", true), ("שלום", false)] {

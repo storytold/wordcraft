@@ -549,8 +549,8 @@ impl CharBox {
             left |= room.0 > 0.0 && ctx.line.cl_left(k).is_some_and(|x| ctx.x + x <= self.x0);
             right |= room.1 > 0.0 && ctx.line.cl_right(k).is_some_and(|x| ctx.x + x >= self.x1);
         }
-        // The box is as tall as its text; around nothing but spaces, which make no line taller,
-        // at most as tall as the line.
+        // The box is as tall as its text, or as its spaces around nothing else, and never leaves the
+        // line: spaces make no line taller, and one of exact height may be lower than its text.
         let reach = |spaces: bool| {
             ctx.pl
                 .clusters
@@ -561,9 +561,8 @@ impl CharBox {
                 .filter_map(|c| Some(ctx.pl.styles.get(c.style as usize)?.cluster_extent(c)))
                 .reduce(|(up, down), (u, d)| (up.max(u), down.max(d)))
         };
-        let spaces = || reach(true).map(|(up, down)| (up.min(ctx.base - ctx.top), down.min(ctx.bottom - ctx.base)));
-        let (up, down) = reach(false).or_else(spaces).unwrap_or_default();
-        let (top, bottom) = (ctx.base - up + half, ctx.base + down - half);
+        let (up, down) = reach(false).or_else(|| reach(true)).unwrap_or_default();
+        let (top, bottom) = ((ctx.base - up).max(ctx.top) + half, (ctx.base + down).min(ctx.bottom) - half);
         char_box(&self.border, self.x0 + side(left), self.x1 - side(right), top, bottom, ctx.alpha, out);
     }
 }
