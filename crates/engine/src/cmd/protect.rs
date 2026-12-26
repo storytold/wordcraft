@@ -55,6 +55,14 @@ pub fn editing_restricted(doc: &Document) -> bool {
     doc.settings.protection.as_deref().is_some_and(|m| m != "none")
 }
 
+/// Compare cannot resolve revisions in an original whose change tracking is locked.
+pub(super) fn check_compare_original(doc: &Document) -> Result<(), CmdError> {
+    if doc.settings.protection.as_deref() == Some("trackedChanges") {
+        return Err(CmdError::Disabled("review.compare: document protection is in effect for the original document".into()));
+    }
+    Ok(())
+}
+
 /// May `author` edit inside the range?
 fn editable_by(r: &PermRange, author: &str) -> bool {
     r.everyone() || (!r.editor.is_empty() && r.editor.eq_ignore_ascii_case(author.trim()))
@@ -328,6 +336,10 @@ pub(crate) fn greyed_out(s: &Session, id: &str, facts: impl FnOnce() -> Facts) -
 /// lets it run as long as it only changes the exceptions (checked afterwards with
 /// [`outside_unchanged`]).
 pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool, CmdError> {
+    // Refuse before Session::run forces tracking on. An explicit original is checked after load.
+    if id == "review.compare" && p::str(params, "original").is_none() {
+        check_compare_original(&s.doc)?;
+    }
     let Some(mode) = s.doc.settings.protection.as_deref() else { return Ok(false) };
     if always_allowed(id, params) {
         return Ok(false);

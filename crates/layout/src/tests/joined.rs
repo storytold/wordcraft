@@ -135,6 +135,47 @@ fn a_text_frame_after_a_hidden_mark_is_not_joined() {
 }
 
 #[test]
+fn a_chain_of_hidden_marks_keeps_the_first_paragraphs_bottom() {
+    for cell in [false, true] {
+        for bordered in [false, true] {
+            let mut d = Document::from_text("Heading\na\nb\nAfter");
+            let heading = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            heading.mark.hidden = Some(true);
+            if bordered {
+                heading.props.borders = Some(Borders { bottom: Some(Border { space: 6.0, ..Border::single(1.5) }), ..Default::default() });
+            } else {
+                d.format_range(&Pos::body(0, 0), &Pos::body(0, 7), &|c| c.size = Some(40.0)).unwrap();
+            }
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.hidden = Some(true);
+            if cell {
+                in_cell(&mut d);
+            }
+            let l = lay(&d);
+            let page = &l.pages[0];
+            let lines = hit::page_lines(page, StoryRef::Body);
+            let line = |i| lines.iter().find(|h| h.path.0.last() == Some(&i)).unwrap();
+            let floor = if bordered {
+                page.items
+                    .iter()
+                    .find_map(|it| match it {
+                        Placed::Rule { y0, y1, border, .. } if y0 == y1 && border.width == 1.5 => Some(*y0),
+                        _ => None,
+                    })
+                    .expect("heading bottom border")
+            } else {
+                line(0).bottom
+            };
+            assert!(line(2).top < line(0).bottom, "the third paragraph shares the heading line");
+            assert!(
+                line(3).top >= floor - 0.01,
+                "cell {cell}, border {bordered}: next line at {} overlaps the heading ending at {floor}",
+                line(3).top
+            );
+        }
+    }
+}
+
+#[test]
 fn a_joined_paragraphs_later_lines_start_below_a_taller_shared_line() {
     // A heading whose mark is hidden, then body text going on from it: the text's first line
     // shares the heading's line; its later lines start below that line and the heading's bottom

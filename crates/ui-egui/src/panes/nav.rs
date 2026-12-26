@@ -68,7 +68,9 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
+            let before = app.session.sel.clone();
             let _ = app.session.run("edit.find", &json!({"text": q}));
+            crate::mini_toolbar::put_away_if_moved(app, &before);
             app.nav_results_gen = Some(app.session.find.results_gen);
         } else {
             app.session.find.clear_results();
@@ -161,10 +163,17 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
             None => ListRow::new(String::new()),
         },
     );
-    for at in out.events.iter().filter_map(picked_row) {
-        if let Some((a, b)) = results.get(at) {
-            let _ = app.run("select.range", json!({"anchor": a, "focus": b}));
-        }
+    // A click or Space on the selected row reports Picked without changing the list selection.
+    // The document selection may have moved since the last pick. Follow only the last event if
+    // the same gesture also activated the row.
+    let picked = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Picked { key, .. } => Some(*key),
+        _ => picked_row(event),
+    });
+    if let Some((a, b)) = picked.and_then(|at| results.get(at))
+        && app.run("select.range", json!({"anchor": a, "focus": b})).is_ok()
+    {
+        crate::mini_toolbar::put_away(app);
     }
 }
 

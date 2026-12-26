@@ -11,6 +11,7 @@ mod budget;
 mod cell_floats;
 mod cell_para_shading;
 mod combining_marks;
+mod comment_shading;
 mod complex;
 mod float_space_before;
 mod float_top;
