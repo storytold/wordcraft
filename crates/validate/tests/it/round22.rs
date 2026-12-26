@@ -424,6 +424,7 @@ fn same_name_no_decoy_control() {
     assert_eq!(r.verdict, Verdict::Fail);
     assert_eq!(count(&r, "PKG-DUP-ENTRY"), 1);
     assert_eq!(r.findings.len(), 1);
+    assert!(r.coverage_notes.iter().any(|n| n.contains("duplicate records for word/footnotes.xml")));
 }
 
 #[test]
@@ -740,6 +741,7 @@ fn capped_extent_retains_prefix_duplicate_policy() {
     assert_eq!(r.findings.len(), 1);
     assert_eq!(count(&r, "PKG-DUP-ENTRY"), 1);
     assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
+    assert!(r.coverage_notes.iter().any(|n| n.contains("duplicate records for word/footnotes.xml")));
     assert!(r.coverage_notes.iter().any(|n| n.contains("20001 records, more than the 20000 examined")));
 }
 

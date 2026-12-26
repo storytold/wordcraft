@@ -284,6 +284,7 @@ fn pkg_case_collision() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     assert_finding(&report, "PKG-CASE-COLLISION", None);
+    assert_finding(&report, "CT-UNDECLARED", Some("word/media/Image.png"));
 }
 
 #[test]
