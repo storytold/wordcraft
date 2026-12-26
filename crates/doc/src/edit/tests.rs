@@ -5,6 +5,41 @@ fn doc(lines: &[&str]) -> Document {
     Document::from_text(&lines.join("\n"))
 }
 
+/// #12082: the initial caret and the end of a story only need its outermost
+/// paragraphs, even when those are inside tables with empty cells.
+#[test]
+fn story_edges_skip_the_middle_of_a_long_document() {
+    let story = StoryRef::Body;
+    let mut d = doc(&["middle"]);
+    let mut table = Table::new(1, 3, 300.0);
+    table.rows[0].cells[0].blocks.clear();
+    table.rows[0].cells[2].blocks.clear();
+    let mut inner = Table::new(1, 2, 100.0);
+    inner.rows[0].cells[1].blocks = vec![crate::para_block(crate::Paragraph::with_text("Last", Default::default()))];
+    table.rows[0].cells[1].blocks = vec![Arc::new(Block::Table(inner))];
+    let edge = Arc::new(Block::Table(table));
+    d.body.insert(0, edge.clone());
+    d.body.push(edge);
+    let measure = |d: &Document| {
+        let paths = d.para_paths(story);
+        let last = paths.last().unwrap();
+        let len = d.para(story, last).unwrap().len();
+        crate::work::count(|| {
+            assert_eq!(d.start_of(story), Pos::new(story, paths[0].clone(), 0));
+            assert_eq!(d.end_of(story), Pos::new(story, last.clone(), len));
+        })
+    };
+    let small = measure(&d);
+    let middle = d.body[1].clone();
+    d.body.splice(1..2, vec![middle; 4096]);
+    let large = measure(&d);
+    assert_eq!(large, small, "unrelated paragraphs should add no work");
+
+    d.body.clear();
+    assert_eq!(d.start_of(story), Pos::body(0, 0));
+    assert_eq!(d.end_of(story), d.start_of(story));
+}
+
 /// Paths between two positions are those of all the story's paragraphs between them.
 #[test]
 fn paths_between_matches_every_path_filtered() {
