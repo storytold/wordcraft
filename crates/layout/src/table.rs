@@ -325,6 +325,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
     use wordcraft_doc::Block;
     let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
     let margins_def = default_margins(t, style.as_ref());
+    let tb = table_borders(t, style.as_ref());
     let ncols = grid_cols(t).clamp(1, wordcraft_doc::table::MAX_COLS);
     let fields = crate::FieldCtx::default();
     let mut cols = vec![(0.0f32, 0.0f32); ncols];
@@ -333,10 +334,11 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
     let mut budget = MEASURE_BUDGET;
     'rows: for (ri, row) in t.rows.iter().enumerate() {
         let mut g = row.first_grid();
-        for cell in &row.cells {
+        for (ci, cell) in row.cells.iter().enumerate() {
             let span = cell.span();
             let margins = cell.props.resolved_margins(margins_def);
-            let side = margins[1].max(0.0) + margins[3].max(0.0);
+            let (l, r) = text_insets(t, style.as_ref(), &tb, (ri, ci, g), ncols, (margins[1].max(0.0), margins[3].max(0.0)));
+            let side = l + r;
             let text = style.as_ref().map(|st| region_text(st, region_of(t, style.as_ref(), ri, g, span, ncols)));
             let env = crate::para::ParaEnv {
                 doc,
@@ -445,21 +447,25 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// it Word moves it by the `w:left` borders of its first row's first and last cells, as XML names
 /// them (the first cell's is drawn on the table's right). It moves it out by half the last cell's,
 /// and in by 0.72 pt when the first cell has none (#8949).
+/// Before Word 2013 layout the first cell's text sits its inset in: its left margin, or half its
+/// start border where that is wider ([`side_inset`], measured in Word for Windows).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     let style = table_style(ctx, t);
+    let borders = table_borders(t, style.as_ref());
+    let ncols = grid_cols(t).max(1);
     if t.props.bidi_visual {
         if ctx.doc.settings.effective_compat_mode() < 15 {
             return 0.0;
         }
-        let borders = table_borders(t, style.as_ref());
         let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
-        return first_row_left_border(t, &borders, last) / 2.0 - start;
+        let start = if first_row_left_border(t, style.as_ref(), &borders, (0, ncols)) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
+        return first_row_left_border(t, style.as_ref(), &borders, (last, ncols)) / 2.0 - start;
     }
     if ctx.doc.settings.effective_compat_mode() < 15 {
-        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
+        let first = first_row_sides(t, style.as_ref(), &borders, (0, ncols)).0;
+        side_inset(first_cell_left_margin_in(t, default_margins(t, style.as_ref())), first) - t.props.indent.unwrap_or(0.0)
     } else {
-        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
+        -first_row_left_border(t, style.as_ref(), &borders, (0, ncols)) / 2.0
     }
 }
 
@@ -467,16 +473,21 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
 /// `w:left` border, in points (measured in Word for Windows, #8949).
 const RTL_FLOAT_BARE_START: f32 = 0.72;
 
-/// The width of the `w:left` border of cell `cell` in a table's first row: the cell's own border,
-/// else its row's `w:tblPrEx`, else the table's (`borders`, with its style's). The table's is its
-/// left border for the first cell and its inside vertical one for the others. Word (from mode 15)
-/// moves a floating table in by half the first cell's.
-fn first_row_left_border(t: &Table, borders: &Borders, cell: usize) -> f32 {
-    let row = t.rows.first();
-    let table_side = |b: Borders| if cell == 0 { b.left } else { b.inside_v };
-    let own = row.and_then(|r| r.cells.get(cell)).and_then(|c| c.props.borders.and_then(|b| b.left));
-    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(table_side);
-    own.or(exception).or(table_side(*borders)).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
+/// The width of the `w:left` border of cell `cell` in a table's first row, as the cell resolves it
+/// ([`first_row_sides`]): its own border, else its row's `w:tblPrEx`, else the table style's
+/// parts it is in, else the table's (`borders`, with its style's). The table's is its left border
+/// for the first cell and its inside vertical one for the others. Word (from mode 15) moves a
+/// floating table in by half the first cell's.
+fn first_row_left_border(t: &Table, style: Option<&TableStyleProps>, borders: &Borders, (cell, ncols): (usize, usize)) -> f32 {
+    half_border(first_row_sides(t, style, borders, (cell, ncols)).0) * 2.0
+}
+
+/// The logical start (`w:left`) and end (`w:right`) borders of cell `cell` in a table's first row,
+/// as the layout resolves them ([`cell_sides`]).
+fn first_row_sides(t: &Table, style: Option<&TableStyleProps>, borders: &Borders, (cell, ncols): (usize, usize)) -> (Option<Border>, Option<Border>) {
+    let Some(row) = t.rows.first() else { return (None, None) };
+    let g = row.first_grid() + row.cells.iter().take(cell).map(|c| c.span()).sum::<usize>();
+    cell_sides(t, style, borders, (0, cell, g), ncols)
 }
 
 fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
@@ -496,9 +507,10 @@ fn last_cell_right_margin_in(t: &Table, def: [f32; 4]) -> f32 {
 /// come from the table's style (older-mode files often leave it to the default table style), and
 /// the model doesn't keep a style's indent, so a table with a style can't be told from one with
 /// an indent: it moves out as before. Only a table with no style, and no indent of its own, is
-/// known to have none.
-fn legacy_outdent(t: &Table, style: Option<&TableStyleProps>, def: [f32; 4]) -> f32 {
-    if t.props.indent.is_some() || style.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
+/// known to have none. Where half the first cell's start border (`border`) is wider than its
+/// margin, the text sits that far in instead ([`side_inset`], measured in Word for Windows).
+fn legacy_outdent(t: &Table, style: Option<&TableStyleProps>, def: [f32; 4], border: Option<Border>) -> f32 {
+    if t.props.indent.is_some() || style.is_some() { side_inset(first_cell_left_margin_in(t, def), border) } else { 0.0 }
 }
 
 /// What a table style gives the cells in one set of parts: shading, vertical alignment and each
@@ -528,6 +540,75 @@ fn region_look(st: &TableStyleProps, region: Region) -> RegionLook {
 /// A cell's borders from the table style's parts it is in ([`wordcraft_doc::styles::part_borders`]).
 fn region_borders(parts: &[(TablePart, Borders)], rows: (usize, usize), edges: (bool, bool)) -> Borders {
     wordcraft_doc::styles::part_borders(parts, rows, edges)
+}
+
+/// How far in from its left edge a cell's text starts, its left margin being `m` and its start
+/// border `border` ([`text_insets`]).
+fn side_inset(m: f32, border: Option<Border>) -> f32 {
+    m.max(half_border(border))
+}
+
+/// Half a side border's width, when it is visible.
+fn half_border(b: Option<Border>) -> f32 {
+    b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0)
+}
+
+/// The cell at index `ci` of row `ri`, at grid column `g`: its logical start and end borders
+/// as the layout resolves them ([`resolved_cell_borders`]: own, row exception, table style, table).
+/// Logical: an RTL table draws them mirrored.
+fn cell_sides(
+    t: &Table,
+    style: Option<&TableStyleProps>,
+    tb: &Borders,
+    (ri, ci, g): (usize, usize, usize),
+    ncols: usize,
+) -> (Option<Border>, Option<Border>) {
+    let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(ci)) else { return (None, None) };
+    let span = cell.span();
+    let look = style.map(|st| region_look(st, region_of(t, style, ri, g, span, ncols)));
+    let b = resolved_cell_borders(t, ri, ci, (g, span, ncols), look.as_ref().map(|l| l.borders.as_slice()), *tb);
+    (b.left, b.right)
+}
+
+/// How far in from its left and right edges the text of the cell at index `ci` of row `ri`, at
+/// grid column `g`, sits, its left and right margins being `ml` and `mr`. Measured in Word for Windows (two-column tables,
+/// 0.5 to 6 pt borders, 0.25 to 3 pt margins, compatibility modes 14 and 15, left to right and
+/// right to left):
+///
+/// - The text starts at the left margin or half the cell's own start border (`w:left`), whichever
+///   is wider, from the left edge, in a right-to-left table too: Word doesn't mirror a cell's text
+///   insets, only its borders.
+/// - The text is as wide as the cell less both margins, or less half the border painted on each
+///   edge, whichever leaves less. On an edge two cells share, the wider of their borders is painted.
+///
+/// So a border wider than twice the margin keeps the text clear of it, and a cell beside a wider
+/// neighbour's border starts its text where it would anyway (under that border, as Word draws it)
+/// but gives up the width.
+fn text_insets(
+    t: &Table,
+    style: Option<&TableStyleProps>,
+    tb: &Borders,
+    (ri, ci, g): (usize, usize, usize),
+    ncols: usize,
+    (ml, mr): (f32, f32),
+) -> (f32, f32) {
+    let Some(row) = t.rows.get(ri) else { return (ml, mr) };
+    let own = cell_sides(t, style, tb, (ri, ci, g), ncols);
+    let wider = |a: Option<Border>, b: Option<Border>| half_border(a).max(half_border(b));
+    // The neighbours' grid columns from this cell's: no walk along the row.
+    let prev_end = ci.checked_sub(1).and_then(|p| {
+        let pg = g.saturating_sub(row.cells.get(p).map_or(1, |c| c.span()));
+        cell_sides(t, style, tb, (ri, p, pg), ncols).1
+    });
+    let next_g = g + row.cells.get(ci).map_or(1, |c| c.span());
+    let next_start = (ci + 1 < row.cells.len()).then(|| cell_sides(t, style, tb, (ri, ci + 1, next_g), ncols).0).flatten();
+    // A right-to-left table paints a cell's start border on its right and the next cell is on
+    // its left.
+    let (left_edge, right_edge) =
+        if t.props.bidi_visual { (wider(own.1, next_start), wider(own.0, prev_end)) } else { (wider(own.0, prev_end), wider(own.1, next_start)) };
+    let left = ml.max(half_border(own.0));
+    let total = (ml + mr).max(left_edge + right_edge);
+    (left, (total - left).max(0.0))
 }
 
 /// The table's outer and inside borders: the style's, overlaid by the table's own side by side.
@@ -741,13 +822,15 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     }
     colx.push(acc);
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
-    // indent); earlier modes line the first cell's text up with it instead, outside cells.
+    // indent); earlier modes line the first cell's text up with it instead, outside cells
+    // (measured in Word for Windows: also where a thick border keeps that text further in).
     let margins_def = default_margins(t, style);
     let indent = t.props.indent.unwrap_or(0.0);
     let tborders = table_borders(t, style);
     // A right-to-left table (`w:bidiVisual`) mirrors: its first column stands at the right, its
     // start alignment and indent are measured from the right margin, and each cell's start
-    // (left) border is drawn on its right (cell margins stay on the sides they name).
+    // (left) border is drawn on its right (cell margins and text insets stay on the sides they
+    // name, [`text_insets`]).
     let rtl = t.props.bidi_visual;
     // How far in from the start margin the table's edge sits when it is start-aligned.
     // Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
@@ -761,14 +844,22 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         // Word for Windows). Word for Windows, Nov 2026: a nested table's 1.5pt left line sits
         // 0.75pt right of its cell's text in mode 14 and in mode 15, whatever its own margins.
         let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let last_half = if rtl { first_row_left_border(t, &tborders, last) / 2.0 } else { 0.0 };
-        indent + first_row_left_border(t, &tborders, 0) / 2.0 + last_half
+        let last_half = if rtl { first_row_left_border(t, style, &tborders, (last, ncols)) / 2.0 } else { 0.0 };
+        indent + first_row_left_border(t, style, &tborders, (0, ncols)) / 2.0 + last_half
     } else {
         // A right-to-left table too, though its first cell's left margin is on the cell's far
         // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
         // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
         // moved ([`float_offset_shift`]).
-        indent - legacy_outdent(t, style, margins_def)
+        indent - legacy_outdent(t, style, margins_def, first_row_sides(t, style, &tborders, (0, ncols)).0)
+    };
+    // From Word 2013 on, a right-aligned table's right border stands half its width in from the
+    // margin: the first row's last cell's end border (measured in Word for Windows).
+    let end_offset = if ctx.doc.settings.effective_compat_mode() >= 15 {
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        half_border(first_row_sides(t, style, &tborders, (last, ncols)).1)
+    } else {
+        0.0
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
     // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
@@ -781,8 +872,10 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     }
     let x = match (t.props.align, rtl) {
         (Some(Align::Center), _) => (avail - total) / 2.0,
-        // End alignment: the right margin, or the left one in a right-to-left table.
-        (Some(Align::Right), false) => avail - total,
+        // End alignment: the right margin, or the left one in a right-to-left table. From Word
+        // 2013 on, the right border's centre stands in from the margin by half its width
+        // (measured in Word for Windows), as the left one does when start-aligned.
+        (Some(Align::Right), false) => avail - total - end_offset,
         (Some(Align::Right), true) => 0.0,
         (_, true) => avail - total - start_offset,
         (_, false) => start_offset,
@@ -1020,11 +1113,9 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             // Right to left: grid columns run from the right edge. The margins stay on the sides
             // they name: Word for Windows keeps a cell's `w:left` (or `w:start`) margin on its
             // left in a right-to-left table, the cell's and the table's alike, though it draws the
-            // cell's `w:left` border on its right.
+            // cell's `w:left` border on its right. So do its text insets ([`text_insets`]).
             let (x0, x1) = if rtl { ((acc - x1).max(0.0), (acc - x0).max(0.0)) } else { (x0, x1) };
             let m = cell.props.resolved_margins(margins_def);
-            let margins = [row_top, m[1], row_bottom, m[3]];
-            let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
             let region = region_of(t, style.as_ref(), ri, g, span, ncols);
             // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
             // bands, row bands, first/last column, header/total row, corner cells.
@@ -1046,6 +1137,10 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             if rtl {
                 std::mem::swap(&mut borders.left, &mut borders.right);
             }
+            // The text stays clear of thick side borders ([`text_insets`]).
+            let (left, right) = text_insets(t, style.as_ref(), &tborders, (ri, ci, g), ncols, (m[1], m[3]));
+            let margins = [row_top, left, row_bottom, right];
+            let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
             // Word keeps the cell's text clear of its top border (and the last row's of its bottom
             // border): the border's width sits on top of the cell margin.
             let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
@@ -2176,6 +2271,7 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
 /// with their own. `None` when every cell is empty.
 fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, depth: usize, grid: &[f32]) -> Option<Vec<(f32, f32)>> {
     let margins_def = default_margins(t, style);
+    let tb = table_borders(t, style);
     // The grid's width once: counting it walks every row.
     let ncols = grid_cols(t);
     let mut cols = vec![(0.0f32, 0.0f32); ncols.max(1)];
@@ -2183,14 +2279,16 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
     let mut any = false;
     for (ri, row) in t.rows.iter().enumerate() {
         let mut g = row.first_grid();
-        for cell in &row.cells {
+        for (ci, cell) in row.cells.iter().enumerate() {
             let span = cell.span();
             if cell.props.vmerge != VMerge::Continue {
                 let text = style.map(|st| region_text(st, region_of(t, style, ri, g, cell.span(), cols.len())));
                 let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth);
                 any |= hi > 0.0;
                 let m = cell.props.resolved_margins(margins_def);
-                let need = (lo + m[1] + m[3], hi + m[1] + m[3]);
+                let (l, r) = text_insets(t, style, &tb, (ri, ci, g), cols.len(), (m[1], m[3]));
+                let side = l + r;
+                let need = (lo + side, hi + side);
                 match cols.get_mut(g) {
                     Some(col) if span == 1 => *col = (col.0.max(need.0), col.1.max(need.1)),
                     _ => spanning.push((g, span, need)),
