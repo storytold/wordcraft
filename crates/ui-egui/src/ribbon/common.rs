@@ -187,13 +187,16 @@ impl GroupItem<'_> {
 /// `ids` with each menu whose commands are all among them at the place of the first.
 fn group_items<'a>(ids: &[&'static str], menus: &'a [HostMenu]) -> Vec<GroupItem<'a>> {
     let whole = |menu: &&HostMenu| menu.items.iter().all(|item| ids.contains(&item.command.id.as_str()));
-    let menu_of = |id: &str| menus.iter().filter(whole).find(|menu| menu.runs(id));
     let mut items = Vec::new();
     for id in ids {
-        match menu_of(id) {
-            Some(menu) if items.iter().any(|item| matches!(item, GroupItem::Menu(shown) if std::ptr::eq(*shown, menu))) => {}
-            Some(menu) => items.push(GroupItem::Menu(menu)),
-            None => items.push(GroupItem::Command(id)),
+        let mut running = menus.iter().filter(whole).filter(|menu| menu.runs(id)).peekable();
+        if running.peek().is_none() {
+            items.push(GroupItem::Command(id));
+        }
+        for menu in running {
+            if !items.iter().any(|item| matches!(item, GroupItem::Menu(shown) if std::ptr::eq(*shown, menu))) {
+                items.push(GroupItem::Menu(menu));
+            }
         }
     }
     items

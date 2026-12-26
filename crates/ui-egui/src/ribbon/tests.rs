@@ -3027,6 +3027,14 @@ fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
     let h = shown(&["insert.pageBreak", "insert.blankPage", "insert.coverPage"]);
     assert!(button(&h, "Breaks") && button(&h, "Pages"));
 
+    // So do menus that run the same commands with different parameters.
+    let mut h = shown(&["insert.pageBreak", "insert.blankPage"]);
+    let mut presets = h.state().host_menus[0].clone();
+    presets.label = "Presets";
+    h.state_mut().host_menus.push(presets);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(button(&h, "Breaks") && button(&h, "Presets"));
+
     let mut h = shown(&["insert.blankPage", "insert.table"]);
     assert!(button(&h, "Blank Page") && !button(&h, "Breaks"));
 
