@@ -2775,6 +2775,45 @@ fn keys_that_change_the_page_come_to_the_turned_text_in_line_with_the_caret() {
     }
 }
 
+/// The two cells' vertical alignments put their turned text at different distances from the left edge of the page.
+#[test]
+fn up_and_down_enter_the_nearest_row_of_turned_cells() {
+    let cell = |row, off| Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, row, 0, 0]), off);
+    for (turn, overhang) in [("down", None), ("down", Some(1)), ("up", Some(0))] {
+        let mut s = s();
+        let upright = json!({"text": "A line that reaches the middle of the page"});
+        run(&mut s, "text.insert", upright.clone());
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+        run(&mut s, "table.cellAlign", json!({"value": "bottomLeft"}));
+        typ(&mut s, "First\tLast");
+        run(&mut s, "table.cellAlign", json!({"value": "centerLeft"}));
+        if let Some(row) = overhang {
+            // A negative end indent takes the line past the cell's edge.
+            run(&mut s, "caret.set", json!({"pos": cell(row, 0)}));
+            run(&mut s, "para.indents", json!({"right": -12}));
+        }
+        run(&mut s, "table.selectTable", json!({}));
+        run(&mut s, "table.textDirection", json!({"value": turn}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "para.pageBreakBefore", json!({"value": true}));
+        run(&mut s, "text.insert", upright);
+
+        let first = cell(0, if turn == "down" { 0 } else { "First".len() });
+        let last = cell(1, if turn == "down" { "Last".len() } else { 0 });
+        for (key, page, far, to) in [("caret.down", 0, &last, &first), ("caret.up", 2, &first, &last)] {
+            let c = s.layout().caret(far).unwrap();
+            run(&mut s, "caret.set", json!({"page": page, "x": c.x + c.width / 2.0, "y": 80}));
+            run(&mut s, key, json!({}));
+            assert_eq!(&s.sel.focus, to, "{key}, {turn}, overhang {overhang:?}");
+        }
+        // The start of the following paragraph is just to the left of the table.
+        run(&mut s, "caret.set", json!({"pos": Pos::body(2, 0)}));
+        run(&mut s, "caret.up", json!({}));
+        assert_eq!(s.sel.focus, last, "{turn}, overhang {overhang:?}");
+    }
+}
+
 /// The pages after the last text can hold endnotes alone. There is no text to go on to, so the keys go to the end, as on a last
 /// page. A header is on those pages as well, and Page Down follows it there.
 #[test]
