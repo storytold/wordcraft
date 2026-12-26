@@ -107,3 +107,16 @@ fn a_nested_table_is_not_raised_above_its_cells_top() {
     assert!((raised(10.0, -50.0) - raised(0.0, 0.0)).abs() < 0.01, "raised past the margin: {}", raised(10.0, -50.0));
     assert!((raised(10.0, -5.0) - raised(10.0, 0.0) + 5.0).abs() < 0.01, "raised into the margin: {}", raised(10.0, -5.0));
 }
+
+/// docxide-pdf `case139` and `case144`, which differ only in `w:tblOverlap`.
+#[test]
+fn nested_tables_keep_apart_whether_they_may_overlap_or_not() {
+    let tops = |overlap: bool| {
+        let l =
+            cell(15, 0.0, vec![float("First", 150.0, 0.0, (0.0, 0.0), overlap), float("Second", 150.0, 0.0, (0.0, 5.0), overlap), para("", None)]);
+        (at(&l, &inside(0)), at(&l, &inside(1)))
+    };
+    let (first, second) = tops(true);
+    assert!(second.1 >= first.1 + LINE - 0.01, "second at {second:?}, first at {first:?}");
+    assert_eq!((first, second), tops(false));
+}

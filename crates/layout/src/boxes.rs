@@ -165,7 +165,10 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     }
     let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
     let (tx, ty) = match t.props.float {
-        Some(float) => {
+        Some(mut float) => {
+            // In a cell Word keeps floating tables apart whatever `w:tblOverlap` says (docxide-pdf
+            // `case139` and `case144`, which differ only in it).
+            float.overlap &= !in_cell;
             let place = table::FloatPlace { cell_edges, ..table::FloatPlace::of(ctx, t, in_cell) };
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, place, float_tables);
             exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table { overhang: place.overhang }));
