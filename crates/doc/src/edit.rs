@@ -44,6 +44,13 @@ pub struct Fragment {
     /// copied: by the id of the box linked to, the linking box's id and its stamps then.
     #[serde(skip)]
     link_in: BTreeMap<u32, (u32, Vec<u64>)>,
+    /// The change stamps of the text of each comment its markers name, when it was copied, by
+    /// comment id. Comment ids are reused once a comment is deleted, and another document has ids
+    /// of its own, so a paste takes a comment of this document for the one that was copied only
+    /// when its text still has these stamps (#11741): a comment whose text was changed since the
+    /// copy isn't copied. A comment with no entry is known by its id.
+    #[serde(skip)]
+    comment_marks: BTreeMap<u32, Vec<u64>>,
 }
 
 impl Fragment {
@@ -58,6 +65,7 @@ impl Fragment {
             source: None,
             link_marks: BTreeMap::new(),
             link_in: BTreeMap::new(),
+            comment_marks: BTreeMap::new(),
         }
     }
 
@@ -1649,6 +1657,7 @@ impl Document {
                 f.link_in.entry(n).or_insert((*from, mark));
             }
         }
+        f.comment_marks = comments::comment_marks(self, &f.blocks, &f.parts);
         f
     }
 
@@ -2479,6 +2488,8 @@ impl Document {
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
         remap_media_in(&mut blocks, &mut parts, &media_remap);
+        // A copy of commented text gets a comment of its own (#11741).
+        let own_comments = self.own_pasted_comments(&mut blocks, &mut parts, &frag.comment_marks);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
         budget.alloc.merge(frag.box_alloc.take());
@@ -2490,6 +2501,8 @@ impl Document {
         if let Some(links) = budget.links.take() {
             links.finish(self);
         }
+        // A box left empty (past the budget, or with no story to be had) brings no comment.
+        self.drop_unplaced_comments(&own_comments, &blocks);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
             log::warn!(
@@ -2644,5 +2657,6 @@ fn clear_drop_cap(props: &mut crate::props::ParaProps) {
     props.drop_cap_font = None;
 }
 
+mod comments;
 #[cfg(test)]
 mod tests;
