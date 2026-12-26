@@ -214,6 +214,52 @@ fn citations_provider_menu_has_zotero_checked() {
     assert_eq!(checked, Some(true), "and it is marked as the chosen one");
 }
 
+/// #5256: a pointer crossing the space between squares should keep the last table on the page, and the grid's
+/// label should keep naming it.
+#[test]
+fn table_preview_stays_between_squares_and_clears_outside_the_picker() {
+    use egui::accesskit::Role;
+    let mut a = app();
+    a.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1920.0, 900.0)).build_eframe(|_| a);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Table").click();
+    h.run_steps(3);
+    let first = h.get_by_role_and_label(Role::GridCell, "2x2 Table").rect();
+    let next = h.get_by_role_and_label(Role::GridCell, "3x2 Table").rect();
+    let below = h.get_by_role_and_label(Role::GridCell, "3x3 Table").rect();
+    assert!(first.right() < next.left() && next.bottom() < below.top());
+    let gap = egui::pos2((first.right() + next.left()) / 2.0, first.center().y);
+    let row_gap = egui::pos2(next.center().x, (next.bottom() + below.top()) / 2.0);
+    let size = |app: &WordApp| {
+        let doc = crate::canvas::page_doc(app);
+        doc.body.iter().find_map(|b| b.as_table()).map(|t| (t.rows.len(), t.grid.len()))
+    };
+    for (point, expected, caption) in [
+        (first.center(), (2, 2), "2x2 Table"),
+        (gap, (2, 2), "2x2 Table"),
+        (next.center(), (2, 3), "3x2 Table"),
+        (row_gap, (2, 3), "3x2 Table"),
+        (below.center(), (3, 3), "3x3 Table"),
+    ] {
+        h.event(egui::Event::PointerMoved(point));
+        h.run_steps(3);
+        assert_eq!(size(h.state()), Some(expected), "{point:?}");
+        assert_eq!(h.get_by_role_and_label(Role::Grid, "Insert Table").value().as_deref(), Some(caption), "{point:?}");
+        assert!(h.state().session.doc.body.iter().all(|b| b.as_table().is_none()));
+    }
+    h.get_by_role_and_label(Role::MenuItem, "Insert Table…").hover();
+    h.run_steps(3);
+    assert_eq!(size(h.state()), None);
+    assert_eq!(h.get_by_role_and_label(Role::Grid, "Insert Table").value().as_deref(), Some("Insert Table"));
+    h.get_by_role_and_label(Role::GridCell, "2x2 Table").hover();
+    h.run_steps(3);
+    assert_eq!(size(h.state()), Some((2, 2)));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(size(h.state()), None);
+}
+
 /// A size picked on Insert › Table's grid, with the pointer or the keys, hands the keyboard to the new table, so
 /// what is typed next goes into its first cell. The menu's close gave focus back to the Table button, and the typing
 /// was lost.
