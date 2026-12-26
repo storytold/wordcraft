@@ -492,7 +492,7 @@ fn a_second_dialog_while_one_is_open_is_ignored() {
     a.open_dialog();
     assert_eq!(files.requests().len(), 2, "a new dialog once the first was answered");
     let last = request(&files, 1);
-    assert_eq!((last.kind, last.purpose.as_str()), (PickKind::Open, "document"));
+    assert_eq!((last.kind, last.purpose.as_str()), (PickKind::OpenMany, "document"));
 }
 
 /// A failed web save must not stamp a save that never reached its destination.
@@ -596,7 +596,7 @@ fn file_commands_without_a_path_ask_for_one() {
     let (mut a, files) = async_app();
     a.run("file.open", json!({})).unwrap();
     let r = request(&files, 0);
-    assert_eq!((r.kind, r.purpose.as_str()), (PickKind::Open, "document"));
+    assert_eq!((r.kind, r.purpose.as_str()), (PickKind::OpenMany, "document"));
     // A second dialog can't open while one is up, so cancel before the next command.
     answer(&files, None);
     a.poll_file_dialog();
@@ -623,7 +623,7 @@ fn each_purpose_asks_with_its_filters_and_name() {
         directory: bool,
     }
     let rows = [
-        Row { what: "open", ask: |a| a.open_dialog(), kind: PickKind::Open, purpose: "document", ext: None, directory: false },
+        Row { what: "open", ask: |a| a.open_dialog(), kind: PickKind::OpenMany, purpose: "document", ext: None, directory: false },
         Row { what: "picture", ask: |a| a.pick_picture(), kind: PickKind::Open, purpose: "picture", ext: None, directory: false },
         Row { what: "font", ask: |a| a.pick_font(), kind: PickKind::OpenMany, purpose: "font", ext: None, directory: false },
         Row {
@@ -1032,12 +1032,12 @@ fn picked_contents_open_and_add_without_a_path() {
     assert!(a.poll_file_dialog().unwrap().is_err(), "the font's data was read, and refused");
 }
 
-/// Only Add Font is multi-select; a cancelled pick adds nothing.
+/// Open and Add Font are multi-select, Insert Picture is not; a cancelled pick adds nothing.
 #[test]
-fn only_add_font_asks_for_several_files() {
+fn only_open_and_add_font_ask_for_several_files() {
     let (mut a, files) = async_app();
     a.open_dialog();
-    assert_eq!(request(&files, 0).kind, PickKind::Open);
+    assert_eq!(request(&files, 0).kind, PickKind::OpenMany);
     answer(&files, None);
     a.poll_file_dialog();
     a.pick_picture();
@@ -1694,4 +1694,133 @@ fn in_the_browser_an_embedded_download_never_holds_up_closing_the_document() {
     a.settle_saves();
     assert!(a.closing.is_none(), "the Close ran once the document's save finished");
     assert!(!a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Unsaved words."));
+}
+
+/// The text files `names` in `dir`, each holding its own name, as the paths a dialog would give.
+fn text_files(dir: &std::path::Path, names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("Text of {name}")).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// The body text of every open document.
+fn open_texts(a: &mut WordApp) -> Vec<String> {
+    let shown = a.session.document_id();
+    let ids: Vec<u64> = a.session.documents().iter().map(|d| d.id).collect();
+    let texts = ids
+        .iter()
+        .map(|&id| {
+            a.session.switch_document(id).unwrap();
+            body_text(a)
+        })
+        .collect();
+    a.session.switch_document(shown).unwrap();
+    texts
+}
+
+/// Several files picked in File › Open each open as a document of their own (#2158): none is
+/// dropped, and work in the document that asked is still open beside them.
+#[test]
+fn several_picked_files_each_open_as_their_own_document() {
+    let dir = scratch("open-several");
+    let paths = text_files(&dir, &["one.txt", "two.txt", "three.txt"]);
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    let before = a.session.documents().len();
+    a.ui.backstage = true;
+    a.run("file.open", json!({})).unwrap();
+    answer_all(&files, &paths.iter().map(String::as_str).collect::<Vec<_>>());
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(a.session.documents().len(), before + paths.len(), "each file is a document beside the one that asked");
+    let texts = open_texts(&mut a);
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        assert_eq!(texts.iter().filter(|t| t.contains(&format!("Text of {name}"))).count(), 1, "{name} is open once");
+    }
+    assert!(texts.iter().any(|t| t.contains(UNSAVED)), "the unsaved document is still open");
+    let open = a.session.open_paths();
+    assert!(paths.iter().all(|p| open.contains(&PathBuf::from(p))), "each document knows its file");
+    assert_eq!(result["opened"], json!(paths.len()));
+    assert!(!a.ui.backstage, "File closes so the documents show");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A lone picked file still answers as `file.open` does, and an untouched blank document makes
+/// way for the first of several instead of staying open beside them.
+#[test]
+fn one_picked_file_and_a_blank_document_keep_their_rules() {
+    let dir = scratch("open-one-or-blank");
+    let paths = text_files(&dir, &["one.txt", "two.txt"]);
+    let (mut a, files) = async_app();
+    a.open_dialog();
+    answer_all(&files, &[&paths[0]]);
+    let single = a.poll_file_dialog().unwrap().unwrap();
+    assert!(single.get("opened").is_none(), "one file keeps file.open's own result: {single}");
+    assert!(body_text(&a).contains("Text of one.txt"));
+
+    let (mut b, files) = async_app();
+    b.open_dialog();
+    answer_all(&files, &[&paths[0], &paths[1]]);
+    b.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(b.session.documents().len(), paths.len(), "the untouched blank document was replaced");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The browser's picker answers with bytes: each of several files opens as its own document.
+#[test]
+fn several_picked_contents_each_open_as_their_own_document() {
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    let before = a.session.documents().len();
+    a.open_dialog();
+    files.answer(Picked::Contents(vec![("a.txt".into(), b"Web alpha".to_vec()), ("b.txt".into(), b"Web beta".to_vec())]));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(a.session.documents().len(), before + 2);
+    let texts = open_texts(&mut a);
+    assert!(texts.iter().any(|t| t.contains("Web alpha")) && texts.iter().any(|t| t.contains("Web beta")), "{texts:?}");
+}
+
+/// A file that won't open doesn't stop the others, and the user is told which one it was; when
+/// none opens, the pick is an error rather than a quiet success.
+#[test]
+fn a_picked_file_that_fails_is_named_and_the_others_open() {
+    let dir = scratch("open-several-failing");
+    let good = text_files(&dir, &["good.txt", "fine.txt"]);
+    let missing = dir.join("missing.docx").to_string_lossy().into_owned();
+    let gone = dir.join("gone.docx").to_string_lossy().into_owned();
+    let (mut a, files) = async_app();
+    a.open_dialog();
+    answer_all(&files, &[&good[0], &missing, &good[1]]);
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(result["failed"], json!(["missing.docx"]));
+    let texts = open_texts(&mut a);
+    assert!(texts.iter().any(|t| t.contains("Text of good.txt")) && texts.iter().any(|t| t.contains("Text of fine.txt")), "{texts:?}");
+    assert!(status_text(&a).contains("missing.docx"), "the status line names the file after later opens: {}", status_text(&a));
+
+    let documents = a.session.documents().len();
+    a.open_dialog();
+    answer_all(&files, &[&missing, &gone]);
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("missing.docx") && error.contains("gone.docx"), "{error}");
+    assert_eq!(status_text(&a), error);
+    assert_eq!(a.session.documents().len(), documents, "nothing opened");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A whole folder selected by mistake is bounded: the files past MAX_DOCUMENTS_PER_PICK are not
+/// tried, and the result and the status line say how many were skipped.
+#[test]
+fn a_huge_document_selection_is_capped() {
+    let (mut a, _) = async_app();
+    let extra = 7;
+    let picked: Vec<(String, Value)> =
+        (0..MAX_DOCUMENTS_PER_PICK + extra).map(|i| format!("/nonexistent/d{i}.docx")).map(|p| (p.clone(), json!({"path": p}))).collect();
+    let document = a.session.document_id();
+    let error = a.open_documents(document, picked).unwrap_err();
+    assert!(error.contains(&extra.to_string()) && error.contains("skipped"), "{error}");
+    assert!(!error.contains(&format!("d{MAX_DOCUMENTS_PER_PICK}.docx")), "a skipped file was not tried: {error}");
 }
