@@ -653,6 +653,50 @@ fn save_as_saves_in_wordcraft_when_the_system_dialog_never_shows() {
     assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Saved past a silent portal"));
 }
 
+/// #5434: only the old location of the reopened file should disappear. A
+/// separate file can have the same name and contents or even be a hard link.
+#[test]
+#[cfg(any(unix, windows))]
+fn browse_replaces_the_moved_recent_file_but_keeps_other_locations() {
+    let dir = personal_dir("recent-moved");
+    let file = |folder: &str| {
+        let parent = dir.join(folder);
+        std::fs::create_dir_all(&parent).unwrap();
+        parent.join("Report.docx")
+    };
+    let (old, new, other, alias) = (file("old"), file("new"), file("other"), file("alias"));
+    write_template(&old, "Report");
+    std::fs::copy(&old, &other).unwrap();
+    std::fs::hard_link(&old, &alias).unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    for path in [&other, &alias, &old] {
+        app.open_file(path.to_str().unwrap(), None).unwrap();
+        app.run("file.close", json!({})).unwrap();
+    }
+    std::fs::remove_file(&other).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    let mut h = file_page(app, "open");
+    h.get_by_label("Browse…").click();
+    h.run_steps(4);
+    assert!(files.answer(Picked::Paths(vec![new.clone()])).is_some());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < limit {
+        h.run_steps(1);
+        if h.state().ui.recent.first().is_some_and(|p| std::path::Path::new(p) == new)
+            && !h.state().ui.recent.iter().any(|p| std::path::Path::new(p) == old)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut restarted = new_app();
+    restarted.apply_prefs(h.state().prefs());
+    let recent: Vec<_> = restarted.ui.recent.iter().map(std::path::Path::new).collect();
+    assert_eq!(recent, [&new, &alias, &other]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Browse always opens a separate document, even if an Insert Object picker is waiting.
 #[test]
 #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
