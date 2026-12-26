@@ -82,6 +82,13 @@ pub struct StyleRun {
 }
 
 impl StyleRun {
+    /// What the face's advances are multiplied by, besides the size: the run's character scale,
+    /// and the font's own width where the face standing in for it is a little wider or narrower
+    /// ([`wordcraft_fonts::word::width_factor`]).
+    pub fn advance_scale(&self) -> f32 {
+        self.rc.scale / 100.0 * wordcraft_fonts::word::width_factor(&self.rc.font, &self.face)
+    }
+
     /// How far the run reaches above and below the line's baseline. Word sizes a superscript
     /// or subscript's line at the full font size and leaves out its raise or drop; only a
     /// `w:position` raise or lowering counts (Word for Mac: an 11pt subscript beside 11pt text

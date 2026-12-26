@@ -623,7 +623,7 @@ impl<'a> Builder<'a> {
                 wordcraft_fonts::shape_in(&st.face, shape_text, features, map, around)
             };
             let k = st.size / st.face.upem.max(1.0) as f32;
-            let hscale = rc.scale / 100.0;
+            let hscale = st.advance_scale();
             // Group glyphs by cluster byte offset; graphemes may span several shaper clusters.
             // Complex-script syllables the graphemes split (Myanmar vowel signs, stacked
             // consonants) stay one cluster: the caret never stops inside them.

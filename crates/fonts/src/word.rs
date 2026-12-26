@@ -369,6 +369,30 @@ pub fn metric_compatible(family: &str, substitute: &str) -> bool {
     })
 }
 
+/// How much of `face`'s letter widths text set in `family` takes, when `face` stands in for it and
+/// its widths are near but not the same: 1 for any other pair.
+///
+/// Calibri Light has no metric twin. Carlito, drawn for it, has Calibri's widths, and the light
+/// cut is narrower. Measured on a PDF Word for Mac exported from a 126-page document set in it:
+/// 116 letters of the regular and 82 of the italic, weighted by their frequency in English and in
+/// German text (the two agree within 0.0025). The bold factors set the same widths beside
+/// Carlito's bold ones: the family has no bold cut, and Word thickens the light one.
+pub fn width_factor(family: &str, face: &crate::FontFace) -> f32 {
+    if !face.family.eq_ignore_ascii_case("Carlito") {
+        return 1.0;
+    }
+    let asked = family.split(';').map(str::trim).find(|f| !f.is_empty()).unwrap_or_default();
+    if !charset_base_family(asked).eq_ignore_ascii_case("Calibri Light") {
+        return 1.0;
+    }
+    match (face.weight >= 600.0, face.italic) {
+        (false, false) => 0.988,
+        (false, true) => 0.986,
+        (true, false) => 0.966,
+        (true, true) => 0.962,
+    }
+}
+
 /// Naskh-style Persian/Arabic document fonts (the "B …" family names come from the common
 /// Persian font packs; matched by name only).
 fn is_persian_naskh(f: &str) -> bool {
@@ -1008,6 +1032,25 @@ mod tests {
         let long = "L".repeat(10_000);
         let _ = resolve(&long, false, false);
         assert!(!resolve_cache().lock().unwrap_or_else(|e| e.into_inner()).1.keys().any(|k| k.0.len() > 1000));
+    }
+
+    /// Calibri Light drawn in Carlito takes a little less than Carlito's widths; Calibri takes
+    /// them as they are, and so does Calibri Light in another face.
+    #[test]
+    fn calibri_light_is_narrower_than_its_stand_in() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        let sans = resolve("Source Sans 3", false, false).face.data().to_vec();
+        assert_eq!(db.add_document_fonts(vec![(sans, "Carlito".to_owned())]), 1);
+        let face = resolve_with_db(&db, "Calibri Light", false, false).face;
+        assert_eq!(face.family, "Carlito");
+        for name in ["Calibri Light", "calibri light", "Calibri Light CE", " Calibri Light; Arial"] {
+            assert_eq!(width_factor(name, &face), 0.988, "{name}");
+        }
+        for name in ["Calibri", "Carlito", "Arial;Calibri Light", "Segoe UI Light", ""] {
+            assert_eq!(width_factor(name, &face), 1.0, "{name}");
+        }
+        assert_eq!(width_factor("Calibri Light", &resolve("Source Sans 3", false, false).face), 1.0);
     }
 
     #[test]
