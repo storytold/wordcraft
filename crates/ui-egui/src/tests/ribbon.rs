@@ -214,7 +214,8 @@ fn citations_provider_menu_has_zotero_checked() {
     assert_eq!(checked, Some(true), "and it is marked as the chosen one");
 }
 
-/// #5256: a pointer crossing the space between squares should keep the last table on the page.
+/// #5256: a pointer crossing the space between squares should keep the last table on the page, and the grid's
+/// label should keep naming it.
 #[test]
 fn table_preview_stays_between_squares_and_clears_outside_the_picker() {
     use egui::accesskit::Role;
@@ -234,17 +235,23 @@ fn table_preview_stays_between_squares_and_clears_outside_the_picker() {
         let doc = crate::canvas::page_doc(app);
         doc.body.iter().find_map(|b| b.as_table()).map(|t| (t.rows.len(), t.grid.len()))
     };
-    for (point, expected) in
-        [(first.center(), Some((2, 2))), (gap, Some((2, 2))), (next.center(), Some((2, 3))), (row_gap, Some((2, 3))), (below.center(), Some((3, 3)))]
-    {
+    for (point, expected, caption) in [
+        (first.center(), (2, 2), "2x2 Table"),
+        (gap, (2, 2), "2x2 Table"),
+        (next.center(), (2, 3), "3x2 Table"),
+        (row_gap, (2, 3), "3x2 Table"),
+        (below.center(), (3, 3), "3x3 Table"),
+    ] {
         h.event(egui::Event::PointerMoved(point));
         h.run_steps(3);
-        assert_eq!(size(h.state()), expected, "{point:?}");
+        assert_eq!(size(h.state()), Some(expected), "{point:?}");
+        assert_eq!(h.get_by_role_and_label(Role::Grid, "Insert Table").value().as_deref(), Some(caption), "{point:?}");
         assert!(h.state().session.doc.body.iter().all(|b| b.as_table().is_none()));
     }
     h.get_by_role_and_label(Role::MenuItem, "Insert Table…").hover();
     h.run_steps(3);
     assert_eq!(size(h.state()), None);
+    assert_eq!(h.get_by_role_and_label(Role::Grid, "Insert Table").value().as_deref(), Some("Insert Table"));
     h.get_by_role_and_label(Role::GridCell, "2x2 Table").hover();
     h.run_steps(3);
     assert_eq!(size(h.state()), Some((2, 2)));
