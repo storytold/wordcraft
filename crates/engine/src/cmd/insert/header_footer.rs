@@ -119,13 +119,23 @@ pub(super) fn header_footer(s: &mut Session, v: &Value, header: bool) -> CmdResu
     Ok(json!({"story": id}))
 }
 
-/// Edit the header or footer shown on `page`, or at the caret's current body position.
+/// Edit the header or footer shown on `page`, or on the page being edited.
 pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     let mut page = p::u64(v, "page").map(|page| usize::try_from(page).unwrap_or(usize::MAX));
     if page.is_none() && s.sel.focus.story == StoryRef::Body {
         // The caret's page: with Different First Page on, page 1 edits its own header (#2826).
         let focus = s.sel.focus.clone();
         page = s.layout().page_of(&focus);
+    } else if page.is_none()
+        && let StoryRef::Part(id) = s.sel.focus.story
+    {
+        // Switching between the header and footer keeps the current page's variant (#6989).
+        let layout = s.layout();
+        // A shared story can still be on the hinted page after repagination,
+        // even though that page now belongs to an earlier section.
+        let section = crate::cmd::page::section_of_part(s, id);
+        let matches = |pg: &wordcraft_layout::Page| pg.section == section && (pg.header_story == Some(id) || pg.footer_story == Some(id));
+        page = Some(s.page_hint).filter(|&i| layout.pages.get(i).is_some_and(matches)).or_else(|| layout.pages.iter().position(matches));
     }
     let shown = match page {
         Some(page) => shown_hf(s, page, header)?,

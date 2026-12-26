@@ -347,11 +347,10 @@ fn an_empty_new_header_is_never_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #960 review: with no header anywhere, one made on a later section's page goes in the first
-/// section, linked through to the later ones (Word's "Link to Previous" default); with Odd &
-/// Even on and only a default header, an even page edits the one it shows.
+/// #960: a header first made in a later section goes in the first section, linked through to
+/// the later ones. #6989: the even slot links independently of the default slot.
 #[test]
-fn new_header_links_to_previous_and_even_pages_edit_what_they_show() {
+fn new_header_links_to_previous_and_even_pages_edit_their_own_slot() {
     let mut s = two_pages();
     s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
     s.run("text.insert", &json!({"text": "Three"})).unwrap();
@@ -363,9 +362,49 @@ fn new_header_links_to_previous_and_even_pages_edit_what_they_show() {
     assert!(s.layout().pages.iter().all(|p| p.header_story == Some(id)), "every page shows it");
     assert_eq!(s.doc.sections()[0].1.headers.default, Some(id));
     s.run("layout.differentOddEven", &json!({"value": true})).unwrap();
-    assert_eq!(s.layout().pages[1].header_story, Some(id));
-    assert_eq!(s.run("insert.editHeader", &json!({"page": 1})).unwrap()["story"].as_u64(), Some(id as u64));
-    assert_eq!(s.doc.sections()[0].1.headers.even, None, "nothing made");
+    assert_eq!(s.layout().pages[1].header_story, None);
+    let even = s.run("insert.editHeader", &json!({"page": 1})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert_ne!(even, id);
+    s.run("text.insert", &json!({"text": "Even"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.doc.sections()[0].1.headers.even, Some(even));
+    assert_eq!(s.doc.sections()[1].1.headers, Default::default(), "the second section stays linked");
+    for page in &s.layout().pages {
+        assert_eq!(page.header_story, Some(if page.number.is_multiple_of(2) { even } else { id }));
+    }
+}
+
+#[test]
+fn odd_and_even_headers_and_footers_keep_separate_edits_through_reopen() {
+    let mut s = two_pages();
+    for (edit, odd) in [("insert.editHeader", "Odd head"), ("insert.editFooter", "Odd foot")] {
+        s.run(edit, &json!({"page": 0})).unwrap();
+        s.run("text.insert", &json!({"text": odd})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+    }
+    s.run("layout.differentOddEven", &json!({"value": true})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    s.run("text.insert", &json!({"text": "Even head"})).unwrap();
+    // Switching to the footer while editing the header should stay on the same page.
+    s.run("insert.editFooter", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Even foot"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    let doc = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let mut reopened = Session::new(doc);
+    let check = |s: &mut Session, even: bool| {
+        let layout = s.layout();
+        assert_eq!(layout.pages.len(), 2);
+        for page in &layout.pages {
+            let (head, foot) = if even && page.number.is_multiple_of(2) { ("Even head", "Even foot") } else { ("Odd head", "Odd foot") };
+            assert_eq!(s.doc.plain_text(StoryRef::Part(page.header_story.unwrap())), head);
+            assert_eq!(s.doc.plain_text(StoryRef::Part(page.footer_story.unwrap())), foot);
+        }
+    };
+    check(&mut reopened, true);
+    reopened.run("layout.differentOddEven", &json!({"value": false})).unwrap();
+    check(&mut reopened, false);
+    reopened.run("layout.differentOddEven", &json!({"value": true})).unwrap();
+    check(&mut reopened, true);
 }
 
 /// Edit Header from the body on a later section's page makes the header in the first section,
