@@ -922,6 +922,17 @@ impl WordApp {
                 }
                 json!({"pending": "contextMenu"})
             }
+            // The AutoCorrect Options menu after an automatic list, dash or line, as Alt+Shift+F10 opens it (#11245).
+            "ui.autoFormatOptions" => {
+                let Some(note) = self.session.autoformat_note() else {
+                    return Some(Err("no AutoFormat to offer options for: it ends with the next edit or caret move".into()));
+                };
+                if crate::canvas::autoformat_options::spot(self).is_none() {
+                    return Some(Err("the AutoCorrect Options button can't show: Read Mode, the Markdown source, the File page, a dialog, or the caret is out of view".into()));
+                }
+                self.canvas.autoformat.ask(note.id);
+                json!({"pending": "autoFormatOptions", "kind": note.kind.name(), "option": note.kind.option()})
+            }
             "ui.paneDock" => return Some(panes::dock_command(self, p)),
             "ui.collapseRibbon" => {
                 self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed;

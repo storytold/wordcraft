@@ -238,6 +238,59 @@ pub(super) struct Undo {
     pub(super) edit_after: Option<Selection>,
     /// Whether this step replaced the whole body (`document.setText`).
     pub(super) replaces_body: bool,
+    /// What an automatic "AutoFormat" step did, for the AutoCorrect Options button after it.
+    pub(super) auto: Option<(AutoFormatKind, u64)>,
+}
+
+/// What an automatic AutoFormat As You Type rewrite did, so a front end can offer to undo it or
+/// stop the option that did it ([`crate::Session::autoformat_note`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoFormatKind {
+    /// "* ", "- ", "> " … became a bulleted list.
+    Bullets,
+    /// "1. ", "a) " … became a numbered list.
+    Numbering,
+    /// "--" became a dash.
+    Dashes,
+    /// "---" became a border line.
+    BorderLines,
+    /// "+---+---+" became a table.
+    Table,
+    /// A short line became a heading.
+    HeadingStyles,
+}
+
+impl AutoFormatKind {
+    /// The kind's name in results of the automation interface.
+    pub fn name(self) -> &'static str {
+        match self {
+            AutoFormatKind::Bullets => "bullets",
+            AutoFormatKind::Numbering => "numbering",
+            AutoFormatKind::Dashes => "dashes",
+            AutoFormatKind::BorderLines => "borderLines",
+            AutoFormatKind::Table => "table",
+            AutoFormatKind::HeadingStyles => "headingStyles",
+        }
+    }
+
+    /// The `tools.autocorrect` parameter that turns this kind off, if one does (a table line has
+    /// no option of its own).
+    pub fn option(self) -> Option<&'static str> {
+        match self {
+            AutoFormatKind::Table => None,
+            other => Some(other.name()),
+        }
+    }
+}
+
+/// An AutoFormat just applied, which Undo right now reverts on its own: `anchor` is the caret
+/// after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoFormatNote {
+    pub kind: AutoFormatKind,
+    pub anchor: Pos,
+    /// Unique among this session's conversions; the same conversion keeps it for as long as it is noted.
+    pub id: u64,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

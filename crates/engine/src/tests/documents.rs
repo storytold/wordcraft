@@ -56,6 +56,33 @@ fn new_opens_another_document_and_each_keeps_its_own_text_and_undo() {
     assert_eq!(s.documents()[2].title, "Document3");
 }
 
+/// An AutoFormat's note is its document's: work addressed to another document, an edit or an AutoFormat there, leaves
+/// it as it was, and the two notes have ids of their own. An edit in the document itself still ends it.
+#[test]
+fn an_autoformat_note_stays_with_its_document() {
+    let bullet = |s: &mut Session| ["-", " "].map(|c| run(s, "text.insert", json!({"text": c})));
+    let mut s = s();
+    let a = s.document_id();
+    let b = s.add_document(wordcraft_doc::Document::new());
+    s.activate(a).unwrap();
+    bullet(&mut s);
+    let note = s.autoformat_note();
+    assert!(note.is_some());
+    s.with_document(b, |s| run(s, "text.insert", json!({"text": "Beta"}))).unwrap();
+    assert_eq!(s.autoformat_note(), note, "an edit in B");
+    let other = s
+        .with_document(b, |s| {
+            run(s, "text.newParagraph", json!({}));
+            bullet(s);
+            s.autoformat_note()
+        })
+        .unwrap();
+    assert_eq!(s.autoformat_note(), note, "an AutoFormat in B");
+    assert!(other.is_some() && other.map(|n| n.id) != note.map(|n| n.id), "each has its own id");
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    assert_eq!(s.autoformat_note(), None, "an edit in A");
+}
+
 /// Undo goes with its document: edit A, edit B, back to A, Undo takes A's edit back and leaves
 /// B alone; Redo puts it back. Find state stays with its document too.
 #[test]

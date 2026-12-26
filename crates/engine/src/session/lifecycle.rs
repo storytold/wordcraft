@@ -90,6 +90,7 @@ impl Session {
             widened,
             edit_marks,
             go_back_step,
+            autoformat_live,
         } = DocState::new(doc, 1, ViewState::default());
         Session {
             doc,
@@ -146,6 +147,7 @@ impl Session {
             text_box_anchor_reads: Arc::default(),
             text_box_anchor_epoch: Some(0),
             ime_body_epoch,
+            autoformat_seq: 0,
             ime_state_revision: None,
             ime_state_seen: None,
             ime_edit_outcome: ImeEditOutcome::default(),
@@ -194,6 +196,7 @@ impl Session {
             widened,
             edit_marks,
             go_back_step,
+            autoformat_live,
             others: Vec::new(),
             order: vec![document_id],
             untitled_count: 1,

@@ -4918,3 +4918,233 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
         assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
     }
 }
+
+/// A harness over a blank page where `- ` has just been typed, so the AutoCorrect Options button shows.
+fn after_automatic_bullet() -> H {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    for c in ["-", " "] {
+        a.run("text.insert", json!({"text": c})).unwrap();
+    }
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    h
+}
+
+fn click_label(h: &mut H, label: &str) {
+    use egui_kittest::kittest::Queryable;
+    let at = h.get_by_label(label).rect().center();
+    h.event(egui::Event::PointerMoved(at));
+    steps(h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(h, 3);
+}
+
+/// The button after an automatic list opens a menu whose Undo row takes back only the list, and
+/// whose stop row turns the option off while the list stays.
+#[test]
+fn autocorrect_options_button_undoes_or_stops_the_automatic_list() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = after_automatic_bullet();
+    assert!(h.query_by_label("AutoCorrect Options").is_some(), "the button shows after the AutoFormat");
+    click_label(&mut h, "AutoCorrect Options");
+    assert!(h.query_by_label("Control AutoFormat Options…").is_some(), "the menu is open");
+    click_label(&mut h, "Stop Automatically Creating Bulleted Lists");
+    let app = h.state();
+    assert!(!app.session.prefs.autocorrect.bullets, "the option is off");
+    assert!(app.session.doc.para_at(&Pos::body(0, 0)).is_some_and(|p| p.props.numbering.is_some()), "the list the option made stays");
+    assert!(h.query_by_label("AutoCorrect Options").is_none(), "a choice puts the button away");
+
+    let mut h = after_automatic_bullet();
+    click_label(&mut h, "AutoCorrect Options");
+    click_label(&mut h, "Undo Automatic Bullets");
+    let app = h.state();
+    assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "- ", "the characters come back as text");
+    assert!(app.session.doc.para_at(&Pos::body(0, 0)).is_some_and(|p| p.props.numbering.is_none()));
+    assert!(app.session.prefs.autocorrect.bullets, "Undo leaves the option on");
+}
+
+/// Esc and typing put the button away; `ui.autoFormatOptions` opens its menu from the keyboard side.
+#[test]
+fn autocorrect_options_button_goes_away_and_opens_by_command() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = after_automatic_bullet();
+    h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Control AutoFormat Options…").is_some(), "the command opens the menu");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Control AutoFormat Options…").is_none(), "Esc closes the menu");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("AutoCorrect Options").is_none(), "Esc again puts the button away");
+    h.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::F10);
+    steps(&mut h, 3);
+    assert!(menu_is_open(&h), "Alt+Shift+F10 opens it too");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Control AutoFormat Options…").is_some(), "an explicit request opens the menu after Esc");
+
+    let mut h = after_automatic_bullet();
+    h.event(egui::Event::Text("a".into()));
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "a", "the button leaves the keyboard with the page");
+    assert!(h.query_by_label("AutoCorrect Options").is_none(), "typing ends it");
+    assert!(h.state_mut().run("ui.autoFormatOptions", json!({})).is_err(), "nothing to offer options for");
+}
+
+fn menu_is_open(h: &H) -> bool {
+    use egui_kittest::kittest::Queryable;
+    h.query_by_label("Control AutoFormat Options…").is_some()
+}
+
+/// The Esc that puts the button away does nothing else: in a header it does not also close the header.
+/// The next Esc is the page's again.
+#[test]
+fn esc_that_hides_the_autocorrect_button_stays_off_the_page() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = after_automatic_bullet();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("insert.editHeader", json!({})).unwrap();
+    steps(&mut h, 4);
+    for c in ["-", " "] {
+        h.event(egui::Event::Text(c.into()));
+        steps(&mut h, 2);
+    }
+    steps(&mut h, 3);
+    assert!(h.query_by_label("AutoCorrect Options").is_some(), "the button shows in the header");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("AutoCorrect Options").is_none(), "Esc puts the button away");
+    assert!(matches!(h.state().session.sel.focus.story, wordcraft_doc::StoryRef::Part(_)), "the header stays open");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.sel.focus.story, wordcraft_doc::StoryRef::Body, "the next Esc closes it");
+}
+
+/// An accepted request, and a menu already open, end with the page view: neither opens when the page comes back.
+#[test]
+fn autocorrect_menu_does_not_outlive_the_page_view() {
+    let views = [
+        ("view.readMode", json!({"value": true}), "view.printLayout", json!({})),
+        ("ui.backstage", json!({"value": true}), "ui.backstage", json!({"value": false})),
+        ("view.markdownSource", json!({"value": true}), "view.markdownSource", json!({"value": false})),
+    ];
+    for (leave, on, back, off) in views {
+        for already_open in [false, true] {
+            let mut h = after_automatic_bullet();
+            // Only a Markdown file has the source view.
+            h.state_mut().session.path = Some("notes.md".into());
+            h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+            if already_open {
+                steps(&mut h, 3);
+                assert!(menu_is_open(&h));
+            }
+            // In the same pass as the request when the menu is not open yet.
+            h.state_mut().run(leave, on.clone()).unwrap();
+            steps(&mut h, 4);
+            assert!(h.state_mut().run("ui.autoFormatOptions", json!({})).is_err(), "{leave}: the menu can't show there");
+            h.state_mut().run(back, off.clone()).unwrap();
+            steps(&mut h, 6);
+            assert!(!menu_is_open(&h), "{leave}, menu open before: {already_open}");
+        }
+    }
+}
+
+/// The menu belongs to the AutoFormat it was opened for: a newer one that comes in its place starts closed.
+#[test]
+fn autocorrect_menu_does_not_pass_to_a_newer_autoformat() {
+    for drawn in [false, true] {
+        let mut h = after_automatic_bullet();
+        h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+        if drawn {
+            steps(&mut h, 3);
+            assert!(menu_is_open(&h));
+        }
+        let first = h.state().session.autoformat_note().map(|n| n.id);
+        for (id, params) in
+            [("edit.undo", json!({})), ("edit.undo", json!({})), ("text.insert", json!({"text": "-"})), ("text.insert", json!({"text": " "}))]
+        {
+            h.state_mut().run(id, params).unwrap();
+        }
+        let second = h.state().session.autoformat_note().map(|n| n.id);
+        assert!(second.is_some() && second != first, "{first:?} then {second:?}");
+        steps(&mut h, 4);
+        assert!(!menu_is_open(&h), "drawn before: {drawn}");
+    }
+}
+
+/// A menu asked for while the button can't show is refused and forgotten: it does not open later.
+#[test]
+fn autocorrect_menu_request_that_cannot_show_is_not_kept() {
+    let ask_by_key = |h: &mut H| {
+        h.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::F10);
+        steps(h, 3);
+    };
+
+    let mut h = after_automatic_bullet();
+    h.state_mut().run("view.readMode", json!({"value": true})).unwrap();
+    steps(&mut h, 4);
+    ask_by_key(&mut h);
+    let by_command = h.state_mut().run("ui.autoFormatOptions", json!({}));
+    steps(&mut h, 3);
+    h.state_mut().run("view.printLayout", json!({})).unwrap();
+    steps(&mut h, 6);
+    assert!(!menu_is_open(&h), "Read Mode: nothing opens on the way back");
+    assert!(by_command.is_err(), "Read Mode: {by_command:?}");
+
+    let mut h = after_automatic_bullet();
+    h.state_mut().run("ui.dialog", json!({"name": "wordCount"})).unwrap();
+    steps(&mut h, 4);
+    let by_command = h.state_mut().run("ui.autoFormatOptions", json!({}));
+    steps(&mut h, 3);
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 6);
+    assert!(!menu_is_open(&h), "dialog: nothing opens after it closes");
+    assert!(by_command.is_err(), "dialog: {by_command:?}");
+
+    let mut h = after_automatic_bullet();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "a".to_string() + &"\nmore".repeat(200), "paragraphs": true})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": {"block": 100, "off": 0}})).unwrap();
+    for c in ["-", " "] {
+        h.state_mut().run("text.insert", json!({"text": c})).unwrap();
+    }
+    steps(&mut h, 8);
+    assert!(h.state().session.autoformat_note().is_some());
+    let wheel = |h: &mut H, dy: f32| {
+        h.event(egui::Event::PointerMoved(egui::pos2(700.0, 500.0)));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        steps(h, 60);
+    };
+    wheel(&mut h, 100_000.0);
+    ask_by_key(&mut h);
+    let by_command = h.state_mut().run("ui.autoFormatOptions", json!({}));
+    steps(&mut h, 3);
+    h.state_mut().canvas.scroll_to_caret = true;
+    steps(&mut h, 20);
+    assert!(!menu_is_open(&h), "caret off screen: nothing opens on scrolling back");
+    assert!(by_command.is_err(), "caret off screen: {by_command:?}");
+    h.state_mut().run("ui.autoFormatOptions", json!({})).unwrap();
+    steps(&mut h, 4);
+    assert!(menu_is_open(&h), "with the caret back in view the request works");
+}

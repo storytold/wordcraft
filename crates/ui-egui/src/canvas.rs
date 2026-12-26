@@ -30,6 +30,7 @@ use crate::WordApp;
 
 mod empty;
 pub(crate) use empty::empty_state;
+pub(crate) mod autoformat_options;
 mod balloons;
 mod caret;
 mod column_ruler;
@@ -138,6 +139,8 @@ pub struct CanvasState {
     pub(crate) pane_comment: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
+    /// The AutoCorrect Options button after an AutoFormat.
+    pub(crate) autoformat: autoformat_options::AutoFormatButton,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
     pub(crate) table_dragging: bool,
     /// The table border drag in progress, a ruler's too, from the press to its release or cancel: the page paints
@@ -490,6 +493,7 @@ impl Default for CanvasState {
             pending_comment_focus: None,
             pane_comment: None,
             context_request: None,
+            autoformat: Default::default(),
             ruler_gesture: None,
             control_popup: None,
             table_dragging: false,
@@ -896,6 +900,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);
+    autoformat_options::take_shortcut(app, ui);
     let layout = prepare_layout(app, full, &metrics, side, ui);
     if app.session.view.read_mode {
         show_reading(app, ui, &layout, full, &metrics);
@@ -1182,6 +1187,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.mini_dismissed = None;
     }
     balloons::balloons(app, ui, &out, layout, view_rect);
+    autoformat_options::show(app, ui);
     if show_rulers {
         rulers::page_rulers(app, ui, &out, layout);
     } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
