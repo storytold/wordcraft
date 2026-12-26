@@ -562,6 +562,45 @@ fn toc_numbers_past_a_deleted_heading_at_the_end_of_a_cell() {
     }
 }
 
+/// #4535: in a cell where every paragraph is a numbered heading deleted as a whole, Accept All
+/// removes them from the end but keeps the first, emptied, so it keeps its number and the next
+/// heading's entry counts it. With a paragraph that is not deleted in front, none is left.
+#[test]
+fn toc_counts_the_one_heading_left_in_a_cell_of_deleted_headings() {
+    for front in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("One\nNext\nEnd"));
+        let num = numbered_headings(&mut s, &["One", "Next"]);
+        let gone = || {
+            let mut p = wordcraft_doc::Paragraph::with_text("Gone", wordcraft_doc::CharProps { del: Some(0), ..Default::default() });
+            p.mark.del = Some(0);
+            p.props.style = Some("Heading1".into());
+            p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+            wordcraft_doc::Block::Para(p)
+        };
+        let mut blocks = Vec::new();
+        if front {
+            blocks.push(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new()));
+        }
+        blocks.push(gone());
+        blocks.push(gone());
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.blocks = blocks.into_iter().map(std::sync::Arc::new).collect();
+        let table = wordcraft_doc::table::Table {
+            grid: vec![200.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+            ..Default::default()
+        };
+        s.doc.body.insert(1, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.toc", &json!({})).unwrap();
+        s.run("references.updateToc", &json!({})).unwrap();
+        let entries = toc1(&s);
+        let want = if front { "2.\tNext\t" } else { "3.\tNext\t" };
+        assert_eq!(entries.len(), 2, "front {front}: {entries:?}");
+        assert!(entries.last().is_some_and(|e| e.starts_with(want)), "front {front}: {entries:?}");
+    }
+}
+
 /// #4535: a TC field in tracked-deleted text adds no entry (`\f`), whether its heading is deleted
 /// as a whole or only the field's run is.
 #[test]

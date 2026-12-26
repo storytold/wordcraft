@@ -165,7 +165,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             && p.section.is_none()
             && s.doc.block(StoryRef::Body, &path.with_last(path.last().saturating_add(1))).is_none()
             && s.doc.container(StoryRef::Body, &path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1);
-        if (joins || trailing) && p.runs.iter().all(|r| r.props.del.is_some()) {
+        if (joins || trailing) && p.runs.iter().all(|r| r.props.del.is_some()) && !is_left_alone_in_its_container(s, &path) {
             // Removed whole once accepted: it takes no number, so the headings after it keep theirs.
             joining = false;
             continue;
@@ -215,6 +215,30 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         tc_entries(p, &path, tc.as_deref(), tc_levels, &mut v);
     }
     v
+}
+
+/// Whether the paragraph at `path`, whose text and mark are tracked-deleted, is the one paragraph
+/// Accept All leaves in its container: it is the first paragraph there, and every block after it
+/// is a paragraph deleted as a whole too, the last without a section break. Accept All goes from
+/// the end, removing each of those but never the container's last paragraph, so the first one
+/// stays, emptied, and keeps its number.
+fn is_left_alone_in_its_container(s: &Session, path: &Path) -> bool {
+    let Some(container) = s.doc.container(StoryRef::Body, path) else { return false };
+    let at = path.last();
+    if container.iter().take(at).any(|b| b.as_para().is_some()) {
+        return false;
+    }
+    let mut after = container.iter().skip(at.saturating_add(1)).peekable();
+    if after.peek().is_none() {
+        return false;
+    }
+    while let Some(b) = after.next() {
+        let Some(q) = b.as_para() else { return false };
+        if q.mark.del.is_none() || !q.runs.iter().all(|r| r.props.del.is_some()) || (after.peek().is_none() && q.section.is_some()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// An entry's text: the heading's text on one line after its number, or `None` when it has none.
