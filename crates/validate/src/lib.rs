@@ -5176,7 +5176,7 @@ mod budget_tests {
             let mut findings = report.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC");
             assert_eq!(findings.next().unwrap().severity, severity, "{report:?}");
             assert!(findings.next().is_none());
-            assert_eq!(report.verdict, if severity == Severity::Error { Verdict::Fail } else { Verdict::Incomplete }, "{report:?}");
+            assert_eq!(report.verdict, if severity == Severity::Error { Verdict::Fail } else { Verdict::Pass }, "{report:?}");
         }
     }
 
@@ -5232,7 +5232,7 @@ mod budget_tests {
             }
             encoder.write_header().unwrap().write_image_data(&[0; 4 * 32]).unwrap();
             let report = validate_bytes(&media_zip(&[("word/media/drawn.jpeg", &bytes)], DRAWN, "jpeg"));
-            assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
             assert_eq!(report.findings.len(), 1, "{report:?}");
             assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Warning));
         }
@@ -5284,7 +5284,7 @@ mod budget_tests {
         let mut padded = compact.clone();
         padded.extend([0; 128]);
         let report = validate(&compact);
-        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
         assert_eq!(report.findings.len(), 1);
         assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Warning));
         assert_eq!(serde_json::to_value(report).unwrap(), serde_json::to_value(validate(&padded)).unwrap());
@@ -5392,7 +5392,7 @@ mod budget_tests {
             let expected = match tiff_admission::payload(&bytes, |_| Ok(())).unwrap() {
                 tiff_admission::Admission::Admitted(_, _) => {
                     assert!(!cyclic(&graph), "{graph:?}");
-                    (Verdict::Incomplete, Severity::Warning)
+                    (Verdict::Pass, Severity::Warning)
                 }
                 tiff_admission::Admission::MalformedOrCyclic(bound) => {
                     assert!(cyclic(&graph), "{graph:?}");
@@ -5661,7 +5661,7 @@ mod budget_tests {
                 let (_, selected) = probe_alternate_tiff(&bytes, &chain).unwrap().unwrap();
                 assert_eq!(selected.ifd_offset, chain[1], "subifd {subifd}: the full-resolution main-chain page is selected");
                 let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
-                let expected = if damaged == Some(1) { (Verdict::Fail, Severity::Error) } else { (Verdict::Incomplete, Severity::Warning) };
+                let expected = if damaged == Some(1) { (Verdict::Fail, Severity::Error) } else { (Verdict::Pass, Severity::Warning) };
                 assert_eq!(
                     (report.verdict, report.findings.first().map(|f| f.severity)),
                     (expected.0, Some(expected.1)),
@@ -5726,7 +5726,7 @@ mod budget_tests {
         let peer_report = validate_bytes(&media_zip(&[("word/media/drawn.png", &peer_chain)], DRAWN, "png"));
         assert_eq!(
             (peer_report.verdict, peer_report.findings.first().map(|f| (f.rule, f.severity))),
-            (Verdict::Incomplete, Some(("MEDIA-MAGIC", Severity::Warning))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
             "12-page peer chain must stay at depth 0: {peer_report:?}"
         );
         // SubIFD depth 6 (> tiff_ifd's MAX_SUB_DEPTH = 4, <= max_depth = 10) still decodes IFD0 cleanly,
@@ -5739,7 +5739,7 @@ mod budget_tests {
         let depth6 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(6))], DRAWN, "png"));
         assert_eq!(
             (depth6.verdict, depth6.findings.first().map(|f| (f.rule, f.severity))),
-            (Verdict::Incomplete, Some(("MEDIA-MAGIC", Severity::Warning))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
             "valid IFD0 with depth-6 SubIFD tree must decode: {depth6:?}"
         );
         let depth11 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(11))], DRAWN, "png"));
@@ -5784,10 +5784,10 @@ mod budget_tests {
             validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"))
         };
 
-        // Acyclic controls at depth 0 and 10: Incomplete (Sol B header withholdings only) / MEDIA-MAGIC Warning, no non-header coverage notes.
+        // Acyclic controls at depth 0 and 10: Pass / MEDIA-MAGIC Warning, no non-header coverage notes.
         for depth in [0, 10] {
             let report = run(false, depth);
-            assert_eq!(report.verdict, Verdict::Incomplete, "acyclic depth {depth}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Pass, "acyclic depth {depth}: {report:?}");
             assert_eq!(report.findings.len(), 1, "acyclic depth {depth}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
@@ -6763,7 +6763,7 @@ mod budget_tests {
         let validate = |bytes: &[u8]| validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
         for bytes in [tiff(8192, 8192, true, &gray(8, 8)), tiff(2048, 3072, false, &gray(2048, 3072))] {
             let report = validate(&bytes);
-            assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Incomplete, Some(Severity::Warning)), "{report:?}");
+            assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
         }
     }
 
@@ -6840,7 +6840,7 @@ mod budget_tests {
         let valid_strip = [&[0xff, 0xd8][..], &full_jpeg[sof_pos..]].concat();
         let valid_tiff = tiff_with_tables(&valid_tables, &valid_strip);
         let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &valid_tiff)], DRAWN, "png"));
-        assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Incomplete, Some(Severity::Warning)), "{report:?}");
+        assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
     }
 
     #[test]
@@ -6922,7 +6922,7 @@ mod budget_tests {
         let frame_and_scan_strip = [&[0xff, 0xd8][..], &sof_seg, scan_to_eoi].concat();
         assert_eq!(
             grade(&shared_tables, &frame_and_scan_strip),
-            (Verdict::Incomplete, Some(("MEDIA-MAGIC", Severity::Warning))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
             "proper Tech Note #2 split must pass with MEDIA-MAGIC Warning"
         );
 
@@ -7073,7 +7073,7 @@ mod budget_tests {
         let declined = |notes| (Verdict::Fail, vec![("MEDIA-MAGIC", Severity::Error)], notes);
         // A single black 1x512 VP8 keyframe in a WebP container.
         let keyframe = b"RIFF:\0\0\0WEBPVP8 -\0\0\0\xd0\x03\0\x9d\x01*\x01\0\0\x02\0G\x08\x85\x85\x88\x85\x84\x88\x02\x02\0\x06@\x1e\x19U\xf2\xc0=\xe4\xffF\xd4U|\xb0\x0f@\0\xfe\xff\xabP\x80\0".to_vec();
-        assert_eq!(grade(&keyframe), (Verdict::Incomplete, vec![("MEDIA-MAGIC", Severity::Warning)], 0));
+        assert_eq!(grade(&keyframe), (Verdict::Pass, vec![("MEDIA-MAGIC", Severity::Warning)], 0));
         // The frame tag's low bit marks an interframe, whether the chunk is first, after a VP8X
         // header, or inside an animation frame.
         let mut interframe = keyframe.clone();
@@ -7110,7 +7110,7 @@ mod budget_tests {
         }
         // The first frame of an animation is the one assessed: a later interframe is neither claimed
         // nor denied by the note, and the verdict is the first frame's.
-        assert_eq!(grade(&riff(&[&vp8x, &anim, &anmf(key), &anmf(frame)])), (Verdict::Incomplete, vec![("MEDIA-MAGIC", Severity::Warning)], 0));
+        assert_eq!(grade(&riff(&[&vp8x, &anim, &anmf(key), &anmf(frame)])), (Verdict::Pass, vec![("MEDIA-MAGIC", Severity::Warning)], 0));
         // The note is a function of the bytes the decoder was given: a VP8-looking chunk after the
         // declared RIFF end is padding, and an image-less RIFF is a plain error.
         let empty = riff(&[b"JUNK\x02\0\0\0xx"]);
@@ -7178,7 +7178,7 @@ mod budget_tests {
         padded.extend([0; 512]);
         let validate = |bytes: &[u8]| validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
         let report = validate(&compact);
-        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
         assert_eq!(report.findings.len(), 1);
         assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Warning));
         assert_eq!(serde_json::to_value(report).unwrap(), serde_json::to_value(validate(&padded)).unwrap());
@@ -7186,7 +7186,7 @@ mod budget_tests {
 
     #[test]
     fn media_magic_keeps_error_and_explains_codec_declined_layout() {
-        for (sample_format, verdict, severity) in [(1, Verdict::Incomplete, Severity::Warning), (2, Verdict::Fail, Severity::Error)] {
+        for (sample_format, verdict, severity) in [(1, Verdict::Pass, Severity::Warning), (2, Verdict::Fail, Severity::Error)] {
             let tiff = test_tiff(1, &[], Some(sample_format), 1, &[0x7f]);
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &tiff)], DRAWN, "png"));
             assert_eq!(report.verdict, verdict, "{report:?}");
@@ -7206,7 +7206,7 @@ mod budget_tests {
         let tiff = codecs::encode(&image, Format::Tiff, &codecs::EncodeOptions::default()).unwrap();
         // A decoded or provably failed encoding is graded; an encoding with no decoder is a lost assessment.
         for (bytes, verdict, severity) in [
-            (tiff.as_slice(), Verdict::Incomplete, Some(Severity::Warning)),
+            (tiff.as_slice(), Verdict::Pass, Some(Severity::Warning)),
             (&tiff[..tiff.len() / 2], Verdict::Fail, Some(Severity::Error)),
             (b"\xff\x0a\x41\x00".as_slice(), Verdict::Incomplete, None),
             (b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".as_slice(), Verdict::Incomplete, None),
@@ -7595,7 +7595,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
         ]);
         let mixed = validate_bytes_limited(&mixed_zip, limits);
-        assert_eq!(mixed.verdict, Verdict::Incomplete, "{mixed:?}");
+        assert_eq!(mixed.verdict, Verdict::Pass, "{mixed:?}");
         let mixed_dml: Vec<_> = mixed.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
         assert_eq!(mixed_dml.len(), 4, "{mixed_dml:?}");
         for (raw, want_evidence) in [("\"12.5\"", Evidence::Observed), ("\"+12.5\"", Evidence::MsDocumented)] {
@@ -7662,16 +7662,16 @@ mod budget_tests {
                 ),
                 (part, fonts.into_bytes()),
             ]);
-            for (facts, expect_budget_note) in [(2, true), (3, false)] {
+            for (facts, verdict) in [(2, Verdict::Incomplete), (3, Verdict::Pass)] {
                 let report = validate_bytes_limited(&zip, Limits { facts, ..Limits::default() });
-                assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+                assert_eq!(report.verdict, verdict, "{report:?}");
                 assert!(report.checks_run.contains(&"FONT-DUP-NAME"));
                 assert_eq!(report.findings.len(), 1);
                 let finding = &report.findings[0];
                 assert_eq!(finding.rule, "FONT-DUP-NAME");
                 assert_eq!(finding.severity, Severity::Warning);
                 assert_eq!(finding.message, format!("font name A appears more than once in {part} (again as {})", names[1]));
-                assert_eq!(report.coverage_notes.iter().any(|note| note.contains("later names were not recorded")), expect_budget_note);
+                assert_eq!(report.coverage_notes.iter().any(|note| note.contains("later names were not recorded")), facts == 2);
             }
         }
     }
@@ -7712,7 +7712,7 @@ mod budget_tests {
             let finding = report.findings.iter().find(|f| f.rule == "CT-UNDECLARED");
             assert_eq!(finding.map(|f| (f.part.as_deref(), f.severity)), (!note).then_some((Some(name), Severity::Error)), "{report:?}");
             assert_eq!(report.coverage_notes.iter().any(|n| n.starts_with("CT-UNDECLARED:")), note, "{report:?}");
-            assert_eq!(report.verdict, if note { Verdict::Incomplete } else { Verdict::Fail });
+            assert_eq!(report.verdict, if note { Verdict::Pass } else { Verdict::Fail });
         }
         let zip = tiny_zip(&[
             ("[Content_Types].xml", content_types_with_override("[trash]/00af.dat", "application/octet-stream")),
@@ -7720,7 +7720,7 @@ mod budget_tests {
             ("word/document.xml", document()),
             ("[trash]/00af.dat", b"text".to_vec()),
         ]);
-        assert_eq!(validate_bytes(&zip).verdict, Verdict::Incomplete);
+        assert_eq!(validate_bytes(&zip).verdict, Verdict::Pass);
 
         let zip = tiny_zip(&[
             ("[Content_Types].xml", content_types()),
@@ -7786,7 +7786,7 @@ mod budget_tests {
                     )),
                     Verdict::Fail,
                 ),
-                (String::from_utf8(doc_rels()).unwrap().replace("2006", "2&#48;06").into_bytes(), Verdict::Incomplete),
+                (String::from_utf8(doc_rels()).unwrap().replace("2006", "2&#48;06").into_bytes(), Verdict::Pass),
             ] {
                 let report = validate_bytes(&tiny_zip(&[
                     ("[Content_Types].xml", manifest.clone()),
@@ -7797,7 +7797,7 @@ mod budget_tests {
                 ]));
                 assert_eq!(report.verdict, verdict, "{report:?}");
                 assert_eq!(report.findings.iter().any(|f| f.rule == rule && f.severity == Severity::Error), verdict == Verdict::Fail);
-                assert_eq!(report.coverage_notes.iter().any(|n| n.starts_with(rule)), verdict == Verdict::Incomplete);
+                assert_eq!(report.coverage_notes.iter().any(|n| n.starts_with(rule)), verdict == Verdict::Pass);
             }
         }
     }
@@ -8507,7 +8507,7 @@ mod budget_tests {
                 ("word/_rels/document.xml.rels", rels(r#"<vendor xmlns:a="urn:a" xmlns:b="urn:b" a:y="1" b:y="2">&amp;&#48;</vendor>"#)),
                 (part, bytes.clone()),
             ]));
-            assert_eq!(control.verdict, Verdict::Incomplete, "{control:?}");
+            assert_eq!(control.verdict, Verdict::Pass, "{control:?}");
             assert!(control.coverage_notes.iter().any(|note| note.starts_with(rule)));
             let rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
             for (relationships, xml_warning) in [
@@ -8905,8 +8905,8 @@ mod budget_tests {
     /// Exemptions obey both fact budgets; capped native references without InkML do not change the verdict.
     #[test]
     fn ct_mismatch_contentpart_exemptions_honour_fact_budgets() {
-        for (native, target_ct, expect_budget_note) in
-            [(false, "text/xml", true), (true, "application/inkml+xml", true), (true, "application/xml", false)]
+        for (native, target_ct, limited_verdict) in
+            [(false, "text/xml", Verdict::Incomplete), (true, "application/inkml+xml", Verdict::Incomplete), (true, "application/xml", Verdict::Pass)]
         {
             for (main_count, header_count) in [(3, 0), (1, 1)] {
                 let tag = if native { "w14:contentPart" } else { "w:contentPart" };
@@ -8936,18 +8936,15 @@ mod budget_tests {
                     ("word/data.xml", b"<root/>".to_vec()),
                 ]);
                 let report = validate_bytes_limited(&bytes, Limits { facts: 1, ..Limits::default() });
-                assert_eq!(report.verdict, Verdict::Incomplete, "{main_count}/{header_count}: {:?}", report.findings);
+                assert_eq!(report.verdict, limited_verdict, "{main_count}/{header_count}: {:?}", report.findings);
                 assert!(report.findings.is_empty(), "{:?}", report.findings);
                 assert_eq!(
                     report.coverage_notes.iter().any(|n| n.contains("contentPart") && n.contains("fact budget")),
-                    expect_budget_note,
+                    limited_verdict == Verdict::Incomplete,
                     "{:?}",
                     report.coverage_notes
                 );
-                let full = validate_bytes(&bytes);
-                assert_eq!(full.verdict, Verdict::Incomplete);
-                assert!(full.findings.is_empty());
-                assert!(!full.coverage_notes.iter().any(|n| n.contains("fact budget")), "{:?}", full.coverage_notes);
+                assert_eq!(validate_bytes(&bytes).verdict, Verdict::Pass);
             }
         }
     }
@@ -9273,7 +9270,7 @@ mod budget_tests {
         // run passes — the "unused" conclusion is established.
         let report = validate_bytes(&build(doc_rels()));
         assert_eq!(grade_of(&report), (Severity::Warning, Evidence::Observed), "{report:?}");
-        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
         assert!(report.coverage_notes.iter().all(|n| !n.contains("reachability of word/extra.xml")), "{report:?}");
     }
 
@@ -9451,7 +9448,7 @@ mod budget_tests {
             ("word/unused.xml", doc),
         ]);
         let report = validate_bytes(&zip);
-        assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
         assert!(
             report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Warning),
             "the malformed unreferenced part is still a Warning: {:?}",
@@ -9546,7 +9543,7 @@ mod budget_tests {
         assert_eq!(capped.verdict, Verdict::Incomplete, "findings: {:?}", capped.findings);
         // Control: the same document under normal limits is a clean PASS.
         let full = validate_bytes(&zip);
-        assert_eq!(full.verdict, Verdict::Incomplete, "findings: {:?}", full.findings);
+        assert_eq!(full.verdict, Verdict::Pass, "findings: {:?}", full.findings);
     }
 
     #[test]
@@ -10348,7 +10345,7 @@ mod budget_tests {
         let trans_pkg = package::load(&trans_zip, &mut acc).unwrap();
         assert!(matches!(package::entry_point_profile(&trans_pkg), Resolution::One(package::EntryPointProfile::Transitional)));
         let trans_report = validate_bytes_limited(&trans_zip, Limits::default());
-        assert_eq!(trans_report.verdict, Verdict::Incomplete, "{trans_report:?}");
+        assert_eq!(trans_report.verdict, Verdict::Pass, "{trans_report:?}");
         assert!(trans_report.findings.is_empty(), "{trans_report:?}");
         assert!(trans_report.coverage_notes.iter().all(|n| is_header_withholding_note(n)), "{trans_report:?}");
 
@@ -10607,7 +10604,7 @@ mod budget_tests {
             };
             let control = run(ct_lower);
             let upper = run(&ct_upper);
-            assert_eq!(control.verdict, Verdict::Incomplete, "{kind} control: {control:?}");
+            assert_eq!(control.verdict, Verdict::Pass, "{kind} control: {control:?}");
             assert_eq!(finding_signature(&upper), finding_signature(&control), "{kind} +XML diverged: {upper:?}");
         }
 
@@ -10632,7 +10629,7 @@ mod budget_tests {
             };
             let control = run(header_lower);
             let upper = run(header_upper);
-            assert_eq!(control.verdict, Verdict::Incomplete, "{label} control: {control:?}");
+            assert_eq!(control.verdict, Verdict::Pass, "{label} control: {control:?}");
             assert_eq!(finding_signature(&upper), finding_signature(&control), "{label} +XML diverged: {upper:?}");
         }
 
@@ -10896,7 +10893,7 @@ mod budget_tests {
             ("word/fontTable.xml", format!(r#"<?xml version="1.0"?><w:fonts xmlns:w="{NS_W}"/>"#).into_bytes()),
             ("word/settings.setxml", format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"/>"#).into_bytes()),
         ]));
-        assert_eq!(ns_report.verdict, Verdict::Incomplete, "namespace decls + camelCase +XML fontTable + settings Default must pass: {ns_report:?}");
+        assert_eq!(ns_report.verdict, Verdict::Pass, "namespace decls + camelCase +XML fontTable + settings Default must pass: {ns_report:?}");
         assert!(
             !ns_report.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/settings.setxml")),
             "namespace-bearing Default must type word/settings.setxml: {ns_report:?}"
@@ -11312,7 +11309,7 @@ mod budget_tests {
         };
 
         let self_closing = run(r#"<Default Extension="jpg" ContentType="image/jpg"/>"#);
-        assert_eq!(self_closing.verdict, Verdict::Incomplete, "self-closing control must pass: {self_closing:?}");
+        assert_eq!(self_closing.verdict, Verdict::Pass, "self-closing control must pass: {self_closing:?}");
 
         for (label, entry) in [
             ("single-space", r#"<Default Extension="jpg" ContentType="image/jpg"> </Default>"#),
@@ -11557,7 +11554,7 @@ mod round4_comment_para_tests {
     fn round4_pooled_comment_paragraph_loss() {
         let limits = Limits { facts: 3, ..Limits::default() };
         let control = validate_bytes_limited(&package(2, false, false), limits);
-        assert_eq!(control.verdict, Verdict::Incomplete, "{control:?}");
+        assert_eq!(control.verdict, Verdict::Pass, "{control:?}");
         assert!(!control.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{control:?}");
         let report = validate_bytes_limited(&package(3, false, false), limits);
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
@@ -11963,7 +11960,7 @@ mod round5_completeness_tests {
         eprintln!("archive prefix: {report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "REL-DANGLING"), "{report:?}");
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
-        assert_eq!(validate_bytes(&bytes).verdict, Verdict::Incomplete);
+        assert_eq!(validate_bytes(&bytes).verdict, Verdict::Pass);
     }
 
     /// Unexamined declarations and owners cannot establish missing parts or relationship ids.
@@ -12065,7 +12062,7 @@ mod round5_completeness_tests {
             if report.findings.iter().any(|f| f.rule == "CT-MISMATCH") {
                 failures.push(depth);
             }
-            assert_eq!(validate_bytes(&bytes).verdict, Verdict::Incomplete);
+            assert_eq!(validate_bytes(&bytes).verdict, Verdict::Pass);
         }
         assert!(failures.is_empty(), "false non-consumption from scan stops: depth={failures:?}");
     }
@@ -12099,7 +12096,7 @@ mod round5_completeness_tests {
         eprintln!("header archive prefix: {report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "REF-HEADER"), "{report:?}");
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
-        assert_eq!(validate_bytes(&bytes).verdict, Verdict::Incomplete);
+        assert_eq!(validate_bytes(&bytes).verdict, Verdict::Pass);
     }
 
     /// Complete definition sources still expose genuine absences in every newly guarded family.
@@ -12179,7 +12176,7 @@ mod round5_completeness_tests {
         let report = validate_bytes_limited(&replace_part(&bytes, "[Content_Types].xml", &ct), Limits { entries: 10, ..Limits::default() });
         eprintln!("unknown contentPart owner type: {report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{report:?}");
-        assert_eq!(validate_bytes(&bytes).verdict, Verdict::Incomplete);
+        assert_eq!(validate_bytes(&bytes).verdict, Verdict::Pass);
     }
 }
 
@@ -12325,7 +12322,7 @@ mod round6_tests {
                 let body = if *kind == "glossaryDocument" { format!(r#"<w:glossaryDocument xmlns:w="{NS_W}"/>"#) } else { "<root/>".into() };
                 let bytes = fixture(&format!("{namespace}/{kind}"), ct, body.as_bytes());
                 let report = validate_bytes(&bytes);
-                assert_eq!(report.verdict, Verdict::Incomplete, "{namespace}/{kind}: {report:?}");
+                assert_eq!(report.verdict, Verdict::Pass, "{namespace}/{kind}: {report:?}");
                 let bytes = fixture(&format!("{namespace}/{kind}"), "application/xml", body.as_bytes());
                 let report = validate_bytes(&bytes);
                 assert_eq!(report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), *ct != "application/xml", "{namespace}/{kind}: {report:?}");
@@ -12573,7 +12570,7 @@ mod round7_owner_discovery_tests {
     fn round7_notes_complete_and_genuine_absence() {
         for reverse in [false, true] {
             let report = note_case("complete", reverse, false, false);
-            assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
             let report = note_case("complete", reverse, true, false);
             assert!(report.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING"), "{report:?}");
             assert!(report.findings.iter().any(|f| f.rule == "NOTE-PR-DANGLING"), "{report:?}");
@@ -12961,7 +12958,7 @@ mod round8_fallback_contributor_tests {
             for reverse in [false, true] {
                 let report = notes("complete", reverse, end, false, false);
                 eprintln!("round8 complete notes reverse={reverse} end={end}: {report:?}");
-                assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+                assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
                 let report = notes("complete", reverse, end, true, false);
                 for rule in ["NOTE-PR-LISTING", "NOTE-PR-DANGLING"] {
                     assert!(report.findings.iter().any(|f| f.rule == rule), "{report:?}");
@@ -13314,29 +13311,75 @@ mod sol_b_tests {
         }
 
         // R5 (V4) and R6 (V5): certified Clean -> zero version findings, version rule in checks_run,
-        // non-version header rules still withheld -> Verdict::Incomplete (never PASS while required rules withhold).
+        // non-version header rules still withheld rule-scoped -> Verdict::Pass on remaining structural checks.
         for (row_label, bytes) in [("R5", v4_bytes()), ("R6", v5_bytes())] {
             let report = validate_bytes_inner(&bytes, limits, &table);
-            assert_eq!(report.verdict, Verdict::Incomplete, "{row_label}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Pass, "{row_label}: {report:?}");
             assert!(report.findings.is_empty(), "{row_label}: {report:?}");
             assert!(report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{row_label}: {report:?}");
             assert_eq!(report.header_withholdings.len(), 2, "{row_label}: {report:?}");
+            assert_eq!(report.header_withholdings[0].rule, "PKG-DUP-ENTRY");
+            assert_eq!(report.header_withholdings[1].rule, "PKG-CASE-COLLISION");
             for w in &report.header_withholdings {
                 assert_eq!(w.row, Some(row_label));
                 assert_eq!(w.reason, OUTSIDE_VERSION_ONLY_SCOPE_REASON);
             }
         }
 
-        // Near-miss (last byte changed) misses even the certified table -> withheld as outside scope.
+        // Near-miss (valid ZIP with 1-byte comment appended to V1) misses even the certified table ->
+        // withheld as outside scope, zero findings, no PKG-ZIP-VERSION-NEEDED credit, remaining checks Pass.
         let mut near_miss = v1_bytes();
-        if let Some(last) = near_miss.last_mut() {
-            *last ^= 0x01;
-        }
+        let eocd = near_miss.len() - 22;
+        near_miss[eocd + 20..eocd + 22].copy_from_slice(&1u16.to_le_bytes());
+        near_miss.push(b' ');
         let miss = validate_bytes_inner(&near_miss, limits, &table);
-        assert!(!miss.findings.iter().any(|f| f.rule == "PKG-ZIP-VERSION-NEEDED"), "{miss:?}");
+        assert_eq!(miss.verdict, Verdict::Pass, "{miss:?}");
+        assert!(miss.findings.is_empty(), "{miss:?}");
         assert!(!miss.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{miss:?}");
         assert_eq!(miss.header_withholdings.len(), 3, "{miss:?}");
         assert!(miss.header_withholdings.iter().all(|w| w.row.is_none() && w.reason == OUTSIDE_MEASURED_SCOPE_REASON));
+    }
+
+    #[test]
+    fn withheld_only_run_with_no_executed_checks_is_incomplete() {
+        // Direct withheld-only run (table hit and table miss) with zero executed checks must land
+        // Incomplete — never Pass — even though withhold_header does not set incomplete unconditionally.
+        for (label, bytes, expected_row) in [("hit-r4", v1_bytes(), Some("R4")), ("miss", b"unmeasured".to_vec(), None)] {
+            let mut acc = Acc::with_limits(Limits::default());
+            sol_b::evaluate_header_rules(&bytes, &SOL_B_TABLE, &mut acc);
+            let report = acc.finish();
+            assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+            assert!(report.checks_run.is_empty(), "{label}: {report:?}");
+            assert!(report.findings.is_empty(), "{label}: {report:?}");
+            assert_eq!(report.header_withholdings.len(), 3, "{label}: {report:?}");
+            assert_eq!(report.header_withholdings[0].row, expected_row, "{label}: {report:?}");
+        }
+
+        // Once at least one check actually executes with no real gap or error, rule-scoped
+        // withholdings allow Pass; a real Error still wins as Fail even with zero executed checks.
+        let mut with_check = Acc::with_limits(Limits::default());
+        sol_b::evaluate_header_rules(&v4_bytes(), &SOL_B_TABLE, &mut with_check);
+        with_check.ran("PKG-NOT-ZIP");
+        let passed = with_check.finish();
+        assert_eq!(passed.verdict, Verdict::Pass, "{passed:?}");
+        assert_eq!(passed.header_withholdings.len(), 3, "{passed:?}");
+
+        let mut with_error = Acc::with_limits(Limits::default());
+        sol_b::evaluate_header_rules(&v4_bytes(), &SOL_B_TABLE, &mut with_error);
+        with_error.add(&PKG_NOT_ZIP, None, "synthetic corrupt error".into());
+        let failed = with_error.finish();
+        assert_eq!(failed.verdict, Verdict::Fail, "{failed:?}");
+        assert_eq!(failed.header_withholdings.len(), 3, "{failed:?}");
+    }
+
+    #[test]
+    fn real_error_plus_coverage_gap_and_note_cap_stays_fail() {
+        // Verdict precedence: Fail > Incomplete (real gaps / note cap / withheld-only) > Pass.
+        let table = synthetic_certified_table();
+        let report = validate_bytes_inner(&v1_bytes(), Limits { notes: 1, ..Limits::default() }, &table);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-ZIP-VERSION-NEEDED" && f.severity == Severity::Error), "{report:?}");
+        assert_eq!(report.header_withholdings.len(), 2, "{report:?}");
     }
 
     #[test]
@@ -13383,8 +13426,10 @@ mod sol_b_tests {
         custom[eocd + 20..eocd + 22].copy_from_slice(&1u16.to_le_bytes());
         custom.push(b' ');
         let report = validate_bytes(&custom);
-        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
         assert!(report.findings.is_empty(), "{report:?}");
+        let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
+        assert_eq!(non_header, ["the main part word/document.xml has no relationships part; typed targets were not checked"], "{report:?}");
         assert!(!report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"));
         assert!(report.header_withholdings.iter().all(|w| w.row.is_none() && w.reason == OUTSIDE_MEASURED_SCOPE_REASON));
     }

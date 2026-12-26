@@ -76,7 +76,7 @@ fn round9_settings_role_boundary() {
                             "{report:?}"
                         );
                     } else if mode == "complete" {
-                        crate::assert_header_withheld_clean(&report);
+                        crate::assert_header_withheld_pass_clean(&report);
                     } else {
                         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
                         assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
@@ -124,7 +124,7 @@ fn round9_notes_role_boundary_is_per_kind() {
                         );
                     }
                     if mode == "complete" {
-                        crate::assert_header_withheld_clean(&report);
+                        crate::assert_header_withheld_pass_clean(&report);
                     } else {
                         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
                         assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
@@ -159,7 +159,7 @@ fn round9_comments_role_boundary() {
                     "{report:?}"
                 );
                 if mode == "complete" {
-                    crate::assert_header_withheld_clean(&report);
+                    crate::assert_header_withheld_pass_clean(&report);
                 } else {
                     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
                     assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");

@@ -448,6 +448,26 @@ fn build_entry_index(entries: &[Entry]) -> HashMap<String, EntrySlot> {
     index
 }
 
+/// Mark unresolved case-insensitive part identity incomplete whenever the non-directory entry
+/// index has a non-unique slot. This is a package-reader coverage decision, not a Word header grade.
+fn mark_unresolved_case_identities(entry_index: &HashMap<String, EntrySlot>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*1,type.Vec*1";
+        scope: "non-unique slots in the already-built non-directory case-insensitive entry index";
+        loss: "raw entries may be an examined prefix";
+        fallback: "record deterministic package-identity coverage note and mark incomplete without emitting header grades";
+        package_loss: "independent";
+    }
+
+    let mut colliding: Vec<&str> = entry_index.iter().filter(|(_, slot)| !slot.unique).map(|(key, _)| key.as_str()).collect();
+    colliding.sort_unstable();
+    for key in colliding {
+        acc.note(format!("multiple archive entries match {key} case-insensitively; case-insensitive part identity is unresolved"));
+        acc.set_incomplete();
+    }
+}
+
 fn build_rels_index(rels: &[RelsPart]) -> HashMap<String, RelIndices> {
     observation_contract! {
         rules: "-";
@@ -776,6 +796,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let reachable = reachability(&rels, main_name);
     let reachable_trimmed = build_reachable_trimmed(&reachable);
     let entry_index = build_entry_index(&entries);
+    mark_unresolved_case_identities(&entry_index, acc);
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
@@ -1125,6 +1146,7 @@ fn collect_collapsed_names(dir: Option<&CentralDirectory>, unique_count: usize, 
     let mut collapsed_names = HashSet::new();
     for n in dups {
         acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
+        acc.set_incomplete();
         collapsed_names.insert(n.to_string());
     }
     let unexplained = directory_residual(dir.total, unique_count, excess, dir.truncated).is_some_and(|n| n != 0);

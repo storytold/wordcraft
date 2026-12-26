@@ -31,7 +31,9 @@ pub struct Report {
     /// Informational notes about skipped checks and observations from completed checks,
     /// such as unattached custom XML schemas.
     pub coverage_notes: Vec<String>,
-    /// Named header-rule withholdings preserved independently of `coverage_notes` capacity.
+    /// Named rule-scoped header-rule withholdings preserved independently of `coverage_notes`
+    /// capacity. Callers requiring ZIP-header assurance must inspect this field (or the matching
+    /// notes in `coverage_notes`): `Verdict::Pass` covers the executed structural checks only.
     pub header_withholdings: Vec<HeaderWithholding>,
     /// Every rule id that executed, in the documented order.
     pub checks_run: Vec<&'static str>,
@@ -1065,8 +1067,11 @@ impl Acc {
         self.coverage.push(message);
     }
 
-    /// Record a required header-rule withholding, keeping its structured reason even if the
-    /// coverage-note budget fills up and marking the run [`Verdict::Incomplete`] when no error fires.
+    /// Record a rule-scoped header-rule withholding, keeping its structured reason even if the
+    /// coverage-note budget fills up. Withholding an uncertified or out-of-scope header rule does
+    /// not by itself mark the run incomplete; remaining checks determine the verdict, while
+    /// note-budget overflow in [`Self::note`] and a withheld-only run with no executed checks in
+    /// [`Self::finish`] still land [`Verdict::Incomplete`].
     pub(crate) fn withhold_header(&mut self, rule: &'static str, row: Option<&'static str>, reason: &'static str) {
         observation_contract! {
             rules: "-";
@@ -1081,7 +1086,6 @@ impl Acc {
         let note = sol_b::format_header_withholding(&entry);
         self.header_withholdings.push(entry);
         self.note(note);
-        self.set_incomplete();
     }
 
     /// Record a coverage note only if an identical note has not already been recorded.
@@ -1118,7 +1122,7 @@ impl Acc {
     pub(crate) fn finish(mut self) -> Report {
         observation_contract! {
             rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.header_withholdings*1,field.incomplete*1";
+            collections: "field.checks*2,field.coverage*1,field.findings*3,field.header_withholdings*2,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1131,9 +1135,10 @@ impl Acc {
             ka.cmp(&kb)
         });
         let failed = self.findings.iter().any(|f| matches!(f.severity, Severity::Corrupt | Severity::Error));
+        let withheld_only = self.checks.is_empty() && !self.header_withholdings.is_empty();
         let verdict = if failed {
             Verdict::Fail
-        } else if self.incomplete {
+        } else if self.incomplete || withheld_only {
             Verdict::Incomplete
         } else {
             Verdict::Pass
