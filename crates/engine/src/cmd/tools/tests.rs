@@ -4582,6 +4582,16 @@ fn compare_section_breaks_keep_inheriting_the_originals_headers() {
     s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(footers(&s), vec![footer(true)], "defining break dropped, final section");
 
+    // The break that inherits the footer is edited and stays; the one that defines it is edited away.
+    crate::io::save_path(&path, &build(&["A edited", "B edited", "C"], &[1], false)).unwrap();
+    for formatting in [true, false] {
+        let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));
+        s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": formatting})).unwrap();
+        assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break edited, formatting={formatting}");
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break edited, rejected, formatting={formatting}");
+    }
+
     // The break that inherits the footer is deleted, and the one that defines it is edited away.
     crate::io::save_path(&path, &build(&["A edited", "C"], &[], false)).unwrap();
     let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));

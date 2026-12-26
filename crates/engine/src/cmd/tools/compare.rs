@@ -1229,9 +1229,10 @@ impl ResultHeaders {
     }
 }
 
-/// Gives a section break copied from the revised document the original's headers and footers: the
-/// ids it came with name the revised document's stories, and here they would show another story or
-/// none. The break takes the references of the original section holding the original's block `at`
+/// Gives a section break of the result the original's headers and footers. One copied from the
+/// revised document came with ids that name that document's stories, and here they would show
+/// another story or none; one kept from the original may inherit from a break that is gone. The
+/// break takes the references of the original section holding the original's block `at`
 /// (for a break the original also has, its own; for a new one, the section it splits). A header or
 /// footer that section leaves out stays left out, so the break goes on inheriting it from the
 /// section that defines it (which also keeps the sizing of its tables by that section), unless
@@ -1294,10 +1295,13 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        let p = word_diff(doc, pa, pb, ctx);
+                        let mut p = word_diff(doc, pa, pb, ctx);
                         // Plain revised text that shows every field unchanged leaves the paragraph as it was.
                         if !(ctx.plain_revised && p == *pa) {
                             ctx.changes = ctx.changes.saturating_add(1);
+                        }
+                        if let Some(sect) = p.section.as_deref_mut() {
+                            use_original_headers(sect, &sections, i, result_headers.after(&out));
                         }
                         out.push(para_block(p));
                     } else {
@@ -1351,7 +1355,14 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     let at = i + x.min(dels);
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
+                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
+                            let mut p = word_diff(doc, pa, pb, ctx);
+                            // A break it keeps may inherit from a break that is gone, as a deleted one may.
+                            if let Some(sect) = p.section.as_deref_mut() {
+                                use_original_headers(sect, &sections, i + x, result_headers.after(&out));
+                            }
+                            out.push(para_block(p));
+                        }
                         _ => {
                             if let Some(deleted) = a {
                                 let mut blk = mark_block(deleted, &|c| {
