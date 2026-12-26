@@ -225,9 +225,9 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
     // paragraphs at level 2 without any of their own).
     let styles = s.doc.styles.clone();
     let level_of = |pp: &wordcraft_doc::props::ParaProps| styles.resolve_para(pp).numbering.filter(|n| n.num != 0).map_or(0, |n| n.level);
-    let story = s.sel.focus.story;
-    let used: std::collections::BTreeSet<u8> =
-        super::selected_paths(s).iter().filter_map(|p| s.doc.para(story, p)).map(|x| level_of(&x.props)).collect();
+    let story = s.sel.ordered().0.story;
+    let (list_paths, blank_paths) = super::para::list_target_paths(s);
+    let used: std::collections::BTreeSet<u8> = list_paths.iter().filter_map(|p| s.doc.para(story, p)).map(|x| level_of(&x.props)).collect();
     let mut levels = levels_for(ListKind::BulletChar(ch));
     for l in used {
         if let Some(lv) = levels.get_mut(usize::from(l)) {
@@ -251,7 +251,7 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     let num = Arc::make_mut(&mut s.doc.numbering).try_add_levels(None, levels)?;
-    super::para::fmt(s, &|pp| {
+    super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
         let level = level_of(pp);
         pp.numbering = Some(NumRef { num, level });
         pp.indent_left = None;
@@ -305,6 +305,19 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         }
         None => Arc::make_mut(&mut s.doc.numbering).try_add_levels(name, levels.clone())?,
     };
+    // Skipped blank paragraphs that were in a list before this command: only those have numbering to
+    // clear. Worked out before the styles are linked below, so a blank paragraph that is numbered
+    // only by a style linked in this call is left alone (a direct "no list" would override the link).
+    // Once the styles are linked, those the linked styles number in this list are dropped as well.
+    let apply = p::bool(v, "apply").unwrap_or(true);
+    let (list_paths, blank_paths) = if apply { super::para::list_target_paths(s) } else { Default::default() };
+    let blank_paths: Vec<_> = {
+        let story = s.sel.ordered().0.story;
+        blank_paths
+            .into_iter()
+            .filter(|path| s.doc.para(story, path).is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)))
+            .collect()
+    };
     // Levels linked to a paragraph style number every paragraph in that style.
     let mut linked = Vec::new();
     for (i, l) in levels.iter().enumerate() {
@@ -320,8 +333,21 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         linked.append(&mut inherited);
         touch_styles(s, &linked)?;
     }
-    if p::bool(v, "apply").unwrap_or(true) {
-        super::para::fmt(s, &|pp| {
+    // A blank paragraph with no numbering of its own that a linked style numbers in this list now
+    // follows that style, whether the link is new or was already there: leave it alone.
+    let blank_paths: Vec<_> = {
+        let story = s.sel.ordered().0.story;
+        blank_paths
+            .into_iter()
+            .filter(|path| {
+                s.doc.para(story, path).is_none_or(|x| {
+                    x.props.numbering.is_some_and(|n| n.num != 0) || s.doc.styles.resolve_para(&x.props).numbering.is_none_or(|n| n.num != num)
+                })
+            })
+            .collect()
+    };
+    if apply {
+        super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
             // Paragraphs already in a list keep their level.
             let level = pp.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
             pp.numbering = Some(NumRef { num, level });
