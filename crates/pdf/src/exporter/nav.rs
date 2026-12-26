@@ -72,7 +72,12 @@ impl Exporter<'_> {
                     let (x, y) = fit.point(*x, top);
                     (*out, x, y)
                 };
-                let Some(c) = &caret else { return Some(place(*y)) };
+                // Without a caret no line of this paragraph is known to hold the bookmark, so
+                // the piece is only a continuation: a later duplicate may have its own line.
+                let Some(c) = &caret else {
+                    fallback.get_or_insert_with(|| place(*y));
+                    continue;
+                };
                 if c.page == pi {
                     return Some(place(c.top));
                 }
