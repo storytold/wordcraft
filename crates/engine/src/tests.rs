@@ -1722,6 +1722,27 @@ fn find_replace_wildcards() {
 }
 
 #[test]
+fn wildcard_brackets_read_caret_codes() {
+    let rep = |text: &str, q: &str| rep_mode(text, q, "_", json!({"wildcards": true}));
+    // The issue's cases: the code's character, not `^`, `3`, `2` or the letter `t`.
+    assert_eq!(rep("a b^32", "[^32]"), "a_b^32");
+    assert_eq!(rep("a\tbt", "[^t]"), "a_bt");
+    assert_eq!(rep("a \t \tb", "[^32^t]{1,}"), "a_b");
+    assert_eq!(rep("a t^b", "[!^32^t]"), "_ ___");
+    // Codes as the ends of a range, and the digit and letter codes.
+    assert_eq!(rep("a1-^9", "[^48-^57]"), "a_-^_");
+    assert_eq!(rep("a1-é#", "[^#]"), "a_-é#");
+    assert_eq!(rep("a1-é$", "[^$]"), "_1-_$");
+    // A paragraph mark in brackets is found across paragraphs.
+    assert_eq!(rep("a\nb", "[^13]"), "a_b");
+    assert_eq!(rep("a\nb", "[^p]"), "a_b");
+    // `^^` and a `\` before the caret keep a literal caret; so does a `^` that starts no code.
+    assert_eq!(rep("a^t", "[^^]"), "a_t");
+    assert_eq!(rep("a^t", r"[\^t]"), "a__");
+    assert_eq!(rep("a^z", "[^z]"), "a__");
+}
+
+#[test]
 fn regex_replace_expands_groups() {
     // #4177: with Regular expressions on, Replace with expands capture groups.
     let rep = |text: &str, q: &str, with: &str| rep_mode(text, q, with, json!({"regex": true}));
