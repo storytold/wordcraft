@@ -88,9 +88,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     } else {
         "Good evening"
     };
-    if let Some(error) = app.backstage_state.open_error.clone() {
-        error_line(ui, &error);
-    }
+    let open_error = app.backstage_state.open_error.clone();
     let mut actions = Vec::new();
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);
     let source = TemplateThumbs::of(app, &ctx);
@@ -102,6 +100,10 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
         .offers_new(false)
         .offers_open(false)
         .section(StartPlace::BeforeRecent, |ui, _| {
+            // Keep even long errors inside Home's scroll area, above the greeting.
+            if let Some(error) = &open_error {
+                error_line(ui, error);
+            }
             aligned(ui, |ui| {
                 let _ = Text::new(label(greeting)).role(TypeRole::PageTitle).show(ui);
             });
