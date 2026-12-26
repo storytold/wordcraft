@@ -1,8 +1,8 @@
 //! Paragraph spacing in the cells of a row that meets the end of a page. The rules were measured
 //! in Word for Windows 16.0 (compatibility modes 14 and 15) and written down as a behaviour
 //! specification; the tables here are our own. The specification says nothing about paragraph
-//! borders and shading, exact rows of nested tables, what minimum heights and spacing past the end
-//! of a page leave for the next one, or text aligned beside such spacing: the tests of those pin
+//! borders and shading, exact rows of nested tables, what spacing past the end
+//! of a page leaves for the next one, or text aligned beside such spacing: the tests of those pin
 //! our own choices, not checked in Word.
 use crate::*;
 use wordcraft_doc::props::{BorderStyle, Borders, CellPicture, HeightRule, LineSpacing, PictureRepeat, Rgb, TextDirection, VAlign, VMerge};
@@ -635,10 +635,11 @@ fn cell_heights(t: Table) -> Vec<f32> {
     laid.pages.iter().filter_map(cell).collect()
 }
 
-/// A row's "at least" height holds over the pages whatever made the row that tall; what its
-/// spacing alone adds past the end of the page doesn't go on.
+/// What its spacing alone adds to a row past the end of the page doesn't go on. Beside text that
+/// does, the rest of the row has its "at least" height again, up to a page.
 #[test]
-fn an_at_least_height_holds_over_the_pages_beside_spacing_that_ends_with_it() {
+fn an_at_least_height_holds_again_beside_spacing_that_ends_with_the_page() {
+    const PAGE: f32 = 648.0;
     let height = |least: Option<f32>, after: f32| {
         let mut t = table(&[&[vec![para("B", 1).after(after)], paras("C", 37)]]);
         t.rows[0].props.height = least;
@@ -648,21 +649,44 @@ fn an_at_least_height_holds_over_the_pages_beside_spacing_that_ends_with_it() {
     let is = |parts: Vec<f32>, expected: &[f32]| {
         assert!(parts.len() == expected.len() && parts.iter().zip(expected).all(|(a, b)| near(*a, *b)), "{parts:?}, not {expected:?}");
     };
-    is(height(Some(1000.0), 1000.0 - LINE), &[648.0, 352.0]);
-    is(height(Some(1000.0), 0.0), &[648.0, 352.0]);
-    // Taller by its spacing than its minimum: only the minimum goes on.
-    is(height(Some(800.0), 1000.0 - LINE), &[648.0, 152.0]);
-    is(height(Some(1400.0), 1400.0 - LINE), &height(Some(1400.0), 0.0));
-    // The spacing starts on the second page: the minimum still holds on the third.
+    for least in [800.0, 1000.0, 1400.0] {
+        is(height(Some(least), 1000.0 - LINE), &[PAGE, PAGE]);
+    }
+    // One that fits on the page, whatever the first page already has of it.
+    is(height(Some(300.0), 1000.0 - LINE), &[PAGE, 300.0]);
+    // The spacing starts on the second page: the minimum holds again on the third.
     let mut d = paras("D", 37);
     d[36].after = 1000.0;
     let mut t = table(&[&[d, paras("C", 74)]]);
     t.rows[0].props.height = Some(1400.0);
     t.rows[0].props.height_rule = HeightRule::AtLeast;
-    is(cell_heights(t), &[648.0, 648.0, 104.0]);
-    // No minimum, or one the first page holds: the other cell's last line.
-    is(height(None, 1000.0 - LINE), &[648.0, LINE]);
-    is(height(Some(300.0), 1000.0 - LINE), &[648.0, LINE]);
+    is(cell_heights(t), &[PAGE; 3]);
+    // No minimum, or a smaller one: the other cell's last line.
+    is(height(None, 1000.0 - LINE), &[PAGE, LINE]);
+    is(height(Some(LINE / 2.0), 1000.0 - LINE), &[PAGE, LINE]);
+}
+
+/// A row whose "at least" height is taller than the page and whose text fits is one full page, with
+/// its text aligned in that. Nothing of the rest goes on: what follows starts the next page.
+#[test]
+fn an_at_least_height_taller_than_the_page_ends_with_it() {
+    let height = 648.0;
+    for mode in [14, 15] {
+        for (valign, y) in [(VAlign::Top, 0.0), (VAlign::Center, (height - LINE) / 2.0), (VAlign::Bottom, height - LINE)] {
+            // At the top of the page, and moved there from below other text.
+            for room in [None, Some(100.0)] {
+                let mut t = tall(table(&[&[paras("B", 1)]]), 1000.0, HeightRule::AtLeast);
+                t.rows[0].cells[0].props.valign = Some(valign);
+                t.rows[0].cells[0].props.shading = Some(Rgb(200, 0, 0));
+                let (what, page) = (format!("mode {mode}, {valign:?}, room {room:?}"), usize::from(room.is_some()));
+                let (d, laid) = lay_table(mode, room, t);
+                let (p, found) = (page_lines(&d, &laid), boxes(&laid));
+                assert!(p.len() == page + 2 && at(&p, page, &[("B1", y)]) && at(&p, page + 1, &[("Z1", 0.0)]), "{what}: {p:?}");
+                assert_eq!(found[page].shades, [(0.0, height)], "{what}: it ends with the page");
+                assert!(found[page + 1].is_empty(), "{what}: nothing of it goes on: {found:?}");
+            }
+        }
+    }
 }
 
 /// A hidden end-of-cell mark on the line after a closing break drops its paragraph's space after,

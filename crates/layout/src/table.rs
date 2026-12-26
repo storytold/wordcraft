@@ -77,8 +77,8 @@ pub struct RowLayout {
     pub merge: MergeEdges,
     /// The spacing of its cells' paragraphs, for splitting it.
     pub(crate) spacing: Arc<ParaSpacing>,
-    /// What an "at least" height still asks of the row, its margins and border bands included; 0
-    /// without one. The row can be taller by its content.
+    /// What an "at least" height asks of the row, its margins and border bands included; 0 without
+    /// one. The row can be taller by its content, and what goes on of a split one shorter.
     pub(crate) least: f32,
 }
 
@@ -1653,16 +1653,17 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
 /// A cell aligned to the middle or bottom of the row is aligned within the part left on the page
 /// when all its text fits there, and starts at the top of the cell otherwise. Each cell's text
 /// goes on at the top of the continuation, and the continuation is as tall as the cell needing the
-/// most room, and at least the rest of the row (a minimum height holds over the pages).
+/// most room, and at least the rest of the row (a minimum height holds over the pages). Beside
+/// spacing that ends with the page it has the whole minimum height again, as measured in Word.
 ///
 /// Every compatibility mode splits a row this way. Before mode 15 Word doesn't split one whose
 /// spacing is taller than a page, and the lines past the paper's edge are on no page; and it keeps
 /// a merged cell's first line in the bottom margin when it doesn't fit. Neither is copied.
 ///
 /// Our own choices, not checked in Word: a paragraph's shading and borders go where its text does;
-/// what a nested row of an exact height cuts off stays with that row; beside spacing that ends with
-/// the page, the rest of the row is what its minimum height still asks for; and so is the rest of a
-/// nested row (see [`nested::end_spacing`]).
+/// what a nested row of an exact height cuts off stays with that row; and beside spacing that ends
+/// with the page, the rest of a nested row is what its minimum height still asks for (see
+/// [`nested::end_spacing`]).
 pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
     split_row_with(row, cut, Keep::Text)
 }
@@ -1838,18 +1839,18 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
     // The continuation is as tall as the cell needing the most room (what it moves on and the
     // bottom margin, the rest of the row for turned text), and at least the rest of the row.
     let full = (row.height - shifts.iter().copied().fold(f32::MAX, f32::min)).max(4.0);
-    // That rest is only what a minimum height still asks for where a space after running past the
-    // page made the row so tall.
+    // Where a space after running past the page made the row so tall, that rest is nothing, and the
+    // minimum height holds again.
     let tallest = |end: f32| end > limit + 0.01 && (end + row.bottom - row.height).abs() <= 0.01;
     let cut_off = ends.iter().zip(&moved).zip(&kept_cells).any(|((end, &m), &kept)| kept && m == f32::MAX && end.is_some_and(tallest));
-    let least = (row.least - cut).max(0.0);
-    let mut need = if cut_off { least } else { row.height - cut };
+    let again = row.least.min(row.height);
+    let (least, mut need) = if cut_off { (again, again) } else { (0.0, row.height - cut) };
     for ((end, &m), &s) in ends.iter().zip(&moved).zip(&shifts) {
         if m < f32::MAX {
             need = need.max(end.map_or(row.height, |e| e + row.bottom) - s);
         }
     }
-    let height = need.clamp(4.0, full);
+    let height = need.clamp(4.0, full.max(least));
     // What runs to the row's bottom (cell areas, shading, side borders) ends at the
     // continuation's.
     let rest = (row.height - height).max(0.0);
@@ -2006,7 +2007,7 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
                 ends: row.merge.ends.clone(),
             },
             spacing: row.spacing.clone(),
-            least: least.min(height),
+            least: row.least,
         },
     ))
 }
@@ -2415,7 +2416,8 @@ fn with_raised(row: &RowLayout, lines: &[Vec<LowLine>], own: Option<usize>) -> R
 }
 
 /// `row`, taller than the `room` left on its page but with all of its text above that, ending with
-/// the page: only spacing or its minimum height runs on. `None` when some text doesn't fit, or no
+/// the page: only spacing or its minimum height runs on. In Word a minimum height taller than the
+/// page is one full page, and nothing of the rest goes on. `None` when some text doesn't fit, or no
 /// room is left. Not for a row that is never split.
 pub(crate) fn end_with_page(row: &RowLayout, room: f32) -> Option<RowLayout> {
     let (own, limit) = (table_depth(row)?, room - row.bottom.clamp(0.0, room.max(0.0)));
