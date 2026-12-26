@@ -331,6 +331,7 @@ impl<'a> Exempt<'a> {
             || plain == "CONFIDENTIAL" // the watermark dialog's text: document content, kept as typed
             || plain == "Figure 1" // the caption dialog's sample: the label goes into the document as is
             || clock_text(plain) // the Date and Time preview: formatted from the clock
+            || crate::dialogs_insert::is_date_time_preset_picture(plain) // exact Word pictures are document input, not labels
             || is_url(plain) // a link is data, not wording
     }
 }
@@ -531,7 +532,7 @@ fn untranslated_interface_text() {
     let _ = app.run("ui.tab", json!({"tab": "Chart Design"}));
     let drawn = frame(&ctx, &mut app);
     record(&app, "tab Chart Design", drawn);
-    for name in ["chartData", "changeChartType", "insertChart"] {
+    for name in ["chartData", "chartTitle", "changeChartType", "insertChart"] {
         let _ = app.run("ui.dialog", json!({"name": name}));
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("dialog {name}"), drawn);

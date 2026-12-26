@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::props::{CellProps, CharProps, RowProps, TableProps};
-use wordcraft_doc::{Block, Blocks, Document, Path, PermRange, Pos, StoryRef};
+use wordcraft_doc::{Block, Blocks, ContentControl, ControlKind, Document, Path, PermRange, Pos, StoryRef};
 
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
@@ -449,7 +449,8 @@ enum HoleMode {
 }
 
 /// Did a command leave everything outside the editable regions as it was? Compares the text,
-/// run formatting and paragraph formatting outside the ranges `author` may edit, in every story,
+/// run formatting and paragraph formatting outside the ranges `author` may edit, in every story
+/// (filling in forms: and that every field is still there, around its interior),
 /// and the formatting of every table, row and cell that holds any of that protected content, and what
 /// reaches the whole document: page setup, the document defaults and the existing styles
 /// (applying a style may add one), the glossary's building blocks, the document's settings and
@@ -504,6 +505,10 @@ fn sections(doc: &Document) -> Vec<&wordcraft_doc::SectionProps> {
 enum Piece {
     Text(String, CharProps),
     Object(Option<InlineObject>),
+    /// A marker of a content control that stays in the form (filling in forms): the fields
+    /// themselves are protected content, only their interiors are open. The start marker says
+    /// which field it is ([`field`]).
+    Field(Option<Box<ContentControl>>),
     Mark(Box<wordcraft_doc::ParaProps>, CharProps),
     /// Tables nested deeper than the paragraph walk reaches, compared as a whole.
     Deep(String),
@@ -520,6 +525,20 @@ enum Piece {
 /// stays ordinary protected content, and the text after it stays protected.
 fn paired_control_markers(doc: &Document, story: StoryRef) -> HashSet<(Path, usize)> {
     doc.control_ranges(story).into_iter().flat_map(|r| [(r.start.path, r.start.off), (r.end.path, r.end.off)]).collect()
+}
+
+/// A field of a form without what filling it in changes: a ticked box, a chosen item or date, and
+/// whether its placeholder still shows.
+fn field(control: &ContentControl) -> ContentControl {
+    let mut field = control.clone();
+    field.showing_placeholder = false;
+    match &mut field.kind {
+        ControlKind::CheckBox { checked, .. } => *checked = false,
+        ControlKind::ComboBox { last_value, .. } | ControlKind::DropDown { last_value, .. } => last_value.clear(),
+        ControlKind::Date { full_date, .. } => full_date.clear(),
+        _ => {}
+    }
+    field
 }
 
 /// Everything outside the editable regions, in order.
@@ -575,12 +594,19 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
                             HoleMode::Controls => match obj {
                                 Some(InlineObject::ControlStart { control }) if paired.contains(&(path.clone(), r.start + i)) => {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
+                                    // A field that is not inside another's interior must stay.
+                                    if !in_hole(&open, &fillable) {
+                                        out.push(Piece::Field(Some(Box::new(field(control)))));
+                                    }
                                     fillable.push(control.lock.can_edit());
                                     boundary = true;
                                 }
                                 Some(InlineObject::ControlEnd) if paired.contains(&(path.clone(), r.start + i)) => {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
                                     fillable.pop();
+                                    if !in_hole(&open, &fillable) {
+                                        out.push(Piece::Field(None));
+                                    }
                                     boundary = true;
                                 }
                                 _ => {}

@@ -11,6 +11,7 @@ mod budget;
 mod cell_floats;
 mod cell_para_shading;
 mod char_border;
+mod check_box_line;
 mod column_widths;
 mod combining_marks;
 mod comment_shading;

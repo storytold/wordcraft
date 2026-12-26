@@ -12,6 +12,8 @@ use wordcraft_fonts::{ShapeContext, word};
 pub(super) struct Builder<'a> {
     pub(super) env: &'a ParaEnv<'a>,
     pub(super) db: &'a wordcraft_fonts::FontDb,
+    /// The paragraph's lines have an exact height, whatever they hold.
+    pub(super) exact_lines: bool,
     pub(super) styles: Vec<StyleRun>,
     /// Hash of a style's format → (index in `styles`, small caps, twin fallback height, line of the East
     /// Asian font), see `style`.
@@ -310,19 +312,26 @@ impl<'a> Builder<'a> {
         // (16 pt → 13, 14 → 11, 12 → 9.5, #7062).
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
-        // the height Word gives it.
-        // So does an East Asian one.
+        // the height Word gives it. A check box's font has a line of its own too, but not at exact
+        // spacing, which holds "regardless of the size of the contents" (ECMA-376 Part 1 §17.18.48),
+        // nor for text of the run that is drawn in another East Asian font. Faces are compared, not
+        // names: a run can name one font twice, in English for its Latin text and in Japanese.
+        let check_box_line = || {
+            let other_font = face != r.face && face.is_east_asian();
+            word::check_box_font_line(&rc.font, &r).filter(|_| !self.exact_lines && !other_font)
+        };
+        // So does an East Asian font.
         let east_asian_line = || {
             let (font, family) = ea_font.map_or((rc.font.as_str(), family), |f| (f, lookup_script_family_in(self.db, self.env.doc, f)));
             // The font table alternate drawing the text gives it its own line; Calibri or Cambria
             // standing in for the font doesn't, installed or not.
-            let resolve = |f: &str| wordcraft_fonts::word::resolve_in(self.db, f, rc.bold, rc.italic);
+            let resolve = |f: &str| word::resolve_in(self.db, f, rc.bold, rc.italic);
             // Text goes to a fallback face where the alternate lacks its characters.
             let draws = || resolve(family).face.id() == face.id();
             let alternate = self.env.doc.settings.font_alt_names.iter().any(|(f, alt)| f.eq_ignore_ascii_case(font) && alt.trim() == family);
             resolve(if alternate && draws() { family } else { font }).east_asian_line
         };
-        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r).or_else(east_asian_line) {
+        let (a, d) = match word::symbol_line(&rc.font, &r).or_else(check_box_line).or_else(east_asian_line) {
             Some((a, d)) => (a * face.upem, d * face.upem),
             // A character Times New Roman's metric twin lacks that Times New Roman covers: Word
             // sets it in Times New Roman, so the line is as tall as the twin's, not the taller
