@@ -147,9 +147,22 @@ pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     if !app.canvas.layout_preview.as_ref().is_some_and(|cached| cached.request == request && std::sync::Arc::ptr_eq(&cached.live, &live)) {
         // A formatting preview that adds or removes a sheet can rearrange the columns under its
         // own button. The pointer then leaves and re-enters it every other frame (#10591).
-        // Defer that reflow to the click. Insert Table's grid is anchored outside the page.
-        let toolbar = app.canvas.command_previewed.is_some();
-        let shown = app.session.preview_layout(&id, &params).filter(|(_, _, trial)| !toolbar || trial.pages.len() == live.pages.len());
+        // Defer that reflow to the click. Insert Table's grid is anchored outside the page, and
+        // the context menu's paste options are in the menu.
+        let toolbar = app.canvas.command_previewed.is_some() && !app.canvas.context_preview_owned;
+        let params = if super::context_menu::is_paste_preview(&params) { super::context_menu::paste_preview(app) } else { Some(params) };
+        let preview = params.and_then(|params| {
+            if id == "edit.paste"
+                && params.get(crate::system_clipboard::CAPTURED_CLIPBOARD).and_then(serde_json::Value::as_bool) == Some(true)
+                && let Some(files) = params.get(crate::system_clipboard::CAPTURED_FILES).and_then(serde_json::Value::as_array)
+            {
+                let paths: Vec<std::path::PathBuf> = files.iter().filter_map(serde_json::Value::as_str).map(std::path::PathBuf::from).collect();
+                app.session.preview_layout_with(|copy| crate::paste_picture::preview_captured_files(copy, &paths))
+            } else {
+                app.session.preview_layout(&id, &params)
+            }
+        });
+        let shown = preview.filter(|(_, _, trial)| !toolbar || trial.pages.len() == live.pages.len());
         app.canvas.layout_preview = Some(super::LayoutPreview { request, live: live.clone(), shown });
     }
     app.canvas.shown_preview().map_or(live, |(_, _, layout)| layout.clone())

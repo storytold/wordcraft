@@ -5049,14 +5049,14 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     assert!(h.state().canvas.context_menu_open, "Shift+F10 opened the menu");
     assert!(pastes(&h) > before, "the page's context menu, with Paste");
     let caret = canvas::caret_screen(h.state_mut()).unwrap();
-    // The menu's own item stands below the caret, with its left edge at the caret's x plus the menu's padding.
-    let item = h
-        .query_all_by_label_contains("Paste")
+    // The context menu itself stands below the caret, with its left edge at the caret's x.
+    let menu = h
+        .query_all_by_role(egui::accesskit::Role::Menu)
         .map(|node| node.rect())
         .filter(|rect| rect.top() > caret.0.y)
         .min_by(|p, q| p.top().total_cmp(&q.top()))
-        .expect("a menu item below the caret");
-    assert!(item.left() >= caret.0.x - 1.0 && item.left() < caret.0.x + 40.0, "at the caret's x: {item:?} vs {caret:?}");
+        .expect("a context menu below the caret");
+    assert!(menu.left() >= caret.0.x - 1.0 && menu.left() < caret.0.x + 40.0, "at the caret's x: {menu:?} vs {caret:?}");
     assert!(!h.state().keytips_active, "Shift+F10 doesn't show keytips");
     h.event(key(egui::Key::Escape, egui::Modifiers::NONE));
     h.step();
