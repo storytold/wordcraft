@@ -312,7 +312,14 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html, text).ok());
+    let doc = fits("html").and_then(|html| match import_html(html, text) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            // The error can quote the clipboard's content, so it is not logged.
+            log::warn!("paste: html import failed");
+            None
+        }
+    });
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {

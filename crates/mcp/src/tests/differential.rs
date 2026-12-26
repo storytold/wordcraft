@@ -53,7 +53,8 @@ fn script() -> Vec<Step> {
         ("select_text", json!({"text": "Hello", "occurrence": 1})),
         ("execute", json!({"command": "format.bold"})),
         ("execute", json!({"command": "no.such.command"})),
-        ("execute", json!({"command": "text.insert", "params": {"text": "x"}, "doc": 99})),
+        // No document has this id. A small one could be taken: ids count up in the whole process.
+        ("execute", json!({"command": "text.insert", "params": {"text": "x"}, "doc": u64::MAX})),
         ("batch", json!({"commands": [{"command": "caret.docEnd"}, {"command": "text.insert", "params": {"text": "!"}}]})),
         ("batch", json!({"commands": [{"command": "no.such"}, {"command": "caret.docEnd"}], "keepGoing": true})),
         ("insert_table", json!({"values": [["a", 1], ["b", 2]], "header": true})),

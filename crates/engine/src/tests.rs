@@ -12,9 +12,11 @@ use wordcraft_doc::{Pos, StoryRef};
 use crate::{Session, cmd};
 
 mod bidi;
+mod clear_formatting;
 mod documents;
 mod find_apostrophes;
 mod find_paragraphs;
+mod find_picked_formatting;
 mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
@@ -22,6 +24,7 @@ mod fonts;
 mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
+mod language_on_blocks;
 mod linked_styles;
 mod normal_template;
 mod page_number_formats_in_lists;
@@ -29,6 +32,7 @@ mod para_tools;
 mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
+mod replace_all_caret;
 mod revision_checks;
 mod similar;
 mod table_sort;
@@ -1262,7 +1266,7 @@ fn a_synonym_replaces_the_word_and_keeps_its_quotes() {
         let mut s = s();
         run(&mut s, "text.insert", json!({"text": text, "raw": true}));
         run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": caret}}));
-        let (a, b) = crate::cmd::review::thesaurus_word(&s).unwrap();
+        let (a, b) = crate::cmd::review::thesaurus_word(&s, &s.sel.focus).unwrap();
         s.set_selection(crate::Selection { anchor: a, focus: b });
         run(&mut s, "text.insert", json!({"text": "fine", "raw": true}));
         s.doc.plain_text(StoryRef::Body)
@@ -3430,6 +3434,37 @@ fn new_table_rows_type_in_the_rows_font() {
     assert_eq!(typed(&s, 4, 0), courier("tab"));
 }
 
+/// A new row types in the font of the first character of the cell it was copied from. A bookmark's
+/// or a comment's start in front of it is no character and has no font, and neither a content
+/// control's placeholder nor a link passes on its style.
+#[test]
+fn new_table_rows_type_in_the_font_of_the_first_character() {
+    // What is done to the "A2" of a cell "A2 sum" after it is set in Courier New.
+    for (case, steps) in [
+        ("a bookmark and a comment on it", vec![("insert.bookmark", json!({"name": "Total"})), ("review.newComment", json!({"text": "Check"}))]),
+        ("a field in its place", vec![("insert.field", json!({"instr": "AUTHOR", "result": "Ann"}))]),
+        ("an empty content control in its place", vec![("developer.datePicker", json!({}))]),
+        ("a link on it", vec![("insert.link", json!({"url": "https://example.com"}))]),
+    ] {
+        let mut s = table_doc();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 0, 0], "off": 2}}));
+        run(&mut s, "text.insert", json!({"text": " sum"}));
+        run(&mut s, "select.text", json!({"text": "A2"}));
+        run(&mut s, "format.font", json!({"name": "Courier New"}));
+        for (cmd, params) in steps {
+            run(&mut s, "select.text", json!({"text": "A2"}));
+            run(&mut s, cmd, params);
+        }
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 1, 1, 0], "off": 2}}));
+        run(&mut s, "text.tab", json!({}));
+        run(&mut s, "text.insert", json!({"text": "new"}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        let p = t.rows[2].cells[0].blocks[0].as_para().unwrap();
+        let typed = (p.plain_text(), p.props_at(0).font.clone(), p.props_at(0).style.clone());
+        assert_eq!(typed, ("new".to_string(), Some("Courier New".to_string()), None), "{case}");
+    }
+}
+
 fn body_table_cells(s: &Session) -> Vec<Vec<String>> {
     s.doc
         .body
@@ -5196,6 +5231,45 @@ fn layout_size_when_focus_is_in_header_updates_correct_section() {
     // Section 1 remains Letter (612.0 x 792.0)
     let s0 = s.doc.sections()[0].1;
     assert_eq!((s0.page_w, s0.page_h), (612.0, 792.0));
+}
+
+/// The first section has no section before it to link to: Link to Previous is refused there
+/// instead of dropping its header or footer, in a one-section document and in the first of two.
+#[test]
+fn link_to_previous_keeps_the_first_sections_header_and_footer() {
+    use wordcraft_doc::StoryRef;
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "body"}));
+    let header = run(&mut s, "insert.header", json!({"text": "H"}))["story"].as_u64().map(|id| id as u32);
+    let footer = run(&mut s, "insert.footer", json!({"text": "F"}))["story"].as_u64().map(|id| id as u32);
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in a one-section document");
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err());
+    }
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    for footer_too in [false, true] {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Body));
+        assert!(s.why_disabled("layout.linkToPrevious").is_some(), "greyed out in the first of two sections");
+        let last_before = s.last_command.clone();
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section");
+        assert_eq!(s.last_command, last_before, "a refused Link to Previous is not what Repeat repeats");
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(header.unwrap_or_default())));
+        s.page_hint = 0;
+        let last_before = s.last_command.clone();
+        s.recording = Some(("m".into(), Vec::new()));
+        assert!(s.run("layout.linkToPrevious", &json!({"footer": footer_too})).is_err(), "refused in the first section's header");
+        assert_eq!(s.last_command, last_before, "a refusal in the header is not what Repeat repeats");
+        assert!(s.recording.take().is_some_and(|(_, steps)| steps.is_empty()), "nor a step of the macro being recorded");
+    }
+    assert_eq!(s.doc.sections()[0].1.headers.default, header);
+    assert_eq!(s.doc.sections()[0].1.footers.default, footer);
+    assert!(s.layout().pages.first().is_some_and(|pg| pg.header_story.is_some() && pg.footer_story.is_some()), "page 1 still shows them");
+    // A later section still links.
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    assert!(s.why_disabled("layout.linkToPrevious").is_none(), "available in a later section");
+    run(&mut s, "layout.linkToPrevious", json!({}));
 }
 
 /// #3639: with the caret in section 2's header, the header and footer commands change section 2.
@@ -18685,6 +18759,67 @@ fn paste_reports_or_falls_back_when_html_import_fails() {
         cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>"}))
     });
     assert!(none.is_none());
+}
+
+struct CaptureLog;
+thread_local! {
+    /// Records logged on this thread while a capture is active (`None` = not capturing).
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl log::Log for CaptureLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record) {
+        CAPTURED.with(|c| {
+            if let Some(v) = c.borrow_mut().as_mut() {
+                v.push(format!("{}: {}", r.level(), r.args()));
+            }
+        });
+    }
+    fn flush(&self) {}
+}
+
+/// The warnings `f` logs that start with `"{LEVEL}: {prefix}"`, captured per thread so parallel tests don't mix their records.
+fn captured_warnings<R>(prefix: &str, f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = log::set_logger(&CaptureLog);
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let warnings = CAPTURED.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let ours = format!("WARN: {prefix}");
+    (r, warnings.into_iter().filter(|w| w.starts_with(&ours)).collect())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn markdown_head_read_failure_logs_no_path_and_falls_back() {
+    let path = std::env::temp_dir().join("wordcraft-secret-client-name/missing.md").to_string_lossy().into_owned();
+    let (text, logs) = captured_warnings("file.open:", || cmd::file::markdown_file_text(&path, &json!({})));
+    assert!(text.is_empty(), "falls back to no kept text");
+    assert_eq!(logs, ["WARN: file.open: cannot read the head of the Markdown file"]);
+    for l in &logs {
+        assert!(!l.contains("secret-client-name") && !l.contains("missing.md"), "{l}");
+    }
+}
+
+#[test]
+fn html_import_failure_logs_no_content_and_falls_back() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let (fragment, logs) = captured_warnings("paste:", || {
+        wordcraft_formats::with_shared_conversion_error_after(0, "html import failed for secret-clipboard-text", || {
+            cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>secret-clipboard-text</p>", "rtf": "{\\rtf1 from rtf}"}))
+        })
+    });
+    assert_eq!(fragment.map(|f| f.plain_text()), Some("from rtf".to_string()));
+    assert_eq!(logs, ["WARN: paste: html import failed"]);
+    for l in &logs {
+        assert!(!l.contains("secret-clipboard-text"), "{l}");
+    }
 }
 
 #[test]

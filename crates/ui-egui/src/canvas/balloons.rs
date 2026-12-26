@@ -6,6 +6,7 @@ use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PlacedPage;
 use craft::review::ui::{BalloonItem, BalloonPlace, CommentBalloons, CommentEdit};
 use craft::review::{CommentAnchor, CommentMessage, CommentThread, Revision, RevisionKind, ThreadId};
+use craft::ui::canvas::{CanvasScrollbars, ShownBars};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Role, Show};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
@@ -42,7 +43,12 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     app.canvas.balloon_rects.clear();
     let mw = markup_width(app);
     let float = floating_comments(app);
-    if app.canvas.selected_balloon().is_some_and(|id| (mw <= 0.0 && !float) || !app.session.doc.comments.contains_key(&id)) {
+    // With no balloon on screen the selected one is left, writing back what was typed in it, unless a reply field of
+    // the open Comments pane in that thread has the keyboard: the reply typed there is the pane's to post (#7907).
+    let gone = |app: &WordApp, id: u32| {
+        ((mw <= 0.0 && !float) && !crate::panes::replying_in_pane(app, ui.ctx(), id)) || !app.session.doc.comments.contains_key(&id)
+    };
+    if app.canvas.selected_balloon().is_some_and(|id| gone(app, id)) {
         deselect_balloon(app);
     }
     if mw <= 0.0 && !float {
@@ -76,6 +82,12 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
     // `PageView` already consumed `ui`'s vertical flow; scope the balloons to the canvas viewport so
     // `CommentBalloons` sizes its `Leaders` clip to `view` instead of a 0-height strip at the bottom.
+    // The viewport's scroll bars are painted by now, so the column and the cards end before them (#11865). The horizontal
+    // bar shows only while the pages and their columns are wider than the viewport.
+    let bars = if out.layout.size.width > f64::from(view.width()) { ShownBars::Both } else { ShownBars::Vertical };
+    let view = CanvasScrollbars::clear_of(ui, view, false, bars);
+    // A card is never wider than the cleared view, or its right edge would lie under the clip.
+    let width = width.min(view.width());
     let shown = ui
         .scope_builder(egui::UiBuilder::new().max_rect(view), |ui| {
             ui.set_clip_rect(view.intersect(ui.clip_rect()));

@@ -146,11 +146,16 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
     if !crate::file_access::source_identity_available(&path)? {
         return Ok(false);
     }
-    #[cfg(unix)]
+    // Canonical names alone miss independent hard links on Windows.
+    #[cfg(any(unix, windows))]
     {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (std::fs::metadata(source), std::fs::metadata(output)) {
-            return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()));
+        let identity = |path: &std::path::Path| match crate::file_access::file_identity(path) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        if let (Some(a), Some(b)) = (identity(source)?, identity(output)?) {
+            return Ok(a == b);
         }
     }
     // Both paths were authorized above. canonical() would require read authority again.
