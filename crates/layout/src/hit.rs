@@ -421,6 +421,35 @@ fn nearest_turned(page: &Page, story: StoryRef, x: f32, y: f32, skip: &dyn Fn(&P
     Some(Pos { story, path: path.clone(), off: para.off_at_x(li, u) })
 }
 
+/// Every turned line of `story` on `page`: its paragraph's path and layout, and its index.
+fn turned_lines<'a>(page: &'a Page, story: StoryRef) -> impl Iterator<Item = (&'a Path, &'a std::sync::Arc<ParaLayout>, usize)> + 'a {
+    items_of(page, story)
+        .filter_map(move |it| match it {
+            Placed::Lines { story: s, path, para, l0, l1, turn, .. } if *s == story && turn.is_turned() => Some((path, para, *l0, *l1)),
+            _ => None,
+        })
+        .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+}
+
+/// The position in the turned text of `story` on `page` nearest to page point (x, y), on a line
+/// that has a place for the caret (not one holding only the middle of a wrapped field result).
+fn nearest_turned_held(page: &Page, story: StoryRef, x: f32, y: f32) -> Option<Pos> {
+    let lines = items_of(page, story).filter_map(|it| {
+        let Placed::Lines { story: s, path, para, l0, l1, x: ox, y: oy, turn } = it else { return None };
+        if *s != story || !turn.is_turned() {
+            return None;
+        }
+        let (u, v) = crate::unturn_point(*turn, *ox, *oy, x, y);
+        let first = para.lines.get(*l0)?;
+        // Across the lines first, then along them, as for upright lines.
+        let away = |li: usize| para.lines.get(li).map(|l| (band_dist(v, l.top - first.top, l.height), band_dist(u, l.left, l.right - l.left)));
+        let held = (*l0..*l1).filter(|li| para.holds_caret(*li)).filter_map(|li| away(li).map(|d| (d, li)));
+        let (d, li) = held.min_by(|a, b| a.0.0.total_cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)))?;
+        Some((d, Pos { story, path: path.clone(), off: para.off_at_x(li, u) }))
+    });
+    lines.min_by(|a, b| a.0.0.total_cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1))).map(|(_, pos)| pos)
+}
+
 /// The body line on `page` whose band is nearest height `y` (the leftmost on a tie, so in
 /// columns the first column wins); only top-level paragraphs' lines when `top_only`.
 fn nearest_line_at<'a>(page: &'a Page, y: f32, top_only: bool) -> Option<LineHit<'a>> {
@@ -821,7 +850,7 @@ impl DocLayout {
         // Only the body flows from page to page: a header, a footer or a text box in one is laid
         // out again on every page, so the adjacent page holds the caret's own lines again.
         let crosses_pages = pos.story == StoryRef::Body;
-        let page_lines = |page_idx: usize| -> Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> {
+        let flow_lines = |page_idx: usize| -> Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> {
             let Some(page) = self.pages.get(page_idx) else { return Vec::new() };
             items_of(page, pos.story)
                 .filter_map(|it| match it {
@@ -835,25 +864,46 @@ impl DocLayout {
                 .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
                 .collect()
         };
+        // Not a line holding only the middle of a wrapped field result, which has no place for
+        // the caret: the step goes over it. (The caret's own line always has one.)
+        let page_lines = |page_idx: usize| -> (Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)>, bool) {
+            let all = flow_lines(page_idx);
+            let n = all.len();
+            let held: Vec<_> = all.into_iter().filter(|(_, para, li)| para.holds_caret(*li)).collect();
+            let skipped = held.len() < n;
+            (held, skipped)
+        };
         let c = self.caret_on(pos, page_hint)?;
-        let lines = page_lines(c.page);
+        let (lines, _) = page_lines(c.page);
         let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
-        let adjacent;
         let current = (&pos.path, lines[here].2);
-        // A repeated table heading lays out the same paths and line indexes on the adjacent page.
-        // Look for a line past the current one in reading order, including another line of this paragraph.
-        let (path, para, li) = if next {
-            if let Some(t) = lines.get(here + 1) {
-                t
-            } else {
-                adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
-                adjacent.iter().find(|(path, _, li)| (*path, *li) > current)?
+        let same_page = if next { lines.get(here + 1) } else { here.checked_sub(1).and_then(|i| lines.get(i)) };
+        let adjacent;
+        let (path, para, li) = match same_page {
+            Some(t) => t,
+            None if !crosses_pages => return None,
+            // A repeated table heading lays out the same paths and line indexes on the adjacent
+            // page: look for a line past the current one in reading order, including another
+            // line of this paragraph. And on from a page whose lines of this flow past it hold
+            // only the middle of a wrapped field result.
+            None => {
+                let mut np = c.page;
+                adjacent = loop {
+                    np = if next { np + 1 } else { np.checked_sub(1)? };
+                    let (held, skipped) = page_lines(np);
+                    let at = if next {
+                        held.iter().position(|(path, _, li)| (*path, *li) > current)
+                    } else {
+                        held.iter().rposition(|(path, _, li)| (*path, *li) < current)
+                    };
+                    match at {
+                        Some(i) => break held.into_iter().nth(i)?,
+                        None if skipped => {}
+                        None => return None,
+                    }
+                };
+                &adjacent
             }
-        } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
-            prev
-        } else {
-            adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
-            adjacent.iter().rfind(|(path, _, li)| (*path, *li) < current)?
         };
         let gx = match goal {
             Some(g) => g,
@@ -869,7 +919,7 @@ impl DocLayout {
         let gx = goal_x.unwrap_or(c.x);
         let page = self.pages.get(c.page)?;
         let lines = page_lines(page, pos.story);
-        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir)).collect();
+        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir) && l.para.holds_caret(l.li)).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
             // The nearest line across `gx`, unless lines between the caret's paragraph and that
@@ -890,13 +940,23 @@ impl DocLayout {
             let off = l.para.off_at_x(l.li, gx - l.x);
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
         }
-        // Next/previous page.
-        let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
-        let p = self.pages.get(np)?;
-        let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
-        let off = l.para.off_at_x(l.li, gx - l.x);
-        Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+        // Next/previous page, and on from a page whose lines hold only the middle of a wrapped
+        // field result, where the caret has no place.
+        let mut np = c.page;
+        loop {
+            np = if dir < 0 { np.checked_sub(1)? } else { np + 1 };
+            let lines = page_lines(self.pages.get(np)?, pos.story);
+            let held = lines.iter().filter(|l| l.para.holds_caret(l.li));
+            let l = if dir < 0 { held.max_by(|a, b| a.top.total_cmp(&b.top)) } else { held.min_by(|a, b| a.top.total_cmp(&b.top)) };
+            let Some(l) = l else {
+                if lines.is_empty() {
+                    return None;
+                }
+                continue;
+            };
+            let off = l.para.off_at_x(l.li, gx - l.x);
+            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
+        }
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)
@@ -909,9 +969,46 @@ impl DocLayout {
         let lines = page_lines(page, pos.story);
         let dy = |l: &LineHit| band_dist(y, l.top, l.bottom - l.top);
         let dx = |l: &LineHit| (l.left - x).max(x - l.right).max(0.0);
-        let l = lines.iter().filter(|l| beyond(l, &c, dir)).min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
+        // Not a line holding only the middle of a wrapped field result: the caret has no place there.
+        let held = lines.iter().filter(|l| beyond(l, &c, dir) && l.para.holds_caret(l.li));
+        let l = held.min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
         let off = l.para.off_at_x(l.li, x - l.x);
         Some(Pos { story: l.story, path: l.path.clone(), off })
+    }
+
+    /// Page Up (`dir < 0`) or Page Down onto `page`: the position nearest (x, y) there, as
+    /// [`DocLayout::hit`] gives it, with the page its caret is on. A point on a line holding only
+    /// the middle of a wrapped field result, which starts on another page, would leave the caret
+    /// there: then the position at `x` on the line nearest height `y` that has a place for the
+    /// caret, on `page` or the first page that way with such a line.
+    pub fn hit_toward(&self, page: usize, x: f32, y: f32, story: StoryRef, dir: i32) -> Option<(Pos, usize)> {
+        let pos = self.hit(page, x, y, story)?;
+        let elsewhere = self.caret_on(&pos, page).is_some_and(|c| c.page != page);
+        // The lines of the paragraph hit that have no place for the caret: upright ones, or turned.
+        let p = self.pages.get(page)?;
+        let upright = page_lines(p, story).iter().any(|l| *l.path == pos.path && !l.para.holds_caret(l.li));
+        let turned = !upright && turned_lines(p, story).any(|(path, para, li, ..)| *path == pos.path && !para.holds_caret(li));
+        if !elsewhere || !(upright || turned) {
+            return Some((pos, page));
+        }
+        let dy = |l: &LineHit| band_dist(y, l.top, l.bottom - l.top);
+        let dx = |l: &LineHit| (l.left - x).max(x - l.right).max(0.0);
+        let mut np = page;
+        loop {
+            let p = self.pages.get(np)?;
+            let on_page = page_lines(p, story);
+            let held = on_page.iter().filter(|l| l.para.holds_caret(l.li));
+            let in_upright = || {
+                let l = held.min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
+                Some(Pos { story: l.story, path: l.path.clone(), off: l.para.off_at_x(l.li, x - l.x) })
+            };
+            let in_turned = || nearest_turned_held(p, story, x, y);
+            // Text of the kind the point was in first, where a page has both.
+            if let Some(pos) = if turned { in_turned().or_else(in_upright) } else { in_upright().or_else(in_turned) } {
+                return Some((pos, np));
+            }
+            np = if dir < 0 { np.checked_sub(1)? } else { np + 1 };
+        }
     }
 
     /// Start and end of the visual line holding `pos` (Home / End).
@@ -982,8 +1079,14 @@ impl DocLayout {
                 continue;
             }
             let l = para.lines.get(li)?;
-            let next = para.lines.get(li.saturating_add(1));
-            let end = next.map_or(l.stop, |n| n.start).max(l.start);
+            // A field result that goes on to the lines below is selected whole: the line ends
+            // where the last of them does.
+            let mut last = li;
+            while para.wraps_inside_object(last) {
+                last += 1;
+            }
+            let next = para.lines.get(last.saturating_add(1));
+            let end = next.map_or_else(|| para.lines.get(last).map_or(l.stop, |e| e.stop), |n| n.start).max(l.start);
             let mk = |off| Pos { story: pos.story, path: pos.path.clone(), off };
             return Some((mk(l.start), mk(end), next.is_none()));
         }

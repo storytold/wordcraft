@@ -380,6 +380,38 @@ fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool) {
 /// it runs onto (#1352).
 const MAX_PAGE_RELAYS: usize = 64;
 
+/// Line `l0` of `laid` in `relaid`, the paragraph laid out again with the lines before `l0` as
+/// they were: the line that starts where it does, and of the lines that start there (each line
+/// of a field result that wraps starts at the field) the one that goes on with the same part of
+/// the result. `None` when the lines before were broken another way after all and no line starts
+/// with that part: going on with another line would draw text twice or leave some out.
+fn resumed_line(laid: &ParaLayout, l0: usize, relaid: &ParaLayout) -> Option<usize> {
+    let line = laid.lines.get(l0)?;
+    // How many of the clusters that start at the line's offset are on the lines before it: the
+    // length of the run of them that ends at its first cluster.
+    let run = |cs: &[para::Cluster]| cs.iter().rev().take_while(|c| c.start == line.start).count();
+    let before = run(laid.clusters.get(..line.c0)?);
+    // The run that ends at `end` begins at `begin`. Each line's run is found from the one of the
+    // line before that starts there, so the clusters of a long result are read once, not once a
+    // line.
+    let (mut begin, mut end) = (0, 0);
+    relaid.lines.iter().position(|l| {
+        if l.start != line.start {
+            return false;
+        }
+        if l.c0 < end {
+            (begin, end) = (0, 0);
+        }
+        let Some(new) = relaid.clusters.get(end..l.c0) else { return false };
+        let n = run(new);
+        if n < new.len() {
+            begin = l.c0 - n;
+        }
+        end = l.c0;
+        end - begin == before
+    })
+}
+
 /// Run `f`, a layout of a paragraph again, with the automatic equation numbers it counted from
 /// (`eq_start`) the first time, and leave the count where it was: laying it out again doesn't
 /// count its numbered equations twice.
@@ -750,7 +782,7 @@ impl<'a> Flow<'a> {
         if self.l0 == 0 || pb.web || self.wrap_relays >= MAX_WRAP_RELAYS {
             return;
         }
-        let Some((resume, t)) = self.pl.lines.get(self.l0).map(|l| (l.start, l.top)) else { return };
+        let Some(t) = self.pl.lines.get(self.l0).map(|l| l.top) else { return };
         let here = continued_exclusions(&self.rel, &body_wraps(ctx, pb), pb.col_x(), pb.y, t, self.laid_width);
         if here == self.rel {
             return;
@@ -762,7 +794,7 @@ impl<'a> Flow<'a> {
         let relaid = self.relay(ctx, &here);
         // Only if the rest still starts at the same line, at the same height (an outline
         // reaching above it could move the lines before down, and the column's areas with them).
-        if let Some(k) = relaid.lines.iter().position(|l| l.start == resume)
+        if let Some(k) = resumed_line(&self.pl, self.l0, &relaid)
             && relaid.lines.get(k).is_some_and(|l| (l.top - t).abs() < 0.01)
         {
             (self.pl, self.rel, self.l0) = (relaid, here, k);
@@ -786,7 +818,7 @@ impl<'a> Flow<'a> {
         ctx.fields.page = self.laid_page;
         let rel = self.rel.clone();
         let relaid = self.relay(ctx, &rel);
-        match relaid.lines.iter().position(|l| l.start == resume) {
+        match resumed_line(&self.pl, self.l0, &relaid) {
             Some(k) => (self.pl, self.l0) = (relaid, k),
             None => {
                 self.page_map.pop();

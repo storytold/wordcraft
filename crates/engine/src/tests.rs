@@ -18355,6 +18355,42 @@ fn page_down_and_up_reach_the_ends_on_first_and_last_page() {
     assert_eq!(s.sel.focus, start, "PageUp on the first page reaches the start of the document");
 }
 
+/// Page Down and Page Up go through pages that start inside a field result too long for its line:
+/// a page whose first lines hold only the middle of the result does not send the caret back to
+/// the field's start on the page before.
+#[test]
+fn page_down_and_up_cross_a_wrapped_field_result_over_pages() {
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_doc::{Document, Pos};
+    let mut d = Document::from_text("Above\n\nBelow");
+    let at = Pos::body(1, 0);
+    let result = ["A_very_long_report_filename_that_cannot_fit_in_one_line"; 4].join("_");
+    let field = InlineObject::Field { instr: "QUOTE".into(), result, locked: true, dirty: false, code: false, form: String::new() };
+    d.insert_object(&at, field, &Default::default()).unwrap();
+    d.format_paragraphs(&at, &at, &|p: &mut wordcraft_doc::ParaProps| {
+        p.indent_right = Some(330.0);
+        p.widow_control = Some(false);
+    })
+    .unwrap();
+    d.last_section.page_h = d.last_section.margin_top + d.last_section.margin_bottom + 48.0;
+    let mut s = Session::new(d);
+    let l = s.layout();
+    let pages = l.pages.len();
+    let middle =
+        |page: &wordcraft_layout::Page| wordcraft_layout::hit::page_lines(page, StoryRef::Body).first().is_some_and(|h| !h.para.holds_caret(h.li));
+    assert!(l.pages.iter().any(middle), "a page starts with a line holding only the middle of the result");
+    run(&mut s, "caret.docStart", json!({}));
+    let start = s.sel.focus.clone();
+    for _ in 0..pages {
+        run(&mut s, "caret.pageDown", json!({}));
+    }
+    assert_eq!(s.sel.focus, s.doc.end_of(StoryRef::Body), "Page Down reaches the end of the document");
+    for _ in 0..pages {
+        run(&mut s, "caret.pageUp", json!({}));
+    }
+    assert_eq!(s.sel.focus, start, "Page Up reaches its start");
+}
+
 /// #5428: an inserted or pasted picture fits where it goes, as in Word: a table cell's width
 /// (a nested cell's too), a column's, not the whole page's text width.
 #[cfg(not(target_arch = "wasm32"))]

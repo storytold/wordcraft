@@ -13,6 +13,7 @@ mod cell_para_shading;
 mod combining_marks;
 mod comment_shading;
 mod complex;
+mod field_wrap;
 mod float_space_before;
 mod float_top;
 mod footer_legacy_float;
