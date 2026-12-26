@@ -18,6 +18,9 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
         "page" => page_label(s, &Pos { off: leading_breaks(&s.doc, &pos), ..pos.clone() }),
         "number" => text.split(':').next().unwrap_or(&text).trim().to_string(),
         "numberOnly" => {
+            if to == "bookmark" {
+                return Err(CmdError::Params("a number-only reference needs a caption target, not a named bookmark".into()));
+            }
             let (start, end) = caption_number(&s.doc, &pos)?;
             s.doc.copy_range(&Pos { off: start, ..pos.clone() }, &Pos { off: end, ..pos.clone() }).plain_text()
         }
@@ -189,7 +192,13 @@ fn caption_number(doc: &Document, pos: &Pos) -> Result<(usize, usize), CmdError>
                 "SEQ" => {
                     let start = chapter
                         .filter(|start| {
-                            let between = para.text.get(start + MARK..off).unwrap_or_default();
+                            let gap = start + MARK..off;
+                            if para.objects_with_offsets().any(|(i, obj)| {
+                                gap.contains(&i) && !matches!(obj, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. })
+                            }) {
+                                return false;
+                            }
+                            let between = para.text.get(gap).unwrap_or_default().replace(wordcraft_doc::para::OBJ, "");
                             CHAPTER_SEPARATORS.contains(&between.trim())
                         })
                         .unwrap_or(off);

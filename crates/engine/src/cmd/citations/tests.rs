@@ -199,6 +199,27 @@ fn caption_number_only_follows_renumbering_after_docx_round_trip() {
     assert_ne!(refs[0].0, refs[2].0, "the longer reference has its own bookmark");
 }
 
+#[test]
+fn caption_number_only_keeps_the_chapter_across_an_earlier_reference_boundary() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Chapter\nSketch\nSee "));
+    s.run("select.text", &json!({"text": "Chapter"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("select.text", &json!({"text": "Sketch"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "chapter": 1, "separator": ":", "text": "Sketch"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    let mut params = json!({"to": "figure", "target": "Figure 1", "show": "number"});
+    s.run("insert.crossReference", &params).unwrap();
+    s.run("text.insert", &json!({"text": " / "})).unwrap();
+    params["show"] = json!("numberOnly");
+    let inserted = s.run("insert.crossReference", &params).unwrap();
+    assert!(inserted["inserted"].as_str().unwrap().contains(':'));
+    s.run("references.updateFields", &json!({})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.ends_with(inserted["inserted"].as_str().unwrap()), "{text}");
+    let (name, _) = s.doc.bookmarks().into_iter().next().unwrap();
+    assert!(s.run("insert.crossReference", &json!({"to": "bookmark", "target": name, "show": "numberOnly"})).is_err());
+}
+
 /// #1758: a reference made while the sequence was a paragraph of its own still points
 /// to just that number when the label and number are joined and the DOCX reopened.
 #[test]
