@@ -314,6 +314,9 @@ impl Session {
                 ime_state_exhausted: _,
             pending_ime_application_change: _,
             ime_origin: _,
+            // Session-wide layout invalidation epoch (advanced by `relayout()`).
+            layout_epoch: _,
+            layout_provisional: _,
             edit_after: _,
             others: _,
             order: _,

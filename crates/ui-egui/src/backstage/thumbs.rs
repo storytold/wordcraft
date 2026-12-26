@@ -2,7 +2,7 @@
 //! throwaway session so the user's document is never touched.
 
 use craft::ui::primitives::{
-    ContentPainterCx, Priority, Revision, ThumbFit, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
+    ContentPainterCx, LoadedPicture, Priority, Revision, ThumbFit, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
 };
 use craft::ui::shell::ThumbKey;
 use craft::ui::style::{Corners, DataColor, SurfaceKind};
@@ -88,25 +88,48 @@ impl ThumbSource<ThumbKey> for TemplateThumbs {
 
     fn render(&self, key: &ThumbKey, request: &ThumbRequest) -> ThumbRender {
         let ThumbKey::Template(id) = key else { return ThumbRender::Blank };
-        let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
-        session.system_region = self.region.clone();
-        session.normal_store = self.normal_store.clone();
-        if session.run("file.new", &json!({"template": id})).is_err() {
-            return ThumbRender::Blank;
-        }
-        let layout = session.export_layout();
-        let Some(page) = layout.pages.first() else { return ThumbRender::Blank };
-        // The longest side of the page is `request.side` pixels; the store never asks for zero.
-        let scale = request.side as f32 / page.w.max(page.h).max(1.0);
-        let image = wordcraft_render::render_page(&session.doc, page, scale, &crate::canvas::thumbnail_render_options());
-        let pixels = image.to_straight();
-        ThumbRender::Ready(egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &pixels))
+        let id = id.clone();
+        let region = self.region.clone();
+        let normal_store = self.normal_store.clone();
+        let side = request.side;
+        ThumbRender::Later(Box::new(move |_cancel| Ok(render_template_picture(&id, &region, normal_store, side))))
     }
+}
+
+fn render_template_picture(
+    id: &str,
+    region: &wordcraft_geom::Region,
+    normal_store: Option<std::sync::Arc<dyn wordcraft_engine::normal_template::NormalStore>>,
+    side: u32,
+) -> LoadedPicture {
+    let mut session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+    session.system_region = region.clone();
+    session.normal_store = normal_store;
+    if session.run("file.new", &json!({"template": id})).is_err() {
+        return LoadedPicture::Blank;
+    }
+    let layout = session.export_layout();
+    let Some(page) = layout.pages.first() else { return LoadedPicture::Blank };
+    // The longest side of the page is `side` pixels; the store never asks for zero.
+    let scale = side as f32 / page.w.max(page.h).max(1.0);
+    let image = wordcraft_render::render_page(&session.doc, page, scale, &crate::canvas::thumbnail_render_options());
+    let pixels = image.to_straight();
+    LoadedPicture::Image(egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &pixels))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_thumbs_defer_rendering_off_ui_thread_and_produce_page_images() {
+        let thumbs = TemplateThumbs { region: wordcraft_geom::Region::default(), normal_store: None, normal_stamp: 0 };
+        let req = ThumbRequest::for_cell(128.0, 1.0);
+        assert!(matches!(thumbs.render(&ThumbKey::Template("blank".into()), &req), ThumbRender::Later(_)));
+
+        let blank = render_template_picture("blank", &thumbs.region, None, 128);
+        assert!(matches!(blank, LoadedPicture::Image(ref img) if img.size[0] > 0 && img.size[1] > 0));
+    }
 
     /// #4237: the blank tile follows the stored template, so one saved by another window redraws it (and shows its
     /// page); the other templates' pictures stay.
@@ -119,6 +142,10 @@ mod tests {
         let request = ThumbRequest::for_cell(64.0, 1.0);
         let shape = |source: &TemplateThumbs| match source.render(&blank, &request) {
             ThumbRender::Ready(image) => image.size,
+            ThumbRender::Later(work) => match work(&Default::default()) {
+                Ok(LoadedPicture::Image(image)) => image.size,
+                _ => panic!("the blank tile renders"),
+            },
             _ => panic!("the blank tile renders"),
         };
         let before = TemplateThumbs::of(&app, &egui::Context::default());

@@ -847,6 +847,7 @@ fn main() -> eframe::Result {
         gpu_memory::configure_memory_hints(setup);
     }
     let has_user_font_dir = prefs::load_user_fonts();
+    wordcraft_ui_egui::warm_font_catalog();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
     // The settings open with it: a first run imports the old `ui.json`'s window place into it.
     let mut placement = match settings_dir.as_ref().filter(|_| prefs::enabled()) {

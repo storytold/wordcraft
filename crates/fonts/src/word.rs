@@ -661,6 +661,9 @@ fn candidate_has_family(db: &FontDb, local_families: Option<&std::collections::H
     if cand.is_empty() || cand.len() > FAMILY_KEY_MAX {
         return false;
     }
+    if db.catalog_pending() {
+        return db.has_family(cand);
+    }
     if let Some(local) = local_families {
         let lower = cand.to_ascii_lowercase();
         if local.contains(&lower) || db.is_loaded(cand) {
@@ -734,6 +737,10 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
         };
     }
 
+    if db.catalog_pending() {
+        let local_families = (!db.is_global()).then(|| db.family_set());
+        return resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, local_families.as_deref(), candidate, probes));
+    }
     let use_cache = db.is_global();
     let generation = db.generation();
     let list_key = family_list_key(family);
@@ -822,8 +829,11 @@ pub fn resolve_in(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolv
 /// Resolve `family` with bold/italic to a face (memoised until user fonts are added or removed,
 /// [`FontDb::generation`]).
 pub fn resolve(family: &str, bold: bool, italic: bool) -> Resolved {
-    let cache = resolve_cache();
     let db = FontDb::global();
+    if db.catalog_pending() {
+        return resolve_with_db(db, family, bold, italic);
+    }
+    let cache = resolve_cache();
     let generation = db.generation();
     let cacheable = family.len() <= FAMILY_KEY_MAX;
     let key = (if cacheable { family.to_string() } else { String::new() }, bold, italic);

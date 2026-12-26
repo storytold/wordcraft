@@ -418,6 +418,10 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         // the copies twice, and duplex could put the end of one copy behind the next.
         object.insert("copies".into(), json!(1));
     }
+    // Never generate final print PDF bytes or update stored field page numbers with provisional
+    // fonts while the initial catalog scan is unfinished (even when triggered from a UI frame
+    // under `without_blocking_catalog`).
+    wordcraft_fonts::FontDb::global().ensure_catalog_ready();
     if app.ui.update_fields_before_print
         && let Err(error) = app.session.run("references.updateFields", &json!({"all": true}))
     {

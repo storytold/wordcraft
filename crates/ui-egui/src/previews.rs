@@ -27,6 +27,7 @@ pub struct Previews {
     /// The font list, for the interface language it was made in.
     families: Option<(&'static str, Vec<String>)>,
     font_gen: u64,
+    catalog_gen: u32,
     /// Lowercase English family → its name in that language (simsun → 宋体), and back.
     local_names: HashMap<String, String>,
     english_names: HashMap<String, String>,
@@ -37,10 +38,12 @@ pub struct Previews {
 }
 
 impl Previews {
-    /// Ensure the cached family lists match the current font generation.
+    /// Ensure the cached family lists match the current font generation and catalog scan.
     fn check_fonts(&mut self) {
-        let generation = wordcraft_fonts::FontDb::global().generation();
-        if self.font_gen != generation {
+        let db = wordcraft_fonts::FontDb::global();
+        let generation = db.generation();
+        let catalog_gen = db.catalog_generation();
+        if self.font_gen != generation || self.catalog_gen != catalog_gen {
             self.fonts_changed();
         }
     }
@@ -50,8 +53,8 @@ impl Previews {
     pub fn families(&mut self) -> Vec<String> {
         self.check_fonts();
         let lang = crate::i18n::current().code();
-        if self.families.as_ref().is_none_or(|(l, _)| *l != lang) {
-            let db = wordcraft_fonts::FontDb::global();
+        let db = wordcraft_fonts::FontDb::global();
+        if !db.is_cataloged() || self.families.as_ref().is_none_or(|(l, _)| *l != lang) {
             let mut f: Vec<String> = db.families_in(lang).into_iter().filter(|f| !f.starts_with('.')).collect();
             for w in [wordcraft_doc::styles::BODY_FONT, wordcraft_doc::styles::HEADING_FONT] {
                 if !f.iter().any(|x| x == w) {
@@ -63,6 +66,9 @@ impl Previews {
             let names = db.localized_names(lang);
             self.local_names = names.iter().map(|(e, l)| (e.to_lowercase(), l.clone())).collect();
             self.english_names = names.into_iter().map(|(e, l)| (l, e)).collect();
+            if !db.is_cataloged() {
+                return f;
+            }
             self.families = Some((lang, f));
             self.east_asian = None;
         }
@@ -73,8 +79,9 @@ impl Previews {
     /// named as in [`Previews::families`].
     pub fn east_asian_families(&mut self) -> Vec<String> {
         self.families();
-        if self.east_asian.is_none() {
-            let mut f: Vec<String> = wordcraft_fonts::FontDb::global()
+        let db = wordcraft_fonts::FontDb::global();
+        if !db.is_cataloged() || self.east_asian.is_none() {
+            let mut f: Vec<String> = db
                 .east_asian_families()
                 .into_iter()
                 .filter(|f| !f.starts_with('.'))
@@ -82,6 +89,9 @@ impl Previews {
                 .collect();
             f.sort_by_key(|a| a.to_lowercase());
             f.dedup();
+            if !db.is_cataloged() {
+                return f;
+            }
             self.east_asian = Some(f);
         }
         self.east_asian.clone().unwrap_or_default()
@@ -106,7 +116,9 @@ impl Previews {
     pub fn fonts_changed(&mut self) {
         self.families = None;
         self.east_asian = None;
-        self.font_gen = wordcraft_fonts::FontDb::global().generation();
+        let db = wordcraft_fonts::FontDb::global();
+        self.font_gen = db.generation();
+        self.catalog_gen = db.catalog_generation();
     }
 
     /// Another document is shown: its revisions count apart from the last one's.
@@ -157,19 +169,24 @@ pub(crate) fn preview_revision(styles: u64, fonts: u64, lang: &str, dark_page: b
     Revision::of(&(styles, fonts, lang, dark_page, dark))
 }
 
+/// Fingerprint of the font database generation and system catalog readiness for preview revisions.
+pub(crate) fn font_revision() -> u64 {
+    let db = wordcraft_fonts::FontDb::global();
+    font_revision_for(db.generation(), db.is_cataloged(), db.catalog_generation())
+}
+
+fn font_revision_for(generation: u64, cataloged: bool, catalog_generation: u32) -> u64 {
+    let catalog_gen = if cataloged { catalog_generation } else { 0 };
+    generation ^ (u64::from(catalog_gen) << 32)
+}
+
 /// [`preview_revision`] for the document `app` shows, in the interface `mode`.
 pub(crate) fn style_revision(app: &mut WordApp, mode: Mode) -> Revision {
     // The styles hash already covers everything a preview reads of the document: keying on the
     // document revision too would draw every tile again on each keystroke.
     let rev = app.session.rev();
     let styles = app.previews.styles_key(&app.session.doc, rev);
-    preview_revision(
-        styles,
-        wordcraft_fonts::FontDb::global().generation(),
-        crate::i18n::current().code(),
-        app.session.view.dark_mode,
-        mode == Mode::Dark,
-    )
+    preview_revision(styles, font_revision(), crate::i18n::current().code(), app.session.view.dark_mode, mode == Mode::Dark)
 }
 
 /// Dims an opaque white page picture in the dark theme so it is not the brightest thing on screen (#663).
