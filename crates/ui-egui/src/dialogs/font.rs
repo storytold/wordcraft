@@ -32,6 +32,15 @@ use crate::widgets::font_box::{CatalogRef, font_picker};
 const SAMPLE_WIDTH: f32 = 300.0;
 const SAMPLE_HEIGHT: f32 = 56.0;
 
+/// Report the face we actually inspected, never the substitute that draws missing text.
+fn licence_note(family: &str) -> String {
+    let Some(face) = wordcraft_fonts::FontDb::global().preview_face(family) else {
+        return format!("{family} — {}", tl!("Font unavailable"));
+    };
+    let notice = face.licence_preview().unwrap_or_else(|| tl!("No licence information in this font").to_owned());
+    format!("{} {} — {notice}", face.family, face.style)
+}
+
 /// The Font dialog's fields.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -95,6 +104,11 @@ pub(crate) struct FontForm {
     /// The `(font, font_ea, font_gen)` that `shown_as` and `shown_as_ea` were computed for.
     #[serde(skip)]
     notes_for: Option<(String, String, u64)>,
+    /// Licence notices for the same boxes, read only on request.
+    #[serde(skip)]
+    show_licence: bool,
+    #[serde(skip)]
+    licences: Option<Vec<String>>,
     /// Set As Default's question was answered: Font closes, as Word's does (#4237).
     #[serde(skip)]
     default_saved: bool,
@@ -254,7 +268,9 @@ impl FontForm {
     /// Recomputes the missing-font notes when either font box or the font database changes.
     fn sync_notes(&mut self, app: &mut WordApp) {
         let font_gen = wordcraft_fonts::FontDb::global().generation();
-        if self.notes_for.as_ref().is_some_and(|(f, ea, g)| f == &self.font && ea == &self.font_ea && *g == font_gen) {
+        if self.show_licence == self.licences.is_some()
+            && self.notes_for.as_ref().is_some_and(|(f, ea, g)| f == &self.font && ea == &self.font_ea && *g == font_gen)
+        {
             return;
         }
         if self.notes_for.as_ref().is_some_and(|(_, _, g)| *g != font_gen) {
@@ -277,6 +293,19 @@ impl FontForm {
         let stored_ea = self.box_stored(1, self.font_ea.trim());
         let next_font = app.font_dialog_warning(&stored_font);
         let next_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
+        let licences = self.show_licence.then(|| {
+            let mut notices = Vec::new();
+            if !stored_font.is_empty() {
+                notices.push(licence_note(&stored_font));
+            }
+            if self.asian && !stored_ea.is_empty() && stored_ea != stored_font {
+                notices.push(licence_note(&stored_ea));
+            }
+            if notices.is_empty() {
+                notices.push(tl!("Choose a font to see its licence.").to_owned());
+            }
+            notices
+        });
         if let Some((prev_name_font, prev_name_ea)) = prev_names {
             let words = app.host.words().set::<craft::font_manager::missing::MissingFontsWords>();
             let mut notes = Vec::new();
@@ -291,10 +320,16 @@ impl FontForm {
                     notes.push(format!("{} {}", words.shown_as.fill(&[("family", family), ("face", face)]), words.add_font.as_str()));
                 }
             }
+            if licences != self.licences
+                && let Some(lines) = &licences
+            {
+                notes.extend_from_slice(lines);
+            }
             if !notes.is_empty() {
                 crate::announce::say(app, notes.join(" "));
             }
         }
+        self.licences = licences;
         self.shown_as = next_font;
         self.shown_as_ea = next_ea;
         self.notes_for = Some((self.font.clone(), self.font_ea.clone(), font_gen));
@@ -558,6 +593,18 @@ impl WordForm for FontForm {
                     .extent(PictureSize::DevicePixels)
                     .show(ui);
             });
+            if tick(ui, &mut self.show_licence, tl!("Show font licence")) {
+                ui.ctx().request_repaint();
+            }
+            if self.show_licence
+                && self.font == was_font
+                && self.font_ea == was_ea
+                && let Some(lines) = &self.licences
+            {
+                for line in lines {
+                    Text::new(Label::from(line.clone())).show(ui);
+                }
+            }
             if self.hidden {
                 Text::new(Label::from(tl!("Hidden text is not shown unless you display it."))).show(ui);
             }

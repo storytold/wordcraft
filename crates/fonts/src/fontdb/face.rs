@@ -208,6 +208,30 @@ impl FontFace {
     pub fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
     }
+    /// Short, plain-text notice from this face's name table (ID 13, or 14 if only a URL is
+    /// provided). Leave any URL inert and mark a shortened notice explicitly.
+    pub fn licence_preview(&self) -> Option<String> {
+        use super::StringId;
+        let font = self.skrifa()?;
+        [StringId::LICENSE_DESCRIPTION, StringId::LICENSE_URL].into_iter().find_map(|id| {
+            let notice = font.localized_strings(id).english_or_first()?;
+            let mut chars = notice.chars();
+            let raw: String = chars
+                .by_ref()
+                .take(240)
+                .map(|c| if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { ' ' } else { c })
+                .collect();
+            let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                return None;
+            }
+            if chars.next().is_some() {
+                text.push('…');
+            }
+            Some(text)
+        })
+    }
+
     /// Where in the design space glyphs, metrics and outlines come from.
     pub fn location(&self) -> LocationRef<'_> {
         (&self.location).into()

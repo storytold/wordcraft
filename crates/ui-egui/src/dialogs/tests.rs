@@ -1070,6 +1070,33 @@ fn font_dialog_formats_a_bullet_and_hands_it_back() {
     }
 }
 
+#[test]
+fn font_dialog_licence_tracks_the_family_without_reporting_the_fallback() {
+    let mut app = app_with("Hello");
+    app.run("select.all", json!({})).unwrap();
+    app.run("format.set", json!({"props": {"font": "Inter"}})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let id = open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    h.get_by_label("Show font licence").focus();
+    h.step();
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let notices = |h: &egui_kittest::Harness<'_, WordApp>, text: &str| {
+        use egui_kittest::kittest::By;
+        let shown = h.query_all(By::new().label_contains(text).predicate(|node| node.data().live().is_none())).next().is_some();
+        let announced =
+            h.query_all(By::new().label_contains(text).predicate(|node| node.data().live() == Some(egui::accesskit::Live::Polite))).next().is_some();
+        (shown, announced)
+    };
+    assert_eq!(notices(&h, "Open Font License"), (true, true));
+    h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id).unwrap().form_mut().font = "Wordcraft Dialog Gone".into();
+    h.run_steps(3);
+    assert_eq!(notices(&h, "Font unavailable"), (true, true));
+    assert_eq!(notices(&h, "Open Font License"), (false, false));
+}
+
 /// The Font dialog's missing-font notes update when the font in either box changes.
 #[test]
 fn font_dialog_missing_font_note_updates_when_font_changes() {
