@@ -179,6 +179,52 @@ fn drag_floating_picture(wrap: &str, header: bool, preselect: bool) {
     assert!(moved.is_some_and(|after| (after.x - before.x).abs() > 1.0 || (after.y - before.y).abs() > 1.0), "{wrap}: {before:?} -> {moved:?}");
 }
 
+/// #10789: drag an annotation by its body onto an inline picture inside a table.
+#[test]
+fn drag_a_shape_onto_a_picture_in_a_table_cell() {
+    use egui::{Event, Modifiers, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.table", json!({"rows": 1, "cols": 2})).unwrap();
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 120})).unwrap();
+    let picture = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    a.run("insert.shape", json!({"kind": "ellipse", "width": 40, "height": 30})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+    a.run("arrange.nudge", json!({"dx": 150, "dy": 10})).unwrap();
+    let shape = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    assert!(shape.path.cell().is_some() && shape.path == picture.path);
+    let layout = a.session.layout();
+    let p = layout.object(&picture, 0).unwrap().rect;
+    let before = layout.object(&shape, 0).unwrap().rect;
+    assert!(before.x > p.x + p.w);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let from = page_to_screen(h.state_mut(), 0, before.x + before.w * 0.25, before.y + before.h * 0.4).unwrap();
+    let to = page_to_screen(h.state_mut(), 0, p.x + p.w / 2.0, p.y + p.h / 2.0).unwrap();
+    let button = |at, pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
+    h.event(Event::PointerMoved(from));
+    h.event(button(from, true));
+    h.app_frame();
+    for k in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.app_frame();
+    }
+    h.event(button(to, false));
+    steps(&mut h, 3);
+    let layout = h.state_mut().session.layout();
+    let after = layout.object(&shape, 0).unwrap().rect;
+    assert_eq!(layout.object(&picture, 0).unwrap().rect, p);
+    assert!(p.contains(wordcraft_geom::Point::new(after.x, after.y)), "the shape should overlap the picture: {after:?} {p:?}");
+}
+
 /// With a Behind Text picture selected, a shape in front of the text over it is drawn on top, so
 /// a click on the shape selects the shape, not the selected picture under it.
 #[test]

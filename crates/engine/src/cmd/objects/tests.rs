@@ -13,6 +13,40 @@ fn object_area(s: &mut Session) -> wordcraft_layout::hit::ObjectHit {
     s.layout().find_object(0, |o| o.text_box.is_none()).unwrap()
 }
 
+/// #10789: move an annotation onto an inline picture without moving its anchor out of the cell.
+#[test]
+fn a_floating_shape_moves_over_a_picture_in_its_table_cell() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    let data = crate::cmd::insert::base64_encode(&png(80, 60));
+    s.run("insert.picture", &json!({"data": data, "width": 120})).unwrap();
+    let picture = selected(&s).unwrap().0;
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 30, "height": 20})).unwrap();
+    s.run("arrange.wrap", &json!({"wrap": "inFrontOfText"})).unwrap();
+    let shape = selected(&s).unwrap().0;
+    assert!(shape.path.cell().is_some() && shape.path == picture.path);
+    let layout = s.layout();
+    let p = layout.object(&picture, 0).unwrap().rect;
+    let before = layout.object(&shape, 0).unwrap().rect;
+    let (x, y) = (p.x + p.w / 2.0, p.y + p.h / 2.0);
+    s.run("arrange.bounds", &json!({"x": x, "y": y, "page": 0})).unwrap();
+    assert_eq!(selected(&s).unwrap().0, shape);
+    let check = |s: &mut Session| {
+        let layout = s.layout();
+        let image = layout.object(&picture, 0).unwrap().rect;
+        let moved = layout.object(&shape, 0).unwrap();
+        assert_eq!(image, p, "the image stays put");
+        assert_eq!(moved.wrap, Wrap::InFrontOfText);
+        assert!(image.contains(wordcraft_geom::Point::new(moved.rect.x, moved.rect.y)), "the shape overlaps the image");
+        assert!((moved.rect.x - x).abs() < 0.5 && (moved.rect.y - y).abs() < 0.5, "the drop follows the page coordinates");
+    };
+    check(&mut s);
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    check(&mut Session::new(back));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.layout().object(&shape, 0).unwrap().rect, before);
+}
+
 /// #4250: a shape dragged into the middle of a page that only continues a long paragraph
 /// stays there, as in Word: anchored at the line beside it, it's drawn on that page, not
 /// thrown back to the page the paragraph starts on. One undo step puts it back.
