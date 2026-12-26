@@ -22330,6 +22330,13 @@ fn a_full_stop_before_a_parenthesis_or_numero_sign_is_no_break() {
     first_wrap("before station.№4", ["before ", "station.№4"]);
 }
 
+/// docxide-pdf `nbsp-space-space-before-nbsp`: a no-break space after an ordinary one keeps the
+/// words on both sides together, as in Word.
+#[test]
+fn a_space_before_a_no_break_space_is_no_break() {
+    first_wrap("Leading on \u{a0}21.10.2026", ["Leading ", "on \u{a0}21.10.2026"]);
+}
+
 /// The two lines of `text` at the first width that wraps it.
 fn first_wrap(text: &str, expected: [&str; 2]) {
     for m in 100..=540 {

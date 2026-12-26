@@ -1052,6 +1052,8 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
     // UAX #14 breaks between a full stop and an opening parenthesis or a numero sign; Word keeps
     // "2023.(Example" and "st.№4" whole and wraps them at the space before.
     found.retain(|&i| !(text.get(..i).is_some_and(|t| t.ends_with('.')) && text.get(i..).is_some_and(|t| t.starts_with(['(', '№']))));
+    // A no-break space holds the spaces before it too, where UAX #14 breaks between them (LB12a).
+    found.retain(|&i| !(text.get(..i).is_some_and(|t| t.ends_with(' ')) && text.get(i..).is_some_and(|t| t.starts_with('\u{a0}'))));
     // Asian typography: kinsoku and breaking Latin words anywhere.
     crate::kinsoku::apply(text, &mut found, rp.kinsoku, rp.word_wrap);
     found
