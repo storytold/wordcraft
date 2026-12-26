@@ -62,6 +62,7 @@ fn freeform_fill_has_own_alpha() {
 
 #[test]
 fn other_path_alpha_defaults() {
+    crate::test_fonts();
     let rect = Rect::new(4.0, 4.0, 24.0, 24.0);
     let graphic = Graphic {
         items: vec![GraphicItem::Path {
