@@ -503,6 +503,11 @@ fn text_args(arguments: Vec<std::ffi::OsString>) -> (Vec<String>, Vec<std::path:
     (args, files)
 }
 
+/// Start cataloging the installed fonts on a background thread. A no-op when that has begun or is done.
+fn start_font_scan() {
+    craft::font_manager::Catalog::global().scan_in_background();
+}
+
 /// The arguments without the ones macOS adds when it launches an app (#1103): `-psn_0_12345`, and
 /// the `-NS…` / `-Apple…` options (`-AppleLanguages (en)`, `-NSDocumentRevisionsDebugMode YES`) with
 /// the value after each. They are not files, and opening them as files fails.
@@ -1075,6 +1080,9 @@ fn main() -> eframe::Result {
         if files.is_empty() && other_files.is_empty() && !sample && control.port.is_none() {
             app.start_screen();
         }
+        // Nothing on the Home screen asks for fonts, so catalog them now: the font box in the ribbon
+        // then finds them ready when the first document opens (#11262).
+        start_font_scan();
         // A Word template named here starts a new document based on it (#3433).
         for f in files {
             if let Err(e) = app.open_from_platform(&f, None) {
