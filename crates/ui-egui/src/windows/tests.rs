@@ -1870,3 +1870,22 @@ fn the_app_chooser_opens_over_the_window_that_asked() {
     a.set_chooser_parents(Vec::new());
     assert_eq!(a.chooser_parent(), "", "no name (Wayland, the web): the system places the chooser");
 }
+
+#[test]
+fn startup_maximized_applies_once_to_the_main_window_only() {
+    let maximized = |rig: &Rig| rig.commands.iter().filter(|(_, c)| *c == ViewportCommand::Maximized(true)).map(|(v, _)| *v).collect::<Vec<_>>();
+    for (mut rig, windowless, asked) in [(Rig::new(), false, true), (Rig::windowless(), true, true), (Rig::windowless(), true, false)] {
+        let mut a = app("Hello").with_startup_maximized(asked);
+        let first = a.windows.shown();
+        rig.frame(&mut a);
+        let main = if windowless { a.window_viewport(first).expect("main window") } else { ViewportId::ROOT };
+        assert_eq!(maximized(&rig), if asked { vec![main] } else { Vec::new() }, "windowless {windowless}");
+        // The window reports that it is not maximized, as after the user restores it.
+        rig.frames(&mut a, 2);
+        assert_eq!(maximized(&rig), [], "restoring is respected, windowless {windowless}");
+        a.run("file.new", json!({})).unwrap();
+        rig.frame(&mut a);
+        assert_ne!(a.windows.shown(), first);
+        assert_eq!(maximized(&rig), [], "a later window stays normal, windowless {windowless}");
+    }
+}

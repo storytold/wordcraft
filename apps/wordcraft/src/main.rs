@@ -674,6 +674,20 @@ fn run_with_visible_root_fallback(
     result
 }
 
+/// Whether Windows started us maximized, as a shortcut set to Run: Maximized does (#11464).
+/// `SW_MAXIMIZE` is the same value as `SW_SHOWMAXIMIZED`.
+fn startup_maximized() -> bool {
+    #[cfg(windows)]
+    {
+        let si = winsafe::GetStartupInfo();
+        si.dwFlags.has(winsafe::co::STARTF::USESHOWWINDOW) && si.wShowWindow() == winsafe::co::SW::SHOWMAXIMIZED
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
 /// geometry, opens requested documents or the Start screen, starts the control server when
 /// asked, and runs the eframe event loop.
@@ -982,7 +996,7 @@ fn main() -> eframe::Result {
             let ctx = ctx.clone();
             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
         }
-        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
+        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone()).with_startup_maximized(startup_maximized());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
