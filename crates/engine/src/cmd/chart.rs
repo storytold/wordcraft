@@ -133,7 +133,204 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"on"?: bool} (no value: switch the data labels on or off)"#)
         .when(has_chart),
+        CommandSpec::new("chart.axis", "Format Axis", "Chart Design › Current Selection › Format Axis", |s, v| {
+            let side = side(v)?;
+            let axis = axis_of(v)?;
+            edit_bound(s, v, move |c| {
+                if c.kind.is_round() {
+                    return Err(CmdError::Params("pie and doughnut charts have no axes".into()));
+                }
+                let a = side.pick(&mut c.cat_axis, &mut c.val_axis);
+                if let Some(t) = &axis.title {
+                    a.title = t.clone();
+                }
+                if let Some(m) = axis.min {
+                    a.min = m;
+                }
+                if let Some(m) = axis.max {
+                    a.max = m;
+                }
+                if let Some(f) = &axis.fmt {
+                    a.fmt = Some(f.clone());
+                }
+                if let Some(g) = axis.gridlines {
+                    a.gridlines = g;
+                }
+                if let Some(l) = axis.labels {
+                    a.labels = l;
+                }
+                if let Some(l) = axis.line {
+                    a.line = l;
+                }
+                Ok(())
+            })
+        })
+        .params(r#"{"side"?: "category|value", "title"?: string|null, "min"?: number|null (null: Auto), "max"?: number|null (null: Auto), "format"?: string, "gridlines"?: bool, "labels"?: bool, "line"?: bool} (side: the category axis of a scatter chart is its x axis)"#)
+        .when(|s| {
+            has_chart(s).or_else(|| selected_chart(s).filter(|c| c.kind.is_round()).map(|_| "pie and doughnut charts have no axes"))
+        }),
+        CommandSpec::new("chart.series", "Format Series", "Chart Design › Current Selection › Format Series", |s, v| {
+            let i = match v.get("index") {
+                None | Some(Value::Null) => 0,
+                Some(x) => p::u64(v, "index")
+                    .filter(|_| x.as_f64().is_some_and(|f| f.fract() == 0.0))
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| CmdError::Params(format!("`index`: a series number from 0, not `{x}`")))?,
+            };
+            let mut set = ChartSeries::default();
+            let mut fill_auto = false;
+            let mut line_auto = false;
+            if let Some(x) = v.get("fill") {
+                match x {
+                    Value::String(t) if t.eq_ignore_ascii_case("none") => set.no_fill = true,
+                    Value::String(t) if t.eq_ignore_ascii_case("auto") => fill_auto = true,
+                    Value::String(t) => set.fill = Some(Rgb::parse(t).ok_or_else(|| CmdError::Params("`fill`: a colour as hex (RRGGBB), \"none\" or null".into()))?),
+                    Value::Null => set.no_fill = true,
+                    other => return Err(CmdError::Params(format!("`fill`: a colour as hex (RRGGBB), \"none\" or null, not `{other}`"))),
+                }
+            }
+            if let Some(x) = v.get("line") {
+                match x {
+                    Value::String(t) if t.eq_ignore_ascii_case("none") => set.no_line = true,
+                    Value::String(t) if t.eq_ignore_ascii_case("auto") => line_auto = true,
+                    Value::Null => set.no_line = true,
+                    Value::Number(n) => set.line_w = n.as_f64().filter(|w| w.is_finite()).map(|w| w.clamp(0.0, 20.0) as f32),
+                    other => return Err(CmdError::Params(format!("`line`: a width in points, \"auto\", \"none\" or null, not `{other}`"))),
+                }
+            }
+            set.markers = p::bool(v, "markers").or_else(|| p::bool(v, "marker"));
+            let smooth = p::bool(v, "smooth");
+            set.labels = p::bool(v, "labels").or_else(|| p::bool(v, "dataLabels"));
+            let format = match v.get("format") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(code)) => Some(Some(code)),
+                Some(_) => return Err(CmdError::Params("`format`: a number format string or null to use the chart default".into())),
+            };
+            let fill_or_line = v.get("fill").is_some() || v.get("line").is_some();
+            edit_bound(s, v, move |c| {
+                if c.kind.is_round() && fill_or_line {
+                    return Err(CmdError::Params("series fill and line are unavailable for pie and doughnut charts".into()));
+                }
+                if !has_line_markers(c.kind) && (set.markers.is_some() || smooth.is_some()) {
+                    return Err(CmdError::Params("markers and smoothing require a line or scatter chart".into()));
+                }
+                let n = c.series.len();
+                let s = c.series.get_mut(i).ok_or_else(|| CmdError::Params(format!("`index` must be a series of the chart (0-based, {n} series)")))?;
+                if fill_auto {
+                    s.fill = None;
+                    s.no_fill = false;
+                }
+                if let Some(f) = &set.fill {
+                    s.fill = Some(*f);
+                    s.no_fill = false;
+                }
+                if set.no_fill {
+                    s.no_fill = true;
+                    s.fill = None;
+                }
+                if line_auto {
+                    s.line_w = None;
+                    s.no_line = false;
+                }
+                if let Some(w) = set.line_w {
+                    s.line_w = Some(w);
+                    s.no_line = false;
+                }
+                if set.no_line {
+                    s.no_line = true;
+                }
+                if set.markers.is_some() {
+                    s.markers = set.markers;
+                }
+                if let Some(sm) = smooth {
+                    s.smooth = sm;
+                }
+                if set.labels.is_some() {
+                    s.labels = set.labels;
+                }
+                if let Some(f) = format {
+                    s.fmt = f.cloned();
+                }
+                Ok(())
+            })
+        })
+        .params(r#"{"index"?: 0-based series (default 0), "fill"?: "RRGGBB"|"auto" (the chart's accent colour, clears No fill)|null|"none", "line"?: number (pt)|"auto" (the automatic width, clears No line)|null|"none", "markers"?: bool, "smooth"?: bool, "labels"?: bool, "format"?: string|null (null: use the chart default)} (markers and smoothing: line or scatter; fill and line: unavailable for pie or doughnut)"#)
+        .when(has_chart),
     ]
+}
+
+/// Whether the DOCX chart series supports markers and smoothing.
+pub fn has_line_markers(kind: ChartType) -> bool {
+    matches!(kind, ChartType::Line | ChartType::Scatter)
+}
+
+/// Which axis a command addresses.
+struct Side(usize);
+
+impl Side {
+    fn pick<'a>(&self, cat: &'a mut ChartAxis, val: &'a mut ChartAxis) -> &'a mut ChartAxis {
+        if self.0 == 0 { cat } else { val }
+    }
+}
+
+fn side(v: &Value) -> Result<Side, CmdError> {
+    match v.get("side") {
+        None | Some(Value::Null) => Ok(Side(1)),
+        Some(Value::String(id)) => match id.to_ascii_lowercase().as_str() {
+            "category" | "cat" | "x" => Ok(Side(0)),
+            "value" | "val" | "y" => Ok(Side(1)),
+            other => Err(CmdError::Params(format!("`side`: category|value, not `{other}`"))),
+        },
+        Some(other) => Err(CmdError::Params(format!("`side`: category|value, not `{other}`"))),
+    }
+}
+
+/// The axis fields a command sets (all optional; `None` fields are left alone).
+struct AxisSet {
+    title: Option<Option<String>>,
+    /// `None`: key absent or not a number, leave the bound alone; `Some(None)`: `null`, back to
+    /// Auto; `Some(Some(x))`: set it.
+    min: Option<Option<f64>>,
+    max: Option<Option<f64>>,
+    fmt: Option<String>,
+    gridlines: Option<bool>,
+    labels: Option<bool>,
+    line: Option<bool>,
+}
+
+fn axis_of(v: &Value) -> Result<AxisSet, CmdError> {
+    let title = v.get("title").map(|t| match t {
+        Value::String(s) => Some(s.clone()),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    });
+    // Absent: leave the bound; `null`: Auto; a finite number: set it; anything else is an error.
+    let number_field = |v: &Value, key: &str| -> Result<Option<Option<f64>>, CmdError> {
+        match v.get(key) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(x) => x
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| Some(Some(f)))
+                .ok_or_else(|| CmdError::Params(format!("`{key}`: a number, or null for Auto, not `{x}`"))),
+        }
+    };
+    let set = AxisSet {
+        title,
+        min: number_field(v, "min")?,
+        max: number_field(v, "max")?,
+        fmt: match v.get("format") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(code)) => Some(code.clone()),
+            Some(other) => return Err(CmdError::Params(format!("`format`: a number format string, not `{other}`"))),
+        },
+        gridlines: p::bool(v, "gridlines"),
+        labels: p::bool(v, "labels").or_else(|| p::bool(v, "tickLabels")),
+        line: p::bool(v, "line"),
+    };
+    Ok(set)
 }
 
 /// The selected chart's model, when it has one.
@@ -216,6 +413,42 @@ fn insert(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Change the selected chart's model with `f`, then draw it again at its size.
 fn edit(s: &mut Session, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> CmdResult {
+    edit_bound(s, &Value::Null, f)
+}
+
+/// Like [`edit`], but a submission that carries the chart and revision its form opened on
+/// (`chart` and `chart_revision`) edits only that chart, and only while it is unchanged. A
+/// selection moved elsewhere, or an intervening edit to the opening chart, refuses instead of
+/// editing the wrong chart or overwriting the edit. Commands without a binding keep addressing
+/// the selected chart.
+fn edit_bound(s: &mut Session, v: &Value, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> CmdResult {
+    let bound = v.get("chart").and_then(super::parse_pos);
+    if let Some(bound) = bound {
+        let revision =
+            v.get("chart_revision").and_then(Value::as_u64).ok_or_else(|| CmdError::Params("`chart_revision` is required with `chart`".into()))?;
+        let Some(para) = s.doc.para_at(&bound) else { return Err(CmdError::Disabled("the chart the form opened on is gone".into())) };
+        let Some(InlineObject::Graphic { graphic, .. }) = para.object_at(bound.off) else {
+            return Err(CmdError::Disabled("the chart the form opened on is gone".into()));
+        };
+        let Some(spec) = graphic.chart.as_deref() else { return Err(CmdError::Disabled("this chart can't be edited".into())) };
+        if chart_revision_of(spec) != revision {
+            return Err(CmdError::Disabled("the chart changed since the form opened; reopen the form".into()));
+        }
+        let (w, h) = match para.object_at(bound.off) {
+            Some(InlineObject::Graphic { w, h, .. }) => (*w, *h),
+            _ => return Err(CmdError::Disabled("the chart the form opened on is gone".into())),
+        };
+        let mut spec = spec.clone();
+        f(&mut spec)?;
+        let next = Arc::new(chart_graphic(spec, &s.doc.settings.theme_colors, w, h));
+        let out = json!({"chart": next.chart.as_deref()});
+        let para = s.doc.para_mut(bound.story, &bound.path)?;
+        if let Some(InlineObject::Graphic { graphic, .. }) = para.object_at_mut(bound.off) {
+            *graphic = next;
+        }
+        para.touch();
+        return Ok(out);
+    }
     let (pos, obj) = selected(s).ok_or_else(|| CmdError::Disabled("select a chart first".into()))?;
     let InlineObject::Graphic { w, h, graphic, .. } = obj else { return Err(CmdError::Disabled("select a chart first".into())) };
     let mut spec = graphic.chart.as_deref().cloned().ok_or_else(|| CmdError::Disabled("this chart can't be edited".into()))?;
@@ -228,6 +461,23 @@ fn edit(s: &mut Session, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> 
     }
     para.touch();
     Ok(out)
+}
+
+/// The revision of the chart at `pos`: its model, serialised, as a fingerprint. Any change to
+/// the chart moves it, so a form's opening revision goes stale on any intervening edit.
+pub fn chart_revision(s: &Session, pos: &wordcraft_doc::Pos) -> Option<u64> {
+    let para = s.doc.para_at(pos)?;
+    let InlineObject::Graphic { graphic, .. } = para.object_at(pos.off)? else { return None };
+    graphic.chart.as_deref().map(chart_revision_of)
+}
+
+/// The revision of a chart model: a stable hash of its serialised form.
+fn chart_revision_of(spec: &ChartSpec) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_string(spec).map(|text| text.hash(&mut hasher)).unwrap_or(());
+    hasher.finish()
 }
 
 /// Draw the chart of `o` again at its current size (after a resize, or when it opens), if it
