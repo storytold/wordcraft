@@ -1929,3 +1929,76 @@ fn chart_reference_missing_formula_emits_required_child_without_extension_suppre
     ));
     assert!(grammar_findings(&valid).is_empty(), "{:?}", valid.findings);
 }
+
+#[test]
+fn fallback_coverage_note_quiet_for_min_zero_unbounded_names_and_emitted_for_rpr() {
+    // Under an unmodelled foreign parent, all four childless formatting/table names and all five
+    // WML min-0/unbounded names enter union-fallback mode without emitting a "cardinality not
+    // checked" coverage note because no candidate can fire a cardinality finding.
+    let mut wml = Doc::minimal();
+    wml.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{w}" xmlns:x="urn:foreign"><w:body><x:wrap>"#,
+                r#"<w:jc w:val="center"/><w:spacing w:after="0"/><w:left w:val="single"/><w:right w:val="single"/>"#,
+                r#"<w:endnote/><w:footnote/><w:moveFrom/><w:moveTo/><w:sdtContent/>"#,
+                r#"</x:wrap></w:body></w:document>"#,
+            ),
+            w = W_NS,
+        ),
+    );
+    let report = validate(&wml);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("grammar model for")), "{:?}", report.coverage_notes);
+
+    // Union membership remains active for `w:sdtContent` even though no coverage note is emitted.
+    let mut sdt_union = Doc::minimal();
+    sdt_union.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="urn:foreign"><w:body><x:wrap><w:sdtContent><w:p/><w:tc><w:p/></w:tc><w:hdr/></w:sdtContent></x:wrap></w:body></w:document>"#
+        ),
+    );
+    let sdt_report = validate(&sdt_union);
+    assert_eq!(sdt_report.verdict, Verdict::Pass, "{sdt_report:?}");
+    let hits = rule_findings(&sdt_report, "GRAMMAR-CHILD-NOT-ALLOWED");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("w:hdr") && hits[0].message.contains("w:sdtContent"), "{:?}", hits[0]);
+    assert!(rule_findings(&sdt_report, "GRAMMAR-CHILD-TOO-MANY").is_empty(), "{:?}", sdt_report.findings);
+    assert!(!sdt_report.coverage_notes.iter().any(|n| n.contains("grammar model for")), "{:?}", sdt_report.coverage_notes);
+
+    // `a:ext` in Theme and Chart scopes under an unmodelled parent stays quiet as well.
+    let theme =
+        validate(&theme_doc(r#"<a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/><x:wrap xmlns:x="urn:foreign"><a:ext/></x:wrap>"#));
+    assert_eq!(theme.verdict, Verdict::Pass, "{theme:?}");
+    assert!(grammar_findings(&theme).is_empty(), "{:?}", theme.findings);
+    assert!(!theme.coverage_notes.iter().any(|n| n.contains("grammar model for")), "{:?}", theme.coverage_notes);
+
+    let chart = validate(&chart_doc(&format!(
+        r#"<c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart><x:wrap xmlns:x="urn:foreign" xmlns:a="{A_NS}"><a:ext/></x:wrap>"#
+    )));
+    assert_eq!(chart.verdict, Verdict::Pass, "{chart:?}");
+    assert!(grammar_findings(&chart).is_empty(), "{:?}", chart.findings);
+    assert!(!chart.coverage_notes.iter().any(|n| n.contains("grammar model for")), "{:?}", chart.coverage_notes);
+
+    // Positive control: `w:rPr` carries surviving finite named limits (e.g. `w:ins`, `w:del`,
+    // `w:rPrChange` max 1), so falling back under an unmodelled parent keeps the coverage note.
+    let mut pos = Doc::minimal();
+    pos.set(
+        "word/document.xml",
+        format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="urn:foreign"><w:body><x:wrap><w:rPr/></x:wrap></w:body></w:document>"#),
+    );
+    let pos_report = validate(&pos);
+    assert_eq!(pos_report.verdict, Verdict::Pass, "{pos_report:?}");
+    assert!(grammar_findings(&pos_report).is_empty(), "{:?}", pos_report.findings);
+    assert!(
+        pos_report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "grammar model for w:rPr in word/document.xml could not be selected by parent context; cardinality not checked"),
+        "{:?}",
+        pos_report.coverage_notes
+    );
+}
