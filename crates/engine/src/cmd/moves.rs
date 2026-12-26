@@ -16,9 +16,31 @@ use crate::{CmdError, Selection, Session};
 pub struct PendingMove {
     /// Its revision (made for this cut alone).
     pub rev: u32,
-    /// The text that was cut.
-    pub text: String,
+    /// [`move_key`] of the cut, to know the paste of it whatever the paste does to its fonts.
+    key: MoveKey,
     pub author: String,
+}
+
+/// What a move compares: each paragraph's story (by its order, not its id), its path (so a table's
+/// cell and row boundaries count) and its text.
+type MoveKey = Vec<(usize, wordcraft_doc::Path, String)>;
+
+/// A fragment as a move compares it: its paragraphs with the characters as stored. Not the
+/// clipboard text, which reads symbol-font characters by their font, and Merge Formatting changes
+/// the font before the paste is taken for a move (#3383). A paragraph is an entry of its own, so a
+/// manual line break (stored as `\n`) is never taken for a paragraph mark, a text box's paragraph
+/// for a body paragraph, or a table's cells for paragraphs.
+fn move_key(f: &Fragment) -> MoveKey {
+    let d = f.to_document();
+    let mut key = MoveKey::new();
+    for (i, st) in std::iter::once(StoryRef::Body).chain(d.parts.keys().map(|k| StoryRef::Part(*k))).enumerate() {
+        for path in d.para_paths(st) {
+            if let Some(p) = d.para(st, &path) {
+                key.push((i, path, p.plain_text()));
+            }
+        }
+    }
+    key
 }
 
 /// Whether cut text is big enough to be moved rather than deleted and inserted, as Word does: a
@@ -62,19 +84,24 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
     s.sel = Selection::caret(at);
     // Only the author's own insertions were cut: they are gone, not moved.
     if in_use(s, rid) {
-        s.pending_move = Some(PendingMove { rev: rid, text: s.clipboard_text.clone(), author: s.author.clone() });
+        let key = s.clipboard.as_ref().map(move_key).unwrap_or_default();
+        s.pending_move = Some(PendingMove { rev: rid, key, author: s.author.clone() });
     }
     Ok(true)
 }
 
 /// A tracked paste of what the last command cut: makes that cut the source of a move and
 /// returns the revision for the pasted text (the destination). `None` = an ordinary insertion.
+/// Only this document's own copy can be that paste, whatever formatting the command changed in it:
+/// another program's HTML or RTF and plain text (which have no source) are insertions, even when
+/// their stored text is the cut's.
 pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     let m = s.pending_move.take()?;
     if !s.doc.settings.track_moves
         || m.author != s.author
+        || frag.source != Some(s.document_id())
         || frag.is_foreign_radio_copy(s.document_id())
-        || frag.plain_text() != m.text
+        || move_key(frag) != m.key
         || !in_use(s, m.rev)
     {
         return None;
@@ -207,6 +234,24 @@ mod tests {
         s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
         s.run("edit.paste", &json!({})).unwrap();
         s
+    }
+
+    /// A copied table is not the same text as the paragraphs of its cells.
+    #[test]
+    fn a_table_is_not_the_paragraphs_of_its_cells_in_a_move() {
+        use wordcraft_doc::edit::Fragment;
+        use wordcraft_doc::{Block, CharProps, Paragraph, Table};
+
+        let mut table = Table::new(2, 2, 200.0);
+        for (i, text) in ["A", "B", "C", "D"].into_iter().enumerate() {
+            table.rows[i / 2].cells[i % 2].blocks = vec![std::sync::Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default())))];
+        }
+        let mut frag = Fragment::default();
+        frag.blocks.push(Block::Table(table));
+        let table = frag;
+        let paras = Fragment::from_text("A\nB\nC\nD");
+        assert_ne!(super::move_key(&table), super::move_key(&paras));
+        assert_eq!(super::move_key(&table), super::move_key(&table.clone()));
     }
 
     fn kinds(s: &mut Session) -> Vec<(String, Value)> {

@@ -32,6 +32,7 @@ mod para_tools;
 mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
+mod read_line_breaks;
 mod replace_all_caret;
 mod revision_checks;
 mod similar;

@@ -238,7 +238,8 @@ impl Session {
         // Only the paste right after a tracked cut makes it a move. A command that fails
         // changed nothing, so the move it would have dropped is put back (below).
         let move_before = self.pending_move.clone();
-        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
+        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo"))
+            && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteMerge" | "edit.pasteSpecial")
         {
             self.pending_move = None;
         }
