@@ -149,11 +149,16 @@ impl ParaLayout {
         (line.right + first - left).max(0.0)
     }
 
+    /// The room left and right in the advance of cluster `k` for its character border.
+    pub(crate) fn border_sides(&self, k: usize) -> (f32, f32) {
+        let room = self.border_room.binary_search_by_key(&k, |r| r.0).ok().and_then(|i| self.border_room.get(i));
+        room.map_or((0.0, 0.0), |r| (r.1, r.2))
+    }
+
     /// Left edge and width of what cluster `k` of `line` draws: its advance without the room its
     /// character border takes there.
     pub(crate) fn content_span(&self, line: &Line, k: usize) -> (f32, f32) {
-        let room = self.border_room.binary_search_by_key(&k, |r| r.0).ok().and_then(|i| self.border_room.get(i));
-        let (left, right) = room.map_or((0.0, 0.0), |r| (r.1, r.2));
+        let (left, right) = self.border_sides(k);
         (line.cl_left(k).unwrap_or(0.0) + left, self.clusters.get(k).map_or(0.0, |c| c.adv) - left - right)
     }
 

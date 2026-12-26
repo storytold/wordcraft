@@ -540,20 +540,20 @@ struct CharBox {
 impl CharBox {
     fn draw(&self, ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         let half = rule_width(&self.border) / 2.0;
-        // The runs sharing the border have its room in their first and last characters; where they
-        // go on from or to another line the side is drawn outside the text.
-        let side = |other: Option<&crate::para::Cluster>| {
-            let border = other.and_then(|c| ctx.pl.styles.get(c.style as usize)).and_then(|s| s.rc.border);
-            if border == Some(self.border) { -self.border.space - half } else { half }
-        };
-        let clusters = &ctx.pl.clusters;
-        let before = side(clusters.get(dropped(ctx.pl)..self.first).into_iter().flatten().rev().find(|c| crate::para::takes_room(c)));
-        let after = side(clusters.get(self.last + 1..).into_iter().flatten().find(|c| crate::para::takes_room(c)));
-        let (left, right) = if ctx.line.cl_rtl(self.first) { (after, before) } else { (before, after) };
+        // The runs sharing the border have its room at their ends; where they go on from or to another
+        // line the side is drawn outside the text.
+        let side = |closed: bool| if closed { half } else { -self.border.space - half };
+        let (mut left, mut right) = (false, false);
+        for k in self.first..=self.last {
+            let room = ctx.pl.border_sides(k);
+            left |= room.0 > 0.0 && ctx.line.cl_left(k).is_some_and(|x| ctx.x + x <= self.x0);
+            right |= room.1 > 0.0 && ctx.line.cl_right(k).is_some_and(|x| ctx.x + x >= self.x1);
+        }
         // The box is as tall as its text; around nothing but spaces, which make no line taller,
         // at most as tall as the line.
         let reach = |spaces: bool| {
-            clusters
+            ctx.pl
+                .clusters
                 .get(self.first..=self.last)
                 .into_iter()
                 .flatten()
@@ -564,7 +564,7 @@ impl CharBox {
         let spaces = || reach(true).map(|(up, down)| (up.min(ctx.base - ctx.top), down.min(ctx.bottom - ctx.base)));
         let (up, down) = reach(false).or_else(spaces).unwrap_or_default();
         let (top, bottom) = (ctx.base - up + half, ctx.base + down - half);
-        char_box(&self.border, self.x0 + left, self.x1 - right, top, bottom, ctx.alpha, out);
+        char_box(&self.border, self.x0 + side(left), self.x1 - side(right), top, bottom, ctx.alpha, out);
     }
 }
 

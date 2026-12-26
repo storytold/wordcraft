@@ -197,6 +197,26 @@ fn a_character_border_around_spaces_stays_in_its_line() {
 }
 
 #[test]
+fn a_character_border_is_clear_of_mixed_direction_text() {
+    // Text that ends in the other direction than it starts in, in either paragraph direction.
+    for (text, bidi) in [("abc אבג", false), ("שלום 123", true), ("abc", true), ("שלום", false)] {
+        let border = Border { space: 2.0, ..Border::single(WIDTH) };
+        let mut d = bordered(text, 0..text.len(), border);
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.bidi = Some(bidi);
+        let (para, lines) = boxes(&d);
+        let line = &para.lines[0];
+        let spans: Vec<(f32, f32)> = (line.c0..line.c1).map(|k| para.content_span(line, k)).map(|(x, w)| (x, x + w)).collect();
+        let (left, right) = spans.iter().fold((f32::MAX, f32::MIN), |(l, r), s| (l.min(s.0), r.max(s.1)));
+        let around = lines[0].1[0];
+        // The letters stand as close together as without the border.
+        let widths: f32 = spans.iter().map(|s| s.1 - s.0).sum();
+        assert!((right - left - widths).abs() < 0.01, "{text}: room between the letters, {spans:?}");
+        assert!((left - around.x - border.space - WIDTH / 2.0).abs() < 0.01, "{text}: {around:?} left of {left}");
+        assert!((around.w - (right - left) - 2.0 * border.space - WIDTH).abs() < 0.01, "{text}: {around:?} around {left} to {right}");
+    }
+}
+
+#[test]
 fn a_character_border_takes_its_room_once_around_an_object() {
     // Ruby text high over its base, and a check box three times its text's size.
     let ruby = InlineObject::Ruby {
