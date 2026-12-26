@@ -626,8 +626,8 @@ mod tests {
     #[test]
     fn the_ci_profile_prints_the_audit() {
         let config = std::fs::read_to_string(root().join(".config/nextest.toml")).unwrap();
-        let (_, profile) = config.split_once("[[profile.ci.overrides]]").expect("a ci override");
-        assert!(profile.contains(I18N_AUDIT_FILTER) && profile.contains("success-output = \"immediate\""), "{profile}");
+        let block = config.split("[[profile.ci.overrides]]").skip(1).find(|block| block.contains(I18N_AUDIT_FILTER));
+        assert!(block.is_some_and(|block| block.contains("success-output = \"immediate\"")), "{config}");
     }
 
     #[test]

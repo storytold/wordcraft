@@ -46,8 +46,29 @@ jobs:
       dev-strip: true
       cold-build: ${{ github.event_name == 'schedule' }}
 
+  # The gate deletes the entry its own save replaced. When a push to main saved one during the nightly
+  # run, another is left; cache-prune.yml follows pushes only.
+  nightly-prune:
+    name: nightly cache prune
+    needs: gate
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      # The revision cache-prune.yml pins.
+      - name: Prune replaced cache entries
+        uses: storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9 # craft-common-actions PR #407 merge (reviewed)
+        continue-on-error: true
+
   # A failed nightly build saves nothing, so pull requests go on with the entry it was meant to check.
   # This opens an issue, comments on it while the build keeps failing, and closes it when it passes.
+  # Only the newest nightly run speaks: a re-run of an older one says nothing about main now.
   nightly-issue:
     name: nightly build issue
     needs: gate
@@ -55,6 +76,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       issues: write
     steps:
       - name: Harden runner
@@ -69,6 +91,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          newest=$(gh run list --workflow ci.yml --event schedule --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ "$newest" != "$GITHUB_RUN_ID" ]; then
+            echo "Run $newest is newer; this one leaves the issue alone."
+            exit 0
+          fi
           title="CI: the nightly build from source fails on main"
           number=$(gh issue list --state open --limit 100 --search "in:title \"$title\"" --json number,title \
             | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
