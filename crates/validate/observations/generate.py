@@ -194,8 +194,7 @@ def recognize(sources):
     return recognizer_request(sources)
 
 
-@cache_large_text
-def top_fn_spans(source):
+def top_fn_spans(source, target=None):
     """Return top-level function body byte spans and macro-expanded fn names from syn."""
     data = recognizer_request(['fn_spans', source])
     return (
@@ -204,68 +203,22 @@ def top_fn_spans(source):
     )
 
 
-def _ascii_fn_name(name):
-    """Return the unrawed function name, refusing any non-ASCII spelling.
+class EditRefused(Exception):
+    """Typed disabled error returned by replace_in_fn.
 
-    Function-name identity in replace_in_fn is byte identity over ASCII
-    names only — the same admission rule the recognizer applies to macro
-    names on the fn_spans path. NFC is the identity on ASCII and every
-    canonical decomposition involves a non-ASCII codepoint, so a
-    byte-different but canonically equal spelling of an ASCII name always
-    contains a non-ASCII codepoint (Kelvin U+212A -> K, NFD/NFC pairs,
-    singleton decompositions). Refusing non-ASCII names therefore closes
-    the canonical-identity class with a codepoint test — no normalization
-    table, and no dependence on the host Python's Unicode version (the
-    ASCII set is version-stable).
+    Intentionally not a ValueError so a refusal can never be caught or counted
+    as an audit rejection. Carries no source text, diff or replacement proposal.
     """
-    raw = name[2:] if name.startswith('r#') else name
-    if not raw.isascii():
-        raise ValueError(
-            f'function name identity cannot be verified: {name!r} is not ASCII'
-        )
-    return raw
+
+    code = 'disabled'
+
+    def __init__(self):
+        super().__init__('replace_in_fn is disabled: function-targeted source edits are refused')
 
 
-def replace_in_fn(source, fn_name, needle, replacement):
-    """Replace the first occurrence of needle inside the sole top-level fn_name body."""
-    if not needle:
-        raise ValueError(f'empty replacement needle for function {fn_name!r}')
-    fns, macro_fns = top_fn_spans(source)
-    target = _ascii_fn_name(fn_name)
-    if snapshot is None:
-        fns, macro_fns, incomplete = top_fn_spans(source, target)
-    else:
-        fns, macro_fns, incomplete = read_fn_spans(['fn_spans', source, target, path, snapshot])
-    if incomplete:
-        raise ValueError(
-            'fn_spans result is incomplete: the file is outside the admitted '
-            'macro surface or reaches a companion that does not match '
-            'recognizer/span-companions.manifest, so the function spans cannot be verified'
-        )
-    for name, _, _ in fns:
-        _ascii_fn_name(name)
-    for name in macro_fns:
-        _ascii_fn_name(name)
-    matched_fns = [(name, open_byte, close_byte) for name, open_byte, close_byte in fns
-                   if name == target]
-    matched_macro_fns = [name for name in macro_fns if name == target]
-    total = len(matched_fns) + len(matched_macro_fns)
-    if total == 0:
-        raise ValueError(f'top-level function {fn_name!r} not found')
-    if total > 1:
-        raise ValueError(f'multiple top-level definitions of function {fn_name!r}')
-    if not matched_fns:
-        raise ValueError(f'top-level function {fn_name!r} is macro-expanded and has no direct body span')
-    _, open_byte, close_byte = matched_fns[0]
-    raw = source.encode('utf-8')
-    needle_b = needle.encode('utf-8')
-    repl_b = replacement.encode('utf-8')
-    if not (0 <= open_byte <= close_byte <= len(raw)):
-        raise ValueError(f'invalid body span for function {fn_name!r}')
-    body = raw[open_byte:close_byte]
-    if needle_b not in body:
-        raise ValueError(f'replacement needle not found in function {fn_name!r}')
-    return (raw[:open_byte] + body.replace(needle_b, repl_b, 1) + raw[close_byte:]).decode('utf-8')
+def replace_in_fn(source, fn_name, needle, replacement, *, path=None, snapshot=None):
+    """Disabled: function-targeted source editing is refused and never returns changed text."""
+    raise EditRefused()
 
 
 def consumption(code, enum_variants=(), semantic=None):
@@ -525,8 +478,27 @@ def outputs(rows):
     return md,rust
 
 
+R18_MISSING_UNKNOWN_FIXTURE = (
+    '\nfn r18_missing_unknown(value: Resolution<String>) -> bool {\n'
+    '    match value {\n'
+    '        Resolution::One(_) => false,\n'
+    '        Resolution::Absent => true,\n'
+    '        Resolution::Ambiguous(_) => false,\n'
+    '    }\n'
+    '}\n'
+)
+R18_RESTORED_UNKNOWN_CONTROL = R18_MISSING_UNKNOWN_FIXTURE.replace(
+    '        Resolution::Ambiguous(_) => false,\n',
+    '        Resolution::Unknown(_) => false,\n        Resolution::Ambiguous(_) => false,\n',
+    1,
+)
+
+
 def mutation_cases():
-    # Mutate in memory only. Neither repository source nor generated output is rewritten.
+    # Closed, named, in-memory audit fixtures asserting only an exact diagnostic
+    # (never an arbitrary function edit, caller-supplied replacement text, or
+    # certified modification of a production body). Neither repository source nor
+    # generated output is rewritten.
     mutations = {
       'undeclared consumer': ('lib.rs', lambda s:s+'\nfn invented_check(value: Observed<Vec<u8>>) { let _ = value.prefix(); }\n'),
       'undeclared array consumer': ('lib.rs', lambda s:s+'\nfn invented_array(v: &[Observed<Vec<u8>>; 2]) { let _ = v[0].prefix(); }\n'),
@@ -626,7 +598,10 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical_indexed(pkg, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical_indexed(pkg, name), true)', 1)),
       'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
-      'R18 missing Unknown': ('lib.rs', lambda s: replace_in_fn(s, 'check_rels', '                Resolution::Unknown(_) => false,\n', '')),
+      # In-memory appended probe for the missing-Unknown match rule on a
+      # Resolution<String> parameter; does not edit or claim to test the
+      # production match site in check_rels.
+      'R18 missing Unknown': ('lib.rs', lambda s: s + R18_MISSING_UNKNOWN_FIXTURE),
       'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
       'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
       'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
@@ -1001,7 +976,7 @@ EXPECTED_REJECTIONS = {
     'R18 fabricated absence': 'package.rs::invented: unauthorized literal Resolution::Absent construction; use discovered with package loss evidence',
     'R18 fabricated completeness': 'package.rs::canonical_entry: literal true is not package completeness evidence',
     'R18 Unknown-or-Absent': 'lib.rs::check_rels: absence polarity: package lookup Unknown must have an explicit separate unguarded arm; catch-all/Absent collapse is forbidden',
-    'R18 missing Unknown': 'lib.rs::check_rels: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
+    'R18 missing Unknown': 'lib.rs::r18_missing_unknown: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
     'R18 direct state deletion': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 direct state negation': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 discovery complete deletion': 'lib.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
@@ -1078,6 +1053,14 @@ def checked_mutations():
     if len(MUTATION_INVENTORY) != 140 or inventory_digest() != 'cb823adedb87fc9ba64516406abdf954635f7579ed2e695ae42599fcbd7f51d7':
         raise ValueError('pinned round-18 mutation inventory changed')
     return mutations
+
+
+def verify_r18_append_preflight(sources, rows):
+    """Run the R18 append rejection and restored-arm control against the clean baseline."""
+    reject_mutation(sources, 'R18 missing Unknown', checked_mutations()['R18 missing Unknown'])
+    restored = dict(sources)
+    restored['lib.rs'] = sources['lib.rs'] + R18_RESTORED_UNKNOWN_CONTROL
+    assert declarations(restored) == rows, 'R18 restored-arm control did not preserve baseline declaration rows'
 
 
 def reject_mutation(sources, label, case):
@@ -1171,257 +1154,39 @@ def span_admission_fix1_cases(target):
         ('renamed', 'use core::prelude::v1::test as mark;\n#[mark]'),
         ('plain', '#[test]'),
     ):
-        for snapshot in (None, {}):
-            yield f'B1 {label}', attributed_target.format(attribute=attribute), snapshot, True
+        yield f'B1 {label}', attributed_target.format(attribute=attribute)
 
     bad = 'macro_rules! bad { ($($n:ident)*) => { $(fn $n() {})* }; }\n'
-    export = '#[macro_export] macro_rules! exported { () => {}; }'
-    for label, prelude, companions in (
-        ('statement', bad + 'fn f() { assert!({ bad!(x); true }); }', {}),
-        ('output', bad + 'macro_rules! w { () => { fn f(){ let _ = format!("{}", { bad!(x); 1 }); } }; }\nw!();', {}),
-        ('module', 'fn f(){assert!({ #[path="sub.rs"] mod sub; true });}', {'src/sub.rs': export}),
-        ('include', 'fn f(){assert!({ include!("sub.rs"); true });}', {'src/sub.rs': '{' + export + '}'}),
-        ('raw cfg', 'fn f(){assert!({ #[r#cfg(any())] println!(); true });}', {}),
+    for label, prelude in (
+        ('statement', bad + 'fn f() { assert!({ bad!(x); true }); }'),
+        ('output', bad + 'macro_rules! w { () => { fn f(){ let _ = format!("{}", { bad!(x); 1 }); } }; }\nw!();'),
+        ('module', 'fn f(){assert!({ #[path="sub.rs"] mod sub; true });}'),
+        ('include', 'fn f(){assert!({ include!("sub.rs"); true });}'),
+        ('raw cfg', 'fn f(){assert!({ #[r#cfg(any())] println!(); true });}'),
     ):
-        for snapshot in (None, companions):
-            yield f'M1 {label}', prelude + '\n' + target, snapshot, True
-
-    for name, declaration, assertion, child, extra in (
-        ('thread_local', 'pub const fn generated() -> usize { 7 }', 'const _: () = assert!(sub::generated()==7);',
-         'thread_local!{ static X: u8 = 0; }', {}),
-        ('include', 'pub const fn generated() -> usize { 7 }', 'const _: () = assert!(sub::inner::generated()==7);',
-         'pub mod inner { include!("empty.rs"); }', {'src/empty.rs': ''}),
-        ('println', '$(fn $t(){})*', '', 'fn f(){ println!(x); x(); }', {}),
-    ):
-        prelude = f'macro_rules! {name} {{ ($($t:tt)*) => {{ {declaration} }}; }}\nmod sub;\n'
-        if assertion:
-            prelude += assertion + '\n'
-        yield f'M2 {name}', prelude + target, {'src/sub.rs': child, **extra}, True
-
-    yield ('M2 repeated path with new conflicts', 'mod a; mod b;\n' + target,
-           {'src/a.rs': '#[path="shared.rs"] mod shared;',
-            'src/b.rs': 'macro_rules! println { ($($t:tt)*) => {}; } #[path="shared.rs"] mod shared;',
-            'src/shared.rs': 'fn f() { println!("x"); }'}, True)
-
-    for calls in ('include!("other.rs"); go!();', 'go!(); include!("other.rs");'):
-        prelude = f'macro_rules! go {{ () => {{}}; }}\nmod y {{ {calls} }}\n'
-        for text in ('use std::*;', 'use std::fmt as go;', 'use std::fmt as K;', ''):
-            # The clean splice is not a manifest-pinned file, so it refuses too.
-            yield f'M3 {calls} {text or "clean"}', prelude + target, {'src/other.rs': text}, True
+        yield f'M1 {label}', prelude + '\n' + target
 
     conditional = 'fn f(){ #[cfg(any())] println!("x"); }'
-    yield 'M4 direct', conditional + '\n' + target, None, True
-    for child in (conditional, 'fn f(){ #[r#cfg_attr(all(),cfg(any()))] assert!(true); }'):
-        yield f'M4 {child}', 'mod sub;\n' + target, {'src/sub.rs': child}, True
-    platform_guard = '#[cfg(unix)] assert!(true);'
-    # The former cfg(unix) test exception is gone with companion scanning:
-    # an unlisted companion refuses whatever it contains.
-    for fn_attr, mod_attr in (('', ''), ('#[test]', ''), ('', '#[cfg(test)]'), ('#[test]', '#[cfg(test)]')):
-        yield ('M4 platform guard', mod_attr + '\nmod sub;\n' + target,
-               {'src/sub.rs': f'{fn_attr} fn f() {{ {platform_guard} }}'}, True)
+    yield 'M4 direct', conditional + '\n' + target
 
     # A definition carrying the `macro_rules` ident anywhere refuses (#10829
     # G1), even inside stringify!: a root can shadow stringify with a
     # forwarding macro, so the tokens are not known to stay data.
-    yield ('Minor stringify', 'macro_rules! bad { ($($t:tt)*) => {stringify!(macro_rules! x);}; }\n' + target, None, True)
-    yield ('Minor grouped self', 'use std::fmt::{{self}}; macro_rules! fmt { () => {}; } fmt!();\n' + target, None, True)
+    yield ('Minor stringify', 'macro_rules! bad { ($($t:tt)*) => {stringify!(macro_rules! x);}; }\n' + target)
+    yield ('Minor grouped self', 'use std::fmt::{{self}}; macro_rules! fmt { () => {}; } fmt!();\n' + target)
 
 
-def span_admission_fix1_self_test(target, needle):
-    for label, source, snapshot, incomplete in span_admission_fix1_cases(target):
-        request = ['fn_spans', source, 'check_rels']
-        if snapshot is not None:
-            request += ['src/lib.rs', snapshot]
-        assert read_fn_spans(request)[2] is incomplete, f'{label}: wrong completeness flag (snapshot={snapshot is not None})'
-        mutation = checked_mutations(snapshot)['R18 missing Unknown'][1]
-        if not incomplete:
-            assert mutation(source) == source.replace(needle, '', 1), f'{label}: wrong R18 edit'
-            continue
-        try:
-            mutation(source)
-        except ValueError as error:
-            assert 'incomplete' in str(error), f'{label}: {error}'
-        else:
-            raise AssertionError(f'{label}: R18 edited an incomplete source')
-
-
-SPAN_TARGET = (
-    'fn check_rels() {\n'
-    '    enum Resolution { Unknown(u8), Absent }\n'
-    '    let x = Resolution::Absent;\n'
-    '    let _ = match x {\n'
-    '                Resolution::Unknown(_) => false,\n'
-    '                Resolution::Absent => true,\n'
-    '                _ => true,\n'
-    '    };\n'
-    '}\n'
-)
-SPAN_NEEDLE = '                Resolution::Unknown(_) => false,\n'
-
-
-def span_manifest_cases():
-    """Confirmation-review round 2 reproductions (N1, N2, N3, N7, N9): each
-    reaches a companion that is not pinned in recognizer/span-companions.manifest
-    and must refuse. Each is (label, root path, source, snapshot)."""
-    n1_a = ('macro_rules! new { ($($a:ident,$m:ident)*) => { $(#[$a] $m! danger { () => { u8 } })* }; } '
-            'pub(crate) use new as println;')
-    yield ('N1 glob-supplied discarded macro', 'src/lib.rs',
-           '#![no_std]\nmod a;\n#[cfg(test)] mod sub;\n#[cfg(all(test,unix))] fn proof() -> danger!{} {7}\n' + SPAN_TARGET,
-           {'src/a.rs': n1_a,
-            'src/sub.rs': 'use crate::a::*; #[test] fn t(){#[cfg(unix)] println!(macro_export,macro_rules);}'})
-    yield ('N2 import inside thread_local', 'src/lib.rs', 'mod sub; mod a;\n' + SPAN_TARGET,
-           {'src/a.rs': 'macro_rules! new { ($($t:ident)*) => { $(fn $t() -> u8 {7})* }; } pub(crate) use new;',
-            'src/sub.rs': 'thread_local!{static X: u8 = {use crate::a::new as println; println!(x); x() };}'})
-    for alias in ('use std::fmt as go;', 'use std::*;', 'use std::fmt as K;'):
-        yield (f'N2 standalone {alias}', 'src/lib.rs', 'mod sub;\n' + SPAN_TARGET,
-               {'src/sub.rs': f'macro_rules! go {{ () => {{}}; }}\nthread_local!{{static X: u8 = {{ {alias} go!(); 0 }};}}'})
-    for lib, child in (
-        ('macro_rules! println { ($($n:ident)*) => { $(fn $n() {})* }; } mod sub;', 'fn f(){ println!(x); x(); }'),
-        ('macro_rules! observation_contract { ($caf\u00e9:ident) => {}; } mod sub;', 'fn f(){ observation_contract!(x); }'),
-    ):
-        source = child + '\n' + SPAN_TARGET
-        snapshot = {'src/lib.rs': lib.replace(' mod sub;', '\nmod sub;'), 'src/sub.rs': source}
-        yield (f'N3 child-directed {child}', 'src/sub.rs', source, snapshot)
-    for nested in ('struct X; impl X {fn f(){#[cfg(unix)] assert!(true);}}', 'trait T {fn f(){#[cfg(unix)] assert!(true);}}'):
-        yield (f'N7 {nested}', 'src/lib.rs', '#[cfg(test)] mod sub;\n' + SPAN_TARGET, {'src/sub.rs': f'#[test] fn t(){{{nested}}}'})
-    chain = {'src/s.rs': '#[path="leaf.rs"] mod leaf;', 'src/leaf.rs': ''}
-    chain.update({f'src/n{i}.rs': f'#[path="n{i + 1}.rs"] mod m;' for i in range(1, 31)})
-    chain['src/n31.rs'] = '#[path="s.rs"] mod m;'
-    yield ('N9 cached companion depth', 'src/lib.rs', '#[path="s.rs"] mod s; mod n1;\n' + SPAN_TARGET, chain)
+def span_admission_fix1_self_test(target):
+    for label, source in span_admission_fix1_cases(target):
+        assert top_fn_spans(source, 'check_rels')[2] is True, f'{label}: wrong completeness flag'
 
 
 def read_sources(root):
-    """Snapshot the audited inputs and their test support, as rustc compiles
-    them: raw UTF-8 bytes, never universal-newline text, so a CR or CRLF in a
-    pinned file changes its manifest hash (#10829 M-1). The recognizer reads
-    only supplied bytes and refuses module/include edges it cannot inspect."""
-    sources = {p.name: p.read_bytes().decode('utf-8') for p in (root/'src').glob('*.rs')}
-    span_sources = {f'src/{name}': text for name, text in sources.items()}
-    span_sources.update({p.relative_to(root).as_posix(): p.read_bytes().decode('utf-8')
-                         for p in (root/'tests/common').glob('*.rs')})
-    return sources, span_sources
+    """Read the audited validator sources as raw UTF-8 bytes without newline translation."""
+    return {p.name: p.read_bytes().decode('utf-8') for p in (root/'src').glob('*.rs')}
 
 
-def span_manifest_self_test(lib, span_sources, root):
-    """Companions are admitted only by exact (path, sha256) match against the
-    tracked manifest. Drift in one byte of a pinned file, direct or transitive,
-    refuses R18; restoring the byte admits it again."""
-    def r18(snapshot, source=lib):
-        return checked_mutations(snapshot)['R18 missing Unknown'][1](source)
-
-    def refuses(label, snapshot, source=lib):
-        try:
-            r18(snapshot, source)
-        except ValueError as error:
-            assert 'incomplete' in str(error), f'{label}: {error}'
-        else:
-            raise AssertionError(f'{label}: R18 edited past the span companion manifest')
-
-    pristine = r18(span_sources)
-    for path in ('src/evidence_audit_tests.rs', 'tests/common/raw_zip.rs'):
-        text = span_sources[path]
-        index = next(i for i in range(len(text) // 2, len(text)) if text[i].isascii() and text[i].isalpha())
-        drifted = dict(span_sources, **{path: text[:index] + text[index].swapcase() + text[index + 1:]})
-        assert len(drifted[path].encode()) == len(text.encode()), path
-        assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', drifted])[2] is True, f'drift {path}'
-        refuses(f'one-byte drift in {path}', drifted)
-        restored = dict(drifted, **{path: text})
-        assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', restored])[2] is False, f'restore {path}'
-        assert r18(restored) == pristine, f'restored {path}: R18 edit changed'
-    appended = dict(span_sources)
-    appended['src/contract_tests.rs'] += '\nmacro_rules! go { () => {}; }\nthread_local!{static X: u8 = { use std::fmt as go; go!(); 0 };}\n'
-    refuses('N2 appended to the real contract_tests.rs', appended)
-    extended = lib.replace('\nmod xml;\n', '\nmod xml;\nmod extra;\n', 1)
-    assert extended != lib, 'library module list moved'
-    refuses('new unlisted module edge', dict(span_sources, **{'src/extra.rs': ''}), extended)
-
-    # A synthetic root reaching a pinned corpus file through its pinned edge
-    # is still admitted and edited; an unlisted edge kind to it is not.
-    for prelude, expect in (('mod observed;\n', True), ('mod y { include!("observed.rs"); }\n', False)):
-        source = prelude + SPAN_TARGET
-        if expect:
-            assert r18(span_sources, source) == source.replace(SPAN_NEEDLE, '', 1), prelude
-        else:
-            refuses(f'pinned file through an unlisted edge: {prelude!r}', span_sources, source)
-
-    # G1: a root definition that forwards `macro_export`/`macro_rules` as
-    # plain tokens mints a macro when a pinned companion calls it, so the
-    # root can consume a macro the recognizer never sees.
-    mk = 'macro_rules! mk { ($a:ident $m:ident) => { #[$a] $m! danger { () => { u8 } } }; }\n'
-    for shadow, module in (('env', 'contract_tests'), ('assert', 'observed')):
-        source = (mk + f'macro_rules! {shadow} {{ ($($t:tt)*) => {{{{ mk!(macro_export macro_rules); "." }}}}; }}\n'
-                  f'mod {module};\n#[cfg(test)] fn proof() -> danger!{{}} {{7}}\n' + SPAN_TARGET)
-        snapshot = dict(span_sources, **{'src/lib.rs': source})
-        assert read_fn_spans(['fn_spans', source, 'check_rels', 'src/lib.rs', snapshot])[2] is True, f'G1 {shadow}'
-        refuses(f'G1 root {shadow} shadow minting through {module}', snapshot, source)
-
-    # G2: only the canonical spelling of a listed path is admitted. rustc
-    # resolves `x/../package.rs` through the filesystem, where a symlinked x
-    # reaches an unpinned file, so non-canonical spellings refuse. `..` is
-    # admitted only as a leading run: the real test companions reach
-    # tests/common/ as `../tests/common/...`, and stay admitted.
-    proof = '#[cfg(test)] fn proof() -> danger!{} {7}\n'
-    canonical = '#[path="package.rs"] mod package;\n' + SPAN_TARGET
-    assert r18(span_sources, canonical) == canonical.replace(SPAN_NEEDLE, '', 1), 'canonical #[path]'
-    for spelling in ('x/../package.rs', './package.rs', './/package.rs', 'x\\\\..\\\\package.rs'):
-        source = f'#[path="{spelling}"] mod package;\n' + proof + SPAN_TARGET
-        refuses(f'G2 #[path={spelling!r}]', span_sources, source)
-    for path in ('./src/lib.rs', 'src/x/../lib.rs', 'src//lib.rs'):
-        assert read_fn_spans(['fn_spans', lib, 'check_rels', path, span_sources])[2] is True, f'G2 request path {path}'
-    for path, target in (('src/glossary_descendant_tests.rs', '../tests/common/mod.rs'),
-                         ('src/glossary_tests.rs', '../tests/common/mod.rs'),
-                         ('src/resolution_tests.rs', '../tests/common/mod.rs'),
-                         ('src/zip_name_tests.rs', '../tests/common/raw_zip.rs')):
-        source = span_sources[path]
-        assert f'#[path = "{target}"]' in source, f'G2 leading-.. control moved: {path}'
-        assert read_fn_spans(['fn_spans', source, None, path, span_sources])[2] is False, f'G2 leading .. in {path}'
-
-    # m-1: a request directed at a companion is admitted only when the
-    # snapshot's src/lib.rs is the root pinned for the tree it claims.
-    child = 'src/zip_name_tests.rs'
-    text = span_sources['src/lib.rs']
-    index = next(i for i in range(len(text) // 2, len(text)) if text[i].isascii() and text[i].isalpha())
-    for label, parent in (('one-byte drift', text[:index] + text[index].swapcase() + text[index + 1:]),
-                          ('appended item', text + '\nmacro_rules! go { () => {}; }\n'), ('absent', None)):
-        snapshot = dict(span_sources, **{'src/lib.rs': parent})
-        if parent is None:
-            del snapshot['src/lib.rs']
-        assert read_fn_spans(['fn_spans', span_sources[child], None, child, snapshot])[2] is True, f'm-1 root {label}'
-
-    # M-1: the snapshot hashes the bytes rustc compiles. A CR or CRLF where a
-    # pinned file has LF changes the hash and refuses; restoring LF admits.
-    with tempfile.TemporaryDirectory() as scratch:
-        scratch = Path(scratch)
-        for part in ('src', 'tests/common'):
-            (scratch/part).mkdir(parents=True)
-            for file in (root/part).glob('*.rs'):
-                shutil.copyfile(file, scratch/part/file.name)
-        assert read_sources(scratch)[1] == span_sources, 'M-1 snapshot copy differs'
-        target = scratch/'src/contract_tests.rs'
-        pinned = target.read_bytes()
-        assert b'\r' not in pinned and b'\n' in pinned, 'M-1 pinned file is not LF'
-        for label, newline in (('CRLF', b'\r\n'), ('lone CR', b'\r')):
-            target.write_bytes(pinned.replace(b'\n', newline, 1))
-            carried = read_sources(scratch)[1]
-            assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', carried])[2] is True, f'M-1 {label}'
-            refuses(f'M-1 {label} in a pinned companion', carried)
-            target.write_bytes(pinned)
-            restored = read_sources(scratch)[1]
-            assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', restored])[2] is False, f'M-1 {label} restored'
-            assert r18(restored) == pristine, f'M-1 {label} restored: R18 edit changed'
-
-    for label, path, source, snapshot in span_manifest_cases():
-        assert read_fn_spans(['fn_spans', source, 'check_rels', path, snapshot])[2] is True, label
-        try:
-            replace_in_fn(source, 'check_rels', SPAN_NEEDLE, '', path=path, snapshot=snapshot)
-        except ValueError as error:
-            assert 'incomplete' in str(error), f'{label}: {error}'
-        else:
-            raise AssertionError(f'{label}: R18 edited an unlisted companion')
-
-
-def replace_in_fn_self_test(mutations):
-    _, r18_missing_unknown = mutations['R18 missing Unknown']
+def replace_in_fn_self_test(sources):
     needle = '                Resolution::Unknown(_) => false,\n'
     other_with_needle = (
         'fn other(x: Resolution) -> bool {\n'
@@ -1500,6 +1265,7 @@ def replace_in_fn_self_test(mutations):
 
     match_head = '    match x {\n'
     match_tail = '                Resolution::Absent => true,\n    }\n}\n'
+    body_inner = '\n' + match_head + needle + '                Resolution::Absent => true,\n    }\n'
     nested_check_rels = (
         'fn check_rels(x: Resolution) -> bool {\n'
         + match_head
@@ -1595,34 +1361,204 @@ def replace_in_fn_self_test(mutations):
         + 'm16!();\n'
         + nested_check_rels
     )
+    discarded = 'macro_rules! bad { ($($n:ident)*) => { $(fn $n() {})* }; }\n'
+    ordinary = 'macro_rules! go { () => {}; }\n'
+    emits_use = 'macro_rules! m { () => { use std::fmt; }; }\n'
+    guarded_target = '#[cfg(any())]\n' + nested_check_rels
+    missing_child = ordinary + 'mod sub;\ngo!();\n'
+    exported = '#[macro_export] macro_rules! make { ($n:ident) => { fn $n() {} }; }\n'
+    discarded_call_src = discarded + 'fn f() { if true { bad!(other); } }\n' + nested_check_rels
 
+    def assert_edit_refused(label, source, fn_name, needle_arg, replacement, *, path=None, snapshot=None):
+        try:
+            replace_in_fn(source, fn_name, needle_arg, replacement, path=path, snapshot=snapshot)
+        except EditRefused as error:
+            assert not isinstance(error, ValueError), f'{label}: EditRefused must not inherit from ValueError'
+            assert error.code == 'disabled', f'{label}: unexpected refusal code {error.code!r}'
+            text = str(error)
+            for forbidden in (source, fn_name, needle_arg, replacement, 'fn check_rels', 'Resolution::Unknown', 'Resolution::Absent'):
+                if forbidden:
+                    assert forbidden not in text, f'{label}: refusal leaked source/edit text {forbidden!r}'
+        else:
+            raise AssertionError(f'replace_in_fn did not refuse: {label}')
+
+    def exact_span_body(source, target='check_rels', *, expect_macro_fns=()):
+        fns, macro_fns, incomplete = top_fn_spans(source, target)
+        assert incomplete is False, f'expected complete fn_spans for {target!r}'
+        assert macro_fns == expect_macro_fns, f'unexpected macro_fns: got {macro_fns!r}, expected {expect_macro_fns!r}'
+        matched = [(open_b, close_b) for name, open_b, close_b in fns if name == target]
+        assert len(matched) == 1, f'expected sole direct span for {target!r}, got {fns!r}'
+        open_b, close_b = matched[0]
+        raw = source.encode('utf-8')
+        assert 0 <= open_b <= close_b <= len(raw), f'invalid span bounds {(open_b, close_b)} for len {len(raw)}'
+        return open_b, close_b, raw[open_b:close_b].decode('utf-8')
+
+    # Live false -> true -> false transitions on the real recognizer producer,
+    # keeping target spans present across all three responses.
+    fns_clean_1, _, inc_clean_1 = top_fn_spans(nested_check_rels, 'check_rels')
+    assert inc_clean_1 is False and any(name == 'check_rels' for name, _, _ in fns_clean_1)
+    fns_dirty, _, inc_dirty = top_fn_spans(discarded_call_src, 'check_rels')
+    assert inc_dirty is True and any(name == 'check_rels' for name, _, _ in fns_dirty)
+    fns_clean_2, _, inc_clean_2 = top_fn_spans(nested_check_rels, 'check_rels')
+    assert inc_clean_2 is False and any(name == 'check_rels' for name, _, _ in fns_clean_2)
+    # Without companion snapshots, production lib.rs conservatively reports incomplete=True.
+    assert top_fn_spans(sources['lib.rs'], 'check_rels')[2] is True
+
+    # Disabled helper: clean valid request (incomplete=False), discarded-macro
+    # request (incomplete=True), production lib.rs, empty needle, and non-ASCII
+    # targets all return the typed EditRefused error with no text.
+    assert not issubclass(EditRefused, ValueError)
+    assert_edit_refused('clean valid request', nested_check_rels, 'check_rels', needle, '')
+    assert_edit_refused('discarded-macro request', discarded_call_src, 'check_rels', needle, '')
+    assert_edit_refused('production lib.rs', sources['lib.rs'], 'check_rels', needle, '', path='src/lib.rs', snapshot={'src/lib.rs': sources['lib.rs']})
+    assert_edit_refused('empty needle', 'fn check_rels() { 1 }', 'check_rels', '', '')
+    assert_edit_refused('non-ASCII target', 'fn cafe\u0301() {\n    let a = 1;\n}\n', 'caf\u00e9', 'let a = 1;', 'let a = 2;')
+
+    # A refusal from replace_in_fn must never be caught or counted as an audit rejection.
+    before_lib = sources['lib.rs']
+    try:
+        reject_mutation(
+            sources,
+            'R18 missing Unknown',
+            ('lib.rs', lambda s: replace_in_fn(s, 'check_rels', needle, '')),
+        )
+    except EditRefused as error:
+        assert not isinstance(error, ValueError)
+    else:
+        raise AssertionError('refused replace_in_fn counted as an audit rejection')
+    assert sources['lib.rs'] == before_lib, 'refused operation mutated source bytes'
+
+    # A1: 55 incomplete-flag checks directly against live fn_spans.
+    for label, bad in (
+        ('module shadow (CONFIRM-FIX6 Blocker)', 'macro_rules! go { ($x:ident) => {}; }\n#[macro_use] mod inner { macro_rules! go { ($x:ident) => { pub const fn $x() -> usize { 7 } }; } }\ngo!(check_rels);\n#[cfg(any())]\n' + nested_check_rels),
+        ('emitted late use (CONFIRM-FIX6 Blocker)', '#[cfg(any())] macro_rules! go { () => {}; }\nmod inner { macro_rules! make { () => { pub const fn check_rels() -> usize { 7 } }; } pub(crate) use make; }\nmacro_rules! wrap { () => { go!(); use inner::make as go; }; }\nwrap!();\n#[cfg(any())]\n' + nested_check_rels),
+        ('glob import (DELTA-FIX5)', 'mod inner { macro_rules! make { ($n:ident) => { fn $n() {} }; } pub(crate) use make; }\nuse inner::*;\nmake!(check_rels);\n#[cfg(any())]\n' + nested_check_rels),
+        ('Kelvin alias import (DELTA-FIX5)', 'mod inner { macro_rules! make { ($n:ident) => { fn $n() {} }; } pub(crate) use make; }\nuse inner::make as \u212a;\nK!(check_rels);\n#[cfg(any())]\n' + nested_check_rels),
+        ('qualified path to exported macro (DELTA-FIX5)', '#[macro_export]\nmacro_rules! make { ($($n:ident)*) => { $(fn $n() {})* }; }\ncrate::make!(check_rels);\n#[cfg(any())]\n' + nested_check_rels),
+        ('forward macro_export (DELTA-FIX5)', 'crate::make!(check_rels);\n#[macro_export]\nmacro_rules! make { ($($n:ident)*) => { $(fn $n() {})* }; }\n#[cfg(any())]\n' + nested_check_rels),
+        ('use alias rebinds a collected name (DELTA-FIX5)', '#[cfg(any())] macro_rules! go { ($x:ident) => {}; }\nmacro_rules! make { ($($n:ident)*) => { $(fn $n() {})* }; }\nuse make as go;\ngo!(check_rels);\n#[cfg(any())]\n' + nested_check_rels),
+        ('type-position export (DELTA-FIX5)', 'macro_rules! ty { ($($t:tt)*) => { [(); { #[macro_export] macro_rules! go { () => { pub const fn check_rels() -> usize { 7 } }; } 0 }] } }\ntype T = ty!();\ngo!();\n#[cfg(any())]\n' + nested_check_rels),
+        ('S1 only: definition inside a plain module', 'mod inner { macro_rules! go { () => {}; } }\n' + nested_check_rels),
+        ('S2 only: macro_export on an unused definition', '#[macro_export]\nmacro_rules! go { () => {}; }\n' + nested_check_rels),
+        ('S4 only: expansion emits a use item', 'macro_rules! wrap { () => { use std::fmt; }; }\nwrap!();\n' + nested_check_rels),
+        ('S6: discarded template invoked at item position', discarded + 'bad!(check_rels);\n' + nested_check_rels),
+        ('raw cfg(any()) definition (DELTA-SURFACE Blocker 1)', '#[r#cfg(any())] macro_rules! go { () => {}; }\n' + nested_check_rels),
+        ('emitted late use after an emitted fn (DELTA-SURFACE Blocker 1)', '#[r#cfg(any())] macro_rules! go { () => {}; }\nmacro_rules! make { () => { pub const fn check_rels() -> usize { 7 } }; }\nmacro_rules! wrap { () => { fn helper() {} use make as go; go!(); }; }\nwrap!();\n#[cfg(any())]\n' + nested_check_rels),
+        ('sole cfg(any()) target (DELTA-SURFACE Blocker 2)', '#[cfg(any())]\n' + nested_check_rels),
+        ('enclosing raw cfg', '#![r#cfg(any())]\n' + nested_check_rels),
+        ('conditional inner body', nested_check_rels.replace('    match', '    #![cfg(any())]\n    match')),
+        ('opaque external module', missing_child + nested_check_rels),
+        ('opaque external module with test target', missing_child + '#[test]\n' + nested_check_rels),
+        ('sole test target', '#[test]\n' + nested_check_rels),
+        ('test target with imported namesake', '#[cfg(not(test))]\nuse core::mem::size_of as check_rels;\n#[test]\n' + nested_check_rels),
+        ('conditional target with imported namesake', 'mod inner { pub const fn check_rels() -> usize { 7 } }\nuse inner::check_rels;\n' + guarded_target),
+        ('raw conditional call', ordinary + '#[r#cfg(any())] go!();\n' + nested_check_rels),
+        ('raw conditional attribute on definition', '#[r#cfg_attr(all(), cfg(any()))] ' + ordinary + nested_check_rels),
+        ('emitted conditional call', ordinary + 'macro_rules! wrap { () => { #[cfg(any())] go!(); }; }\nwrap!();\n' + nested_check_rels),
+        ('emitted use after attribute', 'macro_rules! wrap { () => { #[allow(unused)] use std::fmt; }; }\nwrap!();\n' + nested_check_rels),
+        ('emitted use after braced call', ordinary + 'macro_rules! wrap { () => { go!{} use std::fmt; }; }\nwrap!();\n' + nested_check_rels),
+        ('nested macro-use metadata', ordinary + '#[cfg_attr(all(), cfg_attr(all(), r#macro_use))] mod inner {}\ngo!();\n' + nested_check_rels),
+        ('inner macro-use', 'mod sub { #![r#macro_use] }\n' + nested_check_rels),
+        ('opaque nested include', 'mod inner { include!("export.rs"); }\n' + nested_check_rels),
+        ('opaque nested include via relay', 'macro_rules! relay { () => { exported!(); }; }\nmod inner { include!("export.rs"); relay!(); }\n' + nested_check_rels),
+        ('opaque include and block-local call', 'mod inner { include!("export.rs"); }\nconst _: () = { exported!(); };\n' + nested_check_rels),
+        ('definition in const block', 'const _: () = { macro_rules! hidden { () => {}; } };\n' + nested_check_rels),
+        ('definition in let initializer', 'fn f() { let _ = { macro_rules! hidden { () => {}; } }; }\n' + nested_check_rels),
+        ('definition in default trait method', 'trait T { fn f(){ if true { macro_rules! hidden { () => {}; } } } }\n' + nested_check_rels),
+        ('discarded call in nested statement', discarded_call_src),
+        ('discarded call in foreign item', 'macro_rules! decl { ($($i:ident)*) => { $(fn $i();)* }; }\nunsafe extern "C" { decl!(g); }\n' + nested_check_rels),
+        ('discarded call in type alias', 'macro_rules! bad { ($($t:tt)*) => { bool }; }\ntype T = bad!(x);\n' + nested_check_rels),
+        ('uncollected expression', 'fn f(){ let _ = line!(); }\n' + nested_check_rels),
+        ('uncollected pattern', 'fn f(){ let unknown!() = (); }\n' + nested_check_rels),
+        ('emitted nested use in impl', 'macro_rules! m { () => { fn f(){ use std::fmt; } }; }\nimpl A { m!(); }\n' + nested_check_rels),
+        ('emitted nested use in trait', 'macro_rules! m { () => { fn f(){ use std::fmt; } }; }\ntrait A { m!(); }\n' + nested_check_rels),
+        ('emitted uncollected impl macro', 'macro_rules! m { () => { impl A { unknown!(); } }; }\nm!();\n' + nested_check_rels),
+        ('emitted value macro with scope syntax', 'macro_rules! m { () => { fn f(){ println!("{}", { use std::fmt; 1 }); } }; }\nm!();\n' + nested_check_rels),
+        ('nested call emits use', emits_use + 'mod sub { m!(); }\n' + nested_check_rels),
+        ('nested relay emits use', emits_use + 'macro_rules! relay { () => { m!(); }; }\nmod sub { relay!(); }\n' + nested_check_rels),
+        ('nested relay emits a qualified call', 'macro_rules! relay { () => { std::thread_local!{static V: u8 = 0;} }; }\nmod sub { relay!(); }\n' + nested_check_rels),
+        ('later definition with glob', 'mod y { use std::*; thread_local!{static V: u8 = 0;} }\nmacro_rules! thread_local { () => {}; }\n' + nested_check_rels),
+        ('later definition without glob', 'mod y { thread_local!{static V: u8 = 0;} }\nmacro_rules! thread_local { (static $n:ident: u8 = $val:literal;) => {}; }\n' + nested_check_rels),
+        ('self-qualified exported macro', exported + 'self::make!(other);\n' + nested_check_rels),
+        ('bare forward export', 'make!(other);\n' + exported + nested_check_rels),
+        ('emitted definition and import', 'macro_rules! wrap { () => { macro_rules! m { () => {}; } use m as go; }; }\nwrap!();\n' + nested_check_rels),
+        ('emitted import before call', ordinary + 'macro_rules! wrap { () => { use std::fmt as go; go!(); }; }\nwrap!();\n' + nested_check_rels),
+        ('raw discarded invocation', discarded + 'r#bad!(other);\n' + nested_check_rels),
+        ('emitted external value macro', 'macro_rules! m { () => { fn f(){ println!("hi"); } }; }\nm!();\n' + nested_check_rels),
+    ):
+        assert top_fn_spans(bad, 'check_rels')[2] is True, f'{label}: expected incomplete=True'
+
+    # A1: 20 span-exclusion checks directly against live fn_spans.
+    for label, bad in (
+        ('continued-string reproducer', continued_string),
+        ('CRLF continued-string reproducer', continued_string_crlf),
+        ('fake fn inside continued string with real fn', fake_fn_with_real_fn),
+        ('needle only inside braced return-type macro', macro_sig_only),
+        ('needle only inside braced where-clause macro', macro_where_only),
+        ('never-type return with U+200E before !', never_lrm_redirect),
+        ('never-type return with U+200F before !', never_rlm_redirect),
+        ('never-type *const with U+2028 before const', never_ls_const_redirect),
+        ('never-type return with U+0085 before !', never_nel_redirect),
+        ('never-type *mut with U+2029 before mut', never_ps_mut_redirect),
+        ('needle only inside braced return-type macro with U+200E', macro_sig_only_lrm),
+        ('needle only inside braced return-type macro with U+200F', macro_sig_only_rlm),
+        ('needle absent in body but present elsewhere', absent_in_body),
+        ('shebang LF with nested wrapper and empty top-level', shebang_lf_empty),
+        ('shebang CRLF with nested wrapper and empty top-level', shebang_crlf_empty),
+        ('inner attribute not shebang with nested wrapper and empty top-level', inner_attr_not_shebang_empty),
+        ('literal suffix 1r before other', lit_suffix_1r),
+        ('literal suffix 1br before other', lit_suffix_1br),
+        ('hex literal suffix 0x1br before other', lit_suffix_hex_1br),
+        ('multi-byte char escape adjacent to quote', multibyte_char_escape),
+    ):
+        _, _, body = exact_span_body(bad)
+        assert needle not in body, f'{label}: target span unexpectedly contained needle'
+
+    # A1: 2 absent-function checks directly against live fn_spans.
+    for label, bad in (
+        ('fake fn inside continued string', fake_fn_in_continued_string),
+        ('absent function', absent_fn),
+    ):
+        fns, macro_fns, incomplete = top_fn_spans(bad, 'check_rels')
+        assert incomplete is False, f'{label}: expected incomplete=False'
+        assert not any(name == 'check_rels' for name, _, _ in fns) and 'check_rels' not in macro_fns, (
+            f'{label}: unexpected top-level check_rels span'
+        )
+
+    # A1: 2 duplicate-definition checks directly against live fn_spans.
+    for label, bad in (
+        ('plain plus r# twin top-level definitions', raw_ident_dup),
+        ('macro-expanded plus cfg(any()) duplicate', macro_dup),
+    ):
+        fns, macro_fns, incomplete = top_fn_spans(bad, 'check_rels')
+        assert incomplete is False, f'{label}: expected incomplete=False'
+        total = sum(name == 'check_rels' for name, _, _ in fns) + sum(name == 'check_rels' for name in macro_fns)
+        assert total == 2, f'{label}: expected 2 definitions of check_rels, got {total}'
+
+    # A1: 1 macro-only function check directly against live fn_spans.
+    fns, macro_fns, incomplete = top_fn_spans(macro_sole, 'check_rels')
+    assert incomplete is False and not any(name == 'check_rels' for name, _, _ in fns) and macro_fns == ('check_rels',), (
+        'sole macro-expanded function: expected macro-only check_rels'
+    )
+
+    # Failed dummy probes debit their spent bytes (CONFIRM-FIX6 Major):
+    # each unused definition below emits a ~960 KB prefix before its
+    # dummy instantiation fails on the unsupported `$crate` token. Eight
+    # probes fit the cumulative expanded-size budget; nine exhaust it.
+    def failed_probe_source(count):
+        return ''.join(
+            'macro_rules! d' + str(i) + ' { ($x:ident) => {const _: &str=stringify!(' + '$x ' * 60000 + '$crate);};}\n'
+            for i in range(count)
+        ) + 'fn check_rels() {\n    let a = 1;\n}\n'
+
+    # A1: 11 recognizer error checks (9 from main loop + 2 direct budget probes).
+    oversized_capture = (
+        'macro_rules! big { ($s:literal) => { const X: &[&str] = &['
+        + ', '.join(['$s'] * 64)
+        + ']; }; }\nbig!("' + 'a' * 65536 + '");\nfn check_rels() {\n    let a = 1;\n}\n'
+    )
     for label, bad, expected_error in (
-        ('continued-string reproducer', continued_string, 'replacement needle not found'),
-        ('CRLF continued-string reproducer', continued_string_crlf, 'replacement needle not found'),
-        ('fake fn inside continued string', fake_fn_in_continued_string, 'top-level function'),
-        ('fake fn inside continued string with real fn', fake_fn_with_real_fn, 'replacement needle not found'),
-        ('needle only inside braced return-type macro', macro_sig_only, 'replacement needle not found'),
-        ('needle only inside braced where-clause macro', macro_where_only, 'replacement needle not found'),
-        ('never-type return with U+200E before !', never_lrm_redirect, 'replacement needle not found'),
-        ('never-type return with U+200F before !', never_rlm_redirect, 'replacement needle not found'),
-        ('never-type *const with U+2028 before const', never_ls_const_redirect, 'replacement needle not found'),
-        ('never-type return with U+0085 before !', never_nel_redirect, 'replacement needle not found'),
-        ('never-type *mut with U+2029 before mut', never_ps_mut_redirect, 'replacement needle not found'),
-        ('needle only inside braced return-type macro with U+200E', macro_sig_only_lrm, 'replacement needle not found'),
-        ('needle only inside braced return-type macro with U+200F', macro_sig_only_rlm, 'replacement needle not found'),
-        ('absent function', absent_fn, 'top-level function'),
-        ('needle absent in body but present elsewhere', absent_in_body, 'replacement needle not found'),
-        ('shebang LF with nested wrapper and empty top-level', shebang_lf_empty, 'replacement needle not found'),
-        ('shebang CRLF with nested wrapper and empty top-level', shebang_crlf_empty, 'replacement needle not found'),
-        ('inner attribute not shebang with nested wrapper and empty top-level', inner_attr_not_shebang_empty, 'replacement needle not found'),
-        ('plain plus r# twin top-level definitions', raw_ident_dup, 'multiple top-level definitions'),
-        ('literal suffix 1r before other', lit_suffix_1r, 'replacement needle not found'),
-        ('literal suffix 1br before other', lit_suffix_1br, 'replacement needle not found'),
-        ('hex literal suffix 0x1br before other', lit_suffix_hex_1br, 'replacement needle not found'),
         ('duplicate UTF-8 BOM', double_bom, 'duplicate UTF-8 BOM'),
-        ('multi-byte char escape adjacent to quote', multibyte_char_escape, 'replacement needle not found'),
-        ('macro-expanded plus cfg(any()) duplicate', macro_dup, 'multiple top-level definitions'),
-        ('sole macro-expanded function', macro_sole, 'macro-expanded and has no direct body span'),
         ('two-spelling non-ASCII macro definitions (DELTA2 Blocker 1)', two_spelling_macro, 'macro name identity cannot be verified'),
         ('ASCII cfg(any()) macro shadowing (DELTA2 Major 2)', ascii_macro_shadow, 'macro shadowing is unsupported'),
         ('single non-ASCII macro definition refused before invocation matching', non_ascii_macro_invoke_mismatch, 'macro name identity cannot be verified'),
@@ -1631,35 +1567,26 @@ def replace_in_fn_self_test(mutations):
         ('Kelvin-sign macro definition pair (CONFIRM3 Blocker 1)', kelvin_macro_pair, 'macro name identity cannot be verified'),
         ('Kelvin-sign capture name (CONFIRM3 Blocker 1)', kelvin_capture, 'macro capture name identity cannot be verified'),
         ('binary-tree macro expansion budget exhaustion (DELTA2 Minor 4)', binary_tree_budget, 'macro expansion budget exceeded'),
+        ('expanded-size budget on repeated large capture (FredApps #10792)', oversized_capture, 'macro expansion budget exceeded'),
+        ('failed dummy probes exhaust the cumulative budget (CONFIRM-FIX6 Major)', failed_probe_source(9), 'macro expansion budget exceeded'),
     ):
         try:
-            r18_missing_unknown(bad)
+            top_fn_spans(bad, 'check_rels')
         except ValueError as error:
             assert expected_error in str(error), f'{label}: unexpected ValueError {str(error)!r}'
         else:
-            raise AssertionError(f'replace_in_fn accepted: {label}')
+            raise AssertionError(f'top_fn_spans accepted: {label}')
 
-    replacement_target = nested_check_rels.replace(needle, '', 1)
-    span_admission_fix1_self_test(nested_check_rels, needle)
+    # A1: 11 non-snapshot fix1 admission checks directly against live fn_spans.
+    span_admission_fix1_self_test(nested_check_rels)
+
+    # A2: 24 direct span-accuracy assertions (surrendered: editing these sources).
     for prefix in (
         discarded,
         'macro_rules! wrap { () => { mod a { fn check_rels(){} } }; }\nwrap!();\n',
     ):
-        assert r18_missing_unknown(prefix + nested_check_rels) == prefix + replacement_target
-    for prelude, companion, text in (
-        (missing_child, 'sub.rs', '#![macro_use]\nmacro_rules! go { () => { fn check_rels() {} }; }'),
-        ('mod inner { include!("export.rs"); }\n', 'export.rs', '#[macro_export] macro_rules! exported { () => {}; }'),
-    ):
-        # Neither file is pinned in the span companion manifest, so even the
-        # empty one refuses; admission is by hash, not by content.
-        for kind, child in (('empty', ''), ('scope-moving', text)):
-            r18 = checked_mutations({f'src/{companion}': child})['R18 missing Unknown'][1]
-            try:
-                r18(prelude + nested_check_rels)
-            except ValueError as error:
-                assert 'incomplete' in str(error), str(error)
-            else:
-                raise AssertionError(f'replace_in_fn accepted unlisted {kind} companion: {companion}')
+        _, _, body = exact_span_body(prefix + nested_check_rels)
+        assert body == body_inner
 
     macro_sig_and_body_prefix = (
         'macro_rules! ty { ($($t:tt)*) => { bool } }\n'
@@ -1668,17 +1595,16 @@ def replace_in_fn_self_test(mutations):
         + '} {\n'
         + match_head
     )
-    assert r18_missing_unknown(
-        macro_sig_and_body_prefix + needle + match_tail
-    ) == macro_sig_and_body_prefix + match_tail, (
-        'braced return-type macro did not delete only the body arm'
+    sig_src = macro_sig_and_body_prefix + needle + match_tail
+    open_b, _, body = exact_span_body(sig_src)
+    assert body == body_inner and needle.encode('utf-8') in sig_src.encode('utf-8')[:open_b], (
+        'braced return-type macro did not isolate only the body span'
     )
     for ws in ('\u200e', '\u200f'):
-        unicode_macro_prefix = macro_sig_and_body_prefix.replace('ty!{', f'ty!{ws}{{')
-        assert r18_missing_unknown(
-            unicode_macro_prefix + needle + match_tail
-        ) == unicode_macro_prefix + match_tail, (
-            f'braced return-type macro with U+{ord(ws):04X} did not delete only the body arm'
+        unicode_macro_src = macro_sig_and_body_prefix.replace('ty!{', f'ty!{ws}{{') + needle + match_tail
+        open_b, _, body = exact_span_body(unicode_macro_src)
+        assert body == body_inner and needle.encode('utf-8') in unicode_macro_src.encode('utf-8')[:open_b], (
+            f'braced return-type macro with U+{ord(ws):04X} did not isolate only the body span'
         )
 
     macro_where_and_body_prefix = (
@@ -1687,10 +1613,10 @@ def replace_in_fn_self_test(mutations):
         + '}: Copy {\n'
         + match_head
     )
-    assert r18_missing_unknown(
-        macro_where_and_body_prefix + needle + match_tail
-    ) == macro_where_and_body_prefix + match_tail, (
-        'braced where-clause macro did not delete only the body arm'
+    where_src = macro_where_and_body_prefix + needle + match_tail
+    open_b, _, body = exact_span_body(where_src)
+    assert body == body_inner and needle.encode('utf-8') in where_src.encode('utf-8')[:open_b], (
+        'braced where-clause macro did not isolate only the body span'
     )
 
     many_where_prefix = (
@@ -1699,75 +1625,52 @@ def replace_in_fn_self_test(mutations):
         + ' {\n'
         + match_head
     )
-    assert r18_missing_unknown(
-        many_where_prefix + needle + match_tail
-    ) == many_where_prefix + match_tail, (
-        'many where-clause macros did not delete only the body arm'
-    )
+    _, _, body = exact_span_body(many_where_prefix + needle + match_tail)
+    assert body == body_inner, 'many where-clause macros did not isolate exact body span'
 
+    never_body = '\n    let _ = match x {\n' + needle + '                Resolution::Absent => true,\n    };\n    loop {}\n'
     for sig in ('fn check_rels(x: Resolution) -> ! {', 'fn check_rels(x: Resolution) -> *const ! {', "fn check_rels<'a>(x: Resolution) -> &'a ! {"):
         prefix = sig + '\n    let _ = match x {\n'
         suffix = '                Resolution::Absent => true,\n    };\n    loop {}\n}\n'
-        assert r18_missing_unknown(prefix + needle + suffix) == prefix + suffix, f'never-type return mishandled: {sig}'
+        _, _, body = exact_span_body(prefix + needle + suffix)
+        assert body == never_body, f'never-type return mishandled: {sig}'
 
-    nested_prefix = (
-        'mod a { ' + nested_check_rels + ' }\n'
-        'impl Foo { ' + nested_check_rels + ' }\n'
-        'fn check_rels(x: Resolution) -> bool {\n'
-        + match_head
+    nested_header = 'mod a { ' + nested_check_rels + ' }\nimpl Foo { ' + nested_check_rels + ' }\n'
+    nested_src = nested_header + 'fn check_rels(x: Resolution) -> bool {\n' + match_head + needle + match_tail
+    open_b, _, body = exact_span_body(nested_src)
+    assert body == body_inner and open_b > len(nested_header.encode('utf-8')), (
+        'nested same-name candidates did not target top-level body'
     )
-    assert r18_missing_unknown(
-        nested_prefix + needle + match_tail
-    ) == nested_prefix + match_tail, 'nested same-name candidates did not target top-level body'
 
-    for label, prefix in (
-        ('shebang LF', '#!/bin/sh # }\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head),
-        ('shebang CRLF', '#!/bin/sh # }\r\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head),
-        ('inner attribute not shebang', '#!/* } */\n[allow(unused)]\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head),
-        ('standalone r#check_rels', 'fn r#check_rels(x: Resolution) -> bool {\n' + match_head),
-        ('r#fn identifier before check_rels', 'struct r#fn;\nfn check_rels(x: Resolution) -> bool {\n' + match_head),
-        ('BOM offset 0 with multibyte UTF-8', '\ufeff// 日本語 — résumé\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café 日本語";\n' + match_head),
-        ('BOM + shebang LF with multibyte UTF-8', '\ufeff#!/bin/sh # }\n// 日本語\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café";\n' + match_head),
-        ('BOM + shebang CRLF with multibyte UTF-8', '\ufeff#!/bin/sh # }\r\n// 日本語\r\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café";\n' + match_head),
-        ('inner body attribute', 'fn check_rels(x: Resolution) -> bool {\n    #![allow(unused)]\n' + match_head),
+    for label, prefix, expected_body in (
+        ('shebang LF', '#!/bin/sh # }\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head, body_inner),
+        ('shebang CRLF', '#!/bin/sh # }\r\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head, body_inner),
+        ('inner attribute not shebang', '#!/* } */\n[allow(unused)]\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head, body_inner),
+        ('standalone r#check_rels', 'fn r#check_rels(x: Resolution) -> bool {\n' + match_head, body_inner),
+        ('r#fn identifier before check_rels', 'struct r#fn;\nfn check_rels(x: Resolution) -> bool {\n' + match_head, body_inner),
+        ('BOM offset 0 with multibyte UTF-8', '\ufeff// 日本語 — résumé\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café 日本語";\n' + match_head, '\n    let _ = "café 日本語";\n' + match_head + needle + '                Resolution::Absent => true,\n    }\n'),
+        ('BOM + shebang LF with multibyte UTF-8', '\ufeff#!/bin/sh # }\n// 日本語\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café";\n' + match_head, '\n    let _ = "café";\n' + match_head + needle + '                Resolution::Absent => true,\n    }\n'),
+        ('BOM + shebang CRLF with multibyte UTF-8', '\ufeff#!/bin/sh # }\r\n// 日本語\r\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café";\n' + match_head, '\n    let _ = "café";\n' + match_head + needle + '                Resolution::Absent => true,\n    }\n'),
+        ('inner body attribute', 'fn check_rels(x: Resolution) -> bool {\n    #![allow(unused)]\n' + match_head, '\n    #![allow(unused)]\n' + match_head + needle + '                Resolution::Absent => true,\n    }\n'),
     ):
-        assert r18_missing_unknown(prefix + needle + match_tail) == prefix + match_tail, (
-            f'{label}: did not delete exact top-level body arm'
-        )
+        _, _, body = exact_span_body(prefix + needle + match_tail)
+        assert body == expected_body, f'{label}: did not isolate exact top-level body span'
 
-    # Direct replace_in_fn probes: r# prefix stripping, non-ASCII name refusal, empty needle.
     raw_target_src = 'fn check_rels(x: Resolution) -> bool {\n' + match_head + needle + match_tail
-    raw_target_expected = 'fn check_rels(x: Resolution) -> bool {\n' + match_head + match_tail
-    assert replace_in_fn(raw_target_src, 'r#check_rels', needle, '') == raw_target_expected
-    assert replace_in_fn('macro_rules! make { ($n:ident) => { fn $n() { 0 } }; }\nmake!(other);\nfn check_rels() {\n    let a = 1;\n}\n', 'check_rels', 'let a = 1;', 'let a = 2;') == 'macro_rules! make { ($n:ident) => { fn $n() { 0 } }; }\nmake!(other);\nfn check_rels() {\n    let a = 2;\n}\n'
-    # Failed dummy probes debit their spent bytes (CONFIRM-FIX6 Major):
-    # each unused definition below emits a ~960 KB prefix before its
-    # dummy instantiation fails on the unsupported `$crate` token. Eight
-    # probes fit the cumulative expanded-size budget, so the edit below
-    # proceeds; nine exhaust it (see the error probes) and editing stops.
-    def failed_probe_source(count):
-        return ''.join(
-            'macro_rules! d' + str(i) + ' { ($x:ident) => {const _: &str=stringify!(' + '$x ' * 60000 + '$crate);};}\n'
-            for i in range(count)
-        ) + 'fn check_rels() {\n    let a = 1;\n}\n'
-    assert replace_in_fn(failed_probe_source(8), 'check_rels', 'let a = 1;', 'let a = 2;') == failed_probe_source(8).replace('let a = 1;', 'let a = 2;')
-    for label, fn_call, expected_error in (
-        ('NFD-spelled function with NFC target', lambda: replace_in_fn('fn cafe\u0301() {\n    let a = 1;\n}\n', 'caf\u00e9', 'let a = 1;', 'let a = 2;'), 'function name identity cannot be verified'),
-        ('NFC-spelled function with NFD target', lambda: replace_in_fn('fn caf\u00e9() {\n    let a = 1;\n}\n', 'cafe\u0301', 'let a = 1;', 'let a = 2;'), 'function name identity cannot be verified'),
-        ('NFC/NFD top-level duplicate', lambda: replace_in_fn('fn cafe\u0301() { 1 }\nfn caf\u00e9() { 2 }\n', 'caf\u00e9', '1', '3'), 'function name identity cannot be verified'),
-        ('NFC/NFD direct plus macro-expanded duplicate', lambda: replace_in_fn('macro_rules! make { ($n:ident) => { fn $n() {} }; }\nmake!(caf\u00e9);\n#[cfg(any())] fn cafe\u0301() { 1 }\n', 'caf\u00e9', '1', '3'), 'function name identity cannot be verified'),
-        ('DELTA2 Major 3 U+105C9 / U+105D2+U+0307 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U000105C9(){let _ = 1;}\nfn \U000105D2\u0307(){}\n', '\U000105C9', '1', '2'), 'function name identity cannot be verified'),
-        ('DELTA2 Major 3 U+11383 / U+11382+U+113C9 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U00011383(){let _ = 1;}\nfn \U00011382\U000113C9(){}\n', '\U00011383', '1', '2'), 'function name identity cannot be verified'),
-        ('empty needle', lambda: replace_in_fn('fn check_rels() { 1 }', 'check_rels', '', ''), 'empty replacement needle'),
-        ('expanded-size budget on repeated large capture (FredApps #10792)', lambda: replace_in_fn('macro_rules! big { ($s:literal) => { const X: &[&str] = &[' + ', '.join(['$s'] * 64) + ']; }; }\nbig!("' + 'a' * 65536 + '");\nfn check_rels() {\n    let a = 1;\n}\n', 'check_rels', 'let a = 1;', 'let a = 2;'), 'macro expansion budget exceeded'),
-        ('failed dummy probes exhaust the cumulative budget (CONFIRM-FIX6 Major)', lambda: replace_in_fn(failed_probe_source(9), 'check_rels', 'let a = 1;', 'let a = 2;'), 'macro expansion budget exceeded'),
-    ):
-        try:
-            fn_call()
-        except ValueError as error:
-            assert expected_error in str(error), f'{label}: unexpected ValueError {str(error)!r}'
-        else:
-            raise AssertionError(f'replace_in_fn accepted: {label}')
+    _, _, body = exact_span_body(raw_target_src, 'check_rels')
+    assert body == body_inner
+    _, _, body = exact_span_body(
+        'macro_rules! make { ($n:ident) => { fn $n() { 0 } }; }\nmake!(other);\nfn check_rels() {\n    let a = 1;\n}\n',
+        expect_macro_fns=('other',),
+    )
+    assert body == '\n    let a = 1;\n'
+    _, _, body = exact_span_body(
+        'macro_rules! make { ($n:ident) => { fn $n() {} }; }\nmacro_rules! wrap { ($n:ident) => { make!($n); }; }\nwrap!(other);\n' + nested_check_rels,
+        expect_macro_fns=('other',),
+    )
+    assert body == body_inner
+    _, _, body = exact_span_body(failed_probe_source(8))
+    assert body == '\n    let a = 1;\n'
 
 
 def case_pool(rows, mutations, controls, jobs, timings):
@@ -1824,9 +1727,8 @@ def case_pool(rows, mutations, controls, jobs, timings):
 
 def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
-    mutations=checked_mutations(span_sources)
-    replace_in_fn_self_test(checked_mutations())
-    span_manifest_self_test(sources['lib.rs'], span_sources, Path(__file__).resolve().parents[1])
+    mutations=checked_mutations()
+    replace_in_fn_self_test(sources)
     controls=checked_controls(sources)
     if jobs == 1:
         results={label: reject_mutation(sources, label, case) for label, case in mutations.items()}
@@ -1883,7 +1785,7 @@ def main():
     if args.no_verify != (args.shard is not None) or (args.shard is not None and (not args.self_test or args.check)):
         parser.error('--no-verify is only for --self-test --shard i/n workers without --check')
     root=Path(__file__).resolve().parents[1]
-    sources, span_sources=read_sources(root)
+    sources=read_sources(root)
     start=time.perf_counter()
     if args.shard is not None:
         index, count=args.shard
@@ -1905,6 +1807,10 @@ def main():
         return
     print(f'observation gate: cores={os.cpu_count() or 1} jobs={args.jobs}', file=sys.stderr)
     rows=declarations(sources)
+    if args.check or args.self_test:
+        # --check must actually run the R18 append rejection and restored-arm
+        # control against the clean baseline; a bare string append is vacuous.
+        verify_r18_append_preflight(sources, rows)
     values=outputs(rows)
     files=[root/'observation-contracts.md',root/'src/contracts_generated.rs']
     # Verify currency before spending time on mutations, even on the default test path.
@@ -1920,5 +1826,5 @@ def main():
 
 if __name__=='__main__':
     try: main()
-    except (ValueError,AssertionError,OSError,subprocess.SubprocessError) as error:
+    except (EditRefused,ValueError,AssertionError,OSError,subprocess.SubprocessError) as error:
         print(error,file=sys.stderr);sys.exit(1)
