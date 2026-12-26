@@ -29,11 +29,24 @@ fn an_underlined_picture_has_its_underline_in_room_below_it() {
     assert!(drawn.is_empty(), "{drawn:?}");
     for u in Underline::ALL.into_iter().filter(|u| *u != Underline::None) {
         let d = doc(u);
-        let ((base, height), drawn) = line(&d, &lay(&d));
+        let l = lay(&d);
+        let ((base, height), drawn) = line(&d, &l);
         assert!(height > plain_height + 2.0, "{u:?}: {height} over {plain_height}");
         let [(x0, y0, x1, y1)] = drawn[..] else { panic!("{u:?}: {drawn:?}") };
         assert!((x1 - x0 - 80.0).abs() < 0.01 && y0 == y1, "{u:?}: as wide as the picture: {drawn:?}");
         assert!(y0 > base && y0 < base + height - 40.0, "{u:?}: in the room below the picture: {y0} below {base}");
+        // The whole stroke, not only its centre, stays in that room (as the renderer draws it).
+        let strokes: Vec<(f32, display::Stroke)> = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default())
+            .into_iter()
+            .filter_map(|i| if let display::Draw::Line { width, stroke, .. } = i { Some((width, stroke)) } else { None })
+            .collect();
+        let [(width, stroke)] = strokes[..] else { panic!("{u:?}: {strokes:?}") };
+        let reach = match stroke {
+            display::Stroke::Double => width * 1.2,
+            display::Stroke::Wave => (width * 1.2).max(0.8) + width * 0.4,
+            _ => width / 2.0,
+        };
+        assert!(y0 + reach <= base + height - 40.0, "{u:?}: the stroke ends within the line: {y0} + {reach} under {base} + {height} - 40");
     }
 }
 

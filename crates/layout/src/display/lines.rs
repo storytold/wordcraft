@@ -330,7 +330,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                     let uy = base - ushift + st.size * 0.12;
                     let ucolor = rc.underline_color.unwrap_or(color);
                     if underline == Underline::Words {
-                        let words = word_spans(pl, line, (k0, k1), x, (x0, x1));
+                        let words = word_spans(pl, ctx.para, line, (k0, k1), x, (x0, x1));
                         for (a, b) in words {
                             out.push(Draw::Line { x0: a, y0: uy, x1: b, y1: uy, width: thick, color: ucolor, stroke: Stroke::Solid, alpha, text_bg });
                         }
@@ -360,6 +360,12 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
+/// Whether `c` is an inline picture (or other drawing) with room on its line, not an equation, a
+/// check box or a field.
+fn is_inline_picture(c: &crate::para::Cluster, para: Option<&Paragraph>) -> bool {
+    matches!(c.kind, ClKind::Object(o) if c.adv > 0.0 && para.and_then(|p| p.objects.get(o)).is_some_and(InlineObject::is_drawing))
+}
+
 /// The clusters of a run each underline spans, with how far above the baseline it is drawn from.
 ///
 /// An inline picture stays on its run's baseline, raised or lowered only by its position, not by
@@ -372,11 +378,7 @@ fn underline_parts(
     underlined: bool,
 ) -> Vec<(usize, usize, f32)> {
     let (pl, rc) = (ctx.pl, &st.rc);
-    let is_picture = |k: usize| {
-        pl.clusters.get(k).is_some_and(
-            |c| matches!(c.kind, ClKind::Object(o) if c.adv > 0.0 && ctx.para.and_then(|p| p.objects.get(o)).is_some_and(InlineObject::is_drawing)),
-        )
-    };
+    let is_picture = |k: usize| pl.clusters.get(k).is_some_and(|c| is_inline_picture(c, ctx.para));
     let mut parts: Vec<(usize, usize, f32)> = Vec::new();
     if underlined && rc.vert_align != wordcraft_doc::props::VertAlign::Baseline && (k0..k1).any(is_picture) {
         let picture_shift = if rc.position.is_finite() { rc.position.clamp(-1584.0, 1584.0) } else { 0.0 };
@@ -437,7 +439,14 @@ fn emphasis_mark(mark: wordcraft_doc::props::EmphasisMark, cx: f32, base: f32, s
 /// The words among clusters `k0..k1` that lie inside `(x0, x1)`, as their left and right edges:
 /// a Words underline draws one line per word, since flat-ended lines per letter would show seams
 /// where they meet.
-fn word_spans(pl: &ParaLayout, line: &crate::para::Line, (k0, k1): (usize, usize), x: f32, (x0, x1): (f32, f32)) -> Vec<(f32, f32)> {
+fn word_spans(
+    pl: &ParaLayout,
+    para: Option<&Paragraph>,
+    line: &crate::para::Line,
+    (k0, k1): (usize, usize),
+    x: f32,
+    (x0, x1): (f32, f32),
+) -> Vec<(f32, f32)> {
     let mut words: Vec<(f32, f32)> = Vec::new();
     // A space ends a word even when condensed spacing leaves it no width.
     let mut apart = true;
@@ -448,7 +457,7 @@ fn word_spans(pl: &ParaLayout, line: &crate::para::Line, (k0, k1): (usize, usize
             continue;
         }
         // An inline picture is part of a word (Word underlines it under Words underline, too).
-        if c.kind != ClKind::Text && !(matches!(c.kind, ClKind::Object(_)) && c.adv > 0.0) {
+        if c.kind != ClKind::Text && !is_inline_picture(c, para) {
             apart = true;
             continue;
         }
