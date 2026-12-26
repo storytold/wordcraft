@@ -1596,3 +1596,27 @@ fn odt_export_gives_header_positional_tabs_a_stop() {
     let tabs = first_tabs(&header.blocks);
     assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == wordcraft_doc::props::TabAlign::Right), "{tabs:?}");
 }
+
+/// The RTF reader and writer live in craft-rtf. Paragraph direction must also survive
+/// WordCraft's two document conversions, including a direction reset in the same file.
+#[test]
+fn rtf_paragraph_direction_survives_the_wordcraft_round_trip() {
+    // No `\pard` before `\ltrpar`: paragraph settings carry over `\par`, so only that word turns
+    // the second paragraph back. Only `\pard` turns the fourth one back.
+    let source = br#"{\rtf1\ansi\pard\rtlpar RTL\par\ltrpar LTR\par\rtlpar RTL\par\pard plain\par}"#;
+    let directions = |doc: &Document| {
+        doc.body
+            .iter()
+            .filter_map(|block| match &**block {
+                Block::Para(p) => Some(p.props.bidi.unwrap_or(false)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let doc = import("rtf", source).unwrap().unwrap();
+    assert_eq!(directions(&doc), [true, false, true, false]);
+    let bytes = export("rtf", &doc).unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&bytes).matches(r"\rtlpar").count(), 2);
+    let reopened = import("rtf", &bytes).unwrap().unwrap();
+    assert_eq!(directions(&reopened), directions(&doc));
+}
