@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::props::{CellProps, CharProps, RowProps, TableProps};
-use wordcraft_doc::{Block, Blocks, Document, Path, PermRange, Pos, StoryRef};
+use wordcraft_doc::{Block, Blocks, ContentControl, ControlKind, Document, Path, PermRange, Pos, StoryRef};
 
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
@@ -494,9 +494,9 @@ enum Piece {
     Text(String, CharProps),
     Object(Option<InlineObject>),
     /// A marker of a content control that stays in the form (filling in forms): the fields
-    /// themselves are protected content, only their interiors are open. The control's own
-    /// state (a ticked box, a placeholder that is gone) is not compared.
-    Field,
+    /// themselves are protected content, only their interiors are open. The start marker says
+    /// which field it is ([`field`]).
+    Field(Option<Box<ContentControl>>),
     Mark(Box<wordcraft_doc::ParaProps>, CharProps),
     /// Tables nested deeper than the paragraph walk reaches, compared as a whole.
     Deep(String),
@@ -513,6 +513,20 @@ enum Piece {
 /// stays ordinary protected content, and the text after it stays protected.
 fn paired_control_markers(doc: &Document, story: StoryRef) -> HashSet<(Path, usize)> {
     doc.control_ranges(story).into_iter().flat_map(|r| [(r.start.path, r.start.off), (r.end.path, r.end.off)]).collect()
+}
+
+/// A field of a form without what filling it in changes: a ticked box, a chosen item or date, and
+/// whether its placeholder still shows.
+fn field(control: &ContentControl) -> ContentControl {
+    let mut field = control.clone();
+    field.showing_placeholder = false;
+    match &mut field.kind {
+        ControlKind::CheckBox { checked, .. } => *checked = false,
+        ControlKind::ComboBox { last_value, .. } | ControlKind::DropDown { last_value, .. } => last_value.clear(),
+        ControlKind::Date { full_date, .. } => full_date.clear(),
+        _ => {}
+    }
+    field
 }
 
 /// Everything outside the editable regions, in order.
@@ -570,7 +584,7 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
                                     // A field that is not inside another's interior must stay.
                                     if !in_hole(&open, &fillable) {
-                                        out.push(Piece::Field);
+                                        out.push(Piece::Field(Some(Box::new(field(control)))));
                                     }
                                     fillable.push(control.lock.can_edit());
                                     boundary = true;
@@ -579,7 +593,7 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
                                     fillable.pop();
                                     if !in_hole(&open, &fillable) {
-                                        out.push(Piece::Field);
+                                        out.push(Piece::Field(None));
                                     }
                                     boundary = true;
                                 }

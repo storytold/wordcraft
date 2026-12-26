@@ -176,7 +176,7 @@ impl Session {
                 self.redo.clone(),
                 self.typing_open,
                 self.undo_evicted,
-                self.column.clone(),
+                (self.column.clone(), self.column_mode),
             ))
         } else {
             None
@@ -357,7 +357,7 @@ impl Session {
                     self.typing_open = t;
                     // The steps the command pushed out are back, so they no longer count as gone.
                     self.undo_evicted = ev;
-                    self.column = c;
+                    (self.column, self.column_mode) = c;
                     // Its step is gone with them: its undo group has none to merge into.
                     if pushed {
                         self.join_anchor = false;
@@ -495,7 +495,7 @@ impl Session {
             // it, and `document_id` catches any other that does (through
             // `set_document`, which starts a new history the old one must not overwrite).
             let unchanged = |s: &Session| match (before_doc, pending_before) {
-                (Some((doc, sel, _, _, _, _, column)), Some(pending)) => {
+                (Some((doc, sel, _, _, _, _, (column, _))), Some(pending)) => {
                     !replaces_document
                         && s.document_id == document_id_before
                         && s.unchanged(doc, sel, column, pending)
@@ -677,7 +677,7 @@ impl Session {
                         self.redo = r;
                         self.typing_open = t;
                         self.undo_evicted = ev;
-                        self.column = c;
+                        (self.column, self.column_mode) = c;
                     }
                     // The command failed, so the tracked move it would have dropped is still
                     // there: the paste after it is a move, as it was before the command.

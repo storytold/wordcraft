@@ -383,8 +383,8 @@ pub fn take_whole_check_box(s: &mut Session) {
 /// The mark of check box `r`, and whether it is marked as deleted: the first of the box's two
 /// symbols in the control. Other text, a picture or another control can stand beside it (the caret
 /// is still in there after Developer › Check Box). A file can show a symbol that the control
-/// doesn't name: then it is the first text. What is marked as deleted counts only where nothing
-/// else does.
+/// doesn't name: then it is the first text. Of the symbols, and of the text, what is marked as
+/// deleted counts only where nothing else is left.
 fn mark_of(s: &Session, controls: &[ControlRange], r: &ControlRange) -> Option<(Pos, bool)> {
     let ControlKind::CheckBox { checked_char, unchecked_char, .. } = r.control.kind else { return None };
     // A symbol font's character is stored as the font's code, or as U+F000 plus that code (see
@@ -403,7 +403,7 @@ fn mark_of(s: &Session, controls: &[ControlRange], r: &ControlRange) -> Option<(
         for (run, props) in p.run_ranges() {
             let from = run.start.max(start);
             for (i, c) in p.text.get(from..run.end.min(end)).unwrap_or_default().char_indices() {
-                let rank = (props.del.is_some(), !symbols.contains(&code(c)));
+                let rank = (!symbols.contains(&code(c)), props.del.is_some());
                 if c == OBJ || mark.as_ref().is_some_and(|(best, _)| *best <= rank) {
                     continue;
                 }
@@ -414,7 +414,7 @@ fn mark_of(s: &Session, controls: &[ControlRange], r: &ControlRange) -> Option<(
             }
         }
     }
-    mark.map(|((deleted, _), at)| (at, deleted))
+    mark.map(|((_, deleted), at)| (at, deleted))
 }
 
 /// Before a deletion of `a..b`: refuse deleting a control that can't be deleted, or editing
@@ -1210,6 +1210,65 @@ mod editing_tests {
         assert_eq!(boxes(&s), 1);
     }
 
+    /// A field of a form stays the field that it is: another one can't be pasted over it, also when it looks the same.
+    #[test]
+    fn a_form_refuses_another_field_in_place_of_a_check_box() {
+        for other in ["a date", "another box without a name", "a choice of another group"] {
+            // `Agree `, a box, `now`, the other field: only its number or its group tells the last two from the box.
+            let mut s = Session::new(wordcraft_doc::Document::from_text("Agree now"));
+            select(&mut s, 6, 6);
+            run(&mut s, "developer.checkBox", json!({}));
+            run(&mut s, "caret.docEnd", json!({}));
+            let command = if other == "a date" { "developer.datePicker" } else { "developer.checkBox" };
+            run(&mut s, command, json!({}));
+            if other == "a choice of another group" {
+                let line = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+                let controls = line.objects.iter_mut().filter_map(|object| match object {
+                    wordcraft_doc::InlineObject::ControlStart { control } => Some(control),
+                    _ => None,
+                });
+                for (control, group) in controls.zip(["yes", "no"]) {
+                    control.id = None;
+                    control.radio = Some(wordcraft_doc::control::RadioState { group: group.into(), ..Default::default() });
+                }
+            }
+            let ranges = s.doc.control_ranges(StoryRef::Body);
+            assert_eq!(ranges.len(), 2, "{other}");
+            select(&mut s, ranges[1].start.off, ranges[1].end.off + 3);
+            run(&mut s, "edit.copy", json!({}));
+            run(&mut s, "review.restrict", json!({"mode": "forms"}));
+            select(&mut s, 6, 15);
+            let before = s.doc.clone();
+            assert!(s.run("edit.paste", &json!({})).is_err(), "{other} in place of the box");
+            assert_eq!(s.doc, before, "{other}");
+        }
+    }
+
+    /// Filling in a form changes what its fields hold and not which fields they are.
+    #[test]
+    fn a_form_takes_what_is_filled_in() {
+        let mut s = agree();
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.dropDown", json!({"tag": "size", "items": ["Small", "Large"]}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.datePicker", json!({"tag": "when", "format": "yyyy-MM-dd"}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.plainText", json!({"tag": "name"}));
+        run(&mut s, "review.restrict", json!({"mode": "forms"}));
+        run(&mut s, "developer.toggleCheckBox", json!({"control": "ok", "value": false}));
+        run(&mut s, "developer.chooseItem", json!({"control": "size", "value": "Large"}));
+        run(&mut s, "developer.setDate", json!({"control": "when", "date": "2026-10-12"}));
+        let name = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "name").unwrap();
+        s.sel = crate::Selection::caret(Pos { off: name.start.off + 3, ..name.start });
+        run(&mut s, "text.insert", json!({"text": "Ada"}));
+        assert_eq!(text(&s), "Agree \u{2610}nowLarge2026-10-12Ada");
+        for _ in 0..3 {
+            run(&mut s, "text.backspace", json!({}));
+        }
+        let name = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "name").unwrap();
+        assert!(name.control.showing_placeholder, "the emptied field shows its placeholder again");
+    }
+
     #[test]
     fn a_check_box_cut_from_in_front_comes_back_as_a_check_box() {
         for (cut, back) in [("edit.cut", "edit.paste"), ("edit.spike", "edit.insertSpike")] {
@@ -1289,6 +1348,21 @@ mod editing_tests {
         assert_eq!(boxes(&s), 0);
     }
 
+    /// The keyboard's block selection is still on after a refusal: the arrow keys go on moving its corner.
+    #[test]
+    fn a_refused_deletion_leaves_the_column_mode_on() {
+        let (mut s, _) = two_rows();
+        run(&mut s, "developer.properties", json!({"control": "first", "lockDelete": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        run(&mut s, "select.column", json!({"on": true}));
+        run(&mut s, "caret.end", json!({}));
+        for (key, rows) in [("caret.down", 2), ("caret.up", 1)] {
+            let block = run(&mut s, key, json!({}));
+            assert_eq!((block["columnMode"].as_bool(), block["rows"].as_array().map(Vec::len)), (Some(true), Some(rows)), "{key}: {block}");
+            refused(&mut s, "text.delete", json!({}), "can't be deleted");
+        }
+    }
+
     #[test]
     fn the_keys_step_over_a_check_box_that_is_marked_as_deleted() {
         let mut s = agree();
@@ -1306,6 +1380,23 @@ mod editing_tests {
         run(&mut s, "review.trackChanges", json!({"value": false}));
         select(&mut s, 9, 9);
         refused(&mut s, "text.delete", json!({}), CLICK);
+    }
+
+    /// The box's own symbol is its mark, also when it is marked as deleted and other text beside it is not.
+    #[test]
+    fn text_beside_a_check_box_mark_that_is_marked_as_deleted_can_be_deleted() {
+        let mut s = agree();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        select(&mut s, 6, 15);
+        run(&mut s, "text.delete", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        let line = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        line.insert_text(12, "Yes", &wordcraft_doc::CharProps::default()).unwrap();
+        select(&mut s, 9, 12);
+        refused(&mut s, "text.delete", json!({}), CLICK);
+        select(&mut s, 12, 15);
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(text(&s), "Agree \u{2612}now");
     }
 
     /// Text can stand in the control in front of the mark: a link that is put in right after
