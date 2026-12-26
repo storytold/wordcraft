@@ -170,6 +170,12 @@ fn language_dialog_marks_the_selection() {
     assert_eq!(language_name("xx-YY"), "xx-YY", "an unknown tag shows as itself");
 }
 
+#[test]
+fn cleanup_language_command_opens_its_dialog() {
+    let mut app = app();
+    assert_eq!(app.run("review.cleanupLanguages", json!({})).unwrap(), json!({"pending":"cleanupLanguages"}));
+}
+
 /// #2717: language and no-proof can come from defaults or either kind of style.
 #[test]
 fn language_dialog_reads_inherited_proofing() {
