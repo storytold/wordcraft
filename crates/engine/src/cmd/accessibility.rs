@@ -464,39 +464,45 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
 }
 
 impl Checker<'_> {
-    /// A repeated label/prose pattern provides stronger evidence than a single prominent line.
+    /// A repeated label/prose pattern provides stronger evidence than a single prominent line. Labels stacked over the
+    /// same prose ("Part one", "Chapter 1") are each matched by their size, with the labels of earlier prose only.
     fn visual_headings(&mut self) {
         let doc = self.doc;
-        let mut pending = None;
-        let mut previous: Option<(usize, f32, bool)> = None;
+        let same = |a: f32, b: f32| (a - b).abs() < 0.1;
+        let mut pending: Vec<(usize, f32)> = Vec::new();
+        // Labels of the prose so far, by size: the block, the size and whether it was reported.
+        let mut previous: Vec<(usize, f32, bool)> = Vec::new();
         for (index, block) in doc.body.iter().enumerate() {
             match block.as_para().and_then(|para| visual_heading_paragraph(doc, para)) {
-                Some(VisualParagraph::Label(size)) => {
-                    if pending.replace((index, size)).is_some() {
-                        previous = None;
-                    }
-                }
+                Some(VisualParagraph::Label(size)) => pending.push((index, size)),
                 Some(VisualParagraph::Prose { size: prose_size, substantial }) => {
                     if !substantial {
                         continue;
                     }
-                    let Some((at, size)) = pending.take() else { continue };
-                    if size < prose_size * 1.25 {
-                        previous = None;
-                        continue;
-                    }
-                    let matched = previous.filter(|&(_, last_size, _)| (size - last_size).abs() < 0.1);
-                    if let Some((last, _, reported)) = matched {
-                        if !reported {
-                            self.visual_heading_at(last);
+                    let mut labels = Vec::with_capacity(pending.len());
+                    for (at, size) in pending.drain(..) {
+                        if size < prose_size * 1.25 {
+                            previous.retain(|&(_, last_size, _)| !same(size, last_size));
+                            continue;
                         }
-                        self.visual_heading_at(at);
+                        let mut matched = false;
+                        for (last, _, reported) in previous.iter_mut().filter(|(_, last_size, _)| same(size, *last_size)) {
+                            matched = true;
+                            if !std::mem::replace(reported, true) {
+                                self.visual_heading_at(*last);
+                            }
+                        }
+                        if matched {
+                            self.visual_heading_at(at);
+                        }
+                        labels.push((at, size, matched));
                     }
-                    previous = Some((at, size, matched.is_some()));
+                    previous.retain(|&(_, last_size, _)| !labels.iter().any(|&(_, size, _)| same(size, last_size)));
+                    previous.append(&mut labels);
                 }
                 None => {
-                    pending = None;
-                    previous = None;
+                    pending.clear();
+                    previous.clear();
                 }
             }
         }
@@ -970,6 +976,25 @@ mod tests {
         let mut interrupted = Document::from_text(&text);
         style_heading_labels(&mut interrupted, &[0, 3], 20.0);
         assert!(visual_heading_paths(interrupted).is_empty(), "blank paragraphs break the repeated pattern");
+    }
+
+    #[test]
+    fn accessibility_reports_stacked_visual_heading_labels() {
+        let text = ["Part one", "Chapter 1", PROSE, "Part two", "Chapter 2", PROSE].join("\n");
+        let mut hierarchical = Document::from_text(&text);
+        style_heading_labels(&mut hierarchical, &[0, 3], 20.0);
+        style_heading_labels(&mut hierarchical, &[1, 4], 16.0);
+        assert_eq!(visual_heading_paths(hierarchical), [json!([0]), json!([3]), json!([1]), json!([4])]);
+
+        let mut same_size = Document::from_text(&text);
+        style_heading_labels(&mut same_size, &[0, 1, 3, 4], 20.0);
+        assert_eq!(visual_heading_paths(same_size), [json!([0]), json!([1]), json!([3]), json!([4])]);
+
+        // The labels of one stack say nothing about each other: a title block over the only prose is no pattern.
+        let mut title_block = heading_fixture(&["Quarterly report"]);
+        title_block.body.insert(1, wordcraft_doc::para_block(Paragraph::with_text("Finance team", CharProps::default())));
+        style_heading_labels(&mut title_block, &[0, 1], 20.0);
+        assert!(visual_heading_paths(title_block).is_empty());
     }
 
     #[test]
