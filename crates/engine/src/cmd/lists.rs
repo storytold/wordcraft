@@ -305,6 +305,18 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         }
         None => Arc::make_mut(&mut s.doc.numbering).try_add_levels(name, levels.clone())?,
     };
+    // Skipped blank paragraphs that were in a list before this command: only those have numbering to
+    // clear. Worked out before the styles are linked below, so a blank paragraph that is numbered
+    // only by a style linked in this call is left alone (a direct "no list" would override the link).
+    let apply = p::bool(v, "apply").unwrap_or(true);
+    let (list_paths, blank_paths) = if apply { super::para::list_target_paths(s) } else { Default::default() };
+    let blank_paths: Vec<_> = {
+        let story = s.sel.ordered().0.story;
+        blank_paths
+            .into_iter()
+            .filter(|path| s.doc.para(story, path).is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)))
+            .collect()
+    };
     // Levels linked to a paragraph style number every paragraph in that style.
     let mut linked = Vec::new();
     for (i, l) in levels.iter().enumerate() {
@@ -320,8 +332,8 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         linked.append(&mut inherited);
         touch_styles(s, &linked)?;
     }
-    if p::bool(v, "apply").unwrap_or(true) {
-        super::para::fmt_list(s, &|pp| {
+    if apply {
+        super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
             // Paragraphs already in a list keep their level.
             let level = pp.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
             pp.numbering = Some(NumRef { num, level });

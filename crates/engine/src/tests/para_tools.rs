@@ -548,6 +548,19 @@ fn numbering_below_a_numbered_heading_starts_its_own_list() {
 }
 
 #[test]
+fn defining_a_list_linked_to_a_style_leaves_blank_paragraphs_of_that_style_numbered_by_it() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    for path in s.doc.para_paths(StoryRef::Body) {
+        s.doc.para_mut(StoryRef::Body, &path).unwrap().props.style = Some("Heading1".into());
+    }
+    select_all(&mut s);
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    assert_eq!(listed(&s), [true; 3], "the style numbers every paragraph in it");
+    let blank = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(blank.props.numbering, None, "the blank paragraph gets no direct numbering that would override the style");
+}
+
+#[test]
 fn defining_a_list_skips_blank_paragraphs_when_enabled() {
     // Define New Bullet
     let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
