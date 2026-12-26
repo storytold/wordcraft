@@ -756,16 +756,16 @@ fn box_float_table_rect(
     let v_align = if frame.is_none() && matches!(f.v_rel, Anchor::Page | Anchor::Margin) { None } else { f.v_align };
     let x = place.x(h_area, f.x, w, PageFrame::h_align(frame.as_ref(), f.h_align));
     let mut r = Rect::new(x, align_in(v_area, y_off, h, v_align), w, h);
+    let [dl, dt, dr, db] = f.dist_from_text();
+    let mut text_left = h_area.0 - place.shift;
     // Word doesn't raise a table above the top of the cell it is nested in. Its PDFs show that in
     // cells without a top margin; that one may reach into the margin, as sideways, isn't checked.
-    if let Some((_, _, top)) = place.cell_edges {
+    if let Some((left, right, top)) = place.cell_edges {
         r.y = r.y.max(top);
+        // Moved clear of another table, it stays inside the cell too.
+        text_left = keep_in_cell(text_left + dl, w, left, right) - dl;
     }
-    r = clear_of_float_tables(r, f, place.modern, h_area.0 - place.shift, float_tables);
-    if let (None, Some((left, right, _))) = (f.h_align, place.cell_edges) {
-        r.x = keep_in_cell(r.x, w, left, right);
-    }
-    let [dl, dt, dr, db] = f.dist_from_text();
+    r = clear_of_float_tables(r, f, place.modern, text_left, float_tables);
     (r, r.inset(-dl, -dt, -dr, -db))
 }
 

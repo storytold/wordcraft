@@ -116,6 +116,18 @@ fn a_nested_table_raised_over_more_than_the_line_before_it_leaves_the_text_and_t
     assert!((lead - 2.0 * LINE - 5.0).abs() < 0.01 && (below - lead - LINE).abs() < 0.01, "the line goes below the table: {lead}, {below}");
 }
 
+/// Kept inside the cell, a table that goes below one float doesn't end up on the next one.
+#[test]
+fn a_nested_table_kept_inside_its_cell_stays_clear_of_every_float() {
+    let mut wide = float("Wide", 195.0, 0.0, (0.0, 0.0), false);
+    let Block::Table(t) = Arc::make_mut(&mut wide) else { panic!("table") };
+    t.props.borders = Some(Borders { left: Some(Border { style: BorderStyle::Single, width: 12.0, color: None, space: 0.0 }), ..Default::default() });
+    let blocks = vec![float("First", 100.0, 0.0, (0.0, 0.0), false), float("Low", 25.0, 0.0, (-30.0, 20.0), false), wide, para("", None)];
+    let l = cell(15, 30.0, blocks);
+    let (low, wide) = (at(&l, &inside(1)).1, at(&l, &inside(2)).1);
+    assert!(wide >= low + LINE - 0.01, "the wide table at {wide} covers the one at {low}");
+}
+
 /// docxide-pdf `nested-final-mark-modern-y-33-n1`: a table raised out of the top of its cell stays
 /// at the cell's top; one that fits in the cell's top margin is raised into it.
 #[test]
