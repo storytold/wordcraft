@@ -49,7 +49,11 @@ jobs:
               continue
             fi
             while read -r id size key; do
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+              # An entry can be gone by its turn, for example because GitHub evicted it.
+              if ! gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; then
+                echo "::warning::could not delete $key; the next run tries again"
+                continue
+              fi
               echo "deleted $key ($((size / 1000000)) MB)"
             done <<< "$entries"
           done
