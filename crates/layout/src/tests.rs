@@ -13,6 +13,7 @@ mod cell_para_shading;
 mod combining_marks;
 mod comment_shading;
 mod complex;
+mod float_push;
 mod float_space_before;
 mod float_top;
 mod footer_legacy_float;
@@ -11634,10 +11635,8 @@ fn moved_kept_paragraph_lays_out_no_space_before_under_an_object_at_its_top() {
     assert!((top - bottom).abs() < 0.01, "the first line {top} starts at the rule's bottom {bottom}, with no space before laid out above it");
 }
 
-/// #8614: when a side-wrapping object pushes the first line down before it is placed, the
-/// space-before Top-and-Bottom band must stay anchored to the first line's original top (0), not
-/// shift down with `self.top` into the paragraph's area and re-apply `space_before` below a
-/// Top-and-Bottom object ending there.
+/// #8614: a Top-and-Bottom object beside the side-wrapping one that pushes the first line down, and
+/// ending above that one's bottom, doesn't move the line again.
 #[test]
 fn side_wrapping_push_does_not_shift_space_before_band_into_para_area() {
     crate::test_fonts();
@@ -11695,10 +11694,7 @@ fn side_wrapping_push_does_not_shift_space_before_band_into_para_area() {
 
     let plain_wrap_top = build(false);
     let with_tb_top = build(true);
-    assert!(
-        (with_tb_top - plain_wrap_top).abs() < 0.01,
-        "probe first line {with_tb_top} must stay at plain-wrap position {plain_wrap_top} without re-applying space_before"
-    );
+    assert!((with_tb_top - plain_wrap_top).abs() < 0.01, "probe first line {with_tb_top} must stay at plain-wrap position {plain_wrap_top}");
 }
 
 /// #8687: when a Top-and-Bottom object pushes the first line down into a second Top-and-Bottom
@@ -11758,10 +11754,12 @@ fn stacked_top_and_bottom_objects_reapply_space_before() {
 }
 
 /// #8614 / #8687: when a side-wrapping object pushes the first line down into a Top-and-Bottom
-/// object (via either `row_spans` or `skip_row`), the line moves below it without re-applying
-/// `space_before`.
+/// object (via either `row_spans` or `skip_row`), the paragraph starts below that one with its
+/// space before. Inferred, not seen in Word: its PDFs show the space before going down with the
+/// line below a floating table (`float_push`) and below a Top-and-Bottom object (docxide-pdf's
+/// `band-keeps-own-space-before`), each alone.
 #[test]
-fn side_wrapping_push_into_top_and_bottom_does_not_reapply_space_before() {
+fn side_wrapping_push_into_top_and_bottom_reapplies_space_before() {
     crate::test_fonts();
     use wordcraft_doc::para::{Anchor, Float, Wrap};
     use wordcraft_doc::props::LineSpacing;
@@ -11810,8 +11808,8 @@ fn side_wrapping_push_into_top_and_bottom_does_not_reapply_space_before() {
         let top = top_of(&l, 1);
         let tb_bottom = shapes(&l.pages[0].items).iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
         assert!(
-            (top - tb_bottom).abs() < 0.01,
-            "side_width={side_width}: probe first line {top} must start at Top-and-Bottom bottom {tb_bottom} without re-applying {BEFORE} space before"
+            (top - (tb_bottom + BEFORE)).abs() < 0.01,
+            "side_width={side_width}: probe first line {top} must start {BEFORE} pt below Top-and-Bottom bottom {tb_bottom}"
         );
     }
 }

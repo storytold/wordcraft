@@ -419,8 +419,8 @@ pub struct ParaEnv<'a> {
     pub exclusions: &'a [Exclusion],
     /// The space before the paragraph that the flow above it actually laid out: its declared
     /// space before less what collapsing against the previous paragraph's space after, contextual
-    /// spacing or a page top took away (and the negative space applied at a page top). A
-    /// Top-and-Bottom object reaching into it is laid out again below it (#7143).
+    /// spacing or a page top took away (and the negative space applied at a page top). Below
+    /// an object that moves the first line down it is laid out again (#7143).
     pub space_before: f32,
     /// Automatic equation numbers used before this paragraph.
     pub eq_number: u32,

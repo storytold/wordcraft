@@ -16,8 +16,8 @@ struct Breaker<'e> {
     aksara_gaps: Vec<bool>,
     level: Option<&'e Level>,
     rp: wordcraft_doc::resolve::ResolvedPara,
-    /// The space before the paragraph that the flow laid out above it, which a Top-and-Bottom
-    /// object in it is laid out again below (see [`ParaEnv::space_before`]).
+    /// The space before the paragraph that the flow laid out above it, laid out again below an
+    /// object that moves the first line down (see [`ParaEnv::space_before`]).
     space_before: f32,
     mark_style: u32,
     exclusions: &'e [Exclusion],
@@ -69,9 +69,6 @@ struct Breaker<'e> {
     i: usize,
     top: f32,
     first: bool,
-    /// Whether `[top - space_before, top]` holds laid-out space before (initially and after a
-    /// Top-and-Bottom push), rather than a span cleared past a side-wrapping object (#8614, #8687).
-    space_band: bool,
     /// The rest of the current row: spans on the far side of floating objects, left to right.
     row_rest: VecDeque<(f32, f32)>,
     row_first: usize,
@@ -275,7 +272,6 @@ impl<'e> Breaker<'e> {
             i: 0,
             top: 0.0,
             first: true,
-            space_band: true,
             row_rest: VecDeque::new(),
             row_first: 0,
             skipped: 0,
@@ -301,6 +297,12 @@ impl<'e> Breaker<'e> {
         }
     }
 
+    /// The space before that goes down with the first line when an object in the way moves it: Word
+    /// starts the paragraph, space before and all, below the object.
+    fn space_again(&self) -> f32 {
+        if self.first { self.space_before.max(0.0) } else { 0.0 }
+    }
+
     /// The next span of text: the rest of the row, else the first of the next row (flowing around
     /// floating objects: the spans beside them, or below them). Its left and right edges, and
     /// whether a floating object narrows it.
@@ -314,12 +316,9 @@ impl<'e> Breaker<'e> {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
             // its first line) is a block the first line must start below, with that space before
-            // laid out again under it (#7143). Look `space_before` above `self.top` initially and
-            // after a Top-and-Bottom push so stacked Top-and-Bottom objects re-apply `space_before`
-            // too (#8687), but not after a side-wrapping push (`row_spans` or `skip_row`), where
-            // the span above `self.top` was cleared past a side-wrapping object (#8614).
-            if self.first && self.space_band && self.space_before > 0.0 {
-                let before = self.space_before;
+            // laid out again under it (#7143), and again under the next one it meets (#8687).
+            let before = self.space_again();
+            if before > 0.0 {
                 let row = (self.top - before, self.est_h + before, self.table_h + before);
                 if let Some(below) = self
                     .exclusions
@@ -360,10 +359,9 @@ impl<'e> Breaker<'e> {
                         slots += 1;
                         guard += usize::from(snapped);
                     } else {
-                        self.top = below;
+                        self.top = below + before;
                         guard += 1;
                     }
-                    self.space_band = false;
                 }
                 Ok((None, _)) | Err(_) => {
                     self.row_first = self.lines.len();
@@ -462,7 +460,6 @@ impl<'e> Breaker<'e> {
         } else {
             // Nothing on this row: go below the first object that ends, as when no span is wide
             // enough; down the line slots when only Tight or Through objects are in the way.
-            self.space_band = false;
             let below = self
                 .exclusions
                 .iter()
@@ -470,7 +467,7 @@ impl<'e> Breaker<'e> {
                 .map(|e| e.bottom)
                 .reduce(f32::min);
             match below {
-                Some(b) => self.tight_slot(sc.row_lo, b, 0).map_or(b, |t| t.0),
+                Some(b) => self.tight_slot(sc.row_lo, b, 0).map_or(b + self.space_again(), |t| t.0),
                 None => self.top + self.est_h,
             }
         };
