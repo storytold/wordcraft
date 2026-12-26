@@ -31,7 +31,12 @@ pub struct Report {
     /// Informational notes about skipped checks and observations from completed checks,
     /// such as unattached custom XML schemas.
     pub coverage_notes: Vec<String>,
-    /// Every rule id that executed, in the documented order.
+    /// Every rule id whose check pass ran, in the documented order. Coverage losses
+    /// on applicable parts (such as unreadable or over-budget parts, unsupported
+    /// encodings, or DTD-tainted grammar-scoped parts) are disclosed in
+    /// `coverage_notes` (subject to the note budget); parts outside a rule's role
+    /// or active grammar scope (including inactive or conflicting grammar scopes)
+    /// are skipped without a note.
     pub checks_run: Vec<&'static str>,
 }
 
@@ -324,6 +329,49 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// `STRUCT-END-P`: a nonempty main-part cell whose last block is a nested table rather than a
 /// paragraph (ECMA-376 Part 1 §17.4.65).
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `GRAMMAR-REQUIRED-CHILD`: an element closed without a child its ECMA-376
+/// content model requires (minOccurs >= 1, choice groups by member sum).
+/// Evaluation is Strict-first with the Transitional model as a veto. Ships at
+/// Warning severity so grammar findings never move a document's verdict.
+pub(crate) const GRAMMAR_REQUIRED_CHILD: RuleSpec =
+    RuleSpec { id: "GRAMMAR-REQUIRED-CHILD", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-CHILD-NOT-ALLOWED`: a modelled child element that appears in no
+/// child slot of its parent's ECMA-376 content model, evaluated Strict-first
+/// with the Transitional model as a veto. Fallback parents judge against the
+/// union of candidate variants; `<any>` permits any child; unmodelled elements
+/// are skipped. Ships at Warning severity.
+pub(crate) const GRAMMAR_CHILD_NOT_ALLOWED: RuleSpec =
+    RuleSpec { id: "GRAMMAR-CHILD-NOT-ALLOWED", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-CHILD-TOO-MANY`: a child occurring more times than its slot's
+/// `maxOccurs` in the parent's ECMA-376 content model, under Strict-first
+/// evaluation with Transitional veto; fires once at the crossing occurrence.
+/// Ships at Warning severity.
+pub(crate) const GRAMMAR_CHILD_TOO_MANY: RuleSpec =
+    RuleSpec { id: "GRAMMAR-CHILD-TOO-MANY", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-ORDER`: a `w:rPr` child violating a sequence constraint of
+/// its selected run-properties type. `CT_RPr` places only the trailing
+/// `Sequence` slot (`w:rPrChange`) after the `EG_RPrBase` choice group;
+/// the paragraph variants (`CT_ParaRPr`, `CT_ParaRPrOriginal`) add the
+/// leading track-change `Sequence` slots (`w:ins`, `w:del`,
+/// `w:moveFrom`, `w:moveTo`) ahead of the same choice group, and
+/// `CT_ParaRPr` also carries the trailing slot (`CT_RPrOriginal`
+/// carries no `Sequence` slot). Ordering inside that choice group is
+/// legal in either direction (it is an unbounded `Choice` in both the
+/// Strict and Transitional `wml.xsd`) and is never judged. Fires at
+/// most once per `w:rPr` element. Ships at Warning severity.
+pub(crate) const GRAMMAR_ORDER: RuleSpec = RuleSpec { id: "GRAMMAR-ORDER", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-NUMFMT-VALUE`: a `w:numFmt/@w:val` outside the 63-value
+/// `ST_NumberFormat` enumeration (exact, case-sensitive). Checked in Wml-scope
+/// parts whenever `w:val` is present. Ships at Warning severity.
+pub(crate) const GRAMMAR_NUMFMT_VALUE: RuleSpec =
+    RuleSpec { id: "GRAMMAR-NUMFMT-VALUE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// The closed set of grammar rule specs [`Acc::add_grammar`] may emit, each
+/// mapped to its sealed [`RuleSpec`]. A spec outside this set is
+/// unregistered for the grammar channel: a hard error in debug builds
+/// and a non-emission in every profile, so a mistyped or
+/// foreign rule ID can never reach a report through the grammar emitter.
+pub(crate) const GRAMMAR_SPECS: &[&RuleSpec] =
+    &[&GRAMMAR_REQUIRED_CHILD, &GRAMMAR_CHILD_NOT_ALLOWED, &GRAMMAR_CHILD_TOO_MANY, &GRAMMAR_ORDER, &GRAMMAR_NUMFMT_VALUE];
 /// `MATH-PLACEMENT`: math elements where Word refuses them (MS-OI29500 Part 1 §22.1.2.77/78).
 pub(crate) const MATH_PLACEMENT: RuleSpec = RuleSpec { id: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `COMMENT-RANGE-COUNT`: more than 32,767 comment ranges in the document (MS-OI29500 Part 1
@@ -405,7 +453,7 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 64 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
@@ -421,6 +469,11 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &XML_MALFORMED,
     &XML_UNDECLARED_PREFIX,
     &XML_INVALID_CHAR,
+    &GRAMMAR_REQUIRED_CHILD,
+    &GRAMMAR_CHILD_NOT_ALLOWED,
+    &GRAMMAR_CHILD_TOO_MANY,
+    &GRAMMAR_ORDER,
+    &GRAMMAR_NUMFMT_VALUE,
     &STRUCT_END_P,
     &MATH_PLACEMENT,
     &COMMENT_RANGE_COUNT,
@@ -819,11 +872,16 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
 /// Sealed report accumulator. All mutable collections (`findings`, `coverage`, `checks`,
 /// `incomplete`, `rule_counts`, `unknown_unreadable`) are private to `grades`, and no accessor
 /// exposes `findings` outside this module. Findings can enter `findings` exclusively through
-/// [`Acc::add`], [`Acc::add_graded`], [`Acc::add_proven`], and [`Acc::add_doctype_cell`].
+/// [`Acc::add`], [`Acc::add_graded`], [`Acc::add_proven`], [`Acc::add_doctype_cell`], and
+/// [`Acc::add_grammar`].
 #[derive(Default)]
 pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
+    /// Optional informational notes from grammar checks, kept isolated from
+    /// ordinary coverage accounting until [`Acc::finish`] so grammar can never
+    /// consume ordinary note slots or alter the verdict.
+    grammar_coverage: Vec<String>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
     /// Whether the reachability incomplete-source list summary has already been noted.
@@ -1035,6 +1093,67 @@ impl Acc {
         crate::evidence_audit_tests::record_doctype_shape(cell);
     }
 
+    /// Record a grammar finding without ever altering the document's verdict:
+    /// severity is always [`Severity::Warning`], and reaching the per-rule
+    /// finding cap stops recording further findings with an informational note
+    /// instead of setting `Incomplete`. Only the sealed specs in
+    /// [`GRAMMAR_SPECS`] may emit through here (the same sealing idiom as
+    /// [`Acc::add`]/[`Acc::add_proven`]): an unregistered spec is a hard
+    /// error in debug builds and cannot emit in any profile.
+    pub(crate) fn add_grammar(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.findings*1,field.rule_counts*1";
+            scope: "report accumulator for verdict-invariant grammar warnings; no input definition collection";
+            loss: "per-rule findings budget stops recording further grammar warnings";
+            fallback: "always Warning severity; never calls set_incomplete() and never alters verdict";
+            package_loss: "independent";
+        }
+
+        let registered = GRAMMAR_SPECS
+            .iter()
+            .any(|sealed| sealed.id() == spec.id() && sealed.severity() == spec.severity() && sealed.evidence() == spec.evidence());
+        // The seal: a hard error in debug builds, and the early return
+        // below makes the call a non-emission in every profile. The
+        // negative tests pin both behaviours explicitly by profile,
+        // since a release-profile build compiles the assertion out.
+        debug_assert!(registered, "add_grammar called with an unregistered rule spec: {}", spec.id());
+        if !registered {
+            return;
+        }
+        let rule = spec.id();
+        let cap = self.limits.findings_per_rule;
+        let count = self.rule_counts.entry(rule).or_insert(0);
+        if *count >= cap {
+            if *count == cap {
+                *count = count.saturating_add(1);
+                self.note_grammar(format!("more than {cap} {rule} findings were found; further ones were not recorded"));
+            }
+            return;
+        }
+        *count += 1;
+        self.findings.push(Finding { rule, severity: Severity::Warning, evidence: spec.evidence(), part, message });
+        #[cfg(test)]
+        crate::evidence_audit_tests::record_default_shape(spec);
+    }
+
+    /// Record an informational grammar coverage note in an isolated buffer so
+    /// grammar notes never consume ordinary note slots or trigger `Incomplete`.
+    pub(crate) fn note_grammar(&mut self, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.grammar_coverage*2";
+            scope: "report accumulator for verdict-invariant grammar notes; no input definition collection";
+            loss: "optional grammar notes capped at the note budget and appended only into spare coverage slots after ordinary note admission";
+            fallback: "kept separate from ordinary coverage until finish(); never exhausts ordinary note budget, never sets Incomplete, never alters verdict";
+            package_loss: "independent";
+        }
+
+        if self.grammar_coverage.len() < self.limits.notes {
+            self.grammar_coverage.push(message);
+        }
+    }
+
     /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
     /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
     /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
@@ -1096,10 +1215,10 @@ impl Acc {
     pub(crate) fn finish(mut self) -> Report {
         observation_contract! {
             rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.incomplete*1";
+            collections: "field.checks*1,field.coverage*3,field.findings*3,field.grammar_coverage*1,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; optional grammar notes fill only spare coverage slots after verdict accounting; never supplies definition absence";
             package_loss: "independent";
         }
 
@@ -1116,6 +1235,10 @@ impl Acc {
         } else {
             Verdict::Pass
         };
+        let spare = self.limits.notes.saturating_sub(self.coverage.len());
+        if spare > 0 {
+            self.coverage.extend(self.grammar_coverage.into_iter().take(spare));
+        }
         Report {
             verdict,
             findings_view: ReportFindings { findings: Findings(self.findings) },
@@ -1129,6 +1252,72 @@ impl Acc {
 mod tests {
     use super::*;
     use crate::{Acc, classify_doctype_entry, package, resolve_doctype_cell, scan};
+
+    #[test]
+    fn add_grammar_emits_each_of_the_five_sealed_grammar_specs() {
+        assert_eq!(GRAMMAR_SPECS.len(), 5);
+        for spec in GRAMMAR_SPECS {
+            let mut acc = Acc::default();
+            acc.add_grammar(spec, None, "probe".to_string());
+            let report = acc.finish();
+            assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+            assert_eq!(report.findings[0].rule, spec.id());
+            assert_eq!(report.findings[0].severity, Severity::Warning);
+            assert_eq!(report.findings[0].evidence, spec.evidence());
+        }
+    }
+
+    #[test]
+    fn add_grammar_rejects_a_mistyped_grammar_id() {
+        // The review's probe: a typo'd ID (GRAMMAR-ORDRE) must be rejected,
+        // not emitted as an Inferred finding with no registered shape. The
+        // two behaviours are pinned explicitly by profile, so this test
+        // holds in debug and release alike: in debug builds the seal is a
+        // hard error (the debug_assert fires), and in every profile the
+        // call records no finding.
+        const TYPO: RuleSpec = RuleSpec { id: concat!("GRAMMAR-", "ORDRE"), severity: Severity::Warning, evidence: Evidence::Inferred };
+        let mut acc = Acc::default();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            acc.add_grammar(&TYPO, None, "probe".to_string());
+        }));
+        if cfg!(debug_assertions) {
+            let msg = outcome
+                .as_ref()
+                .err()
+                .and_then(|p| p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()))
+                .unwrap_or("");
+            assert!(msg.contains("unregistered rule spec"), "expected unregistered rule spec panic in debug builds, got: {outcome:?}");
+        } else {
+            assert!(outcome.is_ok(), "an unregistered spec must return cleanly without panicking in release builds: {outcome:?}");
+        }
+        assert!(acc.rule_counts.is_empty(), "{:?}", acc.rule_counts);
+        let report = acc.finish();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn add_grammar_rejects_a_registered_non_grammar_spec() {
+        // Even a spec sealed in RULES cannot spend another rule's count
+        // through the grammar channel. Same by-profile pinning as the
+        // mistyped-ID test above.
+        let mut acc = Acc::default();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            acc.add_grammar(&NUM_DANGLING, None, "probe".to_string());
+        }));
+        if cfg!(debug_assertions) {
+            let msg = outcome
+                .as_ref()
+                .err()
+                .and_then(|p| p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()))
+                .unwrap_or("");
+            assert!(msg.contains("unregistered rule spec"), "expected unregistered rule spec panic in debug builds, got: {outcome:?}");
+        } else {
+            assert!(outcome.is_ok(), "a non-grammar spec must return cleanly without panicking in release builds: {outcome:?}");
+        }
+        assert!(acc.rule_counts.is_empty(), "{:?}", acc.rule_counts);
+        let report = acc.finish();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
 
     fn doctype_roles() -> impl Iterator<Item = DoctypeRole> {
         use DoctypeRole::*;

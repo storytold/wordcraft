@@ -284,7 +284,9 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
     if name != 'observed.rs' and re.search(r'\.\s*(?:observed_value|observed_status)\b',code):
         errors.append(f'{name}::{func}: bypasses private observation representation')
     if 'PackageRegistryContext' in header+code or re.search(r'(?:\.|::)\s*contexts\b',code):
-        if (name,func) not in {('lib.rs','report_unreferenced_comments'),('lib.rs','check_custom_xml'),('ownership.rs','contexts')}:
+        if (name,func) not in {('lib.rs','report_unreferenced_comments'),('lib.rs','check_custom_xml'),('ownership.rs','contexts')} and not (
+            name == 'grammar.rs' and func == 'variant_has_parent' and 'PackageRegistryContext' not in header+code and header.strip() == 'fn variant_has_parent (v : & Variant , key : & str) -> bool'
+        ):
             errors.append(f'{name}::{func}: undeclared package-registry exception')
     if re.search(r'\.\s*difference\s*\(', code):
         errors.append(f'{name}::{func}: raw absence difference bypasses CompleteSet')
@@ -330,12 +332,19 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('ownership.rs', 'parts', 'owners'),
         # Traversal state of the TIFF directory graph, not an observed definition set.
         ('tiff_admission.rs', 'chain_path', 'self.followed'),
+        # Sibling names whose namespace stayed unresolved: a hit only weakens a claim to a lower
+        # bound, and past its cap the set promotes to "every name is uncertain".
+        ('grammar.rs', 'is_child_count_lower_bound', 'self.uncertain_locals'),
+        ('grammar.rs', 'mark_local_uncertain', 'self.uncertain_locals'),
+        # Static generated ECMA-376 content-model slices, not observed definition sets.
+        ('grammar.rs', 'variant_has_parent', 'v.contexts'),
+        ('grammar.rs', 'judge_num_fmt', 'NUM_FMT_VALUES'),
     }
     for access in re.finditer(MEMBERSHIP, code):
         receiver=re.sub(r'\s+', '', access.group(1))
         if (name,func,receiver) not in structural_membership and not (decl and receiver in semantic.get('positive_membership', [])):
             errors.append(f'{name}::{func}: raw membership {receiver} bypasses CompleteSet or undeclared structural scope')
-    if not bounded_uses and not decl and not re.search(r'\bacc\s*\.\s*(?:add|add_graded|ran)\s*\(', code):
+    if not bounded_uses and not decl and not re.search(r'\bacc\s*\.\s*(?:add|add_graded|add_proven|add_grammar|ran)\s*\(', code):
         return record()
     if not decl:
         errors.append(f'{name}::{func}: bounded consumption has no observation contract: {uses}')
@@ -447,6 +456,14 @@ def outputs(rows):
     return md,rust
 
 
+def replace_once(source, old, new=''):
+    """Apply one mutation target, refusing a target that is absent or not unique."""
+    count = source.count(old)
+    if count != 1:
+        raise ValueError(f'expected exactly one mutation target, found {count}: {old!r}')
+    return source.replace(old, new, 1)
+
+
 def mutation_cases():
     # Mutate in memory only. Neither repository source nor generated output is rewritten.
     mutations = {
@@ -548,7 +565,7 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical_indexed(pkg, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical_indexed(pkg, name), true)', 1)),
       'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
-      'R18 missing Unknown': ('lib.rs', lambda s: s.replace('                Resolution::Unknown(_) => false,\n', '', 1)),
+      'R18 missing Unknown': ('lib.rs', lambda s: replace_once(s, 'if match package::canonical_entry(pkg, target) {\n                Resolution::One(_) => false,\n                Resolution::Absent => true,\n                Resolution::Unknown(_) => false,\n', 'if match package::canonical_entry(pkg, target) {\n                Resolution::One(_) => false,\n                Resolution::Absent => true,\n')),
       'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
       'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
       'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
@@ -598,6 +615,16 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
     mutations['R18 opaque function cannot collapse package Resolution'] = ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if opaque_verdict(package::canonical_entry(pkg, target)) {', s, count=1, flags=re.S)+'\nfn opaque_verdict<T>(_value: T) -> bool { true }')
     # The new-accessor mutation must introduce a different access kind to test exact declaration matching.
     mutations['new undeclared accessor']=('lib.rs', lambda s:s.replace('acc.ran("CUSTOMXML-SCHEMA");','acc.ran("CUSTOMXML-SCHEMA"); let _ = new_collection.retain_budget(n, cap);',1))
+    # Grammar and proven accumulator emitters must never escape the rule-ID audit when their contract is removed or omitted.
+    mutations['grammar emitter declaration removal']=('grammar.rs', lambda s: re.sub(
+        r'(fn judge_order\([^{]*\{\s*)observation_contract!\s*\{[^}]*\}',
+        r'\1',
+        s,
+        count=1,
+        flags=re.S,
+    ))
+    mutations['undeclared grammar emitter helper']=('grammar.rs', lambda s: s+'\nfn invented_grammar_emit(acc: &mut Acc) { acc.add_grammar(&crate::grades::GRAMMAR_ORDER, None, String::new()); }\n')
+    mutations['undeclared proven emitter helper']=('lib.rs', lambda s: s+'\nfn invented_proven_emit(acc: &mut Acc) { acc.add_proven("REL-TYPED", None, String::new()); }\n')
     return mutations
 
 
@@ -758,6 +785,7 @@ MUTATION_INVENTORY = (
     'exception leakage',
     'external module without supplied source',
     'glob import could hide standard macro shadow',
+    'grammar emitter declaration removal',
     'immediately invoked destructured closure',
     'impl callback initializer',
     'let-bound destructured closure',
@@ -788,6 +816,8 @@ MUTATION_INVENTORY = (
     'type-level constant body',
     'undeclared array consumer',
     'undeclared consumer',
+    'undeclared grammar emitter helper',
+    'undeclared proven emitter helper',
     'undeclared representation consumer',
     'unsupported async body',
     'unsupported attribute macro',
@@ -838,6 +868,9 @@ POSITIVE_INVENTORY = (
 )
 
 EXPECTED_REJECTIONS = {
+    'grammar emitter declaration removal': "grammar.rs::judge_order: bounded consumption has no observation contract: []",
+    'undeclared grammar emitter helper': "grammar.rs::invented_grammar_emit: bounded consumption has no observation contract: []",
+    'undeclared proven emitter helper': "lib.rs::invented_proven_emit: bounded consumption has no observation contract: []",
     'undeclared consumer': "lib.rs::invented_check: bounded consumption has no observation contract: ['access.prefix*1', 'type.Observed*1', 'type.Vec*1']",
     'undeclared array consumer': "lib.rs::invented_array: bounded consumption has no observation contract: ['access.prefix*1', 'type.Observed*1', 'type.Vec*1']",
     'missing fallback': 'lib.rs: macro argument mismatch',
@@ -997,7 +1030,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 140 or inventory_digest() != 'cb823adedb87fc9ba64516406abdf954635f7579ed2e695ae42599fcbd7f51d7':
+    if len(MUTATION_INVENTORY) != 143 or inventory_digest() != '0d9ba230327a7c89d6c0e0741c9e3044c8af8d42eb5b6303dfead8f8e2b9bcb0':
         raise ValueError('pinned round-18 mutation inventory changed')
     return mutations
 
