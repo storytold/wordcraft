@@ -292,69 +292,89 @@ fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visua
         }
     }
     let logical = step_to_neighbor(s, from, is_left, !s.view.show_markup);
-    let (Some(visual_left), Some((table, ..))) = (visual_left, from.path.cell()) else { return logical };
-    // A real step to another paragraph of this cell, or into a table in it, stays in the cell. At
-    // the start or end of the story, though, step_to_neighbor returns the original position.
-    if logical.path != from.path && logical.path.0.starts_with(from.path.parent()) {
-        return logical;
+    let Some(visual_left) = visual_left else { return logical };
+    // At the start or end of the story step_to_neighbor returns the original position.
+    let goes_on_in = |part: &[u32]| logical.path != from.path && logical.path.0.starts_with(part);
+    let ordinary = is_left == visual_left && !bidi_para(s, &logical);
+    // The caret's cell, then the cell that holds its table, as long as the step leaves them.
+    let path = &from.path.0;
+    for cell in (3..path.len()).rev().step_by(3) {
+        // A step to another paragraph of this cell, or into a table in it, stays in the cell.
+        if goes_on_in(&path[..cell]) {
+            return logical;
+        }
+        let table = &path[..cell - 2];
+        // In ordinary text the logical step enters the first/last paragraph of the next
+        // cell. A hit at the old caret's height could skip several of those paragraphs.
+        let by_side = !ordinary || s.doc.table(from.story, &Path(table.to_vec())).is_some_and(|t| t.props.bidi_visual);
+        if by_side && let Some(to) = visual_cell_neighbor(s, from, cell, visual_left, &logical) {
+            return to;
+        }
+        if goes_on_in(table) {
+            return logical;
+        }
     }
-    // In ordinary text the logical step enters the first/last paragraph of the next
-    // cell. A hit at the old caret's height could skip several of those paragraphs.
-    if is_left == visual_left && !s.doc.table(from.story, &table).is_some_and(|t| t.props.bidi_visual) && !bidi_para(s, &logical) {
-        return logical;
-    }
-    visual_cell_neighbor(s, from, visual_left, &logical).unwrap_or(logical)
+    logical
 }
 
-/// Enter the facing edge of the next cell on this visual side. Only compare cells
+/// Enter the facing edge of the next cell on this visual side. `cell` is how much of the caret's path
+/// names its cell: less than all for the cell that holds the caret's table. Only compare cells
 /// belonging to the same story, table and row (paths can repeat across stories).
-fn visual_cell_neighbor(s: &mut Session, from: &Pos, left: bool, logical: &Pos) -> Option<Pos> {
-    let (table, row, cell) = from.path.cell()?;
-    // What begins with the row's path is in one of its cells, also in a table in a cell.
-    let row_path = from.path.0.get(..from.path.0.len() - 2)?;
+fn visual_cell_neighbor(s: &mut Session, from: &Pos, cell: usize, left: bool, logical: &Pos) -> Option<Pos> {
+    let path = &from.path.0;
+    let (table, row_path) = (path.get(..cell - 2)?, path.get(..cell - 1)?);
+    let (row, col) = (*path.get(cell - 2)? as usize, *path.get(cell - 1)? as usize);
     let l = s.layout();
     let caret = l.caret_on(from, s.page_hint)?;
-    let page = l.pages.get(caret.page)?;
-    let cells = || {
-        page.items.iter().chain(&page.header).chain(&page.footer).filter_map(|it| match it {
-            Placed::Cell { story, table: t, row: r, cell: c, rect, covered: false, .. } if *story == from.story && *t == table && *r == row => {
+    let items = |page: usize| l.pages.get(page).into_iter().flat_map(|p| p.items.iter().chain(&p.header).chain(&p.footer));
+    let cells = |page: usize| {
+        items(page).filter_map(|it| match it {
+            Placed::Cell { story, table: t, row: r, cell: c, rect, covered: false, .. } if *story == from.story && t.0 == table && *r == row => {
                 Some((*c, *rect, rect.x + rect.w / 2.0))
             }
             _ => None,
         })
     };
-    let (_, _, here) = cells().find(|(c, _, _)| *c == cell)?;
-    let target = cells()
-        .filter(|(c, _, mid)| *c != cell && if left { *mid < here } else { *mid > here })
-        .min_by(|a, b| (a.2 - here).abs().total_cmp(&(b.2 - here).abs()));
-    let Some((col, rect, _)) = target else {
-        // Don't bounce to the wrong side of the same row. A normal step across a row
-        // or out of the table still follows document order.
-        return logical.path.0.starts_with(row_path).then(|| from.clone());
+    let (_, _, here) = cells(caret.page).find(|(c, _, _)| *c == col)?;
+    let mut beside: Vec<_> = cells(caret.page).filter(|(c, _, mid)| *c != col && if left { *mid < here } else { *mid > here }).collect();
+    beside.sort_by(|a, b| (a.2 - here).abs().total_cmp(&(b.2 - here).abs()));
+    // Into the cell `next` on a page, at the edge that faces the old cell and the text nearest to height `y`.
+    let enter = |next: usize, page: usize, y: f32| {
+        let (_, rect, _) = cells(page).find(|(c, _, _)| *c == next)?;
+        // What begins with the cell's path is in it, also the text of a table in it.
+        let target = [row_path, &[next as u32]].concat();
+        let in_cell =
+            |story: StoryRef, p: &Path| story == from.story && p.0.starts_with(&target) && (s.view.show_markup || !wholly_deleted(s, story, p));
+        let texts = items(page).filter(|it| matches!(it, Placed::Lines { story, path, .. } if in_cell(*story, path))).map(Placed::vertical_span);
+        let y = texts.map(|(top, bottom)| y.max(top + 1.0).min(bottom - 1.0)).min_by(|a, b| (a - y).abs().total_cmp(&(b - y).abs()))?;
+        let inset = (rect.w / 2.0).min(1.0);
+        let x = if left { rect.right() - inset } else { rect.x + inset };
+        l.hit(page, x, y, from.story).filter(|p| in_cell(p.story, &p.path))
     };
-    let inset = (rect.w / 2.0).min(1.0);
-    let x = if left { rect.right() - inset } else { rect.x + inset };
-    let y = (caret.top + caret.height / 2.0).max(rect.y).min(rect.bottom());
-    // A page hit can return a nearby line outside the target when the cell has no text on this page.
-    // The row goes on over pages then, and the cell's nearest text is on a page before or after.
-    let target = [row_path, &[col as u32]].concat();
-    l.hit(caret.page, x, y, from.story).filter(|p| p.path.0.starts_with(&target)).or_else(|| {
-        let mut paths = s.doc.para_paths(from.story);
-        paths.retain(|p| p.0.starts_with(&target));
-        let (first, last) = (paths.first()?, paths.last()?);
-        let end = Pos { story: from.story, path: last.clone(), off: s.doc.para(from.story, last).map_or(0, Paragraph::len) };
-        let before = l.caret(&end).is_some_and(|c| c.page < caret.page);
-        Some(if before { end } else { Pos { story: from.story, path: first.clone(), off: 0 } })
-    })
+    let entered = beside.iter().find_map(|&(next, _, _)| {
+        // A row can go on over pages, with the text of this cell only on a page before or after.
+        let on = |page: &usize| cells(*page).any(|(c, _, _)| c == next);
+        let before = || (0..caret.page).rev().take_while(on).find_map(|page| enter(next, page, 1e5));
+        let after = || (caret.page + 1..l.pages.len()).take_while(on).find_map(|page| enter(next, page, 0.0));
+        enter(next, caret.page, caret.top + caret.height / 2.0).or_else(before).or_else(after)
+    });
+    // Don't bounce to the wrong side of the same row. A normal step across a row or out of the
+    // table still follows document order, and at the start or end of the story there is no step.
+    let wrong_side = logical.path != from.path && logical.path.0.starts_with(row_path);
+    entered.or_else(|| wrong_side.then(|| from.clone()))
+}
+
+/// Layout collapses a wholly deleted paragraph in No Markup. A surviving mark still gives
+/// even a paragraph without visible text a caret stop.
+fn wholly_deleted(s: &Session, story: StoryRef, path: &Path) -> bool {
+    s.doc.para(story, path).is_some_and(|p| p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()))
 }
 
 fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
     let story = from.story;
     let neighbor = if is_left { s.doc.prev_para(story, &from.path) } else { s.doc.next_para(story, &from.path) };
     let Some(mut path) = neighbor else { return from.clone() };
-    // Layout collapses a wholly deleted paragraph in No Markup. A surviving mark still gives
-    // even a paragraph without visible text a caret stop.
-    let deleted = |path: &Path| s.doc.para(story, path).is_some_and(|p| p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()));
+    let deleted = |path: &Path| wholly_deleted(s, story, path);
     if skip_deleted && deleted(&path) {
         // Get the story's paths once for the rest of the walk, even across many deleted paragraphs.
         let paths = s.doc.para_paths(story);
