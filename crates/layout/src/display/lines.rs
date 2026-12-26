@@ -1,7 +1,7 @@
 use super::glyphs::{Authors, check_box, text_color, upright_in_vertical};
 use super::objects::{graphic_draws, inline_rect, object_draws, spun};
 use super::options::DisplayOptions;
-use super::page::{char_box, stroke_of};
+use super::page::{char_box, drawn_border, stroke_of};
 use super::paint::Stroke;
 use super::{
     Block, Border, ClKind, DeleteMark, Document, Draw, InlineObject, InsertMark, LineEnd, MItem, MarkFont, ParaLayout, Path, Rect, Rgb, SectionStart,
@@ -507,7 +507,7 @@ fn character_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if cluster.kind == ClKind::Marker {
             continue;
         }
-        let border = style.rc.border;
+        let border = style.rc.border.map(|b| drawn_border(ctx.doc, b));
         if let Some((open_border, x0, x1)) = open.as_mut()
             && Some(*open_border) == border
         {

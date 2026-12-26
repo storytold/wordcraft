@@ -802,9 +802,9 @@ pub(crate) fn joined(doc: &Document, blocks: &Blocks, i: usize, j: Option<usize>
 
 /// The room a paragraph's top or bottom border takes in the text flow: its distance from the
 /// text plus its width (Word).
-fn border_room(b: Option<Border>) -> f32 {
+fn border_room(b: Option<Border>, odf: bool) -> f32 {
     b.filter(Border::is_visible).map_or(0.0, |b| {
-        let extent = b.space + b.width;
+        let extent = b.space + display::rule_extent(&b, odf);
         if extent.is_finite() { extent.max(0.0) } else { 0.0 }
     })
 }
@@ -824,7 +824,11 @@ impl Edges {
     /// A paragraph on its own: its top and bottom borders at its ends.
     pub(crate) fn own(pl: &ParaLayout, l0: usize, l1: usize) -> Edges {
         let b = pl.rp.borders.unwrap_or_default();
-        Edges { top: if l0 == 0 { border_room(b.top) } else { 0.0 }, bottom: if l1 >= pl.lines.len() { border_room(b.bottom) } else { 0.0 }, up: 0.0 }
+        Edges {
+            top: if l0 == 0 { border_room(b.top, pl.odf) } else { 0.0 },
+            bottom: if l1 >= pl.lines.len() { border_room(b.bottom, pl.odf) } else { 0.0 },
+            up: 0.0,
+        }
     }
 
     /// A paragraph going on from the line of the one before, whose mark is hidden (#3986), takes
@@ -1057,7 +1061,7 @@ pub(crate) fn push_para(
     let (top, bottom) = (y_own - e.top - e.up, y + h + e.bottom);
     // The outer edges of the box, side borders included.
     let sides = pl.rp.borders.unwrap_or_default();
-    let (lx, rx) = (left - pl.box_outset.0 - border_room(sides.left), right + pl.box_outset.1 + border_room(sides.right));
+    let (lx, rx) = (left - pl.box_outset.0 - border_room(sides.left, pl.odf), right + pl.box_outset.1 + border_room(sides.right, pl.odf));
     if let Some(c) = pl.rp.shading {
         items.push(Placed::Fill { rect: Rect::new(lx, top, rx - lx, bottom - top), color: c });
     }
@@ -1065,13 +1069,13 @@ pub(crate) fn push_para(
     if let Some(b) = &pl.rp.borders {
         // All four lines lie beyond their distance from the text; `box_rules` runs the top and
         // bottom over the side lines to the box's edges, where a line with none to meet ends.
-        let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |t| t.width / 2.0);
+        let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |t| display::rule_extent(&t, pl.odf) / 2.0);
         let (cl, cr) = (lx + half(b.left), rx - half(b.right));
         let tb = b.top.filter(|t| e.top > 0.0 && t.is_visible());
         let bb = b.bottom.filter(|t| e.bottom > 0.0 && t.is_visible());
-        let ty = tb.map_or(top, |t| y_own - t.space - t.width / 2.0);
-        let by = bb.map_or(bottom, |t| y + h + t.space + t.width / 2.0);
-        box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], |_, met| met.map_or(0.0, |m| display::rule_width(&m) / 2.0));
+        let ty = tb.map_or(top, |t| y_own - t.space - display::rule_extent(&t, pl.odf) / 2.0);
+        let by = bb.map_or(bottom, |t| y + h + t.space + display::rule_extent(&t, pl.odf) / 2.0);
+        box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], |_, met| met.map_or(0.0, |m| display::rule_reach(&m, pl.odf)));
     }
     y + h
 }

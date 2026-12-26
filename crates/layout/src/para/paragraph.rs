@@ -844,6 +844,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         auto_space,
         joined: env.joined,
         box_outset,
+        odf: doc.settings.odf.is_some(),
         row_est: 0.0,
     };
     let auto = env.doc.settings.auto_hyphenation && !pl.rp.suppress_hyphens;

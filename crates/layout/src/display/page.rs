@@ -474,7 +474,7 @@ fn border_stroke(s: BorderStyle) -> Stroke {
         BorderStyle::Dotted => Stroke::BorderDotted,
         BorderStyle::Dashed => Stroke::BorderDashed,
         BorderStyle::DotDash => Stroke::BorderDotDash,
-        BorderStyle::Double => Stroke::Double,
+        BorderStyle::Double => Stroke::BorderDouble,
         BorderStyle::Triple => Stroke::Triple,
         BorderStyle::Wave => Stroke::Wave,
         _ => Stroke::Solid,
@@ -486,6 +486,24 @@ pub(crate) fn rule_width(b: &Border) -> f32 {
     if b.style == BorderStyle::Thick { b.width.max(1.5) } else { b.width.max(0.25) }
 }
 
+/// The room a border line takes across: `w:sz` is the width of each line of a double border, whose
+/// gap is as wide again (measured in Word's PDFs), while ODF's width is the whole border's.
+pub(crate) fn rule_extent(b: &Border, odf: bool) -> f32 {
+    if b.style == BorderStyle::Double && !odf { 3.0 * b.width } else { b.width }
+}
+
+/// How far a border line's ink reaches to either side of it: what a line it meets at a corner runs
+/// on by to close the corner, as Word's do.
+pub(crate) fn rule_reach(b: &Border, odf: bool) -> f32 {
+    rule_width(b).max(rule_extent(b, odf)) / 2.0
+}
+
+/// `b` as [`rule`] draws it: a double line from the width of each of its lines, a third of ODF's.
+pub(super) fn drawn_border(doc: &Document, b: Border) -> Border {
+    let third = doc.settings.odf.is_some() && b.style == BorderStyle::Double;
+    Border { width: if third { b.width / 3.0 } else { b.width }, ..b }
+}
+
 /// A border line from `(x0, y0)` to `(x1, y1)` (paragraph rules and character borders).
 fn rule(x0: f32, y0: f32, x1: f32, y1: f32, b: &Border, alpha: f32) -> Draw {
     Draw::Line { x0, y0, x1, y1, width: rule_width(b), color: b.color.unwrap_or(Rgb::BLACK), stroke: border_stroke(b.style), alpha, text_bg: None }
@@ -495,8 +513,8 @@ fn rule(x0: f32, y0: f32, x1: f32, y1: f32, b: &Border, alpha: f32) -> Draw {
 // Note: border drawn outside text advance, reserve width in line breaking if overlap shows.
 pub(super) fn char_box(b: &Border, x0: f32, x1: f32, top: f32, bottom: f32, alpha: f32, out: &mut Vec<Draw>) {
     let (l, r) = (x0 - b.space, x1 + b.space);
-    // The top and bottom lines run on over half the side lines, closing the corners.
-    let half = rule_width(b) / 2.0;
+    // The top and bottom lines run on over the side lines, closing the corners.
+    let half = rule_reach(b, false);
     out.push(rule(l - half, top, r + half, top, b, alpha));
     out.push(rule(l - half, bottom, r + half, bottom, b, alpha));
     out.push(rule(l, top, l, bottom, b, alpha));
@@ -512,7 +530,7 @@ fn item(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, a
 fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, outer: Spin, out: &mut Vec<Draw>) {
     match it {
         Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
-        Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
+        Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, &drawn_border(doc, *border), alpha)),
         Placed::Image { rect, media, crop, spin, fx, story, path, off } => {
             let alpha = alpha * fx.opacity();
             // A floating picture keeps its anchor character's link, as an inline picture keeps its

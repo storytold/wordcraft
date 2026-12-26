@@ -216,7 +216,7 @@ fn new_page_builder<'p>(
     sect: &'p SectionProps,
     page_format: wordcraft_doc::section::NumFormat,
     early: &'p EarlyFloats,
-    web: bool,
+    (web, odf): (bool, bool),
     settle: bool,
 ) -> PageBuilder<'p> {
     PageBuilder {
@@ -232,6 +232,7 @@ fn new_page_builder<'p>(
         bottom: 0.0,
         number: 0,
         web,
+        odf,
         notes: Vec::new(),
         carry: Vec::new(),
         mark_floor: None,
@@ -277,7 +278,7 @@ pub(super) fn with_flow_page(doc: &Document, test: impl FnOnce(&mut Ctx<'_>, &mu
     let mut ctx = new_ctx(doc, &mut cache, &opts, (&HashMap::new(), None, &Totals::first_guess(1)));
     let sect = &doc.last_section;
     let early = EarlyFloats::new();
-    let mut page = new_page_builder(sect, sect.page_num_format, &early, false, false);
+    let mut page = new_page_builder(sect, sect.page_num_format, &early, (false, false), false);
     page.new_page(0, sect.margin_top);
     test(&mut ctx, &mut page);
 }
@@ -665,7 +666,7 @@ pub(crate) fn layout_pass(
     let first_sect = sections.first().map_or(&default_sect, |(_, s)| *s);
     let web_sect = mode.reflow.then(|| reflow_sect(first_sect, opts));
     let sect_ref = web_sect.as_ref().unwrap_or(first_sect);
-    let mut pb = new_page_builder(sect_ref, first_sect.page_num_format, early, mode.web, !may_rewrap && !mode.reflow);
+    let mut pb = new_page_builder(sect_ref, first_sect.page_num_format, early, (mode.web, doc.settings.odf.is_some()), !may_rewrap && !mode.reflow);
     let mut endnotes = endnote_queue(&ctx);
     // Text boxes laid out in balancing attempts that were thrown away.
     let mut boxes_discarded = 0usize;

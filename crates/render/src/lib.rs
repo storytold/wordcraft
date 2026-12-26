@@ -785,9 +785,10 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
                 stroke_segment(ctx, (x0, y0, x1, y1), (nx * k, ny * k));
             }
         }
-        Stroke::Double => {
-            let (nx, ny) = (-dy / len * w * 0.9, dx / len * w * 0.9);
-            ctx.set_stroke(kurbo::Stroke::new(w * 0.6).with_caps(kurbo::Cap::Butt));
+        Stroke::Double | Stroke::BorderDouble => {
+            let (off, line) = if *stroke == Stroke::Double { (w * 0.9, w * 0.6) } else { (w, w) };
+            let (nx, ny) = (-dy / len * off, dx / len * off);
+            ctx.set_stroke(kurbo::Stroke::new(line).with_caps(kurbo::Cap::Butt));
             stroke_segment(ctx, (x0, y0, x1, y1), (nx, ny));
             stroke_segment(ctx, (x0, y0, x1, y1), (-nx, -ny));
         }

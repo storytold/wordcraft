@@ -2,7 +2,7 @@
 //! line takes (measured in Word's PDFs).
 
 use crate::{DocLayout, Document, LayoutCache, LayoutOptions, Placed, layout};
-use wordcraft_doc::props::{Border, Borders, ParaProps, Rgb};
+use wordcraft_doc::props::{Border, BorderStyle, Borders, ParaProps, Rgb};
 use wordcraft_geom::Rect;
 
 const BLUE: Rgb = Rgb(0, 0, 0xC0);
@@ -39,6 +39,10 @@ fn rules(l: &DocLayout) -> Vec<Rect> {
     l.pages[0].items.iter().filter_map(rule).collect()
 }
 
+fn text_top(l: &DocLayout, i: usize) -> f32 {
+    l.caret(&wordcraft_doc::Pos::body(i, 0)).unwrap().top
+}
+
 /// Word draws shading and top and bottom lines a little out past the text on both sides, by the
 /// same amount whatever the line's width; side lines stand their distance from the text further out,
 /// and the lines meet at the corners.
@@ -62,6 +66,20 @@ fn a_paragraphs_box_stands_out_past_its_text() {
         assert!((t.x - l.x).abs() < 0.01 && (t.right() - r.right()).abs() < 0.01, "{boxed:?}");
     }
     assert!((l.y - top.y).abs() < 0.01 && (l.bottom() - bottom.bottom()).abs() < 0.01, "{boxed:?}");
+}
+
+/// The size of a double line is each of its two lines', with a gap as wide between them. In an ODF
+/// document it is the whole line's.
+#[test]
+fn a_double_border_takes_the_room_of_its_lines_and_gap() {
+    let next = |odf: bool, style: BorderStyle, width: f32| {
+        let b = Border { style, ..line(width) };
+        let l =
+            lay_in(odf, &[ParaProps { borders: Some(Borders { bottom: Some(b), ..Default::default() }), ..Default::default() }, Default::default()]);
+        text_top(&l, 1)
+    };
+    assert!((next(false, BorderStyle::Double, 1.5) - next(false, BorderStyle::Single, 4.5)).abs() < 0.01);
+    assert!((next(true, BorderStyle::Double, 4.5) - next(true, BorderStyle::Single, 4.5)).abs() < 0.01);
 }
 
 /// ODF's shading and lines take in the padding of a side without a line (XSL's box model).
@@ -91,4 +109,41 @@ fn a_page_border_runs_on_where_a_side_is_missing() {
         rules(&layout(&d, &mut LayoutCache::new(), &LayoutOptions::default()))[0].x
     };
     assert!((start(1.0) - start(3.0) - 1.0).abs() < 0.01);
+}
+
+/// The top and bottom lines of a double box reach out as far as the ink of its side lines, round a
+/// page, a table and characters, drawn from each line's width: ODF gives the whole border's.
+#[test]
+fn double_boxes_close_at_their_corners() {
+    use crate::display::{DisplayOptions, Draw, Stroke, page_display};
+    let double = Border { style: BorderStyle::Double, ..line(1.5) };
+    let on_page = |d: &mut Document| d.last_section.page_borders = Some(Borders::box_(double));
+    let on_table = |d: &mut Document| {
+        let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+        t.props.style = None;
+        t.props.borders = Some(Borders::box_(double));
+        d.insert_block(crate::StoryRef::Body, &crate::Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    };
+    let on_text = |d: &mut Document| {
+        d.format_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(0, 4), &|c| c.border = Some(double)).unwrap();
+    };
+    let boxes: [(&str, &dyn Fn(&mut Document)); 3] = [("page", &on_page), ("table", &on_table), ("text", &on_text)];
+    crate::test_fonts();
+    for (what, border) in boxes {
+        for odf in [false, true] {
+            let mut d = Document::from_text("Text\nAfter");
+            d.settings.odf = odf.then(Default::default);
+            border(&mut d);
+            let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+            // The left ends of the level lines and of the upright ones' ink.
+            let (mut level, mut upright) = (f32::MAX, f32::MAX);
+            for i in page_display(&d, &l.pages[0], &DisplayOptions::default()) {
+                if let Draw::Line { x0, x1, width, stroke: Stroke::BorderDouble, .. } = i {
+                    assert!((width - if odf { 0.5 } else { 1.5 }).abs() < 0.01, "{what}, ODF {odf}: {width}");
+                    if x0 == x1 { upright = upright.min(x0 - 1.5 * width) } else { level = level.min(x0) }
+                }
+            }
+            assert!(level < f32::MAX && (level - upright).abs() < 0.01, "{what}, ODF {odf}: {level} {upright}");
+        }
+    }
 }

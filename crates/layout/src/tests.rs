@@ -20186,7 +20186,7 @@ fn triple_table_borders_draw_triple_lines() {
     let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
     let mut strokes: Vec<_> = items.iter().filter_map(|i| if let display::Draw::Line { stroke, .. } = i { Some(*stroke) } else { None }).collect();
     strokes.sort_by_key(|s| format!("{s:?}"));
-    assert_eq!(strokes, vec![display::Stroke::Double, display::Stroke::Solid, display::Stroke::Triple, display::Stroke::Triple]);
+    assert_eq!(strokes, vec![display::Stroke::BorderDouble, display::Stroke::Solid, display::Stroke::Triple, display::Stroke::Triple]);
 }
 
 #[test]

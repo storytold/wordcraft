@@ -30,6 +30,8 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) bottom: f32,
     pub(crate) number: u32,
     pub(crate) web: bool,
+    /// The document is an ODF one.
+    pub(crate) odf: bool,
     /// Footnotes waiting for the bottom of the current page (first the rest of notes continued
     /// from the page before).
     pub(crate) notes: Vec<NoteBox>,
@@ -139,13 +141,13 @@ pub(crate) struct ColumnLines {
 
 /// Page borders, measured from the page edge (Word's default), so they surround the header,
 /// footer and line numbers. The first items of every printed page.
-pub(crate) fn page_border_rules(s: &SectionProps) -> Vec<Placed> {
+pub(crate) fn page_border_rules(s: &SectionProps, odf: bool) -> Vec<Placed> {
     let mut v = Vec::new();
     if let Some(b) = &s.page_borders {
         let sp = |e: &Option<Border>| e.map(|x| x.space).unwrap_or(24.0);
         let (x0, x1, y0, y1) = (sp(&b.left), s.page_w - sp(&b.right), sp(&b.top), s.page_h - sp(&b.bottom));
-        // Where there is no line to meet, by half its own width.
-        box_rules(&mut v, (x0, y0, x1, y1), [b.top, b.bottom, b.left, b.right], |t, met| crate::display::rule_width(&met.unwrap_or(t)) / 2.0);
+        // Where there is no line to meet, by as much as over one like itself.
+        box_rules(&mut v, (x0, y0, x1, y1), [b.top, b.bottom, b.left, b.right], |t, met| crate::display::rule_reach(&met.unwrap_or(t), odf));
     }
     v
 }
@@ -411,7 +413,7 @@ impl PageBuilder<'_> {
         let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
         let mut decor = Vec::new();
         if !self.web {
-            decor = page_border_rules(s);
+            decor = page_border_rules(s, self.odf);
         }
         self.page_items_start = decor.len();
         self.block_marks.clear();
