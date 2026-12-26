@@ -332,11 +332,11 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     if a >= b {
         return None;
     }
-    // The map must cover the range without gaps, as `crossed` requires for a deletion: every
-    // paragraph the range spans must be mapped over its whole selected part — the first
-    // paragraph's tail, each intermediate paragraph and the last paragraph's prefix. A
-    // paragraph the map leaves out (a turned line, a capped row, an omitted band) rejects the
-    // loop instead of being swept into the selection; inside one paragraph this is `a` to `b`.
+    // The map must cover the range without gaps, as `crossed` requires for a deletion: inside one
+    // paragraph the covered cells run from `a` to `b`; a range that spans paragraphs needs every
+    // paragraph in it mapped over its whole selected part — the first paragraph's tail, each
+    // intermediate paragraph and the last paragraph's prefix — so a paragraph the map leaves out
+    // (a turned line, a capped row, an omitted band) rejects the loop instead of being swept in.
     let mut covered: Vec<(Pos, usize)> = Vec::new();
     for row in &text.rows {
         for c in &row.cells {
@@ -351,26 +351,46 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
             covered.push((start, c.end));
         }
     }
-    for (path, len) in &text.paragraphs {
-        if *path < a.path || *path > b.path {
-            continue;
-        }
-        let from = if *path == a.path { a.off } else { 0 };
-        let to = if *path == b.path { b.off } else { *len };
-        if to <= from {
-            continue;
-        }
-        let mut cells: Vec<(usize, usize)> = covered.iter().filter(|(p, _)| p.path == *path).map(|(p, e)| (p.off, *e)).collect();
+    if a.story == b.story && a.path == b.path {
+        let mut cells: Vec<(usize, usize)> = covered.iter().filter(|(p, _)| p.path == a.path).map(|(p, e)| (p.off, *e)).collect();
         cells.sort_unstable();
-        let mut cursor = from;
+        let mut cursor = a.off;
         for (s, e) in cells {
             if s > cursor {
                 return None;
             }
             cursor = cursor.max(e);
         }
-        if cursor < to {
+        if cursor != b.off {
             return None;
+        }
+    } else {
+        // A span of paragraphs needs the document's paragraph list to check the paragraphs
+        // between `a` and `b`: a map without it (one paragraph only) cannot vouch for them.
+        if text.paragraphs.is_empty() {
+            return None;
+        }
+        for (path, len) in &text.paragraphs {
+            if *path < a.path || *path > b.path {
+                continue;
+            }
+            let from = if *path == a.path { a.off } else { 0 };
+            let to = if *path == b.path { b.off } else { *len };
+            if to <= from {
+                continue;
+            }
+            let mut cells: Vec<(usize, usize)> = covered.iter().filter(|(p, _)| p.path == *path).map(|(p, e)| (p.off, *e)).collect();
+            cells.sort_unstable();
+            let mut cursor = from;
+            for (s, e) in cells {
+                if s > cursor {
+                    return None;
+                }
+                cursor = cursor.max(e);
+            }
+            if cursor < to {
+                return None;
+            }
         }
     }
     // One logical selection: every mapped non-whitespace character between the first and the
@@ -605,9 +625,13 @@ pub fn page_text_near(s: &Session, layout: &DocLayout, page: usize, y0: f32, y1:
 
 fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32, f32)>) -> PageText {
     let pg = layout.pages.get(page);
-    let paragraphs: Vec<(Path, usize)> =
-        s.doc.para_paths(StoryRef::Body).into_iter().filter_map(|path| s.doc.para(StoryRef::Body, &path).map(|p| (path, p.text.len()))).collect();
-    let mut text = PageText { page, w: pg.map_or(1.0, |p| p.w.max(1.0)), h: pg.map_or(1.0, |p| p.h.clamp(1.0, 1.0e5)), rows: Vec::new(), paragraphs };
+    let mut text = PageText {
+        page,
+        w: pg.map_or(1.0, |p| p.w.max(1.0)),
+        h: pg.map_or(1.0, |p| p.h.clamp(1.0, 1.0e5)),
+        rows: Vec::new(),
+        paragraphs: Vec::new(),
+    };
     let Some(pg) = pg else { return text };
     let mut cells = 0usize;
     for line in wordcraft_layout::hit::page_lines(pg, StoryRef::Body) {
@@ -722,6 +746,15 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
         if !row.cells.is_empty() {
             text.rows.push(row);
         }
+    }
+    // Only a map holding more than one paragraph can take a selection that spans paragraphs, and
+    // only that needs the document's paragraph list: a stroke over one paragraph (a live preview
+    // on every frame) does not walk the document.
+    let first = text.rows.iter().map(|r| r.path.clone()).min();
+    let more = text.rows.iter().any(|r| Some(&r.path) != first.as_ref());
+    if more {
+        text.paragraphs =
+            s.doc.para_paths(StoryRef::Body).into_iter().filter_map(|path| s.doc.para(StoryRef::Body, &path).map(|p| (path, p.text.len()))).collect();
     }
     text
 }
@@ -1089,10 +1122,15 @@ mod tests {
                 c.pos.path = path.clone();
             }
         }
+        // Each row is its own two-byte paragraph now.
+        text.paragraphs = vec![(Path::top(0), 2), (Path::top(1), 2), (Path::top(2), 2)];
+        let poly = vec![[85.0, 90.0], [135.0, 90.0], [135.0, 160.0], [85.0, 160.0]];
+        // The middle paragraph is enclosed too: all three are covered and mapped, so it selects.
+        let Some((a, b)) = enclosed(&poly, &text) else { panic!("three enclosed mapped paragraphs select") };
+        assert_eq!((a.path.clone(), b.path.clone()), (Path::top(0), Path::top(2)));
         for c in &mut text.rows[1].cells {
             c.rect.x += 200.0;
         }
-        let poly = vec![[85.0, 90.0], [135.0, 90.0], [135.0, 160.0], [85.0, 160.0]];
         assert_eq!(enclosed(&poly, &text), None, "the missed paragraph is not swept into the selection");
         let contiguous = page(&["alpha beta"]);
         let poly = vec![[90.0, 90.0], [230.0, 90.0], [230.0, 130.0], [90.0, 130.0]];
