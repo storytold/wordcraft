@@ -67,7 +67,7 @@ fn font_dir(name: &str) -> PathBuf {
 
 /// (family, style, legacy family) of each face the scan finds in the file at `path`.
 fn names(path: &Path) -> Vec<(String, String, String)> {
-    file_face_names(path).into_iter().map(|f| (f.family, f.style, f.legacy)).collect()
+    file_face_names(path, None).into_iter().map(|f| (f.family, f.style, f.legacy)).collect()
 }
 
 fn has(list: &[String], family: &str) -> bool {
@@ -189,9 +189,9 @@ fn fallback_lookups_are_remembered_until_fonts_load() {
 fn the_scan_reads_names_without_loading_the_font() {
     let dir = font_dir("names");
     assert_eq!(names(&dir.join("Sysfont-Regular.ttf")), [(FAMILY.to_string(), "Regular".to_string(), FAMILY.to_string())]);
-    assert!(file_face_names(&dir.join("damaged.ttf")).is_empty());
-    assert!(file_face_names(&dir.join("readme.txt")).is_empty());
-    assert!(file_face_names(&dir.join("missing.ttf")).is_empty());
+    assert!(file_face_names(&dir.join("damaged.ttf"), None).is_empty());
+    assert!(file_face_names(&dir.join("readme.txt"), None).is_empty());
+    assert!(file_face_names(&dir.join("missing.ttf"), None).is_empty());
 }
 
 /// [`renamed`]`(file)` with its `glyf` table record tagged `tag`.
@@ -212,7 +212,7 @@ fn faces_without_outlines_are_not_cataloged() {
     assert!(font.outline_glyphs().get(font.charmap().map('A').unwrap()).is_none());
     let dir = font_dir("outlines");
     std::fs::write(dir.join("Sub/Sysfont-Bold.TTF"), &hvgl).unwrap();
-    assert!(file_face_names(&dir.join("Sub/Sysfont-Bold.TTF")).is_empty());
+    assert!(file_face_names(&dir.join("Sub/Sysfont-Bold.TTF"), None).is_empty());
     // In a collection, the Semibold, which has outlines, is listed.
     std::fs::write(dir.join("Sysfont.ttc"), collection(&[hvgl, renamed("SourceSans3-Semibold.ttf")])).unwrap();
     let semibold = format!("{FAMILY} Semibold");
@@ -520,7 +520,7 @@ fn screen_hinting_runs_a_tricky_fonts_instructions_with_the_monochrome_target() 
 fn coverage_holds_exactly_the_mapped_characters() {
     let dir = font_dir("coverage-ranges");
     let data = renamed("SourceSans3-Regular.ttf");
-    let ranges = file_coverage(&dir.join("Sysfont-Regular.ttf"));
+    let ranges = file_coverage(&dir.join("Sysfont-Regular.ttf"), None);
     assert!(ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0), "sorted, disjoint and merged");
     let font = skrifa::FontRef::new(&data).unwrap();
     let mapped: Vec<u32> = font.charmap().mappings().map(|(cp, _)| cp).collect();
@@ -531,12 +531,12 @@ fn coverage_holds_exactly_the_mapped_characters() {
     }
     // A collection: what its faces map together.
     std::fs::write(dir.join("both.ttc"), collection(&[data.clone(), mapping_u30000(FAMILY)])).unwrap();
-    let both = file_coverage(&dir.join("both.ttc"));
+    let both = file_coverage(&dir.join("both.ttc"), None);
     assert!(ranges_hold(&both, 0x3_0000) && mapped.iter().all(|cp| ranges_hold(&both, *cp)));
     // Damaged, cut short, not a font or missing: nothing.
     std::fs::write(dir.join("short.ttf"), &data[..100]).unwrap();
     for name in ["damaged.ttf", "short.ttf", "readme.txt", "missing.ttf"] {
-        assert!(file_coverage(&dir.join(name)).is_empty(), "{name}");
+        assert!(file_coverage(&dir.join(name), None).is_empty(), "{name}");
     }
 }
 
@@ -620,7 +620,7 @@ fn coverage_of_installed_fonts_is_what_their_loaded_faces_map() {
         for i in 0..faces {
             assert!(whole.add(&skrifa::FontRef::from_index(&data, i).unwrap()));
         }
-        assert_eq!(file_coverage(path), whole.finish(), "{}", path.display());
+        assert_eq!(file_coverage(path, None), whole.finish(), "{}", path.display());
     }
 }
 
@@ -1302,5 +1302,216 @@ fn diagram_fallback_skips_stale_cache_publish_when_add_font_arrives_between_sele
     let second_b = db.fallback_for_diagram(&run_b, primary.id(), false).unwrap();
     assert_eq!(second_b.family, "New Gothic BB");
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn office_cloud_fonts_come_from_the_numbered_cache_folders_only() {
+    let local = std::env::temp_dir().join(format!("dc-sysfonts-{}-cloud", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    let cache = local.join("Microsoft").join("FontCache");
+    for folder in ["4/CloudFonts", "12/CloudFonts", "4/PreviewFont", "Previews/CloudFonts"] {
+        std::fs::create_dir_all(cache.join(folder)).unwrap();
+    }
+    let mut dirs = crate::fontdb::names::office_cloud_font_dirs(&local);
+    dirs.sort();
+    assert_eq!(dirs, [cache.join("12").join("CloudFonts"), cache.join("4").join("CloudFonts")]);
+    // No cache at all: nothing to scan, not an error.
+    assert!(crate::fontdb::names::office_cloud_font_dirs(&local.join("missing")).is_empty());
+    let _ = std::fs::remove_dir_all(local);
+}
+
+/// A database whose installed fonts are in `installed` and whose font caches are `caches`.
+fn with_caches(installed: &Path, caches: Vec<PathBuf>) -> FontDb {
+    FontDb { cache_dirs: caches, ..FontDb::with_font_dirs(vec![installed.to_path_buf()]) }
+}
+
+/// Make `link` a link to the folder `target` (a junction on Windows, which needs no privilege).
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` in a path as a switch.
+        let native = |p: &Path| p.components().collect::<PathBuf>();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(native(link)).arg(native(target)).output().unwrap();
+        assert!(made.status.success(), "junction not made: {}", String::from_utf8_lossy(&made.stderr));
+    }
+}
+
+#[test]
+fn a_cached_font_fills_in_a_missing_face_without_replacing_an_installed_one() {
+    let dir = font_dir("cache-order");
+    // The cache sorts before the installed folder, and its file holds Bold, which no installed
+    // font has, before a Regular, which one has.
+    let (cache, installed) = (dir.join("a-cache"), dir.join("b-installed"));
+    std::fs::create_dir_all(cache.join("Family")).unwrap();
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), installed.join("Sysfont-Regular.ttf")).unwrap();
+    std::fs::write(cache.join("Family/1.ttc"), collection(&[renamed("SourceSans3-Bold.ttf"), renamed("SourceSans3-Regular.ttf")])).unwrap();
+    let db = || with_caches(&installed, vec![cache.clone()]);
+    assert_eq!(db().face(FAMILY, "Regular").index(), 0, "the installed file's face, not the collection's second");
+    assert_eq!(db().face(FAMILY, "Bold").style, "Bold", "the cache has the face that is not installed");
+    // Whichever style is asked for first.
+    let db = db();
+    assert_eq!(db.face(FAMILY, "Bold").style, "Bold");
+    assert_eq!(db.face(FAMILY, "Regular").index(), 0);
+    assert_eq!(db.styles(FAMILY), ["Regular", "Bold"]);
+    // A cache alone serves the whole family.
+    assert_eq!(with_caches(&dir.join("missing"), vec![cache]).face(FAMILY, "Regular").index(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_font_cache_scan_follows_no_link_out_of_the_cache() {
+    let dir = font_dir("cache-links");
+    // `outside` holds the family; the cache only links to it.
+    let (outside, cache, installed) = (dir.join("outside"), dir.join("cache"), dir.join("installed"));
+    for d in [&outside, &cache, &installed] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), outside.join("Sysfont-Regular.ttf")).unwrap();
+    link_dir(&outside, &cache.join("linked"));
+    link_dir(&outside, &dir.join("cache-link"));
+    assert!(!with_caches(&installed, vec![cache.clone()]).has_family(FAMILY), "a link inside the cache is not followed");
+    assert!(!with_caches(&installed, vec![dir.join("cache-link")]).has_family(FAMILY), "a cache that is a link is not read");
+    // The same links are followed from an installed font folder, and a real cache folder is read.
+    assert!(FontDb::with_font_dirs(vec![cache.clone()]).has_family(FAMILY));
+    assert!(with_caches(&installed, vec![outside.clone()]).has_family(FAMILY));
+
+    // Office's cache: a numbered folder or a CloudFonts that is a link is not one of its folders.
+    let office = dir.join("local/Microsoft/FontCache");
+    std::fs::create_dir_all(office.join("4/CloudFonts")).unwrap();
+    std::fs::create_dir_all(office.join("5")).unwrap();
+    link_dir(&outside, &office.join("5/CloudFonts"));
+    link_dir(&office.join("4"), &office.join("6"));
+    assert_eq!(crate::fontdb::names::office_cloud_font_dirs(&dir.join("local")), [office.join("4").join("CloudFonts")]);
+    // Remove the links themselves first, so removing the tree never reaches through one.
+    for link in [cache.join("linked"), dir.join("cache-link"), office.join("5/CloudFonts"), office.join("6")] {
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_fallback_search_loads_a_cached_collections_missing_faces_only() {
+    let dir = font_dir("cache-fallback");
+    // The cache sorts first, so the search reaches its collection before the installed Regular.
+    let (cache, installed) = (dir.join("a-cache"), dir.join("b-installed"));
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), installed.join("Sysfont-Regular.ttf")).unwrap();
+    let face = |file| mapping(file, FAMILY, 0xF_0001, 0xF_0002);
+    std::fs::write(cache.join("1.ttc"), collection(&[face("SourceSans3-Bold.ttf"), face("SourceSans3-Regular.ttf")])).unwrap();
+    let db = || with_caches(&installed, vec![cache.clone()]);
+    // A character's fallback, then a run's.
+    let by_char = db();
+    let latin = by_char.face(FALLBACK_FAMILY, "Regular").id();
+    assert_eq!(by_char.fallback_for('\u{F0001}', latin).expect("the cached Bold maps it").style, "Bold");
+    assert_eq!(by_char.face(FAMILY, "Regular").index(), 0, "the installed file's face, not the collection's second");
+    let by_run = db();
+    let latin = by_run.face(FALLBACK_FAMILY, "Regular").id();
+    assert!(by_run.fallback_for_run(&['\u{F0001}', '\u{F0002}'], latin, true, false).is_some());
+    assert_eq!(by_run.face(FAMILY, "Regular").index(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_cached_collection_holding_another_familys_face_leaves_that_family_its_installed_faces() {
+    let dir = font_dir("cache-families");
+    let (cache, installed) = (dir.join("a-cache"), dir.join("b-installed"));
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), installed.join("Sysfont-Regular.ttf")).unwrap();
+    // Another family's only face, with a Bold no installed font has and a Regular one has.
+    let other = renamed_to("SourceSans3-Regular.ttf", "Sysfont Other");
+    std::fs::write(cache.join("1.ttc"), collection(&[other, renamed("SourceSans3-Bold.ttf"), renamed("SourceSans3-Regular.ttf")])).unwrap();
+    let db = with_caches(&installed, vec![cache]);
+    assert_eq!(db.face("Sysfont Other", "Regular").family, "Sysfont Other");
+    let regular = db.face(FAMILY, "Regular");
+    assert_eq!((regular.style.as_str(), regular.index()), ("Regular", 0), "the installed face, neither cached one");
+    assert_eq!(db.face(FAMILY, "Bold").style, "Bold", "the cached face that is not installed");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A font cache that appears after a character found no font: the rescan that lists it lets
+/// each kind of fallback lookup find it, though each had remembered there was none.
+#[test]
+fn a_rescan_finds_a_cache_made_since_for_a_character_that_had_no_font() {
+    type Lookup = fn(&FontDb, char, u32) -> Option<Arc<FontFace>>;
+    let lookups: [(&str, Lookup); 3] = [
+        ("character", |db, c, primary| db.fallback_for(c, primary)),
+        ("run", |db, c, primary| db.fallback_for_run(&[c], primary, false, false)),
+        ("diagram", |db, c, primary| db.fallback_for_diagram(&[c], primary, false)),
+    ];
+    let missing = '\u{F0071}';
+    for (kind, lookup) in lookups {
+        let dir = font_dir(&format!("cache-after-miss-{kind}"));
+        let (cache, installed) = (dir.join("cache"), dir.join("installed"));
+        std::fs::create_dir_all(&installed).unwrap();
+        let db = with_caches(&installed, vec![cache.clone()]);
+        let primary = db.face(FALLBACK_FAMILY, "Regular").id();
+        assert!(lookup(&db, missing, primary).is_none(), "{kind}: no font maps it yet");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("1.ttf"), mapping("SourceSans3-Regular.ttf", "Cache Sysfont", missing as u32, missing as u32)).unwrap();
+        assert!(lookup(&db, missing, primary).is_none(), "{kind}: the cache is not listed until a rescan");
+        db.load_system_fonts();
+        assert_eq!(lookup(&db, missing, primary).map(|f| f.family.clone()).as_deref(), Some("Cache Sysfont"), "{kind}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_rescan_puts_a_face_installed_since_before_the_cached_one() {
+    let dir = font_dir("cache-rescan");
+    let (cache, installed) = (dir.join("a-cache"), dir.join("b-installed"));
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(cache.join("1.ttc"), collection(&[renamed("SourceSans3-Bold.ttf"), renamed("SourceSans3-Regular.ttf")])).unwrap();
+    let db = with_caches(&installed, vec![cache]);
+    assert!(db.has_family(FAMILY), "cataloged from the cache, not loaded yet");
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), installed.join("Sysfont-Regular.ttf")).unwrap();
+    db.load_system_fonts();
+    assert_eq!(db.face(FAMILY, "Regular").index(), 0, "the installed file's face");
+    assert_eq!(db.face(FAMILY, "Bold").style, "Bold");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_cached_font_is_read_only_while_its_file_is_still_in_the_cache() {
+    let dir = font_dir("cache-open");
+    let (outside, cache, installed) = (dir.join("outside"), dir.join("cache"), dir.join("installed"));
+    for d in [outside.join("Family"), cache.join("Family"), installed.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (file, kept) = (cache.join("Family/1.ttf"), outside.join("Family/1.ttf"));
+    std::fs::rename(dir.join("Sysfont-Regular.ttf"), &kept).unwrap();
+    std::fs::copy(&kept, &file).unwrap();
+    let scanned = || {
+        let db = with_caches(&installed, vec![cache.clone()]);
+        assert!(db.has_family(FAMILY));
+        db
+    };
+    assert_eq!(scanned().face(FAMILY, "Regular").family, FAMILY, "read while it is the cache's file");
+    // Cataloged, then its folder becomes a link to one outside the cache holding the same file.
+    let db = scanned();
+    std::fs::remove_dir_all(cache.join("Family")).unwrap();
+    link_dir(&outside.join("Family"), &cache.join("Family"));
+    assert!(file.exists(), "the path still leads to a font");
+    assert_ne!(db.face(FAMILY, "Regular").family, FAMILY, "not loaded through the link");
+    assert!(db.preview_face(FAMILY).is_none(), "nor read for a preview");
+    assert!(crate::fontdb::fallback_data::file_coverage(&file, Some(&cache)).is_empty(), "nor for its character maps");
+    assert!(!crate::fontdb::fallback_data::file_coverage(&file, None).is_empty());
+    // The file itself a link.
+    #[cfg(unix)]
+    {
+        let link = cache.join("linked.ttf");
+        std::os::unix::fs::symlink(&kept, &link).unwrap();
+        assert!(crate::fontdb::names::open_font_file(&link, Some(&cache)).is_none());
+        assert!(crate::fontdb::names::open_font_file(&link, None).is_some());
+    }
+    let _ = std::fs::remove_dir(cache.join("Family")).or_else(|_| std::fs::remove_file(cache.join("Family")));
     let _ = std::fs::remove_dir_all(dir);
 }

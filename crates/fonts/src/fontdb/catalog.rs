@@ -2,9 +2,20 @@
 use super::Ordering;
 use super::face::{FontBytes, FontFace};
 #[cfg(not(target_arch = "wasm32"))]
-use super::names::{CatalogEntry, file_face_names, style_italic, style_weight};
+use super::fallback_data::read_fallback_file;
+#[cfg(not(target_arch = "wasm32"))]
+use super::names::{CatalogEntry, file_face_names, open_font_file, style_italic, style_weight};
 use super::names::{LocalName, MAX_FAMILY_NAME, MAX_FILE_FACES, enumerate_faces, make_face, name_language_matches};
 use super::{Arc, FontDb, HashMap};
+
+/// A font file to add ([`FontDb::add_files`]).
+pub(super) struct FontFile {
+    pub(super) bytes: Vec<u8>,
+    /// The name its faces go by, when they don't already (a document's font table's).
+    pub(super) name: Option<String>,
+    /// The faces to add, by lowercase family and style: all of them when `None`.
+    pub(super) only: Option<std::collections::HashSet<(String, String)>>,
+}
 
 /// [`FontDb::family_set`]'s answer and the (generation, face count, font folder scans) it was built at.
 pub(super) struct FamilySetMemo {
@@ -162,11 +173,20 @@ impl FontDb {
     /// [`FontDb::add_document_fonts`]) has them go by that name instead. Faces already present
     /// (same family and style) are skipped. Returns how many were added.
     pub(super) fn add_fonts(&self, files: Vec<(Vec<u8>, Option<String>)>) -> usize {
+        self.add_files(files.into_iter().map(|(bytes, name)| FontFile { bytes, name, only: None }).collect())
+    }
+
+    /// [`FontDb::add_fonts`] for files that may each give only some of their faces
+    /// ([`FontFile::only`]).
+    pub(super) fn add_files(&self, files: Vec<FontFile>) -> usize {
         let mut new = Vec::new();
-        for (bytes, name) in files {
+        for FontFile { bytes, name, only } in files {
             let data = Arc::new(bytes);
             let name: Option<String> = name.map(|n| n.trim().chars().take(MAX_FAMILY_NAME).collect()).filter(|n: &String| !n.is_empty());
             for f in enumerate_faces(&data, MAX_FILE_FACES) {
+                if only.as_ref().is_some_and(|only| !only.contains(&(f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase()))) {
+                    continue;
+                }
                 if let Some(mut face) = make_face(FontBytes::Owned(data.clone()), f.index, f.family, f.style, f.legacy, f.coords) {
                     face.local_names = f.local;
                     if let Some(n) = name.as_deref().filter(|n| !face.named(n) && !face.local_names.iter().any(|l| l.name.eq_ignore_ascii_case(n))) {
@@ -224,39 +244,26 @@ impl FontDb {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn scan_font_dirs(&self) -> usize {
-        let mut found = Vec::new();
-        let mut stack = self.font_dirs.clone();
+        let _scanning = self.scanning.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Each cache's folders, with the folder its files are read below.
+        let (installed, caches) = if self.system_dirs {
+            (super::system_font_dirs(), super::names::office_font_caches())
+        } else {
+            (self.font_dirs.clone(), self.cache_dirs.iter().map(|d| (d.as_path().into(), vec![d.clone()])).collect())
+        };
         // Each folder once, however links lead back to it.
         let mut visited = std::collections::HashSet::new();
-        while let Some(d) = stack.pop() {
-            if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
-                }
-                let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-                if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
-                    continue;
-                }
-                for f in file_face_names(&p) {
-                    found.push(CatalogEntry {
-                        family: f.family,
-                        style: f.style,
-                        legacy: f.legacy,
-                        full_name: f.full_name,
-                        postscript: f.postscript,
-                        local: f.local,
-                        east_asian: f.east_asian,
-                        path: p.clone(),
-                    });
-                }
-            }
+        let mut found = Vec::new();
+        scan_font_tree(installed, None, &mut visited, &mut found);
+        // A cached face never replaces an installed one: it is listed only when no installed
+        // font has that family and style (what `add_fonts` tells faces apart by).
+        let key = |c: &CatalogEntry| (c.family.to_ascii_lowercase(), c.style.to_ascii_lowercase());
+        let have: std::collections::HashSet<_> = found.iter().map(key).collect();
+        let mut cached = Vec::new();
+        for (cache, dirs) in caches {
+            scan_font_tree(dirs, Some(&cache), &mut visited, &mut cached);
         }
+        found.extend(cached.into_iter().filter(|c| !have.contains(&key(c))));
         let n = found.len();
         log::debug!("cataloged {n} system font faces");
         {
@@ -286,9 +293,9 @@ impl FontDb {
         if self.is_loaded(family) {
             return true;
         }
-        let paths = self.family_paths(family);
-        let files = paths.iter().filter_map(|p| std::fs::read(p).ok()).map(|b| (b, None)).collect();
-        let added = self.add_fonts(files) > 0;
+        let paths = self.with_cache_companions(self.family_paths(family));
+        let files = paths.iter().filter_map(|p| self.read_cataloged(p, false)).collect();
+        let added = self.add_files(files) > 0;
         // The fallback searches' index: these files are loaded fonts now.
         let mut index = self.coverage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for file in index.files.iter_mut().filter(|f| paths.contains(&f.path)) {
@@ -316,5 +323,105 @@ impl FontDb {
         p.sort();
         p.dedup();
         p
+    }
+
+    /// `paths` and, for each font cache file among them, the files of every family it holds a
+    /// face of. A cache's collection may hold a style of another family than the one asked for;
+    /// loaded without that family's installed files, it would stand in for all its styles.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn with_cache_companions(&self, mut paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+        let cat = self.read_catalog();
+        let mut seen: Vec<&str> = Vec::new();
+        loop {
+            let held = cat.iter().filter(|c| c.cache.is_some() && paths.contains(&c.path)).map(|c| c.family.as_str());
+            let more: Vec<&str> = held.filter(|f| !seen.iter().any(|s| s.eq_ignore_ascii_case(f))).collect();
+            if more.is_empty() {
+                break;
+            }
+            let files: Vec<_> = cat.iter().filter(|c| more.iter().any(|f| c.family.eq_ignore_ascii_case(f))).map(|c| c.path.clone()).collect();
+            paths.extend(files);
+            seen.extend(more);
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// The cataloged font file at `path`, to load: `None` when it is not cataloged (any more) or
+    /// can't be read, or with `limit` is larger than a fallback search loads. A font cache's file
+    /// is read only while it is still the cache's own ([`open_font_file`]) and gives just the
+    /// faces cataloged from it, those no installed font has: whatever loads it, and in whatever
+    /// order, its other faces never stand in for the installed ones.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn read_cataloged(&self, path: &std::path::Path, limit: bool) -> Option<FontFile> {
+        let (cache, faces) = {
+            let cat = self.read_catalog();
+            let mut entries = cat.iter().filter(|c| c.path == path).peekable();
+            let cache = entries.peek()?.cache.clone();
+            let faces: std::collections::HashSet<_> = entries.map(|c| (c.family.to_ascii_lowercase(), c.style.to_ascii_lowercase())).collect();
+            (cache, faces)
+        };
+        let bytes = if limit {
+            read_fallback_file(path, cache.as_deref())?
+        } else {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            open_font_file(path, cache.as_deref())?.read_to_end(&mut bytes).ok()?;
+            bytes
+        };
+        Some(FontFile { bytes, name: None, only: cache.is_some().then_some(faces) })
+    }
+}
+
+/// Catalog the font files in `roots` and the folders below them into `found`. Installed font
+/// folders are followed through links; a font cache's (`cache`: the folder its files are read
+/// below) are not, neither to a folder nor to a file, so nothing outside it is cataloged as its
+/// font.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_font_tree(
+    roots: Vec<std::path::PathBuf>,
+    cache: Option<&Arc<std::path::Path>>,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    found: &mut Vec<CatalogEntry>,
+) {
+    let cached = cache.is_some();
+    let mut stack = roots;
+    while let Some(d) = stack.pop() {
+        if cached && !super::names::is_real_dir(&d) {
+            continue;
+        }
+        if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            // An entry's own type is the link's, not its target's.
+            let own = e.file_type().ok();
+            if if cached { own.is_some_and(|t| t.is_dir()) } else { p.is_dir() } {
+                stack.push(p);
+                continue;
+            }
+            if cached && !own.is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
+                continue;
+            }
+            for f in file_face_names(&p, cache.map(|c| &**c)) {
+                found.push(CatalogEntry {
+                    family: f.family,
+                    style: f.style,
+                    legacy: f.legacy,
+                    full_name: f.full_name,
+                    postscript: f.postscript,
+                    local: f.local,
+                    east_asian: f.east_asian,
+                    path: p.clone(),
+                    cache: cache.cloned(),
+                });
+            }
+        }
     }
 }

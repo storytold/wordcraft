@@ -70,6 +70,9 @@ pub(super) struct CatalogEntry {
     /// A Chinese, Japanese or Korean font ([`FontFace::is_east_asian`]).
     pub(super) east_asian: bool,
     pub(super) path: std::path::PathBuf,
+    /// For a face found in a font cache (`FontDb::cache_dirs`), not an installed font: the
+    /// folder its file has to stay a real file below to be read ([`open_font_file`]).
+    pub(super) cache: Option<std::sync::Arc<std::path::Path>>,
 }
 
 /// The longest name a document's font table gives an embedded font that faces take on.
@@ -143,11 +146,11 @@ const COLOR_BITMAP_TABLES: [&[u8; 4]; 2] = [b"sbix", b"CBDT"];
 /// as it does loaded. Faces with none of the [`OUTLINE_TABLES`](crate::ui_fallback::OUTLINE_TABLES)
 /// and [`COLOR_BITMAP_TABLES`] are left out.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn file_face_names(path: &std::path::Path) -> Vec<Found> {
+pub(super) fn file_face_names(path: &std::path::Path, cache: Option<&std::path::Path>) -> Vec<Found> {
     use crate::ui_fallback::OUTLINE_TABLES;
     /// The longest `name`, `OS/2` or `fvar` table read.
     const MAX_TABLE: u32 = 1 << 20;
-    let Some(mut file) = TableReader::open(path) else { return vec![] };
+    let Some(mut file) = TableReader::open(path, cache) else { return vec![] };
     (0..file.faces.len())
         .filter_map(|face| {
             if !OUTLINE_TABLES.iter().chain(&COLOR_BITMAP_TABLES).any(|t| file.locate(face, t).is_some()) {
@@ -183,9 +186,10 @@ impl TableReader {
     /// Most faces read from a (possibly damaged) collection.
     const MAX_FACES: u32 = 256;
 
-    /// Open the font file at `path` and read its table directories; `None` when it can't be read.
-    pub(super) fn open(path: &std::path::Path) -> Option<TableReader> {
-        let file = std::fs::File::open(path).ok()?;
+    /// Open the font file at `path` ([`open_font_file`]) and read its table directories; `None`
+    /// when it can't be read.
+    pub(super) fn open(path: &std::path::Path, cache: Option<&std::path::Path>) -> Option<TableReader> {
+        let file = open_font_file(path, cache)?;
         let mut reader = TableReader { file, faces: Vec::new() };
         let head = reader.read_at(0, 12)?;
         // A collection lists where each face's table directory starts.
@@ -262,6 +266,94 @@ pub(super) fn mini_font(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
         font.resize(font.len().next_multiple_of(4), 0);
     }
     font
+}
+
+/// Is `path` a folder itself, not a link or junction to one?
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// Open the font file at `path`. A font cache's file (`cache` is the folder its catalog entry
+/// names) is opened only while it is still the cache's own: a regular file, not a link, in real
+/// folders from `cache` down. The scan found it so, but whoever can write to the cache can change
+/// the path before the file is read, so each read walks it again, and by opened folders rather
+/// than by names: each folder below `cache` is opened from the one before it, as itself and never
+/// through a link, and the file from the last of them, where no link leads out of that folder.
+/// So the file returned was reached below the folder `cache` named, whatever the path names by
+/// then. `cache` itself is found by its path: a link put in its place is told only by name.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_font_file(path: &std::path::Path, cache: Option<&std::path::Path>) -> Option<std::fs::File> {
+    use cap_primitives::fs::{FollowSymlinks, OpenOptions, open, open_ambient_dir, open_dir_nofollow, stat};
+    let Some(cache) = cache else { return std::fs::File::open(path).ok() };
+    let below = path.strip_prefix(cache).ok()?;
+    if !is_real_dir(cache) {
+        return None;
+    }
+    // What was opened, not what its name leads to now.
+    let is_dir = |f: &std::fs::File| f.metadata().is_ok_and(|m| m.is_dir());
+    let mut folder = open_ambient_dir(cache, cap_primitives::ambient_authority()).ok().filter(is_dir)?;
+    let mut parts = below.components().peekable();
+    let name: &std::path::Path = loop {
+        let std::path::Component::Normal(part) = parts.next()? else { return None };
+        if parts.peek().is_none() {
+            break part.as_ref();
+        }
+        folder = open_dir_nofollow(&folder, part.as_ref()).ok().filter(is_dir)?;
+    };
+    // The name has to be a file's own, not a link's, and a file is what has to open.
+    let named = stat(&folder, name, FollowSymlinks::No).ok().filter(|m| m.is_file())?;
+    let file = open(&folder, name, OpenOptions::new().read(true)).ok()?;
+    let opened = file.metadata().ok().filter(|m| m.is_file())?;
+    // Where files can be told apart, the one opened is the one the name was: not a link's
+    // target, had the name become a link in between.
+    #[cfg(unix)]
+    {
+        use cap_primitives::fs::MetadataExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (named, opened);
+    Some(file)
+}
+
+/// The folders Office keeps the fonts it downloads on demand in, under the user's local
+/// application data folder `local`: `Microsoft\FontCache\<number>\CloudFonts`. The cache's
+/// other folders hold preview fonts, which are not whole families. A link or junction on the way
+/// could lead to those or anywhere else, so each folder below `local` has to be a real one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn office_cloud_font_dirs(local: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let cache = local.join("Microsoft").join("FontCache");
+    if !is_real_dir(&local.join("Microsoft")) || !is_real_dir(&cache) {
+        return Vec::new();
+    }
+    let Ok(versions) = std::fs::read_dir(&cache) else { return Vec::new() };
+    versions
+        .flatten()
+        .filter(|v| {
+            let name = v.file_name();
+            let name = name.to_string_lossy();
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) && is_real_dir(&v.path())
+        })
+        .map(|v| v.path().join("CloudFonts"))
+        .filter(|fonts| is_real_dir(fonts))
+        .collect()
+}
+
+/// Office's cloud font folders on this system ([`office_cloud_font_dirs`]), with the folder
+/// they have to stay real folders below (the first one checked): Windows only.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn office_font_caches() -> Vec<(std::sync::Arc<std::path::Path>, Vec<std::path::PathBuf>)> {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(local) if cfg!(windows) => {
+            let local = std::path::Path::new(&local);
+            vec![(local.join("Microsoft").into(), office_cloud_font_dirs(local))]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The platform's font folders (the system's and the user's), scanned by [`FontDb::global`].
