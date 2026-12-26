@@ -238,7 +238,10 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
         && let Some(para) = s.doc.para_at(&f)
         && let Some(n) = s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0)
         && (para.props.numbering.is_some()
-            || (!formatting_restricted(s) && is_bullet(s, n.num, n.level) && is_bullet(s, n.num, n.level.saturating_add(1).min(8))))
+            || (!formatting_restricted(s)
+                && is_bullet(s, n.num, n.level)
+                && is_bullet(s, n.num, n.level.saturating_add(1).min(8))
+                && crate::cmd::protect::editable_ranges(s).is_none()))
     {
         crate::cmd::controls::check_edit_at(s, &f)?;
         let para = s.doc.para_mut(f.story, &f.path)?;
