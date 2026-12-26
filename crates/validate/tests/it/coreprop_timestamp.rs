@@ -3868,8 +3868,21 @@ fn coreprop_real_xml_decl_encoding_agrees_across_bom_multiplicity() {
     }
 }
 
+/// Named residual exception (PR #11849 orchestrator ownership ruling):
+///
+/// A whitespace-only part (containing no XML markup at all) has ambiguous BOM-less UTF-16 bytes
+/// (e.g. `0A 00` is simultaneously UTF-16LE LF and UTF-8 LF + stray NUL). Per the binding
+/// ownership ruling, encoding inference may never erase a finding, so BOM-less whitespace-only
+/// payloads stay on the finding-preserving UTF-8 fallback. Consequently, UTF-16LE/BE at 0 BOMs
+/// emits the `XML-INVALID-CHAR` (U+0000) + `XML-MALFORMED` family while UTF-8 (0/1/2 BOMs) and
+/// UTF-16LE/BE (1/2 BOMs) emit only `XML-MALFORMED` ("the part has no document element").
+/// Verdict (`Fail`) and `COREPROP-TIMESTAMP` withholding remain identical across ALL forms.
+///
+/// DO NOT "fix" this divergence by recognizing whitespace-only BOM-less payloads as UTF-16: doing
+/// so erases `XML-INVALID-CHAR` on UTF-8 stray-NUL inputs such as `0A 00` (Minor 1).
 #[test]
-fn coreprop_whitespace_only_part_matches_diagnostics_across_bom_multiplicity() {
+fn coreprop_whitespace_only_part_named_residual_exception_across_bom_multiplicity() {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
     for (label, ws) in [("LF", "\n"), ("CR", "\r"), ("TAB", "\t"), ("SP", " "), ("mixed CRLF+TAB+SP", "\r\n\t "), ("mixed SP+TAB+CR+LF", " \t\r\n")] {
         let plain = coreprop_validate_raw_core(ws.as_bytes().to_vec());
         assert_eq!(plain.verdict, Verdict::Fail, "{label} plain: {plain:?}");
@@ -3880,16 +3893,38 @@ fn coreprop_whitespace_only_part_matches_diagnostics_across_bom_multiplicity() {
 
         for bom_count in 0..=2 {
             for (enc, bytes) in coreprop_encode_variants(ws, bom_count) {
-                let rep = coreprop_validate_raw_core(bytes);
+                let rep = coreprop_validate_raw_core(bytes.clone());
                 let tag = format!("whitespace-only {label} ({enc}, bom={bom_count})");
-                assert_reports_grade_identically(&tag, &rep, &plain);
-                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+                // Verdict and timestamp check withholding are identical in ALL 9 forms.
+                assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
+                assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}: {rep:?}");
+
+                if bom_count == 0 && enc != "utf8" {
+                    // Named residual exception: BOM-less UTF-16LE/BE whitespace-only bytes carry
+                    // no markup and remain owned by the UTF-8 fallback, emitting XML-INVALID-CHAR
+                    // (U+0000) + XML-MALFORMED identically to prepending 1 or 2 UTF-8 BOMs.
+                    let invalid = assert_finding(&rep, "XML-INVALID-CHAR", Some("docProps/core.xml"));
+                    assert_eq!(invalid.severity, Severity::Corrupt, "{tag}: {invalid:?}");
+                    assert!(invalid.message.contains("U+0000"), "{tag}: {}", invalid.message);
+                    let m = assert_finding(&rep, "XML-MALFORMED", Some("docProps/core.xml"));
+                    assert!(m.message.contains("text before the document element"), "{tag}: {}", m.message);
+                    let utf8_bom1 = coreprop_validate_raw_core([UTF8_BOM, &bytes].concat());
+                    let utf8_bom2 = coreprop_validate_raw_core([UTF8_BOM, UTF8_BOM, &bytes].concat());
+                    assert_reports_grade_identically(&format!("{tag} vs utf8-bom1"), &rep, &utf8_bom1);
+                    assert_reports_grade_identically(&format!("{tag} vs utf8-bom2"), &rep, &utf8_bom2);
+                    assert_eq!(rep.checks_run, utf8_bom1.checks_run, "{tag} checks_run vs utf8-bom1");
+                } else {
+                    assert_reports_grade_identically(&tag, &rep, &plain);
+                    assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+                }
             }
         }
 
         // Three BOMs still agree across all three encodings (text before the document element, no XML-INVALID-CHAR).
         let bom3 = coreprop_encode_variants(ws, 3);
         let first = coreprop_validate_raw_core(bom3[0].1.clone());
+        assert_eq!(first.verdict, Verdict::Fail, "{label} bom=3: {first:?}");
+        assert!(!first.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} bom=3: {first:?}");
         assert!(!has(&first, "XML-INVALID-CHAR"), "{label} bom=3: {first:?}");
         assert_finding(&first, "XML-MALFORMED", Some("docProps/core.xml"));
         for (enc, bytes) in bom3.into_iter().skip(1) {
@@ -3897,6 +3932,67 @@ fn coreprop_whitespace_only_part_matches_diagnostics_across_bom_multiplicity() {
             let tag = format!("whitespace-only {label} ({enc}, bom=3)");
             assert_reports_grade_identically(&tag, &rep, &first);
             assert_eq!(rep.checks_run, first.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+}
+
+#[test]
+fn coreprop_stray_nul_after_whitespace_keeps_invalid_char_across_utf8_boms() {
+    // Minor 1 regression: ambiguous whitespace + stray-NUL bytes (`0A 00`, `00 0A`, etc.) at 0 BOMs
+    // must stay on the UTF-8 fallback and preserve XML-INVALID-CHAR (U+0000) + XML-MALFORMED
+    // identically to 1-BOM and 2-BOM UTF-8 forms, on both `docProps/core.xml` and `_rels/.rels`.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels_report = |raw_rels: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("garbage"));
+        d.set("_rels/.rels", raw_rels);
+        validate(&d)
+    };
+
+    let payloads: &[(&str, &[u8])] = &[
+        ("LF+NUL (0A 00)", &[0x0A, 0x00]),
+        ("NUL+LF (00 0A)", &[0x00, 0x0A]),
+        ("CR+NUL (0D 00)", &[0x0D, 0x00]),
+        ("NUL+CR (00 0D)", &[0x00, 0x0D]),
+        ("TAB+NUL (09 00)", &[0x09, 0x00]),
+        ("NUL+TAB (00 09)", &[0x00, 0x09]),
+        ("SP+NUL (20 00)", &[0x20, 0x00]),
+        ("NUL+SP (00 20)", &[0x00, 0x20]),
+        ("CRLF alternating NULs LE", &[0x0D, 0x00, 0x0A, 0x00]),
+        ("CRLF alternating NULs BE", &[0x00, 0x0D, 0x00, 0x0A]),
+    ];
+
+    for &(label, payload) in payloads {
+        // Core part
+        let core_bom0 = coreprop_validate_raw_core(payload.to_vec());
+        let core_bom1 = coreprop_validate_raw_core([UTF8_BOM, payload].concat());
+        let core_bom2 = coreprop_validate_raw_core([UTF8_BOM, UTF8_BOM, payload].concat());
+        assert_eq!(core_bom0.verdict, Verdict::Fail, "core {label} bom=0: {core_bom0:?}");
+        assert!(!core_bom0.checks_run.contains(&"COREPROP-TIMESTAMP"), "core {label} bom=0: {core_bom0:?}");
+        let invalid = assert_finding(&core_bom0, "XML-INVALID-CHAR", Some("docProps/core.xml"));
+        assert_eq!(invalid.severity, Severity::Corrupt, "core {label} bom=0: {invalid:?}");
+        assert!(invalid.message.contains("U+0000"), "core {label} bom=0: {}", invalid.message);
+        let malformed = assert_finding(&core_bom0, "XML-MALFORMED", Some("docProps/core.xml"));
+        assert!(malformed.message.contains("text before the document element"), "core {label} bom=0: {}", malformed.message);
+        for (bom_label, rep) in [("bom=1", &core_bom1), ("bom=2", &core_bom2)] {
+            assert_reports_grade_identically(&format!("core {label} ({bom_label})"), rep, &core_bom0);
+            assert_eq!(rep.checks_run, core_bom0.checks_run, "core {label} ({bom_label}) checks_run mismatch");
+        }
+
+        // Package relationships part (`_rels/.rels`)
+        let rels_bom0 = make_rels_report(payload.to_vec());
+        let rels_bom1 = make_rels_report([UTF8_BOM, payload].concat());
+        let rels_bom2 = make_rels_report([UTF8_BOM, UTF8_BOM, payload].concat());
+        assert_eq!(rels_bom0.verdict, Verdict::Fail, "rels {label} bom=0: {rels_bom0:?}");
+        assert!(!rels_bom0.checks_run.contains(&"COREPROP-TIMESTAMP"), "rels {label} bom=0: {rels_bom0:?}");
+        let rels_invalid = assert_finding(&rels_bom0, "XML-INVALID-CHAR", Some("_rels/.rels"));
+        assert_eq!(rels_invalid.severity, Severity::Corrupt, "rels {label} bom=0: {rels_invalid:?}");
+        assert!(rels_invalid.message.contains("U+0000"), "rels {label} bom=0: {}", rels_invalid.message);
+        let rels_malformed = assert_finding(&rels_bom0, "XML-MALFORMED", Some("_rels/.rels"));
+        assert!(rels_malformed.message.contains("text before the document element"), "rels {label} bom=0: {}", rels_malformed.message);
+        for (bom_label, rep) in [("bom=1", &rels_bom1), ("bom=2", &rels_bom2)] {
+            assert_reports_grade_identically(&format!("rels {label} ({bom_label})"), rep, &rels_bom0);
+            assert_eq!(rep.checks_run, rels_bom0.checks_run, "rels {label} ({bom_label}) checks_run mismatch");
         }
     }
 }
