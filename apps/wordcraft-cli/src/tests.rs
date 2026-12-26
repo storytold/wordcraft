@@ -1025,3 +1025,32 @@ fn headless_region_takes_the_system_mark_only_from_the_platform() {
     assert_eq!(o["region"]["decimal"], ",");
     assert_eq!(s.format_length(72.0), "2,54 cm");
 }
+
+#[test]
+fn inspect_warns_when_blocks_are_truncated() {
+    let dir = script_dir("inspect-truncation");
+    let path_for = |name: &str, count: usize| {
+        let path = dir.join(name);
+        let text = (0..count).map(|i| format!("p{i}")).collect::<Vec<_>>().join("\n");
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+
+    let exact = path_for("exact.txt", 2000);
+    let (code, out, err) = exec(&["inspect", &exact]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["blocks"].as_array().unwrap().len(), 2000);
+    assert!(v.get("blocksTruncated").is_none(), "{v}");
+    assert!(v.get("totalBlocks").is_none(), "{v}");
+
+    let over = path_for("over.txt", 2001);
+    let (code, out, err) = exec(&["inspect", &over]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("blocks truncated to 2000 of 2001"), "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["blocks"].as_array().unwrap().len(), 2000);
+    assert_eq!(v["blocksTruncated"], true);
+    assert_eq!(v["totalBlocks"], 2001);
+}
