@@ -7994,12 +7994,29 @@ mod tests {
             matches!(decode_strict(b"\0<!DOCTYPE cp:coreProperties><r/> "), Ok(s) if s.starts_with('<') && !s.contains('\0')),
             "even-length 34-byte 00 3C payload is claimed BE and drops NUL"
         );
+        // Delta-7 Finding 3 (m3): `b"<\0\0\0"` still decodes a NUL under the LE claim, `b"<\0p:x/> "`
+        // loses both `p:x` and NUL, and declaration handling preempts odd-length UTF-16 truncation
+        // to `Unsupported("windows-1252")` on 99-byte unmarked LE/BE + `0x78`.
+        assert_eq!(decode_strict(b"<\0\0\0"), Ok("<\0".to_string()));
+        assert_eq!(decode_strict(&[UTF8_BOM, b"<\0\0\0"].concat()), Ok("<\0\0\0".to_string()));
+        assert!(matches!(decode_strict(b"<\0p:x/> "), Ok(s) if s.starts_with('<') && !s.contains('\0')));
+        let unsup = r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#;
+        for (label, mut raw) in [
+            ("LE+0x78", unsup.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()),
+            ("BE+0x78", unsup.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>()),
+        ] {
+            raw.push(0x78);
+            assert_eq!(raw.len(), 99, "{label} length");
+            assert_eq!(decode_strict(&raw), Err(DecodeError::Unsupported("windows-1252".to_string())), "m3 decl preemption {label}");
+            assert!(decode_strict(&[UTF8_BOM, &raw].concat()).is_ok(), "m3 UTF-8 BOM control decodes with NULs {label}");
+        }
     }
 
     #[test]
     fn decode_strict_bom_signature_preemption_controls() {
         const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
-        // Finding 6 signature preemption: BOM signatures run before inference and are unchanged.
+        // Finding 6 + delta-7 Finding 2 (M2) signature preemption: BOM signatures run before
+        // inference and are unchanged.
         let ef_bb_bf_a0 = [0xEFu8, 0xBB, 0xBF, 0xA0];
         for (extra, expected_idx) in [(0usize, "index 0"), (1, "index 0"), (2, "index 3")] {
             let raw = [UTF8_BOM.repeat(extra), ef_bb_bf_a0.to_vec()].concat();
@@ -8014,6 +8031,21 @@ mod tests {
             assert_eq!(decode_strict(&bom_bytes), Ok(String::new()));
             assert!(matches!(decode_strict(&[UTF8_BOM, &bom_bytes].concat()), Err(DecodeError::Malformed(msg)) if msg.ends_with("index 0")));
         }
+        // M2: prepended `EF BB BF` before an ASCII root (even byte length) or `U+FFFE` before a
+        // byte-swapped ASCII root selects a clean document in the matching unmarked UTF-16 order.
+        let clean = "<r/>";
+        let sig_bytes = [UTF8_BOM, b" ", clean.as_bytes()].concat(); // 8 bytes -> even
+        let be_units: Vec<u16> = sig_bytes.as_chunks::<2>().0.iter().map(|&p| u16::from_be_bytes(p)).collect();
+        let be_logical = String::from_utf16(&be_units).expect("valid BMP");
+        assert!(be_logical.starts_with("\u{EFBB}\u{BF20}"));
+        let be_raw: Vec<u8> = be_logical.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(decode_strict(&be_raw), Ok(" <r/>".to_string()));
+        let swapped: String = String::from_utf16(&clean.encode_utf16().map(u16::swap_bytes).collect::<Vec<_>>()).expect("valid BMP");
+        let fffe_swapped = format!("\u{FFFE}{swapped}");
+        let le_raw: Vec<u8> = fffe_swapped.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be_raw_fffe: Vec<u8> = fffe_swapped.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(decode_strict(&le_raw), Ok(clean.to_string()));
+        assert_eq!(decode_strict(&be_raw_fffe), Ok(clean.to_string()));
     }
 
     #[test]
@@ -8038,6 +8070,7 @@ mod tests {
             " \t\r\n",
             long_ws.as_str(),
             "a",
+            "\0",
             "\u{00A0}",
             "\u{2003}",
             "\u{EFBB}\u{BFA0}",
@@ -8073,6 +8106,54 @@ mod tests {
                 let mut acc = Acc::with_limits(crate::Limits::default());
                 let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
                 assert_eq!(scanned.events_spent, 2, "<1> scan_part events ({enc}, bom={bom_count})");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_part_r9_m1_raw_fallback_and_u413c_counters() {
+        // Delta-7 Finding 1 (M1): raw UTF-8 fallback can parse a valid document at 0 BOMs (8 scan
+        // events and 8 timestamp ticks vs 0/0 on marked UTF-16 forms), and lone U+413C introduces
+        // raw `<` (`<A` / `A<`) so its unmarked UTF-16 forms spend non-zero scanner events.
+        let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(s.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+        let clean_core = concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let padded = format!("  {clean_core} ").into_bytes();
+        assert_eq!(padded.len(), 304);
+        for (target_enc, units) in [
+            ("utf16le", padded.as_chunks::<2>().0.iter().map(|&p| u16::from_le_bytes(p)).collect::<Vec<u16>>()),
+            ("utf16be", padded.as_chunks::<2>().0.iter().map(|&p| u16::from_be_bytes(p)).collect::<Vec<u16>>()),
+        ] {
+            let logical = String::from_utf16(&units).expect("valid BMP");
+            assert!(logical.starts_with('\u{2020}'));
+            for bom_count in 0..=2 {
+                let raw = encode_variants(&logical, bom_count).into_iter().find(|(e, _)| *e == target_enc).unwrap().1;
+                let text = decode_strict(&raw).expect("valid text");
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
+                let mut guard = ParseGuard::new(crate::Limits::default().events, crate::Limits::default().depth);
+                let parsed = parse_coreprops_timestamps(&text, 16, &mut guard);
+                let expected = if bom_count == 0 { 8 } else { 0 };
+                assert_eq!(scanned.events_spent, expected, "M1 {target_enc} bom={bom_count} scan events");
+                assert_eq!(guard.events(), expected, "M1 {target_enc} bom={bom_count} timestamp ticks");
+                assert_eq!(parsed.is_some(), bom_count == 0, "M1 {target_enc} bom={bom_count} timestamps");
+            }
+        }
+        for bom_count in 0..=2 {
+            for (enc, raw) in encode_variants("\u{413C}", bom_count) {
+                let text = decode_strict(&raw).expect("valid text");
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
+                assert_eq!(scanned.events_spent > 0, bom_count == 0 && enc != "utf8", "M1 lone U+413C ({enc}, bom={bom_count})");
             }
         }
     }

@@ -3230,6 +3230,7 @@ mod tests {
             " \t\r\n",
             long_ws.as_str(),
             "a",
+            "\0",
             "\u{00A0}",
             "\u{2003}",
             "\u{EFBB}\u{BFA0}",
@@ -3295,20 +3296,81 @@ mod tests {
             }
         }
 
-        // Non-at-0 U+0100-prefixed relationships body: UTF-8 (0/1/2) and BOM-bearing UTF-16 (1/2)
-        // agree at 6,608 namespace limit and identical guard ticks, while BOM-less UTF-16 (0)
-        // takes the UTF-8 fallback matching prepending a UTF-8 BOM to those raw bytes.
+        // Non-at-0 U+0100-prefixed relationships body (delta-7 Finding 5 / m5): UTF-8 (0/1/2) and
+        // BOM-bearing UTF-16 (1/2) agree at 7 ticks and 6,608 namespace limit, while BOM-less
+        // UTF-16 (0) takes the UTF-8 fallback (12 LE / 11 BE ticks and 13,184 namespace limit),
+        // matching prepending a UTF-8 BOM to those raw bytes.
         let f2_rels = format!("\u{0100}<!DOCTYPE Relationships>{rels_two}");
         let f2_base = measure_raw(f2_rels.as_bytes());
-        assert_eq!(f2_base.1, 6_608);
+        assert_eq!(f2_base, (7, 6_608, false));
         for bom_count in 0..=2 {
             for (enc, raw) in encode_variants(&f2_rels, bom_count) {
                 if bom_count == 0 && enc != "utf8" {
+                    let expected_ticks = if enc == "utf16le" { 12 } else { 11 };
+                    assert_eq!(measure_raw(&raw), (expected_ticks, 13_184, false), "m5 U+0100 fallback ({enc}, bom=0)");
                     assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "non-at-0 U+0100 fallback ({enc}, bom=0)");
                 } else {
                     assert_eq!(measure_raw(&raw), f2_base, "U+0100 ({enc}, bom={bom_count})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn opc_rels_r9_m1_and_m3_counter_pins() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let limits = crate::Limits::default();
+        let measure_raw = |raw: &[u8]| -> (usize, usize, bool) {
+            match crate::scan::decode_strict(raw) {
+                Ok(text) => {
+                    let mut guard = ParseGuard::new(limits.events, limits.depth);
+                    let _ = parse_rels("", &text, limits.entries, &mut guard);
+                    (guard.events(), opc_namespace_work_limit(&text), guard.exhausted())
+                }
+                Err(crate::scan::DecodeError::Malformed(_)) => (0, 0, false),
+                Err(other) => panic!("unexpected decode error {other:?}"),
+            }
+        };
+        let rels_two = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        // Delta-7 Finding 1 (M1): U+2020-led 390-byte two-relationship body spends 7 OPC ticks and
+        // 6,240 namespace limit in the matching unmarked UTF-16 order vs 0 / 0 on marked forms.
+        let padded_rels = format!("  {rels_two} ").into_bytes();
+        assert_eq!(padded_rels.len(), 390);
+        for (is_le, bom_bytes) in [(true, [0xFFu8, 0xFE]), (false, [0xFEu8, 0xFF])] {
+            let units: Vec<u16> =
+                padded_rels.as_chunks::<2>().0.iter().map(|&p| if is_le { u16::from_le_bytes(p) } else { u16::from_be_bytes(p) }).collect();
+            let logical = String::from_utf16(&units).expect("valid BMP");
+            assert!(logical.starts_with('\u{2020}'));
+            for bom_count in 0..=2 {
+                let raw: Vec<u8> = bom_bytes
+                    .repeat(bom_count)
+                    .into_iter()
+                    .chain(logical.encode_utf16().flat_map(|u| if is_le { u.to_le_bytes() } else { u.to_be_bytes() }))
+                    .collect();
+                let expected = if bom_count == 0 { (7, 6_240, false) } else { (0, 0, false) };
+                assert_eq!(measure_raw(&raw), expected, "M1 rels is_le={is_le} bom={bom_count}");
+            }
+        }
+
+        // Delta-7 Finding 3 (m3): leading-NUL duplicate-ID (388 bytes) and missing-target (377
+        // bytes) rels parts spend 6 OPC ticks at 1/2 UTF-8 BOMs vs 1 / 0 ticks at 0 BOMs.
+        let dup_rels = format!("\0{}", rels_two.replacen("rId2", "rId1", 1)).into_bytes();
+        assert_eq!(dup_rels.len(), 388);
+        assert_eq!(measure_raw(&dup_rels).0, 1, "m3 dup-id bom=0 ticks");
+        for bom_count in 1..=2 {
+            assert_eq!(measure_raw(&[UTF8_BOM.repeat(bom_count), dup_rels.clone()].concat()).0, 6, "m3 dup-id bom={bom_count} ticks");
+        }
+        let dangling_rels = format!("\0{}", rels_two.replacen("docProps/core.xml", "no.xml", 1)).into_bytes();
+        assert_eq!(dangling_rels.len(), 377);
+        assert_eq!(measure_raw(&dangling_rels).0, 0, "m3 dangling bom=0 ticks");
+        for bom_count in 1..=2 {
+            assert_eq!(measure_raw(&[UTF8_BOM.repeat(bom_count), dangling_rels.clone()].concat()).0, 6, "m3 dangling bom={bom_count} ticks");
         }
     }
 
@@ -3340,23 +3402,27 @@ mod tests {
             }
         };
 
-        for (label, sample, le0_ticks, be0_ticks, other_ticks) in [
-            ("&amp;", "&amp;", 3usize, 3usize, 2usize),
-            ("&foo;", "&foo;", 3, 3, 2),
-            (" &amp;", " &amp;", 4, 3, 3),
-            ("&amp;&amp;", "&amp;&amp;", 5, 5, 3),
-            ("&aNBSP;", "&a\u{00A0};", 0, 0, 2),
-            ("x0&x;", "x\0&x;", 4, 3, 3),
-            ("U+2600", "\u{2600}", 2, 1, 0),
+        for (label, sample, le0_ticks, be0_ticks, other_ticks, le_be_ns) in [
+            ("&amp;", "&amp;", 3usize, 3usize, 2usize, 0usize),
+            ("&foo;", "&foo;", 3, 3, 2, 0),
+            (" &amp;", " &amp;", 4, 3, 3, 0),
+            ("&amp;&amp;", "&amp;&amp;", 5, 5, 3, 0),
+            ("&aNBSP;", "&a\u{00A0};", 0, 0, 2, 0),
+            ("x0&x;", "x\0&x;", 4, 3, 3, 0),
+            ("U+2600", "\u{2600}", 2, 1, 0, 0),
+            // Delta-7 Finding 1 (M1): lone U+413C gives raw `<A` (LE, 1 tick) / `A<` (BE, 2 ticks)
+            // with namespace limit 32 vs 0 on the other seven — belongs to F5's class, not the
+            // two-view no-markup exception.
+            ("U+413C", "\u{413C}", 1, 2, 0, 32),
         ] {
             for bom_count in 0..=2 {
                 for (enc, raw) in encode_variants(sample, bom_count) {
-                    let expected = match (bom_count, enc) {
-                        (0, "utf16le") => le0_ticks,
-                        (0, "utf16be") => be0_ticks,
-                        _ => other_ticks,
+                    let (expected_ticks, expected_ns) = match (bom_count, enc) {
+                        (0, "utf16le") => (le0_ticks, le_be_ns),
+                        (0, "utf16be") => (be0_ticks, le_be_ns),
+                        _ => (other_ticks, 0),
                     };
-                    assert_eq!(measure_raw(&raw), (expected, 0, false), "F5 {label} ({enc}, bom={bom_count})");
+                    assert_eq!(measure_raw(&raw), (expected_ticks, expected_ns, false), "F5 {label} ({enc}, bom={bom_count})");
                     if bom_count == 0 && enc != "utf8" {
                         assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "F5 {label} raw fallback ({enc})");
                     }

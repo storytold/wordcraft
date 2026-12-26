@@ -3986,30 +3986,36 @@ fn assert_no_markup_fallback_details(tag: &str, part_name: &str, text: &str, enc
     }
 }
 
-/// Named residual exception (PR #11849 — THE SCOPE CUT, R2 & R3):
+/// Named residual exception (PR #11849 — THE SCOPE CUT, R2 & R3; two-view condition):
 ///
 /// Under the scope cut, BOM-less UTF-16 inference fires only when markup begins at byte 0 in an
 /// aligned UTF-16 view (`3C 00` LE / `00 3C` BE); every other BOM-less part (whose bytes do not
 /// already carry a recognized BOM signature `EF BB BF`, `FF FE`, or `FE FF`) takes the UTF-8
-/// fallback by construction. Any part containing **no XML markup at all** (no `<` and no `&`, and
-/// not beginning with a recognized BOM signature — whitespace-only such as `"\n"`, plain ASCII
-/// text such as `"a"`, or non-ASCII text such as lone `U+00A0` / `U+2003`) has no aligned `<` at
-/// byte 0, so the UTF-8 fallback owns its BOM-less UTF-16LE/BE forms.
+/// fallback by construction. This named exception covers parts with an absence of both XML
+/// delimiters (`<` and `&`) in **both views** — the decoded logical text AND the raw UTF-16 byte
+/// view — and no leading recognized BOM signature (whitespace-only such as `"\n"`, plain ASCII
+/// text such as `"a"`, literal NUL `"\0"`, or non-ASCII text such as lone `U+00A0` / `U+2003`).
+/// Parts whose raw UTF-16 bytes introduce `<` or `&` (such as lone `U+413C` giving raw `<A` / `A<`
+/// with 1/2 OPC ticks and namespace limit 32, or lone `U+2600` giving raw `\0&` / `&\0` with 2/1
+/// OPC ticks) belong to F5's class, NOT this exception.
 ///
-/// Consequently, across the 9-variant encoding x BOM matrix for a no-markup part not carrying a
-/// recognized BOM signature:
+/// Consequently, across the 9-variant encoding x BOM matrix for a two-view no-markup part not
+/// carrying a recognized BOM signature:
 /// - **BOM-less UTF-16LE and UTF-16BE (`bom=0`)** take the UTF-8 fallback and match prepending 1
 ///   or 2 UTF-8 BOMs to those raw fallback bytes identically (findings, coverage notes, full
 ///   `checks_run`, verdict). The exact raw-fallback diagnostic depends on the raw bytes (for
 ///   example, ASCII bytes carry NUL `U+0000` -> `XML-INVALID-CHAR` + `XML-MALFORMED`, `U+2003`
 ///   carries `U+0003`, `U+4141` decodes as `"AA"` without `XML-INVALID-CHAR`, and lone `U+00A0`
 ///   fails UTF-8 decoding at index 0/1 with the decode-loss coverage note).
-/// - **UTF-8 (`bom=0/1/2`) and BOM-bearing UTF-16LE/BE (`bom=1/2`)** emit only `XML-MALFORMED`
+/// - **UTF-8 (`bom=0/1/2`) and BOM-bearing UTF-16LE/BE (`bom=1/2`)** emit `XML-MALFORMED`
 ///   (`"the part has no document element"` for whitespace-only, `"text before the document
-///   element"` for non-whitespace).
+///   element"` for non-whitespace), plus `XML-INVALID-CHAR` when the decoded text itself contains
+///   an illegal XML 1.0 character such as literal `U+0000`.
 /// - **Invariants held across ALL forms (all 9 variants and 3-BOM controls):** `verdict == Fail`,
-///   `COREPROP-TIMESTAMP` is withheld from `checks_run`, and scanner/OPC event and namespace work
-///   budgets are reconciled by construction to 0 (pinned in `scan` and `package` unit tests).
+///   `COREPROP-TIMESTAMP` is withheld from `checks_run`, and all five derived counters (`scan_part`
+///   events, `parse_opc_children` guard ticks, `opc_namespace_work_limit`,
+///   `expand_content_entities`, and `parse_coreprops_timestamps`) are reconciled by construction
+///   to 0 (pinned in `scan` and `package` unit tests).
 ///
 /// Raw UTF-16 bytes that already carry a recognized BOM signature (such as BE `"\u{EFBB}\u{BFA0}"`,
 /// BE `"\u{EFBB}\u{BF20}"`, or lone `U+FFFE`) are handled by pre-existing signature precedence and
@@ -4057,6 +4063,32 @@ fn coreprop_no_markup_part_named_residual_exception_across_bom_multiplicity() {
                 assert_reports_grade_identically(&tag, &rep, &first);
                 assert_eq!(rep.coverage_notes, first.coverage_notes, "{tag} notes mismatch");
                 assert_eq!(rep.checks_run, first.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+
+    // Literal NUL (`"\0"`, two-view no-markup): UTF-8 and BOM-bearing UTF-16 emit BOTH
+    // `XML-INVALID-CHAR` (`U+0000`) and `XML-MALFORMED` (`text before the document element`),
+    // matching the PR body (not `XML-MALFORMED` alone), and all 9 variants + 3-BOM controls Fail
+    // with `COREPROP-TIMESTAMP` withheld and raw fallback equality at bom=0 UTF-16.
+    for (part_label, part_name, run) in [
+        ("core", "docProps/core.xml", &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
+        ("rels", "_rels/.rels", &make_rels_report as &dyn Fn(Vec<u8>) -> Report),
+    ] {
+        let plain = run(b"\0".to_vec());
+        assert_eq!(plain.verdict, Verdict::Fail, "no-markup {part_label} NUL plain: {plain:?}");
+        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+        assert!(assert_finding(&plain, "XML-INVALID-CHAR", Some(part_name)).message.contains("U+0000"));
+        assert!(assert_finding(&plain, "XML-MALFORMED", Some(part_name)).message.contains("text before the document element"));
+        for bom_count in 0..=3 {
+            for (enc, bytes) in coreprop_encode_variants("\0", bom_count) {
+                let rep = run(bytes.clone());
+                let tag = format!("no-markup {part_label} NUL ({enc}, bom={bom_count})");
+                if bom_count == 0 && enc != "utf8" {
+                    assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, run);
+                }
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
             }
         }
     }
@@ -4125,9 +4157,9 @@ fn coreprop_stray_nul_after_whitespace_keeps_invalid_char_across_utf8_boms() {
 
 #[test]
 fn coreprop_pre_markup_non_whitespace_bomless_utf16_agrees_across_bom_multiplicity() {
-    // Under the scope cut, non-at-0 pre-markup shapes agree across UTF-8 (0/1/2 BOMs) and
+    // Under the scope cut, these non-at-0 pre-markup shapes agree across UTF-8 (0/1/2 BOMs) and
     // BOM-bearing UTF-16LE/BE (1/2 BOMs), while BOM-less UTF-16LE/BE (0 BOMs) take the UTF-8
-    // fallback by construction (safe-direction Fail, COREPROP-TIMESTAMP withheld, identical to
+    // fallback by construction (for these shapes: Fail, COREPROP-TIMESTAMP withheld, identical to
     // 1/2-BOM UTF-8 on those raw bytes).
     let body_bad = coreprop_bare_body("garbage");
     let body_ok = coreprop_bare_body("2026-12-02T15:04:05Z");
@@ -4413,7 +4445,7 @@ fn coreprop_f2_u0100_prefixed_bomless_utf16_agrees_across_bom_multiplicity() {
     let core_bad = format!("<!DOCTYPE cp:coreProperties>{}", coreprop_bare_body("garbage"));
     let core_ok = format!("<!DOCTYPE cp:coreProperties>{}", coreprop_bare_body("2026-12-02T15:04:05Z"));
 
-    for (prefix_label, prefix) in [("U+0100", "\u{0100}"), ("CRLF+U+0100", "\r\n\u{0100}"), ("U+2000", "\u{2000}")] {
+    for (prefix_label, prefix) in [("U+0100", "\u{0100}"), ("CRLF+U+0100", "\r\n\u{0100}"), ("U+2000", "\u{2000}"), ("ASCII x", "x")] {
         // Core part
         for (body_label, body) in [("garbage", core_bad.as_str()), ("valid-ts", core_ok.as_str())] {
             let xml = format!("{prefix}{body}");
@@ -4430,6 +4462,7 @@ fn coreprop_f2_u0100_prefixed_bomless_utf16_agrees_across_bom_multiplicity() {
                     let tag = format!("F2 core {prefix_label} {body_label} ({enc}, bom={bom_count})");
                     if bom_count == 0 && enc != "utf8" {
                         assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &coreprop_validate_raw_core);
+                        assert!(!has(&rep, "XML-DOCTYPE"), "{tag} loses XML-DOCTYPE under m5 malformed post-0 markup class");
                     } else {
                         assert_reports_grade_identically(&tag, &rep, &plain);
                         assert_eq!(rep.coverage_notes, plain.coverage_notes, "{tag} notes mismatch");
@@ -4466,52 +4499,63 @@ fn coreprop_f2_u0100_prefixed_bomless_utf16_agrees_across_bom_multiplicity() {
             }
         }
 
-        // Relationships part (`_rels/.rels`)
-        let rels = format!("{prefix}{rels_body}");
-        let plain = make_rels_report(rels.as_bytes().to_vec());
-        assert_eq!(plain.verdict, Verdict::Fail, "rels {prefix_label}: {plain:?}");
-        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
-        assert!(plain.checks_run.contains(&"ID-COMMENT-REF"), "rels {prefix_label} should run ID-COMMENT-REF: {:?}", plain.checks_run);
-        assert!(plain.checks_run.contains(&"REF-NOTE"), "rels {prefix_label} should run REF-NOTE: {:?}", plain.checks_run);
-        assert_finding(&plain, "XML-DOCTYPE", Some("_rels/.rels"));
-        assert!(!has(&plain, "XML-INVALID-CHAR"), "rels {prefix_label}: {plain:?}");
-        assert!(
-            !plain.coverage_notes.iter().any(|n| n.contains("declarations could not be read") || n.contains("were not fully examined")),
-            "rels {prefix_label} notes: {:?}",
-            plain.coverage_notes
-        );
-        for bom_count in 0..=2 {
-            for (enc, bytes) in coreprop_encode_variants(&rels, bom_count) {
-                let rep = make_rels_report(bytes.clone());
-                let tag = format!("F2 rels {prefix_label} ({enc}, bom={bom_count})");
-                if bom_count == 0 && enc != "utf8" {
-                    assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &make_rels_report);
-                } else {
-                    assert_reports_grade_identically(&tag, &rep, &plain);
-                    assert_eq!(rep.coverage_notes, plain.coverage_notes, "{tag} notes mismatch");
-                    assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
-                }
+        // Relationships part (`_rels/.rels`) — m5 malformed post-0 markup exception class.
+        assert_m5_post_zero_rels_split(prefix_label, &format!("{prefix}{rels_body}"), &make_rels_report);
+    }
+}
+
+fn assert_m5_post_zero_rels_split(prefix_label: &str, rels: &str, make_rels_report: &dyn Fn(Vec<u8>) -> Report) {
+    let plain = make_rels_report(rels.as_bytes().to_vec());
+    assert_eq!(plain.verdict, Verdict::Fail, "rels {prefix_label}: {plain:?}");
+    assert_eq!(plain.checks_run.len(), 58, "rels {prefix_label} checks: {:?}", plain.checks_run);
+    assert_eq!(plain.coverage_notes.len(), 1, "rels {prefix_label} notes: {:?}", plain.coverage_notes);
+    assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert!(plain.checks_run.contains(&"ID-COMMENT-REF"), "rels {prefix_label} should run ID-COMMENT-REF: {:?}", plain.checks_run);
+    assert!(plain.checks_run.contains(&"REF-NOTE"), "rels {prefix_label} should run REF-NOTE: {:?}", plain.checks_run);
+    assert_finding(&plain, "XML-DOCTYPE", Some("_rels/.rels"));
+    assert!(!has(&plain, "XML-INVALID-CHAR"), "rels {prefix_label}: {plain:?}");
+    assert!(
+        !plain.coverage_notes.iter().any(|n| n.contains("declarations could not be read") || n.contains("were not fully examined")),
+        "rels {prefix_label} notes: {:?}",
+        plain.coverage_notes
+    );
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(rels, bom_count) {
+            let rep = make_rels_report(bytes.clone());
+            let tag = format!("F2 rels {prefix_label} ({enc}, bom={bom_count})");
+            if bom_count == 0 && enc != "utf8" {
+                assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, make_rels_report);
+                assert!(!has(&rep, "XML-DOCTYPE"), "{tag} loses XML-DOCTYPE: {rep:?}");
+                assert_finding(&rep, "XML-INVALID-CHAR", Some("_rels/.rels"));
+                assert_eq!(rep.checks_run.len(), 56, "{tag} checks: {:?}", rep.checks_run);
+                assert!(!rep.checks_run.contains(&"ID-COMMENT-REF"), "{tag}");
+                assert!(!rep.checks_run.contains(&"REF-NOTE"), "{tag}");
+                assert_eq!(rep.coverage_notes.len(), 3, "{tag} notes: {:?}", rep.coverage_notes);
+            } else {
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.coverage_notes, plain.coverage_notes, "{tag} notes mismatch");
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
             }
         }
-        // Trailing odd byte `0x01` on rels: BOM-bearing UTF-16 (1/2) agrees; bom=0 takes fallback.
-        for (enc_idx, enc_name) in [(1usize, "utf16le"), (2usize, "utf16be")] {
-            let mut bom1_bytes = coreprop_encode_variants(&rels, 1)[enc_idx].1.clone();
-            bom1_bytes.push(0x01);
-            let bom1 = make_rels_report(bom1_bytes);
-            assert_finding(&bom1, "XML-DOCTYPE", Some("_rels/.rels"));
+    }
+    // Trailing odd byte `0x01` on rels: BOM-bearing UTF-16 (1/2) agrees; bom=0 takes fallback.
+    for (enc_idx, enc_name) in [(1usize, "utf16le"), (2usize, "utf16be")] {
+        let mut bom1_bytes = coreprop_encode_variants(rels, 1)[enc_idx].1.clone();
+        bom1_bytes.push(0x01);
+        let bom1 = make_rels_report(bom1_bytes);
+        assert_finding(&bom1, "XML-DOCTYPE", Some("_rels/.rels"));
 
-            let mut bom2_bytes = coreprop_encode_variants(&rels, 2)[enc_idx].1.clone();
-            bom2_bytes.push(0x01);
-            let bom2 = make_rels_report(bom2_bytes);
-            let tag2 = format!("F2 rels trunc {prefix_label} ({enc_name}, bom=2)");
-            assert_reports_grade_identically(&tag2, &bom2, &bom1);
-            assert_eq!(bom2.checks_run, bom1.checks_run, "{tag2} checks_run mismatch");
+        let mut bom2_bytes = coreprop_encode_variants(rels, 2)[enc_idx].1.clone();
+        bom2_bytes.push(0x01);
+        let bom2 = make_rels_report(bom2_bytes);
+        let tag2 = format!("F2 rels trunc {prefix_label} ({enc_name}, bom=2)");
+        assert_reports_grade_identically(&tag2, &bom2, &bom1);
+        assert_eq!(bom2.checks_run, bom1.checks_run, "{tag2} checks_run mismatch");
 
-            let mut bom0_bytes = coreprop_encode_variants(&rels, 0)[enc_idx].1.clone();
-            bom0_bytes.push(0x01);
-            let bom0 = make_rels_report(bom0_bytes.clone());
-            assert_bomless_non_at_zero_fallback(&format!("F2 rels trunc {prefix_label} ({enc_name}, bom=0)"), &bom0_bytes, &bom0, &make_rels_report);
-        }
+        let mut bom0_bytes = coreprop_encode_variants(rels, 0)[enc_idx].1.clone();
+        bom0_bytes.push(0x01);
+        let bom0 = make_rels_report(bom0_bytes.clone());
+        assert_bomless_non_at_zero_fallback(&format!("F2 rels trunc {prefix_label} ({enc_name}, bom=0)"), &bom0_bytes, &bom0, make_rels_report);
     }
 }
 
@@ -4540,12 +4584,13 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
     // Full 9-variant matrix (UTF-8 / UTF-16LE / UTF-16BE x 0/1/2 BOMs) over all delta-review
     // sweep shapes plus round-8 shapes under THE SCOPE CUT:
     // - Every at-0 markup shape (`xml.starts_with('<')`) agrees identically across all 9 variants.
-    // - Every non-at-0 markup shape (not carrying a recognized BOM signature and not beginning
-    //   with UTF-8 `00 3C`) agrees across the 7 explicit/UTF-8 forms (`utf8` 0/1/2 + `utf16` 1/2),
-    //   while `bom=0` UTF-16LE/BE takes the UTF-8 fallback by construction (safe-direction Fail,
-    //   `COREPROP-TIMESTAMP` withheld, matching 1/2-BOM UTF-8 on those raw bytes).
-    // - No-markup shapes satisfy the re-scoped named exception (Fail, check withheld, fallback
-    //   equality for non-signature raw bytes, 0 counters).
+    // - Every non-at-0 markup shape in this matrix (not carrying a recognized BOM signature and
+    //   not beginning with UTF-8 `00 3C`, whose raw UTF-16 bytes do not form valid UTF-8 XML)
+    //   agrees across the 7 explicit/UTF-8 forms (`utf8` 0/1/2 + `utf16` 1/2), while `bom=0`
+    //   UTF-16LE/BE takes the UTF-8 fallback by construction (Fail, `COREPROP-TIMESTAMP` withheld,
+    //   matching 1/2-BOM UTF-8 on those raw bytes).
+    // - Two-view no-markup shapes (no `<` or `&` in either view, no leading BOM signature) satisfy
+    //   the named exception (Fail, check withheld, fallback equality on raw bytes, 0 counters).
     let body_bad = coreprop_bare_body("garbage");
     let body_ok = coreprop_bare_body("2026-12-02T15:04:05Z");
     let make_rels_report = |raw_rels: Vec<u8>| {
@@ -4578,6 +4623,7 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
         ("pre-markup-emspace", "\u{2003}"),
         ("pre-markup-u0100", "\u{0100}"),
         ("pre-markup-u2000", "\u{2000}"),
+        ("pre-markup-nul", "\u{0000}"),
         ("pre-markup-cyrillic-m", "\u{043C}"),
         ("pre-markup-emoji-3c", "\u{1F63C}"),
         ("pre-markup-straddle-013c", "\u{013C}\u{4141}"),
@@ -4613,6 +4659,8 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
         ("emspace", "\u{2003}"),
         ("u0100", "\u{0100}"),
         ("crlf+u0100", "\r\n\u{0100}"),
+        ("nul", "\u{0000}"),
+        ("crlf+nul", "\r\n\u{0000}"),
         ("straddle-013c", "\u{013C}\u{4141}"),
         ("straddle-3c01", "\u{3C01}\u{4141}"),
     ] {
@@ -4685,14 +4733,36 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
         ));
     }
 
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
     for (label, xml) in &core_shapes {
-        let baseline = coreprop_validate_raw_core(xml.as_bytes().to_vec());
         let starts_at_zero = xml.starts_with('<');
+        let utf8_at_zero_be_collision = xml.as_bytes().starts_with(&[0x00, b'<']);
+        let baseline = if utf8_at_zero_be_collision {
+            // Restored Low control: raw `\0<...` in BOM-less UTF-8 starts `00 3C` and hits the
+            // retained at-0 BE claim; all 6 marked forms (`utf8` 1/2 + `utf16le/be` 1/2) agree
+            // with 1-BOM UTF-8, while unmarked UTF-16LE/BE (`00 00 ...`) take the raw UTF-8
+            // fallback. Behind whitespace (e.g. `sp`/`lf`/`crlf`/`mixed` + `\0`), all 7 explicit/
+            // UTF-8 forms agree with plain UTF-8 and unmarked UTF-16 takes the raw fallback.
+            coreprop_validate_raw_core([UTF8_BOM, xml.as_bytes()].concat())
+        } else {
+            coreprop_validate_raw_core(xml.as_bytes().to_vec())
+        };
         for bom_count in 0..=2 {
             for (enc, bytes) in coreprop_encode_variants(xml, bom_count) {
                 let rep = coreprop_validate_raw_core(bytes.clone());
                 let tag = format!("core matrix {label} ({enc}, bom={bom_count})");
-                if bom_count == 0 && enc != "utf8" && !starts_at_zero {
+                if bom_count == 0 && enc == "utf8" && utf8_at_zero_be_collision {
+                    assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
+                    assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}: {rep:?}");
+                    assert!(!has(&rep, "XML-INVALID-CHAR"), "{tag} at-0 BE claim drops U+0000: {rep:?}");
+                    assert!(!has(&rep, "XML-DOCTYPE"), "{tag} at-0 BE claim drops XML-DOCTYPE: {rep:?}");
+                    let m = assert_finding(&rep, "XML-MALFORMED", Some("docProps/core.xml"));
+                    if bytes.len().is_multiple_of(2) {
+                        assert!(m.message.contains("tag not closed"), "{tag}: {}", m.message);
+                    } else {
+                        assert!(m.message.contains("truncated unit"), "{tag}: {}", m.message);
+                    }
+                } else if bom_count == 0 && enc != "utf8" && !starts_at_zero {
                     assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &coreprop_validate_raw_core);
                 } else {
                     assert_reports_grade_identically(&tag, &rep, &baseline);
@@ -4807,11 +4877,11 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
         }
     }
 
-    // 6. Named residual exception (re-scoped in the cut's terms — no-markup parts whose raw
-    //    bytes do not already carry a recognized BOM signature): `bom=0` UTF-16LE/BE takes the
-    //    UTF-8 fallback, matching 1/2-BOM UTF-8 on the raw fallback bytes in findings, notes, and
-    //    full `checks_run`, while keeping `Verdict::Fail` and `COREPROP-TIMESTAMP` withheld across
-    //    all 9 variants.
+    // 6. Named residual exception (two-view no-markup parts: no `<` or `&` in either the decoded
+    //    text or the raw UTF-16 byte view, and no leading recognized BOM signature): `bom=0`
+    //    UTF-16LE/BE takes the UTF-8 fallback, matching 1/2-BOM UTF-8 on the raw fallback bytes in
+    //    findings, notes, and full `checks_run`, while keeping `Verdict::Fail` and
+    //    `COREPROP-TIMESTAMP` withheld across all 9 variants.
     let long_ws = " \r".repeat(37);
     let no_markup_shapes: &[(&str, &str, bool, bool)] = &[
         ("LF", "\n", true, true),
@@ -5174,12 +5244,61 @@ fn coreprop_r8_f4b_opposite_order_at_zero_collision() {
     }
 }
 
+fn coreprop_report_fingerprint(rep: &Report) -> String {
+    let findings: Vec<_> = rep.findings.iter().map(|f| format!("{}:{:?}:{:?}:{:?}:{}", f.rule, f.severity, f.evidence, f.part, f.message)).collect();
+    format!("{:?}|{:?}|{:?}|{:?}", rep.verdict, findings, rep.coverage_notes, rep.checks_run)
+}
+
+fn assert_f5_nine_variant_shape(
+    part_label: &str,
+    label: &str,
+    sample: &str,
+    expected_distinct: usize,
+    expect_le_be_event_note: bool,
+    run: &dyn Fn(Vec<u8>) -> Report,
+) {
+    let plain = run(sample.as_bytes().to_vec());
+    assert_eq!(plain.verdict, Verdict::Fail, "F5 {part_label} {label} plain: {plain:?}");
+    assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    let mut distinct = std::collections::BTreeSet::new();
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(sample, bom_count) {
+            let rep = run(bytes.clone());
+            let tag = format!("F5 {part_label} {label} ({enc}, bom={bom_count})");
+            distinct.insert(coreprop_report_fingerprint(&rep));
+            assert_eq!(rep.verdict, Verdict::Fail, "{tag}");
+            assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
+            let expect_note = bom_count == 0 && enc != "utf8" && expect_le_be_event_note;
+            assert_eq!(
+                rep.coverage_notes.iter().any(|n| n.contains("exceeded the XML event budget")),
+                expect_note,
+                "{tag} notes: {:?}",
+                rep.coverage_notes
+            );
+            if bom_count == 0 && enc != "utf8" {
+                assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, run);
+                if sample == "x\0&x;" {
+                    assert_reports_grade_identically(&format!("{tag} vs plain"), &rep, &plain);
+                    assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run vs plain");
+                }
+            } else {
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+    assert_eq!(distinct.len(), expected_distinct, "F5 {part_label} {label} distinct report count across 9 variants");
+}
+
 #[test]
 fn coreprop_r8_f5_reference_only_rels_residual_and_budget_bound() {
-    // Delta round 6 Finding 5 (pre-existing residual retained with the 2,000,000 event bound kept):
-    // compare full reports on `_rels/.rels` across all 9 variants for the reviewer's table and the
-    // `999,999` / `1,000,000` x `&x;` event-budget boundary (exact OPC `ParseGuard` ticks are
-    // pinned in `package::tests::opc_rels_reference_only_guard_ticks_and_budget_bound`).
+    // Delta round 6 Finding 5 / delta round 7 Finding 4 (m4 text branch — selector frozen,
+    // 2,000,000 event bound kept): reports for reference-only parts (and parts whose raw UTF-16
+    // bytes introduce `<` or `&`, such as lone U+2600 and lone U+413C) MAY differ across BOM
+    // multiplicity on BOTH `_rels/.rels` and `docProps/core.xml` because unmarked UTF-16 falls
+    // back to raw UTF-8 by construction. Pin ALL NINE variants on BOTH parts for every reviewer
+    // shape, including lone U+413C and the full 9-variant `999,999` / `1,000,000` x `&x;`
+    // event-budget boundary, verifying exact distinct-report counts and raw-fallback equality.
     let make_rels = |raw_rels: Vec<u8>| {
         let mut d = Doc::minimal();
         d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("garbage"));
@@ -5187,77 +5306,52 @@ fn coreprop_r8_f5_reference_only_rels_residual_and_budget_bound() {
         validate(&d)
     };
 
-    for (label, sample) in [
-        ("&amp;", "&amp;"),
-        ("&foo;", "&foo;"),
-        (" &amp;", " &amp;"),
-        ("&amp;&amp;", "&amp;&amp;"),
-        ("&aNBSP;", "&a\u{00A0};"),
-        ("x0&x;", "x\0&x;"),
-        ("U+2600", "\u{2600}"),
+    for (label, sample, rels_distinct, core_distinct) in [
+        ("&amp;", "&amp;", 3usize, 3usize),
+        ("&foo;", "&foo;", 3, 3),
+        (" &amp;", " &amp;", 2, 2),
+        ("&amp;&amp;", "&amp;&amp;", 3, 3),
+        ("&aNBSP;", "&a\u{00A0};", 3, 3),
+        ("x0&x;", "x\0&x;", 1, 1),
+        ("U+2600", "\u{2600}", 3, 3),
+        ("U+413C", "\u{413C}", 3, 2),
     ] {
-        let plain = make_rels(sample.as_bytes().to_vec());
-        assert_eq!(plain.verdict, Verdict::Fail, "F5 {label} plain: {plain:?}");
-        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
-        for bom_count in 0..=2 {
-            for (enc, bytes) in coreprop_encode_variants(sample, bom_count) {
-                let rep = make_rels(bytes.clone());
-                let tag = format!("F5 {label} ({enc}, bom={bom_count})");
-                if bom_count == 0 && enc != "utf8" {
-                    assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &make_rels);
-                    if sample == "x\0&x;" {
-                        assert_reports_grade_identically(&format!("{tag} vs plain"), &rep, &plain);
-                        assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run vs plain");
-                    }
-                } else {
-                    assert_reports_grade_identically(&tag, &rep, &plain);
-                    assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
-                }
-            }
-        }
+        assert_f5_nine_variant_shape("rels", label, sample, rels_distinct, false, &make_rels);
+        assert_f5_nine_variant_shape("core", label, sample, core_distinct, false, &coreprop_validate_raw_core);
     }
 
-    // Specific diagnostic differences noted on `&amp;`: plain/marked emit PKG-NO-MAIN and
-    // "a reference before the document element"; unmarked LE/BE add U+0000, drop PKG-NO-MAIN,
-    // and BE emits "text before the document element".
-    let amp_plain = make_rels(b"&amp;".to_vec());
-    assert!(has(&amp_plain, "PKG-NO-MAIN"));
-    assert!(assert_finding(&amp_plain, "XML-MALFORMED", Some("_rels/.rels")).message.contains("a reference before the document element"));
-    let amp_le0 = make_rels(coreprop_encode_variants("&amp;", 0)[1].1.clone());
-    let amp_be0 = make_rels(coreprop_encode_variants("&amp;", 0)[2].1.clone());
-    for (tag, rep) in [("amp le0", &amp_le0), ("amp be0", &amp_be0)] {
+    // Specific diagnostic differences noted on `&amp;` for both parts.
+    let amp_rels_plain = make_rels(b"&amp;".to_vec());
+    assert!(has(&amp_rels_plain, "PKG-NO-MAIN"));
+    assert_eq!(amp_rels_plain.coverage_notes.len(), 1);
+    assert!(assert_finding(&amp_rels_plain, "XML-MALFORMED", Some("_rels/.rels")).message.contains("a reference before the document element"));
+    let amp_rels_le0 = make_rels(coreprop_encode_variants("&amp;", 0)[1].1.clone());
+    let amp_rels_be0 = make_rels(coreprop_encode_variants("&amp;", 0)[2].1.clone());
+    for (tag, rep) in [("amp rels le0", &amp_rels_le0), ("amp rels be0", &amp_rels_be0)] {
         assert!(!has(rep, "PKG-NO-MAIN"), "{tag}: {rep:?}");
         assert_finding(rep, "XML-INVALID-CHAR", Some("_rels/.rels"));
+        assert_eq!(rep.coverage_notes.len(), 3, "{tag} notes: {:?}", rep.coverage_notes);
         assert!(rep.coverage_notes.iter().any(|n| n.contains("were not fully examined")), "{tag}: {:?}", rep.coverage_notes);
     }
-    assert!(assert_finding(&amp_be0, "XML-MALFORMED", Some("_rels/.rels")).message.contains("text before the document element"));
+    assert!(assert_finding(&amp_rels_be0, "XML-MALFORMED", Some("_rels/.rels")).message.contains("text before the document element"));
 
-    // 999,999 vs 1,000,000 repetitions of `&x;` keep the 2,000,000 XML event budget bound:
-    // at 999,999 no variant emits the XML event-budget note; at 1,000,000 only unmarked LE/BE do.
-    for (count, expect_le_be_note) in [(999_999usize, false), (1_000_000usize, true)] {
+    let amp_core_plain = coreprop_validate_raw_core(b"&amp;".to_vec());
+    assert!(!has(&amp_core_plain, "XML-INVALID-CHAR"));
+    assert!(assert_finding(&amp_core_plain, "XML-MALFORMED", Some("docProps/core.xml")).message.contains("a reference before the document element"));
+    let amp_core_le0 = coreprop_validate_raw_core(coreprop_encode_variants("&amp;", 0)[1].1.clone());
+    let amp_core_be0 = coreprop_validate_raw_core(coreprop_encode_variants("&amp;", 0)[2].1.clone());
+    assert_finding(&amp_core_le0, "XML-INVALID-CHAR", Some("docProps/core.xml"));
+    assert_finding(&amp_core_be0, "XML-INVALID-CHAR", Some("docProps/core.xml"));
+    assert!(assert_finding(&amp_core_be0, "XML-MALFORMED", Some("docProps/core.xml")).message.contains("text before the document element"));
+    assert_eq!(amp_core_le0.coverage_notes, amp_core_plain.coverage_notes);
+    assert_eq!(amp_core_be0.coverage_notes, amp_core_plain.coverage_notes);
+
+    // Full 9-variant comparison at 999,999 vs 1,000,000 repetitions of `&x;` on BOTH parts.
+    for (count, expect_rels_note) in [(999_999usize, false), (1_000_000usize, true)] {
         let s = "&x;".repeat(count);
-        for (enc, bom_count, expect_note) in [
-            ("utf8", 0usize, false),
-            ("utf16le", 0, expect_le_be_note),
-            ("utf16be", 0, expect_le_be_note),
-            ("utf16le", 1, false),
-            ("utf16be", 1, false),
-        ] {
-            let idx = match enc {
-                "utf8" => 0,
-                "utf16le" => 1,
-                _ => 2,
-            };
-            let rep = make_rels(coreprop_encode_variants(&s, bom_count)[idx].1.clone());
-            assert_eq!(rep.verdict, Verdict::Fail, "F5 {count}x&x; ({enc}, bom={bom_count})");
-            assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
-            assert_eq!(
-                rep.coverage_notes.iter().any(|n| n.contains("exceeded the XML event budget")),
-                expect_note,
-                "F5 {count}x&x; ({enc}, bom={bom_count}) notes: {:?}",
-                rep.coverage_notes
-            );
-        }
+        let label = format!("{count}x&x;");
+        assert_f5_nine_variant_shape("rels", &label, &s, 3, expect_rels_note, &make_rels);
+        assert_f5_nine_variant_shape("core", &label, &s, 3, false, &coreprop_validate_raw_core);
     }
 }
 
@@ -5405,10 +5499,12 @@ fn coreprop_r8_at_zero_collision_probe() {
         }
     }
 
-    // 2. Symmetric BE mirror (`00 3C`): raw `\0<` and `\0<!DOCTYPE ...>` claimed BE at 0 BOMs,
-    //    losing XML-INVALID-CHAR (and XML-DOCTYPE on DOCTYPE payloads) vs 1/2 UTF-8 BOMs.
+    // 2. Symmetric BE mirror (`00 3C`): raw `\0<` and `\0<!DOCTYPE cp:coreProperties>...` claimed
+    //    BE at 0 BOMs, losing XML-INVALID-CHAR (and XML-DOCTYPE on DOCTYPE payloads) vs 1/2 UTF-8 BOMs.
     let nul_dt_core = format!("\0<!DOCTYPE cp:coreProperties>{clean_core}").into_bytes();
-    for (label, payload, expect_doctype_at_bom1) in [("raw NUL< (00 3C)", &b"\0<"[..], false), ("NUL<!DOCTYPE...", nul_dt_core.as_slice(), true)] {
+    for (label, payload, expect_doctype_at_bom1) in
+        [("raw NUL< (00 3C)", &b"\0<"[..], false), ("NUL<!DOCTYPE core...>", nul_dt_core.as_slice(), true)]
+    {
         for (part_label, part_name, run) in [
             ("core", "docProps/core.xml", &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
             ("rels", "_rels/.rels", &make_rels as &dyn Fn(Vec<u8>) -> Report),
@@ -5441,5 +5537,387 @@ fn coreprop_r8_at_zero_collision_probe() {
         assert_finding(&r1, "XML-INVALID-CHAR", Some("docProps/core.xml"));
         assert_reports_grade_identically(&format!("AT0 {label} bom1 vs bom2"), &r2, &r1);
         assert_eq!(r2.checks_run, r1.checks_run);
+    }
+}
+
+fn coreprop_two_rels_xml() -> String {
+    format!(
+        concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        ),
+        REL_CORE_PROPS = REL_CORE_PROPS,
+    )
+}
+
+fn coreprop_bytes_as_utf16_logical(bytes: &[u8], little_endian: bool) -> String {
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    assert!(rem.is_empty(), "expected even byte count, got {}", bytes.len());
+    let units: Vec<u16> = pairs.iter().map(|&p| if little_endian { u16::from_le_bytes(p) } else { u16::from_be_bytes(p) }).collect();
+    String::from_utf16(&units).expect("valid BMP")
+}
+
+fn coreprop_validate_raw_rels(raw_rels: Vec<u8>, core_modified: &str) -> Report {
+    let mut d = Doc::minimal();
+    d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified(core_modified));
+    d.set("_rels/.rels", raw_rels);
+    validate(&d)
+}
+
+#[test]
+fn coreprop_r9_low_restored_at_zero_report_controls() {
+    // Delta round 7 Finding 6 (Low): restore the dropped report-level controls (`\0<1/>`,
+    // `\0<\0a\0<r/>`, and NUL before an actual Relationships DOCTYPE and body — giving 58 checks
+    // at 1/2 UTF-8 BOMs vs 56 at 0 BOMs on `_rels/.rels`) with their expected splits under the cut.
+    // (The restored NUL prolog & DOCTYPE rows run inside `coreprop_full_nine_variant_matrix_sweep_under_scope_cut`.)
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+    let nul_dt_rels = format!("\0<!DOCTYPE Relationships>{}", coreprop_two_rels_xml()).into_bytes();
+
+    for (label, payload, expect_doctype_at_bom1, expect_truncated_at_0) in [
+        ("restored NUL+<1/>", &b"\0<1/>"[..], false, true),
+        ("restored NUL+<+NUL+a+NUL+<r/>", b"\0<\0a\0<r/>", false, true),
+        ("restored NUL<!DOCTYPE Relationships...>", nul_dt_rels.as_slice(), true, false),
+    ] {
+        for (part_label, part_name, run) in [
+            ("core", "docProps/core.xml", &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
+            ("rels", "_rels/.rels", &make_rels as &dyn Fn(Vec<u8>) -> Report),
+        ] {
+            let r0 = run(payload.to_vec());
+            let r1 = run([UTF8_BOM, payload].concat());
+            let r2 = run([UTF8_BOM, UTF8_BOM, payload].concat());
+            assert_eq!(r0.verdict, Verdict::Fail, "Low {part_label} {label} bom=0");
+            assert!(!r0.checks_run.contains(&"COREPROP-TIMESTAMP"), "Low {part_label} {label} bom=0");
+            assert!(!has(&r0, "XML-INVALID-CHAR"), "Low {part_label} {label} bom=0 loses U+0000");
+            assert!(!has(&r0, "XML-DOCTYPE"), "Low {part_label} {label} bom=0 loses XML-DOCTYPE");
+            let m0 = assert_finding(&r0, "XML-MALFORMED", Some(part_name));
+            let expected_msg = if expect_truncated_at_0 { "truncated unit" } else { "tag not closed" };
+            assert!(m0.message.contains(expected_msg), "Low {part_label} {label}: {}", m0.message);
+            assert_finding(&r1, "XML-INVALID-CHAR", Some(part_name));
+            assert_eq!(has(&r1, "XML-DOCTYPE"), expect_doctype_at_bom1);
+            assert_reports_grade_identically(&format!("Low {part_label} {label} bom1 vs bom2"), &r2, &r1);
+            assert_eq!(r2.checks_run, r1.checks_run);
+        }
+    }
+
+    // Actual Relationships DOCTYPE and body control on `_rels/.rels`: 58 checks (incl.
+    // ID-COMMENT-REF and REF-NOTE) at 1/2 UTF-8 BOMs vs 56 checks at 0 BOMs.
+    let r0 = make_rels(nul_dt_rels.clone());
+    let r1 = make_rels([UTF8_BOM, nul_dt_rels.as_slice()].concat());
+    assert_eq!(r1.checks_run.len(), 58, "restored rels DOCTYPE control keeps 58 checks at bom=1/2");
+    assert!(r1.checks_run.contains(&"ID-COMMENT-REF") && r1.checks_run.contains(&"REF-NOTE"));
+    assert_eq!(r0.checks_run.len(), 56, "restored rels DOCTYPE control drops to 56 checks at bom=0");
+    assert!(!r0.checks_run.contains(&"ID-COMMENT-REF") && !r0.checks_run.contains(&"REF-NOTE"));
+}
+
+fn assert_raw_fallback_active_split(
+    tag_prefix: &str,
+    logical: &str,
+    target_enc: &str,
+    plain: &Report,
+    expect_pass_unmarked: bool,
+    run: &dyn Fn(Vec<u8>) -> Report,
+) {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(logical, bom_count) {
+            let rep = run(bytes.clone());
+            let tag = format!("{tag_prefix} ({enc}, bom={bom_count})");
+            if bom_count == 0 && enc == target_enc {
+                assert_eq!(rep.checks_run.len(), 59, "{tag}");
+                assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
+                if expect_pass_unmarked {
+                    assert_eq!(rep.verdict, Verdict::Pass, "{tag}: {rep:?}");
+                    assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
+                    assert!(rep.coverage_notes.is_empty(), "{tag}: {:?}", rep.coverage_notes);
+                } else {
+                    assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
+                    let ts = assert_finding(&rep, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+                    assert_eq!((ts.severity, ts.evidence), (Severity::Error, Evidence::Observed));
+                }
+                for extra in 1..=2 {
+                    let ctrl = run([UTF8_BOM.repeat(extra), bytes.clone()].concat());
+                    assert_reports_grade_identically(&format!("{tag} vs raw utf8+{extra}"), &rep, &ctrl);
+                    assert_eq!(rep.checks_run, ctrl.checks_run);
+                }
+            } else if bom_count == 0 && enc != "utf8" {
+                assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, run);
+            } else {
+                assert_reports_grade_identically(&tag, &rep, plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run");
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_r9_m1_raw_fallback_pass_readings() {
+    // Delta round 7 Finding 1 (M1): raw UTF-8 fallback can select a valid UTF-8 document and Pass
+    // with COREPROP-TIMESTAMP run (or observe COREPROP-TIMESTAMP on rels + garbage core) at 0
+    // UTF-16 BOMs, while marked 1/2-BOM UTF-16 and UTF-8 Fail.
+    let make_rels_clean = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "2026-12-02T15:04:05Z");
+    let make_rels_bad = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+
+    // 1. Clean 304-byte U+2020-led logical core string (neither `<` nor `&` in logical view).
+    let core_raw = format!("  {} ", coreprop_bare_body("2026-12-02T15:04:05Z")).into_bytes();
+    assert_eq!(core_raw.len(), 304);
+    for (target_enc, is_le) in [("utf16le", true), ("utf16be", false)] {
+        let logical = coreprop_bytes_as_utf16_logical(&core_raw, is_le);
+        assert!(logical.starts_with('\u{2020}') && !logical.contains('<') && !logical.contains('&'));
+        let plain = coreprop_validate_raw_core(logical.as_bytes().to_vec());
+        assert_eq!((plain.verdict, plain.checks_run.len(), plain.coverage_notes.len()), (Verdict::Fail, 58, 1));
+        assert!(assert_finding(&plain, "XML-MALFORMED", Some("docProps/core.xml")).message.contains("text before the document element"));
+        assert_raw_fallback_active_split(&format!("M1 core {target_enc}"), &logical, target_enc, &plain, true, &coreprop_validate_raw_core);
+    }
+
+    // 2. 390-byte two-relationship U+2020-led string (clean core -> Pass 59 vs Fail 56;
+    //    `garbage` core -> Observed COREPROP-TIMESTAMP 59 vs withheld 56).
+    let rels_raw = format!("  {} ", coreprop_two_rels_xml()).into_bytes();
+    assert_eq!(rels_raw.len(), 390);
+    for (target_enc, is_le) in [("utf16le", true), ("utf16be", false)] {
+        let logical = coreprop_bytes_as_utf16_logical(&rels_raw, is_le);
+        assert!(logical.starts_with('\u{2020}') && !logical.contains('<') && !logical.contains('&'));
+        for (mode, run, expect_pass) in [
+            ("clean-core", &make_rels_clean as &dyn Fn(Vec<u8>) -> Report, true),
+            ("garbage-core", &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
+        ] {
+            let plain = run(logical.as_bytes().to_vec());
+            assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, 56));
+            assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+            assert_finding(&plain, "PKG-NO-MAIN", None);
+            assert_finding(&plain, "XML-MALFORMED", Some("_rels/.rels"));
+            assert_raw_fallback_active_split(&format!("M1 rels {mode} {target_enc}"), &logical, target_enc, &plain, expect_pass, run);
+        }
+    }
+}
+
+#[test]
+fn coreprop_r9_m1_raw_fallback_decl_incomplete_readings() {
+    // Delta round 7 Finding 1 (M1): raw UTF-8 fallback also reaches a logical string WITH markup
+    // — prefixing UTF-16 `<!DOCTYPE r>` + body with the 46 ASCII bytes of an unsupported UTF-8 XML
+    // declaration yields `Incomplete` with no findings in that unmarked order vs `Fail` with
+    // `XML-DOCTYPE` and `XML-MALFORMED` in the seven explicit/UTF-8 forms.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels_clean = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "2026-12-02T15:04:05Z");
+    let unsup_prefix = br#"<?xml version="1.0" encoding="windows-1252"?> "#;
+    assert_eq!(unsup_prefix.len(), 46);
+    let clean_core = coreprop_bare_body("2026-12-02T15:04:05Z");
+    let rels_two = coreprop_two_rels_xml();
+
+    for (part_label, part_name, body, run) in [
+        ("core", "docProps/core.xml", format!("<!DOCTYPE r>{clean_core}"), &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
+        ("rels", "_rels/.rels", format!("<!DOCTYPE r>{rels_two}"), &make_rels_clean as &dyn Fn(Vec<u8>) -> Report),
+    ] {
+        for (target_enc, is_le) in [("utf16le", true), ("utf16be", false)] {
+            let mut combined = unsup_prefix.to_vec();
+            combined.extend(body.encode_utf16().flat_map(|u| if is_le { u.to_le_bytes() } else { u.to_be_bytes() }));
+            let logical = coreprop_bytes_as_utf16_logical(&combined, is_le);
+            assert!(logical.contains("<!DOCTYPE r>"));
+            let plain = run(logical.as_bytes().to_vec());
+            assert_eq!(plain.verdict, Verdict::Fail);
+            assert_finding(&plain, "XML-DOCTYPE", Some(part_name));
+            assert_finding(&plain, "XML-MALFORMED", Some(part_name));
+            for bom_count in 0..=2 {
+                for (enc, bytes) in coreprop_encode_variants(&logical, bom_count) {
+                    let rep = run(bytes.clone());
+                    let tag = format!("M1 decl {part_label} {target_enc} ({enc}, bom={bom_count})");
+                    if bom_count == 0 && enc == target_enc {
+                        assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
+                        assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
+                        assert!(rep.coverage_notes.iter().any(|n| n.contains("windows-1252")));
+                        for extra in 1..=2 {
+                            let ctrl = run([UTF8_BOM.repeat(extra), bytes.clone()].concat());
+                            assert_reports_grade_identically(&format!("{tag} vs raw utf8+{extra}"), &rep, &ctrl);
+                            assert_eq!(rep.checks_run, ctrl.checks_run);
+                        }
+                    } else if bom_count == 0 && enc != "utf8" {
+                        assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, run);
+                    } else {
+                        assert_reports_grade_identically(&tag, &rep, &plain);
+                        assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assert_signature_pass_outcome(tag: &str, rep: &Report, expect_pass: bool) {
+    assert_eq!(rep.checks_run.len(), 59, "{tag}");
+    assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
+    if expect_pass {
+        assert_eq!(rep.verdict, Verdict::Pass, "{tag}: {rep:?}");
+        assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
+        assert!(rep.coverage_notes.is_empty(), "{tag}: {:?}", rep.coverage_notes);
+    } else {
+        assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
+        let ts = assert_finding(rep, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((ts.severity, ts.evidence), (Severity::Error, Evidence::Observed));
+    }
+}
+
+#[test]
+fn coreprop_r9_m2_efbbbf_signature_driven_pass() {
+    // Delta round 7 Finding 2 (M2): prepending `EF BB BF` to the unmodified 301-byte clean core
+    // body (or 387-byte two-relationship body) selects UTF-8 in the matching unmarked UTF-16 order
+    // (BE `U+EFBB U+BF3C...` / LE `U+BBEF U+3CBF...`) and Passes with 59 checks (or observes
+    // COREPROP-TIMESTAMP on rels + garbage core), while marked 1/2-BOM UTF-16 and UTF-8 Fail.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels_clean = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "2026-12-02T15:04:05Z");
+    let make_rels_bad = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+    let clean_core = coreprop_bare_body("2026-12-02T15:04:05Z");
+    let rels_two = coreprop_two_rels_xml();
+    assert_eq!((clean_core.len(), rels_two.len()), (301, 387));
+
+    for (label, body_bytes, expect_marked_checks, run, expect_pass) in [
+        ("core", clean_core.as_bytes(), 58usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-clean", rels_two.as_bytes(), 56, &make_rels_clean as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-bad", rels_two.as_bytes(), 56, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
+    ] {
+        let raw = [UTF8_BOM, body_bytes].concat();
+        for (target_enc, is_le, expected_prefix) in [("utf16be", false, "\u{EFBB}\u{BF3C}"), ("utf16le", true, "\u{BBEF}\u{3CBF}")] {
+            let logical = coreprop_bytes_as_utf16_logical(&raw, is_le);
+            assert!(logical.starts_with(expected_prefix));
+            let plain = run(logical.as_bytes().to_vec());
+            assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, expect_marked_checks));
+            assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+            for bom_count in 0..=2 {
+                for (enc, bytes) in coreprop_encode_variants(&logical, bom_count).into_iter().filter(|(e, _)| *e == target_enc || *e == "utf8") {
+                    let rep = run(bytes);
+                    let tag = format!("M2 EFBBBF {label} {target_enc} ({enc}, bom={bom_count})");
+                    if bom_count == 0 && enc == target_enc {
+                        assert_signature_pass_outcome(&tag, &rep, expect_pass);
+                    } else {
+                        assert_reports_grade_identically(&tag, &rep, &plain);
+                        assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_r9_m2_fffe_swapped_signature_driven_pass() {
+    // Delta round 7 Finding 2 (M2): `U+FFFE` followed by the byte-swapped clean body of F4(b)
+    // carries an opposite-order UTF-16 BOM in both unmarked UTF-16 orders and Passes with 59
+    // checks (or observes COREPROP-TIMESTAMP on rels + garbage core), while all 7 explicit/UTF-8
+    // forms include `U+FFFE` and Fail.
+    let make_rels_clean = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "2026-12-02T15:04:05Z");
+    let make_rels_bad = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+    let clean_core = coreprop_bare_body("2026-12-02T15:04:05Z");
+    let rels_two = coreprop_two_rels_xml();
+
+    for (label, part_name, body, expect_marked_checks, run, expect_pass) in [
+        ("core", "docProps/core.xml", clean_core.as_str(), 58usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-clean", "_rels/.rels", rels_two.as_str(), 56, &make_rels_clean as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-bad", "_rels/.rels", rels_two.as_str(), 56, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
+    ] {
+        let swapped_units: Vec<u16> = body.encode_utf16().map(u16::swap_bytes).collect();
+        let logical = format!("\u{FFFE}{}", String::from_utf16(&swapped_units).expect("valid BMP"));
+        let plain = run(logical.as_bytes().to_vec());
+        assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, expect_marked_checks));
+        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+        assert!(assert_finding(&plain, "XML-INVALID-CHAR", Some(part_name)).message.contains("U+FFFE"));
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(&logical, bom_count) {
+                let rep = run(bytes);
+                let tag = format!("M2 FFFE+swapped {label} ({enc}, bom={bom_count})");
+                if bom_count == 0 && enc != "utf8" {
+                    assert_signature_pass_outcome(&tag, &rep, expect_pass);
+                } else {
+                    assert_reports_grade_identically(&tag, &rep, &plain);
+                    assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_r9_m3_at_zero_rels_and_prefix_losses() {
+    // Delta round 7 Finding 3 (m3): leading-NUL rels parts also lose independent findings
+    // (`REL-DUP-ID`, `REL-DANGLING`) and `ID-COMMENT-REF` / `REF-NOTE` (`58 -> 56`, notes
+    // `1 -> 3`); `b"<\0p:x/> "` loses `XML-UNDECLARED-PREFIX` and `U+0000` on both parts;
+    // `b"<\0\0\0"` still retains decoded `U+0000`.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+    let rels_two = coreprop_two_rels_xml();
+
+    let dup_rels = format!("\0{}", rels_two.replacen("rId2", "rId1", 1)).into_bytes();
+    let dangling_rels = format!("\0{}", rels_two.replacen("docProps/core.xml", "no.xml", 1)).into_bytes();
+    assert_eq!((dup_rels.len(), dangling_rels.len()), (388, 377));
+    for (label, payload, lost_rule, expected_bom0_msg) in [
+        ("dup-id", dup_rels.as_slice(), "REL-DUP-ID", "tag not closed"),
+        ("missing-target", dangling_rels.as_slice(), "REL-DANGLING", "truncated unit"),
+    ] {
+        let r0 = make_rels(payload.to_vec());
+        let r1 = make_rels([UTF8_BOM, payload].concat());
+        let r2 = make_rels([UTF8_BOM, UTF8_BOM, payload].concat());
+        assert_eq!((r1.verdict, r1.checks_run.len(), r1.coverage_notes.len()), (Verdict::Fail, 58, 1));
+        assert_finding(&r1, lost_rule, Some("_rels/.rels"));
+        assert_finding(&r1, "XML-INVALID-CHAR", Some("_rels/.rels"));
+        assert_finding(&r1, "XML-MALFORMED", Some("_rels/.rels"));
+        assert!(r1.checks_run.contains(&"ID-COMMENT-REF") && r1.checks_run.contains(&"REF-NOTE"));
+        assert_reports_grade_identically(&format!("m3 {label} bom1 vs bom2"), &r2, &r1);
+        assert_eq!(r2.checks_run, r1.checks_run);
+
+        assert_eq!((r0.verdict, r0.findings.len(), r0.checks_run.len(), r0.coverage_notes.len()), (Verdict::Fail, 1, 56, 3));
+        assert!(!has(&r0, lost_rule) && !has(&r0, "XML-INVALID-CHAR"));
+        assert!(assert_finding(&r0, "XML-MALFORMED", Some("_rels/.rels")).message.contains(expected_bom0_msg));
+        assert!(!r0.checks_run.contains(&"ID-COMMENT-REF") && !r0.checks_run.contains(&"REF-NOTE"));
+    }
+
+    for (part_label, part_name, run) in [
+        ("core", "docProps/core.xml", &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
+        ("rels", "_rels/.rels", &make_rels as &dyn Fn(Vec<u8>) -> Report),
+    ] {
+        let p_raw = b"<\0p:x/> ";
+        let p0 = run(p_raw.to_vec());
+        let p1 = run([UTF8_BOM, p_raw].concat());
+        let p2 = run([UTF8_BOM, UTF8_BOM, p_raw].concat());
+        assert_finding(&p1, "XML-UNDECLARED-PREFIX", Some(part_name));
+        assert_finding(&p1, "XML-INVALID-CHAR", Some(part_name));
+        assert_reports_grade_identically(&format!("m3 <0p:x/> {part_label} bom1 vs bom2"), &p2, &p1);
+        assert_eq!(p2.checks_run, p1.checks_run);
+        assert!(!has(&p0, "XML-UNDECLARED-PREFIX") && !has(&p0, "XML-INVALID-CHAR"));
+        assert!(assert_finding(&p0, "XML-MALFORMED", Some(part_name)).message.contains("tag not closed"));
+
+        let n0 = run(b"<\0\0\0".to_vec());
+        assert_eq!(n0.verdict, Verdict::Fail);
+        assert!(assert_finding(&n0, "XML-INVALID-CHAR", Some(part_name)).message.contains("U+0000"));
+        assert!(assert_finding(&n0, "XML-MALFORMED", Some(part_name)).message.contains("tag not closed"));
+    }
+}
+
+#[test]
+fn coreprop_r9_m3_decl_preempts_odd_length_truncation() {
+    // Delta round 7 Finding 3 (m3): odd-length unmarked UTF-16LE/BE with an unsupported XML
+    // declaration + trailing byte `0x78` (99 bytes) is preempted by declaration handling to
+    // `Verdict::Incomplete` (no findings, 2 core / 4 rels notes), while 1/2 UTF-8 BOM controls Fail.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+    let unsup = r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#;
+    for (enc_label, mut raw) in [
+        ("LE+0x78", unsup.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()),
+        ("BE+0x78", unsup.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>()),
+    ] {
+        raw.push(0x78);
+        assert_eq!(raw.len(), 99);
+        for (part_label, expected_notes, run) in
+            [("core", 2usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report), ("rels", 4usize, &make_rels as &dyn Fn(Vec<u8>) -> Report)]
+        {
+            let r0 = run(raw.clone());
+            assert_eq!(r0.verdict, Verdict::Incomplete, "m3 decl-preempt {part_label} {enc_label}: {r0:?}");
+            assert!(r0.findings.is_empty(), "m3 decl-preempt {part_label} {enc_label}: {:?}", r0.findings);
+            assert_eq!(r0.coverage_notes.len(), expected_notes, "m3 decl-preempt {part_label} {enc_label} notes: {:?}", r0.coverage_notes);
+            assert!(r0.coverage_notes.iter().any(|n| n.contains("windows-1252")));
+            for extra in 1..=2 {
+                let ctrl = run([UTF8_BOM.repeat(extra), raw.clone()].concat());
+                assert_eq!(ctrl.verdict, Verdict::Fail, "m3 decl-preempt ctrl {part_label} {enc_label} +{extra}");
+            }
+        }
     }
 }
