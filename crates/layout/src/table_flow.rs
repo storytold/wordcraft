@@ -225,7 +225,7 @@ fn split_keeping_nested(doc: &wordcraft_doc::Document, row: &table::RowLayout, r
 }
 
 /// The extent of content that paints with the restart row, including ink outside the row box.
-fn merged_content_span(row: &table::RowLayout, unaligned: bool) -> (f32, f32) {
+fn merged_content_span(doc: &wordcraft_doc::Document, row: &table::RowLayout, unaligned: bool) -> (f32, f32) {
     row.cells
         .iter()
         .filter_map(|cell| {
@@ -235,22 +235,22 @@ fn merged_content_span(row: &table::RowLayout, unaligned: bool) -> (f32, f32) {
             let content = row.items.get(cell.content.clone())?;
             (rect.h > row.height + 0.01).then_some((content, dy))
         })
-        .flat_map(|(content, dy)| content.iter().filter_map(painted_content_span).map(move |(top, bottom)| (top - dy, bottom - dy)))
+        .flat_map(|(content, dy)| content.iter().filter_map(|item| painted_content_span(doc, item)).map(move |(top, bottom)| (top - dy, bottom - dy)))
         .fold((0.0f32, 0.0f32), |(top, bottom), (a, b)| (top.min(a), bottom.max(b)))
 }
 
-fn merged_content_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
-    merged_content_span(row, unaligned).1
+fn merged_content_bottom(doc: &wordcraft_doc::Document, row: &table::RowLayout, unaligned: bool) -> f32 {
+    merged_content_span(doc, row, unaligned).1
 }
 
-fn painted_content_span(item: &Placed) -> Option<(f32, f32)> {
+fn painted_content_span(doc: &wordcraft_doc::Document, item: &Placed) -> Option<(f32, f32)> {
     match item {
         Placed::Cell { .. } | Placed::Object { .. } => None,
         Placed::Rule { x0, y0, x1, y1, border } => {
             let (dx, dy) = (x1 - x0, y1 - y0);
             let length = dx.hypot(dy);
             (length > 0.0 && border.is_visible()).then(|| {
-                let outset = table::border_axis_outset(border, dx.abs() / length);
+                let outset = table::border_axis_outset(&crate::display::drawn_border(doc, *border), dx.abs() / length);
                 (y0.min(*y1) - outset, y0.max(*y1) + outset)
             })
         }
@@ -281,7 +281,7 @@ fn row_can_start(
     page_height: f32,
     fit_merge_content: bool,
 ) -> bool {
-    if fit_merge_content && merged_content_bottom(laid, true) > room + 0.01 {
+    if fit_merge_content && merged_content_bottom(doc, laid, true) > room + 0.01 {
         return false;
     }
     // Whole, the row needs the border below it too, as `place_table` places it.
@@ -330,7 +330,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let mut remaining: f64 = tl.rows.iter().map(|r| f64::from(r.height)).sum();
     let bound = |remaining: f64| remaining as f32 + tl.rows.last().map_or(0.0, |r| r.edge);
     let (mut x, mut fragment_bottom) = if inline {
-        let first = tl.rows.first().map_or((0.0, 0.0), |row| (row.height + row.edge, -merged_content_span(row, true).0));
+        let first = tl.rows.first().map_or((0.0, 0.0), |row| (row.height + row.edge, -merged_content_span(ctx.doc, row, true).0));
         inline_fragment(ctx, pb, (&tl, block), bound(remaining), first, true)
     } else {
         None
@@ -363,7 +363,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     }
     let (repeated_height, header_content_top, header_content_bottom) =
         tl.rows.iter().take(header_rows.len()).fold((0.0f32, 0.0f32, 0.0f32), |(y, top, bottom), row| {
-            let (a, b) = merged_content_span(row, false);
+            let (a, b) = merged_content_span(ctx.doc, row, false);
             (y + row.height, top.min(y + a), bottom.max(y + b))
         });
     let doc = ctx.doc;
@@ -380,7 +380,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         })
     };
     let first_painted_row = |row: &table::RowLayout, headers: f32| {
-        let (content_top, content_bottom) = merged_content_span(row, true);
+        let (content_top, content_bottom) = merged_content_span(doc, row, true);
         let (header_top, header_bottom) = if headers > 0.0 { (header_content_top, header_content_bottom) } else { (0.0, 0.0) };
         let leading = (-header_top).max(-headers - content_top);
         let first = (headers + (row.height + row.edge).max(content_bottom)).max(header_bottom);
@@ -527,7 +527,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // alignment and the same drawing boundary as the row placement below.
         let merge_overflows = fragment_bottom < pb.bottom && {
             let aligned = align_merge(ctx, first, room);
-            merged_content_bottom(aligned.as_ref().unwrap_or(row), false) > room + 0.01
+            merged_content_bottom(doc, aligned.as_ref().unwrap_or(row), false) > room + 0.01
         };
         let row_cannot_start =
             row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some()));
@@ -564,7 +564,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     && !web
                     && rj.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < rj)
                     && kept_next_cannot_start(rj, room - used, page_height, obstructed);
-                let defer_merge = used > 0.0 && obstructed && used + merged_content_bottom(r, true) > room + 0.01;
+                let defer_merge = used > 0.0 && obstructed && used + merged_content_bottom(doc, r, true) > room + 0.01;
                 if defer_kept || defer_merge {
                     return used;
                 }
@@ -603,7 +603,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             // Move the restart row with its content if only the row box fits above the drawing.
             // The merge's background can be split, but the restart paints its whole content.
-            let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
+            let defer_merge = obstructed && pb.y + merged_content_bottom(doc, cur, false) > bottom + 0.01;
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
             let defer_kept = pb.y + cur.height <= bottom + 0.01

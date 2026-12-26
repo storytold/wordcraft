@@ -499,7 +499,7 @@ pub(crate) fn rule_reach(b: &Border, odf: bool) -> f32 {
 }
 
 /// `b` as [`rule`] draws it: a double line from the width of each of its lines, a third of ODF's.
-pub(super) fn drawn_border(doc: &Document, b: Border) -> Border {
+pub(crate) fn drawn_border(doc: &Document, b: Border) -> Border {
     let third = doc.settings.odf.is_some() && b.style == BorderStyle::Double;
     Border { width: if third { b.width / 3.0 } else { b.width }, ..b }
 }

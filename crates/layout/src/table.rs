@@ -1308,11 +1308,12 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
 }
 
 /// Reach perpendicular to a centred rule, including the outer strokes of compound styles.
-pub(crate) fn border_outset(border: Option<Border>) -> f32 {
-    border.filter(Border::is_visible).map_or(0.0, |b| border_axis_outset(&b, 1.0))
+pub(crate) fn border_outset(doc: &wordcraft_doc::Document, border: Option<Border>) -> f32 {
+    border.filter(Border::is_visible).map_or(0.0, |b| border_axis_outset(&crate::display::drawn_border(doc, b), 1.0))
 }
 
-/// Reach along an axis. Only the perpendicular envelope is projected onto it.
+/// Reach along an axis of a border as drawn ([`crate::display::drawn_border`]). Only the perpendicular
+/// envelope is projected onto it.
 /// The Wave's round stroke reaches the same distance on either axis.
 pub(crate) fn border_axis_outset(border: &Border, perpendicular: f32) -> f32 {
     let width = crate::display::rule_width(border);
@@ -1472,8 +1473,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let bottom = b.bottom.filter(Border::is_visible);
             // Each visible horizontal edge uses these endpoints, including merge continuations.
             let cap = top.iter().chain(bottom.iter()).map(border_cap_radius).fold(0.0, f32::max);
-            border_bounds.0 = border_bounds.0.min(x0 - border_outset(b.left)).min(hx0 - cap);
-            border_bounds.1 = border_bounds.1.max(x1 + border_outset(b.right)).max(hx1 + cap);
+            border_bounds.0 = border_bounds.0.min(x0 - border_outset(ctx.doc, b.left)).min(hx0 - cap);
+            border_bounds.1 = border_bounds.1.max(x1 + border_outset(ctx.doc, b.right)).max(hx1 + cap);
             let top_vis = c.vmerge != VMerge::Continue;
             if top_vis && let Some(e) = top {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
