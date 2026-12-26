@@ -313,6 +313,8 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
     {
         let sheets = super::labels::merge_labels(s, v, from..to)?;
         let mut out = s.doc.clone();
+        // The sheets look as in Labels › New Document, whatever the blank source's styles say.
+        out.styles = sheets.styles;
         out.body = sheets.body;
         out.last_section = sheets.last_section;
         return publish_merge(s, v, out, to - from);

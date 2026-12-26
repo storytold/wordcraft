@@ -901,6 +901,18 @@ fn finish_labels_fills_three_sheets_instead_of_65_blank_pages() {
 }
 
 #[test]
+fn finish_labels_ignore_hidden_text_in_the_blank_sources_styles() {
+    let mut s = blank_label_merge();
+    let source = s.document_id();
+    std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("NoSpacing").unwrap().chr.hidden = Some(true);
+    s.run("mailings.finish", &json!({"records": "all"})).unwrap();
+    assert_ne!(s.document_id(), source);
+    assert_ne!(s.doc.styles.get("NoSpacing").unwrap().chr.hidden, Some(true), "the addresses stay visible");
+    s.run("view.switchWindows", &json!({"id": source})).unwrap();
+    assert_eq!(s.doc.styles.get("NoSpacing").unwrap().chr.hidden, Some(true), "the source is not changed");
+}
+
+#[test]
 fn print_labels_uses_the_range_and_product() {
     let mut s = blank_label_merge();
     let result = s.run("mailings.printDocuments", &json!({"from": 20, "to": 34, "product": "a4-2x7"})).unwrap();
