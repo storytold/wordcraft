@@ -1238,6 +1238,15 @@ pub(crate) struct DocRecovery<'a> {
     pub path: Option<&'a Path>,
     pub slot: &'a mut Slot,
 }
+/// The last explicit file.recover request. Background jobs may run before the
+/// client polls again, so their errors must not replace the request's result.
+pub(super) enum CommandState {
+    None,
+    Queued,
+    AwaitingRestore,
+    Finished(Option<String>),
+}
+
 /// The process's recovery worker: one thread and one store for every open document, so records
 /// are locked once per process and the list of copies is the same whichever document is shown.
 pub(crate) struct Recovery {
@@ -1250,6 +1259,7 @@ pub(crate) struct Recovery {
     pub ready: bool,
     pub busy: bool,
     pub error: Option<String>,
+    pub(super) command: CommandState,
     /// At most one job runs at a time. A scan or another record's write cannot
     /// resolve an outstanding write failure, even for a parked document.
     writing: Option<String>,
@@ -1353,6 +1363,7 @@ impl Recovery {
             ready: false,
             busy: true,
             error: None,
+            command: CommandState::None,
             writing: None,
             failed_writes: BTreeMap::new(),
             reported_error: None,
@@ -1376,16 +1387,24 @@ impl Recovery {
     pub fn warning(&self) -> Option<&str> {
         self.error.as_deref().or_else(|| self.failed_writes.values().next().map(String::as_str))
     }
-    /// Publish a change once. A newer message in the shared status bar belongs to its sender.
+    /// A command can consume the previous warning or put its own message here.
+    /// Only replace an empty status or a warning we actually published.
     pub fn update_status(&mut self, status: &mut String) {
-        let warning = self.warning();
-        if warning == self.reported_error.as_deref() {
+        if !status.is_empty() && self.reported_error.as_ref() != Some(status) {
+            self.reported_error = None;
             return;
         }
-        if self.reported_error.is_none() || status.is_empty() || self.reported_error.as_ref() == Some(status) {
-            warning.unwrap_or_default().clone_into(status);
+        match self.warning() {
+            Some(warning) if status != warning => {
+                warning.clone_into(status);
+                self.reported_error = Some(status.clone());
+            }
+            None => {
+                status.clear();
+                self.reported_error = None;
+            }
+            _ => {}
         }
-        self.reported_error = warning.map(str::to_owned);
     }
     /// The worker's answer to the job under way: waits for it when `block`, else only takes one
     /// that has arrived.
@@ -1412,6 +1431,9 @@ impl Recovery {
                 self.alive = false;
                 if self.error.is_none() {
                     self.error = Some("recovery worker is unavailable".into());
+                }
+                if matches!(self.command, CommandState::Queued) {
+                    self.command = CommandState::Finished(self.error.clone());
                 }
                 None
             }
@@ -1450,6 +1472,12 @@ impl Recovery {
     /// Take in what the worker reported: the record lists here, and what the session applies
     /// to its documents.
     pub fn apply(&mut self, e: Event) -> Applied {
+        if matches!(self.command, CommandState::Queued) {
+            self.command = match &e.outcome {
+                Ok(Outcome::Loaded(..)) => CommandState::AwaitingRestore,
+                result => CommandState::Finished(result.as_ref().err().cloned()),
+            };
+        }
         self.error = None;
         match e.outcome {
             Ok(Outcome::Done) => {

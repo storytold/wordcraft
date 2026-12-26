@@ -39,10 +39,12 @@ impl WordApp {
         self.status = Some(Status { text, until: monotonic_ms() + ms, tone });
     }
 
-    /// The message the status bar shows now, until its time is up.
+    /// Temporary command feedback takes precedence over a recovery warning.
     pub(crate) fn status_message(&self) -> Option<StatusMessage> {
-        let s = self.status.as_ref().filter(|s| monotonic_ms() < s.until)?;
-        Some(StatusMessage::new(s.text.clone()).tone(s.tone))
+        if let Some(s) = self.status.as_ref().filter(|s| monotonic_ms() < s.until) {
+            return Some(StatusMessage::new(s.text.clone()).tone(s.tone));
+        }
+        self.session.recovery_error().map(|warning| StatusMessage::new(tl!(warning).to_string()).tone(Tone::Bad))
     }
 
     /// Document title for the title bar (and the suggested file name). An untitled document is

@@ -14,7 +14,7 @@ pub struct RecoveryInfo {
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
-use desktop::{Applied, Request};
+use desktop::{Applied, CommandState, Request};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
     DocRecovery, InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, Recovery, Slot, in_place_dir, lock_in_place_registration, new_record_id,
@@ -90,14 +90,19 @@ impl Session {
                 self.apply_recovery(&mut r, e);
             }
             self.open_held_restore(&mut r);
-            // Replacing a document can retire its slot even while its write is in flight.
-            r.failed_writes.retain(|id, _| self.recovery_slots().any(|(_, _, slot)| slot.id.as_ref() == Some(id)));
             if let Err(e) = r.tick(self.recovery_docs(), std::time::Instant::now()) {
                 r.error = Some(e);
             }
-            r.update_status(&mut self.status);
+            self.publish_recovery_status(&mut r);
             self.recovery = Some(r);
         }
+    }
+    /// A slot can retire while a write is in flight, even when password
+    /// cleanup or shutdown receives the answer before the next frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish_recovery_status(&mut self, r: &mut Recovery) {
+        r.failed_writes.retain(|id, _| self.recovery_slots().any(|(_, _, slot)| slot.id.as_ref() == Some(id)));
+        r.update_status(&mut self.status);
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_recovery(&mut self, r: &mut Recovery, e: desktop::Event) {
@@ -135,7 +140,13 @@ impl Session {
             self.path = None;
         } else {
             r.error = Some("Recovery cancelled: the document changed while the copy was loading.".into());
+            if matches!(r.command, CommandState::AwaitingRestore) {
+                r.command = CommandState::Finished(r.error.clone());
+            }
             return;
+        }
+        if matches!(r.command, CommandState::AwaitingRestore) {
+            r.command = CommandState::Finished(None);
         }
         self.dirty = true;
         self.recovery_slot.adopt(id, self.rev());
@@ -168,7 +179,7 @@ impl Session {
                     Err(e) => r.error = Some(e),
                 }
             }
-            r.update_status(&mut self.status);
+            self.publish_recovery_status(&mut r);
             if let Some(e) = r.warning() {
                 log::warn!("recovery: {e}");
             }
@@ -192,7 +203,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut r) = self.recovery.take() {
             let result = self.purge_recovery(&mut r);
-            r.update_status(&mut self.status);
+            self.publish_recovery_status(&mut r);
             self.recovery = Some(r);
             result.map_err(CmdError::Failed)?;
         }
@@ -248,12 +259,22 @@ impl Session {
                 } else {
                     return Err(CmdError::Params("refresh must be true".into()));
                 }
+                r.command = CommandState::Queued;
             }
             #[cfg(target_arch = "wasm32")]
             return Err(CmdError::Disabled("local recovery is available on desktop only".into()));
         }
-        Ok(
-            json!({"enabled": self.recovery_ready(), "busy": self.recovery_busy(), "documents": self.recovery_documents(), "retainedBackupCount": self.recovery_retained_backup_count(), "error": self.recovery_error()}),
-        )
+        #[cfg(not(target_arch = "wasm32"))]
+        let (busy, error) = match self.recovery.as_ref().map(|r| &r.command) {
+            Some(CommandState::Queued | CommandState::AwaitingRestore) => (true, None),
+            Some(CommandState::Finished(error)) => (self.recovery_busy(), error.as_deref()),
+            _ => (self.recovery_busy(), self.recovery_error()),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (busy, error) = (false, None::<&str>);
+        Ok(json!({
+            "enabled": self.recovery_ready(), "busy": busy, "documents": self.recovery_documents(),
+            "retainedBackupCount": self.recovery_retained_backup_count(), "error": error, "warning": self.recovery_error(),
+        }))
     }
 }

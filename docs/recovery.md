@@ -89,9 +89,13 @@ interval, English fallback for new labels, and no cloud, version-history or brow
 
 ## Commands and verification
 
-`file.recover={}` reads cached `{enabled,busy,documents,retainedBackupCount,error}`. Each document has `id`, `name`
+`file.recover={}` reads cached `{enabled,busy,documents,retainedBackupCount,error,warning}`. Each document has `id`, `name`
 and `savedAt`. `{"refresh":true}`, `{"restore":"id"}`, `{"discard":"id"}` and `{"reclaimBackups":true}` queue worker
-operations, and `restore`/`discard` accept only listed ids. Poll until `busy` is false; inspect `error` for failure.
+operations, and `restore`/`discard` accept only listed ids. Poll until `busy` is false.
+Then `error` reports the last requested operation’s failure, or null on success. Background work
+does not overwrite that result. The separate `warning` field reports the current session warning,
+including failed automatic copies of other documents. Before the first request, `error` also
+reports that warning.
 A restore asked for in an untouched blank document replaces it once that document is active,
 and is cancelled if the document changes or closes while the copy loads. Restores never open
 dialogs.

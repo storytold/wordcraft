@@ -300,6 +300,37 @@ fn recovery_does_not_replace_an_explicitly_opened_file() {
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
+fn recovery_warning_survives_a_transient_message_and_clears_on_success() {
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    h.get_by_label("Continue without restoring").click();
+    h.run_steps(4);
+    let app = h.state_mut();
+    let id = app.session.recovery_documents()[0].id.clone();
+    app.session.run("file.recover", &json!({"restore": id})).unwrap();
+    app.session.run("text.insert", &json!({"text": "New work"})).unwrap();
+    settle_recovery(&mut h);
+    let app = h.state_mut();
+    let warning = app.session.recovery_error().unwrap().to_owned();
+    app.run("text.insert", json!({"text": "!"})).unwrap();
+    app.status("Command result");
+    assert_eq!(app.status_message().unwrap().text.as_str(), "Command result");
+    app.status.as_mut().unwrap().until = 0.0;
+    assert_eq!(app.status_message().unwrap().text.as_str(), warning);
+    h.run_steps(4);
+    assert!(h.query_by_label(warning.as_str()).is_some());
+    h.state_mut().run("file.recover", json!({"refresh": true})).unwrap();
+    settle_recovery(&mut h);
+    assert!(h.state().session.recovery_error().is_none());
+    assert!(h.query_by_label(warning.as_str()).is_none());
+    assert!(h.state().status_message().is_none());
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn recovery_page_keeps_dismissed_copies_and_confirms_discard() {
     let (app, root) = recovery_app();
     let mut h = recovery_harness(app);

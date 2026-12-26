@@ -336,6 +336,10 @@ fn recovery_warning_clears_only_after_the_failed_copy_succeeds() {
     save_now(&mut s);
     let warning = s.recovery_error().unwrap().to_owned();
     assert_eq!(s.status, warning);
+    // The desktop takes command feedback out of the session after a command.
+    assert_eq!(std::mem::take(&mut s.status), warning);
+    s.recovery_tick();
+    assert_eq!(s.status, warning);
     let first = s.document_id();
     s.run("file.new", &json!({})).unwrap();
     s.run("text.insert", &json!({"text": "Other draft"})).unwrap();
@@ -365,6 +369,63 @@ fn a_late_write_failure_does_not_follow_a_replaced_document() {
     s.set_document(Document::from_text("Replacement"));
     settle(&mut s);
     assert_eq!(s.recovery_error(), None);
+}
+
+#[test]
+fn blocking_cleanup_ignores_a_replaced_drafts_late_failure() {
+    for protect in [true, false] {
+        let t = Temp::new();
+        let mut s = session(&t.0);
+        s.run("text.insert", &json!({"text": "Old draft"})).unwrap();
+        s.doc.last_section.page_w = f32::NAN;
+        due_now(&mut s);
+        s.recovery_tick();
+        assert!(s.recovery_busy());
+        s.set_document(Document::from_text("Replacement"));
+        if protect {
+            s.clear_recovery_before_password().unwrap();
+        } else {
+            s.finish_recovery();
+        }
+        assert_eq!(s.recovery_error(), None);
+        assert!(s.status.is_empty());
+    }
+}
+
+#[test]
+fn a_warning_waits_for_a_command_message_then_returns_after_consumption() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    s.status = "Command result".into();
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    assert_eq!(std::mem::take(&mut s.status), "Command result");
+    s.recovery_tick();
+    assert_eq!(std::mem::take(&mut s.status), warning);
+    s.recovery_tick();
+    assert_eq!(s.status, warning);
+}
+
+#[test]
+fn polling_a_successful_discard_separates_another_drafts_write_warning() {
+    let t = Temp::new();
+    let id = new_id().unwrap();
+    Store::new(t.0.clone()).unwrap().save(snapshot(&id, "Other draft")).unwrap();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Current draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    s.run("file.recover", &json!({"discard": id})).unwrap();
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(result["busy"], false);
+    assert!(result["documents"].as_array().unwrap().is_empty());
+    assert!(result["error"].is_null());
+    assert_eq!(result["warning"], warning);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
 }
 
 #[test]
@@ -552,6 +613,9 @@ fn delayed_restore_cannot_replace_new_edits() {
     settle(&mut s);
     assert_eq!(s.doc.plain_text(StoryRef::Body), "New work");
     assert!(s.recovery_error().unwrap().contains("document changed"));
+    let failure = s.recovery_error().unwrap().to_owned();
+    save_now(&mut s);
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["error"], failure);
 }
 
 /// A restore asked for in one document lands in that document, even when another document
@@ -572,8 +636,10 @@ fn delayed_restore_lands_in_the_document_that_asked_for_it() {
     s.run("text.insert", &json!({"text": "Other work"})).unwrap();
     settle(&mut s);
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Other work", "the active document is left alone");
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["busy"], true, "the requested restore is still pending");
     s.activate(first).unwrap();
     settle(&mut s);
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["busy"], false);
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Saved draft");
     assert_eq!(s.with_document(second, |s| s.doc.plain_text(StoryRef::Body)).unwrap(), "Other work");
     assert_eq!(s.documents().len(), 2);
