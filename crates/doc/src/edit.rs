@@ -154,6 +154,30 @@ impl Fragment {
         }
         text
     }
+    /// The text the counts cover: [`Self::plain_text`] without tracked deletions, and without the
+    /// text boxes that only a tracked deletion shows. As there, only the boxes the body shows
+    /// itself count, not the ones inside them; a box that several of those anchors show counts once.
+    pub fn counted_text(&self) -> String {
+        let d = self.to_document();
+        let text = d.final_text(crate::StoryRef::Body);
+        if !text.trim().is_empty() {
+            return text;
+        }
+        let mut ids: Vec<u32> = Vec::new();
+        for b in &self.blocks {
+            each_para(b, 0, &mut |p| {
+                for o in p.live_objects() {
+                    for id in o.text_boxes() {
+                        if self.parts.get(&id).is_some_and(|part| part.kind == crate::PartKind::TextBox) && !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            });
+        }
+        let boxes: Vec<String> = ids.into_iter().map(|id| d.final_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
+        if boxes.is_empty() { text } else { boxes.join("\n") }
+    }
     /// The fragment as the body of a new document (default styles).
     pub fn to_document(&self) -> Document {
         let mut d = Document::new();

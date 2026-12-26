@@ -8977,6 +8977,31 @@ fn word_count_with_an_object_selected_counts_the_document() {
     assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"].as_u64(), Some(1));
 }
 
+/// Word Count leaves tracked deletions out: the document and a selection already count what they
+/// will once the changes are accepted.
+#[test]
+fn word_count_leaves_tracked_deletions_out() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "one two three\nfour\nfive six", "paragraphs": true}));
+    run(&mut s, "insert.textBox", json!({"text": "in the box"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    // A word, a whole paragraph and the text box.
+    for (a, b) in [(Pos::body(0, 4), Pos::body(0, 8)), (Pos::body(1, 0), Pos::body(2, 0)), (Pos::body(2, 8), Pos::body(2, 11))] {
+        run(&mut s, "select.range", json!({"anchor": a, "focus": b}));
+        run(&mut s, "text.delete", json!({}));
+    }
+    let counts = |s: &mut Session| {
+        ["caret.docStart", "select.all"].map(|select| {
+            run(s, select, json!({}));
+            let v = run(s, "review.wordCount", json!({}));
+            ["words", "characters", "charactersWithSpaces", "paragraphs"].map(|count| v[count].clone())
+        })
+    };
+    let tracked = counts(&mut s);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(tracked, counts(&mut s));
+}
+
 /// #2982: a property imported from a file made by an older Word may have a name longer than
 /// today's limit. Such a name is still deletable (the dialog sends `null`), while setting or
 /// renaming a property to it stays refused.

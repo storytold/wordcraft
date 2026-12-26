@@ -621,9 +621,57 @@ fn fragment_extracts_text_box_stories_in_object_order() {
             body: Default::default(),
         },
     );
-    let f = Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() };
+    let mut f = Fragment { blocks: vec![Block::Para(p.clone())], parts, ..Default::default() };
     assert_eq!(f.plain_text(), "First\nSecond");
     assert_eq!(f.clipboard_text(), "First\nSecond");
+    assert_eq!(f.counted_text(), "First\nSecond");
+    // The counts leave out a box that only a tracked deletion shows.
+    p.format(0, OBJ.len_utf8(), &|c| c.del = Some(0)).unwrap();
+    f.blocks = vec![Block::Para(p)];
+    assert_eq!(f.counted_text(), "Second");
+}
+
+#[test]
+fn fragment_counted_text_leaves_out_boxes_nested_in_a_box() {
+    let mut p = Paragraph::new();
+    p.insert_object(0, box_shape(Some(10)), &CharProps::default()).unwrap();
+    p.insert_object(p.text.len(), box_shape(Some(20)), &CharProps::default()).unwrap();
+    let mut outer = Paragraph::with_text("Outer", CharProps::default());
+    outer.insert_object(0, box_shape(Some(30)), &CharProps::default()).unwrap();
+    let part = |blocks| crate::Part { kind: PartKind::TextBox, blocks, body: Default::default() };
+    let mut parts = BTreeMap::new();
+    parts.insert(10, part(vec![para_block(outer)]));
+    parts.insert(20, part(vec![para_block(Paragraph::with_text("Second", CharProps::default()))]));
+    parts.insert(30, part(vec![para_block(Paragraph::with_text("Nested", CharProps::default()))]));
+    let f = Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() };
+    assert_eq!(f.counted_text().lines().count(), 2, "{:?}", f.counted_text());
+    assert!(!f.counted_text().contains("Nested"));
+}
+
+#[test]
+fn fragment_counted_text_counts_a_shared_box_once_and_skips_deleted_anchors() {
+    let part = |blocks| crate::Part { kind: PartKind::TextBox, blocks, body: Default::default() };
+    let mut outer = Paragraph::with_text("Outer", CharProps::default());
+    outer.insert_object(0, box_shape(Some(30)), &CharProps::default()).unwrap();
+    let mut parts = BTreeMap::new();
+    parts.insert(10, part(vec![para_block(outer)]));
+    parts.insert(20, part(vec![para_block(Paragraph::with_text("Shared", CharProps::default()))]));
+    parts.insert(30, part(vec![para_block(Paragraph::with_text("Nested", CharProps::default()))]));
+    // A deleted and a live anchor of one box, then a live anchor of a box that holds the nested
+    // one, and a deleted anchor of the nested one itself.
+    let mut p = Paragraph::new();
+    for id in [20, 20, 10, 30] {
+        p.insert_object(p.text.len(), box_shape(Some(id)), &CharProps::default()).unwrap();
+    }
+    let obj = OBJ.len_utf8();
+    p.format(0, obj, &|c| c.del = Some(0)).unwrap();
+    p.format(3 * obj, 4 * obj, &|c| c.del = Some(0)).unwrap();
+    let f = Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() };
+    let text = f.counted_text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    assert_eq!(lines[0], "Shared");
+    assert!(lines[1].contains("Outer") && !text.contains("Nested"), "{text:?}");
 }
 
 #[test]

@@ -864,6 +864,17 @@ fn document_information_fields_show_the_properties() {
     assert_eq!(got, ["Budget", "plan; costs", "Draft for review", "Grace", "7", "VII", "11", "iii"]);
 }
 
+/// NUMWORDS and NUMCHARS leave tracked deletions out, as Word Count does.
+#[test]
+fn count_fields_leave_tracked_deletions_out() {
+    let mut doc = wordcraft_doc::Document::from_text("one two three");
+    doc.format_range(&Pos::body(0, 4), &Pos::body(0, 8), &|c| c.del = Some(0)).unwrap();
+    let (mut s, hdr) = header_fields_session(doc, &["NUMWORDS", "NUMCHARS"]);
+    s.run("references.updateFields", &json!({})).unwrap();
+    let got: Vec<String> = story_fields(&s, StoryRef::Part(hdr)).into_iter().map(|(_, r)| r).collect();
+    assert_eq!(got, ["2", "8"]);
+}
+
 /// SET gives a name a value (and is drawn as nothing); REF shows it, a REF before the SET the value it
 /// ends up with (an ODT's variables open as SET and REF).
 #[test]

@@ -507,7 +507,8 @@ impl Document {
         self.counted_stories().iter().map(|s| self.story_word_count(*s)).sum()
     }
 
-    /// Word count of one story, including generated numbered-list labels.
+    /// Word count of one story, including generated numbered-list labels and leaving tracked
+    /// deletions out.
     pub fn story_word_count(&self, s: StoryRef) -> usize {
         let Some(bl) = self.story(s) else { return 0 };
         let mut counters = numbering::Counters::default();
@@ -515,9 +516,10 @@ impl Document {
     }
 
     /// The body, then the text boxes, footnotes and endnotes it shows (nested ones too), in
-    /// document order. Headers, footers, comments and stories nothing points at aren't included.
+    /// document order. Headers, footers, comments and stories nothing points at, or only a tracked
+    /// deletion does, aren't included.
     pub fn counted_stories(&self) -> Vec<StoryRef> {
-        self.reachable(vec![StoryRef::Body], &mut notes_and_boxes)
+        self.reachable_in(vec![StoryRef::Body], &mut notes_and_boxes, true)
     }
 
     /// The stories a reader sees, in reading order: the body, then the headers and footers in
