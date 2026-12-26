@@ -147,3 +147,44 @@ fn double_boxes_close_at_their_corners() {
         }
     }
 }
+
+/// A page break in a text frame starts no page, as in a table cell.
+#[test]
+fn a_page_break_in_a_text_frame_starts_no_page() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Before\nFramed\u{C}\nAfter");
+    let pages = |d: &Document| layout(d, &mut LayoutCache::new(), &LayoutOptions::default()).pages.len();
+    assert_eq!(pages(&d), 2, "outside a frame it does");
+    let frame = wordcraft_doc::props::TextFrame { w: Some(100.0), ..Default::default() };
+    d.para_mut(crate::StoryRef::Body, &crate::Path::top(1)).unwrap().props.frame = Some(frame);
+    assert_eq!(pages(&d), 1);
+}
+
+/// Nor does it end a keep-with-next chain: one too long for a page is measured from its start, so
+/// it breaks at the page bottom instead of moving over from the frame on.
+#[test]
+fn a_page_break_in_a_text_frame_ends_no_keep_with_next_chain() {
+    crate::test_fonts();
+    let pages = |framed: &str| -> Vec<usize> {
+        let mut d = Document::from_text(&format!("{framed}\nKept\nKept\nKept\nKept\nLast"));
+        d.last_section.page_h = d.last_section.margin_top + d.last_section.margin_bottom + 100.0;
+        for i in 0..6 {
+            let frame = (i == 0).then(|| wordcraft_doc::props::TextFrame { w: Some(100.0), ..Default::default() });
+            let height = wordcraft_doc::props::LineSpacing::Exactly(20.0);
+            let p = ParaProps {
+                space_before: Some(0.0),
+                space_after: Some(0.0),
+                line_spacing: Some(height),
+                keep_next: Some(i < 5),
+                frame,
+                ..Default::default()
+            };
+            d.para_mut(crate::StoryRef::Body, &crate::Path::top(i)).unwrap().props = p;
+        }
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        (0..6).map(|k| l.caret(&wordcraft_doc::Pos::body(k, 0)).unwrap().page).collect()
+    };
+    let plain = pages("Framed");
+    assert_eq!(plain[1], plain[0], "{plain:?}");
+    assert_eq!(pages("Framed\u{C}"), plain);
+}

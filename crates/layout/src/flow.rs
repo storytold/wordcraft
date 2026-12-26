@@ -1803,7 +1803,12 @@ fn chain_starts_at(ctx: &Ctx, block: usize) -> bool {
 fn holds_page_break(ctx: &Ctx, p: &Paragraph) -> bool {
     !web_view(ctx)
         && p.text.char_indices().any(|(i, c)| {
-            matches!(c, wordcraft_doc::para::PAGE_BREAK | wordcraft_doc::para::COLUMN_BREAK) && {
+            // A text frame ignores a page break.
+            let breaks = match c {
+                wordcraft_doc::para::PAGE_BREAK => ctx.doc.styles.resolve_para(&p.props).frame.is_none(),
+                c => c == wordcraft_doc::para::COLUMN_BREAK,
+            };
+            breaks && {
                 let rc = ctx.doc.styles.resolve_char_in(p.props.style.as_deref(), None, p.props_of_char(i));
                 !para::left_out(ctx.doc, &rc, ctx.opts.show_hidden, ctx.opts.hides_deleted(StoryRef::Body))
             }
