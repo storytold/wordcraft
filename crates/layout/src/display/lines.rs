@@ -1,4 +1,4 @@
-use super::glyphs::{Authors, check_box, text_color, upright_in_vertical};
+use super::glyphs::{Authors, check_box, text_color, upright_in_vertical, vertical_punctuation};
 use super::objects::{graphic_draws, inline_rect, object_draws, spun};
 use super::options::DisplayOptions;
 use super::page::{char_box, stroke_of};
@@ -276,7 +276,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         // the PDF's text. Not for colour glyphs (no outlines), top-to-bottom text with upright
         // characters (their outlines would lie on their side), or `#` deletion marks. Text in
         // revision colours keeps only the legacy effects, not WordArt's.
-        let upright = down && text.chars().any(upright_in_vertical);
+        let upright = down && text.chars().any(|ch| upright_in_vertical(ch) || vertical_punctuation(ch));
         let art = (!upright && !glyphs.is_empty() && del_mark != Some(DeleteMark::Hash))
             .then(|| crate::wordart::run_effects(rc, color, ins.is_none() && del.is_none()))
             .flatten()
