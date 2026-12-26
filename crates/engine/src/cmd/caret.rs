@@ -121,7 +121,7 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         // Vertical text (#8986): Left/Right change line; top-to-bottom lines stack leftwards.
         return line_step(s, v, (t == TextDirection::Down) == is_left, is_left);
     }
-    lr_along(s, v, is_left)
+    lr_along(s, v, is_left, true)
 }
 
 /// The text direction at the caret when it is in turned (vertical) text.
@@ -148,7 +148,7 @@ fn line_step(s: &mut Session, v: &Value, next: bool, is_left: bool) -> CmdResult
             s.goal_x = Some(g);
             p
         }
-        None => return lr_along(s, v, is_left),
+        None => return lr_along(s, v, is_left, true),
     };
     let gx = s.goal_x;
     apply(s, to, ext);
@@ -156,8 +156,9 @@ fn line_step(s: &mut Session, v: &Value, next: bool, is_left: bool) -> CmdResult
     sel_result(s)
 }
 
-/// Left/Right as a step along the text (`is_left`: backwards).
-fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
+/// Left/Right as a step along the text (`is_left`: backwards). `sideways`: the key points to the left or right of the page. Up and
+/// Down in turned text don't, and go on to the next cell in document order.
+fn lr_along(s: &mut Session, v: &Value, is_left: bool, sideways: bool) -> CmdResult {
     let ext = extend(v);
     if !ext && !s.sel.is_collapsed() {
         let (a, b) = s.sel.ordered();
@@ -168,7 +169,7 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         return sel_result(s);
     }
     if bidi_para(s, &s.sel.focus) {
-        return visual_lr(s, v, is_left);
+        return visual_lr(s, v, is_left, sideways);
     }
     let from = s.sel.focus.clone();
     // Equation entry and the grapheme step start at the same visible edge.
@@ -181,7 +182,7 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         return r;
     }
     s.goal_x = None;
-    let to = step_from_edge(s, &from, edge, is_left, is_left);
+    let to = step_from_edge(s, &from, edge, is_left, sideways.then_some(is_left));
     apply(s, to, ext);
     sel_result(s)
 }
@@ -205,8 +206,9 @@ fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden
 /// Left/Right in bidirectional text: one caret position to the left or right on the screen.
 /// Past the line's visual end the caret goes to the neighbouring line in reading order (the
 /// previous line when moving toward the paragraph's start edge).
-fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
+fn visual_lr(s: &mut Session, v: &Value, is_left: bool, sideways: bool) -> CmdResult {
     let ext = extend(v);
+    let side = sideways.then_some(is_left);
     s.goal_x = None;
     let from = s.sel.focus.clone();
     let l = s.layout();
@@ -215,15 +217,15 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
             if is_left != rtl {
-                logical_step(s, &at(start), true, is_left)
+                logical_step(s, &at(start), true, side)
             } else if !last_line {
                 at(stop)
             } else {
                 let len = s.doc.para_at(&from).map_or(stop, |p| p.len());
-                logical_step(s, &at(len), false, is_left)
+                logical_step(s, &at(len), false, side)
             }
         }
-        None => logical_step(s, &from, is_left, is_left),
+        None => logical_step(s, &from, is_left, side),
     };
     apply(s, to, ext);
     sel_result(s)
@@ -272,15 +274,15 @@ fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout
     from.off
 }
 
-fn logical_step(s: &mut Session, from: &Pos, is_left: bool, visual_left: bool) -> Pos {
+fn logical_step(s: &mut Session, from: &Pos, is_left: bool, visual_left: Option<bool>) -> Pos {
     let edge = logical_edge(s, from, is_left, s.layout_hides_deleted(from.story));
     step_from_edge(s, from, edge, is_left, visual_left)
 }
 
 /// Step from `edge` one caret stop back or forward. `is_left` is the logical direction; when
 /// the step would leave a table cell, `visual_left` picks the cell on that visual side of the
-/// row instead of document paragraph order.
-fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visual_left: bool) -> Pos {
+/// row instead of document paragraph order (`None`: document order).
+fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visual_left: Option<bool>) -> Pos {
     if let Some(para) = s.doc.para_at(from) {
         if is_left && edge > 0 {
             return Pos { off: para.prev_boundary(edge), ..from.clone() };
@@ -290,10 +292,10 @@ fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visua
         }
     }
     let logical = step_to_neighbor(s, from, is_left, !s.view.show_markup);
-    let Some((table, row, cell)) = from.path.cell() else { return logical };
-    // A real step to another paragraph of this cell stays in the cell. At the start or
-    // end of the story, though, step_to_neighbor returns the original position.
-    if logical.path != from.path && logical.path.cell().is_some_and(|(t, r, c)| t == table && r == row && c == cell) {
+    let (Some(visual_left), Some((table, ..))) = (visual_left, from.path.cell()) else { return logical };
+    // A real step to another paragraph of this cell, or into a table in it, stays in the cell. At
+    // the start or end of the story, though, step_to_neighbor returns the original position.
+    if logical.path != from.path && logical.path.0.starts_with(from.path.parent()) {
         return logical;
     }
     // In ordinary text the logical step enters the first/last paragraph of the next
@@ -308,6 +310,8 @@ fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visua
 /// belonging to the same story, table and row (paths can repeat across stories).
 fn visual_cell_neighbor(s: &mut Session, from: &Pos, left: bool, logical: &Pos) -> Option<Pos> {
     let (table, row, cell) = from.path.cell()?;
+    // What begins with the row's path is in one of its cells, also in a table in a cell.
+    let row_path = from.path.0.get(..from.path.0.len() - 2)?;
     let l = s.layout();
     let caret = l.caret_on(from, s.page_hint)?;
     let page = l.pages.get(caret.page)?;
@@ -326,13 +330,22 @@ fn visual_cell_neighbor(s: &mut Session, from: &Pos, left: bool, logical: &Pos) 
     let Some((col, rect, _)) = target else {
         // Don't bounce to the wrong side of the same row. A normal step across a row
         // or out of the table still follows document order.
-        return logical.path.cell().is_some_and(|(t, r, _)| t == table && r == row).then(|| from.clone());
+        return logical.path.0.starts_with(row_path).then(|| from.clone());
     };
     let inset = (rect.w / 2.0).min(1.0);
     let x = if left { rect.right() - inset } else { rect.x + inset };
     let y = (caret.top + caret.height / 2.0).max(rect.y).min(rect.bottom());
     // A page hit can return a nearby line outside the target when the cell has no text on this page.
-    l.hit(caret.page, x, y, from.story).filter(|p| p.path.cell().is_some_and(|(t, r, c)| t == table && r == row && c == col))
+    // The row goes on over pages then, and the cell's nearest text is on a page before or after.
+    let target = [row_path, &[col as u32]].concat();
+    l.hit(caret.page, x, y, from.story).filter(|p| p.path.0.starts_with(&target)).or_else(|| {
+        let mut paths = s.doc.para_paths(from.story);
+        paths.retain(|p| p.0.starts_with(&target));
+        let (first, last) = (paths.first()?, paths.last()?);
+        let end = Pos { story: from.story, path: last.clone(), off: s.doc.para(from.story, last).map_or(0, Paragraph::len) };
+        let before = l.caret(&end).is_some_and(|c| c.page < caret.page);
+        Some(if before { end } else { Pos { story: from.story, path: first.clone(), off: 0 } })
+    })
 }
 
 fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
@@ -469,7 +482,7 @@ fn para_down(s: &mut Session, p: &Pos) -> Pos {
 fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     if let Some(t) = turn(s) {
         // Vertical text (#8986): Up/Down step along the line (top-to-bottom text runs down).
-        return lr_along(s, v, (dir < 0) == (t == TextDirection::Down));
+        return lr_along(s, v, (dir < 0) == (t == TextDirection::Down), false);
     }
     let ext = extend(v);
     let l = s.layout();
