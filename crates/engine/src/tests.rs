@@ -25,6 +25,7 @@ mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
 mod language_on_blocks;
+mod line_breaks_in_fields;
 mod linked_styles;
 mod normal_template;
 mod page_number_formats_in_lists;

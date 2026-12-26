@@ -738,7 +738,8 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
     let c = &mut s.doc.core;
     let set = |dst: &mut String, k: &str| {
         if let Some(x) = p::str(v, k) {
-            *dst = x.to_string();
+            // A copied manual line break is `\n` (#3383).
+            *dst = p::line_feeds(x);
         }
     };
     set(&mut c.title, "title");
@@ -775,6 +776,8 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
             if value.len() > MAX_CUSTOM_VALUE {
                 return Err(bad_value());
             }
+            let value = p::line_feeds(value);
+            let value = value.as_str();
             if name.trim().is_empty() || name.chars().count() > MAX_CUSTOM_NAME {
                 return Err(CmdError::Params(format!("custom property names are 1–{MAX_CUSTOM_NAME} characters")));
             }
