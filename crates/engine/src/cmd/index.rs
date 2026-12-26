@@ -550,6 +550,9 @@ fn columns(s: &mut Session, i: usize, n: usize, cols: u32, old: Option<wordcraft
             let rest = s.doc.section_mut(i);
             rest.start = before.start;
             rest.page_num_start = before.page_num_start;
+            if before.compare_title_page.0.is_some() || s.doc.has_live_compare_title_page() {
+                s.doc.sync_compare_hf_title_page();
+            }
         }
     }
     Ok(())
@@ -633,8 +636,13 @@ mod tests {
         let last = s.doc.body[i + 4].as_para().unwrap();
         let sect = last.section.as_ref().expect("index section");
         assert_eq!((sect.columns.count, sect.start), (2, SectionStart::Continuous));
+        // #5837: the break that goes takes its Compare header flag out of the record.
+        let head = s.doc.sections()[0].0;
+        s.doc.section_mut(head).compare_title_page.0 = Some(false);
+        s.doc.compare_hf = Some(wordcraft_doc::CompareHfFlags { title_page: vec![(Some(0), false)], even_odd: None });
         // Indented again: subentries get lines of their own; the leader stays on update.
         s.run("references.index", &json!({"columns": 1, "rightAlign": true})).unwrap();
+        assert_eq!(s.doc.compare_hf, None);
         assert_eq!(index_lines(&s), vec!["K", "Kilns\t1", "firing\t1", "P", "Presses. See Kilns"]);
         assert!(s.doc.body.iter().filter_map(|b| b.as_para()).all(|p| p.section.is_none()), "one section again");
         s.run("references.updateIndex", &json!({})).unwrap();
