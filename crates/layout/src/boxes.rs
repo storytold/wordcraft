@@ -919,9 +919,13 @@ impl Joint {
     /// above it), and the areas it keeps clear of: its first line, this paragraph's text, down to
     /// the bottom of that line only; its later lines, the rest of the shared line (a heading's,
     /// taller than the text going on from it), with the room for its bottom border (Word).
-    pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> (f32, Vec<WrapArea>) {
+    /// A first line with bidirectional boxes cannot share the preceding line (as in [`Joint::after`]).
+    pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> Option<(f32, Vec<WrapArea>)> {
         let eq = ctx.eq_count;
         let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], 0.0, None));
+        if probe.rp.bidi || probe.lines.first().is_some_and(|l| !l.vis.is_empty()) {
+            return None;
+        }
         let (gap, height) = probe.lines.first().map_or((0.0, self.height), |l| ((self.baseline - (l.baseline - l.top)).max(0.0), l.height));
         let rect = Rect::new(self.left, self.top, (self.end - self.left).max(0.0), (gap + height - 0.01).max(0.01));
         let mut areas = vec![(rect, false, None, WrapText::Right, AreaKind::Joint)];
@@ -934,7 +938,7 @@ impl Joint {
         if self.bottom > below {
             areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom - below), true, None, WrapText::BothSides, AreaKind::Joint));
         }
-        (gap, areas)
+        Some((gap, areas))
     }
 
     /// The areas [`Joint::fit`] gave taken out of `excl` again, the paragraph laid out.
@@ -966,8 +970,11 @@ impl Joint {
         para.props.space_before = Some(0.0);
         para.props.space_before_lines = Some(0.0);
         para.props.space_before_auto = Some(false);
-        ctx.joined = Some(Joining::new(para.rev, 0.0));
-        let (gap, areas) = self.fit(ctx, &para, width, table);
+        let outer = ctx.joined.replace(Joining::new(para.rev, 0.0));
+        let Some((gap, areas)) = self.fit(ctx, &para, width, table) else {
+            ctx.joined = outer;
+            return None;
+        };
         Some(TakenUp { joint: self, para, gap, areas })
     }
 }
