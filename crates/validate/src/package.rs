@@ -3195,10 +3195,11 @@ mod tests {
 
     #[test]
     fn opc_rels_counters_agree_across_bom_multiplicity() {
-        // R3 / F4 + F1 + F2: pin OPC relationships guard ticks and namespace work limits across
-        // BOM multiplicity for no-markup parts (all 0 across all 9 variants and 3-BOM controls),
-        // F1's 26-byte UTF-8 payload (416 across 0/1/2 UTF-8 BOMs), and F2's U+0100-prefixed
-        // relationships body (6,608 across all 9 variants).
+        // R3 / F4 + round-8 Findings 1–3 & 6: pin OPC relationships guard ticks and namespace work
+        // limits across BOM multiplicity for no-markup parts (including signature-preemption
+        // controls, all 0 across 0..=3 BOMs), F1 / round-8 Finding 1 UTF-8 tripwire payloads,
+        // Finding 2 PI-prefixed relationships, Finding 3 `<1>` (48 across all 9), and non-at-0
+        // U+0100 (6,608 across UTF-8 0/1/2 + marked UTF-16 1/2, raw UTF-8 fallback at bom=0 UTF-16).
         const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
         let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
             let utf8 = UTF8_BOM.repeat(bom_count).into_iter().chain(s.bytes()).collect();
@@ -3207,8 +3208,34 @@ mod tests {
             [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
         };
         let limits = crate::Limits::default();
+        let measure_raw = |raw: &[u8]| -> (usize, usize, bool) {
+            match crate::scan::decode_strict(raw) {
+                Ok(text) => {
+                    let mut guard = ParseGuard::new(limits.events, limits.depth);
+                    let _ = parse_rels("", &text, limits.entries, &mut guard);
+                    (guard.events(), opc_namespace_work_limit(&text), guard.exhausted())
+                }
+                Err(crate::scan::DecodeError::Malformed(_)) => (0, 0, false),
+                Err(other) => panic!("unexpected decode error {other:?}"),
+            }
+        };
         let long_ws = " \r".repeat(37);
-        for sample in ["", "\n", "\r", "\t", " ", "\r\n\t ", " \t\r\n", long_ws.as_str(), "a", "\u{00A0}", "\u{2003}"] {
+        for sample in [
+            "",
+            "\n",
+            "\r",
+            "\t",
+            " ",
+            "\r\n\t ",
+            " \t\r\n",
+            long_ws.as_str(),
+            "a",
+            "\u{00A0}",
+            "\u{2003}",
+            "\u{EFBB}\u{BFA0}",
+            "\u{EFBB}\u{BF20}",
+            "\u{FFFE}",
+        ] {
             for bom_count in 0..=3 {
                 for (enc, raw) in encode_variants(sample, bom_count) {
                     let (guard_events, ns_limit) = match crate::scan::decode_strict(&raw) {
@@ -3228,41 +3255,128 @@ mod tests {
             }
         }
 
-        // F1 26-byte payload: namespace limit stays 416 (26 * 16) across 0/1/2 UTF-8 BOMs.
-        let f1_payload = b" \0<!DOCTYPE r><r/>xx<\0a\0>\0";
-        let f1_bom0 = crate::scan::decode_strict(f1_payload).expect("valid utf-8");
-        let mut f1_guard0 = ParseGuard::new(limits.events, limits.depth);
-        let _ = parse_rels("", &f1_bom0, limits.entries, &mut f1_guard0);
-        assert_eq!(opc_namespace_work_limit(&f1_bom0), 416);
-        for bom_count in 1..=2 {
-            let raw = [UTF8_BOM.repeat(bom_count), f1_payload.to_vec()].concat();
-            let decoded = crate::scan::decode_strict(&raw).expect("valid utf-8");
-            let mut guard = ParseGuard::new(limits.events, limits.depth);
-            let _ = parse_rels("", &decoded, limits.entries, &mut guard);
-            assert_eq!(opc_namespace_work_limit(&decoded), 416, "F1 bom={bom_count}");
-            assert_eq!(guard.events(), f1_guard0.events(), "F1 guard events bom={bom_count}");
+        // F1 26-byte payload + round-8 Finding 1 tripwire shapes: identical ticks and namespace
+        // limits across 0/1/2 UTF-8 BOMs.
+        for (label, payload, expected_ticks, expected_ns) in [
+            ("F1 26-byte", &b" \0<!DOCTYPE r><r/>xx<\0a\0>\0"[..], 7usize, 416usize),
+            ("R8-F1 0x<a", b"\0x<\0a\0>\0", 4, 128),
+            ("R8-F1 x00<a", b"x\0\0<\0a\0>", 3, 128),
+            ("R8-F1 0&amp;<a", b"\0&amp;<\0a\0>\0", 5, 192),
+            ("R8-F1 x0&amp;y0<a", b"x\0&amp;y\0<\0a\0>\0", 6, 240),
+        ] {
+            for bom_count in 0..=2 {
+                let raw = [UTF8_BOM.repeat(bom_count), payload.to_vec()].concat();
+                assert_eq!(measure_raw(&raw), (expected_ticks, expected_ns, false), "{label} bom={bom_count}");
+            }
         }
 
-        // F2 U+0100-prefixed relationships body: namespace limit (6,608) and guard events agree
-        // identically across all 9 encoding x BOM variants.
-        let f2_rels = concat!(
-            "\u{0100}<!DOCTYPE Relationships>",
+        // Round-8 Finding 3 `<1>` at byte 0: 2 ticks and 48 namespace limit across all 9 variants.
+        for bom_count in 0..=2 {
+            for (enc, raw) in encode_variants("<1>", bom_count) {
+                assert_eq!(measure_raw(&raw), (2, 48, false), "F3 <1> ({enc}, bom={bom_count})");
+            }
+        }
+
+        // Round-8 Finding 2 PI-prefixed relationships at byte 0: identical guard ticks and
+        // namespace limit across all 9 variants.
+        let rels_two = concat!(
             r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
             r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
             r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
             r#"</Relationships>"#,
         );
-        let mut f2_guard_base = ParseGuard::new(limits.events, limits.depth);
-        let _ = parse_rels("", f2_rels, limits.entries, &mut f2_guard_base);
-        let expected_ns = opc_namespace_work_limit(f2_rels);
-        assert_eq!(expected_ns, 6_608);
+        for (label, pi) in [("PI-013C", "<?\u{013C}\u{4141}?>"), ("PI-3C01", "<?\u{3C01}\u{4141}?>")] {
+            let xml = format!("{pi}{rels_two}");
+            let base = measure_raw(xml.as_bytes());
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(&xml, bom_count) {
+                    assert_eq!(measure_raw(&raw), base, "F2 {label} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+
+        // Non-at-0 U+0100-prefixed relationships body: UTF-8 (0/1/2) and BOM-bearing UTF-16 (1/2)
+        // agree at 6,608 namespace limit and identical guard ticks, while BOM-less UTF-16 (0)
+        // takes the UTF-8 fallback matching prepending a UTF-8 BOM to those raw bytes.
+        let f2_rels = format!("\u{0100}<!DOCTYPE Relationships>{rels_two}");
+        let f2_base = measure_raw(f2_rels.as_bytes());
+        assert_eq!(f2_base.1, 6_608);
         for bom_count in 0..=2 {
-            for (enc, raw) in encode_variants(f2_rels, bom_count) {
-                let decoded = crate::scan::decode_strict(&raw).unwrap_or_else(|e| panic!("F2 ({enc}, bom={bom_count}): {e:?}"));
-                let mut guard = ParseGuard::new(limits.events, limits.depth);
-                let _ = parse_rels("", &decoded, limits.entries, &mut guard);
-                assert_eq!(opc_namespace_work_limit(&decoded), expected_ns, "F2 ns limit ({enc}, bom={bom_count})");
-                assert_eq!(guard.events(), f2_guard_base.events(), "F2 guard events ({enc}, bom={bom_count})");
+            for (enc, raw) in encode_variants(&f2_rels, bom_count) {
+                if bom_count == 0 && enc != "utf8" {
+                    assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "non-at-0 U+0100 fallback ({enc}, bom=0)");
+                } else {
+                    assert_eq!(measure_raw(&raw), f2_base, "U+0100 ({enc}, bom={bom_count})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opc_rels_reference_only_guard_ticks_and_budget_bound() {
+        // Round-8 Finding 5 (pre-existing residual retained with the 2,000,000 event bound kept):
+        // there is no UTF-16 reference detector and `parse_opc_children` retains `&` in the XML
+        // event walk so reference-only parts remain bounded by `limits.events` (`2,000,000`).
+        // Pin the exact OPC `ParseGuard` ticks across all 9 variants for the reviewer's table and
+        // the `999,999` / `1,000,000` x `&x;` budget transition.
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = UTF8_BOM.repeat(bom_count).into_iter().chain(s.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+        let limits = crate::Limits::default();
+        assert_eq!(limits.events, 2_000_000);
+        let measure_raw = |raw: &[u8]| -> (usize, usize, bool) {
+            match crate::scan::decode_strict(raw) {
+                Ok(text) => {
+                    let mut guard = ParseGuard::new(limits.events, limits.depth);
+                    let _ = parse_rels("", &text, limits.entries, &mut guard);
+                    (guard.events(), opc_namespace_work_limit(&text), guard.exhausted())
+                }
+                Err(crate::scan::DecodeError::Malformed(_)) => (0, 0, false),
+                Err(other) => panic!("unexpected decode error {other:?}"),
+            }
+        };
+
+        for (label, sample, le0_ticks, be0_ticks, other_ticks) in [
+            ("&amp;", "&amp;", 3usize, 3usize, 2usize),
+            ("&foo;", "&foo;", 3, 3, 2),
+            (" &amp;", " &amp;", 4, 3, 3),
+            ("&amp;&amp;", "&amp;&amp;", 5, 5, 3),
+            ("&aNBSP;", "&a\u{00A0};", 0, 0, 2),
+            ("x0&x;", "x\0&x;", 4, 3, 3),
+            ("U+2600", "\u{2600}", 2, 1, 0),
+        ] {
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(sample, bom_count) {
+                    let expected = match (bom_count, enc) {
+                        (0, "utf16le") => le0_ticks,
+                        (0, "utf16be") => be0_ticks,
+                        _ => other_ticks,
+                    };
+                    assert_eq!(measure_raw(&raw), (expected, 0, false), "F5 {label} ({enc}, bom={bom_count})");
+                    if bom_count == 0 && enc != "utf8" {
+                        assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "F5 {label} raw fallback ({enc})");
+                    }
+                }
+            }
+        }
+
+        // Budget transition at 999,999 vs 1,000,000 repetitions of `&x;` against limits.events = 2,000,000:
+        // unmarked LE/BE spend 1,999,999 (unexhausted) vs 2,000,000 (exhausted), while the other 7
+        // spend 1,000,000 vs 1,000,001 (both unexhausted).
+        for (count, le_be_expected, other_expected) in [
+            (999_999usize, (1_999_999usize, 0usize, false), (1_000_000usize, 0usize, false)),
+            (1_000_000, (2_000_000, 0, true), (1_000_001, 0, false)),
+        ] {
+            let s = "&x;".repeat(count);
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(&s, bom_count) {
+                    let expected = if bom_count == 0 && enc != "utf8" { le_be_expected } else { other_expected };
+                    assert_eq!(measure_raw(&raw), expected, "F5 {count}x&x; ({enc}, bom={bom_count})");
+                }
             }
         }
     }

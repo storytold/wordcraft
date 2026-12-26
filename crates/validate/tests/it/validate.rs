@@ -9684,8 +9684,17 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
 
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(xml, bom_count) {
-                let rep = make_footnotes_report(bytes);
-                assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                let rep = make_footnotes_report(bytes.clone());
+                if bom_count == 0 && enc != "utf8" && !xml.starts_with('<') {
+                    // Accepted limitation under the scope cut: BOM-less UTF-16 with leading
+                    // whitespace takes the UTF-8 fallback (safe-direction failure matching raw
+                    // 1-BOM UTF-8).
+                    let raw_utf8 = make_footnotes_report([[0xEF, 0xBB, 0xBF].as_slice(), &bytes].concat());
+                    assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
+                    assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
+                } else {
+                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                }
             }
         }
     }
@@ -9856,8 +9865,14 @@ fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() 
 
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(&xml, bom_count) {
-                let rep = make_report(bytes);
-                assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                let rep = make_report(bytes.clone());
+                if bom_count == 0 && enc != "utf8" && !xml.starts_with('<') {
+                    let raw_utf8 = make_report([[0xEF, 0xBB, 0xBF].as_slice(), &bytes].concat());
+                    assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
+                    assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
+                } else {
+                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                }
             }
         }
     }

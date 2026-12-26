@@ -944,8 +944,8 @@ pub(crate) enum DecodeError {
     IncompleteDeclaration,
 }
 
-/// The wire encoding determined from a BOM or BOM-less UTF-16 signature, before consulting the
-/// XML declaration.
+/// The wire encoding determined from a BOM or aligned-at-0 UTF-16 `<` prefix, before consulting
+/// the XML declaration.
 #[derive(Clone, Copy)]
 enum WireEncoding {
     Utf8,
@@ -981,11 +981,11 @@ fn strip_residual_bom(wire: WireEncoding, rest: &[u8]) -> &[u8] {
     }
 }
 
-/// Decode a part to text once, strictly: honour a byte-order mark, then the XML declaration
-/// (`UTF-8` / `UTF-16LE` / `UTF-16BE`), defaulting to UTF-8. Invalid UTF-8, an unpaired surrogate or
-/// a truncated trailing unit is a decode failure, never a lossy `U+FFFD` substitution. A part
-/// declaring an unsupported encoding is reported as such; every consumer reads the one decoded
-/// representation.
+/// Decode a part to text once, strictly: honour a byte-order mark, then the aligned-at-0 UTF-16
+/// `<` prefix (`3C 00` / `00 3C`) and XML declaration (`UTF-8` / `UTF-16LE` / `UTF-16BE`),
+/// defaulting to UTF-8. Invalid UTF-8, an unpaired surrogate or a truncated trailing unit is a
+/// decode failure, never a lossy `U+FFFD` substitution. A part declaring an unsupported encoding
+/// is reported as such; every consumer reads the one decoded representation.
 pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
     let (encoding, rest) = xml_encoding(bytes)?;
     match encoding {
@@ -1000,6 +1000,14 @@ pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
     }
 }
 
+/// Determine the wire and declared encoding of `bytes`.
+///
+/// Recognized BOM signatures (`EF BB BF` UTF-8, `FF FE` UTF-16LE, `FE FF` UTF-16BE) run first and
+/// are never preempted by inference. For a BOM-less part (bytes not already carrying a recognized
+/// BOM signature), UTF-16 is claimed only when markup begins at byte 0 in an aligned UTF-16 view
+/// (`3C 00` for UTF-16LE or `00 3C` for UTF-16BE); every other BOM-less part takes the UTF-8
+/// fallback by construction. Declaration-anchored encoding handling runs after at-most-one
+/// residual BOM strip.
 fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
     let (wire, rest) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         (WireEncoding::Utf8, rest)
@@ -1007,8 +1015,10 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
         (WireEncoding::Utf16Le, rest)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         (WireEncoding::Utf16Be, rest)
-    } else if let Some(wire) = bomless_utf16_encoding(bytes) {
-        (wire, bytes)
+    } else if bytes.starts_with(&[b'<', 0x00]) {
+        (WireEncoding::Utf16Le, bytes)
+    } else if bytes.starts_with(&[0x00, b'<']) {
+        (WireEncoding::Utf16Be, bytes)
     } else {
         (WireEncoding::Utf8, bytes)
     };
@@ -1022,81 +1032,6 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
         },
     };
     Ok((encoding, rest))
-}
-
-/// Decode the single UTF-8 scalar value at the start of `bytes`, without scanning past it.
-fn utf8_char_at(bytes: &[u8]) -> Option<char> {
-    let &[lead, ..] = bytes else { return None };
-    let len = match lead {
-        0x00..=0x7F => 1,
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        _ => return None,
-    };
-    std::str::from_utf8(bytes.get(..len)?).ok()?.chars().next()
-}
-
-/// Detect BOM-less UTF-16BE or UTF-16LE under first-evidence ownership (R1):
-///
-/// Scan the UTF-8 view and both UTF-16 alignments (LE and BE) in byte order, stopping at the
-/// FIRST markup evidence in any view:
-/// - If the UTF-8 view reaches `<` followed by any valid UTF-8 XML 1.0 `Char` (ASCII or non-ASCII
-///   markup openings such as `<!`, `<?`, `</`, `<r`, `<é`, `<雪`, or malformed UTF-8 tags such as
-///   `<1>` / `<>`) before any aligned UTF-16 markup opening, return `None` so the UTF-8 fallback
-///   owns the part and never discards earlier UTF-8 findings (`XML-DOCTYPE`, `XML-INVALID-CHAR`,
-///   `XML-MALFORMED`).
-/// - Otherwise, if an aligned 3-unit UTF-16 markup opening (`<` + Latin-1 markup-start unit +
-///   compatible Latin-1 3rd markup unit) appears first in either UTF-16LE or UTF-16BE — regardless
-///   of leading pre-markup units (leading XML whitespace, non-XML whitespace such as U+00A0 or
-///   U+2003, non-ASCII characters with a zero byte in the opposite endianness such as U+0100 `Ā`,
-///   ASCII text, surrogate pairs, or U+0000) — claim that byte order.
-///
-/// All no-markup parts (whitespace-only, empty, ASCII/non-ASCII plain text such as `"a"` or lone
-/// U+00A0), incomplete openers (such as raw `00 3C` / `3C 00`, `<`, `<!`, `<?`, `</`, `<a`), and
-/// stray-NUL UTF-8 payloads with earlier UTF-8 markup return `None` so the finding-preserving
-/// UTF-8 fallback owns them.
-fn bomless_utf16_encoding(bytes: &[u8]) -> Option<WireEncoding> {
-    let is_latin1_name_start = |b: u8| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'_' | b':' | 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0xFF);
-    let is_markup_start = |b: u8| matches!(b, b'!' | b'?' | b'/') || is_latin1_name_start(b);
-    let is_markup_third = |second: u8, third: u8| match second {
-        b'!' => matches!(third, b'-' | b'[' | b'A'..=b'Z' | b'a'..=b'z'),
-        b'?' | b'/' => is_latin1_name_start(third),
-        _ => is_latin1_name_start(third) || matches!(third, b'-' | b'.' | b'0'..=b'9' | 0xB7 | b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>'),
-    };
-    let (units, _) = bytes.as_chunks::<2>();
-    if units.len() < 3 {
-        return None;
-    }
-
-    let low_byte_unit = |unit: [u8; 2], le: bool| -> Option<u8> {
-        let [lo, hi] = if le { unit } else { [unit[1], unit[0]] };
-        (hi == 0x00).then_some(lo)
-    };
-    let is_aligned_markup_triple = |triple: &[[u8; 2]], le: bool| -> bool {
-        low_byte_unit(triple[0], le) == Some(b'<')
-            && low_byte_unit(triple[1], le)
-                .is_some_and(|second| is_markup_start(second) && low_byte_unit(triple[2], le).is_some_and(|third| is_markup_third(second, third)))
-    };
-    let is_utf8_markup_at =
-        |pos: usize| -> bool { bytes.get(pos) == Some(&b'<') && bytes.get(pos + 1..).and_then(utf8_char_at).is_some_and(craft_xml::is_xml_char) };
-
-    for (u, triple) in units.windows(3).enumerate() {
-        let pos = u * 2;
-        if is_utf8_markup_at(pos) {
-            return None;
-        }
-        if is_aligned_markup_triple(triple, true) {
-            return Some(WireEncoding::Utf16Le);
-        }
-        if is_utf8_markup_at(pos + 1) {
-            return None;
-        }
-        if is_aligned_markup_triple(triple, false) {
-            return Some(WireEncoding::Utf16Be);
-        }
-    }
-    None
 }
 
 /// Recover the strictly decodable prefix of a part with malformed UTF-8 or UTF-16.
@@ -7809,31 +7744,87 @@ mod tests {
     }
 
     #[test]
-    fn decode_strict_recognizes_bomless_utf16_after_leading_xml_whitespace() {
+    fn decode_strict_bomless_utf16_aligned_at_zero_only() {
         let to_utf16 = |s: &str, le: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
-        for prefix in ["", " ", "\t", "\r", "\n", " \t\r\n"] {
+        // Retained aligned-at-0 claim (`3C 00` LE / `00 3C` BE): valid XML, CJK-namespaced root,
+        // PI-prefixed XML, complete rejected triples, and truncated openers starting with `<` at
+        // byte 0 decode strictly as UTF-16, fail strictly on truncation or unpaired surrogates,
+        // and recover the valid prefix.
+        for xml in [
+            "<r/>",
+            r#"<雪:coreProperties xmlns:雪="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
+            "<?\u{013C}\u{4141}?><r/>",
+            "<?\u{3C01}\u{4141}?><r/>",
+            "<1>",
+            "<1/>",
+            "<!>",
+            "<a@>",
+            "<a<>",
+            "<",
+            "<!",
+            "<?",
+            "</",
+            "<a",
+        ] {
+            for le in [true, false] {
+                let raw = to_utf16(xml, le);
+                assert_eq!(decode_strict(&raw), Ok(xml.to_string()), "at-0 xml={xml:?}, le={le}");
+                assert_eq!(decoded_prefix(&raw).as_deref(), Some(xml), "at-0 prefix xml={xml:?}, le={le}");
+
+                let mut truncated = raw.clone();
+                truncated.push(0x00);
+                assert!(
+                    matches!(decode_strict(&truncated), Err(DecodeError::Malformed(msg)) if msg.contains("truncated unit")),
+                    "truncated at-0 xml={xml:?}, le={le}"
+                );
+                assert_eq!(decoded_prefix(&truncated).as_deref(), Some(xml), "truncated prefix xml={xml:?}, le={le}");
+
+                let mut surrogate = raw;
+                surrogate.extend_from_slice(&if le { 0xD800u16.to_le_bytes() } else { 0xD800u16.to_be_bytes() });
+                assert!(
+                    matches!(decode_strict(&surrogate), Err(DecodeError::Malformed(msg)) if msg.contains("unpaired surrogate")),
+                    "surrogate at-0 xml={xml:?}, le={le}"
+                );
+                assert_eq!(decoded_prefix(&surrogate).as_deref(), Some(xml), "surrogate prefix xml={xml:?}, le={le}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_strict_bomless_utf16_leading_whitespace_takes_utf8_fallback() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let to_utf16 = |s: &str, le: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
+        // Accepted limitation under the scope cut: genuine BOM-less UTF-16 with leading XML
+        // whitespace is missed and takes the UTF-8 fallback at 0 BOMs (matching 1-BOM UTF-8 on
+        // the raw bytes), while BOM-bearing UTF-16 (1/2 BOMs) decodes normally.
+        for prefix in [" ", "\t", "\r", "\n", " \t\r\n"] {
             let xml = format!("{prefix}<r/>");
             for le in [true, false] {
                 let raw = to_utf16(&xml, le);
-                assert_eq!(decode_strict(&raw), Ok(xml.clone()), "prefix={prefix:?}, le={le}");
-                assert_eq!(decoded_prefix(&raw).as_deref(), Some(xml.as_str()), "prefix={prefix:?}, le={le}");
+                let expected_utf8 = String::from_utf8(raw.clone()).expect("ASCII UTF-16 bytes are valid UTF-8");
+                assert_eq!(decode_strict(&raw), Ok(expected_utf8.clone()), "leading-ws fallback prefix={prefix:?}, le={le}");
+                assert_eq!(
+                    decode_strict(&[UTF8_BOM, &raw].concat()),
+                    Ok(expected_utf8.clone()),
+                    "leading-ws raw utf8-bom1 prefix={prefix:?}, le={le}"
+                );
+                assert_eq!(decoded_prefix(&raw).as_deref(), Some(expected_utf8.as_str()), "leading-ws prefix={prefix:?}, le={le}");
 
-                // Odd trailing byte still selects UTF-16, fails strictly, and recovers the valid prefix.
-                let mut truncated = raw.clone();
+                let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
+                let marked = [bom, &raw].concat();
+                assert_eq!(decode_strict(&marked), Ok(xml.clone()), "marked leading-ws prefix={prefix:?}, le={le}");
+                let mut truncated = marked.clone();
                 truncated.push(0x00);
-                assert!(matches!(decode_strict(&truncated), Err(DecodeError::Malformed(_))), "truncated prefix={prefix:?}, le={le}");
-                assert_eq!(decoded_prefix(&truncated).as_deref(), Some(xml.as_str()), "truncated prefix={prefix:?}, le={le}");
-
-                // Unpaired surrogate after the leading-whitespace prefix also fails strictly and recovers the prefix.
-                let mut surrogate = raw;
+                assert!(matches!(decode_strict(&truncated), Err(DecodeError::Malformed(_))), "marked trunc prefix={prefix:?}, le={le}");
+                assert_eq!(decoded_prefix(&truncated).as_deref(), Some(xml.as_str()), "marked trunc prefix={prefix:?}, le={le}");
+                let mut surrogate = marked;
                 surrogate.extend_from_slice(&if le { 0xD800u16.to_le_bytes() } else { 0xD800u16.to_be_bytes() });
-                assert!(matches!(decode_strict(&surrogate), Err(DecodeError::Malformed(_))), "surrogate prefix={prefix:?}, le={le}");
-                assert_eq!(decoded_prefix(&surrogate).as_deref(), Some(xml.as_str()), "surrogate prefix={prefix:?}, le={le}");
+                assert!(matches!(decode_strict(&surrogate), Err(DecodeError::Malformed(_))), "marked surr prefix={prefix:?}, le={le}");
+                assert_eq!(decoded_prefix(&surrogate).as_deref(), Some(xml.as_str()), "marked surr prefix={prefix:?}, le={le}");
             }
         }
-        // Named residual exception / Minor 1: whitespace-only BOM-less byte pairs without `<`
-        // (such as `0A 00` or `00 0A`) stay on the UTF-8 fallback so encoding inference never
-        // erases `XML-INVALID-CHAR` on UTF-8 stray-NUL payloads.
+        // No-markup whitespace-only BOM-less byte pairs and stray-NUL controls without an at-0
+        // `3C 00`/`00 3C` prefix stay on the UTF-8 fallback.
         for ws in [" ", "\t", "\r", "\n", "\r\n\t "] {
             for le in [true, false] {
                 let raw = to_utf16(ws, le);
@@ -7842,8 +7833,6 @@ mod tests {
                 assert_eq!(decoded_prefix(&raw).as_deref(), Some(expected_utf8.as_str()), "ws-only fallback ws={ws:?}, le={le}");
             }
         }
-        // Stray NUL in UTF-8, NUL-prefixed bytes, whitespace-only pairs, odd-length inputs without
-        // `<`, and empty inputs stay UTF-8.
         for (raw, expected) in [
             (&[0x00, b'\n'][..], "\0\n"),
             (&[b'\n', 0x00], "\n\0"),
@@ -7860,13 +7849,13 @@ mod tests {
     }
 
     #[test]
-    fn decode_strict_recognizes_bomless_utf16_after_pre_markup_units() {
+    fn decode_strict_bomless_utf16_non_at_zero_takes_utf8_fallback() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
         let to_utf16 = |s: &str, le: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
-        // Minor 2 + F2 (R4): malformed pre-markup text (non-XML whitespace such as U+00A0 or
-        // U+2003, non-ASCII characters whose UTF-16 code unit has a zero byte in the opposite
-        // alignment such as U+0100 `Ā`, ASCII text, surrogate pairs, or U+0000, with or without
-        // leading XML whitespace) followed by an aligned 3-unit UTF-16 markup opening decodes as
-        // UTF-16LE/BE while preserving U+00A0 as non-XML whitespace.
+        // Under the scope cut, no BOM-less byte pattern past byte 0 may claim UTF-16. Every
+        // non-at-0 pre-markup sample (not carrying a recognized BOM signature) takes the UTF-8
+        // fallback by construction, matching prepending a UTF-8 BOM to those raw bytes, while
+        // BOM-bearing UTF-16 (1/2 BOMs) decodes normally.
         for sample in [
             "\r\n\u{00A0}<!DOCTYPE cp:coreProperties><r/>",
             "\r\n\u{2003}<!DOCTYPE cp:coreProperties><r/>",
@@ -7880,11 +7869,19 @@ mod tests {
             "\r\n\u{1F600}<!DOCTYPE cp:coreProperties><r/>",
             "\u{1F600}<!DOCTYPE cp:coreProperties><r/>",
             "\r\n\u{00A0}<r/>",
+            "\u{013C}\u{4141}<!DOCTYPE cp:coreProperties><r/>",
+            "\u{3C01}\u{4141}<!DOCTYPE cp:coreProperties><r/>",
         ] {
             for le in [true, false] {
                 let raw = to_utf16(sample, le);
-                assert_eq!(decode_strict(&raw), Ok(sample.to_string()), "sample={sample:?}, le={le}");
-                assert_eq!(decoded_prefix(&raw).as_deref(), Some(sample), "sample={sample:?}, le={le}");
+                let raw_with_utf8_bom = [UTF8_BOM, &raw].concat();
+                assert_eq!(decode_strict(&raw), decode_strict(&raw_with_utf8_bom), "bomless fallback sample={sample:?}, le={le}");
+                assert_eq!(decoded_prefix(&raw), decoded_prefix(&raw_with_utf8_bom), "bomless prefix sample={sample:?}, le={le}");
+
+                let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
+                let marked = [bom, &raw].concat();
+                assert_eq!(decode_strict(&marked), Ok(sample.to_string()), "marked sample={sample:?}, le={le}");
+                assert_eq!(decoded_prefix(&marked).as_deref(), Some(sample), "marked prefix sample={sample:?}, le={le}");
             }
         }
         // Stray-byte and interior-NUL UTF-8 controls stay UTF-8.
@@ -7895,51 +7892,51 @@ mod tests {
             assert_eq!(decode_strict(raw), Ok(expected.to_string()), "control={raw:?}");
             assert_eq!(decoded_prefix(raw).as_deref(), Some(expected), "prefix control={raw:?}");
         }
-        // Truncation or an unpaired surrogate after aligned markup behind `\r\n\u{00A0}` or
-        // `\u{0100}` still decodes as UTF-16 and recovers the valid prefix.
+        // BOM-bearing UTF-16 truncation or unpaired surrogate after pre-markup units still fails
+        // strictly and recovers the valid prefix.
         for sample in ["\r\n\u{00A0}<r/>", "\u{0100}<!DOCTYPE cp:coreProperties><r/>"] {
             for le in [true, false] {
-                let mut trunc = to_utf16(sample, le);
+                let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
+                let mut trunc = [bom, &to_utf16(sample, le)].concat();
                 trunc.push(0x01);
                 assert!(
                     matches!(decode_strict(&trunc), Err(DecodeError::Malformed(msg)) if msg.contains("truncated unit")),
-                    "trunc {sample:?} le={le}"
+                    "marked trunc {sample:?} le={le}"
                 );
-                assert_eq!(decoded_prefix(&trunc).as_deref(), Some(sample), "trunc prefix {sample:?} le={le}");
-                let mut surr = to_utf16(sample, le);
+                assert_eq!(decoded_prefix(&trunc).as_deref(), Some(sample), "marked trunc prefix {sample:?} le={le}");
+                let mut surr = [bom, &to_utf16(sample, le)].concat();
                 surr.extend_from_slice(&if le { 0xD800u16.to_le_bytes() } else { 0xD800u16.to_be_bytes() });
                 assert!(
                     matches!(decode_strict(&surr), Err(DecodeError::Malformed(msg)) if msg.contains("unpaired surrogate")),
-                    "surr {sample:?} le={le}"
+                    "marked surr {sample:?} le={le}"
                 );
-                assert_eq!(decoded_prefix(&surr).as_deref(), Some(sample), "surr prefix {sample:?} le={le}");
+                assert_eq!(decoded_prefix(&surr).as_deref(), Some(sample), "marked surr prefix {sample:?} le={le}");
             }
         }
-        // Without a complete aligned 3-unit markup opening, BOM-less bytes stay on the
-        // finding-preserving UTF-8 fallback.
+        // Incomplete post-0 byte sequences stay on the UTF-8 fallback.
         assert_eq!(decode_strict(&[0x0D, 0x00, 0x0A, 0x00, 0x09, 0x00, 0x20, 0x00, 0x3C]), Ok("\r\0\n\0\t\0 \0<".to_string()));
         assert_eq!(decode_strict(&[0x00, 0x0D, 0x00, 0x0A, 0x00, 0x09, 0x00, 0x20, 0x00]), Ok("\0\r\0\n\0\t\0 \0".to_string()));
     }
 
     #[test]
-    fn decode_strict_first_evidence_f1_f3_controls() {
-        // R1 / F1: earlier UTF-8 markup (ASCII and non-ASCII), all-low-byte non-triples, and bare
-        // `<` / `00 3C` prefix controls remain owned by the UTF-8 fallback.
+    fn decode_strict_bomless_fallback_non_at_zero_controls() {
+        // Round-8 Finding 1 tripwire shapes and earlier non-at-0 controls all stay on the UTF-8
+        // fallback by construction because their first two bytes are neither `3C 00` nor `00 3C`.
         for raw in [
-            &b" \0<!DOCTYPE r><r/>xx<\0a\0>\0"[..],
+            &b"\0x<\0a\0>\0"[..],
+            b"x\0\0<\0a\0>",
+            b"\0&amp;<\0a\0>\0",
+            b"x\0&amp;y\0<\0a\0>\0",
+            b"\0 <\0a\0>\0",
+            b" \0<!DOCTYPE r><r/>xx<\0a\0>\0",
             b"\0a\0<r/>",
             "<é><\0a\0>\0</é>".as_bytes(),
             "a<é><\0a\0>\0</é>".as_bytes(),
             "<雪><\0a\0>\0</雪>".as_bytes(),
             "<\u{10000}><\0a\0>\0</\u{10000}>".as_bytes(),
-            b"\0<!DOCTYPE cp:coreProperties><r/>",
-            &[0x00, 0x3C],
-            &[0x3C, 0x00],
             &[0x00, 0x20, 0x00, 0x3C],
             &[0x20, 0x00, 0x3C, 0x00],
             b"\0 \0<r/>",
-            b"\0<\0a\0<r/>",
-            b"\0<1/>",
             b" \0<1>x<\0a\0>\0",
             b" \0<>xx<\0a\0>\0",
         ] {
@@ -7947,8 +7944,7 @@ mod tests {
             assert_eq!(decode_strict(raw), Ok(expected.to_string()), "control={raw:?}");
             assert_eq!(decoded_prefix(raw).as_deref(), Some(expected), "prefix control={raw:?}");
         }
-        // F1 with trailing 0xFF: stays UTF-8, reports invalid UTF-8 at index 26, and recovers the
-        // valid UTF-8 prefix carrying `<!DOCTYPE r>`.
+        // Trailing 0xFF: stays UTF-8, reports invalid UTF-8 at index 26, and recovers the prefix.
         let ff_payload = [b" \0<!DOCTYPE r><r/>xx<\0a\0>\0".as_slice(), &[0xFF]].concat();
         assert!(
             matches!(decode_strict(&ff_payload), Err(DecodeError::Malformed(ref msg)) if msg.contains("invalid UTF-8") && msg.ends_with("index 26")),
@@ -7957,8 +7953,7 @@ mod tests {
         );
         assert_eq!(decoded_prefix(&ff_payload).as_deref(), Some(" \0<!DOCTYPE r><r/>xx<\0a\0>\0"));
 
-        // R2 / F3: no-markup parts (`"a"`, lone U+00A0, lone U+2003) remain owned by the UTF-8
-        // fallback at 0 BOMs.
+        // No-markup parts without recognized BOM signatures stay on the UTF-8 fallback at 0 BOMs.
         assert_eq!(decode_strict(&[b'a', 0x00]), Ok("a\0".to_string()));
         assert_eq!(decode_strict(&[0x00, b'a']), Ok("\0a".to_string()));
         assert_eq!(decode_strict(&[0x03, 0x20]), Ok("\x03 ".to_string()));
@@ -7972,8 +7967,59 @@ mod tests {
     }
 
     #[test]
+    fn decode_strict_bomless_at_zero_collision_controls() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        // Retained at-0 collision probe: raw bytes beginning `3C 00` (`<\0...`) claim UTF-16LE and
+        // raw bytes beginning `00 3C` (`\0<...`) claim UTF-16BE at 0 BOMs, whereas prepending a
+        // UTF-8 BOM keeps the UTF-8 reading.
+        for (raw, expected_bom0, expected_bom1) in
+            [(&[0x3Cu8, 0x00][..], "<", "<\0"), (&[0x00, 0x3C], "<", "\0<"), (b"<\0a/>x", "<\u{2F61}\u{783E}", "<\0a/>x")]
+        {
+            assert_eq!(decode_strict(raw), Ok(expected_bom0.to_string()), "at-0 bom0 {raw:?}");
+            assert_eq!(decode_strict(&[UTF8_BOM, raw].concat()), Ok(expected_bom1.to_string()), "at-0 bom1 {raw:?}");
+        }
+        for (raw, expected_bom1) in [
+            (&b"<\0r/>"[..], "<\0r/>"),
+            (b"\0<1/>", "\0<1/>"),
+            (b"\0<\0a\0<r/>", "\0<\0a\0<r/>"),
+            (b"\0<!DOCTYPE cp:coreProperties><r/>", "\0<!DOCTYPE cp:coreProperties><r/>"),
+        ] {
+            assert!(
+                matches!(decode_strict(raw), Err(DecodeError::Malformed(msg)) if msg.contains("truncated unit")),
+                "odd-length at-0 {raw:?} fails UTF-16 truncation"
+            );
+            assert_eq!(decode_strict(&[UTF8_BOM, raw].concat()), Ok(expected_bom1.to_string()), "at-0 bom1 {raw:?}");
+        }
+        assert!(
+            matches!(decode_strict(b"\0<!DOCTYPE cp:coreProperties><r/> "), Ok(s) if s.starts_with('<') && !s.contains('\0')),
+            "even-length 34-byte 00 3C payload is claimed BE and drops NUL"
+        );
+    }
+
+    #[test]
+    fn decode_strict_bom_signature_preemption_controls() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        // Finding 6 signature preemption: BOM signatures run before inference and are unchanged.
+        let ef_bb_bf_a0 = [0xEFu8, 0xBB, 0xBF, 0xA0];
+        for (extra, expected_idx) in [(0usize, "index 0"), (1, "index 0"), (2, "index 3")] {
+            let raw = [UTF8_BOM.repeat(extra), ef_bb_bf_a0.to_vec()].concat();
+            assert!(matches!(decode_strict(&raw), Err(DecodeError::Malformed(msg)) if msg.ends_with(expected_idx)), "EFBBBF A0 +{extra}");
+        }
+        let ef_bb_bf_20 = [0xEFu8, 0xBB, 0xBF, 0x20];
+        assert_eq!(decode_strict(&ef_bb_bf_20), Ok(" ".to_string()));
+        assert_eq!(decode_strict(&[UTF8_BOM, &ef_bb_bf_20].concat()), Ok("\u{feff} ".to_string()));
+        assert_eq!(decode_strict(&[UTF8_BOM, UTF8_BOM, &ef_bb_bf_20].concat()), Ok("\u{feff}\u{feff} ".to_string()));
+        // Lone U+FFFE in LE (`FE FF`) and BE (`FF FE`) reads as an empty opposite-order BOM.
+        for bom_bytes in [[0xFEu8, 0xFF], [0xFF, 0xFE]] {
+            assert_eq!(decode_strict(&bom_bytes), Ok(String::new()));
+            assert!(matches!(decode_strict(&[UTF8_BOM, &bom_bytes].concat()), Err(DecodeError::Malformed(msg)) if msg.ends_with("index 0")));
+        }
+    }
+
+    #[test]
     fn scan_part_no_markup_events_agree_across_bom_multiplicity() {
-        // R3 / F4: reconcile-by-construction — no-markup parts spend 0 general scanner events
+        // R3 / F4: reconcile-by-construction — no-markup parts (including Finding 6 signature
+        // preemption shapes) spend 0 general scanner events and 0 coreprops timestamp guard ticks
         // across all 9 encoding x BOM variants (and 3-BOM controls), matching undecoded forms.
         let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
             let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(s.bytes()).collect();
@@ -7982,7 +8028,24 @@ mod tests {
             [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
         };
         let long_ws = " \r".repeat(37);
-        for sample in ["", "\n", "\r", "\t", " ", "\r\n\t ", " \t\r\n", long_ws.as_str(), "a", "\u{00A0}", "\u{2003}", "&amp;", " &amp;"] {
+        for sample in [
+            "",
+            "\n",
+            "\r",
+            "\t",
+            " ",
+            "\r\n\t ",
+            " \t\r\n",
+            long_ws.as_str(),
+            "a",
+            "\u{00A0}",
+            "\u{2003}",
+            "\u{EFBB}\u{BFA0}",
+            "\u{EFBB}\u{BF20}",
+            "\u{FFFE}",
+            "&amp;",
+            " &amp;",
+        ] {
             for bom_count in 0..=3 {
                 for (enc, raw) in encode_variants(sample, bom_count) {
                     let (events_spent, guard_events) = match decode_strict(&raw) {
@@ -8003,24 +8066,32 @@ mod tests {
                 }
             }
         }
+        // Finding 3 `<1>` at byte 0: spends 2 general scanner events identically across all 9 forms.
+        for bom_count in 0..=2 {
+            for (enc, raw) in encode_variants("<1>", bom_count) {
+                let text = decode_strict(&raw).unwrap_or_else(|e| panic!("<1> ({enc}, bom={bom_count}): {e:?}"));
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scanned = scan_part("docProps/core.xml", &text, PartRole::Unknown, &mut acc);
+                assert_eq!(scanned.events_spent, 2, "<1> scan_part events ({enc}, bom={bom_count})");
+            }
+        }
     }
 
     #[test]
     fn decode_strict_anchors_xml_declaration_and_scan_bound_across_bom_multiplicity() {
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
         let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
-            let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+            let utf8 = UTF8_BOM.repeat(bom_count).into_iter().chain(xml.bytes()).collect();
             let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
             let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
             [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
         };
 
-        // Processing instructions, leading whitespace, comments, non-XML whitespace after `<?xml`,
-        // and non-`encoding` pseudo-attributes are never mistaken for an unsupported encoding decl.
-        let decodable_shapes = [
+        // Processing instructions, comments, non-XML whitespace after `<?xml`, and non-`encoding`
+        // pseudo-attributes starting at byte 0 are never mistaken for an unsupported encoding decl
+        // across all 9 encoding x BOM variants.
+        let at_zero_decodable_shapes = [
             "<?xml-model href='a.rng' encoding='windows-1252'?><r/>".to_string(),
-            "\n<?xml-model href='a.rng' encoding='windows-1252'?><r/>".to_string(),
-            "\r\n<?xml-model href=\"a.rng\" encoding=\"windows-1252\"?><r/>".to_string(),
-            "\n<?xml version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
             "<?xml\u{000C}version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
             "<?xml\u{00A0}version=\"1.0\" encoding=\"windows-1252\"?><r/>".to_string(),
             "<?xml version=\"1.0\" myencoding=\"windows-1252\"?><r/>".to_string(),
@@ -8029,11 +8100,30 @@ mod tests {
             format!("<!-- <?xml {} --><r/>", " ".repeat(DECLARATION_SCAN_BOUND)),
             format!("<?xml-model {}?><r/>", " ".repeat(DECLARATION_SCAN_BOUND)),
         ];
-        for xml in &decodable_shapes {
+        for xml in &at_zero_decodable_shapes {
             for bom_count in 0..=2 {
                 let expected = if bom_count == 2 { format!("\u{feff}{xml}") } else { xml.clone() };
                 for (enc, bytes) in encode_variants(xml, bom_count) {
-                    assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "decodable ({enc}, bom={bom_count}) len={}", xml.len());
+                    assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "decodable at-0 ({enc}, bom={bom_count}) len={}", xml.len());
+                }
+            }
+        }
+        // Leading-whitespace shapes: UTF-8 (0/1/2) and BOM-bearing UTF-16 (1/2) decode identically,
+        // while BOM-less UTF-16 (0) takes the UTF-8 fallback under the scope cut.
+        let leading_ws_shapes = [
+            "\n<?xml-model href='a.rng' encoding='windows-1252'?><r/>",
+            "\r\n<?xml-model href=\"a.rng\" encoding=\"windows-1252\"?><r/>",
+            "\n<?xml version=\"1.0\" encoding=\"windows-1252\"?><r/>",
+        ];
+        for xml in leading_ws_shapes {
+            for bom_count in 0..=2 {
+                let expected = if bom_count == 2 { format!("\u{feff}{xml}") } else { xml.to_string() };
+                for (enc, bytes) in encode_variants(xml, bom_count) {
+                    if bom_count == 0 && enc != "utf8" {
+                        assert_eq!(decode_strict(&bytes), decode_strict(&[UTF8_BOM, &bytes].concat()), "leading-ws fallback ({enc}, bom=0)");
+                    } else {
+                        assert_eq!(decode_strict(&bytes), Ok(expected.clone()), "decodable leading-ws ({enc}, bom={bom_count})");
+                    }
                 }
             }
         }
