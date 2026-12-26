@@ -511,6 +511,27 @@ fn use_dictionary_file(a: &mut WordApp, path: &str) {
 /// #5840: File › Options › Proofing sets, clears and validates the custom dictionary path.
 #[test]
 fn proofing_custom_dictionary_interaction() {
+    // Another test can save our temporary word in prefs() and put it back with apply_prefs()
+    // after we remove it. Keep this test's dictionary in its own process.
+    const CHILD: &str = "WORDCRAFT_TEST_CUSTOM_DICTIONARY";
+    const DONE: &str = "WORDCRAFT_TEST_CUSTOM_DICTIONARY_DONE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "options::tests::proofing_custom_dictionary_interaction", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        // A stale --exact filter runs zero tests and still exits successfully.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == DONE),
+            "dictionary test did not complete ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let dir = std::env::temp_dir().join(format!("wc-ui-dict-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let valid_path = dir.join("ui_custom.dic");
@@ -537,6 +558,7 @@ fn proofing_custom_dictionary_interaction() {
     assert_eq!(a.session.prefs.custom_dictionary, None, "empty reverts custom dictionary to default");
 
     let _ = std::fs::remove_dir_all(&dir);
+    println!("\n{DONE}");
 }
 
 /// #5840: a bound custom dictionary file is the source of truth. The saved word copy must not
