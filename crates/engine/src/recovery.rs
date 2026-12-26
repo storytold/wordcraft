@@ -137,14 +137,15 @@ impl Session {
     fn open_held_restore(&mut self, r: &mut Recovery) {
         let Some((_, request)) = &r.held else { return };
         let request = *request;
-        if request.replace && self.is_open(request.document) && request.document != self.document_id() {
+        let can_replace = request.replace && self.recovery_target_matches(request.document, request.revision);
+        if can_replace && request.document != self.document_id() {
             return;
         }
         let Some((snapshot, _)) = r.held.take() else { return };
         let id = snapshot.info.id.clone();
         if !request.replace {
             self.add_document(snapshot.document);
-        } else if request.document == self.document_id() && request.revision == self.rev() && self.password.is_none() {
+        } else if can_replace {
             self.set_document(snapshot.document);
             self.path = None;
         } else {
