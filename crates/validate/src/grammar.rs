@@ -41,6 +41,7 @@
 //! rule's output untouched.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::grades::{GRAMMAR_CHILD_NOT_ALLOWED, GRAMMAR_CHILD_TOO_MANY, GRAMMAR_NUMFMT_VALUE, GRAMMAR_ORDER, GRAMMAR_REQUIRED_CHILD};
 use crate::model::{ChildSpec, Compositor, MaxOccurs, NUM_FMT_VALUES, TypeModel, Variant, element_model, transitional_type_model, type_model};
@@ -135,30 +136,127 @@ pub(crate) fn prefix_for(ns: Option<&[u8]>) -> Option<&'static str> {
     }
 }
 
-/// The prefixed name of an element, when its namespace is a modelled one.
-pub(crate) fn prefixed_name(ns: Option<&[u8]>, local: &str) -> Option<String> {
-    prefix_for(ns).map(|p| format!("{p}:{local}"))
+/// Compact, copyable namespace identity for one element within a [`GrammarWalk`].
+/// Keeps modelled vocabularies, concrete foreign URIs, no-namespace, and
+/// unknown/unresolved namespaces strictly distinct without storing URI text per
+/// element or per child-count entry.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NsId {
+    /// Element has no namespace (`ns == None && !ns_unknown`).
+    None,
+    /// Element's namespace could not be resolved or its prefix is undeclared
+    /// (`ns_unknown == true`); renders as `{?}local` and never collides with
+    /// [`NsId::None`] or a concrete URI.
+    Unknown,
+    /// One of the modelled ECMA-376 vocabularies (`w`, `m`, `b`, `wp`, `pic`,
+    /// `a`, `c`), storing only its static table prefix.
+    Modelled(&'static str),
+    /// A concrete non-modelled namespace URI interned once in [`NsInterner`].
+    Interned(usize),
 }
 
-/// The key under which a parent frame counts one child observation and displays
-/// non-modelled elements in occurrence paths: the prefixed name for a modelled
-/// namespace, `{uri}local` for any other namespace, and the bare local name for
-/// no namespace.
-pub(crate) fn count_key(ns: Option<&[u8]>, local: &str) -> String {
-    match prefixed_name(ns, local) {
-        Some(p) => p,
-        None => match ns {
-            Some(uri) => format!("{{{}}}{local}", String::from_utf8_lossy(uri)),
-            None => local.to_string(),
-        },
+/// Per-part namespace URI interner. Stores each distinct non-modelled URI's
+/// bytes once (shared via `Arc<[u8]>` between the lookup map and the indexed
+/// table) so retained memory never scales with `(child names * URI length)` or
+/// `(element depth * URI length)`.
+#[derive(Default)]
+struct NsInterner {
+    by_uri: HashMap<Arc<[u8]>, usize>,
+    uris: Vec<Arc<[u8]>>,
+}
+
+impl NsInterner {
+    /// Intern `uri`, storing its bytes once per part walk and returning its
+    /// stable id.
+    fn intern(&mut self, uri: &[u8]) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.by_uri*2,field.uris*2";
+            scope: "per-part namespace URI intern table mapping each distinct non-modelled URI to one stable id";
+            loss: "none within one XML part; distinct URIs are bounded by the part's decoded input bytes";
+            fallback: "stores each distinct URI's bytes once in Arc<[u8]> and reuses its id across all frames and elements in the part";
+            package_loss: "independent";
+        }
+
+        if let Some(&id) = self.by_uri.get(uri) {
+            return id;
+        }
+        let id = self.uris.len();
+        let shared: Arc<[u8]> = Arc::from(uri);
+        self.uris.push(Arc::clone(&shared));
+        self.by_uri.insert(shared, id);
+        id
+    }
+
+    /// Look up the bytes of one previously interned URI by id.
+    fn get(&self, id: usize) -> &[u8] {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uris*1";
+            scope: "lookup of one previously interned namespace URI byte slice by id";
+            loss: "none for valid ids issued by this interner";
+            fallback: "returns empty slice on out-of-range id instead of panicking";
+            package_loss: "independent";
+        }
+
+        self.uris.get(id).map_or(&[], AsRef::as_ref)
     }
 }
 
-/// Display/count key for one XML element event: `{?}local` when the element's
-/// namespace could not be resolved or its prefix is undeclared (never collapsing
-/// an unknown namespace into bare no-namespace `local`), otherwise [`count_key`].
-pub(crate) fn display_name(ns: Option<&[u8]>, local: &str, ns_unknown: bool) -> String {
-    if ns_unknown { format!("{{?}}{local}") } else { count_key(ns, local) }
+/// Whether `prefixed` equals `"{prefix}:{local}"`, without allocating.
+fn matches_prefixed(prefixed: &str, prefix: &str, local: &str) -> bool {
+    prefixed.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(':')) == Some(local)
+}
+
+/// Structured child/element identity key: `(namespace id, local name)`.
+/// Never retains rendered `{uri}local` strings.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ChildKey {
+    ns: NsId,
+    local: String,
+}
+
+impl ChildKey {
+    fn new(ns: NsId, local: &str) -> Self {
+        Self { ns, local: local.to_string() }
+    }
+
+    fn matches(&self, ns: NsId, local: &str) -> bool {
+        self.ns == ns && self.local == local
+    }
+
+    fn matches_prefixed(&self, prefixed: &str) -> bool {
+        match self.ns {
+            NsId::Modelled(prefix) => matches_prefixed(prefixed, prefix, &self.local),
+            NsId::None | NsId::Unknown | NsId::Interned(_) => false,
+        }
+    }
+}
+
+/// Ordinal suffix for one occurrence-path segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentOrdinal {
+    /// Part root: rendered without `[...]`.
+    Root,
+    /// Exact 1-based sibling ordinal `[n]`.
+    Exact(u32),
+    /// Lower-bound 1-based sibling ordinal `[>=n]`.
+    LowerBound(u32),
+    /// Unknown, uncapped, or overflowed ordinal `[?]`.
+    Unknown,
+}
+
+/// Structured occurrence-path segment for one open element. Rendered to text
+/// only when a finding or coverage note actually emits an occurrence path.
+struct PathSegment {
+    key: ChildKey,
+    ordinal: SegmentOrdinal,
+}
+
+impl PathSegment {
+    fn empty() -> Self {
+        Self { key: ChildKey { ns: NsId::None, local: String::new() }, ordinal: SegmentOrdinal::Root }
+    }
 }
 
 /// How an element's parent context presents itself to model selection.
@@ -202,18 +300,138 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Join path segments with `'/'`, capping the rendered byte length at `max_len`
-/// and appending [`PATH_TRUNCATION_MARKER`] whenever truncated.
-fn render_segments<'a>(segments: impl Iterator<Item = &'a str>, max_len: usize) -> String {
+/// Tight lower bound on the rendered UTF-8 byte length of `seg` (exact for
+/// valid UTF-8 URIs; a lower bound when invalid UTF-8 bytes expand to U+FFFD).
+/// Never reads the interned URI bytes.
+fn min_segment_len(seg: &PathSegment, interner: &NsInterner) -> usize {
+    let name_len = match seg.key.ns {
+        NsId::None => seg.key.local.len(),
+        NsId::Unknown => 3usize.saturating_add(seg.key.local.len()),
+        NsId::Modelled(prefix) => prefix.len().saturating_add(1).saturating_add(seg.key.local.len()),
+        NsId::Interned(id) => 2usize.saturating_add(interner.get(id).len()).saturating_add(seg.key.local.len()),
+    };
+    let ord_len = match seg.ordinal {
+        SegmentOrdinal::Root => 0,
+        SegmentOrdinal::Exact(_) | SegmentOrdinal::Unknown => 3,
+        SegmentOrdinal::LowerBound(_) => 5,
+    };
+    name_len.saturating_add(ord_len)
+}
+
+/// Render one occurrence-path segment in full. Callers check [`min_segment_len`]
+/// against the path budget first so oversized interned URIs are never copied.
+fn render_segment_full(seg: &PathSegment, interner: &NsInterner) -> String {
+    let mut out = String::new();
+    match seg.key.ns {
+        NsId::None => out.push_str(&seg.key.local),
+        NsId::Unknown => {
+            out.push_str("{?}");
+            out.push_str(&seg.key.local);
+        }
+        NsId::Modelled(prefix) => {
+            out.push_str(prefix);
+            out.push(':');
+            out.push_str(&seg.key.local);
+        }
+        NsId::Interned(id) => {
+            out.push('{');
+            out.push_str(&String::from_utf8_lossy(interner.get(id)));
+            out.push('}');
+            out.push_str(&seg.key.local);
+        }
+    }
+    match seg.ordinal {
+        SegmentOrdinal::Root => {}
+        SegmentOrdinal::Exact(n) => out.push_str(&format!("[{n}]")),
+        SegmentOrdinal::LowerBound(n) => out.push_str(&format!("[>={n}]")),
+        SegmentOrdinal::Unknown => out.push_str("[?]"),
+    }
+    out
+}
+
+/// Append as much of `piece` as fits inside `budget` bytes from `start`,
+/// setting `*done = true` if `piece` had to be truncated.
+fn push_bounded_piece(out: &mut String, done: &mut bool, start: usize, budget: usize, piece: &str) {
+    if *done {
+        return;
+    }
+    let rem = budget.saturating_sub(out.len().saturating_sub(start));
+    let prefix = truncate_utf8(piece, rem);
+    out.push_str(prefix);
+    if prefix.len() < piece.len() {
+        *done = true;
+    }
+}
+
+/// Append the longest UTF-8 prefix of `seg`'s rendered text that fits within
+/// `budget` bytes, matching `truncate_utf8(full_rendered, budget)` without
+/// materializing an oversized interned URI.
+fn push_segment_prefix(out: &mut String, seg: &PathSegment, interner: &NsInterner, budget: usize) {
+    let start = out.len();
+    let mut done = false;
+    match seg.key.ns {
+        NsId::None => push_bounded_piece(out, &mut done, start, budget, &seg.key.local),
+        NsId::Unknown => {
+            push_bounded_piece(out, &mut done, start, budget, "{?}");
+            push_bounded_piece(out, &mut done, start, budget, &seg.key.local);
+        }
+        NsId::Modelled(prefix) => {
+            push_bounded_piece(out, &mut done, start, budget, prefix);
+            push_bounded_piece(out, &mut done, start, budget, ":");
+            push_bounded_piece(out, &mut done, start, budget, &seg.key.local);
+        }
+        NsId::Interned(id) => {
+            push_bounded_piece(out, &mut done, start, budget, "{");
+            if !done {
+                let uri = interner.get(id);
+                let rem = budget.saturating_sub(out.len().saturating_sub(start));
+                let bounded = uri.get(..rem.saturating_add(4)).unwrap_or(uri);
+                let lossy = String::from_utf8_lossy(bounded);
+                push_bounded_piece(out, &mut done, start, budget, &lossy);
+                if bounded.len() < uri.len() {
+                    done = true;
+                }
+            }
+            push_bounded_piece(out, &mut done, start, budget, "}");
+            push_bounded_piece(out, &mut done, start, budget, &seg.key.local);
+        }
+    }
+    if !done {
+        match seg.ordinal {
+            SegmentOrdinal::Root => {}
+            SegmentOrdinal::Exact(n) => push_bounded_piece(out, &mut done, start, budget, &format!("[{n}]")),
+            SegmentOrdinal::LowerBound(n) => push_bounded_piece(out, &mut done, start, budget, &format!("[>={n}]")),
+            SegmentOrdinal::Unknown => push_bounded_piece(out, &mut done, start, budget, "[?]"),
+        }
+    }
+}
+
+/// Join structured path segments with `'/'`, capping the rendered byte length
+/// at `max_len` and appending [`PATH_TRUNCATION_MARKER`] whenever truncated.
+/// Never copies an oversized interned URI past `max_len`.
+fn render_path_segments<'a>(interner: &NsInterner, segments: impl Iterator<Item = &'a PathSegment>, max_len: usize) -> String {
     let mut out = String::new();
     let mut first = true;
     for seg in segments {
         let sep_len = usize::from(!first);
-        let needed = out.len().saturating_add(sep_len).saturating_add(seg.len());
+        let min_needed = out.len().saturating_add(sep_len).saturating_add(min_segment_len(seg, interner));
+        if min_needed > max_len {
+            let budget = max_len.saturating_sub(PATH_TRUNCATION_MARKER.len());
+            if out.is_empty() {
+                push_segment_prefix(&mut out, seg, interner, budget);
+            } else if out.len() > budget {
+                let end = truncate_utf8(&out, budget).len();
+                out.truncate(end);
+            }
+            out.push_str(PATH_TRUNCATION_MARKER);
+            return out;
+        }
+        let rendered = render_segment_full(seg, interner);
+        let needed = out.len().saturating_add(sep_len).saturating_add(rendered.len());
         if needed > max_len {
             let budget = max_len.saturating_sub(PATH_TRUNCATION_MARKER.len());
             if out.is_empty() {
-                out.push_str(truncate_utf8(seg, budget));
+                out.push_str(truncate_utf8(&rendered, budget));
             } else if out.len() > budget {
                 let end = truncate_utf8(&out, budget).len();
                 out.truncate(end);
@@ -224,15 +442,15 @@ fn render_segments<'a>(segments: impl Iterator<Item = &'a str>, max_len: usize) 
         if !first {
             out.push('/');
         }
-        out.push_str(seg);
+        out.push_str(&rendered);
         first = false;
     }
     out
 }
 
 /// Render an occurrence path from open `ancestors` followed by `leaf`.
-fn render_path(ancestors: &[WalkFrame], leaf: &str) -> String {
-    render_segments(ancestors.iter().map(|f| f.segment.as_str()).chain(std::iter::once(leaf)), MAX_RENDERED_PATH_LEN)
+fn render_path(interner: &NsInterner, ancestors: &[WalkFrame], leaf: &PathSegment) -> String {
+    render_path_segments(interner, ancestors.iter().map(|f| &f.segment).chain(std::iter::once(leaf)), MAX_RENDERED_PATH_LEN)
 }
 
 /// Grammar state for one open element.
@@ -246,9 +464,9 @@ pub(crate) struct GFrame {
     model: Option<&'static TypeModel>,
     /// Fallback mode: cardinality clauses are not judged for this element.
     fallback: bool,
-    /// Observed direct-child counts by [`count_key`] (modelled names plus up to
-    /// [`UNKNOWN_CAP`] distinct unmodelled ones).
-    counts: Vec<(String, u32)>,
+    /// Observed direct-child counts by `(NsId, local)` key (modelled names
+    /// plus up to [`UNKNOWN_CAP`] distinct unmodelled ones).
+    counts: Vec<(ChildKey, u32)>,
     /// Total direct children observed, of any name.
     total: u32,
     /// Distinct unmodelled child names recorded so far.
@@ -305,9 +523,21 @@ impl GFrame {
         })
     }
 
-    /// Record one direct child, under its [`count_key`]. Returns `true` the
-    /// first time this frame trips the unmodelled-name retention cap.
-    pub(crate) fn observe(&mut self, name: &str) -> bool {
+    /// Whether `(ns, local)` is declared as a child of this frame's selected
+    /// Strict model or its Transitional override, without allocating.
+    fn is_known_child_key(&self, ns: NsId, local: &str) -> bool {
+        let NsId::Modelled(prefix) = ns else {
+            return false;
+        };
+        self.model.is_some_and(|m| {
+            m.children.iter().any(|c| matches_prefixed(c.name, prefix, local))
+                || transitional_type_model(m.key).is_some_and(|o| o.children.iter().any(|c| matches_prefixed(c.name, prefix, local)))
+        })
+    }
+
+    /// Record one direct child, under its `(NsId, local)` key. Returns `true`
+    /// the first time this frame trips the unmodelled-name retention cap.
+    pub(crate) fn observe(&mut self, ns: NsId, local: &str) -> bool {
         observation_contract! {
             rules: "-";
             collections: "field.counts*2";
@@ -318,11 +548,11 @@ impl GFrame {
         }
 
         self.total = self.total.saturating_add(1);
-        if let Some((_, n)) = self.counts.iter_mut().find(|(k, _)| k == name) {
+        if let Some((_, n)) = self.counts.iter_mut().find(|(k, _)| k.matches(ns, local)) {
             *n = n.saturating_add(1);
             return false;
         }
-        let known = self.is_known_child(name);
+        let known = self.is_known_child_key(ns, local);
         if !known {
             if self.unknown >= UNKNOWN_CAP {
                 let was = self.capped;
@@ -331,11 +561,11 @@ impl GFrame {
             }
             self.unknown += 1;
         }
-        self.counts.push((name.to_string(), 1));
+        self.counts.push((ChildKey::new(ns, local), 1));
         false
     }
 
-    /// Observed count of one child name.
+    /// Observed count of one modelled child name (`prefix:local`).
     pub(crate) fn count(&self, name: &str) -> u32 {
         observation_contract! {
             rules: "-";
@@ -346,7 +576,7 @@ impl GFrame {
             package_loss: "independent";
         }
 
-        self.counts.iter().find(|(k, _)| k == name).map_or(0, |(_, n)| *n)
+        self.counts.iter().find(|(k, _)| k.matches_prefixed(name)).map_or(0, |(_, n)| *n)
     }
 }
 
@@ -983,11 +1213,11 @@ enum FormulaRefStep {
 
 /// One open XML element tracked by [`GrammarWalk`].
 struct WalkFrame {
-    /// This element's own segment in the occurrence path (e.g. `w:body[1]`);
-    /// full paths are rendered lazily from the open frame stack only when a
-    /// finding or coverage note is emitted.
-    segment: String,
-    child_counts: HashMap<String, Option<u32>>,
+    /// This element's own structured segment in the occurrence path; rendered
+    /// lazily from the open frame stack only when a finding or coverage note
+    /// is emitted.
+    segment: PathSegment,
+    child_counts: HashMap<ChildKey, Option<u32>>,
     unmodelled_path_names: usize,
     all_ordinals_lower_bound: bool,
     uncertain_locals: HashSet<String>,
@@ -1058,11 +1288,11 @@ impl WalkFrame {
     }
 }
 
-/// The outcome of entering one element: its rendered segment, its grammar
-/// frame, whether its subtree is suppressed in [`GrammarWalk`], and whether
-/// `mc:ProcessContent` scope is active for its children.
+/// The outcome of entering one element: its structured path segment, its
+/// grammar frame, whether its subtree is suppressed in [`GrammarWalk`], and
+/// whether `mc:ProcessContent` scope is active for its children.
 struct Entered {
-    segment: String,
+    segment: PathSegment,
     grammar: Option<GFrame>,
     suppressed: bool,
     mce_process_active: bool,
@@ -1075,6 +1305,7 @@ pub(crate) struct GrammarWalk {
     scope: GrammarScope,
     dtd_taint: DtdTaint,
     dtd_taint_noted: bool,
+    ns_interner: NsInterner,
     frames: Vec<WalkFrame>,
     fallback_noted: HashSet<String>,
     cap_noted: bool,
@@ -1099,12 +1330,28 @@ impl GrammarWalk {
             scope,
             dtd_taint: DtdTaint::None,
             dtd_taint_noted: false,
+            ns_interner: NsInterner::default(),
             frames: Vec::new(),
             fallback_noted: HashSet::new(),
             cap_noted: false,
             unreadable_attr_noted: false,
             unresolved_attr_noted: false,
             mce_noted: false,
+        }
+    }
+
+    /// Resolve one element's namespace into a compact [`NsId`], interning each
+    /// distinct non-modelled URI once per part walk.
+    fn resolve_ns(&mut self, ns: Option<&[u8]>, ns_unknown: bool, prefix: Option<&'static str>) -> NsId {
+        if ns_unknown {
+            return NsId::Unknown;
+        }
+        match prefix {
+            Some(p) => NsId::Modelled(p),
+            None => match ns {
+                Some(uri) => NsId::Interned(self.ns_interner.intern(uri)),
+                None => NsId::None,
+            },
         }
     }
 
@@ -1173,16 +1420,16 @@ impl GrammarWalk {
         }
     }
 
-    /// Compute this element's own occurrence-path segment under the current top
-    /// frame (the full path is rendered lazily only when emitting a finding or
-    /// note, bounded by [`MAX_RENDERED_PATH_LEN`]). Elements whose namespace is
+    /// Compute this element's own structured occurrence-path segment under the
+    /// current top frame (rendered lazily only when emitting a finding or note,
+    /// bounded by [`MAX_RENDERED_PATH_LEN`]). Elements whose namespace is
     /// unknown/unresolved render `{?}local[?]` (or `{?}local` at root).
     /// Known-namespace elements retain exact 1-based `[n]` ordinals while the
     /// part is not DTD-tainted and no child-stream loss occurred in the parent;
     /// in a DTD-tainted part or after parent loss they render lower-bound
     /// `[>=n]`; unmodelled names past [`PATH_ORDINAL_CAP`] or overflowing `u32`
     /// render `[?]`.
-    fn next_segment(&mut self, ev: &ElementEvent<'_>) -> String {
+    fn next_segment(&mut self, ns: NsId, local: &str, ns_unknown: bool) -> PathSegment {
         observation_contract! {
             rules: "-";
             collections: "field.child_counts*3,field.frames*1";
@@ -1192,39 +1439,46 @@ impl GrammarWalk {
             package_loss: "independent";
         }
 
-        let display = display_name(ev.ns, ev.local, ev.ns_unknown);
+        let key = ChildKey::new(ns, local);
         let dtd_tainted = self.is_dtd_tainted();
-        match self.frames.last_mut() {
-            None => display,
+        let ordinal = match self.frames.last_mut() {
+            None => SegmentOrdinal::Root,
             Some(parent) => {
-                if ev.ns_unknown {
-                    return format!("{display}[?]");
-                }
-                let ordinal = if let Some(slot) = parent.child_counts.get_mut(&display) {
-                    *slot = slot.and_then(|c| c.checked_add(1));
-                    *slot
+                if ns_unknown {
+                    SegmentOrdinal::Unknown
                 } else {
-                    let modelled = prefixed_name(ev.ns, ev.local).is_some_and(|p| is_modelled(&p))
-                        || parent.grammar.as_ref().is_some_and(|g| g.is_known_child(&display));
-                    if modelled {
-                        parent.child_counts.insert(display.clone(), Some(1));
-                        Some(1)
-                    } else if parent.unmodelled_path_names < PATH_ORDINAL_CAP {
-                        parent.unmodelled_path_names += 1;
-                        parent.child_counts.insert(display.clone(), Some(1));
-                        Some(1)
+                    let count = if let Some(slot) = parent.child_counts.get_mut(&key) {
+                        *slot = slot.and_then(|c| c.checked_add(1));
+                        *slot
                     } else {
-                        None
+                        let modelled = match ns {
+                            NsId::Modelled(prefix) => {
+                                let prefixed = format!("{prefix}:{local}");
+                                is_modelled(&prefixed) || parent.grammar.as_ref().is_some_and(|g| g.is_known_child(&prefixed))
+                            }
+                            NsId::None | NsId::Unknown | NsId::Interned(_) => false,
+                        };
+                        if modelled {
+                            parent.child_counts.insert(key.clone(), Some(1));
+                            Some(1)
+                        } else if parent.unmodelled_path_names < PATH_ORDINAL_CAP {
+                            parent.unmodelled_path_names += 1;
+                            parent.child_counts.insert(key.clone(), Some(1));
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    };
+                    let lower_bound = dtd_tainted || parent.is_child_count_lower_bound(local);
+                    match (count, lower_bound) {
+                        (Some(n), false) => SegmentOrdinal::Exact(n),
+                        (Some(n), true) => SegmentOrdinal::LowerBound(n),
+                        (None, _) => SegmentOrdinal::Unknown,
                     }
-                };
-                let lower_bound = dtd_tainted || parent.is_child_count_lower_bound(ev.local);
-                match (ordinal, lower_bound) {
-                    (Some(n), false) => format!("{display}[{n}]"),
-                    (Some(n), true) => format!("{display}[>={n}]"),
-                    (None, _) => format!("{display}[?]"),
                 }
             }
-        }
+        };
+        PathSegment { key, ordinal }
     }
 
     /// Classify an active, unsuppressed element event along the measured chart
@@ -1355,10 +1609,16 @@ impl GrammarWalk {
         });
         let mce_process_active = parent_active || ev.mc_process_active;
         if ev.suppressed || parent_suppressed || self.is_attlist_tainted() {
-            return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active, formula_ref_step: FormulaRefStep::None };
+            return Entered {
+                segment: PathSegment::empty(),
+                grammar: None,
+                suppressed: true,
+                mce_process_active,
+                formula_ref_step: FormulaRefStep::None,
+            };
         }
-        let understood = prefix_for(ev.ns).is_some();
-        if mce_process_active && !understood {
+        let prefix = prefix_for(ev.ns);
+        if mce_process_active && prefix.is_none() {
             if let Some(parent) = self.frames.last_mut() {
                 parent.all_ordinals_lower_bound = true;
                 if let Some(pg) = &mut parent.grammar {
@@ -1371,22 +1631,29 @@ impl GrammarWalk {
                     "{part} contains a non-modelled element in mc:ProcessContent scope; grammar checks skipped its subtree and required-child checks on its parent are incomplete"
                 ));
             }
-            return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active, formula_ref_step: FormulaRefStep::None };
+            return Entered {
+                segment: PathSegment::empty(),
+                grammar: None,
+                suppressed: true,
+                mce_process_active,
+                formula_ref_step: FormulaRefStep::None,
+            };
         }
+        let ns = self.resolve_ns(ev.ns, ev.ns_unknown, prefix);
         let formula_ref_step = self.formula_ref_step(ev);
-        let segment = self.next_segment(ev);
+        let segment = self.next_segment(ns, ev.local, ev.ns_unknown);
         if self.scope == GrammarScope::Wml && ev.ns == Some(NS_W.as_bytes()) && ev.local == "numFmt" {
-            match judge_num_fmt(ev.numfmt_val, part, || render_path(&self.frames, &segment), acc) {
+            match judge_num_fmt(ev.numfmt_val, part, || render_path(&self.ns_interner, &self.frames, &segment), acc) {
                 Some(NumFmtSkip::ValueUnreadable) if !self.unreadable_attr_noted => {
                     self.unreadable_attr_noted = true;
-                    let path = render_path(&self.frames, &segment);
+                    let path = render_path(&self.ns_interner, &self.frames, &segment);
                     acc.note_grammar(format!(
                         "{part} has a w:numFmt/@w:val attribute at {path} whose value could not be delivered; format value was not checked"
                     ));
                 }
                 Some(NumFmtSkip::IdentityUnresolved) if !self.unresolved_attr_noted => {
                     self.unresolved_attr_noted = true;
-                    let path = render_path(&self.frames, &segment);
+                    let path = render_path(&self.ns_interner, &self.frames, &segment);
                     acc.note_grammar(format!(
                         "{part} has a val attribute with an unresolved namespace prefix on w:numFmt at {path}; whether it is w:val could not be established, so format value was not checked"
                     ));
@@ -1394,7 +1661,6 @@ impl GrammarWalk {
                 _ => {}
             }
         }
-        let child = display_name(ev.ns, ev.local, ev.ns_unknown);
         if let Some((parent, ancestors)) = self.frames.split_last_mut() {
             if ev.is_alt {
                 parent.all_ordinals_lower_bound = true;
@@ -1402,33 +1668,34 @@ impl GrammarWalk {
             if ev.unresolved {
                 parent.mark_local_uncertain(ev.local);
             }
-            let parent_segment = parent.segment.as_str();
+            let parent_segment = &parent.segment;
             if let Some(pg) = &mut parent.grammar {
                 if ev.is_alt || ev.unresolved {
                     pg.child_set_incomplete = true;
                 }
-                if pg.observe(&child) && !self.cap_noted {
+                if pg.observe(ns, ev.local) && !self.cap_noted {
                     self.cap_noted = true;
                     acc.note_grammar(format!(
                         "{part} has an element with more than {UNKNOWN_CAP} distinct unmodelled child names; further unmodelled names were not tracked for grammar"
                     ));
                 }
-                if let Some(prefix) = prefix_for(ev.ns)
-                    && let Some(display) = prefixed_name(ev.ns, ev.local)
-                    && ((self.scope.allows(prefix) && is_modelled(&display)) || pg.is_known_child(&display))
-                {
-                    judge_child(
-                        pg,
-                        &display,
-                        part,
-                        || {
-                            render_segments(
-                                ancestors.iter().map(|f| f.segment.as_str()).chain([parent_segment, segment.as_str()]),
-                                MAX_RENDERED_PATH_LEN,
-                            )
-                        },
-                        acc,
-                    );
+                if let NsId::Modelled(prefix) = ns {
+                    let display = format!("{prefix}:{}", ev.local);
+                    if (self.scope.allows(prefix) && is_modelled(&display)) || pg.is_known_child(&display) {
+                        judge_child(
+                            pg,
+                            &display,
+                            part,
+                            || {
+                                render_path_segments(
+                                    &self.ns_interner,
+                                    ancestors.iter().map(|f| &f.segment).chain([parent_segment, &segment]),
+                                    MAX_RENDERED_PATH_LEN,
+                                )
+                            },
+                            acc,
+                        );
+                    }
                 }
             }
         }
@@ -1495,7 +1762,7 @@ impl GrammarWalk {
         if let Some(g) = entered.grammar
             && !self.is_dtd_tainted()
         {
-            close(&g, part, || render_path(&self.frames, &entered.segment), acc);
+            close(&g, part, || render_path(&self.ns_interner, &self.frames, &entered.segment), acc);
         }
     }
 
@@ -1528,7 +1795,7 @@ impl GrammarWalk {
         if !self.is_dtd_tainted()
             && let Some(g) = &f.grammar
         {
-            close(g, part, || render_path(&self.frames, &f.segment), acc);
+            close(g, part, || render_path(&self.ns_interner, &self.frames, &f.segment), acc);
         }
     }
 }
@@ -1622,14 +1889,20 @@ mod tests {
         }
     }
 
+    /// Observe a synthetic or modelled `"prefix:local"` child in unit tests.
+    fn observe_prefixed(frame: &mut GFrame, name: &'static str) -> bool {
+        let (prefix, local) = name.split_once(':').unwrap();
+        frame.observe(NsId::Modelled(prefix), local)
+    }
+
     #[test]
     fn plotarea_choice_group_clause() {
         let opened = select("c:plotArea", Some("c:CT_ChartSpace"), GrammarScope::Chart);
         let mut f = opened.frame.expect("plotArea is modelled");
-        f.observe("c:layout");
+        observe_prefixed(&mut f, "c:layout");
         let v = required_violations(f.model.unwrap(), &f);
         assert_eq!(v.len(), 1, "layout alone satisfies no chart-type member");
-        f.observe("c:barChart");
+        observe_prefixed(&mut f, "c:barChart");
         assert!(required_violations(f.model.unwrap(), &f).is_empty());
     }
 
@@ -1637,16 +1910,16 @@ mod tests {
     fn fraction_requires_num_and_den() {
         let opened = select("m:f", Some("m:CT_OMath"), GrammarScope::Wml);
         let mut f = opened.frame.expect("m:f is modelled");
-        f.observe("m:num");
+        observe_prefixed(&mut f, "m:num");
         let v = required_violations(f.model.unwrap(), &f);
         assert!(matches!(&v[..], [Violation::Missing("m:den", 0, 1)]));
     }
 
-    fn judged(name: &str, parent_key: &str, child: &str) -> Vec<String> {
+    fn judged(name: &str, parent_key: &str, child: &'static str) -> Vec<String> {
         let mut opened = select(name, Some(parent_key), GrammarScope::Wml);
         let frame = opened.frame.as_mut().expect("modelled frame");
         let mut acc = Acc::default();
-        frame.observe(child);
+        observe_prefixed(frame, child);
         judge_child(frame, child, "word/document.xml", || "w:document/w:body[1]/child[1]".to_string(), &mut acc);
         let acc_report = acc.finish();
         acc_report.findings.iter().map(|f| f.rule.to_string()).collect()
@@ -1670,7 +1943,7 @@ mod tests {
         let frame = opened.frame.as_mut().expect("tbl frame");
         let mut acc = Acc::default();
         for i in 1..=3 {
-            frame.observe("w:tblPr");
+            observe_prefixed(frame, "w:tblPr");
             judge_child(frame, "w:tblPr", "word/document.xml", || format!("w:document/w:body[1]/w:tbl[1]/w:tblPr[{i}]"), &mut acc);
         }
         let acc_report = acc.finish();
@@ -1685,7 +1958,7 @@ mod tests {
         let frame_lb = opened_lb.frame.as_mut().expect("tbl frame");
         let mut acc_lb = Acc::default();
         for i in 1..=2 {
-            frame_lb.observe("w:tblPr");
+            observe_prefixed(frame_lb, "w:tblPr");
             judge_child(frame_lb, "w:tblPr", "word/document.xml", || format!("w:document/w:body[1]/w:tbl[1]/w:tblPr[>={i}]"), &mut acc_lb);
         }
         let acc_lb_report = acc_lb.finish();
@@ -1772,7 +2045,7 @@ mod tests {
             let frame = opened.frame.as_mut().expect("rPr frame");
             let mut acc = Acc::default();
             for child in order {
-                frame.observe(child);
+                observe_prefixed(frame, child);
                 judge_child(frame, child, "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:x[1]".to_string(), &mut acc);
             }
             let acc_report = acc.finish();
@@ -1783,13 +2056,13 @@ mod tests {
         let mut opened = select("w:rPr", Some("w:CT_R"), GrammarScope::Wml);
         let frame = opened.frame.as_mut().expect("rPr frame");
         let mut acc = Acc::default();
-        frame.observe("w:b");
+        observe_prefixed(frame, "w:b");
         judge_child(frame, "w:b", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:b[1]".to_string(), &mut acc);
-        frame.observe("w:rPrChange");
+        observe_prefixed(frame, "w:rPrChange");
         judge_child(frame, "w:rPrChange", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rPrChange[1]".to_string(), &mut acc);
-        frame.observe("w:rFonts");
+        observe_prefixed(frame, "w:rFonts");
         judge_child(frame, "w:rFonts", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rFonts[1]".to_string(), &mut acc);
-        frame.observe("w:sz");
+        observe_prefixed(frame, "w:sz");
         judge_child(frame, "w:sz", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:sz[1]".to_string(), &mut acc);
         let acc_report = acc.finish();
         let hits: Vec<_> = acc_report.findings.iter().filter(|f| f.rule == "GRAMMAR-ORDER").collect();
@@ -1836,15 +2109,17 @@ mod tests {
     fn cap_counts_extension_namespace_children_without_losing_modelled_children() {
         let opened = select("w:tbl", Some("w:CT_Body"), GrammarScope::Wml);
         let mut f = opened.frame.expect("w:tbl is modelled");
+        let mut interner = NsInterner::default();
+        let ext_ns = NsId::Interned(interner.intern(b"urn:example:x"));
         for i in 0..32 {
-            assert!(!f.observe(&format!("{{urn:example:x}}e{i}")), "no trip at {i}");
+            assert!(!f.observe(ext_ns, &format!("e{i}")), "no trip at {i}");
         }
-        assert!(f.observe("{urn:example:x}e32"), "the 33rd distinct name trips");
-        assert!(!f.observe("{urn:example:x}e33"), "the trip is reported once");
+        assert!(f.observe(ext_ns, "e32"), "the 33rd distinct name trips");
+        assert!(!f.observe(ext_ns, "e33"), "the trip is reported once");
         assert!(f.capped());
         // Modelled children arriving after the unmodelled cap are still tracked accurately.
-        assert!(!f.observe("w:tblPr"));
-        assert!(!f.observe("w:tblGrid"));
+        assert!(!observe_prefixed(&mut f, "w:tblPr"));
+        assert!(!observe_prefixed(&mut f, "w:tblGrid"));
         assert_eq!(f.count("w:tblPr"), 1);
         assert_eq!(f.count("w:tblGrid"), 1);
         assert!(required_violations(f.model.unwrap(), &f).is_empty());
@@ -1866,7 +2141,7 @@ mod tests {
         let over = TypeModel { key: "x:CT_Veto", children: VETO_OVER_CHILDREN };
         let opened = select("w:p", Some("w:CT_Body"), GrammarScope::Wml);
         let mut f = opened.frame.expect("w:p is modelled");
-        f.observe("x:b");
+        observe_prefixed(&mut f, "x:b");
         assert!(judge(&strict, Some(&over), &f).is_empty(), "strict-only violation vetoed; override-only violation not introduced");
         let opened = select("w:p", Some("w:CT_Body"), GrammarScope::Wml);
         let f = opened.frame.expect("w:p is modelled");
@@ -1915,11 +2190,11 @@ mod tests {
         let mut f = opened.frame.expect("c:dLbls is modelled");
         let model = f.model.expect("modelled");
         assert!(required_violations(model, &f).is_empty(), "the all-optional group branch makes the choice nullable: empty is valid");
-        f.observe("c:showVal");
+        observe_prefixed(&mut f, "c:showVal");
         assert!(required_violations(model, &f).is_empty(), "a group member satisfies the choice");
         let opened = select("c:dLbls", Some("c:CT_Ser"), GrammarScope::Chart);
         let mut f = opened.frame.expect("c:dLbls is modelled");
-        f.observe("c:delete");
+        observe_prefixed(&mut f, "c:delete");
         assert!(required_violations(f.model.expect("modelled"), &f).is_empty(), "the bare branch satisfies it too");
     }
 
@@ -1929,7 +2204,7 @@ mod tests {
         let over = TypeModel { key: "x:CT_VetoChoice", children: VETO_OVER_CHOICE };
         let opened = select("w:p", Some("w:CT_Body"), GrammarScope::Wml);
         let mut f = opened.frame.expect("w:p is modelled");
-        f.observe("x:b");
+        observe_prefixed(&mut f, "x:b");
         assert!(judge(&strict, Some(&over), &f).is_empty());
         let opened = select("w:p", Some("w:CT_Body"), GrammarScope::Wml);
         let f = opened.frame.expect("w:p is modelled");
@@ -1953,7 +2228,7 @@ mod tests {
 
     #[test]
     fn shortfall_messages_report_observed_count_for_named_choice_and_any() {
-        let make_frame = |name: &'static str, model: &'static TypeModel, children: &[&str]| {
+        let make_frame = |name: &'static str, model: &'static TypeModel, children: &[&'static str]| {
             let mut f = GFrame {
                 name,
                 type_key: model.key,
@@ -1970,7 +2245,7 @@ mod tests {
                 order_reported: false,
             };
             for c in children {
-                f.observe(c);
+                observe_prefixed(&mut f, c);
             }
             f
         };
@@ -2013,26 +2288,33 @@ mod tests {
         let strict = TypeModel { key: "x:CT_ChoiceShort", children: SHORTFALL_STRICT_CHOICE };
         let over = TypeModel { key: "x:CT_ChoiceShort", children: SHORTFALL_OVER_CHOICE };
         let mut f = select("w:p", Some("w:CT_Body"), GrammarScope::Wml).frame.unwrap();
-        f.observe("x:a");
-        f.observe("x:b");
+        observe_prefixed(&mut f, "x:a");
+        observe_prefixed(&mut f, "x:b");
         let v = judge(&strict, Some(&over), &f);
         assert!(matches!(&v[..], [Violation::MissingChoice("choice1", members, 2, 3)] if members.as_slice() == ["x:a", "x:b"]));
     }
 
     #[test]
     fn render_segments_preserves_short_paths_and_caps_long_paths_with_marker() {
-        let short = render_segments(["w:document", "w:body[1]", "w:tbl[1]"].into_iter(), 64);
+        let mut interner = NsInterner::default();
+        let short_segs = [
+            PathSegment { key: ChildKey::new(NsId::Modelled("w"), "document"), ordinal: SegmentOrdinal::Root },
+            PathSegment { key: ChildKey::new(NsId::Modelled("w"), "body"), ordinal: SegmentOrdinal::Exact(1) },
+            PathSegment { key: ChildKey::new(NsId::Modelled("w"), "tbl"), ordinal: SegmentOrdinal::Exact(1) },
+        ];
+        let short = render_path_segments(&interner, short_segs.iter(), 64);
         assert_eq!(short, "w:document/w:body[1]/w:tbl[1]");
 
-        let seg = format!("{{urn:example:{}}}el[1]", "a".repeat(40));
-        let repeated: Vec<&str> = std::iter::repeat_n(seg.as_str(), 10).collect();
-        let capped = render_segments(repeated.into_iter(), 100);
+        let uri = format!("urn:example:{}", "a".repeat(40));
+        let ns = NsId::Interned(interner.intern(uri.as_bytes()));
+        let repeated: Vec<PathSegment> = (0..10).map(|_| PathSegment { key: ChildKey::new(ns, "el"), ordinal: SegmentOrdinal::Exact(1) }).collect();
+        let capped = render_path_segments(&interner, repeated.iter(), 100);
         assert!(capped.len() <= 100, "capped len {}", capped.len());
         assert!(capped.ends_with(PATH_TRUNCATION_MARKER), "{capped}");
 
         // Single giant UTF-8 segment still truncates cleanly on a char boundary.
-        let utf8_seg = "é".repeat(60);
-        let capped_single = render_segments(std::iter::once(utf8_seg.as_str()), 40);
+        let utf8_seg = PathSegment { key: ChildKey::new(NsId::None, &"é".repeat(60)), ordinal: SegmentOrdinal::Root };
+        let capped_single = render_path_segments(&interner, std::iter::once(&utf8_seg), 40);
         assert!(capped_single.len() <= 40, "capped len {}", capped_single.len());
         assert!(capped_single.ends_with(PATH_TRUNCATION_MARKER), "{capped_single}");
     }
@@ -2221,7 +2503,7 @@ mod tests {
                 };
                 let mut f = make_frame(model);
                 for _ in 0..=max {
-                    f.observe(c.name);
+                    observe_prefixed(&mut f, c.name);
                 }
                 let mut acc = Acc::default();
                 judge_child(&mut f, c.name, "p.xml", || "p".to_string(), &mut acc);
@@ -2280,5 +2562,226 @@ mod tests {
             assert!(findings.iter().any(|f| f.message.contains("c:f")), "{other_ref}: {findings:?}");
             assert!(findings.iter().any(|f| f.message.contains("c:other")), "{other_ref}: {findings:?}");
         }
+    }
+
+    fn plain_ev<'a>(ns: Option<&'a [u8]>, local: &'a str, ns_unknown: bool) -> ElementEvent<'a> {
+        static MISSING: GrammarAttrValue = GrammarAttrValue::Missing;
+        ElementEvent {
+            ns,
+            local,
+            is_alt: false,
+            unresolved: ns_unknown,
+            ns_unknown,
+            suppressed: false,
+            numfmt_val: &MISSING,
+            mc_process_active: false,
+        }
+    }
+
+    #[test]
+    fn ns_keys_keep_none_unknown_modelled_and_interned_distinct() {
+        let mut walk = GrammarWalk::new(GrammarScope::Wml);
+        let mut acc = Acc::default();
+        let part = "word/document.xml";
+
+        walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false), part, &mut acc);
+        walk.open(&plain_ev(Some(NS_W.as_bytes()), "body", false), part, &mut acc);
+
+        // Five siblings sharing the same local name across distinct namespace classes:
+        // no-namespace, unknown-namespace, modelled w:, concrete URI "?", concrete URI "urn:example:a".
+        walk.empty(&plain_ev(None, "foo", false), part, &mut acc);
+        walk.empty(&plain_ev(None, "foo", true), part, &mut acc);
+        walk.empty(&plain_ev(Some(NS_W.as_bytes()), "foo", false), part, &mut acc);
+        walk.empty(&plain_ev(Some(b"?"), "foo", false), part, &mut acc);
+        walk.empty(&plain_ev(Some(b"urn:example:a"), "foo", false), part, &mut acc);
+
+        // Intern table holds only the two non-modelled concrete URIs.
+        assert_eq!(walk.ns_interner.uris.len(), 2);
+        assert_eq!(walk.ns_interner.by_uri.len(), 2);
+
+        // Parent body frame keeps all known-namespace keys distinct in child_counts (unknown
+        // namespace is never inserted into child_counts) and all five distinct in GFrame.counts.
+        let body = walk.frames.last().expect("body frame");
+        assert_eq!(body.child_counts.len(), 4);
+        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::None, "foo")), Some(&Some(1)));
+        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::Modelled("w"), "foo")), Some(&Some(1)));
+        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::Interned(0), "foo")), Some(&Some(1)));
+        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::Interned(1), "foo")), Some(&Some(1)));
+
+        let body_g = body.grammar.as_ref().expect("body grammar");
+        assert_eq!(body_g.counts.len(), 5);
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::None, "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Unknown, "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Modelled("w"), "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Interned(0), "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Interned(1), "foo") && *n == 1));
+
+        // Rendered segment strings preserve exact formatting for every namespace class.
+        let seg_none = PathSegment { key: ChildKey::new(NsId::None, "foo"), ordinal: SegmentOrdinal::Exact(1) };
+        let seg_unknown = PathSegment { key: ChildKey::new(NsId::Unknown, "foo"), ordinal: SegmentOrdinal::Unknown };
+        let seg_modelled = PathSegment { key: ChildKey::new(NsId::Modelled("w"), "foo"), ordinal: SegmentOrdinal::Exact(1) };
+        let seg_q = PathSegment { key: ChildKey::new(NsId::Interned(0), "foo"), ordinal: SegmentOrdinal::Exact(1) };
+        let seg_a = PathSegment { key: ChildKey::new(NsId::Interned(1), "foo"), ordinal: SegmentOrdinal::Exact(1) };
+        assert_eq!(render_segment_full(&seg_none, &walk.ns_interner), "foo[1]");
+        assert_eq!(render_segment_full(&seg_unknown, &walk.ns_interner), "{?}foo[?]");
+        assert_eq!(render_segment_full(&seg_modelled, &walk.ns_interner), "w:foo[1]");
+        assert_eq!(render_segment_full(&seg_q, &walk.ns_interner), "{?}foo[1]");
+        assert_eq!(render_segment_full(&seg_a, &walk.ns_interner), "{urn:example:a}foo[1]");
+
+        walk.close(part, &mut acc);
+        walk.close(part, &mut acc);
+    }
+
+    #[test]
+    fn bounded_segment_prefix_matches_full_render_truncation_across_utf8_and_invalid_bytes() {
+        let mut interner = NsInterner::default();
+        let utf8_id = interner.intern("urn:ééé:🚀:end".as_bytes());
+        let invalid_id = interner.intern(b"urn:\xff\xfe\xf0\x90\x80abc");
+        let empty_id = interner.intern(b"");
+
+        let cases = [
+            PathSegment { key: ChildKey::new(NsId::Interned(utf8_id), "éé"), ordinal: SegmentOrdinal::Exact(12) },
+            PathSegment { key: ChildKey::new(NsId::Interned(invalid_id), "el"), ordinal: SegmentOrdinal::LowerBound(7) },
+            PathSegment { key: ChildKey::new(NsId::Interned(empty_id), "éx"), ordinal: SegmentOrdinal::Unknown },
+            PathSegment { key: ChildKey::new(NsId::None, "éé"), ordinal: SegmentOrdinal::Exact(1) },
+            PathSegment { key: ChildKey::new(NsId::Unknown, "éé"), ordinal: SegmentOrdinal::Unknown },
+            PathSegment { key: ChildKey::new(NsId::Modelled("wp"), "éé"), ordinal: SegmentOrdinal::Root },
+        ];
+
+        for seg in &cases {
+            let full = render_segment_full(seg, &interner);
+            for max_len in PATH_TRUNCATION_MARKER.len()..=(full.len() + 4) {
+                let got = render_path_segments(&interner, std::iter::once(seg), max_len);
+                let expected = if full.len() > max_len {
+                    let budget = max_len.saturating_sub(PATH_TRUNCATION_MARKER.len());
+                    format!("{}{PATH_TRUNCATION_MARKER}", truncate_utf8(&full, budget))
+                } else {
+                    full.clone()
+                };
+                assert_eq!(got, expected, "mismatch at max_len={max_len} for full={full:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_uri_interned_once_across_capped_siblings_and_matches_short_uri() {
+        let long_uri = format!("urn:example:{}", "a".repeat(1 << 20));
+        let short_uri = "urn:example:s";
+
+        let run_walk = |uri: &str, check_structure: bool| {
+            let mut walk = GrammarWalk::new(GrammarScope::Wml);
+            let mut acc = Acc::default();
+            let part = "word/document.xml";
+            let uri_bytes = uri.as_bytes();
+
+            walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false), part, &mut acc);
+            walk.open(&plain_ev(Some(NS_W.as_bytes()), "body", false), part, &mut acc);
+
+            // Exceed both the 32-name GFrame cap and the 1,024-name PATH_ORDINAL_CAP under w:p,
+            // then trigger GRAMMAR-CHILD-TOO-MANY on w:pPr at exact ordinal [2].
+            walk.open(&plain_ev(Some(NS_W.as_bytes()), "p", false), part, &mut acc);
+            for i in 0..1040 {
+                let local = format!("e{i}");
+                walk.empty(&plain_ev(Some(uri_bytes), &local, false), part, &mut acc);
+            }
+            walk.empty(&plain_ev(Some(NS_W.as_bytes()), "pPr", false), part, &mut acc);
+            walk.empty(&plain_ev(Some(NS_W.as_bytes()), "pPr", false), part, &mut acc);
+
+            if check_structure {
+                // Structural assertion: the 1 MiB URI is stored exactly once in the intern table.
+                assert_eq!(walk.ns_interner.uris.len(), 1);
+                assert_eq!(walk.ns_interner.by_uri.len(), 1);
+                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0]), 2);
+                assert_eq!(walk.ns_interner.uris[0].as_ref(), uri_bytes);
+
+                // Frame child_counts and GFrame counts store only compact (NsId, short local name)
+                // keys, never rendered {uri}local strings.
+                let p_frame = walk.frames.last().expect("w:p frame");
+                assert_eq!(p_frame.unmodelled_path_names, PATH_ORDINAL_CAP);
+                assert_eq!(p_frame.child_counts.len(), PATH_ORDINAL_CAP + 1);
+                assert!(p_frame.child_counts.keys().all(|k| k.local.len() < 32));
+                let p_grammar = p_frame.grammar.as_ref().expect("w:p grammar");
+                assert!(p_grammar.capped());
+                assert_eq!(p_grammar.unknown, UNKNOWN_CAP);
+                assert!(p_grammar.counts.iter().all(|(k, _)| k.local.len() < 32));
+            }
+            walk.close(part, &mut acc);
+
+            // Second modelled element with missing required child (w:tblPr) after foreign siblings.
+            walk.open(&plain_ev(Some(NS_W.as_bytes()), "tbl", false), part, &mut acc);
+            for i in 0..40 {
+                let local = format!("t{i}");
+                walk.empty(&plain_ev(Some(uri_bytes), &local, false), part, &mut acc);
+            }
+            walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblGrid", false), part, &mut acc);
+            walk.close(part, &mut acc);
+
+            // Nested long-URI ancestors wrapping an offending modelled table: rendered path must
+            // stay bounded by MAX_RENDERED_PATH_LEN while the open stack retains no rendered URI.
+            walk.open(&plain_ev(Some(uri_bytes), "outer", false), part, &mut acc);
+            walk.open(&plain_ev(Some(uri_bytes), "inner", false), part, &mut acc);
+            walk.open(&plain_ev(Some(NS_W.as_bytes()), "tbl", false), part, &mut acc);
+            if check_structure {
+                assert_eq!(walk.ns_interner.uris.len(), 1);
+                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0]), 2);
+                assert!(walk.frames.iter().all(|f| f.segment.key.local.len() < 32));
+            }
+            walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblPr", false), part, &mut acc);
+            walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblPr", false), part, &mut acc);
+            walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblGrid", false), part, &mut acc);
+            walk.close(part, &mut acc);
+            walk.close(part, &mut acc);
+            walk.close(part, &mut acc);
+
+            walk.close(part, &mut acc);
+            walk.close(part, &mut acc);
+            acc.finish()
+        };
+
+        let long_report = run_walk(&long_uri, true);
+        let short_report = run_walk(short_uri, false);
+
+        assert_eq!(long_report.verdict, short_report.verdict);
+        assert_eq!(long_report.coverage_notes, short_report.coverage_notes);
+        assert!(
+            long_report.coverage_notes.iter().any(|n| n.contains("more than 32 distinct unmodelled child names")),
+            "{:?}",
+            long_report.coverage_notes
+        );
+        assert_eq!(long_report.findings.len(), short_report.findings.len());
+        assert_eq!(long_report.findings.len(), 3, "{:?}", long_report.findings);
+        assert_eq!(
+            long_report.findings.iter().map(|f| (f.rule, f.severity, f.part.as_deref())).collect::<Vec<_>>(),
+            short_report.findings.iter().map(|f| (f.rule, f.severity, f.part.as_deref())).collect::<Vec<_>>()
+        );
+
+        // Findings without a long-URI ancestor match byte-for-byte.
+        let long_p_too_many = long_report.findings.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:pPr")).unwrap();
+        let short_p_too_many = short_report.findings.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:pPr")).unwrap();
+        assert_eq!(long_p_too_many.message, short_p_too_many.message);
+        assert!(long_p_too_many.message.contains("at w:document/w:body[1]/w:p[1]/w:pPr[2] "));
+
+        let long_req = long_report.findings.iter().find(|f| f.rule == "GRAMMAR-REQUIRED-CHILD").unwrap();
+        let short_req = short_report.findings.iter().find(|f| f.rule == "GRAMMAR-REQUIRED-CHILD").unwrap();
+        assert_eq!(long_req.message, short_req.message);
+        assert!(long_req.message.contains("at w:document/w:body[1]/w:tbl[1] "));
+
+        // Finding under the long-URI ancestor matches rule/severity/part/clause and truncates its
+        // path cleanly at MAX_RENDERED_PATH_LEN instead of copying the 1 MiB URI into the finding.
+        let long_tbl_too_many = long_report.findings.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
+        let short_tbl_too_many = short_report.findings.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
+        assert_eq!(long_tbl_too_many.severity, short_tbl_too_many.severity);
+        assert_eq!(long_tbl_too_many.part, short_tbl_too_many.part);
+        assert!(long_tbl_too_many.message.len() <= MAX_RENDERED_PATH_LEN + 256);
+        assert!(
+            long_tbl_too_many.message.contains("at w:document/w:body[1]/...(truncated) ")
+                && long_tbl_too_many.message.contains("has at least 2 w:tblPr elements"),
+            "{long_tbl_too_many:?}"
+        );
+        assert!(
+            short_tbl_too_many.message.contains("at w:document/w:body[1]/{urn:example:s}outer[1]/{urn:example:s}inner[1]/w:tbl[1]/w:tblPr[2] ")
+                && short_tbl_too_many.message.contains("has at least 2 w:tblPr elements"),
+            "{short_tbl_too_many:?}"
+        );
     }
 }

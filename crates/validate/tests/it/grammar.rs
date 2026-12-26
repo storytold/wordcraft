@@ -2230,3 +2230,85 @@ fn fallback_coverage_note_quiet_for_min_zero_unbounded_names_and_emitted_for_rpr
         pos_report.coverage_notes
     );
 }
+
+#[test]
+fn grammar_long_namespace_uri_past_caps_matches_short_uri_report() {
+    let long_uri = format!("urn:example:{}", "a".repeat(1 << 20));
+    let short_uri = "urn:example:s";
+
+    let build = |uri: &str| {
+        let p_foreign: String = (0..1040).map(|i| format!("<x:e{i}/>")).collect();
+        let body_foreign: String = (0..1024).map(|i| format!("<x:b{i}/>")).collect();
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?><w:document xmlns:w="{w}" xmlns:x="{x}"><w:body>"#,
+                    r#"<w:p>{p_foreign}<w:pPr/><w:pPr/></w:p>"#,
+                    r#"<w:tbl><w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"#,
+                    r#"{body_foreign}<x:overflow><w:tbl><w:tblPr/><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></x:overflow>"#,
+                    r#"</w:body></w:document>"#,
+                ),
+                w = W_NS,
+                x = uri,
+                p_foreign = p_foreign,
+                body_foreign = body_foreign,
+            ),
+        );
+        d
+    };
+
+    let long_report = validate(&build(&long_uri));
+    let short_report = validate(&build(short_uri));
+
+    assert_eq!(long_report.verdict, Verdict::Pass, "{long_report:?}");
+    assert_eq!(short_report.verdict, Verdict::Pass, "{short_report:?}");
+    assert_eq!(long_report.coverage_notes, short_report.coverage_notes);
+    assert!(
+        long_report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/document.xml has an element with more than 32 distinct unmodelled child names; further unmodelled names were not tracked for grammar"),
+        "{:?}",
+        long_report.coverage_notes
+    );
+
+    let long_grammar = grammar_findings(&long_report);
+    let short_grammar = grammar_findings(&short_report);
+    assert_eq!(long_grammar.len(), short_grammar.len());
+    assert_eq!(long_grammar.len(), 3, "{long_grammar:?}");
+    assert_eq!(
+        long_grammar.iter().map(|f| (f.rule, f.severity, f.part.as_deref())).collect::<Vec<_>>(),
+        short_grammar.iter().map(|f| (f.rule, f.severity, f.part.as_deref())).collect::<Vec<_>>()
+    );
+
+    // Findings without the long-URI ancestor match byte-for-byte.
+    let long_p_too_many = long_grammar.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:pPr")).unwrap();
+    let short_p_too_many = short_grammar.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:pPr")).unwrap();
+    assert_eq!(long_p_too_many.message, short_p_too_many.message);
+    assert!(long_p_too_many.message.contains("at w:document/w:body[1]/w:p[1]/w:pPr[2] "));
+
+    let long_req = long_grammar.iter().find(|f| f.rule == "GRAMMAR-REQUIRED-CHILD").unwrap();
+    let short_req = short_grammar.iter().find(|f| f.rule == "GRAMMAR-REQUIRED-CHILD").unwrap();
+    assert_eq!(long_req.message, short_req.message);
+    assert!(long_req.message.contains("at w:document/w:body[1]/w:tbl[1] "));
+
+    // Finding under the long-URI ancestor matches rule/severity/part/clause and truncates its
+    // rendered path cleanly instead of emitting the 1 MiB URI.
+    let long_tbl_too_many = long_grammar.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
+    let short_tbl_too_many = short_grammar.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
+    assert_eq!(long_tbl_too_many.severity, short_tbl_too_many.severity);
+    assert_eq!(long_tbl_too_many.part, short_tbl_too_many.part);
+    assert!(long_tbl_too_many.message.len() <= 4096 + 256);
+    assert!(
+        long_tbl_too_many.message.contains("at w:document/w:body[1]/...(truncated) ")
+            && long_tbl_too_many.message.contains("has at least 2 w:tblPr elements"),
+        "{long_tbl_too_many:?}"
+    );
+    assert!(
+        short_tbl_too_many.message.contains("at w:document/w:body[1]/{urn:example:s}overflow[?]/w:tbl[1]/w:tblPr[2] ")
+            && short_tbl_too_many.message.contains("has at least 2 w:tblPr elements"),
+        "{short_tbl_too_many:?}"
+    );
+}
