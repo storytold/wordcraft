@@ -225,6 +225,9 @@ pub struct LayoutOptions {
     /// Show field codes (`{ PAGE }`, shaded) instead of field results (View › Field Codes, Alt+F9).
     /// A field whose own `code` flag is set shows the other one.
     pub field_codes: bool,
+    /// For page numbers written into the document, show results regardless of either field code
+    /// switch (Alt+F9 or Shift+F9).
+    pub ignore_field_code_toggles: bool,
     /// Outline view: what's collapsed and shown (used when `view` is [`ViewMode::Outline`]).
     pub outline: Option<outline::OutlineView>,
     /// What the spelling check skips, and whether grammar is marked too (File › Options › Proofing).
@@ -269,10 +272,19 @@ impl Default for ProofOptions {
 }
 
 impl LayoutOptions {
+    /// The editor's field code setting, or None when layout must always use results.
+    fn field_code_view(&self) -> Option<bool> {
+        (!self.ignore_field_code_toggles).then_some(self.field_codes)
+    }
+
     /// Which tracked deletions in `story` take no space and draw nothing.
     pub fn hides_deleted(&self, story: StoryRef) -> HideDeleted {
         if self.hide_deleted || (self.deletions_in_balloons && story == StoryRef::Body) { HideDeleted::ALL } else { self.hide_marked }
     }
+}
+
+fn show_field_code(view: Option<bool>, toggled: bool) -> bool {
+    view.is_some_and(|codes| codes != toggled)
 }
 
 /// Which tracked deletions are left out of the layout: ordinary ones, and the text a tracked

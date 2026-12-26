@@ -344,7 +344,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
                 label: None,
                 fields: &fields,
                 show_hidden: false,
-                field_codes: false,
+                field_codes: Some(false),
                 hide_deleted: Default::default(),
                 table: text.as_ref(),
                 proofing: None,

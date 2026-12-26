@@ -444,13 +444,14 @@ impl<'a> Shaped<'a> {
     fn field(&mut self, cx: &Cx, (k, o): (usize, &InlineObject), slot: Slot, rc: &Arc<ResolvedChar>) {
         let InlineObject::Field { instr, result, code, locked, .. } = o else { return };
         let env = cx.env;
-        let form = if env.field_codes != *code { None } else { o.legacy_form() };
+        let show_code = crate::show_field_code(env.field_codes, *code);
+        let form = if show_code { None } else { o.legacy_form() };
         if let Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { size, .. }) = form {
             self.check_box((k, slot), rc, size);
         } else if let Some(text) = form.as_ref().and_then(|f| f.shown_text()) {
             // A drop-down shows its selected entry, whatever result was saved.
             self.b.shape_atomic(text, slot.start, slot.end, rc);
-        } else if env.field_codes != *code {
+        } else if show_code {
             // The code in braces on grey, like Word's field shading.
             let mut shaded = (**rc).clone();
             if shaded.highlight.is_none() && shaded.shading.is_none() {

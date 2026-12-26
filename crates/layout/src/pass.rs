@@ -160,7 +160,7 @@ fn has_inline_content(doc: &Document, opts: &LayoutOptions, p: &Paragraph) -> bo
     // As the paragraph layout shows a field: its code, a legacy check box, a drop-down's entry.
     let shown_field = |o: &InlineObject| match o {
         InlineObject::Field { code, .. } => {
-            *code != opts.field_codes
+            crate::show_field_code(opts.field_code_view(), *code)
                 || o.legacy_form().is_some_and(|f| matches!(f, LegacyForm::CheckBox { .. }) || f.shown_text().is_some_and(|t| !t.is_empty()))
         }
         _ => false,

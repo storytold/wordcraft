@@ -168,7 +168,7 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     opts.deletions_in_balloons.hash(&mut h);
     opts.proofing.hash(&mut h);
     opts.numeral.hash(&mut h);
-    opts.field_codes.hash(&mut h);
+    opts.field_code_view().hash(&mut h);
     opts.proof.hash(&mut h);
     wordcraft_proof::dictionary_generation().hash(&mut h);
     hyphenation_key(doc).hash(&mut h);
