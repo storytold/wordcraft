@@ -3,6 +3,50 @@
 
 use crate::{Document, LayoutCache, LayoutOptions, Placed, layout};
 
+/// #8393: only the interior U+00A0 shares the extra space in an ODF justified
+/// line. Check both document modes through the same paragraph cache.
+#[test]
+fn justified_odf_lines_stretch_interior_no_break_spaces() {
+    use wordcraft_doc::{Align, OdfLayout, Path, StoryRef};
+
+    let text = "\u{a0}a\u{a0}b c\u{a0}\na\u{a0}b c";
+    let mut d = Document::new();
+    let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+    p.props.align = Some(Align::Justify);
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let mut cache = LayoutCache::new();
+    let mut gaps = |odf: bool| {
+        d.settings.odf = odf.then(OdfLayout::default);
+        let l = layout(&d, &mut cache, &LayoutOptions::default());
+        let para = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { para, .. } => Some(para),
+                _ => None,
+            })
+            .unwrap();
+        let line = &para.lines[0];
+        let mut widths = Vec::new();
+        for (k, c) in para.clusters.iter().enumerate().take(line.c1).skip(line.c0) {
+            let ch = &text[c.start..c.end];
+            if ch == "\u{a0}" || ch == " " {
+                if ch == "\u{a0}" {
+                    assert!(!c.break_after);
+                }
+                widths.push(line.cl_right(k).unwrap() - line.cl_left(k).unwrap() - c.adv);
+            }
+        }
+        assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().text, text);
+        widths
+    };
+    let word = gaps(false);
+    let odf = gaps(true);
+    assert!(word[1].abs() < 0.01 && word[2] > 0.0, "{word:?}");
+    assert!(odf[1] > 0.0 && (odf[1] - odf[2]).abs() < 0.01, "{odf:?}");
+    assert!(odf[0].abs() < 0.01 && odf[3].abs() < 0.01, "{odf:?}");
+}
+
 /// Inter with its U+00A0 glyph twice as wide as its space, under the family name "Wnbsp".
 /// Built from the bundled font so the test needs no installed font.
 fn wide_nbsp_family() -> &'static str {

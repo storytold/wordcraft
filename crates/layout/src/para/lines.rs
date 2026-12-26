@@ -14,6 +14,8 @@ const MIN_LINE_WIDTH: f32 = 1.0;
 struct Breaker<'e> {
     /// Justified syllable gaps, indexed by the cluster before the gap. Empty for other text.
     aksara_gaps: Vec<bool>,
+    /// The original ODF text lets justification recognise U+00A0 after shaping.
+    odf_text: Option<&'e str>,
     level: Option<&'e Level>,
     rp: wordcraft_doc::resolve::ResolvedPara,
     /// The space before the paragraph that the flow laid out above it, which a Top-and-Bottom
@@ -220,7 +222,7 @@ impl<'e> Breaker<'e> {
         (env, exclusions): (&'e ParaEnv<'e>, &'e [Exclusion]),
         mark_style: u32,
         level: Option<&'e Level>,
-        text: &str,
+        text: &'e str,
     ) -> Self {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
@@ -233,6 +235,7 @@ impl<'e> Breaker<'e> {
             .max(1.0);
         Breaker {
             aksara_gaps: mark_aksara_gaps(pl, text),
+            odf_text: settings.odf.is_some().then_some(text),
             level,
             mark_style,
             exclusions,
@@ -810,7 +813,7 @@ impl<'e> Breaker<'e> {
         if shrink {
             shrink_line_spaces(pl, &mut sc.xs, (c0, align_from), c1, content_end, slack);
         } else if justify && slack > 0.0 {
-            justify_line(pl, &mut sc.xs, (c0, c1, align_from), (content_end, slack), align == Align::Distribute, &self.aksara_gaps);
+            justify_line(pl, &mut sc.xs, (c0, c1, align_from), (content_end, slack), align == Align::Distribute, self);
         }
     }
 
@@ -1010,8 +1013,11 @@ fn justify_line(
     (c0, c1, align_from): (usize, usize, usize),
     (content_end, slack): (f32, f32),
     distribute: bool,
-    aksara_gaps: &[bool],
+    breaker: &Breaker<'_>,
 ) {
+    // ODF shares the extra width with interior no-break spaces (#8393).
+    // Keep them as text for wrapping, and leave the line edges alone.
+    let odf_nbsp = |c: &Cluster| c.kind == ClKind::Text && breaker.odf_text.and_then(|text| text.get(c.start..c.end)) == Some("\u{a0}");
     // Spaces before the line's first character (after the last tab) keep their width, as in Word:
     // text indented with spaces stays where the spaces put it. Zero-width markers (a bookmark,
     // hidden text), floating objects' anchors and the break a line ends with don't count as a
@@ -1019,21 +1025,24 @@ fn justify_line(
     let blank = |k: usize| {
         pl.clusters.get(k).is_some_and(|c| {
             matches!(c.kind, ClKind::Space | ClKind::Marker | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak)
+                || odf_nbsp(c)
                 || (matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0)
         })
     };
     let text_from = (align_from..c1).find(|k| !blank(*k)).unwrap_or(c1);
+    let text_to = (text_from..c1).rev().find(|k| !blank(*k)).map_or(text_from, |k| k + 1);
     // At a wrap the gap belongs to neither line. Never expand after the last syllable.
     let gaps: Vec<usize> = (text_from..c1)
         .filter(|&k| {
-            (k + 1 < c1 && aksara_gaps.get(k) == Some(&true))
-                || (pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Space) && xs.get(k - c0).copied().unwrap_or(f32::MAX) < content_end - 0.01)
+            (k + 1 < c1 && breaker.aksara_gaps.get(k) == Some(&true))
+                || (k < text_to
+                    && pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Space || odf_nbsp(c))
+                    && xs.get(k - c0).copied().unwrap_or(f32::MAX) < content_end - 0.01)
         })
         .collect();
     if distribute || gaps.is_empty() {
         // Distributed across the gaps between the first and last characters: spaces hanging at
         // the line's end take none, so the last character reaches the margin.
-        let text_to = (text_from..c1).rev().find(|k| !blank(*k)).map_or(text_from, |k| k + 1);
         let cnt = (text_to - text_from).saturating_sub(1).max(1) as f32;
         if distribute {
             let per = slack / cnt;
