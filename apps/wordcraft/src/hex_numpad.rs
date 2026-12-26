@@ -28,7 +28,9 @@ pub(super) fn filter(ctx: &egui::Context, raw: &mut egui::RawInput) {
 #[derive(Clone, Default)]
 struct Entry {
     code: Option<u32>,
+    held: std::collections::HashSet<Key>,
     echo: Option<char>,
+    carrier: Option<Key>,
 }
 
 fn alt_only(m: Modifiers) -> bool {
@@ -47,7 +49,7 @@ fn digit(key: Key) -> Option<u32> {
 
 impl Entry {
     fn filter(&mut self, events: &mut Vec<Event>, enabled: impl Fn() -> bool) -> bool {
-        if self.code.is_none() && self.echo.is_none() && !events.iter().any(starts) {
+        if self.code.is_none() && self.echo.is_none() && self.carrier.is_none() && !events.iter().any(starts) {
             return false;
         }
         let mut started = false;
@@ -55,10 +57,24 @@ impl Entry {
             if matches!(event, Event::WindowFocused(false) | Event::PointerButton { pressed: true, .. }) {
                 *self = Self::default();
             }
+            // Windows can send a synthetic key around the text echo. Only consume
+            // the matching key without a physical identity, including its release.
+            if let Event::Key { key, physical_key: None, pressed, .. } = &event {
+                if *pressed && self.echo.and_then(|c| Key::from_name(&c.to_string())) == Some(*key) {
+                    self.carrier = Some(*key);
+                    continue;
+                }
+                if !*pressed && self.carrier == Some(*key) {
+                    self.carrier = None;
+                    continue;
+                }
+            }
             if matches!(event, Event::Key { pressed: true, .. }) {
                 self.echo = None;
+                self.carrier = None;
             }
             if self.code.is_none() && starts(&event) && enabled() {
+                self.held.clear();
                 self.code = Some(0);
                 started = true;
                 continue;
@@ -84,11 +100,15 @@ impl Entry {
                     continue;
                 }
                 Event::Key { physical_key: Some(Key::NumpadAdd), .. } => continue,
-                Event::Key { key, pressed, repeat, modifiers, .. }
-                    if alt_only(*modifiers)
+                Event::Key { key, physical_key, pressed, repeat, modifiers, .. }
+                    if (!*pressed || alt_only(*modifiers))
                         && let Some(n) = digit(*key) =>
                 {
-                    if *pressed && !*repeat {
+                    // Raw input arrives before egui marks a repeated press.
+                    let identity = physical_key.unwrap_or(*key);
+                    if !*pressed {
+                        self.held.remove(&identity);
+                    } else if self.held.insert(identity) && !*repeat {
                         *code = code.saturating_mul(16).saturating_add(n);
                     }
                     continue;
@@ -163,12 +183,32 @@ mod tests {
     }
 
     #[test]
+    fn held_digits_and_the_native_carrier_do_not_duplicate_input() {
+        let mut entry = Entry::default();
+        let mut start = vec![plus(), key(Key::Num5, Key::Numpad5, true)];
+        entry.filter(&mut start, || true);
+        let mut events = vec![
+            key(Key::Num5, Key::Numpad5, true),
+            key(Key::Num5, Key::Numpad5, false),
+            key(Key::C, Key::C, true),
+            key(Key::AltLeft, Key::AltLeft, false),
+        ];
+        entry.filter(&mut events, || true);
+        assert_eq!(events.last(), Some(&Event::Text("\\".into())));
+        let carrier = |pressed| Event::Key { key: Key::Backslash, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let mut echo = vec![carrier(true), Event::Text("\\".into()), carrier(false)];
+        entry.filter(&mut echo, || true);
+        assert!(echo.is_empty());
+    }
+
+    #[test]
     fn losing_focus_cancels_the_entry_and_invalid_scalars_are_not_inserted() {
         let mut entry = Entry::default();
         for stop in [Event::WindowFocused(false), Event::ModifiersChanged(Modifiers::NONE)] {
             let mut events = vec![plus(), key(Key::D, Key::D, true)];
             for _ in 0..3 {
                 events.push(key(Key::Num8, Key::Numpad8, true));
+                events.push(key(Key::Num8, Key::Numpad8, false));
             }
             events.push(stop.clone());
             events.push(Event::ModifiersChanged(Modifiers::NONE));
