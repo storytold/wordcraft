@@ -285,7 +285,10 @@ impl Settings for Prefs {
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
             // Most recently defined first: a bullet defined again here stays even if the other process's full
-            // library dropped it.
+            // library dropped it. The merge cannot tell a bullet the limit pushed out of this process's list
+            // from one removed on purpose, so in the other order (the process whose full library dropped a
+            // bullet saves after the one that defined it again) the bullet is lost until it is defined again;
+            // only a change in the settings crate could avoid that.
             ["bulletLibrary"] => MergeRule::Recent { cap: crate::bullet_library::MAX_ENTRIES, key: whole_entry },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
             ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },
