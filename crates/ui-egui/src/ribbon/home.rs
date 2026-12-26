@@ -489,6 +489,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             // reads as its first three levels, number then (translated) style name.
                             for (numbers, k) in [
                                 (["1", "1.1", "1.1.1"], "headings"),
+                                (["1", "1.01", "1.01.01"], "paddedHeadings"),
+                                (["1", "1(a)", "1(a)(1)"], "statute"),
                                 (["Article I.", "Section 1.01", "(a)"], "article"),
                                 (["I.", "A.", "1."], "outlineHeadings"),
                                 (["Chapter 1", "", ""], "chapter"),

@@ -910,6 +910,7 @@ impl Relink<'_> {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
                             self.shift_cell_changes(&mut cell.props);
+                            remap_cell_picture(&mut cell.props, self.media);
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
@@ -1133,12 +1134,18 @@ fn find_in_slice<T>(slice: &[T], last: bool, mut f: impl FnMut(usize, &T) -> Opt
     if last { slice.iter().enumerate().rev().find_map(|(i, x)| f(i, x)) } else { slice.iter().enumerate().find_map(|(i, x)| f(i, x)) }
 }
 
+/// Find the first or last paragraph without collecting the entire story's paths.
+pub(crate) fn story_edge(blocks: &Blocks, last: bool) -> Option<Path> {
+    find_in_slice(blocks, last, |i, block| edge_para_in_block(block, &mut vec![i as u32], 0, last))
+}
+
 /// First (`last == false`) or last (`last == true`) paragraph path inside `blk`,
 /// matching [`crate::text_walk::walk`] order and bounded by [`crate::PARA_WALK_DEPTH`].
 fn edge_para_in_block(blk: &Block, prefix: &mut Vec<u32>, depth: usize, last: bool) -> Option<Path> {
     if depth > crate::PARA_WALK_DEPTH {
         return None;
     }
+    crate::work::steps(1);
     match blk {
         Block::Para(_) => Some(Path(prefix.clone())),
         Block::Table(t) => find_in_slice(&t.rows, last, |r, row| {

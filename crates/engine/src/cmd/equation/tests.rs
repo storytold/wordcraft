@@ -812,6 +812,7 @@ fn equation_delete_surrounding_refuses_partial_progress() {
     let session_token = s.math.as_ref().unwrap().session;
     let at = s.math.as_ref().unwrap().at.clone();
     let depth = s.undo_depth();
+    let repeat = s.last_command.clone();
     let err = s.run("equation.deleteSurrounding", &json!({"before": 3, "after": 0})).unwrap_err();
     assert!(err.to_string().contains("cannot delete"), "{err}");
     assert_eq!(linear(&s), "ab", "the whole request is refused, no prefix applied");
@@ -820,7 +821,7 @@ fn equation_delete_surrounding_refuses_partial_progress() {
     assert_eq!(m.session, session_token);
     assert_eq!(m.at, at);
     assert!(!s.ime_edit_outcome().classified, "a refusal has no outcome");
-    assert_eq!(s.last_command.as_ref().map(|(id, _)| id.as_str()), Some("equation.deleteSurrounding"), "only the pre-dispatch Repeat record remains");
+    assert_eq!(s.last_command, repeat, "Repeat still names the last successful command");
 }
 
 /// Zero or oversized counts and deletions from an empty equation are refused without mutation;
