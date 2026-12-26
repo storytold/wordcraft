@@ -292,6 +292,8 @@ impl WordApp {
             keyboard: _,
             print: _,
             ribbon: _,
+            saved_macros: _,
+            macro_qat: _,
             caption_labels: _,
             last_caption_label: _,
             ink_pens: _,

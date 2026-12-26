@@ -270,6 +270,12 @@ impl WordApp {
 
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
         self.clear_command_targets(id);
+        if id == "tools.macros"
+            && params.get("runSaved").is_some()
+            && (!self.user_origin || self.ctx.as_ref().is_some_and(|ctx| craft::ui::runtime::windows::WindowHost::of(ctx).injected_pass()))
+        {
+            return Err("saved macros run from their Quick Access Toolbar button, shortcut or View › Macros".into());
+        }
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
         }
@@ -435,7 +441,26 @@ impl WordApp {
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
         let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
-        let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
+        let r = if id == "tools.macros"
+            && let Some(name) = params.get("runSaved").and_then(Value::as_str)
+        {
+            if let Some(steps) = self.ui.saved_macros.get(name).cloned() {
+                let previous = self.session.macros.insert(name.to_owned(), steps);
+                let result = self.session.run("tools.macros", &json!({"run": name}));
+                if let Some(previous) = previous {
+                    self.session.macros.insert(name.to_owned(), previous);
+                } else {
+                    self.session.macros.remove(name);
+                }
+                result
+            } else {
+                Err(wordcraft_engine::CmdError::Params(format!("no saved macro `{name}`")))
+            }
+        } else if self.ime_origin {
+            self.session.run_ime(id, &params)
+        } else {
+            self.session.run(id, &params)
+        };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
         if bitmap_if_empty
@@ -1602,7 +1627,7 @@ fn input_dialog_other(id: &str, params: &Value) -> Option<&'static str> {
         "tools.autocorrect" if no_settings(params) => Some("autoCorrect"),
         "tools.templates" => Some("templates"),
         // Macros without a name to run, define or delete shows its dialog (#4327); scripts get the list.
-        "tools.macros" if !["run", "define", "delete"].into_iter().any(|key| has_value(params, key)) => Some("macros"),
+        "tools.macros" if !["run", "runSaved", "define", "delete"].into_iter().any(|key| has_value(params, key)) => Some("macros"),
         "styles.organizer" if !has_value(params, "path") => Some("organizer"),
         "developer.properties" if no_settings(params) => Some("controlProperties"),
         _ => None,

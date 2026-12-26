@@ -155,6 +155,14 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
                 rects.push(qat_button(app, ui, id, enabled));
             }
         }
+        for name in app.ui.macro_qat.clone() {
+            if !app.ui.saved_macros.contains_key(&name) {
+                continue;
+            }
+            let command = crate::app::macro_command(&name);
+            let out = IconButton::command(crate::icons::for_command("tools.macros"), command).glyphs(GlyphRole::Tool).show(ui);
+            rects.push(out.response.rect);
+        }
     });
     rects.push(qat_menu(app, ui));
     super::union(rects)

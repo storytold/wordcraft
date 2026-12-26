@@ -4,6 +4,7 @@ use craft::ui::shell::ScreenMode;
 
 use super::{DEFAULT_TAB, MAX_DICTIONARY, WordApp, recent_fonts_from, theme};
 use crate::prefs::{Prefs, Shortcuts};
+use serde_json::Value;
 
 impl WordApp {
     /// Preferences to save between runs: the UI state plus the current user name and editing
@@ -31,6 +32,13 @@ impl WordApp {
     /// Restore preferences saved by [`WordApp::prefs`].
     pub fn apply_prefs(&mut self, ui: Prefs) {
         self.ui = ui;
+        self.command_catalog = None;
+        self.ui
+            .saved_macros
+            .retain(|name, steps| valid_macro_name(name) && steps.len() <= 10_000 && !steps.iter().any(|(_, p)| contains_password(p)));
+        let mut seen_qat = std::collections::HashSet::new();
+        self.ui.macro_qat.retain(|name| self.ui.saved_macros.contains_key(name) && seen_qat.insert(name.clone()));
+        self.ui.macro_qat.truncate(200);
         self.ui.backstage = false;
         // Word opens on Home every launch, so the tab the settings hold is not restored. Going File
         // and back to the editor within the run still returns to the tab that was showing.
@@ -90,6 +98,55 @@ impl WordApp {
         self.session.ribbon = std::mem::take(&mut self.ui.ribbon);
         self.session.ribbon.retain_known(&reg);
         self.session.view.draw.pens = std::mem::take(&mut self.ui.ink_pens);
+    }
+
+    /// Saves a session macro only after the Macros dialog's explicit Save action.
+    pub(crate) fn save_macro(&mut self, name: &str) -> Result<(), String> {
+        if !valid_macro_name(name) {
+            return Err("a saved macro needs a name of at most 64 characters without control characters".into());
+        }
+        let steps = self.session.macros.get(name).cloned().ok_or_else(|| format!("no macro `{name}`"))?;
+        if steps.len() > 10_000 {
+            return Err("a macro can contain at most 10,000 commands".into());
+        }
+        if steps.iter().any(|(_, params)| contains_password(params)) {
+            return Err("a macro containing a password cannot be saved".into());
+        }
+        self.ui.saved_macros.insert(name.to_string(), steps);
+        self.command_catalog = None;
+        Ok(())
+    }
+
+    /// Removes a macro's saved sequence and its named QAT and keyboard bindings together.
+    pub(crate) fn delete_macro(&mut self, name: &str) -> bool {
+        let was_saved = self.ui.saved_macros.remove(name).is_some();
+        if was_saved {
+            self.ui.macro_qat.retain(|saved| saved != name);
+            let key = macro_command(name).key();
+            self.session.keymap_mut().remove(&key);
+            self.command_catalog = None;
+        }
+        was_saved
+    }
+
+    /// Pins a saved macro to the app-local parameterized toolbar entries.
+    pub(crate) fn pin_macro(&mut self, name: &str) -> Result<(), String> {
+        if !self.ui.saved_macros.contains_key(name) {
+            return Err(format!("save macro `{name}` before adding it to the Quick Access Toolbar"));
+        }
+        if self.ui.macro_qat.len() >= 200 && !self.ui.macro_qat.iter().any(|saved| saved == name) {
+            return Err("the Quick Access Toolbar already has 200 saved macros".into());
+        }
+        if !self.ui.macro_qat.iter().any(|saved| saved == name) {
+            self.ui.macro_qat.push(name.to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unpin_macro(&mut self, name: &str) -> bool {
+        let before = self.ui.macro_qat.len();
+        self.ui.macro_qat.retain(|saved| saved != name);
+        before != self.ui.macro_qat.len()
     }
 
     /// Keeps the app's preferences in `settings` and applies what it holds. Changes are saved
@@ -213,4 +270,20 @@ impl WordApp {
         };
         (v.full_screen, v.focus_mode, v.full_screen_view) = (full, focus, view);
     }
+}
+
+pub(crate) fn macro_command(name: &str) -> craft::keymap::CommandRef {
+    craft::keymap::CommandRef::with_params("tools.macros", serde_json::json!({"runSaved": name}))
+}
+
+fn contains_password(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| key.eq_ignore_ascii_case("password") || contains_password(value)),
+        Value::Array(values) => values.iter().any(contains_password),
+        _ => false,
+    }
+}
+
+fn valid_macro_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
 }

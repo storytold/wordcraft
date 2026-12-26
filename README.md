@@ -245,7 +245,10 @@ Tools include `list_commands`, `execute`, `batch`, `type_text`, `select_text`, `
 `render_page` and `save_document`. Agents
 can check their work through `inspect_document` without screenshots. See [docs/mcp.md](docs/mcp.md)
 and the [control protocol](docs/control-protocol.md). Macros record any sequence of commands and
-play it back (`tools.recordMacro`, `tools.macros`).
+play it back (`tools.recordMacro`, `tools.macros`). In View › Macros, choose Save on a recorded macro
+to keep it across app launches and documents. Saved macros can also be pinned to the Quick Access
+Toolbar or assigned their own keyboard shortcut; macros defined through the control channel remain
+session-only unless you save them in the dialog.
 
 ## Logs
 
