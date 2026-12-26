@@ -50,7 +50,8 @@ pub fn specs() -> Vec<CommandSpec> {
 fn clip_text(s: &Session, v: &Value) -> Option<String> {
     match p::str(v, "text") {
         Some(t) => Some(t.replace("\r\n", "\n")),
-        None => s.clipboard.as_ref().map(Fragment::plain_text),
+        None if matches_session_clipboard(s, v) => s.clipboard.as_ref().map(Fragment::plain_text),
+        None => None,
     }
 }
 
@@ -110,7 +111,8 @@ pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
             text.as_ref().is_none_or(|t| f.clipboard_text() == *t || (t.is_empty() && has_rich))
                 && html_matches
                 && rtf_matches
-                && (text.is_some() || has_rich || (html.is_none() && rtf.is_none()))
+                // A picture by itself is an explicit payload, not a request for the previous copy.
+                && (text.is_some() || has_rich || (html.is_none() && rtf.is_none() && p::str(v, "picture").is_none()))
         })
 }
 
