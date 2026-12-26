@@ -64,6 +64,8 @@ fn mcp_with(args: &[String], lines: &[Value], env: &[(&str, std::ffi::OsString)]
     let mut child = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
         .arg("mcp")
         .args(args)
+        // A caller's own `WORDCRAFT_NO_PREFS` must not hide what preferences would change.
+        .env_remove("WORDCRAFT_NO_PREFS")
         .envs(env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -321,5 +323,12 @@ fn headless_mcp_does_not_load_the_profile_fonts() {
     let out = mcp_with(&roots, &[execute(2, "font.list", json!({}))], &env);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"id\":2") && !stdout.contains(family) && !stdout.contains("profile-only"), "{stdout}");
+    let reply: Value = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["id"] == 2)
+        .unwrap_or_else(|| panic!("no reply to font.list: {stdout}"));
+    assert!(reply["result"]["isError"] != true && reply.get("error").is_none(), "font.list failed: {reply}");
+    assert!(!stdout.contains(family) && !stdout.contains("profile-only"), "{stdout}");
 }
