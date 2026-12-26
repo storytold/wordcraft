@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::grades::{GRAMMAR_CHILD_NOT_ALLOWED, GRAMMAR_CHILD_TOO_MANY, GRAMMAR_NUMFMT_VALUE, GRAMMAR_ORDER, GRAMMAR_REQUIRED_CHILD};
 use crate::model::{ChildSpec, Compositor, MaxOccurs, NUM_FMT_VALUES, TypeModel, Variant, element_model, transitional_type_model, type_model};
-use crate::{Acc, NS_A, NS_B, NS_C, NS_M, NS_PIC, NS_W, NS_WP};
+use crate::{Acc, NS_A, NS_B, NS_C, NS_C15, NS_M, NS_PIC, NS_W, NS_WP};
 
 /// DTD-taint state for one grammar-scoped XML part, driven solely by the
 /// part's own `Event::DocType` prolog event.
@@ -258,6 +258,11 @@ pub(crate) struct GFrame {
     /// A direct child was skipped (`mc:AlternateContent`) or had an unresolved
     /// namespace; required-child absence cannot be proven for this element.
     child_set_incomplete: bool,
+    /// A modelled ordinary-series `c:tx/c:strRef` carried a non-empty
+    /// `c:extLst/c:ext/c15:formulaRef/c15:sqref` extension supplying its
+    /// formula; suppresses only the `c:f` required-child clause on this
+    /// `c:strRef` frame.
+    formula_ref_supplied: bool,
     /// Order state (`GRAMMAR-ORDER`): the maximum slot position seen so far
     /// among this element's children.
     last_position: Option<u16>,
@@ -424,6 +429,7 @@ pub(crate) fn child_frame(parent: &Parent<'_>, ns: Option<&[u8]>, local: &str, s
                 unknown: 0,
                 capped: false,
                 child_set_incomplete: false,
+                formula_ref_supplied: false,
                 last_position: None,
                 seq_position: None,
                 order_reported: false,
@@ -447,6 +453,7 @@ pub(crate) fn child_frame(parent: &Parent<'_>, ns: Option<&[u8]>, local: &str, s
                 unknown: 0,
                 capped: false,
                 child_set_incomplete: false,
+                formula_ref_supplied: false,
                 last_position: None,
                 seq_position: None,
                 order_reported: false,
@@ -568,13 +575,20 @@ fn judge(model: &TypeModel, over: Option<&TypeModel>, frame: &GFrame) -> Vec<Vio
 /// skipped non-modelled subtree in `mc:ProcessContent` scope, unresolved-namespace
 /// direct child, or unexpanded entity reference in element content) are skipped so
 /// required-child absence is never inferred from partial child evidence.
+///
+/// For a modelled ordinary chart series `c:tx/c:strRef` (`c:CT_SerTx` /
+/// `c:CT_StrRef`) carrying a non-empty `c:extLst/c:ext/c15:formulaRef/c15:sqref`
+/// extension, only the `c:f` required-child clause is suppressed (Word for Mac
+/// 16.118 accepts this shape cleanly without `c:f`; `reubgr/word-oracles`
+/// commit `126e8ee93f8fd8893d87445ab6037a505ef93165`,
+/// `measurements/8015-formularef/RESULTS-mac.md`).
 pub(crate) fn close(frame: &GFrame, part: &str, path: impl FnOnce() -> String, acc: &mut Acc) {
     observation_contract! {
         rules: "GRAMMAR-REQUIRED-CHILD";
         collections: "-";
         scope: "closed modelled element's direct children in a non-DTD-tainted grammar-scoped XML part";
         loss: "DTD internal subset (part-level DTD taint), fallback selection, skipped mc:AlternateContent child, skipped non-modelled subtree in mc:ProcessContent scope, unresolved-namespace direct child, or unexpanded entity reference in element content";
-        fallback: "skip required-child check when the part is DTD-tainted or the element's child set is incomplete; emit Warning only and never set Incomplete";
+        fallback: "skip required-child check when the part is DTD-tainted or the element's child set is incomplete; suppress only the c:f clause on a modelled ordinary-series c:tx/c:strRef carrying a non-empty c:extLst/c:ext/c15:formulaRef/c15:sqref extension (Word for Mac 16.118, reubgr/word-oracles commit 126e8ee93f8fd8893d87445ab6037a505ef93165, measurements/8015-formularef/RESULTS-mac.md); emit Warning only and never set Incomplete";
         package_loss: "independent";
     }
 
@@ -582,7 +596,15 @@ pub(crate) fn close(frame: &GFrame, part: &str, path: impl FnOnce() -> String, a
         return;
     }
     let Some(model) = frame.model else { return };
-    let violations = judge(model, transitional_type_model(model.key), frame);
+    let mut violations = judge(model, transitional_type_model(model.key), frame);
+    // Measured exception (Word for Mac 16.118, reubgr/word-oracles commit
+    // 126e8ee93f8fd8893d87445ab6037a505ef93165, measurements/8015-formularef/RESULTS-mac.md):
+    // suppress only the `c:f` required-child clause on a modelled `c:strRef` whose
+    // ordinary-series `c:tx/c:strRef/c:extLst/c:ext/c15:formulaRef/c15:sqref` payload
+    // was non-empty. All other clauses and reference types keep their warnings.
+    if frame.formula_ref_supplied && frame.name == "c:strRef" {
+        violations.retain(|v| !matches!(v, Violation::Missing("c:f", _, _)));
+    }
     if violations.is_empty() {
         return;
     }
@@ -916,6 +938,19 @@ pub(crate) struct ElementEvent<'a> {
     pub mc_process_active: bool,
 }
 
+/// Position along the measured chart `c15:formulaRef` extension path
+/// (`c:tx[c:CT_SerTx] / c:strRef / c:extLst / c:ext / c15:formulaRef / c15:sqref`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormulaRefStep {
+    /// Outside the measured `c15:formulaRef` extension path.
+    None,
+    /// Open `c15:formulaRef` directly under an ordinary series
+    /// `c:tx / c:strRef / c:extLst / c:ext`.
+    FormulaRef,
+    /// Open `c15:sqref` directly under [`FormulaRefStep::FormulaRef`].
+    Sqref,
+}
+
 /// One open XML element tracked by [`GrammarWalk`].
 struct WalkFrame {
     /// This element's own segment in the occurrence path (e.g. `w:body[1]`);
@@ -931,6 +966,14 @@ struct WalkFrame {
     /// Whether an `mc:ProcessContent` attribute with at least one token (or
     /// an unreadable/unresolved value) is active in this element's scope.
     mce_process_active: bool,
+    /// Position along the measured chart `c15:formulaRef` extension path.
+    formula_ref_step: FormulaRefStep,
+}
+
+/// Whether `frame` is an unsuppressed, non-fallback modelled frame with the
+/// given element `name` and selected schema `type_key`.
+fn is_modelled_walk_frame(frame: &WalkFrame, name: &str, type_key: &str) -> bool {
+    !frame.suppressed && frame.grammar.as_ref().is_some_and(|g| !g.is_fallback() && g.name == name && g.type_key == type_key)
 }
 
 impl WalkFrame {
@@ -984,6 +1027,7 @@ struct Entered {
     grammar: Option<GFrame>,
     suppressed: bool,
     mce_process_active: bool,
+    formula_ref_step: FormulaRefStep,
 }
 
 /// Per-part streaming grammar walk, inactive (zero work) when the part has no
@@ -1144,6 +1188,85 @@ impl GrammarWalk {
         }
     }
 
+    /// Classify an active, unsuppressed element event along the measured chart
+    /// `c15:formulaRef` extension path (`c:tx[c:CT_SerTx] / c:strRef / c:extLst /
+    /// c:ext / c15:formulaRef / c15:sqref`), returning [`FormulaRefStep::None`]
+    /// for short stacks, foreign wrappers, non-series contexts, and non-`c:strRef`
+    /// references (`c:numRef`, `c:multiLvlStrRef`).
+    ///
+    /// Measurement citation: Word for Mac 16.118 (`reubgr/word-oracles` commit
+    /// `126e8ee93f8fd8893d87445ab6037a505ef93165`,
+    /// `measurements/8015-formularef/RESULTS-mac.md`).
+    fn formula_ref_step(&self, ev: &ElementEvent<'_>) -> FormulaRefStep {
+        observation_contract! {
+            rules: "-";
+            collections: "field.frames*2";
+            scope: "exact ancestor-path match on the open grammar stack for the measured chart c:tx/c:strRef c15:formulaRef extension";
+            loss: "none; short stacks, suppressed or unmodelled/fallback frames, foreign wrappers, non-series contexts, and non-strRef references return FormulaRefStep::None";
+            fallback: "leaves non-matching paths untouched so missing-c:f warnings stay intact";
+            package_loss: "independent";
+        }
+
+        if self.scope != GrammarScope::Chart || ev.unresolved || ev.ns_unknown || ev.ns != Some(NS_C15.as_bytes()) {
+            return FormulaRefStep::None;
+        }
+        if ev.local == "formulaRef" {
+            let [.., tx_f, str_ref_f, ext_lst_f, ext_f] = self.frames.as_slice() else {
+                return FormulaRefStep::None;
+            };
+            if is_modelled_walk_frame(tx_f, "c:tx", "c:CT_SerTx")
+                && is_modelled_walk_frame(str_ref_f, "c:strRef", "c:CT_StrRef")
+                && is_modelled_walk_frame(ext_lst_f, "c:extLst", "c:CT_ExtensionList")
+                && is_modelled_walk_frame(ext_f, "c:ext", "c:CT_Extension")
+            {
+                return FormulaRefStep::FormulaRef;
+            }
+            return FormulaRefStep::None;
+        }
+        if ev.local == "sqref" && self.frames.last().is_some_and(|f| !f.suppressed && f.formula_ref_step == FormulaRefStep::FormulaRef) {
+            return FormulaRefStep::Sqref;
+        }
+        FormulaRefStep::None
+    }
+
+    /// Record non-whitespace character data delivered directly to the currently
+    /// open element. When that element is a `c15:sqref` on the measured ordinary-
+    /// series `c:tx/c:strRef/c:extLst/c:ext/c15:formulaRef/c15:sqref` path, marks
+    /// the enclosing `c:strRef` frame as having its formula supplied so only its
+    /// `c:f` required-child clause is suppressed (Word for Mac 16.118,
+    /// `reubgr/word-oracles` commit `126e8ee93f8fd8893d87445ab6037a505ef93165`,
+    /// `measurements/8015-formularef/RESULTS-mac.md`).
+    pub(crate) fn observe_non_empty_text(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.frames*2";
+            scope: "non-whitespace character data delivered directly to an open c15:sqref on the measured chart ordinary-series c:tx/c:strRef extension path";
+            loss: "inactive/non-Chart scope, ATTLIST-tainted DOCTYPE, suppressed subtrees, or elements outside the measured c15:sqref step are no-ops";
+            fallback: "bounds-checked stack lookup leaves short stacks and non-strRef frames untouched; sets only formula_ref_supplied on the modelled c:strRef frame";
+            package_loss: "independent";
+        }
+
+        if self.scope != GrammarScope::Chart || self.is_attlist_tainted() {
+            return;
+        }
+        if !self.frames.last().is_some_and(|f| !f.suppressed && f.formula_ref_step == FormulaRefStep::Sqref) {
+            return;
+        }
+        // Stack from top: 0=c15:sqref, 1=c15:formulaRef, 2=c:ext, 3=c:extLst, 4=c:strRef.
+        // All ancestor invariants (including c:tx[c:CT_SerTx] at 5) were verified when
+        // entering c15:formulaRef; re-verify that index 4 is in range and is the modelled
+        // c:strRef frame.
+        if let Some(str_ref) = self.frames.iter_mut().rev().nth(4)
+            && !str_ref.suppressed
+            && let Some(g) = str_ref.grammar.as_mut()
+            && !g.is_fallback()
+            && g.name == "c:strRef"
+            && g.type_key == "c:CT_StrRef"
+        {
+            g.formula_ref_supplied = true;
+        }
+    }
+
     /// Observe an opening or empty element and return its rendered segment,
     /// selected grammar frame (if not suppressed), suppression flag, and
     /// whether `mc:ProcessContent` scope is active for its children.
@@ -1163,7 +1286,7 @@ impl GrammarWalk {
         let (parent_suppressed, parent_active) = self.frames.last().map_or((false, false), |f| (f.suppressed, f.mce_process_active));
         let mce_process_active = parent_active || ev.mc_process_active;
         if ev.suppressed || parent_suppressed || self.is_attlist_tainted() {
-            return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active };
+            return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active, formula_ref_step: FormulaRefStep::None };
         }
         let understood = prefix_for(ev.ns).is_some();
         if mce_process_active && !understood {
@@ -1179,8 +1302,9 @@ impl GrammarWalk {
                     "{part} contains a non-modelled element in mc:ProcessContent scope; grammar checks skipped its subtree and required-child checks on its parent are incomplete"
                 ));
             }
-            return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active };
+            return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active, formula_ref_step: FormulaRefStep::None };
         }
+        let formula_ref_step = self.formula_ref_step(ev);
         let segment = self.next_segment(ev);
         if self.scope == GrammarScope::Wml && ev.ns == Some(NS_W.as_bytes()) && ev.local == "numFmt" {
             match judge_num_fmt(ev.numfmt_val, part, || render_path(&self.frames, &segment), acc) {
@@ -1253,7 +1377,7 @@ impl GrammarWalk {
         {
             acc.note_grammar(format!("grammar model for {} in {part} could not be selected by parent context; cardinality not checked", f.name()));
         }
-        Entered { segment, grammar: opened.frame, suppressed: false, mce_process_active }
+        Entered { segment, grammar: opened.frame, suppressed: false, mce_process_active, formula_ref_step }
     }
 
     /// Process a start tag (`Event::Start`).
@@ -1280,6 +1404,7 @@ impl GrammarWalk {
             grammar: entered.grammar,
             suppressed: entered.suppressed,
             mce_process_active: entered.mce_process_active,
+            formula_ref_step: entered.formula_ref_step,
         });
     }
 
@@ -1760,6 +1885,7 @@ mod tests {
                 unknown: 0,
                 capped: false,
                 child_set_incomplete: false,
+                formula_ref_supplied: false,
                 last_position: None,
                 seq_position: None,
                 order_reported: false,
@@ -1999,6 +2125,7 @@ mod tests {
             unknown: 0,
             capped: false,
             child_set_incomplete: false,
+            formula_ref_supplied: false,
             last_position: None,
             seq_position: None,
             order_reported: false,
@@ -2027,6 +2154,52 @@ mod tests {
                 "predicate disagrees with runtime cardinality checks for {}",
                 model.key
             );
+        }
+    }
+
+    static FORMULAREF_CLAUSE_CHILDREN: &[ChildSpec] = &[
+        ChildSpec { name: "c:f", min: 1, max: MaxOccurs::Limited(1), compositor: Compositor::Sequence, choice_group: None, position: 0 },
+        ChildSpec { name: "c:other", min: 1, max: MaxOccurs::Limited(1), compositor: Compositor::Sequence, choice_group: None, position: 1 },
+    ];
+
+    #[test]
+    fn close_formularef_suppresses_only_cf_clause_on_strref() {
+        static TWO_REQUIRED: TypeModel = TypeModel { key: "c:CT_StrRefTest", children: FORMULAREF_CLAUSE_CHILDREN };
+        let make_frame = |name: &'static str, formula_ref_supplied: bool| GFrame {
+            name,
+            type_key: TWO_REQUIRED.key,
+            model: Some(&TWO_REQUIRED),
+            fallback: false,
+            counts: Vec::new(),
+            total: 0,
+            unknown: 0,
+            capped: false,
+            child_set_incomplete: false,
+            formula_ref_supplied,
+            last_position: None,
+            seq_position: None,
+            order_reported: false,
+        };
+
+        // On c:strRef with formula_ref_supplied, ONLY the c:f clause is suppressed; other
+        // required children on the same frame still emit GRAMMAR-REQUIRED-CHILD.
+        let mut acc = Acc::default();
+        close(&make_frame("c:strRef", true), "word/charts/chart1.xml", || "c:strRef".to_string(), &mut acc);
+        let report = acc.finish();
+        let findings = &report.findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "GRAMMAR-REQUIRED-CHILD");
+        assert!(findings[0].message.contains("c:other") && !findings[0].message.contains("c:f"), "{findings:?}");
+
+        // Non-strRef frames never suppress c:f even if the flag were set.
+        for other_ref in ["c:numRef", "c:multiLvlStrRef"] {
+            let mut acc = Acc::default();
+            close(&make_frame(other_ref, true), "word/charts/chart1.xml", || other_ref.to_string(), &mut acc);
+            let report = acc.finish();
+            let findings = &report.findings;
+            assert_eq!(findings.len(), 2, "{other_ref}: {findings:?}");
+            assert!(findings.iter().any(|f| f.message.contains("c:f")), "{other_ref}: {findings:?}");
+            assert!(findings.iter().any(|f| f.message.contains("c:other")), "{other_ref}: {findings:?}");
         }
     }
 }
