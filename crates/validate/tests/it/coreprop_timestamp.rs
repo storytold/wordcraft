@@ -4981,7 +4981,7 @@ fn coreprop_r8_f2_valid_cjk_root_and_pi_prefixed_bodies_agree_across_all_nine() 
         validate(&d)
     };
 
-    // 1. Valid CJK-namespaced coreProperties root Passes all 9 forms with 59 checks including COREPROP-TIMESTAMP.
+    // 1. Valid CJK-namespaced coreProperties root Passes all 9 forms with 64 checks including COREPROP-TIMESTAMP.
     let cjk_root = r#"<雪:coreProperties xmlns:雪="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#;
     let cjk_plain = coreprop_validate_raw_core(cjk_root.as_bytes().to_vec());
     assert_eq!(cjk_plain.verdict, Verdict::Pass, "cjk root plain: {cjk_plain:?}");
@@ -5628,8 +5628,8 @@ fn coreprop_r9_low_restored_at_zero_report_controls() {
         }
     }
 
-    // Actual Relationships DOCTYPE and body control on `_rels/.rels`: 58 checks (incl.
-    // ID-COMMENT-REF and REF-NOTE) at 1/2 UTF-8 BOMs vs 56 checks at 0 BOMs.
+    // Actual Relationships DOCTYPE and body control on `_rels/.rels`: 63 checks (incl.
+    // ID-COMMENT-REF and REF-NOTE) at 1/2 UTF-8 BOMs vs 61 checks at 0 BOMs.
     let r0 = make_rels(nul_dt_rels.clone());
     let r1 = make_rels([UTF8_BOM, nul_dt_rels.as_slice()].concat());
     assert_eq!(r1.checks_run.len(), 63, "restored rels DOCTYPE control keeps 63 checks at bom=1/2");
@@ -6134,9 +6134,9 @@ fn coreprop_r10_m3_per_part_byte_limit_splits_utf16_boms() {
     // Delta round 8 Finding 3 (M3): the archive loader charges uncompressed wire bytes against
     // `Limits::default().part_bytes` (256 MiB = 268,435,456 bytes) before the reader discounts any
     // BOM. At exactly 134,217,728 characters (128 MiB UTF-8) of an aligned-at-0 clean ASCII core
-    // padded with XML spaces, unmarked UTF-16LE is 268,435,456 bytes and Passes (59 checks,
+    // padded with XML spaces, unmarked UTF-16LE is 268,435,456 bytes and Passes (64 checks,
     // COREPROP-TIMESTAMP run), while 1-BOM (268,435,458 bytes) and 2-BOM (268,435,460 bytes)
-    // UTF-16LE exceed the per-part limit and return Incomplete (58 checks, COREPROP-TIMESTAMP
+    // UTF-16LE exceed the per-part limit and return Incomplete (63 checks, COREPROP-TIMESTAMP
     // withheld, 2 coverage notes).
     const TARGET_CHARS: usize = 128 << 20; // 134,217,728 characters -> 268,435,456 UTF-16 bytes
     let core_ascii = coreprop_bare_body("2026-12-02T15:04:05Z");
@@ -6581,7 +6581,7 @@ fn coreprop_r11_f2_entry_prefix_excludes_part_past_20000() {
     assert_unexamined_20001("R11-F2 pos20001 LE0 space+a", &build_prefix_zip(None, &le0_space_a, false));
 
     // 2. Explicit Transitional profile via `_RELS/.RELS` in examined prefix + 19,995 dirs +
-    //    `_rels/.rels` at position 20,001: both payloads still Incomplete / 49 checks / 0 findings.
+    //    `_rels/.rels` at position 20,001: both payloads still Incomplete / 54 checks / 0 findings.
     let valid_rels = coreprop_two_rels_xml();
     for (label, payload) in [("U+4141 raw", &[0x41u8, 0x41][..]), ("LE0 space+a", &le0_space_a[..])] {
         let zip_bytes = build_prefix_zip(Some(("_RELS/.RELS", valid_rels.as_bytes())), payload, false);
