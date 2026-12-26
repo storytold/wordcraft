@@ -270,6 +270,42 @@ fn a_narrow_ideographic_comma_stays_in_its_own_square_in_vertical_text() {
     }
 }
 
+/// #11457: a run-ending ideographic comma in top-to-bottom text includes character spacing in its
+/// square just like an interior comma in a single run, so a colour change after it places it at
+/// the exact same centre and position.
+#[test]
+fn a_run_ending_ideographic_comma_keeps_character_spacing_in_vertical_text() {
+    crate::test_fonts();
+    let measure = |split_run: bool| {
+        let mut d = Document::from_text("\u{8a9e}\u{3001}\u{3067}");
+        d.last_section.text_direction = TextDirection::Down;
+        let spaced = |c: &mut wordcraft_doc::props::CharProps| c.spacing = Some(6.0);
+        let len = d.body[0].as_para().unwrap().len();
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, len), &spaced).unwrap();
+        if split_run {
+            let after_comma = "\u{8a9e}\u{3001}".len();
+            let red =
+                |c: &mut wordcraft_doc::props::CharProps| c.color = Some(wordcraft_doc::props::TextColor::Rgb(wordcraft_doc::props::Rgb(0xC0, 0, 0)));
+            d.format_range(&Pos::body(0, after_comma), &Pos::body(0, len), &red).unwrap();
+        }
+        let l = lay(&d);
+        let draws = display::page_display(&d, &l.pages[0], &Default::default());
+        glyph_pieces(&draws)
+            .into_iter()
+            .find_map(|(d, centre)| match d {
+                display::Draw::Glyphs { text, glyphs, .. } if text == "\u{3001}" => Some((glyphs[0], centre.unwrap())),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    let ((_, gx0, gy0), (cx0, cy0)) = measure(false);
+    let ((_, gx1, gy1), (cx1, cy1)) = measure(true);
+    let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+    assert!(close(cx0, cx1) && close(cy0, cy1), "centre must match across run boundary: ({cx0}, {cy0}) vs ({cx1}, {cy1})");
+    assert!(close(gx0, gx1) && close(gy0, gy1), "glyph pos must match across run boundary: ({gx0}, {gy0}) vs ({gx1}, {gy1})");
+}
+
 /// #8986: in vertical text the next line is the next paragraph's, left of this one, at the same
 /// distance along it; the first and last lines have no previous/next.
 #[test]

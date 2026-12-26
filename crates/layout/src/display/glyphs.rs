@@ -196,8 +196,19 @@ pub fn upright_in_vertical(c: char) -> bool {
 /// ideographs and symbols such as ▲ stand, Latin lies).
 /// Glyph runs are split where uprightness changes, so the text keeps its order.
 pub(super) fn upright_east_asian(items: Vec<Draw>) -> Vec<Draw> {
+    let mut next_glyphs: Vec<Option<(f32, f32)>> = vec![None; items.len()];
+    let mut next_first = None;
+    for (idx, item) in items.iter().enumerate().rev() {
+        next_glyphs[idx] = next_first;
+        if let Draw::Glyphs { glyphs, ranges, .. } = item
+            && !ranges.is_empty()
+            && let Some(&(_, gx, base)) = glyphs.first()
+        {
+            next_first = Some((gx, base));
+        }
+    }
     let mut out = Vec::with_capacity(items.len());
-    for d in items {
+    for (item_idx, d) in items.into_iter().enumerate() {
         let Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, text, link, ranges, text_bg, x_scale } = d else {
             out.push(d);
             continue;
@@ -229,11 +240,15 @@ pub(super) fn upright_east_asian(items: Vec<Draw>) -> Vec<Draw> {
                     // font's comma or full stop is narrower than an em (about half an em in BIZ
                     // UDPGothic, two thirds in MS PGothic).
                     let own = || Some(face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale).filter(fits);
-                    // Its square: along the line, the advance to the next glyph when known, else
-                    // its own advance (it may end its run: after Latin text a comma is a run of its
-                    // own, in another face), else one em; from about 0.88 em above the baseline to
-                    // 0.12 em below it.
-                    let adv = glyphs.get(k + 1).map(|g| g.1 - gx).filter(fits).or_else(own).unwrap_or(size);
+                    // Its square: along the line, the advance to the next glyph (in this run or
+                    // the next run on the same baseline, preserving character spacing and
+                    // distributed alignment gaps) when known, else its own advance (at line end),
+                    // else one em; from about 0.88 em above the baseline to 0.12 em below it.
+                    let next_x = glyphs
+                        .get(k + 1)
+                        .map(|g| g.1)
+                        .or_else(|| next_glyphs.get(item_idx).copied().flatten().and_then(|(nx, nb)| ((nb - base).abs() < 0.01).then_some(nx)));
+                    let adv = next_x.map(|nx| nx - gx).filter(fits).or_else(own).unwrap_or(size);
                     let (cx, cy) = (gx + adv / 2.0, base - size * 0.38);
                     let mut g = piece(k, k + 1);
                     // The ideographic comma and full stop sit in the upper right of their square in
