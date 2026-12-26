@@ -14,7 +14,7 @@ pub struct RecoveryInfo {
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
-use desktop::{Applied, Request};
+use desktop::{Applied, CommandState, Request};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
     DocRecovery, InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, Recovery, Slot, in_place_dir, lock_in_place_registration, new_record_id,
@@ -64,6 +64,15 @@ impl Session {
         }
         false
     }
+    /// The worker may be idle while the session is waiting to apply a loaded
+    /// copy to the blank document that requested it.
+    pub fn recovery_waiting_for_document(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(r) = &self.recovery {
+            return matches!(r.command, CommandState::AwaitingRestore);
+        }
+        false
+    }
     pub fn recovery_retained_backup_count(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = &self.recovery {
@@ -74,7 +83,7 @@ impl Session {
     pub fn recovery_error(&self) -> Option<&str> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = &self.recovery {
-            return r.error.as_deref();
+            return r.warning();
         }
         None
     }
@@ -93,11 +102,16 @@ impl Session {
             if let Err(e) = r.tick(self.recovery_docs(), std::time::Instant::now()) {
                 r.error = Some(e);
             }
-            if let Some(e) = &r.error {
-                self.status = e.clone();
-            }
+            self.publish_recovery_status(&mut r);
             self.recovery = Some(r);
         }
+    }
+    /// A slot can retire while a write is in flight, even when password
+    /// cleanup or shutdown receives the answer before the next frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish_recovery_status(&mut self, r: &mut Recovery) {
+        r.failed_writes.retain(|id, _| self.recovery_slots().any(|(_, _, slot)| slot.id.as_ref() == Some(id)));
+        r.update_status(&mut self.status);
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_recovery(&mut self, r: &mut Recovery, e: desktop::Event) {
@@ -123,19 +137,26 @@ impl Session {
     fn open_held_restore(&mut self, r: &mut Recovery) {
         let Some((_, request)) = &r.held else { return };
         let request = *request;
-        if request.replace && self.is_open(request.document) && request.document != self.document_id() {
+        let can_replace = request.replace && self.recovery_target_matches(request.document, request.revision, request.password_revision);
+        if can_replace && request.document != self.document_id() {
             return;
         }
         let Some((snapshot, _)) = r.held.take() else { return };
         let id = snapshot.info.id.clone();
         if !request.replace {
             self.add_document(snapshot.document);
-        } else if request.document == self.document_id() && request.revision == self.rev() && self.password.is_none() {
+        } else if can_replace {
             self.set_document(snapshot.document);
             self.path = None;
         } else {
             r.error = Some("Recovery cancelled: the document changed while the copy was loading.".into());
+            if matches!(r.command, CommandState::AwaitingRestore) {
+                r.command = CommandState::Finished(r.error.clone());
+            }
             return;
+        }
+        if matches!(r.command, CommandState::AwaitingRestore) {
+            r.command = CommandState::Finished(None);
         }
         self.dirty = true;
         self.recovery_slot.adopt(id, self.rev());
@@ -156,9 +177,17 @@ impl Session {
     /// cleanly.
     pub fn finish_recovery(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
+        self.finish_recovery_with(|e| log::warn!("recovery: {e}"));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_recovery_with(&mut self, mut report: impl FnMut(&str)) {
         if let Some(mut r) = self.recovery.take() {
             if let Some(e) = r.receive(true) {
                 self.apply_recovery(&mut r, e);
+            }
+            // Applying the next worker result clears the previous operation's error.
+            if let Some(error) = r.error.as_deref() {
+                report(error);
             }
             let mut discards: Vec<(String, Option<u64>)> = r.take_closed().into_iter().map(|id| (id, None)).collect();
             discards.extend(self.recovery_docs().filter(|d| !d.wants_copy).filter_map(|d| d.slot.id.clone().map(|id| (id, Some(d.id)))));
@@ -167,9 +196,13 @@ impl Session {
                     Ok(e) => self.apply_recovery(&mut r, e),
                     Err(e) => r.error = Some(e),
                 }
+                if let Some(error) = r.error.as_deref() {
+                    report(error);
+                }
             }
-            if let Some(e) = &r.error {
-                log::warn!("recovery: {e}");
+            self.publish_recovery_status(&mut r);
+            for error in r.failed_writes.values() {
+                report(error);
             }
             self.recovery = Some(r);
         }
@@ -191,6 +224,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut r) = self.recovery.take() {
             let result = self.purge_recovery(&mut r);
+            self.publish_recovery_status(&mut r);
             self.recovery = Some(r);
             result.map_err(CmdError::Failed)?;
         }
@@ -222,8 +256,17 @@ impl Session {
         if restore.is_some() || discard.is_some() || reclaim.is_some() || v.get("refresh").is_some() {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let request =
-                    Request { document: self.document_id(), revision: self.rev(), replace: self.is_untouched_blank() && self.password.is_none() };
+                // A new explicit request would replace the pending restore's result.
+                // Polls and background work can still run while it waits.
+                if self.recovery_waiting_for_document() {
+                    return Err(CmdError::Failed("Switch back to the document where you started recovery to finish restoring it.".into()));
+                }
+                let request = Request {
+                    document: self.document_id(),
+                    revision: self.rev(),
+                    password_revision: self.password_rev(),
+                    replace: self.is_untouched_blank() && self.password.is_none(),
+                };
                 // Only listed copies: never one an open document keeps.
                 let listed = self.recovery_documents();
                 let known = |id: Option<&str>, what: &str| -> Result<String, CmdError> {
@@ -246,12 +289,22 @@ impl Session {
                 } else {
                     return Err(CmdError::Params("refresh must be true".into()));
                 }
+                r.command = CommandState::Queued;
             }
             #[cfg(target_arch = "wasm32")]
             return Err(CmdError::Disabled("local recovery is available on desktop only".into()));
         }
-        Ok(
-            json!({"enabled": self.recovery_ready(), "busy": self.recovery_busy(), "documents": self.recovery_documents(), "retainedBackupCount": self.recovery_retained_backup_count(), "error": self.recovery_error()}),
-        )
+        #[cfg(not(target_arch = "wasm32"))]
+        let (busy, error) = match self.recovery.as_ref().map(|r| &r.command) {
+            Some(CommandState::Queued | CommandState::AwaitingRestore) => (true, None),
+            Some(CommandState::Finished(error)) => (self.recovery_busy(), error.as_deref()),
+            _ => (self.recovery_busy(), self.recovery_error()),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (busy, error) = (false, None::<&str>);
+        Ok(json!({
+            "enabled": self.recovery_ready(), "busy": busy, "documents": self.recovery_documents(),
+            "retainedBackupCount": self.recovery_retained_backup_count(), "error": error, "warning": self.recovery_error(),
+        }))
     }
 }

@@ -544,6 +544,18 @@ impl Session {
         let _ = d;
     }
 
+    /// A pending restore can only replace its original, unchanged, unprotected target.
+    /// A password may have been set and removed between ticks without a text edit.
+    /// Check parked documents without activating them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn recovery_target_matches(&self, id: u64, revision: u64, password_revision: u64) -> bool {
+        if self.document_id == id {
+            self.rev == revision && self.password_rev == password_revision && self.password.is_none()
+        } else {
+            self.others.iter().any(|d| d.document_id == id && d.rev == revision && d.password_rev == password_revision && d.password.is_none())
+        }
+    }
+
     /// What recovery reads from every open document, the active one first, with each
     /// document's slot to update. Nothing is cloned or laid out.
     #[cfg(not(target_arch = "wasm32"))]

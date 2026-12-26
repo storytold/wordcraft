@@ -89,12 +89,18 @@ interval, English fallback for new labels, and no cloud, version-history or brow
 
 ## Commands and verification
 
-`file.recover={}` reads cached `{enabled,busy,documents,retainedBackupCount,error}`. Each document has `id`, `name`
+`file.recover={}` reads cached `{enabled,busy,documents,retainedBackupCount,error,warning}`. Each document has `id`, `name`
 and `savedAt`. `{"refresh":true}`, `{"restore":"id"}`, `{"discard":"id"}` and `{"reclaimBackups":true}` queue worker
-operations, and `restore`/`discard` accept only listed ids. Poll until `busy` is false; inspect `error` for failure.
-A restore asked for in an untouched blank document replaces it once that document is active,
-and is cancelled if the document changes or closes while the copy loads. Restores never open
-dialogs.
+operations, and `restore`/`discard` accept only listed ids. Poll until `busy` is false.
+Then `error` reports the last requested operation’s failure, or null on success. Background work
+does not overwrite that result. The separate `warning` field reports the current session warning,
+giving an unresolved automatic copy failure priority over a later command result. Before the
+first request, `error` also reports that warning.
+A restore requested in an untouched blank document waits for that document to become active.
+While it waits, `busy` stays true. Polls still work, but a new explicit operation is refused
+until the restore completes or is cancelled. Editing, password-protecting or closing the
+target cancels the restore even if another document is active or the password is removed
+before the next check. Restores never open dialogs.
 `ui.recoveryDiscard={"id":"id"}` opens confirmation; `{"answer":"discard"}` or
 `{"answer":"cancel"}` answers it. `ui.recoveryReclaim={}` opens the confirmation for reclaiming
 retained save backups; `{"answer":"reclaim"}` or `{"answer":"cancel"}` answers it.

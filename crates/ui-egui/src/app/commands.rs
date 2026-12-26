@@ -688,8 +688,11 @@ impl WordApp {
         if !self.session.status.is_empty() {
             // Engine messages are English; the catalog translates the ones it knows.
             let s = std::mem::take(&mut self.session.status);
-            let s = tl!(&s).to_string();
-            self.status(s);
+            // A recovery warning has its own lifetime. Copying it into a timed
+            // message would keep it visible even after a successful retry.
+            if self.session.recovery_error() != Some(s.as_str()) {
+                self.status(tl!(&s).to_string());
+            }
         }
         if matches!(id, "table.deleteTable")
             || (self.canvas.table_tool == Some(crate::table_pen::TableTool::Erase) && self.session.sel.focus.path.cell().is_none())

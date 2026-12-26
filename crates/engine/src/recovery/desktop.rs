@@ -1165,6 +1165,7 @@ pub(crate) struct Event {
 pub(crate) struct Request {
     pub document: u64,
     pub revision: u64,
+    pub password_revision: u64,
     pub replace: bool,
 }
 /// One open document's recovery state: the record its copy is kept in, the revision that copy
@@ -1238,6 +1239,15 @@ pub(crate) struct DocRecovery<'a> {
     pub path: Option<&'a Path>,
     pub slot: &'a mut Slot,
 }
+/// The last explicit file.recover request. Background jobs may run before the
+/// client polls again, so their errors must not replace the request's result.
+pub(super) enum CommandState {
+    None,
+    Queued,
+    AwaitingRestore,
+    Finished(Option<String>),
+}
+
 /// The process's recovery worker: one thread and one store for every open document, so records
 /// are locked once per process and the list of copies is the same whichever document is shown.
 pub(crate) struct Recovery {
@@ -1250,6 +1260,12 @@ pub(crate) struct Recovery {
     pub ready: bool,
     pub busy: bool,
     pub error: Option<String>,
+    pub(super) command: CommandState,
+    /// At most one job runs at a time. A scan or another record's write cannot
+    /// resolve an outstanding write failure, even for a parked document.
+    writing: Option<String>,
+    pub(super) failed_writes: BTreeMap<String, String>,
+    reported_error: Option<String>,
     alive: bool,
     refresh_pending: bool,
     /// Records of closed documents waiting to be deleted, and whether that is queued.
@@ -1348,6 +1364,10 @@ impl Recovery {
             ready: false,
             busy: true,
             error: None,
+            command: CommandState::None,
+            writing: None,
+            failed_writes: BTreeMap::new(),
+            reported_error: None,
             alive: true,
             refresh_pending: false,
             closed: Vec::new(),
@@ -1363,8 +1383,31 @@ impl Recovery {
         }
         self.tx.try_send(job).map_err(|e| e.to_string())?;
         self.busy = true;
-        self.error = None;
         Ok(())
+    }
+    pub fn warning(&self) -> Option<&str> {
+        // A completed command has its own result. Keep an outstanding copy failure visible
+        // even if another document's restore was cancelled and no further work is due.
+        self.failed_writes.values().next().map(String::as_str).or(self.error.as_deref())
+    }
+    /// A command can consume the previous warning or put its own message here.
+    /// Only replace an empty status or a warning we actually published.
+    pub fn update_status(&mut self, status: &mut String) {
+        if !status.is_empty() && self.reported_error.as_ref() != Some(status) {
+            self.reported_error = None;
+            return;
+        }
+        match self.warning() {
+            Some(warning) if status != warning => {
+                warning.clone_into(status);
+                self.reported_error = Some(status.clone());
+            }
+            None => {
+                status.clear();
+                self.reported_error = None;
+            }
+            _ => {}
+        }
     }
     /// The worker's answer to the job under way: waits for it when `block`, else only takes one
     /// that has arrived.
@@ -1391,6 +1434,9 @@ impl Recovery {
                 self.alive = false;
                 if self.error.is_none() {
                     self.error = Some("recovery worker is unavailable".into());
+                }
+                if matches!(self.command, CommandState::Queued) {
+                    self.command = CommandState::Finished(self.error.clone());
                 }
                 None
             }
@@ -1429,15 +1475,32 @@ impl Recovery {
     /// Take in what the worker reported: the record lists here, and what the session applies
     /// to its documents.
     pub fn apply(&mut self, e: Event) -> Applied {
+        if matches!(self.command, CommandState::Queued) {
+            self.command = match &e.outcome {
+                Ok(Outcome::Loaded(..)) => CommandState::AwaitingRestore,
+                result => CommandState::Finished(result.as_ref().err().cloned()),
+            };
+        }
+        self.error = None;
         match e.outcome {
-            Ok(Outcome::Done) => Applied::Nothing,
+            Ok(Outcome::Done) => {
+                if let Some(id) = self.writing.take() {
+                    self.failed_writes.remove(&id);
+                }
+                Applied::Nothing
+            }
             Ok(Outcome::Discarded(id)) => {
+                self.failed_writes.remove(&id);
                 self.closed.retain(|(c, _)| *c != id);
                 Applied::Discarded(id)
             }
             Ok(Outcome::Loaded(s, request)) => Applied::Loaded(s, request),
             Err(message) => {
-                self.error = Some(message);
+                if let Some(id) = self.writing.take() {
+                    self.failed_writes.insert(id, message);
+                } else {
+                    self.error = Some(message);
+                }
                 if let Some(id) = &e.discard {
                     // A closed document's copy that can't be deleted stays listed, for the user
                     // to restore or discard.
@@ -1489,6 +1552,7 @@ impl Recovery {
             let name = d.path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled draft".into());
             let info = RecoveryInfo { id: id.clone(), name, saved_at: crate::cmd::now_iso() };
             self.queue(Job::Save(Box::new(Snapshot { version: 1, info, generation: 0, document: d.doc.clone() }), d.id))?;
+            self.writing = Some(id.clone());
             d.slot.id = Some(id);
             d.slot.revision = Some(d.rev);
             d.slot.due = now + INTERVAL;

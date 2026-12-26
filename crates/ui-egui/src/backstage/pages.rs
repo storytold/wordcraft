@@ -31,7 +31,11 @@ pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
     if documents.is_empty() && app.session.recovery_ready() {
         let _ = Text::new(label("No recovery copies.")).show(ui);
     }
-    let busy = app.session.recovery_busy();
+    let waiting = app.session.recovery_waiting_for_document();
+    if waiting {
+        let _ = Text::new(label("Switch back to the document where you started recovery to finish restoring it.")).show(ui);
+    }
+    let busy = waiting || app.session.recovery_busy();
     for (at, doc) in documents.iter().enumerate() {
         let _ = Row::new().gap(Gap::Section).show(ui, |ui, _| {
             let _ = Text::new(doc.name.clone()).show(ui);

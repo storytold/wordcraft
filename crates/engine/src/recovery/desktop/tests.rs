@@ -328,6 +328,124 @@ fn snapshot_that_cannot_be_copied_is_not_retried_until_the_document_changes() {
 }
 
 #[test]
+fn recovery_warning_clears_only_after_the_failed_copy_succeeds() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "First draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    assert_eq!(s.status, warning);
+    // The desktop takes command feedback out of the session after a command.
+    assert_eq!(std::mem::take(&mut s.status), warning);
+    s.recovery_tick();
+    assert_eq!(s.status, warning);
+    let first = s.document_id();
+    s.run("file.new", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Other draft"})).unwrap();
+    save_now(&mut s);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+    s.activate(first).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    due_now(&mut s);
+    s.recovery_tick();
+    assert!(s.recovery_busy());
+    assert_eq!(s.status, warning);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+    settle(&mut s);
+    assert_eq!(s.recovery_error(), None);
+    assert!(s.status.is_empty());
+}
+
+#[test]
+fn a_late_write_failure_does_not_follow_a_replaced_document() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Old draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    due_now(&mut s);
+    s.recovery_tick();
+    assert!(s.recovery_busy());
+    s.set_document(Document::from_text("Replacement"));
+    settle(&mut s);
+    assert_eq!(s.recovery_error(), None);
+}
+
+#[test]
+fn blocking_cleanup_ignores_a_replaced_drafts_late_failure() {
+    for protect in [true, false] {
+        let t = Temp::new();
+        let mut s = session(&t.0);
+        s.run("text.insert", &json!({"text": "Old draft"})).unwrap();
+        s.doc.last_section.page_w = f32::NAN;
+        due_now(&mut s);
+        s.recovery_tick();
+        assert!(s.recovery_busy());
+        s.set_document(Document::from_text("Replacement"));
+        if protect {
+            s.clear_recovery_before_password().unwrap();
+        } else {
+            s.finish_recovery();
+        }
+        assert_eq!(s.recovery_error(), None);
+        assert!(s.status.is_empty());
+    }
+}
+
+#[test]
+fn a_warning_waits_for_a_command_message_then_returns_after_consumption() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    s.status = "Command result".into();
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    assert_eq!(std::mem::take(&mut s.status), "Command result");
+    s.recovery_tick();
+    assert_eq!(std::mem::take(&mut s.status), warning);
+    s.recovery_tick();
+    assert_eq!(s.status, warning);
+}
+
+#[test]
+fn polling_a_successful_discard_separates_another_drafts_write_warning() {
+    let t = Temp::new();
+    let id = new_id().unwrap();
+    Store::new(t.0.clone()).unwrap().save(snapshot(&id, "Other draft")).unwrap();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Current draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    s.run("file.recover", &json!({"discard": id})).unwrap();
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(result["busy"], false);
+    assert!(result["documents"].as_array().unwrap().is_empty());
+    assert!(result["error"].is_null());
+    assert_eq!(result["warning"], warning);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+}
+
+#[test]
+fn recovery_retry_preserves_a_newer_status() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    assert!(s.recovery_error().is_some());
+    s.run("edit.undo", &json!({})).unwrap();
+    s.status = "A newer message".into();
+    s.recovery_tick();
+    assert_eq!(s.status, "A newer message");
+    save_now(&mut s);
+    assert_eq!(s.recovery_error(), None);
+    assert_eq!(s.status, "A newer message");
+}
+
+#[test]
 fn failed_pruning_cannot_push_a_record_beyond_the_discovery_limit() {
     let t = Temp::new();
     let id = new_id().unwrap();
@@ -465,6 +583,30 @@ fn password_barrier_clears_in_flight_plaintext_and_blocks_new_copies() {
 }
 
 #[test]
+fn shutdown_reports_cleanup_failure_alongside_another_drafts_write_warning() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Saved work"})).unwrap();
+    save_now(&mut s);
+    let dir = t.0.join(records(&t.0).remove(0));
+    fs::write(dir.join("unexpected"), b"unexpected").unwrap();
+    let first = s.document_id();
+    s.run("file.new", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Other draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    s.with_document(first, |s| s.dirty = false).unwrap();
+    let mut messages = Vec::new();
+    s.finish_recovery_with(|error| messages.push(error.to_owned()));
+    let cleanup = s.recovery.as_ref().unwrap().error.as_ref().expect("unexpected file blocks cleanup");
+    assert_ne!(cleanup, &warning);
+    assert!(messages.contains(cleanup), "the shutdown log needs the discard error");
+    assert!(messages.contains(&warning));
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+}
+
+#[test]
 fn failed_password_cleanup_rejects_protection_and_preserves_snapshot() {
     let t = Temp::new();
     let mut s = session(&t.0);
@@ -495,6 +637,9 @@ fn delayed_restore_cannot_replace_new_edits() {
     settle(&mut s);
     assert_eq!(s.doc.plain_text(StoryRef::Body), "New work");
     assert!(s.recovery_error().unwrap().contains("document changed"));
+    let failure = s.recovery_error().unwrap().to_owned();
+    save_now(&mut s);
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["error"], failure);
 }
 
 /// A restore asked for in one document lands in that document, even when another document
@@ -515,11 +660,123 @@ fn delayed_restore_lands_in_the_document_that_asked_for_it() {
     s.run("text.insert", &json!({"text": "Other work"})).unwrap();
     settle(&mut s);
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Other work", "the active document is left alone");
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["busy"], true, "the requested restore is still pending");
     s.activate(first).unwrap();
     settle(&mut s);
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["busy"], false);
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Saved draft");
     assert_eq!(s.with_document(second, |s| s.doc.plain_text(StoryRef::Body)).unwrap(), "Other work");
     assert_eq!(s.documents().len(), 2);
+}
+
+fn waiting_for_inactive_target(root: &Path) -> (Session, u64, String) {
+    let id = new_id().unwrap();
+    Store::new(root.to_owned()).unwrap().save(snapshot(&id, "Saved draft")).unwrap();
+    let mut s = session(root);
+    let target = s.document_id();
+    s.run("file.recover", &json!({"restore": id})).unwrap();
+    s.run("file.new", &json!({})).unwrap();
+    settle(&mut s);
+    assert_eq!(s.run("file.recover", &json!({})).unwrap()["busy"], true);
+    (s, target, id)
+}
+
+#[test]
+fn changing_an_inactive_restore_target_releases_recovery_without_switching_documents() {
+    let t = Temp::new();
+    let (mut s, target, id) = waiting_for_inactive_target(&t.0);
+    let active = s.document_id();
+    s.with_document(target, |s| s.run("text.insert", &json!({"text": "New work"})).unwrap()).unwrap();
+    assert_eq!(s.document_id(), active);
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(result["busy"], false, "{result}");
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+    assert_eq!(s.document_id(), active);
+
+    s.run("file.recover", &json!({"refresh": true})).unwrap();
+    settle(&mut s);
+    assert!(s.recovery_documents().iter().any(|copy| copy.id == id));
+    s.run("file.recover", &json!({"discard": id})).unwrap();
+    settle(&mut s);
+    assert!(!s.recovery_documents().iter().any(|copy| copy.id == id));
+    s.activate(target).unwrap();
+    settle(&mut s);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "New work");
+}
+
+#[test]
+fn protecting_an_inactive_restore_target_cancels_even_without_a_text_edit() {
+    let t = Temp::new();
+    let (mut s, target, _) = waiting_for_inactive_target(&t.0);
+    let active = s.document_id();
+    s.with_document(target, |s| s.run("file.encrypt", &json!({"password": "synthetic-password"})).unwrap()).unwrap();
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(result["busy"], false, "{result}");
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+    assert_eq!(s.document_id(), active);
+    assert!(s.with_document(target, |s| s.password.is_some()).unwrap());
+}
+
+#[test]
+fn removing_a_new_password_before_the_next_tick_does_not_revive_a_restore() {
+    for reactivate in [false, true] {
+        let t = Temp::new();
+        let (mut s, target, id) = waiting_for_inactive_target(&t.0);
+        s.with_document(target, |s| {
+            s.run("file.encrypt", &json!({"password": "synthetic-password"})).unwrap();
+            s.run("file.encrypt", &json!({"password": null})).unwrap();
+        })
+        .unwrap();
+        if reactivate {
+            s.activate(target).unwrap();
+        }
+        settle(&mut s);
+        let result = s.run("file.recover", &json!({})).unwrap();
+        assert_eq!(result["busy"], false, "{result}");
+        assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+        assert!(s.recovery_documents().iter().any(|copy| copy.id == id));
+        assert!(s.with_document(target, |s| s.doc.plain_text(StoryRef::Body).is_empty()).unwrap());
+    }
+}
+
+#[test]
+fn cancelling_a_restore_does_not_hide_another_drafts_failed_copy() {
+    let t = Temp::new();
+    let (mut s, target, _) = waiting_for_inactive_target(&t.0);
+    s.run("text.insert", &json!({"text": "Other draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    s.close_document(target).unwrap();
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+    assert_eq!(result["warning"], warning);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+    s.doc.last_section.page_w = 612.0;
+    s.run("text.insert", &json!({"text": "!"})).unwrap();
+    save_now(&mut s);
+    let retry = s.run("file.recover", &json!({})).unwrap();
+    assert!(retry["warning"].is_null());
+    assert_eq!(retry["error"], result["error"]);
+}
+
+#[test]
+fn a_refresh_cannot_replace_the_result_of_a_restore_waiting_for_its_document() {
+    let t = Temp::new();
+    let (mut s, target, _) = waiting_for_inactive_target(&t.0);
+    let refresh = s.run("file.recover", &json!({"refresh": true}));
+    s.close_document(target).unwrap();
+    settle(&mut s);
+    let result = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(result["busy"], false);
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+    assert!(refresh.is_err(), "only a poll can proceed while the restore is pending");
+    s.run("file.recover", &json!({"refresh": true})).unwrap();
+    settle(&mut s);
+    assert!(s.run("file.recover", &json!({})).unwrap()["error"].is_null());
 }
 
 #[test]

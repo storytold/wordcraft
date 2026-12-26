@@ -298,6 +298,107 @@ fn recovery_does_not_replace_an_explicitly_opened_file() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn cancelled_recovery() -> (egui_kittest::Harness<'static, WordApp>, std::path::PathBuf) {
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    h.get_by_label("Continue without restoring").click();
+    h.run_steps(4);
+    let app = h.state_mut();
+    let id = app.session.recovery_documents()[0].id.clone();
+    app.session.run("file.recover", &json!({"restore": id})).unwrap();
+    app.session.run("text.insert", &json!({"text": "New work"})).unwrap();
+    settle_recovery(&mut h);
+    (h, root)
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_warning_survives_a_transient_message_and_clears_on_success() {
+    let (mut h, root) = cancelled_recovery();
+    let app = h.state_mut();
+    let warning = app.session.recovery_error().unwrap().to_owned();
+    app.run("text.insert", json!({"text": "!"})).unwrap();
+    app.status("Command result");
+    assert_eq!(app.status_message().unwrap().text.as_str(), "Command result");
+    app.status.as_mut().unwrap().until = 0.0;
+    assert_eq!(app.status_message().unwrap().text.as_str(), warning);
+    h.run_steps(4);
+    assert!(h.query_by_label(warning.as_str()).is_some());
+    h.state_mut().run("file.recover", json!({"refresh": true})).unwrap();
+    settle_recovery(&mut h);
+    assert!(h.state().session.recovery_error().is_none());
+    assert!(h.query_by_label(warning.as_str()).is_none());
+    assert!(h.state().status_message().is_none());
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_warning_and_paused_comment_are_both_visible_after_command_feedback() {
+    let (mut h, root) = cancelled_recovery();
+    let app = h.state_mut();
+    let warning = app.session.recovery_error().unwrap().to_owned();
+    let id = app.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    app.run("review.resolveComment", json!({"id": id, "value": true})).unwrap();
+    app.run("review.resolveComment", json!({"id": id, "value": false})).unwrap();
+    crate::panes::set_comment_draft(app, id, "Unfinished edit".into());
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(crate::panes::resolved_comment_draft(app), Some(id));
+    let paused = "Comment edits paused. Reopen the comment with the draft.";
+    app.status("Command result");
+    h.run_steps(3);
+    h.get_by_label("Command result");
+    assert!(h.query_by_label(paused).is_none());
+    assert!(h.query_by_label(warning.as_str()).is_none());
+
+    h.state_mut().status.as_mut().unwrap().until = 0.0;
+    h.run_steps(4);
+    let recovery = h.get_by_label(warning.as_str()).rect();
+    let draft = h.get_by_label(paused).rect();
+    assert!(draft.is_positive() && recovery.is_positive() && !draft.intersects(recovery));
+    let ctx = h.ctx.clone();
+    assert_eq!(crate::control::inspect(h.state_mut(), &ctx)["status"]["text"], warning);
+
+    h.state_mut().run("file.recover", json!({"refresh": true})).unwrap();
+    settle_recovery(&mut h);
+    assert!(h.query_by_label(warning.as_str()).is_none());
+    h.get_by_label(paused);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_actions_wait_while_another_document_has_a_pending_restore() {
+    use egui_kittest::kittest::NodeT;
+
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    let app = h.state_mut();
+    let target = app.session.document_id();
+    let id = app.session.recovery_documents()[0].id.clone();
+    app.session.run("file.recover", &json!({"restore": id})).unwrap();
+    app.session.run("file.new", &json!({})).unwrap();
+    settle_recovery(&mut h);
+    h.state_mut().run("file.recover", json!({})).unwrap();
+    h.run_steps(4);
+    for action in ["Refresh", "Restore", "Discard…"] {
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, action).accesskit_node().is_disabled(), "{action}");
+    }
+    h.state_mut().run("view.switchWindows", json!({"id": target})).unwrap();
+    settle_recovery(&mut h);
+    h.state_mut().run("file.recover", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(!h.get_by_label("Refresh").accesskit_node().is_disabled());
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_page_keeps_dismissed_copies_and_confirms_discard() {
