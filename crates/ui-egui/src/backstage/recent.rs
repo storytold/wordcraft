@@ -16,34 +16,46 @@ use craft::ui::style::{DataColor, rgba_color};
 use egui::{Color32, Rect, Shape, Stroke, Ui, vec2};
 use wordcraft_engine::{file_access, io};
 
-type Stamps = HashMap<PathBuf, SystemTime>;
+/// A confirmed missing path is distinct from an unavailable or unsupported metadata read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileDetail {
+    Modified(SystemTime),
+    Missing,
+    Unknown,
+}
+
+type Stamps = HashMap<PathBuf, FileDetail>;
 
 /// Skip relative paths, UNC shares and non-regular entries. On Windows also skip reparse points and offline placeholders.
-fn stamp(path: &Path) -> Option<SystemTime> {
-    if file_access::current().is_some() || !path.is_absolute() || path.to_str()?.starts_with("//") {
-        return None;
+fn stamp(path: &Path) -> FileDetail {
+    if file_access::current().is_some() || !path.is_absolute() || path.to_str().is_none_or(|name| name.starts_with("//")) {
+        return FileDetail::Unknown;
     }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
-        let Some(Component::Prefix(prefix)) = path.components().next() else { return None };
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return FileDetail::Unknown };
         if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
-            return None;
+            return FileDetail::Unknown;
         }
     }
-    let meta = path.symlink_metadata().ok()?;
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return FileDetail::Missing,
+        Err(_) => return FileDetail::Unknown,
+    };
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         // Reparse point, offline, recall on open, recall on data access.
         if meta.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0 {
-            return None;
+            return FileDetail::Unknown;
         }
     }
-    meta.is_file().then_some(meta.modified().ok()?)
+    if meta.is_file() { meta.modified().map_or(FileDetail::Unknown, FileDetail::Modified) } else { FileDetail::Unknown }
 }
 
-type Reading = (PathBuf, Option<SystemTime>);
+type Reading = (PathBuf, FileDetail);
 
 /// The paths a worker is reading now, across every scan. A read that never returns (an unreachable mount) keeps
 /// its entry, so later scans skip that path instead of starting another thread that would block on it too.
@@ -104,6 +116,11 @@ fn wake(ctx: &egui::Context, viewports: &Mutex<Vec<egui::ViewportId>>) {
 }
 
 impl Details {
+    /// Whether the background metadata read confirmed that the displayed file is missing.
+    pub(super) fn is_missing(&self, path: &Path) -> bool {
+        self.stamps.get(path) == Some(&FileDetail::Missing)
+    }
+
     fn refresh(&mut self, ctx: &egui::Context, paths: &[String], agent_linked: bool, viewports: Vec<egui::ViewportId>) -> &Stamps {
         // Agents can inspect ordinary frames too. The worker inherits no thread-local roots,
         // and a path check followed by a separate stat would race a link replacement.
@@ -123,8 +140,8 @@ impl Details {
         let feed = self.feed.get_or_insert_with(Feed::new);
         while let Ok((path, time)) = feed.results.try_recv() {
             match time {
-                Some(time) => self.stamps.insert(path, time),
-                None => self.stamps.remove(&path),
+                FileDetail::Unknown => self.stamps.remove(&path),
+                detail => self.stamps.insert(path, detail),
             };
         }
         // The next scan is due by the clock, not when the last one is seen to end: a read that hangs
@@ -176,11 +193,14 @@ pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> Vec<RecentFile> {
     paths.iter().map(|path| row(path, stamps.get(Path::new(path)).copied(), &env, now)).collect()
 }
 
-fn row(path: &str, info: Option<SystemTime>, env: &Env, now: SystemTime) -> RecentFile {
+fn row(path: &str, info: Option<FileDetail>, env: &Env, now: SystemTime) -> RecentFile {
     let name = Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
     let file = RecentFile::new(path, name);
-    let Some(info) = info else { return file };
-    file.note(modified(env, info, now))
+    match info {
+        Some(FileDetail::Modified(time)) => file.note(modified(env, time, now)),
+        Some(FileDetail::Missing) => file.note(tl!("File not found")),
+        _ => file,
+    }
 }
 
 fn modified(env: &Env, time: SystemTime, now: SystemTime) -> String {
@@ -264,20 +284,24 @@ mod tests {
         let info = SystemTime::UNIX_EPOCH + Duration::from_secs(1_680_000_000);
         let local = DateTime::from_system(info, TimeZone::Local);
         let now = info + Duration::from_secs(86_400);
-        let file = row("docs/report.docx", Some(info), &env, now);
+        let file = row("docs/report.docx", Some(FileDetail::Modified(info)), &env, now);
         assert_eq!(file.name, "report.docx");
         let date = env.dates().format(local, DateStyle { date: Some(DateLength::Short), time: None });
         assert_eq!(file.note.as_deref(), Some(date.as_str()));
         assert_eq!(modified(&env, info, info - Duration::from_secs(3600)), date);
         assert_eq!((file.opened, file.created), (None, None));
         assert!(row("missing.docx", None, &env, now).note.is_none());
+        let missing = row("docs/report.docx", Some(FileDetail::Missing), &env, now);
+        assert_eq!(missing.path, file.path);
+        assert_eq!(missing.name, file.name);
+        assert_eq!(missing.note.as_deref(), Some(tl!("File not found")));
     }
 
     #[test]
     fn recent_modifications_use_the_short_forms_until_a_day_has_passed() {
         let env = Env::of_root(&egui::Context::default());
         let info = SystemTime::UNIX_EPOCH + Duration::from_millis(1_680_000_000_750);
-        let at = |age| row("notes.txt", Some(info), &env, info + Duration::from_secs(age));
+        let at = |age| row("notes.txt", Some(FileDetail::Modified(info)), &env, info + Duration::from_secs(age));
         for age in [0, 59, 60, 32 * 60, 3599, 3600, 86_399] {
             let file = at(age);
             assert_eq!(file.note, Some(env.relative_age(age, AgeStyle::Short)));
@@ -292,9 +316,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn clearing_the_list_discards_even_a_completed_pending_snapshot() {
         let mut details = Details { paths: Arc::from(["old.docx".into()]), ..Default::default() };
-        details.stamps.insert("old.docx".into(), SystemTime::UNIX_EPOCH);
+        details.stamps.insert("old.docx".into(), FileDetail::Modified(SystemTime::UNIX_EPOCH));
         let feed = Feed::new();
-        feed.send.send(("old.docx".into(), Some(SystemTime::UNIX_EPOCH))).unwrap();
+        feed.send.send(("old.docx".into(), FileDetail::Modified(SystemTime::UNIX_EPOCH))).unwrap();
         details.feed = Some(feed);
         assert!(details.refresh(&egui::Context::default(), &[], false, vec![]).is_empty());
         assert!(details.feed.is_none());
@@ -305,7 +329,7 @@ mod tests {
         let mut details = Details::default();
         let roots = file_access::AutomationRoots::none();
         let path = "report.docx".to_string();
-        details.stamps.insert(path.clone().into(), SystemTime::UNIX_EPOCH);
+        details.stamps.insert(path.clone().into(), FileDetail::Modified(SystemTime::UNIX_EPOCH));
         file_access::confine(Some(&roots), || {
             assert!(details.refresh(&egui::Context::default(), &[path], false, vec![]).is_empty());
             assert!(details.feed.is_none());
@@ -329,13 +353,13 @@ mod tests {
         // No scan is due, so only the results sent below arrive.
         details.next = 1e9;
         // A second file is still pending when the first date becomes available.
-        send.send((path.clone(), Some(SystemTime::UNIX_EPOCH))).unwrap();
+        send.send((path.clone(), FileDetail::Modified(SystemTime::UNIX_EPOCH))).unwrap();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(files(ui, &mut app)[0].note.is_some());
         })
         .drop_without_applying_deltas();
 
-        send.send(("slow.docx".into(), Some(SystemTime::UNIX_EPOCH))).unwrap();
+        send.send(("slow.docx".into(), FileDetail::Modified(SystemTime::UNIX_EPOCH))).unwrap();
         app = app.with_agents(crate::agents::Agents::confined_for_test());
         ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(file_access::current().is_none() && app.agent_roots().is_some());
@@ -343,9 +367,48 @@ mod tests {
             assert!(app.recent_details.paths.is_empty() && app.recent_details.stamps.is_empty());
             assert!(app.recent_details.feed.is_none());
             assert!(worker.upgrade().is_none(), "an older worker cannot start another read");
-            assert!(send.send((path.clone(), None)).is_err(), "nor publish a late result");
+            assert!(send.send((path.clone(), FileDetail::Missing)).is_err(), "nor publish a late result");
         })
         .drop_without_applying_deltas();
+    }
+
+    /// Deletion and restoration are observed without changing the recent entry.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recent_availability_follows_file_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordcraft-recent-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("synthetic.docx");
+        assert_eq!(stamp(&path), FileDetail::Missing);
+        std::fs::write(&path, b"synthetic").unwrap();
+        assert!(matches!(stamp(&path), FileDetail::Modified(_)));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(stamp(&path), FileDetail::Missing);
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(stamp(Path::new("relative.docx")), FileDetail::Unknown);
+    }
+
+    /// Finished missing-file results arrive even when other reads remain pending.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recent_missing_results_arrive_while_other_paths_are_pending() {
+        let paths = vec!["ready.docx".to_string(), "slow.docx".to_string()];
+        let mut details = Details { paths: paths.clone().into(), next: 1e9, ..Default::default() };
+        let feed = Feed::new();
+        feed.send.send(("ready.docx".into(), FileDetail::Missing)).unwrap();
+        let send = feed.send.clone();
+        details.feed = Some(feed);
+        let ctx = egui::Context::default();
+        details.refresh(&ctx, &paths, false, vec![]);
+        assert!(details.is_missing(Path::new("ready.docx")));
+        assert!(!details.is_missing(Path::new("slow.docx")));
+        send.send(("ready.docx".into(), FileDetail::Unknown)).unwrap();
+        details.refresh(&ctx, &paths, false, vec![]);
+        assert!(!details.is_missing(Path::new("ready.docx")));
     }
 
     #[test]
