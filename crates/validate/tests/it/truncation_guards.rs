@@ -4848,3 +4848,110 @@ fn fix3_finding6_root_loss_and_malformed_root_controls() {
     );
     assert_eq!(mixed_slash_report.verdict, Verdict::Fail);
 }
+
+/// PR #8303 fix round 4: with `_rels/.rels` omitted, two fully read unrelated padding files
+/// differing only by a leading slash (`pad/a.bin` and `/pad/a.bin`, in either order) must keep
+/// `customXml/item1.xml`'s `XML-DOCTYPE` at `Warning` across 8 records, 20,000 distinct keys
+/// (complete directory), and 20,001 distinct keys (truncated directory), matching base `ca71bcc95`
+/// and two exact copies of `pad/a.bin`. Actual root loss alongside the same unrelated slash pair
+/// must still grade `Error / Fail`.
+#[test]
+fn fix4_finding6_omitted_root_unrelated_slash_pair_and_cap_controls() {
+    let assert_item_warning = |label: &str, report: &wordcraft_validate::Report| {
+        assert!(fix2_has_rule(report, "PKG-DUP-ENTRY"), "{label}: expected PKG-DUP-ENTRY: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: package still fails on PKG-DUP-ENTRY: {report:?}");
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on customXml/item1.xml: {report:?}"));
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: unrelated slash collision with omitted root must keep DOCTYPE Warning: {f:?}"
+        );
+        assert!(!f.message.contains("see corpus/EVIDENCE.md"), "{label}: must use UNMEASURED message: {f:?}");
+    };
+
+    // 1. 8-record slash pair in both orders (no `_rels/.rels`).
+    for (label, first, second) in [("8-record plain-then-slash", "pad/a.bin", "/pad/a.bin"), ("8-record slash-then-plain", "/pad/a.bin", "pad/a.bin")]
+    {
+        let mut entries = fix3_disconnected_orphan_custom_xml_base();
+        entries.push((first.to_string(), Vec::new()));
+        entries.push((second.to_string(), Vec::new()));
+        assert_eq!(entries.len(), 8);
+        assert_item_warning(label, &validate_bytes(&stored_zip(&entries)));
+    }
+
+    // 2. Filled to 20,000 distinct keys (complete directory) and 20,001 distinct keys (truncated).
+    for (label, target_len) in [("20000-record slash pair", ENTRY_LIMIT), ("20001-record slash pair", ENTRY_LIMIT + 1)] {
+        let mut entries = fix3_disconnected_orphan_custom_xml_base();
+        entries.push(("pad/a.bin".to_string(), Vec::new()));
+        entries.push(("/pad/a.bin".to_string(), Vec::new()));
+        let pad = target_len - entries.len();
+        push_bin_fillers(&mut entries, pad);
+        assert_eq!(entries.len(), target_len);
+        assert_item_warning(label, &validate_bytes(&stored_zip(&entries)));
+    }
+
+    // 3. Control: two exact copies of `pad/a.bin` (8 records total) keeps Warning.
+    let mut exact_dup_entries = fix3_disconnected_orphan_custom_xml_base();
+    exact_dup_entries.push(("pad/a.bin".to_string(), Vec::new()));
+    exact_dup_entries.push(("pad/b.bin".to_string(), Vec::new()));
+    let exact_dup_zip = common::replace_all(&stored_zip(&exact_dup_entries), b"pad/b.bin", b"pad/a.bin");
+    assert_item_warning("8-record exact pad/a.bin dup", &validate_bytes(&exact_dup_zip));
+
+    // 4. Control: unrelated slash pair + exact duplicate of `pad/a.bin` (9 records, complete
+    //    directory) also keeps Warning (no 20,000 -> 20,001 cap-crossing discontinuity).
+    let mut mixed_pad_entries = fix3_disconnected_orphan_custom_xml_base();
+    mixed_pad_entries.push(("pad/a.bin".to_string(), Vec::new()));
+    mixed_pad_entries.push(("/pad/a.bin".to_string(), Vec::new()));
+    mixed_pad_entries.push(("pad/b.bin".to_string(), Vec::new()));
+    let mixed_pad_zip = common::replace_all(&stored_zip(&mixed_pad_entries), b"pad/b.bin", b"pad/a.bin");
+    assert_item_warning("9-record slash pair + exact pad/a.bin dup", &validate_bytes(&mixed_pad_zip));
+
+    // 5. Positive control: unrelated slash pair + exact reader-collapsed duplicate `_rels/.rels`
+    //    must still seed and grade Error / Fail.
+    let mut root_dup_entries = fix3_disconnected_orphan_custom_xml_base();
+    root_dup_entries.push(("pad/a.bin".to_string(), Vec::new()));
+    root_dup_entries.push(("/pad/a.bin".to_string(), Vec::new()));
+    root_dup_entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    root_dup_entries.push(("_rels/.xels".to_string(), common::rels_xml("")));
+    let root_dup_zip = common::replace_all(&stored_zip(&root_dup_entries), b"_rels/.xels", b"_rels/.rels");
+    let root_dup_report = validate_bytes(&root_dup_zip);
+    let f_root_dup = root_dup_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("slash pair + root dup: expected XML-DOCTYPE: {root_dup_report:?}"));
+    assert_eq!(
+        (f_root_dup.severity, f_root_dup.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "unrelated slash pair + reader-collapsed _rels/.rels must preserve Error: {f_root_dup:?}"
+    );
+    assert!(f_root_dup.message.contains("see corpus/EVIDENCE.md"), "{f_root_dup:?}");
+    assert_eq!(root_dup_report.verdict, Verdict::Fail);
+
+    // 6. Positive control: unrelated slash pair + suffix `///_ReLs/.rELS` (20,001 keys) must
+    //    still seed and grade Error / Fail.
+    let mut suffix_root_entries = fix3_disconnected_orphan_custom_xml_base();
+    suffix_root_entries.push(("pad/a.bin".to_string(), Vec::new()));
+    suffix_root_entries.push(("/pad/a.bin".to_string(), Vec::new()));
+    let pad = ENTRY_LIMIT - suffix_root_entries.len();
+    push_bin_fillers(&mut suffix_root_entries, pad);
+    suffix_root_entries.push(("///_ReLs/.rELS".to_string(), common::package_rels_xml()));
+    assert_eq!(suffix_root_entries.len(), ENTRY_LIMIT + 1);
+    let suffix_root_report = validate_bytes(&stored_zip(&suffix_root_entries));
+    let f_suffix_root = suffix_root_report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+        .unwrap_or_else(|| panic!("slash pair + suffix root: expected XML-DOCTYPE: {suffix_root_report:?}"));
+    assert_eq!(
+        (f_suffix_root.severity, f_suffix_root.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "unrelated slash pair + suffix ///_ReLs/.rELS must preserve Error: {f_suffix_root:?}"
+    );
+    assert!(f_suffix_root.message.contains("see corpus/EVIDENCE.md"), "{f_suffix_root:?}");
+    assert_eq!(suffix_root_report.verdict, Verdict::Fail);
+}

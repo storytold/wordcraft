@@ -590,6 +590,8 @@ fn package_indexes_preserve_case_twin_and_leading_slash_semantics() {
     assert!(part_reached(&pkg, "word/charts/chart1.xml"));
     assert!(part_reached(&pkg, "/WORD/charts/chart1.xml"));
     assert!(!part_reached(&pkg, "word/charts/chart2.xml"));
+}
+
 /// Build a deflated ZIP with a collapsed duplicate `word/_rels/document.xml.rels`: the first
 /// record carries both `aFChunk` (`a`) and `customXml` (`b`) targeting the embedded-DOCX bytes in
 /// `word/chunk.xml`, while the trailing duplicate record carries only `aFChunk` (`a`). With

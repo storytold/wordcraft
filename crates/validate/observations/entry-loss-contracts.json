@@ -23,6 +23,7 @@
     "producer mut unknown_unreadable = false",
     "unknown_unreadable = true",
     "unknown_unreadable |= directory_disagreement",
+    "! unknown_unreadable && reconciled_slash_only",
     "unknown_unreadable |= unexplained",
     "unknown_unreadable",
     "! content_types_present && ! entries_truncated",
@@ -34,6 +35,9 @@
     "! entries_truncated && ! unknown_unreadable && ! directory_truncated",
     "entries_truncated",
     "unknown_unreadable"
+  ],
+  "package.rs::identity_incomplete_for": [
+    "self . identity_incomplete && (! self . identity_reconciled_slash_only || self . entries_truncated || self . directory_truncated || self . collapsed_names . iter () . any (| n | n . eq_ignore_ascii_case (key)))"
   ],
   "package.rs::settings_discovery_incomplete": [
     "pkg . entries_truncated",
@@ -54,8 +58,5 @@
   ],
   "lib.rs::check_part_refs": [
     "! values . is_empty () && (pkg . identity_incomplete || pkg . indexed_parts (part) . iter () . any (| v | v . entry_index . is_none ()) || pkg . indexed_parts (& rels_name) . iter () . any (| v | v . entry_index . is_none ()) || pkg . has_unexamined_duplicate (part) || pkg . has_unexamined_duplicate (& rels_name))"
-  ],
-  "lib.rs::established_custom_xml_targets": [
-    "pkg . identity_incomplete || root_in_suffix"
   ]
 }

@@ -2384,7 +2384,7 @@ fn report_duplicate_rel_ids(rp: &RelsPart, acc: &mut Acc) {
 fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletion {
     observation_contract! {
         rules: "REL-REF-MISSING";
-        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*2,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*2,field.entry_index*2,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2770,7 +2770,7 @@ fn variant_consumption<'a>(
 ) -> VariantConsumption<'a> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*2,access.is_complete*1,access.prefix*5,field.collapsed_names*1,field.content_types*1,field.entry_consumption*1,field.native_ids*1,field.skipped_ids*1,type.HashSet*2,type.Observed*2";
+        collections: "access.into_complete_set*2,access.is_complete*1,access.prefix*5,field.collapsed_names*1,field.content_types*1,field.entry_consumption*1,field.entry_index*1,field.native_ids*1,field.skipped_ids*1,type.HashSet*2,type.Observed*2";
         scope: "consumption observation for one stored case-variant owner spelling and exemption tier qualified against the active relationships body";
         loss: "owner past entry budget, unreadable/unscanned XML, unexamined duplicate record, or budget-capped scan";
         fallback: "return Incomplete for this variant so set evaluation cannot manufacture a false exemption or false mismatch";
@@ -2889,7 +2889,7 @@ fn intersect_consumption_tier(
 fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart, bindings: &package::RelationshipBindings<'_>) -> BodyConsumption {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,lookup.entry_by_name*1";
+        collections: "field.content_types*1,field.entry_index*1,lookup.entry_by_name*1";
         scope: "all case-variant owners for one relationships part from the canonical package name index";
         loss: "missing or straddling case-variant owner, unreadable/capped XML scan, or unexamined duplicate";
         fallback: "withhold on straddling collision or when no complete owner proves non-consumption";
@@ -3580,7 +3580,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
 fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,lookup.entry_by_name*1";
+        collections: "field.rels*2,lookup.entry_by_name*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3707,7 +3707,7 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
 fn part_has_unexamined_duplicate(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.collapsed_names*1";
+        collections: "field.collapsed_names*1,field.entry_index*1";
         scope: "competing or unexamined archive records for one canonical part name";
         loss: "reader-collapsed prefix duplicate, unexamined raw-directory duplicate, or entry-suffix spelling";
         fallback: "return true so dependent absence joins withhold rather than judge one competing body";
@@ -5603,10 +5603,10 @@ fn is_canonical_rels_name(rels_name: &str) -> bool {
 fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.entry_names*1,field.rels*5,lookup.content_unavailable*1,type.HashMap*2,type.HashSet*2,type.Vec*3";
+        collections: "field.entry_index*1,field.entry_names*1,field.rels*5,lookup.content_unavailable*1,type.HashMap*2,type.HashSet*2,type.Vec*3";
         scope: "reached, established relationships sources conferring customXml roles for DOCTYPE classification (target keys strip leading slashes to match part_reached and stored entry names); seeds from canonical relationships parts only when _rels/.rels itself was genuinely unexamined, unreadable, or lost to identity/suffix/duplicate loss";
         loss: "archive entry cap or incomplete relationship discovery";
-        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent; when the root relationships source itself was unreadable, edges-incomplete, hidden by a reader-collapsed or unexamined duplicate, present in the unexamined suffix, or obscured by identity loss, seed from canonical relationships parts";
+        fallback: "retain positive reached customXml targets from established sources; under incomplete discovery a reached owner is not proven absent; when the root relationships source itself was unreadable, edges-incomplete, hidden by a reader-collapsed or unexamined duplicate, present in the unexamined suffix, or obscured by unreconciled identity loss, seed from canonical relationships parts";
         package_loss: "independent";
     }
 
@@ -5619,7 +5619,7 @@ fn established_custom_xml_targets(pkg: &Package) -> HashSet<String> {
     let root_unavailable = match package::content_unavailable(pkg, "_rels/.rels") {
         Resolution::One(unavailable) => unavailable,
         Resolution::Absent => false,
-        Resolution::Unknown(_) => pkg.identity_incomplete || root_in_suffix,
+        Resolution::Unknown(_) => pkg.identity_incomplete_for("_rels/.rels") || root_in_suffix,
         Resolution::Ambiguous(_) => true,
     };
     let root_unexamined = root_unavailable
@@ -14213,5 +14213,76 @@ mod cr8303_fix2_tests {
             established_custom_xml_targets(&pkg).contains("customxml/item1.xml"),
             "absent root under genuine identity_incomplete must preserve canonical sidecar seeding"
         );
+    }
+
+    /// PR #8303 fix round 4: with `_rels/.rels` omitted, two fully read unrelated padding files
+    /// differing only by a leading slash (`pad/a.bin` and `/pad/a.bin`, 8 records total, in either
+    /// order) still set package-wide `pkg.identity_incomplete` for existing consumers via
+    /// `complete_slash_ambiguity`, but must NOT seed canonical sidecars in
+    /// `established_custom_xml_targets` — `customXml/item1.xml`'s `XML-DOCTYPE` must stay Warning.
+    #[test]
+    fn fix4_finding6_omitted_root_unrelated_reconciled_slash_pair_stays_warning() {
+        const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/orphan.xml" ContentType="{}"/><Override PartName="/customXml/item1.xml" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE
+        )
+        .into_bytes();
+        let doc_xml = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let empty_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        let orphan_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let orphan_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rC" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+        )
+        .into_bytes();
+        let item_xml = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+
+        for (label, first, second) in [("plain-then-slash", "pad/a.bin", "/pad/a.bin"), ("slash-then-plain", "/pad/a.bin", "pad/a.bin")] {
+            let zip = zip_of(&[
+                ("[Content_Types].xml", ct.as_slice()),
+                ("word/document.xml", doc_xml.as_slice()),
+                ("word/_rels/document.xml.rels", empty_rels.as_slice()),
+                ("word/orphan.xml", orphan_xml.as_slice()),
+                ("word/_rels/orphan.xml.rels", orphan_rels.as_slice()),
+                ("customXml/item1.xml", item_xml.as_slice()),
+                (first, b""),
+                (second, b""),
+            ]);
+
+            let mut acc = Acc::with_limits(Limits::default());
+            let mut pkg = package::load(&zip, &mut acc).expect("load package");
+            assert!(pkg.identity_incomplete, "{label}: package-wide identity_incomplete must remain set for existing consumers");
+            assert!(
+                !pkg.identity_incomplete_for("_rels/.rels"),
+                "{label}: reconciled unrelated slash collision must not mark _rels/.rels identity incomplete"
+            );
+            assert!(pkg.identity_incomplete_for("pad/a.bin"), "{label}: colliding part name itself remains identity incomplete");
+            assert!(
+                established_custom_xml_targets(&pkg).is_empty(),
+                "{label}: reconciled unrelated slash collision must not seed canonical sidecars"
+            );
+            // Fail-closed guard: truncation or a root-name collision still reports incomplete.
+            pkg.directory_truncated = true;
+            assert!(pkg.identity_incomplete_for("_rels/.rels"), "{label}: directory truncation must fail closed on identity_incomplete_for");
+            pkg.directory_truncated = false;
+            pkg.collapsed_names.insert("_RELS/.RELS".to_string());
+            assert!(pkg.identity_incomplete_for("_rels/.rels"), "{label}: root-name collision must fail closed on identity_incomplete_for");
+
+            let report = validate_bytes(&zip);
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{label}: expected PKG-DUP-ENTRY: {report:?}");
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: package still fails on PKG-DUP-ENTRY: {report:?}");
+            let f = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+                .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on customXml/item1.xml: {report:?}"));
+            assert_eq!(
+                (f.severity, f.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "{label}: 8-record unrelated slash pair must keep DOCTYPE Warning: {f:?}"
+            );
+            assert!(!f.message.contains("see corpus/EVIDENCE.md"), "{label}: must use UNMEASURED message: {f:?}");
+        }
     }
 }
