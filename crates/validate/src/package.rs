@@ -2272,6 +2272,14 @@ fn valid_xml_pi_target(target: &[u8]) -> bool {
     !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
+/// Initial namespace-resolution work budget for an OPC XML container (`.rels`).
+/// Parts with no `<` markup cannot open elements or attributes and receive a zero budget so
+/// derived limits agree across BOM multiplicity on no-markup parts (R3).
+pub(crate) fn opc_namespace_work_limit(text: &str) -> usize {
+    let counted = crate::scan::reader_counted_str(text);
+    if counted.find('<').is_some() { counted.len().saturating_mul(16) } else { 0 }
+}
+
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
 /// Returns traversal completeness and whether the traversal can certify an OPC inventory.
@@ -2292,6 +2300,12 @@ fn parse_opc_children(
         package_loss: "independent";
     }
 
+    let counted = crate::scan::reader_counted_str(text);
+    // A no-markup part (no `<` or `&`) contains no elements, attributes, DOCTYPE, or entity
+    // references; return immediately without spending guard ticks or namespace work (R3).
+    if counted.find(['<', '&']).is_none() {
+        return (!guard.exhausted(), false);
+    }
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
     let mut depth = 0usize;
@@ -2308,7 +2322,7 @@ fn parse_opc_children(
     let mut unknown_namespace = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
-    let mut namespace_work = crate::scan::reader_counted_bytes(text).len().saturating_mul(16);
+    let mut namespace_work = opc_namespace_work_limit(text);
     loop {
         if !guard.tick() {
             return (false, false);
@@ -3177,5 +3191,79 @@ mod tests {
         assert_eq!(aligned(&["word/media/a/b c.png", "word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         assert_eq!(aligned(&["word/media/café.png"], "media/caf%C3%A9.png", true), "word/media/café.png");
         assert_eq!(aligned(&["word/media/café image.png"], "media/caf%C3%A9%20image.png", true), "word/media/caf%C3%A9%20image.png");
+    }
+
+    #[test]
+    fn opc_rels_counters_agree_across_bom_multiplicity() {
+        // R3 / F4 + F1 + F2: pin OPC relationships guard ticks and namespace work limits across
+        // BOM multiplicity for no-markup parts (all 0 across all 9 variants and 3-BOM controls),
+        // F1's 26-byte UTF-8 payload (416 across 0/1/2 UTF-8 BOMs), and F2's U+0100-prefixed
+        // relationships body (6,608 across all 9 variants).
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let encode_variants = |s: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = UTF8_BOM.repeat(bom_count).into_iter().chain(s.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+        let limits = crate::Limits::default();
+        let long_ws = " \r".repeat(37);
+        for sample in ["", "\n", "\r", "\t", " ", "\r\n\t ", " \t\r\n", long_ws.as_str(), "a", "\u{00A0}", "\u{2003}"] {
+            for bom_count in 0..=3 {
+                for (enc, raw) in encode_variants(sample, bom_count) {
+                    let (guard_events, ns_limit) = match crate::scan::decode_strict(&raw) {
+                        Ok(text) => {
+                            let mut guard = ParseGuard::new(limits.events, limits.depth);
+                            let (_, _, complete, inventory_complete) = parse_rels("", &text, limits.entries, &mut guard);
+                            assert!(complete, "no-markup rels complete sample={sample:?} ({enc}, bom={bom_count})");
+                            assert!(!inventory_complete, "no-markup rels inventory sample={sample:?} ({enc}, bom={bom_count})");
+                            (guard.events(), opc_namespace_work_limit(&text))
+                        }
+                        Err(crate::scan::DecodeError::Malformed(_)) => (0, 0),
+                        Err(other) => panic!("unexpected decode error {other:?} on sample={sample:?} ({enc}, bom={bom_count})"),
+                    };
+                    assert_eq!(guard_events, 0, "no-markup rels guard events sample={sample:?} ({enc}, bom={bom_count})");
+                    assert_eq!(ns_limit, 0, "no-markup rels namespace limit sample={sample:?} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+
+        // F1 26-byte payload: namespace limit stays 416 (26 * 16) across 0/1/2 UTF-8 BOMs.
+        let f1_payload = b" \0<!DOCTYPE r><r/>xx<\0a\0>\0";
+        let f1_bom0 = crate::scan::decode_strict(f1_payload).expect("valid utf-8");
+        let mut f1_guard0 = ParseGuard::new(limits.events, limits.depth);
+        let _ = parse_rels("", &f1_bom0, limits.entries, &mut f1_guard0);
+        assert_eq!(opc_namespace_work_limit(&f1_bom0), 416);
+        for bom_count in 1..=2 {
+            let raw = [UTF8_BOM.repeat(bom_count), f1_payload.to_vec()].concat();
+            let decoded = crate::scan::decode_strict(&raw).expect("valid utf-8");
+            let mut guard = ParseGuard::new(limits.events, limits.depth);
+            let _ = parse_rels("", &decoded, limits.entries, &mut guard);
+            assert_eq!(opc_namespace_work_limit(&decoded), 416, "F1 bom={bom_count}");
+            assert_eq!(guard.events(), f1_guard0.events(), "F1 guard events bom={bom_count}");
+        }
+
+        // F2 U+0100-prefixed relationships body: namespace limit (6,608) and guard events agree
+        // identically across all 9 encoding x BOM variants.
+        let f2_rels = concat!(
+            "\u{0100}<!DOCTYPE Relationships>",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let mut f2_guard_base = ParseGuard::new(limits.events, limits.depth);
+        let _ = parse_rels("", f2_rels, limits.entries, &mut f2_guard_base);
+        let expected_ns = opc_namespace_work_limit(f2_rels);
+        assert_eq!(expected_ns, 6_608);
+        for bom_count in 0..=2 {
+            for (enc, raw) in encode_variants(f2_rels, bom_count) {
+                let decoded = crate::scan::decode_strict(&raw).unwrap_or_else(|e| panic!("F2 ({enc}, bom={bom_count}): {e:?}"));
+                let mut guard = ParseGuard::new(limits.events, limits.depth);
+                let _ = parse_rels("", &decoded, limits.entries, &mut guard);
+                assert_eq!(opc_namespace_work_limit(&decoded), expected_ns, "F2 ns limit ({enc}, bom={bom_count})");
+                assert_eq!(guard.events(), f2_guard_base.events(), "F2 guard events ({enc}, bom={bom_count})");
+            }
+        }
     }
 }
