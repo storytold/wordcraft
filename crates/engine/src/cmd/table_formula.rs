@@ -28,6 +28,10 @@ const MAX_DEPTH: usize = 32;
 /// hostile document full of huge ranges can't make Update Field hang.
 pub const MAX_CELL_VISITS: usize = 100_000;
 
+/// Functions available to table formulas, also offered by the Formula dialog.
+pub const FORMULA_FUNCTIONS: [&str; 18] =
+    ["ABS", "AND", "AVERAGE", "COUNT", "DEFINED", "FALSE", "IF", "INT", "MAX", "MIN", "MOD", "NOT", "OR", "PRODUCT", "ROUND", "SIGN", "SUM", "TRUE"];
+
 /// Evaluate `formula` (with or without its leading `=`) for the cell in row `r`, cell index `c`.
 pub fn evaluate(t: &Table, r: usize, c: usize, formula: &str) -> Result<f64, CmdError> {
     evaluate_with(t, None, None, r, c, formula)
@@ -178,6 +182,23 @@ pub fn split_switch(instr: &str) -> (&str, Option<&str>) {
         Some(at) => (instr[..at].trim_end(), Some(&instr[at..])),
         None => (instr, None),
     }
+}
+
+/// Add a separately supplied numeric picture without changing any of the formula's switches.
+pub(crate) fn with_numeric_picture(mut instr: String, picture: &str) -> Result<String, CmdError> {
+    if picture.trim().is_empty() {
+        return Ok(instr);
+    }
+    if picture.chars().count() > MAX_PICTURE || picture.contains('"') || picture.chars().any(char::is_control) {
+        return Err(CmdError::Params(format!(
+            "Number format must be at most {MAX_PICTURE} characters and contain no double quotes or control characters"
+        )));
+    }
+    if instr.contains("\\#") {
+        return Err(CmdError::Params("Specify the number format either in the formula or in Number format".into()));
+    }
+    instr.push_str(&format!(" \\# \"{picture}\""));
+    Ok(instr)
 }
 
 /// A table formula's picture is literal text, including backslashes inside quotes.
@@ -1033,10 +1054,7 @@ fn one(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
 }
 
 fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
-    let needs_one = matches!(
-        name,
-        "SUM" | "COUNT" | "AVERAGE" | "MAX" | "MIN" | "PRODUCT" | "ABS" | "INT" | "SIGN" | "ROUND" | "MOD" | "AND" | "OR" | "NOT" | "IF" | "DEFINED"
-    );
+    let needs_one = FORMULA_FUNCTIONS.contains(&name) && !matches!(name, "TRUE" | "FALSE");
     if args.is_empty() && needs_one {
         return Err(syntax(format!("{name}() needs an argument")));
     }

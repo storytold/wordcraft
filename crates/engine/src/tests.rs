@@ -15178,6 +15178,37 @@ fn table_formula_bare_function_name_takes_its_direction_from_the_cell() {
     assert_eq!((r["formula"].as_str(), r["result"].as_str()), (Some("=SUM(ABOVE)"), Some("12")));
 }
 
+#[test]
+fn table_formula_number_format_is_stored_in_the_field_and_used_on_update() {
+    let mut s = formula_table();
+    let r = run(&mut s, "table.formula", json!({"formula": "=SUM", "numberFormat": "0.00"}));
+    assert_eq!(r["result"], "12.00");
+    assert_eq!(r["formula"], r#"=SUM(ABOVE) \# "0.00""#);
+    run(
+        &mut s,
+        "select.range",
+        json!({"anchor": {"story": "body", "path": [1, 1, 1, 0], "off": 0}, "focus": {"story": "body", "path": [1, 1, 1, 0], "off": 1}}),
+    );
+    run(&mut s, "text.insert", json!({"text": "10"}));
+    run(&mut s, "references.updateFields", json!({}));
+    assert_eq!(formula_result(&s, 4, 1).as_deref(), Some("21.00"));
+}
+
+#[test]
+fn table_formula_number_format_preserves_manual_pictures_and_refuses_ambiguous_values() {
+    let mut s = formula_table();
+    let formula = r#"=SUM(ABOVE) \# "0.00""#;
+    for (input, picture) in
+        [(formula, json!("0")), ("=1", json!("0\"00")), ("=1", json!("0\n00")), ("=1", json!("0".repeat(65))), ("=1", json!(false))]
+    {
+        assert!(s.run("table.formula", &json!({"formula": input, "numberFormat": picture})).is_err());
+        assert_eq!(formula_result(&s, 4, 1), None);
+    }
+    let r = run(&mut s, "table.formula", json!({"formula": formula, "numberFormat": ""}));
+    assert_eq!(r["formula"], formula);
+    assert_eq!(r["result"], "12.00");
+}
+
 /// Update Field (F9) works a formula out again from the cells it reads.
 #[test]
 fn update_fields_recalculates_a_table_formula() {
