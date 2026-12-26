@@ -356,6 +356,26 @@ fn an_arrow_enters_the_facing_column_of_a_table_in_the_next_cell() {
     }
 }
 
+/// A line can be lower than a point, and the caret still enters that line and not the one above it.
+#[test]
+fn an_arrow_enters_a_line_of_less_than_a_point() {
+    let (mut s, table) = rtl_row();
+    let at = |col: u32, para: u32, off: usize| Pos { story: StoryRef::Body, path: Path(vec![table, 0, col, para]), off };
+    run(&mut s, "caret.set", json!({"pos": at(0, 0, 0)}));
+    run(&mut s, "para.ltr", json!({}));
+    run(&mut s, "text.insert", json!({"text": "one"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "two"}));
+    run(&mut s, "para.lineSpacing", json!({"exactly": 0.7}));
+    // The middle of the large text is below both lines, so the last one is the nearest.
+    run(&mut s, "caret.set", json!({"pos": at(1, 0, 0)}));
+    run(&mut s, "para.ltr", json!({}));
+    run(&mut s, "format.size", json!({"size": 48}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, at(0, 1, 0));
+}
+
 /// Turned text in a table of the next cell is beside the caret too, also with upright text elsewhere in that cell.
 #[test]
 fn an_arrow_enters_turned_text_beside_the_caret_in_a_table_of_the_next_cell() {

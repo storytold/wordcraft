@@ -385,8 +385,10 @@ fn visual_cell_neighbor(s: &mut Session, from: &Pos, cell: usize, left: bool, lo
         let own = |(path, area): &(&Path, Rect)| in_cell(from.story, path) && area.x <= rect.right() && area.right() >= rect.x;
         let texts = lines.iter().map(|line| (line.path, area(line))).chain(turned).filter(own);
         let (_, area) = texts.min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
-        let (inset, x) = ((rect.w / 2.0).min(1.0), if left { area.right() } else { area.x });
-        let (x, y) = (x.max(rect.x + inset).min(rect.right() - inset), y.max(area.y + 1.0).min(area.y + area.h - 1.0));
+        // A point inside: up to 1 pt from the edges, less in a narrow cell and on a low line.
+        let (dx, dy) = ((rect.w / 2.0).min(1.0), (area.h / 2.0).min(1.0));
+        let x = if left { area.right() } else { area.x }.max(rect.x + dx).min(rect.right() - dx);
+        let y = y.max(area.y + dy).min(area.y + area.h - dy);
         l.hit(*page, x, y, from.story).filter(|p| in_cell(p.story, &p.path))
     };
     let entered = beside.iter().find_map(|(next, _)| {
