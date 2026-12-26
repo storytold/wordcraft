@@ -26,9 +26,8 @@ pub(in crate::cmd) fn delete_text_selection_effect(s: &mut Session) -> Result<su
 
 pub(super) fn backspace(s: &mut Session, v: &Value) -> CmdResult {
     let r = backspace_inner(s, v)?;
-    crate::cmd::controls::restore_placeholder(s)?;
     // A content control's placeholder is back: typing replaces it, so nothing is carried.
-    if s.doc.control_at(&s.sel.focus).is_some_and(|r| r.control.showing_placeholder) {
+    if crate::cmd::controls::restore_placeholder_state(s)? {
         s.pending = None;
         s.pending_at = None;
     }

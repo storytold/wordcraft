@@ -530,7 +530,9 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
     // Typed line breaks are the Enter key between the lines: in a one-line control it does
     // nothing, so the lines run together and the control stays one paragraph (pasted text keeps
     // its breaks, as before).
-    let no_breaks = enter && controls::refuses_paragraph(s);
+    // Only a separator can need the story-wide control check. A plain keystroke
+    // never splits a paragraph (#11709).
+    let no_breaks = enter && text.contains(['\r', '\u{2029}']) && controls::refuses_paragraph(s);
     for part in text.split(['\r', '\u{2029}']) {
         if !first && !no_breaks {
             let next = split_para_as(s, &at, enter)?;
