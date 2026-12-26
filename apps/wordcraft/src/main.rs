@@ -123,9 +123,14 @@ impl App {
         #[cfg(target_os = "macos")]
         if let Some(owner) = self.app.file_panel_owner() {
             let window = self.app.window_viewport(owner).and_then(|viewport| self.dialog_windows.get(viewport));
-            if window.is_some() {
+            let bound = self.app.file_panel_is_document_bound(owner);
+            if window.is_some() || !bound {
                 self.app.submit_file_panel(owner);
             }
+            if self.app.take_file_panel_raise(owner) {
+                self.panels.raise();
+            }
+            self.panels.set_open_as_sheet(bound);
             // The native macOS backend resolves the borrowed handle and starts the sheet
             // during the pump. AppKit keeps the sheet and its parent for the presentation.
             if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
@@ -133,6 +138,7 @@ impl App {
             } else {
                 self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
             }
+            self.panels.set_open_as_sheet(false);
             return;
         }
         #[cfg(target_os = "linux")]
