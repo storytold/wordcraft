@@ -258,7 +258,7 @@ fn eocd64_decoy(recs: &[Rec], decoy: &[usize]) -> Vec<u8> {
 // ------------------------------------------------------------------ reporting helpers
 
 fn assert_clean(r: &Report) {
-    crate::assert_header_withheld_clean(r);
+    crate::assert_header_withheld_pass_clean(r);
     assert!(r.findings.is_empty());
     assert!(!r.checks_run.contains(&"PKG-DUP-ENTRY"));
 }

@@ -248,7 +248,7 @@ fn zip64_sentinel_cd_size_must_not_invent_a_decoy_duplicate() {
             decoy.reverse();
         }
         let report = validate_bytes(&build_decoy(&real, &decoy));
-        crate::assert_header_withheld_clean(&report);
+        crate::assert_header_withheld_pass_clean(&report);
         assert!(report.findings.is_empty(), "{}", show(&report));
     }
 }
@@ -345,7 +345,7 @@ fn zip64_wellformed_directory_counts_agree() {
     zip.extend(0xFFFFu16.to_le_bytes());
     zip.extend(&eocd[12..]);
     let report = validate_bytes(&zip);
-    crate::assert_header_withheld_clean(&report);
+    crate::assert_header_withheld_pass_clean(&report);
     assert!(report.findings.is_empty());
 }
 

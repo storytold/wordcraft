@@ -74,23 +74,21 @@ where
         let _ = writeln!(err, "error: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
         return 2;
     }
-    let is_validate = args.first().is_some_and(|a| a.to_string_lossy() == "validate");
     // Help and the version (`help`, `-h`, `<subcommand> --help`, `-V`) come back as errors too.
     let cli = match args::parse(&args) {
         Ok(cli) => cli,
         Err(e) => {
             let to: &mut dyn Write = if e.use_stderr() { err } else { out };
             // Help and the version are the output itself: when they can't be written or flushed, that is a failure.
-            // A usage error keeps its status (3 for `validate` per B4, 2 elsewhere) whatever happens to stderr.
+            // A usage error keeps its status 2 whatever happens to stderr.
             let written = write!(to, "{}", e.render()).and_then(|()| to.flush());
             if let Err(write_error) = written
                 && e.exit_code() == 0
                 && write_error.kind() != std::io::ErrorKind::BrokenPipe
             {
-                return if is_validate { 3 } else { 1 };
+                return 1;
             }
-            let code = e.exit_code();
-            return if is_validate && code != 0 { 3 } else { code };
+            return e.exit_code();
         }
     };
     if !program && matches!(cli.command, args::Command::Mcp(_)) {
@@ -121,10 +119,6 @@ where
         Err(CliError::Strict(report)) => {
             errln!(io, "{report}");
             1
-        }
-        Err(CliError::ValidateIo(e)) => {
-            errln!(io, "error: {e}");
-            3
         }
         Err(e) => {
             errln!(io, "error: {e}");

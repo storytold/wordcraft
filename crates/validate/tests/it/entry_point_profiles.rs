@@ -85,7 +85,7 @@ fn agreeing_transitional_entries_match_single_entry_scans() {
         if body == DANGLING {
             assert_eq!(single.verdict, Verdict::Fail);
         } else {
-            crate::assert_header_withheld_clean(&single);
+            crate::assert_header_withheld_pass_clean(&single);
         }
         assert_eq!(single.findings.iter().any(|f| f.rule == "REF-NOTE"), body == DANGLING);
         assert!(crate::non_header_notes(&single).is_empty(), "{single:?}");
@@ -174,7 +174,7 @@ fn glossary_strict_edge_does_not_choose_a_profile_in_either_order() {
         let b = relationship("s", STRICT, "glossaryDocument", "strict.xml");
         d.set_doc_rels(&(if reverse { b + &a } else { a + &b }));
         let report = validate_bytes(&d.build());
-        crate::assert_header_withheld_clean(&report);
+        crate::assert_header_withheld_pass_clean(&report);
     }
 }
 

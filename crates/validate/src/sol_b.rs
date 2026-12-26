@@ -1,12 +1,17 @@
-//! Closed six-row Sol B table for `#8233` (`PKG-ZIP-VERSION-NEEDED`) and header-rule withholding.
+//! Closed six-row Sol B table for `#8233` (`PKG-ZIP-VERSION-NEEDED`) and rule-scoped header-rule
+//! withholding.
 //!
 //! Runtime performs exact full-file immutable-byte SHA-256 (plus pinned byte-length) lookup against
 //! only the six `#8233` rows (`R1`–`R6`), with zero candidate search, zero runtime directory
 //! decision, and zero local-header inspection. A row activates only after offline Step 0
 //! certification (complete fixture byte inventory, positive directory-consumption binding on both
 //! Word legs including before/at refusal, and ordinary-vs-instrumented comparison). Every uncertified
-//! row and every input outside the closed table is withheld with a named reason; non-version header
-//! rules (`PKG-DUP-ENTRY`, `PKG-CASE-COLLISION`) are always withheld, even on the six rows.
+//! row and every input outside the closed table is withheld rule-by-rule with a named structured
+//! record and coverage note (no finding, no Pass credit, no `checks_run` credit); non-version header
+//! rules (`PKG-DUP-ENTRY`, `PKG-CASE-COLLISION`) are always withheld, even on the six rows. Callers
+//! requiring ZIP-header assurance must inspect `header_withholdings` / `coverage_notes`: at 0/6
+//! certified rows no `#8233` fix or Word-open assurance is claimed, and `Verdict::Pass` covers the
+//! remaining structural checks only.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -215,7 +220,7 @@ pub(crate) fn evaluate_header_rules(bytes: &[u8], table: &[SolBRow], acc: &mut A
         collections: "-";
         scope: "closed-table full-byte SHA-256 and length lookup over immutable input bytes; no runtime candidate search or directory decoding";
         loss: "uncertified row or input outside the closed six-row #8233 table";
-        fallback: "withhold the version rule and all other header rules with named reasons and mark the report Incomplete";
+        fallback: "withhold uncertified or out-of-scope header rules with named structured reasons and coverage notes without findings or checks_run credit; remaining checks determine the verdict (withheld-only runs with no executed checks remain Incomplete)";
         package_loss: "independent";
     }
 

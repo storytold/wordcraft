@@ -71,7 +71,7 @@ fn note_joins_ignore_orphan_custom_and_descendant_sources() {
     for shape in ["C0", "C1", "C2", "H1", "H2", "H3", "H4", "D2"] {
         let report = validate_bytes(&note_fixture(shape).build());
         eprintln!("fixture {shape}: {}", serde_json::to_string(&report).unwrap());
-        let expected = if shape == "D2" { Verdict::Incomplete } else { Verdict::Fail };
+        let expected = if shape == "D2" { Verdict::Pass } else { Verdict::Fail };
         let listing = report.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING");
         let clean_d2 = shape != "D2" || crate::non_header_notes(&report).is_empty();
         if report.verdict != expected || listing != (shape != "D2") || !clean_d2 {
@@ -143,7 +143,7 @@ fn glossary_root_is_an_owner_boundary_for_every_relationship_type() {
     ] {
         let report = validate_bytes(&glossary_fixture(kind).build());
         eprintln!("fixture {shape}: {}", serde_json::to_string(&report).unwrap());
-        if report.verdict != Verdict::Incomplete || !report.findings.is_empty() || !crate::non_header_notes(&report).is_empty() {
+        if report.verdict != Verdict::Pass || !report.findings.is_empty() || !crate::non_header_notes(&report).is_empty() {
             failures.push(shape);
         }
     }

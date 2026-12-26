@@ -59,7 +59,7 @@ fn validate_closed_stdout_preserves_verdict() {
     let bytes = wordcraft_engine::io::save_bytes("pass.docx", &wordcraft_doc::Document::from_text("Control")).unwrap();
     std::fs::write(&pass, bytes).unwrap();
     let mut results = Vec::new();
-    for (fixture, expected) in [(pass.clone(), 2), (corpus.join("14-comment-dup.docx"), 1), (sparse.clone(), 2)] {
+    for (fixture, expected) in [(pass.clone(), 0), (corpus.join("14-comment-dup.docx"), 1), (sparse.clone(), 1)] {
         for json in [false, true] {
             let mut open = cli();
             open.arg("validate").arg(&fixture);
@@ -108,10 +108,10 @@ fn run_print_into_a_closed_pipe_still_saves() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Other report-write failures are status 3 for `validate` (B4 invocation/I/O ruling); a child-only file-size limit forces EFBIG on stdout.
+/// Other report-write failures are status 1 (RFC-0018: there is no 3); a child-only file-size limit forces EFBIG on stdout.
 #[test]
 fn validate_stdout_write_error_is_io_status() {
-    // An INCOMPLETE document (exit 2 alone): an ignored write error would show as 2, not 3.
+    // A PASS document: the verdict alone exits 0, so an ignored write error would show as 0 and fail the check below.
     let fixture = std::env::temp_dir().join(format!("wordcraft-validate-stdout-error-{}.docx", std::process::id()));
     let bytes = wordcraft_engine::io::save_bytes("pass.docx", &wordcraft_doc::Document::from_text("Control")).unwrap();
     std::fs::write(&fixture, bytes).unwrap();
@@ -130,7 +130,7 @@ fn validate_stdout_write_error_is_io_status() {
     std::fs::remove_file(stdout).unwrap();
     std::fs::remove_file(fixture).unwrap();
     for (json, output) in results {
-        assert_eq!(output.status.code(), Some(3), "json={json}: {output:?}");
+        assert_eq!(output.status.code(), Some(1), "json={json}: {output:?}");
         assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"), "{output:?}");
     }
 }
