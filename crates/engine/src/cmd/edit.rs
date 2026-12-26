@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::{Path, Pos, StoryRef};
 
-use super::{find_pattern, pos_json, sel_result};
+use super::{find_objects, find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Ribbon location of the linked Cut, Copy and Paste commands.
@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"text"?: string, "matchCase"?: bool, "wholeWord"?: bool, "regex"?: bool}"#)
         .pure(),
         CommandSpec::new("edit.replace", "Replace", "Home › Editing", replace).params(
-            r#"{"text": string, "with": string, …options of edit.replaceAll} — Word's Replace button: replaces the match only when it is already selected, then selects the next one. The first call on a caret replaces nothing; call again to replace the selected match, or use edit.replaceAll for every match. Returns {"replaced": 0 | 1, "remaining": n, "selected": {start, end} | null}"#,
+            r#"{"text": string, "with": string, …options of edit.replaceAll} — Word's Replace button: replaces the match only when it is already selected, then selects the next one. The first call on a caret replaces nothing; call again to replace the selected match, or use edit.replaceAll for every match. Returns {"replaced": 0 | 1, "remaining": n, "selected": {start, end} | null, "skipped"?: 1 (the match was left as found, see edit.replaceAll)}"#,
         ),
         // Ctrl+H, Home › Replace: the Find and Replace dialog on its Replace tab (#712). Opening
         // it changes nothing, so it is its own command and never marks the document edited.
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"tab"?: "find|replace|goto" (default replace)}"#)
         .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", |s, v| replace_all(s, v, MAX_MATCHES))
-            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
+            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed. A footnote, picture, field or other object in text that ^& or a group puts back comes back with it (a second copy of the text repeats a picture, field or equation only). A match is left as found, and counted in "skipped", when that would put back one end of a field, content control, bookmark, comment or editable range without the other, or the ends out of order, or would move a text box that is linked to another, or with Track Changes on would put back the start of an editable range that ends outside the match. Returns {"replaced": n, "skipped"?: n}"#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
             .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
@@ -532,6 +532,10 @@ pub(crate) struct Found {
     /// With smart quotes on, the match already is its replacement with the quotes curled the
     /// same kind (a curly apostrophe a typed `'` found): Replace leaves it and doesn't count it.
     pub keep: bool,
+    /// The objects in the found text that `rep` puts back, with `^&` or a group (#11889). `None`
+    /// when that would take a range in it apart (`find_objects::carried`): Replace leaves the
+    /// match alone and says so.
+    pub carried: Option<Vec<find_objects::Carried>>,
 }
 
 /// A stretch of searched text: `len` bytes from `hay` are paragraph `para`'s bytes from `raw`.
@@ -652,6 +656,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         }
     }
     let mut out = Vec::new();
+    let mut controls = None;
     let mut caps = re.create_captures();
     let mut regions = match mode {
         SearchMode::ReplaceAll { editable, .. } => editable.map(|ranges| ranges.iter().peekable()),
@@ -759,6 +764,11 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
+                // An object's character in the replacement stands for an object of the match.
+                let group = |n: usize| caps.get_group(n).map(|g| g.range());
+                let from = find_objects::sources(pieces.as_deref().unwrap_or_default(), &hay, m.range(), &group, &s.clipboard_text);
+                let from = from.into_iter().map(|x| x.and_then(|x| pos_of(x, false))).collect();
+                let carried = find_objects::carried(&s.doc, &a, &b, from, &mut controls);
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {
                         continue;
@@ -767,9 +777,12 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     if out.len() >= limit {
                         return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
                     }
-                    last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
+                    // A match that is left alone (`carried`) stays as the text in front of the next.
+                    if carried.is_some() {
+                        last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
+                    }
                 }
-                out.push(Found { a, b, rep, keep });
+                out.push(Found { a, b, rep, keep, carried });
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
                     return Ok(out);
                 }
@@ -923,11 +936,16 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     // Replace the current match if selected, then move to the next. The result says which
     // happened (#6877): a first call that only selects a match reads as `replaced: 0`.
     let mut replaced = 0;
+    let mut skipped = 0;
     // A match already curled as the replacement would curl it is left as it is (#7307).
-    if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
-        super::paste_text(s, &f.rep.unwrap_or_default())?;
-        s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
-        replaced = 1;
+    match results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
+        Some(Found { carried: None, .. }) => skipped = 1,
+        Some(Found { a, rep, carried: Some(carried), .. }) => {
+            paste_replacement(s, &rep.unwrap_or_default(), carried)?;
+            s.edit_after = Some(crate::Selection { anchor: a, focus: s.sel.focus.clone() });
+            replaced = 1;
+        }
+        None => {}
     }
     // Replacement moves through whole-story matches, but Navigation retains its own search
     // scope or cleared state. Its saved revision is already stale.
@@ -940,7 +958,12 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         Err(_) => Value::Null,
     };
     s.find.restore_results(navigation);
-    Ok(json!({"replaced": replaced, "remaining": search(s, story)?.len(), "selected": selected}))
+    let mut result = json!({"replaced": replaced, "remaining": search(s, story)?.len(), "selected": selected});
+    if skipped > 0 {
+        s.status = find_objects::left_alone(skipped);
+        result["skipped"] = json!(skipped);
+    }
+    Ok(result)
 }
 
 /// The stories Replace All covers, as in Word: the main text, then the headers, footers,
@@ -992,6 +1015,7 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     validate_search_params(s, v, true)?;
     read_opts(s, v);
     let mut found = Vec::new();
+    let mut skipped = 0;
     // A protected document only lets the editable regions change: matches elsewhere (in a header,
     // say) stay as they are, so they don't make the whole command fail.
     let mut editable = super::protect::editable_ranges(s);
@@ -1001,7 +1025,10 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     }
     for story in replace_stories(s) {
         let regions = editable.as_deref().map(|ranges| &ranges[ranges.partition_point(|(start, _)| start.story < story)..]);
-        let results = search_matches(s, story, SearchMode::ReplaceAll { editable: regions, limit })?;
+        let mut results = search_matches(s, story, SearchMode::ReplaceAll { editable: regions, limit })?;
+        let all = results.len();
+        results.retain(|f| f.carried.is_some());
+        skipped += all - results.len();
         if results.is_empty() {
             continue;
         }
@@ -1042,17 +1069,31 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         }
     }
     s.status = format!("All done. We made {n} replacements.");
-    Ok(json!({"replaced": n}))
+    let mut result = json!({"replaced": n});
+    if skipped > 0 {
+        s.status = format!("{} {}", s.status, find_objects::left_alone(skipped));
+        result["skipped"] = json!(skipped);
+    }
+    Ok(result)
+}
+
+/// Replace the selection by `with` as pasted text, with the objects it puts back; the caret goes behind it.
+fn paste_replacement(s: &mut Session, with: &str, carried: Vec<find_objects::Carried>) -> Result<(), CmdError> {
+    super::paste_text(s, with)?;
+    // A line break goes in as the paste keeps it, and the objects go by the text that is there.
+    let end = find_objects::put_back(s, &with.replace('\u{000B}', "\n"), carried, s.sel.focus.clone())?;
+    s.sel = Selection::caret(end);
+    Ok(())
 }
 
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
-    for Found { a, b, rep, .. } in results.into_iter().rev() {
-        let with = rep.unwrap_or_default();
+    for Found { a, b, rep, carried, .. } in results.into_iter().rev() {
+        let (with, carried) = (rep.unwrap_or_default(), carried.unwrap_or_default());
         if s.doc.settings.track_changes {
             // Same path as a single replace, so the change is a reviewable revision.
             s.sel = Selection { anchor: a, focus: b };
-            super::paste_text(s, &with)?;
+            paste_replacement(s, &with, carried)?;
             continue;
         }
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
@@ -1067,6 +1108,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
+        let at = find_objects::put_back(s, &with, carried, at)?;
         keep_place(s, &a, &b, len, &at);
     }
     Ok(())

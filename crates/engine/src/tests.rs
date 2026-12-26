@@ -15,6 +15,7 @@ mod bidi;
 mod clear_formatting;
 mod documents;
 mod find_apostrophes;
+mod find_objects;
 mod find_paragraphs;
 mod find_picked_formatting;
 mod find_refresh;

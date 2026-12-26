@@ -15,6 +15,7 @@ pub mod edit;
 pub mod equation;
 pub mod fields;
 pub mod file;
+mod find_objects;
 pub mod find_pattern;
 pub mod fmt_revisions;
 pub mod font;
