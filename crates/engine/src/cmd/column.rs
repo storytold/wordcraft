@@ -205,7 +205,11 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         }
         "format.clear" => per_row(s, |s, _| super::format::clear(s, true), v, &segs),
         "format.changeCase" | "format.resetChar" => per_row(s, run, v, &segs),
-        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" || marks_block => run(s, v),
+        // With no text in any row, format at the first corner below. Otherwise the two
+        // corners would be read as one continuous selection (#11937). Empty cells still
+        // have paragraph marks to format.
+        _ if id.starts_with("format.") && (cells || segs.iter().any(|(a, b)| a != b)) => run(s, v),
+        _ if id.starts_with("para.") || matches!(id, "select.column" | "format.setDefault") || marks_block => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             // A paste that replaces a block of words keeps what is around them, as it does for
@@ -222,7 +226,10 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
             s.sel = Selection::caret(at);
             s.column = None;
-            run(s, v)
+            let result = run(s, v)?;
+            // A rejected format restores the block, so the next arrow must still extend it.
+            s.column_mode = false;
+            Ok(result)
         }
         _ => run(s, v),
     }
