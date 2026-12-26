@@ -233,7 +233,12 @@ impl WordApp {
         let lang = crate::i18n::current().code();
         let lang_changed = std::mem::replace(&mut self.command_catalog_lang, lang) != lang;
         if !cfg!(target_arch = "wasm32") {
-            self.session.registry = self.session.registry.for_desktop_shortcuts(lang, mac);
+            let previous = self.session.registry.clone();
+            let next = previous.for_desktop_shortcuts(lang, mac);
+            if !Arc::ptr_eq(&previous, &next) {
+                wordcraft_engine::keymap::switch_shortcut_defaults(&previous, &next, self.session.keymap_mut());
+                self.session.registry = next;
+            }
         }
         let registry = self.session.registry.clone();
         if os_changed || lang_changed || !self.command_catalog.as_ref().is_some_and(|(built_from, _)| Arc::ptr_eq(built_from, &registry)) {

@@ -59,6 +59,53 @@ impl Registry {
     }
 }
 
+/// Overrides replace a command's entire list. Carry explicit assignments and removals
+/// across layouts, replacing only the built-in keys that changed with the language.
+pub fn switch_shortcut_defaults(old: &Registry, new: &Registry, overrides: &mut Overrides) {
+    if overrides.is_empty() {
+        return;
+    }
+    let platform = Platform::current();
+    let mut assigned = Vec::new();
+    for (id, keys) in overrides.iter() {
+        let defaults = old.get(id).map(|spec| default_chords(spec, platform)).unwrap_or_default();
+        for key in keys {
+            if let Some((_, chord)) = legacy_chord(key, platform)
+                && !defaults.iter().any(|(_, default)| *default == chord)
+            {
+                assigned.push((id.to_owned(), chord));
+            }
+        }
+    }
+    for spec in new.all() {
+        let Some(previous) = old.get(spec.id) else { continue };
+        let before = default_chords(previous, platform);
+        let after = default_chords(spec, platform);
+        if before == after && !after.iter().any(|(_, chord)| assigned.iter().any(|(id, c)| id != spec.id && c == chord)) {
+            continue;
+        }
+        let saved = overrides.get(spec.id);
+        let active: Vec<_> = saved.into_iter().flatten().filter_map(|key| legacy_chord(key, platform)).collect();
+        let mut keys = Vec::new();
+        for (text, chord) in &after {
+            let removed = saved.is_some() && before.iter().any(|(_, c)| c == chord) && !active.iter().any(|(_, c)| c == chord);
+            if !removed && !assigned.iter().any(|(id, c)| id != spec.id && c == chord) {
+                keys.push(text.clone());
+            }
+        }
+        for (text, chord) in active {
+            if !before.iter().chain(&after).any(|(_, c)| *c == chord) {
+                keys.push(text);
+            }
+        }
+        if keys.iter().eq(after.iter().map(|(text, _)| text)) {
+            overrides.remove(spec.id);
+        } else {
+            overrides.insert(spec.id, keys);
+        }
+    }
+}
+
 /// At most this many entries of an old saved map are read (a hand-edited settings file can't
 /// balloon memory).
 const MAX_ENTRIES: usize = 2000;
@@ -170,6 +217,20 @@ mod tests {
     fn holder(s: &mut crate::Session, key: &str) -> Option<String> {
         let r = s.run("tools.customizeKeyboard", &json!({"key": key})).unwrap();
         r["assignedTo"].as_str().map(str::to_string)
+    }
+
+    #[test]
+    fn switching_shortcut_defaults_keeps_assignments_and_releases_old_mnemonics() {
+        let en = crate::cmd::registry();
+        let es = en.for_desktop_shortcuts("es", false);
+        let mut overrides = overrides_from_legacy(&es, &json!({"assigned": {"Mod+N": "format.italic"}}));
+        switch_shortcut_defaults(&es, &en, &mut overrides);
+        let check = |reg: &Registry, keys: &Overrides, key: &str| registry_keymap(reg, keys).holder(&Chord::parse(key).unwrap()).map(|cmd| cmd.id);
+        assert_eq!(check(&en, &overrides, "Mod+K").as_deref(), Some("insert.link"));
+        assert_eq!(check(&en, &overrides, "Mod+N").as_deref(), Some("format.italic"));
+        switch_shortcut_defaults(&en, &es, &mut overrides);
+        assert_eq!(check(&es, &overrides, "Mod+N").as_deref(), Some("format.italic"));
+        assert_eq!(check(&es, &overrides, "Mod+K").as_deref(), Some("format.italic"));
     }
 
     /// #368: an assignment takes a built-in key from its command, a removed built-in key runs

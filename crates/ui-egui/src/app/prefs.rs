@@ -85,6 +85,11 @@ impl WordApp {
         self.session.view.proofing = self.ui.check_spelling;
         self.session.prefs.check_spelling = self.ui.check_spelling;
         *self.session.keymap_mut() = std::mem::take(&mut self.ui.keyboard).0;
+        // The serialized key lists already include the saved language's defaults.
+        if !cfg!(target_arch = "wasm32") {
+            let lang = crate::i18n::Lang::from_pref(&self.ui.language);
+            self.session.registry = self.session.registry.for_desktop_shortcuts(lang.code(), cfg!(target_os = "macos"));
+        }
         // Ribbon and toolbar commands this version doesn't have are dropped.
         let reg = self.session.registry.clone();
         self.session.ribbon = std::mem::take(&mut self.ui.ribbon);

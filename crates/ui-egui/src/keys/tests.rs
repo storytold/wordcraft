@@ -207,6 +207,8 @@ fn spanish_shortcuts_follow_the_interface_and_keep_user_bindings() {
     crate::test_harness::frame(&mut h);
     assert_eq!(holder_of(&h, "Mod+N"), Some(CommandRef::new("format.italic")));
     assert_eq!(holder_of(&h, "Mod+S"), Some(CommandRef::new("file.save")));
+    assert_eq!(holder_of(&h, "Mod+K"), Some(CommandRef::new("insert.link")));
+    assert_eq!(holder_of(&h, "Mod+I"), Some(CommandRef::new("format.italic")));
     run(&mut h, "tools.customizeKeyboard", json!({"reset": true}));
     crate::test_harness::frame(&mut h);
     assert_eq!(holder_of(&h, "Mod+N"), Some(CommandRef::new("file.new")));
