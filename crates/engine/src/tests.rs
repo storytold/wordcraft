@@ -17847,13 +17847,17 @@ fn mhtml_pictures_with_case_distinct_paths_survive_docx_conversion() {
                     .para_paths(StoryRef::Body)
                     .iter()
                     .filter_map(|path| reopened.para(StoryRef::Body, path))
-                    .flat_map(|para| &para.objects)
-                    .filter_map(|object| match object {
-                        InlineObject::Image { media, .. } => Some(reopened.media[media].as_slice()),
-                        _ => None,
+                    .map(|para| {
+                        para.objects
+                            .iter()
+                            .filter_map(|object| match object {
+                                InlineObject::Image { media, .. } => Some(reopened.media[media].as_slice()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
                     })
                     .collect();
-                assert_eq!(pictures, [red.as_slice(), blue.as_slice()], "{name}, prefix {prefix:?}");
+                assert_eq!(pictures, [vec![red.as_slice()], vec![blue.as_slice()]], "{name}, prefix {prefix:?}");
             }
         }
     }
