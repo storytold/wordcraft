@@ -356,6 +356,35 @@ fn an_arrow_enters_the_facing_column_of_a_table_in_the_next_cell() {
     }
 }
 
+/// Turned text in a table of the next cell is beside the caret too, also with upright text elsewhere in that cell.
+#[test]
+fn an_arrow_enters_turned_text_beside_the_caret_in_a_table_of_the_next_cell() {
+    let (mut s, table) = rtl_row();
+    let at = |path: &[u32], off: usize| Pos { story: StoryRef::Body, path: Path([&[table, 0], path].concat()), off };
+    for (outer, facing) in [(2, 1), (0, 0)] {
+        run(&mut s, "caret.set", json!({"pos": at(&[outer, 0], 0)}));
+        run(&mut s, "para.ltr", json!({}));
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+        for inner in 0..2 {
+            run(&mut s, "caret.set", json!({"pos": at(&[outer, 0, 0, inner, 0], 0)}));
+            if inner == facing {
+                run(&mut s, "table.textDirection", json!({"value": "down"}));
+            }
+            run(&mut s, "text.insert", json!({"text": "ab"}));
+        }
+    }
+    run(&mut s, "caret.set", json!({"pos": at(&[1, 0], 0)}));
+    run(&mut s, "para.ltr", json!({}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    let mut went = Vec::new();
+    for (key, off) in [("caret.left", 0), ("caret.right", 1)] {
+        run(&mut s, "caret.set", json!({"pos": at(&[1, 0], off)}));
+        run(&mut s, key, json!({}));
+        went.push((s.sel.focus.path.0.clone(), s.sel.focus.off));
+    }
+    assert_eq!((went[0].0.as_slice(), went[1].0.as_slice()), (&at(&[2, 0, 0, 1, 0], 0).path.0[..], &at(&[0, 0, 0, 0, 0], 0).path.0[..]), "{went:?}");
+}
+
 /// A row can go on over pages, and the cell beside the caret may have no text on the caret's page. The caret enters that cell's
 /// nearest line at the edge that faces the old cell.
 #[test]

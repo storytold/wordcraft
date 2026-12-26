@@ -360,17 +360,20 @@ fn visual_cell_neighbor(s: &mut Session, from: &Pos, cell: usize, left: bool, lo
         let target = [row_path, &[next as u32]].concat();
         let in_cell =
             |story: StoryRef, p: &Path| story == from.story && p.0.starts_with(&target) && (s.view.show_markup || !wholly_deleted(s, story, p));
-        let inset = (rect.w / 2.0).min(1.0);
-        let away = |top: f32, bottom: f32| (top - y).max(y - bottom).max(0.0);
+        // Its text as areas on the page: each upright line, and each turned paragraph as a whole.
+        let area = |line: &LineHit| Rect::new(line.left, line.top, line.right - line.left, line.bottom - line.top);
         let lines = page_lines(l.pages.get(*page)?, from.story);
-        let own = |line: &&LineHit| in_cell(line.story, line.path) && line.left <= rect.right() && line.right >= rect.x;
-        // How far the column of a line is from the edge where the caret comes in: a table in the cell has columns of its own.
-        let aside = |line: &LineHit| {
-            let (table, cell) = line.path.0.split_last()?.1.split_last_chunk::<2>()?;
-            let mid = Point::new((line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0);
+        let turned = items(*page).filter_map(|it| match it {
+            Placed::Lines { story, path, .. } if *story == from.story => Some((path, it.turned_bounds()?)),
+            _ => None,
+        });
+        // How far the column of a text is from the edge where the caret comes in: a table in the cell has columns of its own.
+        let aside = |path: &Path, area: &Rect| {
+            let (table, cell) = path.0.split_last()?.1.split_last_chunk::<2>()?;
+            let mid = Point::new(area.x + area.w / 2.0, area.y + area.h / 2.0);
             items(*page).find_map(|it| match it {
                 Placed::Cell { story, table: t, row, cell: c, rect: own, covered: false, .. }
-                    if *story == line.story && t.0 == table && [*row as u32, *c as u32] == *cell && own.contains(mid) =>
+                    if *story == from.story && t.0 == table && [*row as u32, *c as u32] == *cell && own.contains(mid) =>
                 {
                     Some(if left { rect.right() - own.right() } else { own.x - rect.x })
                 }
@@ -378,17 +381,13 @@ fn visual_cell_neighbor(s: &mut Session, from: &Pos, cell: usize, left: bool, lo
             })
         };
         // Height counts more than the distance to the side, as for a click. The line's indents don't count.
-        let distance = |line: &LineHit| away(line.top, line.bottom) * 4.0 + aside(line).unwrap_or(0.0);
-        let (x, y) = match lines.iter().filter(own).min_by(|a, b| distance(a).total_cmp(&distance(b))) {
-            Some(line) => (if left { line.right } else { line.left }, (line.top + line.bottom) / 2.0),
-            None => {
-                let turned = |it: &&Placed| matches!(it, Placed::Lines { story, path, turn, .. } if turn.is_turned() && in_cell(*story, path));
-                let spans = items(*page).filter(turned).map(Placed::vertical_span);
-                let y = spans.map(|(top, bottom)| y.max(top + 1.0).min(bottom - 1.0)).min_by(|a, b| (a - y).abs().total_cmp(&(b - y).abs()))?;
-                (if left { rect.right() } else { rect.x }, y)
-            }
-        };
-        l.hit(*page, x.max(rect.x + inset).min(rect.right() - inset), y, from.story).filter(|p| in_cell(p.story, &p.path))
+        let distance = |(path, area): &(&Path, Rect)| (area.y - y).max(y - area.y - area.h).max(0.0) * 4.0 + aside(path, area).unwrap_or(0.0);
+        let own = |(path, area): &(&Path, Rect)| in_cell(from.story, path) && area.x <= rect.right() && area.right() >= rect.x;
+        let texts = lines.iter().map(|line| (line.path, area(line))).chain(turned).filter(own);
+        let (_, area) = texts.min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        let (inset, x) = ((rect.w / 2.0).min(1.0), if left { area.right() } else { area.x });
+        let (x, y) = (x.max(rect.x + inset).min(rect.right() - inset), y.max(area.y + 1.0).min(area.y + area.h - 1.0));
+        l.hit(*page, x, y, from.story).filter(|p| in_cell(p.story, &p.path))
     };
     let entered = beside.iter().find_map(|(next, _)| {
         // The text of this cell can be in a part before or after only.
