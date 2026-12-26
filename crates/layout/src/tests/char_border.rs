@@ -4,7 +4,7 @@ use crate::display::{DisplayOptions, Draw, page_display};
 use crate::{DocLayout, Document, LayoutCache, LayoutOptions, Path, Placed, Rect, Rgb, StoryRef, layout};
 use wordcraft_doc::Pos;
 use wordcraft_doc::para::InlineObject;
-use wordcraft_doc::props::Border;
+use wordcraft_doc::props::{Border, LineSpacing};
 
 const WIDTH: f32 = 1.5;
 
@@ -60,13 +60,13 @@ fn runs_sharing_a_character_border_take_its_room_once() {
     assert!((split(true) - split(false) - 2.0 * WIDTH).abs() < 0.01, "{} to {}", split(false), split(true));
 }
 
-/// Where a picture alone in a paragraph is drawn, the box of its border (if it has one), and the
+/// Where a picture alone in a paragraph, raised by `position`, is drawn, the box of its border (if it has one), and the
 /// top and bottom of its line.
-fn picture_and_box(size: (f32, f32), border: Option<Border>) -> (Rect, Option<Rect>, (f32, f32)) {
+fn picture_and_box(size: (f32, f32), border: Option<Border>, position: f32) -> (Rect, Option<Rect>, (f32, f32)) {
     crate::test_fonts();
     let mut d = Document::from_text("");
     let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
-    let chr = wordcraft_doc::CharProps { border, ..Default::default() };
+    let chr = wordcraft_doc::CharProps { border, position: Some(position), ..Default::default() };
     let mut object = super::picture(size.0, size.1, Default::default());
     if let InlineObject::Shape { fill, .. } = &mut object {
         *fill = Some(wordcraft_doc::fill::Fill::Solid { color: Rgb(9, 8, 7), transparency: 0.0 });
@@ -90,16 +90,17 @@ fn picture_and_box(size: (f32, f32), border: Option<Border>) -> (Rect, Option<Re
 
 #[test]
 fn a_character_border_leaves_a_pictures_size_alone() {
-    let (plain, ..) = picture_and_box((60.0, 40.0), None);
-    let (drawn, ..) = picture_and_box((60.0, 40.0), Some(Border::single(WIDTH)));
+    let (plain, ..) = picture_and_box((60.0, 40.0), None, 0.0);
+    let (drawn, ..) = picture_and_box((60.0, 40.0), Some(Border::single(WIDTH)), 0.0);
     assert!((drawn.w - plain.w).abs() < 0.01 && (drawn.h - plain.h).abs() < 0.01, "{plain:?} to {drawn:?}");
 }
 
 #[test]
 fn a_character_border_goes_around_a_picture() {
-    // Taller and lower than the font's line.
-    for height in [90.0, 8.0] {
-        let (drawn, around, (top, bottom)) = picture_and_box((60.0, height), Some(Border { space: 2.0, ..Border::single(WIDTH) }));
+    // Taller and lower than the font's line, and lowered further than its height.
+    for (height, position) in [(90.0, 0.0), (8.0, 0.0), (8.0, -30.0)] {
+        let border = Border { space: 2.0, ..Border::single(WIDTH) };
+        let (drawn, around, (top, bottom)) = picture_and_box((60.0, height), Some(border), position);
         let around = around.unwrap();
         assert!(around.x < drawn.x && around.right() > drawn.right(), "{around:?} beside {drawn:?}");
         assert!(around.y < drawn.y && around.bottom() > drawn.bottom(), "{around:?} above and below {drawn:?}");
@@ -128,4 +129,53 @@ fn a_bordered_character_has_its_emphasis_mark_over_it() {
     };
     let (plain, bordered) = (offsets(None), offsets(Some(Border { space: 4.0, ..Border::single(WIDTH) })));
     assert!(plain.iter().zip(bordered).all(|(p, b)| (p - b).abs() < 0.01), "{plain:?} to {bordered:?}");
+}
+
+/// The first paragraph of `d`, and by line the line's top and bottom and the boxes drawn on it: the
+/// centres of their lines, from the paragraph's left edge.
+type Lines = Vec<((f32, f32), Vec<Rect>)>;
+fn boxes(d: &Document) -> (std::sync::Arc<crate::ParaLayout>, Lines) {
+    let l = lay(d);
+    let Some(Placed::Lines { para, x, y, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!("no text") };
+    let mut lines: Lines = para.lines.iter().map(|l| ((y + l.top, y + l.top + l.height), Vec::new())).collect();
+    let sides: Vec<Rect> = page_display(d, &l.pages[0], &DisplayOptions::default())
+        .into_iter()
+        .filter_map(|i| if let Draw::Line { x0, y0, x1, y1, .. } = i { (x0 == x1).then_some(Rect::new(x0 - x, y0, 0.0, y1 - y0)) } else { None })
+        .collect();
+    for sides in sides.chunks(2) {
+        let around = Rect { w: sides[1].x - sides[0].x, ..sides[0] };
+        let middle = around.y + around.h / 2.0;
+        lines.iter_mut().find(|((_, bottom), _)| middle < *bottom).unwrap().1.push(around);
+    }
+    (para.clone(), lines)
+}
+
+#[test]
+fn a_character_border_takes_its_room_once_around_an_object() {
+    // Ruby text high over its base, and a check box three times its text's size.
+    let ruby = InlineObject::Ruby {
+        base: "base".into(),
+        ruby: "ruby".into(),
+        align: wordcraft_doc::para::RubyAlign::Center,
+        size: 6.0,
+        raise: 40.0,
+        base_size: 12.0,
+        lang: String::new(),
+        props: Default::default(),
+    };
+    let form = r#"<w:ffData><w:name w:val="Box"/><w:checkBox><w:size w:val="72"/></w:checkBox></w:ffData>"#.to_string();
+    let check_box = InlineObject::Field { instr: "FORMCHECKBOX".into(), result: String::new(), locked: false, dirty: false, code: false, form };
+    for object in [ruby, check_box] {
+        let height = |border: Option<Border>| {
+            crate::test_fonts();
+            let mut d = Document::from_text("");
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.line_spacing = Some(LineSpacing::Multiple(1.0));
+            let chr = wordcraft_doc::CharProps { size: Some(12.0), border, ..Default::default() };
+            d.insert_object(&Pos::body(0, 0), object.clone(), &chr).unwrap();
+            boxes(&d).0.lines[0].height
+        };
+        let border = Border { space: 2.0, ..Border::single(WIDTH) };
+        let grown = height(Some(border)) - height(None);
+        assert!((grown - 2.0 * (WIDTH + border.space)).abs() < 0.01, "{object:?}: {grown}");
+    }
 }
