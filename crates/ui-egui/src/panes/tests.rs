@@ -1274,3 +1274,26 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+#[test]
+fn style_inspector_resets_one_paragraph_property_from_the_keyboard() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A caption")), crate::Services::default());
+    app.run("para.set", json!({"props":{"keepNext":true,"pageBreakBefore":true}})).unwrap();
+    app.run("styles.inspector", json!({"value":true})).unwrap();
+    let mut h = pane_harness(app);
+    h.get_by_role_and_label(Role::Button, "Reset one setting…").focus();
+    h.run_steps(2);
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.get_by_label("Keep with next").focus();
+    h.run_steps(2);
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.run_steps(3);
+    let s = &h.state().session;
+    let props = &s.doc.para_at(&s.sel.focus).unwrap().props;
+    assert_eq!((props.keep_next, props.page_break_before), (None, Some(true)));
+    assert!(h.state().canvas.focused(&h.ctx));
+}
