@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::grades::{GRAMMAR_CHILD_NOT_ALLOWED, GRAMMAR_CHILD_TOO_MANY, GRAMMAR_NUMFMT_VALUE, GRAMMAR_ORDER, GRAMMAR_REQUIRED_CHILD};
 use crate::model::{ChildSpec, Compositor, MaxOccurs, NUM_FMT_VALUES, TypeModel, Variant, element_model, transitional_type_model, type_model};
-use crate::{Acc, NS_A, NS_B, NS_C, NS_C15, NS_M, NS_PIC, NS_W, NS_WP};
+use crate::{Acc, NS_A, NS_B, NS_C, NS_M, NS_PIC, NS_W, NS_WP};
 
 /// DTD-taint state for one grammar-scoped XML part, driven solely by the
 /// part's own `Event::DocType` prolog event.
@@ -1088,7 +1088,7 @@ impl GrammarWalk {
     fn enter_element(&mut self, ev: &ElementEvent<'_>, part: &str, acc: &mut Acc) -> Entered {
         observation_contract! {
             rules: "-";
-            collections: "field.fallback_noted*1,field.frames*8";
+            collections: "field.fallback_noted*1,field.frames*7";
             scope: "streaming grammar evaluation for one XML start/empty event";
             loss: "DTD internal subset (taint forces lower-bound ordinals and ATTLIST suppresses all grammar checks), suppressed mc:AlternateContent subtrees, non-modelled elements in mc:ProcessContent scope, unresolved namespaces, undeliverable w:val values, unresolved-prefix val attributes, or >32 unmodelled child names";
             fallback: "records distinct isolated informational grammar notes for DTD taint, undeliverable values, unresolved attribute identity, and non-modelled elements in mc:ProcessContent scope, propagates parent lower-bound uncertainty for DTD taint, mc:AlternateContent, non-modelled elements in mc:ProcessContent scope, and unresolved-namespace children, skips non-modelled subtrees in mc:ProcessContent scope, enforces finite limits for explicitly declared cross-namespace child slots while leaving child subtrees out of scope, never calls set_incomplete(), emits Warning only";
@@ -1102,17 +1102,6 @@ impl GrammarWalk {
         let mce_process_active = parent_active || ev.mc_process_active;
         if ev.suppressed || parent_suppressed || self.is_attlist_tainted() {
             return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active };
-        }
-        // A `c15:formulaRef` extension names the data source of a filtered series' reference
-        // (MS-ODRAWXML 2.2.1.1), so a missing `c:f` is not an absent formula there. Its place is
-        // `c:strRef/c:extLst/c:ext/c15:formulaRef`, three open frames up.
-        if self.scope == GrammarScope::Chart
-            && ev.ns == Some(NS_C15.as_bytes())
-            && ev.local == "formulaRef"
-            && let Some(reference) = self.frames.iter_mut().rev().nth(2).and_then(|f| f.grammar.as_mut())
-            && matches!(reference.name, "c:strRef" | "c:numRef" | "c:multiLvlStrRef")
-        {
-            reference.child_set_incomplete = true;
         }
         let understood = prefix_for(ev.ns).is_some();
         if mce_process_active && !understood {
