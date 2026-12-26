@@ -665,8 +665,9 @@ pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
             let lang = field_lang(&styles, p, k);
             let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
             let updated = text_result(instr, crate::cmd::insert::format_date_in(&pic, lang.as_deref()));
-            if let InlineObject::Field { result, .. } = &mut p.objects[k] {
+            if let InlineObject::Field { result, dirty, .. } = &mut p.objects[k] {
                 *result = updated;
+                *dirty = false;
             }
         }
     });

@@ -978,16 +978,16 @@ impl Document {
         let stories = std::iter::once(&mut self.body).chain(self.parts.values_mut().map(|p| &mut p.blocks));
         for blocks in stories {
             for b in blocks.iter_mut() {
-                let mut any = false;
-                edit::each_para(b, 0, &mut |p| any |= p.objects.iter().any(wants));
-                if any {
-                    edit::each_para_mut(Arc::make_mut(b), 0, &mut |p| {
-                        if p.objects.iter().any(wants) {
-                            edit(p);
-                            p.touch();
-                        }
-                    });
+                if let Block::Para(p) = &**b {
+                    if p.objects.iter().any(wants)
+                        && let Block::Para(p) = Arc::make_mut(b)
+                    {
+                        edit(p);
+                        p.touch();
+                    }
+                    continue;
                 }
+                edit::edit_matching_table_paragraphs(b, wants, edit);
             }
         }
     }

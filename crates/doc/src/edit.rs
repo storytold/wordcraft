@@ -805,6 +805,46 @@ pub(crate) fn each_para<'a>(b: &'a Block, _depth: usize, f: &mut dyn FnMut(&'a P
     }
 }
 
+/// Mark matching table branches in postorder, then copy only those branches.
+/// The immutable traversal records the same block order as the mutable one.
+pub(crate) fn edit_matching_table_paragraphs(root: &mut Arc<Block>, wants: &dyn Fn(&InlineObject) -> bool, edit: &mut dyn FnMut(&mut Paragraph)) {
+    let mut matching = HashSet::new();
+    let mut stack = vec![(&*root, false)];
+    while let Some((block, visited)) = stack.pop() {
+        let wanted = match &**block {
+            Block::Para(p) => p.objects.iter().any(wants),
+            Block::Table(t) => {
+                let children = t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks);
+                if !visited {
+                    stack.push((block, true));
+                    stack.extend(children.map(|child| (child, false)));
+                    continue;
+                }
+                children.into_iter().any(|child| matching.contains(&Arc::as_ptr(child)))
+            }
+        };
+        if wanted {
+            matching.insert(Arc::as_ptr(block));
+        }
+    }
+    let mut stack = vec![root];
+    while let Some(block) = stack.pop() {
+        if !matching.contains(&Arc::as_ptr(block)) {
+            continue;
+        }
+        match Arc::make_mut(block) {
+            Block::Para(p) => {
+                edit(p);
+                p.touch();
+            }
+            Block::Table(t) => {
+                let cells = t.rows.iter_mut().rev().flat_map(|r| r.cells.iter_mut().rev());
+                stack.extend(cells.flat_map(|c| c.blocks.iter_mut().rev()));
+            }
+        }
+    }
+}
+
 /// [`each_para`], changing the paragraphs.
 pub(crate) fn each_para_mut(b: &mut Block, _depth: usize, f: &mut dyn FnMut(&mut Paragraph)) {
     if let Block::Para(p) = b {
