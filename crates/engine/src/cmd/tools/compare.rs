@@ -3647,6 +3647,35 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
     out
 }
 
+/// For two matched word tokens whose trailing white space differs, each token's text, runs and
+/// the byte offset where its trailing white space starts.
+#[allow(clippy::type_complexity)]
+fn differing_ws_tails<'t, 'a>(
+    a: Option<&'t Tok<'a>>,
+    b: Option<&'t Tok<'a>>,
+) -> Option<((&'t str, &'t TokRuns<'a>, usize), (&'t str, &'t TokRuns<'a>, usize))> {
+    let (Some(Tok::Text { text: ta, runs: ra }), Some(Tok::Text { text: tb, runs: rb })) = (a, b) else { return None };
+    let (ta, tb): (&str, &str) = (ta.as_ref(), tb.as_ref());
+    let (ea, eb) = (ta.trim_end().len(), tb.trim_end().len());
+    (ta.get(ea..) != tb.get(eb..) && ta.len() > ea && tb.len() > eb).then_some(((ta, ra, ea), (tb, rb, eb)))
+}
+
+/// Splits a run list at byte offset `at` into the runs before and after it.
+fn split_runs_at<'a>(runs: &[(usize, &'a CharProps)], at: usize) -> (Vec<(usize, &'a CharProps)>, Vec<(usize, &'a CharProps)>) {
+    let (mut head, mut tail, mut acc) = (Vec::new(), Vec::new(), 0);
+    for &(len, props) in runs {
+        let (start, end) = (acc, acc + len);
+        acc = end;
+        if start < at {
+            head.push((len.min(at - start), props));
+        }
+        if end > at {
+            tail.push((end - start.max(at), props));
+        }
+    }
+    (head, tail)
+}
+
 /// The `(byte_len, props)` runs of a token as a slice-friendly list.
 fn tok_run_list<'a>(text: &str, runs: &TokRuns<'a>) -> Vec<(usize, &'a CharProps)> {
     match runs {
@@ -3930,6 +3959,25 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             {
                 let (list_a, list_b) = (tok_run_list(text_a, runs_a), tok_run_list(text_b, runs_b));
                 emit_same_multi(doc, ctx, &mut p, (text_a, &list_a), (text_b, &list_b), (&fallback, &fallback_b), mode);
+            } else if let Some((text_a, text_b)) =
+                (mode.is_none() && !ctx.opts.white_space).then(|| differing_ws_tails(ta.get(i), tb.get(j))).flatten()
+            {
+                // Equal as compared, but the separator after the word changed kind (a space became
+                // a tab and a space): keep the word as a match and record the separator as its own
+                // deletion and insertion, so Reject All restores the original white space.
+                let (list_a, list_b) = (tok_run_list(text_a.0, text_a.1), tok_run_list(text_b.0, text_b.1));
+                let (head_a, tail_a) = split_runs_at(&list_a, text_a.2);
+                let (head_b, tail_b) = split_runs_at(&list_b, text_b.2);
+                if text_a.2 > 0 && text_b.2 > 0 {
+                    let (ha, hb) = (text_a.0.get(..text_a.2).unwrap_or_default(), text_b.0.get(..text_b.2).unwrap_or_default());
+                    emit_same_multi(doc, ctx, &mut p, (ha, &head_a), (hb, &head_b), (&fallback, &fallback_b), None);
+                }
+                let (ws_a, ws_b) = (text_a.0.get(text_a.2..).unwrap_or_default(), text_b.0.get(text_b.2..).unwrap_or_default());
+                let last_a = tail_a.last().map(|&(_, c)| c).unwrap_or(&fallback);
+                let last_b = tail_b.last().map(|&(_, c)| c).unwrap_or(&fallback_b);
+                append_text_segment(&mut p, ws_a, &CharProps { ins: None, del: Some(ctx.del), fmt_change: None, ..last_a.clone() });
+                let ins_src = if plain_revised { last_a } else { last_b };
+                append_text_segment(&mut p, ws_b, &CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..ins_src.clone() });
             } else {
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the

@@ -4383,6 +4383,48 @@ fn compare_preserves_trailing_whitespace_formatting_when_whitespace_ignored() {
     assert_eq!(tab_run.1.underline, None, "rejected trailing tab drops revised underline");
 }
 
+/// Compares a bold `orig` with a plain `rev` at word level with `whiteSpace: false`, and returns
+/// the text Accept All and Reject All leave.
+fn compare_ignoring_white_space_accept_reject(orig: &str, rev: &str, tag: &str) -> (String, String) {
+    let mut o = Document::from_text(orig);
+    if let Block::Para(p) = Arc::make_mut(&mut o.body[0]) {
+        p.runs = vec![wordcraft_doc::Run { len: orig.len(), props: CharProps { bold: Some(true), ..Default::default() } }];
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-{tag}-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &Document::from_text(rev)).unwrap();
+    let mut s = Session::new(o);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "whiteSpace": false, "formatting": true, "level": "word"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    (accepted.doc.body[0].as_para().unwrap().plain_text(), s.doc.body[0].as_para().unwrap().plain_text())
+}
+
+/// #11954: a space added after a lone tab is ignored white space, so Reject All returns the
+/// original exactly and Accept All the revised text, whichever side of the separator gains it.
+#[test]
+fn compare_ignored_separator_change_survives_accept_and_reject() {
+    let mut failures = Vec::new();
+    for (orig, rev) in [
+        ("start old same\tend", "start new same\t end"),
+        ("start old same\t end", "start new same\tend"),
+        ("start old same end", "start new same\t end"),
+        ("start old same\t end", "start new same\t\tend"),
+        ("start old same \tend", "start new same\tend"),
+        ("start old same\tend", "start new same \tend"),
+    ] {
+        let (accepted, rejected) = compare_ignoring_white_space_accept_reject(orig, rev, "sep");
+        if accepted != rev {
+            failures.push(format!("accept all of {orig:?} -> {rev:?} left {accepted:?}"));
+        }
+        if rejected != orig {
+            failures.push(format!("reject all of {orig:?} -> {rev:?} left {rejected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
 #[test]
 fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
