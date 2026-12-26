@@ -26,17 +26,46 @@ use craft::ui::runtime::motion::Animate;
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx, SurfaceKind};
 use egui::{Align2, Color32, Pos2, Response, Ui, Vec2};
 use serde_json::json;
+use std::sync::Arc;
 use wordcraft_doc::freeform::{InkTool, MAX_POINTS};
 use wordcraft_engine::cmd::draw::DrawMode;
 use wordcraft_layout::DocLayout;
 
 use crate::WordApp;
 
-/// A stroke being drawn: its page and points (page points).
+/// Where a page was placed on screen when a stroke started: its screen rectangle and the
+/// screen-points-per-page-point scale. A move or zoom while the stroke is held changes the
+/// screen-to-page mapping, so later points no longer share the coordinates of the earlier ones.
+#[derive(Clone, Copy, PartialEq)]
+struct PagePlacement {
+    rect: egui::Rect,
+    scale: f64,
+}
+
+impl PagePlacement {
+    fn of(pg: &PlacedPage) -> Self {
+        Self { rect: pg.rect, scale: pg.scale }
+    }
+
+    fn matches(self, pg: &PlacedPage) -> bool {
+        self.rect == pg.rect && self.scale == pg.scale
+    }
+}
+
+/// A stroke being drawn: its page and points (page points), and whether the Action Pen drew it
+/// (its release is read as a gesture) or a pen did (it is committed as ink). An Action Pen
+/// stroke also remembers the layout, document revision and page placement it started on: if
+/// the page reflows, the document changes or the page moves on screen while it is held, its
+/// points no longer name the text they were drawn over, so the capture is cancelled or release
+/// drops it instead of editing the wrong target.
 pub struct InkDrag {
     page: usize,
     tool: InkTool,
     pts: Vec<[f32; 2]>,
+    action: bool,
+    layout: Arc<DocLayout>,
+    stamp: (u64, u64),
+    placement: PagePlacement,
 }
 
 /// The lasso in use: a loop being drawn, or the selection being dragged (page points).
@@ -90,6 +119,25 @@ pub struct InkUi {
 
 /// Smallest move that adds a point to a live stroke, screen points.
 const MIN_STEP_PX: f32 = 1.5;
+
+/// Adds a sample to a live stroke's point buffer. When the buffer is at its cap, the interior
+/// points are decimated (keeping the start and the latest point) so moves after the cap still
+/// shape the stroke's tail instead of being dropped.
+fn push_sample(pts: &mut Vec<[f32; 2]>, at: [f32; 2], max: usize) {
+    if pts.len() >= max && max > 2 {
+        let last = pts.len() - 1;
+        let mut kept = Vec::with_capacity(pts.len() / 2 + 2);
+        for (i, p) in pts.iter().enumerate() {
+            if i == 0 || i == last || i % 2 == 0 {
+                kept.push(*p);
+            }
+        }
+        *pts = kept;
+    }
+    if pts.len() < max {
+        pts.push(at);
+    }
+}
 /// How fast replayed ink is drawn, page points per second, and the pause between strokes.
 const REPLAY_SPEED: f32 = 400.0;
 const REPLAY_GAP: f32 = 0.12;
@@ -134,12 +182,15 @@ fn screen_of(pg: &PlacedPage, p: [f32; 2]) -> Pos2 {
 pub(crate) struct InkCanvasTool<'a> {
     app: &'a mut WordApp,
     body: &'a PageBody<'a>,
+    /// This pass's layout, which the Action Pen reads its live feedback from and checks the
+    /// stroke's target against on release.
+    layout: &'a Arc<DocLayout>,
 }
 
-/// The ink tool for this pass while a pen, the eraser or the lasso is in use; `body` is this
-/// pass's page body.
-pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>) -> Option<InkCanvasTool<'a>> {
-    (app.session.view.draw.mode != DrawMode::Select).then_some(InkCanvasTool { app, body })
+/// The ink tool for this pass while a pen, the Action Pen, the eraser or the lasso is in use;
+/// `body` is this pass's page body and `layout` its layout.
+pub(crate) fn active_tool<'a>(app: &'a mut WordApp, body: &'a PageBody<'a>, layout: &'a Arc<DocLayout>) -> Option<InkCanvasTool<'a>> {
+    (app.session.view.draw.mode != DrawMode::Select).then_some(InkCanvasTool { app, body, layout })
 }
 
 impl InkCanvasTool<'_> {
@@ -169,8 +220,24 @@ impl CanvasTool for InkCanvasTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, _cx: &mut ToolContext<'_>) -> ToolAction {
         let Some(pg) = page_under(self.body.pages, pointer.pos) else { return ToolAction::Ignored };
         let (page, at) = (pg.page, page_xy(pg, pointer.pos));
+        let stamp = (self.app.session.document_id(), self.app.session.rev());
         match self.app.session.view.draw.mode {
-            DrawMode::Pen(tool) => self.app.canvas.ink = Some(InkDrag { page, tool, pts: vec![at] }),
+            DrawMode::Pen(tool) => {
+                self.app.canvas.ink =
+                    Some(InkDrag { page, tool, pts: vec![at], action: false, layout: self.layout.clone(), stamp, placement: PagePlacement::of(pg) })
+            }
+            // The Action Pen draws like the pen; its release is read as a gesture.
+            DrawMode::ActionPen => {
+                self.app.canvas.ink = Some(InkDrag {
+                    page,
+                    tool: InkTool::Pen,
+                    pts: vec![at],
+                    action: true,
+                    layout: self.layout.clone(),
+                    stamp,
+                    placement: PagePlacement::of(pg),
+                })
+            }
             DrawMode::Eraser => {
                 self.app.canvas.erasing = Some(false);
                 self.erase_at(page, at);
@@ -195,12 +262,21 @@ impl CanvasTool for InkCanvasTool<'_> {
 
     fn drag(&mut self, pointer: &ToolPointer, _cx: &mut ToolContext<'_>) {
         let pages = self.body.pages;
+        if let Some(d) = self.app.canvas.ink.as_ref() {
+            // A placed page that moved or rescaled while an Action Pen stroke is held changes
+            // the screen-to-page mapping: new samples no longer share the coordinates of the
+            // old ones, so drop the capture rather than mix the two mappings.
+            if d.action && !placed(pages, d.page).is_some_and(|pg| d.placement.matches(pg)) {
+                self.app.canvas.ink = None;
+                return;
+            }
+        }
         if let Some(d) = self.app.canvas.ink.as_mut() {
             if let Some(pg) = placed(pages, d.page) {
                 let at = page_xy(pg, pointer.pos);
                 let far = d.pts.last().is_none_or(|[lx, ly]| ((at[0] - lx).powi(2) + (at[1] - ly).powi(2)).sqrt() * pg.scale as f32 >= MIN_STEP_PX);
-                if far && d.pts.len() < MAX_POINTS {
-                    d.pts.push(at);
+                if far {
+                    push_sample(&mut d.pts, at, MAX_POINTS);
                 }
             }
             return;
@@ -218,8 +294,8 @@ impl CanvasTool for InkCanvasTool<'_> {
                     let at = page_xy(pg, pointer.pos);
                     let far =
                         pts.last().is_none_or(|[lx, ly]| ((at[0] - lx).powi(2) + (at[1] - ly).powi(2)).sqrt() * pg.scale as f32 >= MIN_STEP_PX * 2.0);
-                    if far && pts.len() < MAX_POINTS {
-                        pts.push(at);
+                    if far {
+                        push_sample(pts, at, MAX_POINTS);
                     }
                 }
             }
@@ -232,9 +308,31 @@ impl CanvasTool for InkCanvasTool<'_> {
         }
     }
 
-    fn release(&mut self, _pointer: &ToolPointer, _cx: &mut ToolContext<'_>) {
-        if let Some(d) = self.app.canvas.ink.take() {
-            let _ = self.app.run("draw.stroke", json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
+    fn release(&mut self, pointer: &ToolPointer, _cx: &mut ToolContext<'_>) {
+        if let Some(mut d) = self.app.canvas.ink.take() {
+            // The Action Pen's stroke is classified against the page's text. If the layout,
+            // document or page placement changed while it was held, its points no longer mean
+            // the text they were drawn over: drop the stroke rather than edit the wrong target.
+            let stale = d.action
+                && (d.stamp != (self.app.session.document_id(), self.app.session.rev())
+                    || !Arc::ptr_eq(&d.layout, self.layout)
+                    || !placed(self.body.pages, d.page).is_some_and(|pg| d.placement.matches(pg)));
+            if !stale {
+                // The pointer was let go at a point the last drag sample may not have reached
+                // (a release without a final move): include it, within the point budget and
+                // without duplicating an endpoint drag already recorded.
+                if let Some(pg) = placed(self.body.pages, d.page) {
+                    let at = page_xy(pg, pointer.pos);
+                    let duplicate = d.pts.last().is_some_and(|[lx, ly]| *lx == at[0] && *ly == at[1]);
+                    if !duplicate {
+                        push_sample(&mut d.pts, at, MAX_POINTS);
+                    }
+                }
+                // The stroke is classified: a gesture edits the text, anything else stays ink, all
+                // in one command and one undo step.
+                let cmd = if d.action { "draw.actionPenStroke" } else { "draw.stroke" };
+                let _ = self.app.run(cmd, json!({"page": d.page, "points": d.pts, "tool": d.tool.name()}));
+            }
         }
         self.app.canvas.erasing = None;
         match self.app.canvas.ink_ui.lasso.take() {
@@ -283,9 +381,35 @@ impl CanvasTool for InkCanvasTool<'_> {
         }
     }
 
-    fn paint(&self, draw: &Draw<'_>, _cx: &ToolContext<'_>) {
+    fn paint(&self, draw: &Draw<'_>, cx: &ToolContext<'_>) {
         let Some(d) = &self.app.canvas.ink else { return };
         let Some(pg) = placed(self.body.pages, d.page) else { return };
+        // The Action Pen's live feedback while the stroke is still drawn: the words a loop would
+        // select, the range a cross-out or join would cover, or the caret a swipe would put down.
+        // Its colours are the theme's accent, so it reads the same in both themes.
+        if d.action
+            && let Some(style) = cx.style()
+            && let Some(g) = wordcraft_engine::cmd::draw::action_pen::preview(&self.app.session, self.layout, d.page, &d.pts)
+        {
+            if let Some((a, b)) = g.range() {
+                let tint = style.color(style.tokens.color.accent.soft);
+                for (page, r) in self.layout.selection_rects(&self.app.session.doc, a, b, d.page) {
+                    if page != d.page {
+                        continue;
+                    }
+                    let (lo, hi) = (screen_of(pg, [r.x, r.y]), screen_of(pg, [r.right(), r.bottom()]));
+                    draw.fill(&PaintShape::Rect(egui::Rect::from_min_max(lo, hi), egui::CornerRadius::ZERO), tint);
+                }
+            }
+            if let Some(pos) = g.point()
+                && let Some(c) = self.layout.caret_on(pos, d.page)
+            {
+                let h = c.height.max(6.0);
+                let (top, bottom) = (screen_of(pg, [c.x, c.top - h * 0.1]), screen_of(pg, [c.x, c.top + h * 1.1]));
+                let caret = style.color(style.tokens.color.accent.solid);
+                draw.stroke(&PaintShape::Path(vec![top, bottom]), DataStrokeWidth::Data(DataWidth::points(2.0)), StrokeColor::Theme(caret));
+            }
+        }
         let set = self.app.session.view.draw.settings(d.tool);
         let alpha = (d.tool.alpha() * 255.0).round() as u8;
         let color = screen_ink(crate::canvas::dark_page(self.app), set.color, alpha);
@@ -698,5 +822,19 @@ mod tests {
         // Black pen on a dark page turns light, like the saved stroke.
         let dark = screen_ink(true, black, 128);
         assert_eq!(dark, Color32::from_rgba_unmultiplied(255, 255, 255, 128));
+    }
+
+    /// A stroke that outgrows its point buffer keeps collecting moves: the buffer is decimated
+    /// to make room, keeping the start and building a curved tail rather than dropping it.
+    #[test]
+    fn a_full_stroke_buffer_decimates_and_keeps_collecting_moves() {
+        let mut pts: Vec<[f32; 2]> = (0..6).map(|i| [i as f32, 0.0]).collect();
+        for y in 2..=7 {
+            super::push_sample(&mut pts, [6.0, y as f32], 6);
+        }
+        assert!(pts.len() <= 6, "the buffer stays within its cap: {pts:?}");
+        assert_eq!(pts.first(), Some(&[0.0, 0.0]), "the start of the stroke is kept");
+        assert_eq!(pts.last(), Some(&[6.0, 7.0]), "moves after the cap are collected: {pts:?}");
+        assert!(pts.iter().any(|p| p[1] > 2.0 && p[1] < 7.0), "the tail keeps intermediate curve points: {pts:?}");
     }
 }

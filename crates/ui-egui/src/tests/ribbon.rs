@@ -213,6 +213,37 @@ fn citations_provider_menu_has_zotero_checked() {
     let checked = items.first().map(|n| n.accesskit_node().toggled().is_some() || n.accesskit_node().is_selected().is_some());
     assert_eq!(checked, Some(true), "and it is marked as the chosen one");
 }
+/// Draw › Pens › Action Pen (#5984): the tile is the shared ribbon toggle bound to
+/// `draw.actionPen`, so a click puts the pen down and its on-state follows the mode.
+/// Track Changes, which the pen's own drop-down toggled before the UI port, is Review ›
+/// Tracking's toggle: the gesture edits are revisions whenever it is on.
+///
+/// The access tree names the tile and reports whether it is pressed, and the keyboard puts
+/// the tile down and takes it up again like the pointer does.
+#[test]
+fn the_action_pen_tile_turns_the_action_pen_on() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use wordcraft_engine::cmd::draw::DrawMode;
+    let mut a = app();
+    a.run("file.new", json!({"template": "sample"})).unwrap();
+    a.run("ui.tab", json!({ "tab": "Draw" })).unwrap();
+    let mut h = harness(a);
+    h.run_steps(6);
+    let tile_toggled = |h: &egui_kittest::Harness<'static, WordApp>| h.get_by_role_and_label(Role::Button, "Gesture Pen").accesskit_node().toggled();
+    assert_eq!(tile_toggled(&h), Some(Toggled::False), "the tile is a toggle, off at rest");
+    h.get_by_role_and_label(Role::Button, "Gesture Pen").click();
+    h.run_steps(4);
+    assert_eq!(h.state().session.view.draw.mode, DrawMode::ActionPen, "the tile put the Gesture Pen down");
+    assert_eq!(tile_toggled(&h), Some(Toggled::True), "the access tree reports it pressed");
+    // The tile is a toggle: Space on the focused tile puts it away again.
+    h.get_by_role_and_label(Role::Button, "Gesture Pen").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Space);
+    h.run_steps(4);
+    assert_eq!(h.state().session.view.draw.mode, DrawMode::Select, "the tile took the Gesture Pen up");
+    assert_eq!(tile_toggled(&h), Some(Toggled::False), "and reports it up again");
+}
 
 /// A size picked on Insert › Table's grid, with the pointer or the keys, hands the keyboard to the new table, so
 /// what is typed next goes into its first cell. The menu's close gave focus back to the Table button, and the typing

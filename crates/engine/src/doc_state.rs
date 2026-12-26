@@ -238,6 +238,9 @@ pub(super) struct Undo {
     pub(super) edit_after: Option<Selection>,
     /// Whether this step replaced the whole body (`document.setText`).
     pub(super) replaces_body: bool,
+    /// Whether the step moved only the selection (a circle or caret gesture), so Undo/Redo do
+    /// not mark the document dirty even after a save changed the core revision.
+    pub(super) selection_only: bool,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

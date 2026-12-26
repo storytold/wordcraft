@@ -29,6 +29,8 @@ use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 mod page_objects;
 use page_objects::PageObjects;
 
+pub mod action_pen;
+
 /// What dragging on the page does (Draw tab).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +44,10 @@ pub enum DrawMode {
     Eraser,
     /// Dragging draws ink with this pen.
     Pen(InkTool),
+    /// Dragging draws a stroke that Word's natural gestures read: a loop selects, a line through
+    /// text deletes, a caret puts the insertion point down, and so on. A stroke that makes no
+    /// gesture stays ink.
+    ActionPen,
 }
 
 impl DrawMode {
@@ -221,6 +227,16 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("draw.pen", "Pen", "Draw › Pens", |s, v| pen(s, v, InkTool::Pen)).params(PEN_PARAMS).pure(),
         CommandSpec::new("draw.pencil", "Pencil", "Draw › Pens", |s, v| pen(s, v, InkTool::Pencil)).params(PEN_PARAMS).pure(),
         CommandSpec::new("draw.highlighter", "Highlighter", "Draw › Pens", |s, v| pen(s, v, InkTool::Highlighter)).params(PEN_PARAMS).pure(),
+        CommandSpec::new("draw.actionPen", "Gesture Pen", "Draw › Pens", |s, v| {
+            let on = p::bool(v, "value").unwrap_or(s.view.draw.mode != DrawMode::ActionPen);
+            s.view.draw.mode = if on { DrawMode::ActionPen } else { DrawMode::Select };
+            Ok(json!({"value": on, "mode": s.view.draw.mode}))
+        })
+        .params(r#"{"value"?: bool}  (no value: toggle the Gesture Pen; on, a stroke is read as a gesture)"#)
+        .pure(),
+        CommandSpec::new("draw.actionPenStroke", "Gesture Pen Stroke", "Draw › Pens", action_pen::perform).params(
+            r#"{"page": n, "points": [[x, y], …], "text"?: string}  (a gesture edits the text; an unrecognised or too-small stroke stays ink; text: typed in after a caret gesture)"#,
+        ),
         CommandSpec::new("draw.addPen", "Add Pen", "Draw › Pens", add_pen)
             .params(r#"{"kind"?: "pen|pencil|highlighter", "color"?: "RRGGBB", "width"?: pt}  (adds the pen to the gallery and picks it up)"#)
             .pure(),
@@ -422,6 +438,15 @@ fn next_order(s: &Session) -> u32 {
 
 /// Draw an ink stroke through page points.
 fn stroke(s: &mut Session, v: &Value) -> CmdResult {
+    stroke_with_shape_conversion(s, v, true)
+}
+
+/// Draw a stroke without consulting the user's Ink to Shape setting.
+pub(super) fn stroke_ink_only(s: &mut Session, v: &Value) -> CmdResult {
+    stroke_with_shape_conversion(s, v, false)
+}
+
+fn stroke_with_shape_conversion(s: &mut Session, v: &Value, allow_shape_conversion: bool) -> CmdResult {
     let (page, layout) = page_param(s, v)?;
     let tool = match p::str(v, "tool") {
         Some(t) => InkTool::parse(t).ok_or_else(|| CmdError::Params("`tool` is pen, pencil or highlighter".into()))?,
@@ -467,7 +492,7 @@ fn stroke(s: &mut Session, v: &Value) -> CmdResult {
     let at = place(s, &layout, obj, page, (fx, fy), (first[0], first[1]))?;
     // Ink to Shape: a stroke that looks like a shape becomes it, and a line and a head drawn as two
     // strokes become one arrow (in the same undo step).
-    let (at, shape, rect) = if s.view.draw.ink_to_shape && tool != InkTool::Highlighter {
+    let (at, shape, rect) = if allow_shape_conversion && s.view.draw.ink_to_shape && tool != InkTool::Highlighter {
         match pair_with_neighbour(s, page, &at)? {
             Some(arrow) => {
                 // The arrow is the line drawn earlier (or just now): its frame, not the stroke's.

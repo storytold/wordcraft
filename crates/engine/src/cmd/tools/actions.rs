@@ -168,6 +168,12 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
             if id == "tools.macros" {
                 continue;
             }
+            // Raw Action Pen strokes are not replayed from a macro: their page points resolve
+            // against the layout, so a reflow could turn a stored stroke into a different edit.
+            // Refuse the playback visibly instead of silently omitting a requested step.
+            if id == "draw.actionPenStroke" {
+                return Err(CmdError::Failed("a macro cannot replay a raw Action Pen stroke".into()));
+            }
             s.run(id, params)?;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));
