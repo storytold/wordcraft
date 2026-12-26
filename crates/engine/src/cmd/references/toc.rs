@@ -99,12 +99,12 @@ pub(crate) fn headings(s: &Session) -> Vec<(usize, u8, String, usize)> {
 /// (localized Word writes ids like `1` or `berschrift1`), else by an id `HeadingN`.
 pub(super) fn heading_style_level(styles: &wordcraft_doc::StyleSheet, p: &Paragraph) -> Option<u8> {
     let id = p.props.style.as_deref()?;
-    let level = |s: &str| {
-        let (word, n) = s.split_at_checked("heading".len())?;
-        let n = n.trim().parse::<u8>().ok().filter(|l| (1..=9).contains(l))?;
-        word.eq_ignore_ascii_case("heading").then_some(n)
+    let level = |n: &str| n.trim().parse::<u8>().ok().filter(|l| (1..=9).contains(l));
+    let named = |name: &str| {
+        let (word, n) = name.split_at_checked("heading".len())?;
+        level(n).filter(|_| word.eq_ignore_ascii_case("heading"))
     };
-    styles.get(id).and_then(|s| level(&s.name)).or_else(|| level(id))
+    styles.get(id).filter(|s| s.builtin).and_then(|s| named(&s.name)).or_else(|| level(id.strip_prefix("Heading")?))
 }
 
 /// The entries a TOC field collects from the body, in document order: built-in heading styles
