@@ -179,20 +179,14 @@ pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMod
 }
 
 pub(crate) fn story_word_count_of(bl: &Blocks, numbering: &Numbering, styles: &styles::StyleSheet) -> usize {
-    let mut count = WordCount {
-        numbering,
-        index: numbering::NumberingIndex::new(numbering),
-        counters: numbering::Counters::default(),
-        styles,
-        inherited: HashMap::new(),
-    };
+    let mut count = WordCount { numbering, index: None, counters: numbering::Counters::default(), styles, inherited: HashMap::new() };
     count.blocks(bl, 0)
 }
 
 /// One story's counters and lookups, shared by its paragraphs and table cells.
 struct WordCount<'a> {
     numbering: &'a Numbering,
-    index: numbering::NumberingIndex<'a>,
+    index: Option<numbering::NumberingIndex<'a>>,
     counters: numbering::Counters,
     styles: &'a styles::StyleSheet,
     inherited: HashMap<&'a str, Option<super::props::NumRef>>,
@@ -239,7 +233,8 @@ impl<'a> WordCount<'a> {
         });
         if let Some(n) = number
             && n.num != 0
-            && let Some((label, def)) = self.counters.next_label_indexed(&self.index, n.num, n.level)
+            && let Some((label, def)) =
+                self.counters.next_label_indexed(self.index.get_or_insert_with(|| numbering::NumberingIndex::new(self.numbering)), n.num, n.level)
             && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
         {
             return count_label_words(&label);
