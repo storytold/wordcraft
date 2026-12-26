@@ -9944,6 +9944,43 @@ fn props_reader_refuses_unknown_keys() {
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
 }
 
+/// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
+#[test]
+fn styles_modify_resolves_the_next_paragraph_style_before_enter() {
+    for next in ["No Spacing", "no spacing", "NoSpacing"] {
+        let mut s = s();
+        let original = s.doc.styles.get("Heading1").unwrap().next.clone();
+        run(&mut s, "styles.modify", json!({"style": "Heading 1", "next": next}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next, original);
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "para.style", json!({"style": "Heading 1"}));
+        run(&mut s, "text.insert", json!({"text": "Title"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Body"}));
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            assert_eq!(doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+            let body = doc.body[1].as_para().unwrap();
+            assert_eq!(body.props.style.as_deref(), Some("NoSpacing"));
+            assert_eq!(doc.styles.resolve_para(&body.props).space_after, 0.0);
+        }
+    }
+}
+
+#[test]
+fn styles_modify_rejects_an_invalid_next_style_before_changing_formatting() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for next in [json!("Nonexistent"), json!("Strong"), json!("TableGrid"), json!(""), json!(42)] {
+        let result = s.run("styles.modify", &json!({"style": "Heading1", "next": next, "chr": {"size": 37}, "name": "New title"}));
+        assert!(matches!(result, Err(crate::CmdError::Params(_))), "{next}: {result:?}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
+}
+
 /// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
 /// instead of silently dropping them, while applying camelCase `ParaProps` fields.
 #[test]
