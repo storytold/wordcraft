@@ -309,6 +309,15 @@ impl Ctx<'_> {
         !self.opts.show_hidden && p.section.is_none() && self.doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &p.mark).hidden
     }
 
+    /// A visible page or column break at the start of a paragraph ends a hidden-mark join.
+    pub(crate) fn starts_with_break(&self, p: &Paragraph, table_chr: Option<&CharProps>) -> bool {
+        if !p.text.starts_with([wordcraft_doc::para::PAGE_BREAK, wordcraft_doc::para::COLUMN_BREAK]) {
+            return false;
+        }
+        let rc = self.doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, p.props_of_char(0));
+        !para::left_out(self.doc, &rc, self.opts.show_hidden, self.hide_deleted)
+    }
+
     /// Whether `p` shows none of its text (it has none, or all of it is hidden and not shown).
     pub(crate) fn text_hidden(&self, p: &Paragraph, table_chr: Option<&CharProps>) -> bool {
         p.text.is_empty()

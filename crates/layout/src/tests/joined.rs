@@ -27,6 +27,41 @@ fn top_of(l: &DocLayout, path: &Path) -> f32 {
 }
 
 #[test]
+fn a_leading_break_ends_a_hidden_mark_join() {
+    use wordcraft_doc::para::{COLUMN_BREAK, PAGE_BREAK};
+
+    for in_table in [false, true] {
+        for separator in [PAGE_BREAK, COLUMN_BREAK] {
+            let mut d = Document::from_text(&format!("Before\n{separator}Heading"));
+            let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+            let heading = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            heading.props.numbering = Some(NumRef { num, level: 0 });
+            heading.props.space_before = Some(18.0);
+            let mut joined = d.clone();
+            joined.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+            if in_table {
+                in_cell(&mut d);
+                in_cell(&mut joined);
+            }
+            let path = if in_table { Path(vec![0, 0, 0, 1]) } else { Path::top(1) };
+            let heading = |doc: &Document| {
+                let layout = lay(doc);
+                let pos = Pos { story: StoryRef::Body, path: path.clone(), off: separator.len_utf8() };
+                let caret = layout.caret(&pos).unwrap();
+                let label = layout.pages[caret.page].items.iter().find_map(|it| match it {
+                    Placed::Lines { path: p, para, .. } if *p == path => para.label.as_ref().map(|label| label.text.clone()),
+                    _ => None,
+                });
+                (label, caret.x, caret.top)
+            };
+            let expected = heading(&d);
+            assert!(expected.0.is_some());
+            assert_eq!(heading(&joined), expected, "{separator:?}, in a table: {in_table}");
+        }
+    }
+}
+
+#[test]
 fn a_joined_paragraph_moved_to_the_next_page_gets_its_top_border() {
     // Sharing the line it takes no room for a top border; moved whole to the next page it is
     // laid out on its own and draws one above its first line.

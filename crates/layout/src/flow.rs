@@ -39,6 +39,7 @@ pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         p.section.is_none()
             && ctx.quiet_marks.binary_search(&block).is_err()
             && ctx.stacked_marks.binary_search(&block).is_err()
+            && !ctx.starts_with_break(p, None)
             && !ctx.doc.styles.resolve_para(&p.props).page_break_before
             && !ctx.doc.styles.resolve_para(&p.props).bidi
     });
