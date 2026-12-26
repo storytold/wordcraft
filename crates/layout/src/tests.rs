@@ -22322,10 +22322,16 @@ fn a_row_of_hyphens_wraps_at_any_hyphen_like_word() {
 }
 
 /// docxide-pdf `dot-open-token*`: UAX #14 allows a break between a full stop and an opening
-/// parenthesis, Word doesn't. The first width that wraps `Deed 2023.(Example` breaks at the space.
+/// parenthesis or a numero sign, Word doesn't (`dot-numero-*`). The first width that wraps
+/// `Deed 2023.(Example` breaks at the space.
 #[test]
-fn a_full_stop_before_a_parenthesis_is_no_break() {
-    let text = "Deed 2023.(Example";
+fn a_full_stop_before_a_parenthesis_or_numero_sign_is_no_break() {
+    first_wrap("Deed 2023.(Example", ["Deed ", "2023.(Example"]);
+    first_wrap("before station.№4", ["before ", "station.№4"]);
+}
+
+/// The two lines of `text` at the first width that wraps it.
+fn first_wrap(text: &str, expected: [&str; 2]) {
     for m in 100..=540 {
         let mut d = Document::from_text(text);
         d.last_section.margin_right = m as f32;
@@ -22345,7 +22351,7 @@ fn a_full_stop_before_a_parenthesis_is_no_break() {
         if lines.len() < 2 {
             continue; // still fits on one line at this width
         }
-        assert_eq!(lines, ["Deed ", "2023.(Example"], "the first wrap breaks at the space");
+        assert_eq!(lines, expected, "the first wrap of {text:?}");
         return;
     }
     panic!("no width in the sweep wrapped the paragraph");
