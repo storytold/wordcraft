@@ -6076,6 +6076,40 @@ fn display_has_glyphs_and_marks() {
     assert!(items.iter().any(|i| matches!(i, display::Draw::Mark { ch: '→', .. })));
 }
 
+/// #6648: a paragraph can move to a new page without containing a break
+/// character. Show its pagination settings once, even for inherited rules.
+#[test]
+fn paragraph_pagination_marks_show_only_with_formatting_marks() {
+    let mut d = Document::from_text(&format!("plain\n{}\nafter\nright", "wrapped words ".repeat(20)));
+    let props = &mut d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props;
+    props.page_break_before = Some(true);
+    props.keep_lines = Some(true);
+    let props = &mut d.para_mut(StoryRef::Body, &Path::top(3)).unwrap().props;
+    props.bidi = Some(true);
+    props.style = Some("Heading1".into());
+    Arc::make_mut(&mut d.styles).get_mut("Heading1").unwrap().para.keep_next = Some(true);
+    let l = lay(&d);
+    let markers = |opts: &display::DisplayOptions| {
+        l.pages
+            .iter()
+            .flat_map(|page| display::page_display(&d, page, opts))
+            .filter_map(|item| match item {
+                display::Draw::Mark { ch: '■', x, baseline, .. } => Some((x, baseline)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(markers(&Default::default()).is_empty());
+    let shown = markers(&display::DisplayOptions { marks: true, ..Default::default() });
+    assert_eq!(shown.len(), 2);
+    let page = &l.pages[1];
+    assert!(shown[0].0 < page.body.x && shown[1].0 > page.body.x + page.body.w);
+    let caret = l.caret(&Pos::body(1, 0)).unwrap();
+    assert!(shown[0].1 >= caret.top && shown[0].1 <= caret.top + caret.height);
+    let always = display::FormattingMarks { paragraphs: true, ..Default::default() };
+    assert_eq!(markers(&display::DisplayOptions { always, ..Default::default() }), shown);
+}
+
 #[test]
 fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
     crate::test_fonts();

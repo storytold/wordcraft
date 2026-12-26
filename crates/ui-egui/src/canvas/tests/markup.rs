@@ -1847,6 +1847,38 @@ fn a_right_click_keeps_selected_cells_only_on_them() {
 // Tracked change tips
 // ---------------------------------------------------------------------------------------
 
+/// #6648: the mark in the margin identifies all the paragraph's active rules.
+#[test]
+fn hovering_a_pagination_mark_names_the_paragraph_settings() {
+    let mut doc = wordcraft_doc::Document::from_text("First paragraph\nFollow it");
+    let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.props.page_break_before = Some(true);
+    p.props.keep_next = Some(true);
+    let mut app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    app.session.view.marks = true;
+    let mut h = window(app);
+    let layout = h.state_mut().session.layout();
+    let hit = layout.pages[0]
+        .items
+        .iter()
+        .find_map(|it| {
+            let wordcraft_layout::Placed::Lines { story: StoryRef::Body, para, x, y, .. } = it else { return None };
+            wordcraft_layout::display::pagination_marker(para, *x, *y)
+        })
+        .unwrap();
+    let at = screen(&mut h, hit.x + hit.w / 2.0, hit.y + hit.h / 2.0);
+    let hover = |h: &mut H| {
+        h.event(egui::Event::PointerMoved(at));
+        super::rest_for_tip(h);
+    };
+    hover(&mut h);
+    assert!(h.query_all_by_label_contains("Page break before Keep with next").count() > 0);
+    h.state_mut().session.view.marks = false;
+    h.event(egui::Event::PointerGone);
+    hover(&mut h);
+    assert_eq!(h.query_all_by_label_contains("Page break before Keep with next").count(), 0);
+}
+
 /// #7887: resting the pointer on a tracked insertion shows a tip with the change's kind, its
 /// author and its time; beside the change, or with markup hidden, there is none.
 #[test]

@@ -631,11 +631,33 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
+/// #6648: the screen-only mark beside a body paragraph with pagination rules.
+/// The canvas uses this same box for the tooltip. `x` is the column origin
+/// and `top` is the top of the paragraph's first line.
+pub fn pagination_marker(para: &ParaLayout, x: f32, top: f32) -> Option<Rect> {
+    let rp = &para.rp;
+    if !(rp.keep_next || rp.keep_lines || rp.page_break_before) || para.shares_line() {
+        return None;
+    }
+    let line = para.lines.first()?;
+    let left = if line.rtl { x + line.right + 2.0 } else { x + line.left.min(0.0) - 12.0 };
+    let baseline = top + line.baseline - line.top;
+    Some(Rect::new(left, baseline - 8.0, 10.0, 10.0))
+}
+
 fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let (doc, story, path, para, pl, line, x, base, opts, authors, alpha) =
         (ctx.doc, ctx.story, ctx.path, ctx.para, ctx.pl, ctx.line, ctx.x, ctx.base, ctx.opts, ctx.authors, ctx.alpha);
     let marks = opts.always.shown(opts.marks);
     if marks.any() {
+        if marks.paragraphs
+            && ctx.li == 0
+            && story == StoryRef::Body
+            && path.0.len() == 1
+            && let Some(rect) = pagination_marker(pl, x, ctx.top)
+        {
+            out.push(Draw::Mark { x: rect.x, baseline: base, size: 9.0, ch: '■', color: None, font: None });
+        }
         let msize = pl.styles.first().map(|s| s.size).unwrap_or(11.0);
         for k in line.c0..line.c1 {
             let Some(c) = pl.clusters.get(k) else { continue };
