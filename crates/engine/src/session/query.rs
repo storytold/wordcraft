@@ -135,6 +135,29 @@ impl Session {
         self.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, PartKind::Header | PartKind::Footer))
     }
 
+    /// Whether the active header/footer story is still referenced by at least one section.
+    pub(crate) fn active_hf_referenced(&self) -> bool {
+        let StoryRef::Part(id) = self.sel.focus.story else { return false };
+        let Some(part) = self.doc.parts.get(&id) else { return false };
+        let uses = |sec: &wordcraft_doc::SectionProps| match part.kind {
+            PartKind::Header => [sec.headers.default, sec.headers.first, sec.headers.even].contains(&Some(id)),
+            PartKind::Footer => [sec.footers.default, sec.footers.first, sec.footers.even].contains(&Some(id)),
+            _ => false,
+        };
+        uses(&self.doc.last_section)
+            || self
+                .doc
+                .para_paths(StoryRef::Body)
+                .iter()
+                .any(|path| self.doc.para(StoryRef::Body, path).and_then(|p| p.section.as_deref()).is_some_and(uses))
+    }
+
+    /// Exit header/footer editing to the saved body selection (or the start of the body).
+    pub(crate) fn leave_detached_hf(&mut self) {
+        self.hf_section = None;
+        self.sel = self.hf_return.take().unwrap_or_else(|| Selection::caret(self.doc.start_of(StoryRef::Body)));
+    }
+
     /// Document revision (bumped by every change).
     pub fn rev(&self) -> u64 {
         self.rev

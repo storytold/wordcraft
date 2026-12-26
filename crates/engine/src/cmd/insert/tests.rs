@@ -235,6 +235,35 @@ fn removing_an_inherited_first_page_header_keeps_the_previous_section() {
     assert!(reopened.doc.para(StoryRef::Part(blank), &Path(vec![0])).unwrap().text.is_empty());
 }
 
+#[test]
+fn remove_header_and_footer_return_caret_to_body_and_parked_views() {
+    for (edit, remove) in [("insert.editHeader", "insert.removeHeader"), ("insert.editFooter", "insert.removeFooter")] {
+        let mut s = two_pages();
+        s.run("select.text", &json!({"text": "Two"})).unwrap();
+        let body_sel = s.sel.clone();
+        s.run(edit, &json!({"page": 0})).unwrap();
+        assert!(s.in_header_footer());
+        s.run("text.insert", &json!({"text": "Running"})).unwrap();
+        s.run(remove, &json!({})).unwrap();
+        assert!(!s.in_header_footer(), "{remove} must leave header/footer editing");
+        assert_eq!(s.sel, body_sel, "{remove} must restore the saved body selection");
+    }
+
+    // Two windows: window 1 is parked in the header when window 2 runs insert.removeHeader.
+    let mut s = two_pages();
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    let body_sel = s.sel.clone();
+    let w2 = s.copy_view();
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert!(s.in_header_footer());
+    let w1 = s.take_view();
+    s.put_view(w2);
+    s.run("insert.removeHeader", &json!({})).unwrap();
+    s.put_view(w1);
+    assert!(!s.in_header_footer(), "restoring a parked view must leave the removed header");
+    assert_eq!(s.sel, body_sel, "restoring must return to the parked view's body selection");
+}
+
 fn two_pages() -> Session {
     let mut s = Session::new(wordcraft_doc::Document::new());
     s.run("text.insert", &json!({"text": "One"})).unwrap();

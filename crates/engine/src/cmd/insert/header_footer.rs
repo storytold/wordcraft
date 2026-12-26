@@ -184,6 +184,33 @@ pub(super) fn remove_first_hf(s: &mut Session, header: bool) -> Result<bool, Cmd
     Ok(true)
 }
 
+/// Remove headers or footers from all sections and exit editing if the active story is detached.
+pub(super) fn remove_hf(s: &mut Session, header: bool) -> Result<Value, CmdError> {
+    if remove_first_hf(s, header)? {
+        return super::sel_result(s);
+    }
+    let clear = |sec: &mut wordcraft_doc::SectionProps| {
+        if header {
+            sec.headers = Default::default();
+        } else {
+            sec.footers = Default::default();
+        }
+    };
+    clear(&mut s.doc.last_section);
+    for path in s.doc.para_paths(StoryRef::Body) {
+        if s.doc.para(StoryRef::Body, &path).is_some_and(|p| p.section.is_some())
+            && let Ok(p) = s.doc.para_mut(StoryRef::Body, &path)
+            && let Some(sec) = p.section.as_mut()
+        {
+            clear(sec);
+        }
+    }
+    if s.in_header_footer() && !s.active_hf_referenced() {
+        s.leave_detached_hf();
+    }
+    super::sel_result(s)
+}
+
 /// The header (or footer) page `page` shows, if any; an error for a page that isn't there.
 fn shown_hf(s: &mut Session, page: usize, header: bool) -> Result<Option<u32>, CmdError> {
     let layout = s.layout();

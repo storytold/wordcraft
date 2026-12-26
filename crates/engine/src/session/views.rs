@@ -181,13 +181,10 @@ impl Session {
         self.hf_return = hf_return.map(|s| Selection { anchor: self.doc.clamp(&s.anchor), focus: self.doc.clamp(&s.focus) });
         self.hf_section =
             (document_id == self.document_id && self.doc.sections().into_iter().map(|(end, _)| end).eq(section_ends)).then_some(hf_section).flatten();
-        // Another window can close or undo the header while this view is parked. Restore its own
-        // body return before clamping the now-missing story into the body.
-        if document_id == self.document_id && in_header_footer && self.doc.story(self.sel.focus.story).is_none() {
-            self.hf_section = None;
-            if let Some(return_selection) = self.hf_return.take() {
-                self.sel = return_selection;
-            }
+        // Another window can close, undo, or remove the header while this view is parked. Restore
+        // its own body return before clamping the missing or detached story into the body.
+        if document_id == self.document_id && in_header_footer && (self.doc.story(self.sel.focus.story).is_none() || !self.active_hf_referenced()) {
+            self.leave_detached_hf();
         }
         self.typing_open = false;
         self.join_next = false;
