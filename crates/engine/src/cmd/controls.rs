@@ -314,7 +314,9 @@ pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
             break;
         }
         let f = s.sel.focus.clone();
-        let Some(r) = s.doc.control_at(&f) else { break };
+        // A collapsed selection starts at the same position. If the lookup
+        // missed, repeating it below would scan the same story again (#11709).
+        let Some(r) = s.doc.control_at(&f) else { return Ok(None) };
         if r.control.lock.can_edit() && r.control.kind.takes_typing() {
             break;
         }
@@ -409,14 +411,20 @@ pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
 
 /// After the user deleted something: a control left empty shows its placeholder again.
 pub fn restore_placeholder(s: &mut Session) -> Result<(), CmdError> {
+    restore_placeholder_state(s).map(|_| ())
+}
+
+/// Whether the caret is in a placeholder after the deletion. Backspace uses this
+/// to decide what formatting to carry forward without a second control lookup.
+pub(super) fn restore_placeholder_state(s: &mut Session) -> Result<bool, CmdError> {
     let at = s.sel.focus.clone();
-    let Some(r) = s.doc.control_at(&at) else { return Ok(()) };
+    let Some(r) = s.doc.control_at(&at) else { return Ok(false) };
     if !r.is_empty() || r.control.showing_placeholder {
-        return Ok(());
+        return Ok(r.control.showing_placeholder);
     }
     let text = r.control.placeholder_shown().to_string();
     if text.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let base = content_base(s, &r);
     let props = placeholder_props(s, &base);
@@ -425,7 +433,7 @@ pub fn restore_placeholder(s: &mut Session) -> Result<(), CmdError> {
         c.showing_placeholder = true;
     }
     s.sel = Selection::caret(r.content_start());
-    Ok(())
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -867,6 +875,32 @@ mod editing_tests {
     }
     fn info(s: &mut Session) -> serde_json::Value {
         run(s, "developer.control", json!({}))
+    }
+
+    /// #11709: a control elsewhere in the story makes each lookup walk its markers.
+    /// Count that work rather than timing the commands.
+    #[test]
+    fn ordinary_typing_and_backspace_do_not_repeat_control_lookups() {
+        use wordcraft_doc::{Document, InlineObject, Pos, work};
+        let mut d = Document::from_text(&format!("{}\nPlain", "x".repeat(4096)));
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.insert_object(0, InlineObject::ControlStart { control: Box::default() }, &Default::default()).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
+        let mut s = Session::new(d);
+        let pos = Pos::body(1, 2);
+        s.sel = crate::Selection::caret(pos.clone());
+        let lookup = work::count(|| assert!(s.doc.control_at(&pos).is_none()));
+        assert!(lookup > 0);
+        let typed = work::count(|| {
+            run(&mut s, "text.insert", json!({"text": "a"}));
+        });
+        let erased = work::count(|| {
+            run(&mut s, "text.backspace", json!({}));
+        });
+        assert_eq!(s.sel.focus, pos);
+        assert_eq!(s.doc.para_at(&pos).unwrap().text, "Plain");
+        // Backspace also checks the deletion against locked controls before the edit.
+        assert!(typed < 2 * lookup && erased < 3 * lookup, "lookup {lookup}, type {typed}, backspace {erased}");
     }
 
     /// A form from German Word names its placeholder style `Platzhaltertext` ("Placeholder Text"),
