@@ -2578,3 +2578,224 @@ fn rejecting_a_section_format_change_keeps_the_compare_title_page() {
     crate::cmd::fmt_revisions::resolve_section(&mut s, false);
     assert_eq!(s.compare_title_page.0, Some(true));
 }
+
+/// #11930: resolving a tracked deletion or insertion that includes only one marker of a content
+/// control keeps that marker (and clears its revision) so the control stays intact; resolving a
+/// range that removes both markers still removes the whole control.
+#[test]
+fn resolving_tracked_changes_keeps_unpaired_control_markers() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef};
+
+    let make_doc = |kind: RevisionKind, tail_del: Option<u32>, tail_ins: Option<u32>| {
+        let mut doc = Document::from_text("Name: ");
+        doc.revisions.push(Revision::new(kind, "Ada", "2026-12-24T00:00:00Z"));
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+        p.insert_text(p.len(), "Ada", &CharProps::default()).unwrap();
+        let tail = CharProps { ins: tail_ins, del: tail_del, ..Default::default() };
+        p.insert_text(p.len(), "a", &tail).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlEnd, &tail).unwrap();
+        Session::new(doc)
+    };
+
+    // Accept All when a tracked deletion includes ControlEnd (e.g. reopened DOCX).
+    let mut s = make_doc(RevisionKind::Delete, Some(0), None);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.revisions.is_empty());
+
+    // Single-change Accept when a tracked deletion includes ControlEnd.
+    let mut s = make_doc(RevisionKind::Delete, Some(0), None);
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().all(|r| r.props.del.is_none()));
+
+    // Reject All when a tracked insertion includes ControlEnd.
+    let mut s = make_doc(RevisionKind::Insert, None, Some(0));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.revisions.is_empty());
+
+    // Tracked deletion crossing a control's end marker, then Accept All.
+    let mut s = Session::new(Document::from_text("Name:  please"));
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 6}})).unwrap();
+    s.run("developer.plainText", &json!({"title": "Name"})).unwrap();
+    s.run("text.insert", &json!({"text": "Ada"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    for _ in 0..3 {
+        s.run("caret.right", &json!({"extend": true})).unwrap();
+    }
+    s.run("text.delete", &json!({})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text().ends_with("Adalease"));
+    assert!(!s.doc.has_unbalanced_controls());
+
+    // Control case: deleting a whole control across two adjacent deletion runs removes it.
+    let mut doc = Document::from_text("Name: ");
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Ada", "2026-12-24T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Bea", "2026-12-24T00:00:00Z"));
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let first_del = CharProps { del: Some(0), ..Default::default() };
+    let second_del = CharProps { del: Some(1), ..Default::default() };
+    let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+    p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &first_del).unwrap();
+    p.insert_text(p.len(), "Ada", &first_del).unwrap();
+    p.insert_object(p.len(), InlineObject::ControlEnd, &second_del).unwrap();
+    let mut s = Session::new(doc);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.is_empty());
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Name: ");
+}
+
+/// #11930: resolving a block-level control where only its end paragraph's closing marker is in a
+/// tracked deletion keeps the control intact.
+#[test]
+fn resolving_block_control_end_deletion_keeps_control() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef};
+
+    let mut doc = Document::from_text("first\nsecond");
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Ada", "2026-12-24T00:00:00Z"));
+    let mut ctl = ContentControl::new(ControlKind::RichText);
+    ctl.block = true;
+    let p0 = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.insert_object(0, InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+    let p1 = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let del = CharProps { del: Some(0), ..Default::default() };
+    p1.format(0, p1.len(), &|c| c.del = Some(0)).unwrap();
+    p1.insert_object(p1.len(), InlineObject::ControlEnd, &del).unwrap();
+    let mut s = Session::new(doc);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "first\n");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.revisions.is_empty());
+}
+
+/// #11930: selecting only one marker of a content control inside a moved range and accepting (for
+/// the move source) or rejecting (for the move destination) accounts for the whole move, so both
+/// markers are removed instead of leaving an orphan marker behind.
+#[test]
+fn resolving_one_marker_in_a_move_removes_the_whole_control() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef, para::OBJ};
+
+    let w = OBJ.len_utf8();
+    let make_moved = |kind: RevisionKind, moved_del: Option<u32>, moved_ins: Option<u32>| {
+        let mut doc = Document::from_text("Lead ");
+        let mut rev = Revision::new(kind, "Ada", "2026-12-24T00:00:00Z");
+        rev.move_name = Some("move1".into());
+        doc.revisions.push(rev);
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let props = CharProps { ins: moved_ins, del: moved_del, ..Default::default() };
+        let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &props).unwrap();
+        p.insert_text(p.len(), "Ada", &props).unwrap();
+        let end_off = p.len();
+        p.insert_object(end_off, InlineObject::ControlEnd, &props).unwrap();
+        (Session::new(doc), end_off)
+    };
+
+    // Select only ControlEnd inside a move source and Accept.
+    let (mut s, end_off) = make_moved(RevisionKind::Delete, Some(0), None);
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": end_off}, "focus": {"block": 0, "off": end_off + w}})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.is_empty());
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Lead ");
+
+    // Select only ControlEnd inside a move destination and Reject.
+    let (mut s, end_off) = make_moved(RevisionKind::Insert, None, Some(0));
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": end_off}, "focus": {"block": 0, "off": end_off + w}})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.is_empty());
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Lead ");
+
+    // Move source deletes only the trailing text and ControlEnd (ControlStart is untouched):
+    // accepting keeps ControlEnd intact rather than breaking the control.
+    let mut doc = Document::from_text("Lead ");
+    let mut rev = Revision::new(RevisionKind::Delete, "Ada", "2026-12-24T00:00:00Z");
+    rev.move_name = Some("move1".into());
+    doc.revisions.push(rev);
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let ctl = ContentControl::new(ControlKind::Text { multi_line: false });
+    p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+    p.insert_text(p.len(), "Ada", &CharProps::default()).unwrap();
+    let tail = CharProps { del: Some(0), ..Default::default() };
+    p.insert_text(p.len(), "x", &tail).unwrap();
+    let end_off = p.len();
+    p.insert_object(end_off, InlineObject::ControlEnd, &tail).unwrap();
+    let mut s = Session::new(doc);
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": end_off}, "focus": {"block": 0, "off": end_off + w}})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(s.doc.control_text(&ranges[0]), "Ada");
+    assert!(!s.doc.has_unbalanced_controls());
+    assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().all(|r| r.props.del.is_none()));
+}
+
+/// #11930: resolving a single marker of an inner control inside a nested pair where only the inner
+/// control carries the move revision removes both inner markers without re-pairing `InnerStart`
+/// with `OuterEnd`.
+#[test]
+fn resolving_nested_control_in_a_move_keeps_outer_control() {
+    use wordcraft_doc::{CharProps, ContentControl, ControlKind, InlineObject, Path, Revision, RevisionKind, StoryRef, para::OBJ};
+
+    let w = OBJ.len_utf8();
+    let make_nested = |kind: RevisionKind, inner_del: Option<u32>, inner_ins: Option<u32>| {
+        let mut doc = Document::from_text("");
+        let mut rev = Revision::new(kind, "Ada", "2026-12-24T00:00:00Z");
+        rev.move_name = Some("move1".into());
+        doc.revisions.push(rev);
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let outer = ContentControl::new(ControlKind::RichText);
+        let inner = ContentControl::new(ControlKind::Text { multi_line: false });
+        let inner_props = CharProps { ins: inner_ins, del: inner_del, ..Default::default() };
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(outer) }, &CharProps::default()).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlStart { control: Box::new(inner) }, &inner_props).unwrap();
+        p.insert_text(p.len(), "Ada", &inner_props).unwrap();
+        let inner_end_off = p.len();
+        p.insert_object(inner_end_off, InlineObject::ControlEnd, &inner_props).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlEnd, &CharProps::default()).unwrap();
+        (Session::new(doc), inner_end_off)
+    };
+
+    // Move source: select only InnerEnd and Accept.
+    let (mut s, inner_end_off) = make_nested(RevisionKind::Delete, Some(0), None);
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": inner_end_off}, "focus": {"block": 0, "off": inner_end_off + w}})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].control.kind, ControlKind::RichText);
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.len(), 2);
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.control_text(&ranges[0]), "");
+
+    // Move destination: select only InnerEnd and Reject.
+    let (mut s, inner_end_off) = make_nested(RevisionKind::Insert, None, Some(0));
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": inner_end_off}, "focus": {"block": 0, "off": inner_end_off + w}})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].control.kind, ControlKind::RichText);
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.len(), 2);
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.control_text(&ranges[0]), "");
+}
