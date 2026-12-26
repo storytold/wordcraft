@@ -3,7 +3,7 @@
 //! #778), Windows-1252 when nothing fits better.
 //! Export writes UTF-8 with CRLF line ends; list paragraphs get their label and a tab, table
 //! cells are separated by tabs. Visible body text boxes follow the body, then footnotes
-//! and endnotes as `[mark] note`.
+//! and endnotes (those cited in a box too) as `[mark] note`.
 
 use wordcraft_doc::{Document, Paragraph, para_block};
 
@@ -200,6 +200,23 @@ fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
     }
 }
 
+/// Which of the flow blocks of `blocks` start one of the story's own paragraphs. The flow splits a
+/// paragraph at each page break inside it, the same as two paragraphs with a break starting the
+/// second, and this tells them apart. Empty when the counts disagree with `flow_len`.
+fn paragraph_starts(shared: &craft_wordmodel::Document, blocks: &craft_wordmodel::Blocks, flow_len: usize, opts: FlowOpts) -> Vec<bool> {
+    let starts: Vec<bool> = blocks
+        .iter()
+        .flat_map(|b| {
+            let pieces = match &**b {
+                craft_wordmodel::Block::Para(_) => part_flow(shared, &vec![b.clone()], opts).len().max(1),
+                craft_wordmodel::Block::Table(_) => 1,
+            };
+            std::iter::once(true).chain(std::iter::repeat_n(false, pieces - 1))
+        })
+        .collect();
+    if starts.len() == flow_len { starts } else { Vec::new() }
+}
+
 /// UTF-8 text, CRLF line ends; a page break is a form feed and a column break U+000E. The notes
 /// follow the text after an empty line.
 pub fn export(doc: &Document) -> Vec<u8> {
@@ -208,20 +225,7 @@ pub fn export(doc: &Document) -> Vec<u8> {
     };
     let opts = FlowOpts { notes: true, ..Default::default() };
     let mut flow = from_doc_with(&shared, opts);
-    // The flow splits a paragraph at each page break inside it, the same as two paragraphs with a
-    // break starting the second: which flow paragraphs start one of the document's tells them apart.
-    let starts: Vec<bool> = shared
-        .body
-        .iter()
-        .flat_map(|b| {
-            let pieces = match &**b {
-                craft_wordmodel::Block::Para(_) => part_flow(&shared, &vec![b.clone()], opts).len().max(1),
-                craft_wordmodel::Block::Table(_) => 1,
-            };
-            std::iter::once(true).chain(std::iter::repeat_n(false, pieces - 1))
-        })
-        .collect();
-    let starts = if starts.len() == flow.blocks.len() { starts } else { Vec::new() };
+    let starts = paragraph_starts(&shared, &shared.body, flow.blocks.len(), opts);
     let mut notes = Vec::new();
     mark_notes(&mut flow.blocks, &mut notes);
     let mut lines = Vec::new();
@@ -231,9 +235,13 @@ pub fn export(doc: &Document) -> Vec<u8> {
     for story in doc.body_text_boxes() {
         let wordcraft_doc::StoryRef::Part(id) = story else { continue };
         let Some(part) = shared.parts.get(&id) else { continue };
-        let blocks = part_flow(&shared, &part.blocks, FlowOpts::default());
+        let mut blocks = part_flow(&shared, &part.blocks, opts);
+        let starts = paragraph_starts(&shared, &part.blocks, blocks.len(), opts);
         let mut text = Vec::new();
-        blocks_text(&blocks, &[], &mut text, &mut ListCounter::default(), 0);
+        // Notes cited in a box share the body's numbering and follow with the others. A
+        // reference with a note leaves its mark, so a box that adds a note is not empty.
+        mark_notes(&mut blocks, &mut notes);
+        blocks_text(&blocks, &starts, &mut text, &mut ListCounter::default(), 0);
         if text.iter().any(|line| !line.is_empty()) {
             lines.extend(text);
         }
@@ -399,5 +407,36 @@ mod tests {
         assert_eq!(out[0], "Merged Header Item With Breaks\t\tCol 3");
         // Row 2: Covered cell is empty -> "\tRow 2 Col 2\tRow 2 Col 3"
         assert_eq!(out[1], "\tRow 2 Col 2\tRow 2 Col 3");
+    }
+
+    /// A body text box keeps its notes (numbered after the body's, listed after the text) and a
+    /// page break inside one of its paragraphs, as the body does.
+    #[test]
+    fn body_text_box_keeps_its_notes_and_page_breaks_like_the_body() {
+        use wordcraft_doc::{CharProps, InlineObject, PartKind, Pos, StoryRef, para::NoteKind};
+        let mut doc = Document::from_text("Body");
+        let note = doc.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text("Note text", CharProps::default()))]);
+        let story = doc.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(&format!("A{PAGE_BREAK}B"), CharProps::default()))]);
+        let shape = InlineObject::Shape {
+            kind: wordcraft_doc::para::ShapeKind::TextBox,
+            w: 50.0,
+            h: 20.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float: Default::default(),
+            story: Some(story),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let at = |off| Pos::new(StoryRef::Body, wordcraft_doc::Path::top(0), off);
+        doc.insert_object(&at(4), shape, &CharProps::default()).unwrap();
+        let end = doc.end_of(StoryRef::Part(story));
+        let reference = InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() };
+        doc.insert_object(&end, reference, &CharProps::default()).unwrap();
+
+        let text = String::from_utf8(export(&doc)).unwrap();
+        assert_eq!(text, format!("Body\r\nA{}B[1]\r\n\r\n[1] Note text", '\u{000C}'));
     }
 }
