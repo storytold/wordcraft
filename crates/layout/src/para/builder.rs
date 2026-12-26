@@ -156,8 +156,34 @@ impl<'a> Builder<'a> {
         self.env.numeral.map(c, dir)
     }
 
-    fn numeral_at(&self, para: bool, own: &[bool], at: usize, c: char, rtl: bool) -> char {
-        self.numeral_char(if para { &self.context } else { own }, at, c, rtl)
+    fn display_text(
+        &self,
+        sub: &str,
+        own_context: Option<&[bool]>,
+        base_offset: usize,
+        rtl: bool,
+        expands: bool,
+    ) -> Option<(String, Vec<usize>, Vec<usize>)> {
+        let context = own_context.unwrap_or(&self.context);
+        let substituted = expands || sub.char_indices().any(|(i, c)| self.numeral_char(context, base_offset + i, c, rtl) != c);
+        if !substituted {
+            return None;
+        }
+        let mut mapped = String::with_capacity(sub.len().saturating_add(8));
+        let mut map_starts = Vec::new();
+        let mut orig_of = Vec::new();
+        for (i, c) in sub.char_indices() {
+            map_starts.push(mapped.len());
+            orig_of.push(i);
+            let d = self.numeral_char(context, base_offset + i, c, rtl);
+            if expands {
+                mapped.extend(d.to_uppercase());
+            } else {
+                mapped.push(d);
+            }
+        }
+        orig_of.push(sub.len());
+        Some((mapped, map_starts, orig_of))
     }
 
     fn own_numeral_context(&self, text: &str, dir: Dir<'_>) -> Vec<bool> {
@@ -585,24 +611,9 @@ impl<'a> Builder<'a> {
             // Displayed text: numeral substitution is 1 char → 1 char and a capital may be
             // several; `map_starts` holds where each document char's displayed form starts and
             // `orig_of` maps it back to the char's original byte offset (+ a `sub.len()` sentinel).
-            let substituted = expands || sub.char_indices().any(|(i, c)| self.numeral_at(para_ctx, &own_context, cbase + a + i, c, key.rtl) != c);
-            let mut mapped = String::new();
-            let mut map_starts: Vec<usize> = Vec::new();
-            let mut orig_of: Vec<usize> = Vec::new();
-            if substituted {
-                mapped = String::with_capacity(sub.len().saturating_add(8));
-                for (i, c) in sub.char_indices() {
-                    map_starts.push(mapped.len());
-                    orig_of.push(i);
-                    let d = self.numeral_at(para_ctx, &own_context, cbase + a + i, c, key.rtl);
-                    if expands {
-                        mapped.extend(d.to_uppercase());
-                    } else {
-                        mapped.push(d);
-                    }
-                }
-                orig_of.push(sub.len());
-            }
+            let display = self.display_text(sub, (!para_ctx).then_some(own_context.as_slice()), cbase + a, key.rtl, expands);
+            let substituted = display.is_some();
+            let (mapped, map_starts, orig_of) = display.unwrap_or_default();
             let shape_text = if substituted { mapped.as_str() } else { sub };
             let map = |c: char| {
                 let d = show(c);
