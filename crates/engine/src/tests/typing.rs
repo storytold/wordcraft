@@ -540,6 +540,28 @@ fn tab_in_bullet_item_refuses_locked_content_control() {
         s_bul.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path(vec![1])).and_then(|p| p.props.numbering).map(|n| n.level),
         Some(1)
     );
+
+    // Locked outer block control around an editable inner control still refuses Tab on a
+    // style-inherited bullet.
+    let mut s_nested = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    run(
+        &mut s_nested,
+        "select.range",
+        json!({"anchor": {"story": "body", "path": [0], "off": 0}, "focus": {"story": "body", "path": [1], "off": 4}}),
+    );
+    run(&mut s_nested, "developer.richText", json!({"tag": "outer"}));
+    run(
+        &mut s_nested,
+        "select.range",
+        json!({"anchor": {"story": "body", "path": [1], "off": 0}, "focus": {"story": "body", "path": [1], "off": 4}}),
+    );
+    run(&mut s_nested, "developer.richText", json!({"tag": "inner"}));
+    s_nested.sel = crate::Selection::caret(Pos::body(0, w));
+    run(&mut s_nested, "developer.properties", json!({"control": "outer", "lockEdit": true}));
+    let nested_before = s_nested.doc.clone();
+    s_nested.sel = crate::Selection::caret(Pos::body(1, 0));
+    assert!(s_nested.run("text.tab", &json!({})).is_err(), "locked outer control must block Tab inside editable inner control");
+    assert_eq!(s_nested.doc, nested_before);
 }
 
 #[test]
