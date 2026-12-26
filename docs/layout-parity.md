@@ -302,7 +302,7 @@ off, as with flat ends; flat-ended dashes are unchanged. `render::tests::capped_
 covers preset lines and connectors with each cap. `dash`, `dashDot` and the other dashes with square or round caps take the same rule but weren't measured in Word.
 Empty unnumbered cell paragraphs contribute no text width in AutoFit, even with left, right or first-line indents. Margins and the existing minimum widths still apply, and empty list items retain their numbering-related measurement (part of #11535).
 
-When content exceeds a preferred column width, AutoFit donors lose equal widths until they reach their content minima. Original synthetic Word probes cover donor reductions; cached field refresh and wrapping remain separate gaps.
+When content exceeds a preferred column width, the other AutoFit columns make room in proportion to how much wider than its own longest word each asks to be; columns sized by percentages lose equal widths until they reach their content minima. Original synthetic Word probes cover donor reductions; cached field refresh and wrapping remain separate gaps.
 
 Complete positive percentage rows rounded down by at most one fiftieth-percent unit keep their preferred widths. Shared boundaries retain horizontal spans and reject missing or conflicting preferences. Larger deficits and totals above 100% beyond floating-point roundoff retain the existing grid. Original native Word controls cover the rounding case; automatic widths and conflicting preferences remain separate parity gaps.
 
