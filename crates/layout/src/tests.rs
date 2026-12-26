@@ -6111,6 +6111,32 @@ fn paragraph_pagination_marks_show_only_with_formatting_marks() {
 }
 
 #[test]
+fn pagination_marks_clear_numbering_on_both_sides() {
+    let mut d = Document::from_text("left\nright");
+    let id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for (i, rtl) in [false, true].into_iter().enumerate() {
+        let props = &mut d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props;
+        props.keep_lines = Some(true);
+        props.bidi = Some(rtl);
+        props.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 });
+    }
+    let l = lay(&d);
+    let mut count = 0;
+    for item in &l.pages[0].items {
+        let Placed::Lines { para, x, y, .. } = item else { continue };
+        let Some(label) = &para.label else { continue };
+        let mark = display::pagination_marker(para, *x, *y).unwrap();
+        if para.lines[0].rtl {
+            assert!(mark.x > x + label.x + label.width);
+        } else {
+            assert!(mark.right() < x + label.x);
+        }
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}
+
+#[test]
 fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
     crate::test_fonts();
     // Each paragraph's text and mark share a font, weight and slant: the ¶ is drawn as its text is.

@@ -640,7 +640,14 @@ pub fn pagination_marker(para: &ParaLayout, x: f32, top: f32) -> Option<Rect> {
         return None;
     }
     let line = para.lines.first()?;
-    let left = if line.rtl { x + line.right + 2.0 } else { x + line.left.min(0.0) - 12.0 };
+    let label = para.label.as_ref().filter(|_| para.label_line() == 0);
+    let left = if line.rtl {
+        let edge = label.map_or(line.right, |l| line.right.max(l.x + l.width));
+        x + edge + 2.0
+    } else {
+        let edge = line.left.min(0.0);
+        x + label.map_or(edge, |l| edge.min(l.x)) - 12.0
+    };
     let baseline = top + line.baseline - line.top;
     Some(Rect::new(left, baseline - 8.0, 10.0, 10.0))
 }
