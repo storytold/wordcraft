@@ -92,9 +92,11 @@ pub fn visible(app: &WordApp) -> bool {
     if app.keytips_active {
         return false;
     }
-    // Nor for whole table cells: pinned above them, it would cover the table's column selection
-    // areas, insert buttons and move handle.
-    if app.session.cell_range().is_some() {
+    // Nor for whole table cells (within a table or spanning out of one): pinned above them, it
+    // would cover the table's column selection areas, insert buttons and move handle.
+    if app.session.cell_range().is_some()
+        || matches!(app.session.sel.ordered(), (lo, hi) if lo.path.cell().is_some_and(|c| hi.path.cell() != Some(c)))
+    {
         return false;
     }
     // Nor once a click outside the document put it away for this selection (`TaskBarOutput::closed`).
