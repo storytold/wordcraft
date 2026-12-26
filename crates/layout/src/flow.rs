@@ -1631,8 +1631,9 @@ const MAX_CHAIN: usize = 512;
 /// at the top of a fresh page (dropping positive `space_before`, matching [`Flow::keep_together`]).
 /// A paragraph in a frame placed at its page position is out of the flow and takes no room. The
 /// chain ends early at a paragraph that starts a new page, after one that ends in a page break,
-/// and (with `new_page`) at the paragraph closing the section. Stops adding once past `limit`.
-/// `None` when [`MAX_CHAIN`] kept paragraphs were not enough to reach the chain's end.
+/// and (with `new_page`) at the paragraph closing the section. Stops adding once past `limit`,
+/// the room on a whole page. `None` when [`MAX_CHAIN`] kept paragraphs were not enough to reach the
+/// chain's end.
 fn chain_room(
     ctx: &mut Ctx,
     first: usize,
@@ -1693,7 +1694,7 @@ fn chain_room(
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) { 0.0 } else { own.bottom };
                 if kept && n < MAX_CHAIN {
                     total += gap + top + pl.height + bottom;
-                    if total > limit {
+                    if total > limit + 0.01 {
                         return Some(total);
                     }
                     prev = Some(PrevGap::of(&pl.rp, listed));
@@ -1741,15 +1742,16 @@ fn chain_room(
                     // Each paragraph of a long chain reaches the same table: measured once while
                     // its inputs stay the same (#6593 review).
                     let state = (ctx.eq_count, ctx.fields.page_key());
+                    let size = (width.to_bits(), limit.to_bits());
                     match &ctx.chain_table {
-                        Some((at, w, c, st, need)) if (*at, *w, st) == (block, width.to_bits(), &state) && c == &*counters => *need,
+                        Some((at, s, c, st, need)) if (*at, *s, st) == (block, size, &state) && c == &*counters => *need,
                         _ => {
                             // Measured with the look-ahead's counters (a list that started over
                             // at a section break), the live ones put back after.
                             let live = std::mem::replace(&mut ctx.counters, counters.clone());
-                            let need = table_start_need(ctx, t, block, width);
+                            let need = table_start_need(ctx, t, block, width, limit);
                             ctx.counters = live;
-                            ctx.chain_table = Some((block, width.to_bits(), counters.clone(), (ctx.eq_count, ctx.fields.page_key()), need));
+                            ctx.chain_table = Some((block, size, counters.clone(), (ctx.eq_count, ctx.fields.page_key()), need));
                             need
                         }
                     }
@@ -1777,7 +1779,7 @@ fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room
                 Some((at, counters)) if *at == start => counters.clone(),
                 _ => ctx.counters.clone(),
             };
-            return chain_room(ctx, start, width, None, new_page, &mut counters, room + 0.01).is_none_or(|h| h > room + 0.01);
+            return chain_room(ctx, start, width, None, new_page, &mut counters, room).is_none_or(|h| h > room + 0.01);
         }
         start -= 1;
     }

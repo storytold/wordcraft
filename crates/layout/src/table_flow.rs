@@ -75,8 +75,9 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
 /// header rows and the room its first row can start in (whole, or the part that splits off). A paragraph kept
 /// with the table goes over with it when that much is not left, as in Word.
 /// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
-/// page, so the paragraph keeps with them only.
-pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
+/// page, so the paragraph keeps with them only. `page`: the height of the page the table would go
+/// over to, which its cells' kept paragraphs have to fit on.
+pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, page: f32) -> f32 {
     let headers = t.rows.iter().take_while(|r| r.props.header).count();
     let legacy_headers_only = headers > 0 && ctx.doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT;
     let prefix = if legacy_headers_only {
@@ -91,7 +92,7 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
     let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
     let tl = table::layout_table_prefix(ctx, StoryRef::Body, t, &[block as u32], width, 1, prefix);
     (ctx.counters, ctx.eq_count) = (counters, eq_count);
-    start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
+    start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only, page)
 }
 
 fn table_page_break_before(doc: &wordcraft_doc::Document, t: &wordcraft_doc::Table) -> bool {
@@ -109,6 +110,7 @@ fn start_need_from_layout(
     tl: &table::TableLayout,
     headers: usize,
     legacy_headers_only: bool,
+    page: f32,
 ) -> f32 {
     // A table forced onto a new page by a page break before its first cell always starts on a
     // later page than any preceding kept paragraph, so the paragraph reserves no room (#11068, #11452).
@@ -116,7 +118,8 @@ fn start_need_from_layout(
         return 0.0;
     }
     // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395).
-    let head = table_space(t.props.space_before) + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
+    let repeated_height = tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
+    let head = table_space(t.props.space_before) + repeated_height;
     if legacy_headers_only {
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
@@ -125,13 +128,15 @@ fn start_need_from_layout(
     // ponytail: bisection assumes starting a row gets no harder with more room.
     // Narrowed to well inside the placement checks' 0.01 pt slack, so the need never runs past
     // what placing the row takes (#8449); the cap stops it where f32 can't halve the range further.
-    let (mut lo, mut hi) = (0.0f32, laid.height + laid.edge);
+    // An at-least row reserves its minimum height, one taller than the page too (`short_of_min`).
+    let reserved = row.props.height.filter(|_| row.props.height_rule == HeightRule::AtLeast).map_or(0.0, |h| (h - 0.01).max(0.0));
+    let (mut lo, mut hi) = (reserved, laid.height + laid.edge);
     for _ in 0..40 {
         if hi - lo <= 0.004 {
             break;
         }
         let mid = (lo + hi) / 2.0;
-        if row_can_start(doc, row, laid, mid, f32::MAX, false) {
+        if row_can_start(doc, row, laid, mid, page - repeated_height, false) {
             hi = mid;
         } else {
             lo = mid;
@@ -1028,13 +1033,13 @@ mod tests {
     use wordcraft_doc::Table;
     use wordcraft_doc::props::{Border, BorderStyle, Borders, VAlign, VMerge};
 
-    fn full_table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
+    fn full_table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, page: f32) -> f32 {
         let headers = t.rows.iter().take_while(|r| r.props.header).count();
         let legacy_headers_only = headers > 0 && ctx.doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT;
         let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
         let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, false);
         (ctx.counters, ctx.eq_count) = (counters, eq_count);
-        start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
+        start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only, page)
     }
 
     fn make_long_table(rows: usize, headers: usize, fixed: bool) -> Table {
@@ -1063,14 +1068,14 @@ mod tests {
 
             let (mut need, mut need_steps, mut cached_paras) = (0.0, 0, 0);
             crate::pass::with_flow_page(&doc, |ctx, _| {
-                need_steps = work::count(|| need = table_start_need(ctx, t, 1, 468.0));
+                need_steps = work::count(|| need = table_start_need(ctx, t, 1, 468.0, f32::MAX));
                 cached_paras = ctx.cache.paras.len();
             });
             assert_eq!(cached_paras, 2, "fixed={fixed}: expected only header + first body row laid out, cached {cached_paras} paras");
 
             let (mut full, mut full_steps) = (0.0, 0);
             crate::pass::with_flow_page(&doc, |ctx, _| {
-                full_steps = work::count(|| full = full_table_start_need(ctx, t, 1, 468.0));
+                full_steps = work::count(|| full = full_table_start_need(ctx, t, 1, 468.0, f32::MAX));
             });
             assert!((need - full).abs() < 0.01, "fixed={fixed}: need={need}, full={full}");
             assert!(need_steps * 5 < full_steps, "fixed={fixed}: prefix look-ahead took {need_steps} steps vs full {full_steps}");
@@ -1118,9 +1123,9 @@ mod tests {
             let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
 
             let mut got = 0.0;
-            crate::pass::with_flow_page(&doc, |ctx, _| got = table_start_need(ctx, t, 1, 468.0));
+            crate::pass::with_flow_page(&doc, |ctx, _| got = table_start_need(ctx, t, 1, 468.0, f32::MAX));
             let mut want = 0.0;
-            crate::pass::with_flow_page(&doc, |ctx, _| want = full_table_start_need(ctx, t, 1, 468.0));
+            crate::pass::with_flow_page(&doc, |ctx, _| want = full_table_start_need(ctx, t, 1, 468.0, f32::MAX));
             assert!((got - want).abs() < 0.001, "case {i}: got={got}, want={want}");
         }
     }
@@ -1141,7 +1146,7 @@ mod tests {
 
             let (mut need, mut starts_at, mut starts_below) = (0.0, false, true);
             crate::pass::with_flow_page(&doc, |ctx, _| {
-                need = table_start_need(ctx, t, 1, 468.0);
+                need = table_start_need(ctx, t, 1, 468.0, f32::MAX);
                 let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
                 let laid = tl.rows.first().expect("a first row");
                 assert!(need < laid.height, "{words} words: the row should split, need {need} of {}", laid.height);

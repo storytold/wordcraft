@@ -141,3 +141,13 @@ fn a_kept_chain_that_fits_the_next_page_goes_on_from_one_shortened_by_notes() {
     let in_table = |p: &Page| p.items.iter().filter(|it| matches!(it, Placed::Lines { path, .. } if path.0[0] == 1)).count();
     assert_eq!(l.pages.iter().map(in_table).collect::<Vec<_>>(), [0, 26]);
 }
+
+#[test]
+fn a_kept_caption_goes_over_with_a_table_whose_kept_paragraph_is_taller_than_a_page() {
+    // 48 points are left of the page: the caption fits, but not the table's first lines below it.
+    let mut d = row_doc(600.0, vec![vec![lines(50, |p| p.props.keep_lines = Some(true))]]);
+    d.body.insert(1, lines(1, |p| p.props.keep_next = Some(true)));
+    let l = assert_no_line_lost(&d, "a caption above a table");
+    let starts = |block: u32| l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if path.0[0] == block)));
+    assert_eq!((starts(1), starts(2)), (Some(1), Some(1)));
+}
