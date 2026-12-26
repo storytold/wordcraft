@@ -111,6 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Ok(json!({"exported": false}));
             };
             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
+            check_copy_destination(s, std::path::Path::new(&path))?;
             let opts = export_options(s, v);
             crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
             Ok(json!({"path": path, "markup": opts.markup}))
@@ -272,6 +273,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
+    s.display_path_only = p::str(v, "data").is_some();
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
@@ -404,6 +406,16 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"encrypted": s.password.is_some()}))
 }
 
+fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
+    if let Some(source) = s.path.as_deref()
+        && !s.display_path_only
+        && crate::io::copy_aliases_source(source, output).map_err(CmdError::Params)?
+    {
+        return Err(CmdError::Params("An export copy cannot replace the working document".into()));
+    }
+    Ok(())
+}
+
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
 /// unedited Markdown files, and updating session path and dirty state.
 fn save(s: &mut Session, v: &Value) -> CmdResult {
@@ -422,6 +434,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(json!({"saved": false}));
         }
     };
+    if as_copy {
+        check_copy_destination(s, &path)?;
+    }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
     let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
     if radio_warning.is_some() {
@@ -549,15 +564,12 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         result["metricFontNotices"] = json!(notices);
     }
     if as_copy {
-        // A copy over the document's own file is the file now: what AutoSave checks against.
-        if s.path.as_deref() == Some(path.as_path()) {
-            s.disk_stamp = Some(stamp);
-        }
         result["copy"] = json!(true);
         return Ok(result);
     }
     if saves_document {
         s.path = Some(path.clone());
+        s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
         s.dirty = false;
@@ -700,6 +712,7 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
         s.push_ui_request(json!({"open": "exportPng"}));
         return Ok(json!({"exported": false}));
     };
+    check_copy_destination(s, std::path::Path::new(path))?;
     let page = crate::p::page_index(p::u64(v, "page").unwrap_or(1));
     let strict = p::bool(v, "strict").unwrap_or(false);
     let scale = p::f32(v, "scale").unwrap_or(2.0).clamp(0.1, 8.0);
