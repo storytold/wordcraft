@@ -3032,6 +3032,132 @@ fn coreprop_bom_multiplicity_matches_namespace_budget_boundary() {
 }
 
 #[test]
+fn coreprop_bomless_utf16_leading_whitespace_matches_bom_forms_at_budget_boundary() {
+    let make_report = |raw_core: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, raw_core);
+        let root_rels = rels_xml(&format!(
+            concat!(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            ),
+            REL_CORE_PROPS = REL_CORE_PROPS,
+        ));
+        d.set("_rels/.rels", root_rels);
+        validate(&d)
+    };
+    let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+        let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+        let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+    };
+    let boundary_xml = |leading_ws: &str, with_doctype: bool, a_count: usize, value: &str| {
+        let doctype = if with_doctype { "<!DOCTYPE cp:coreProperties>" } else { "" };
+        let uri_tail = "a".repeat(a_count);
+        let padding = r#"<p x:a=""/>"#.repeat(40);
+        format!(
+            concat!(
+                "{leading_ws}{doctype}",
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:x="urn:{uri_tail}" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                "{padding}",
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{value}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            leading_ws = leading_ws,
+            doctype = doctype,
+            uri_tail = uri_tail,
+            padding = padding,
+            value = value,
+        )
+    };
+
+    // Review reproduction shape: leading LF at the exact namespace_work boundary (515 exhausted:
+    // 20,800 budget vs 20,801 work; 514 within budget: 20,784 vs 20,761, 23 units left), plus
+    // refused-value, no-DOCTYPE, and all four XML 1.0 whitespace characters (SP, TAB, CR, LF).
+    let cases = [
+        ("LF boundary exhausted (515a)", boundary_xml("\n", true, 515, "2026-12-02T15:04:05Z"), Verdict::Incomplete, false, true),
+        ("LF just within budget Pass (514a)", boundary_xml("\n", true, 514, "2026-12-02T15:04:05Z"), Verdict::Pass, true, false),
+        ("LF refused exhausted (507a)", boundary_xml("\n", true, 507, "garbage"), Verdict::Incomplete, false, true),
+        ("LF refused within budget Fail (506a)", boundary_xml("\n", true, 506, "garbage"), Verdict::Fail, true, false),
+        ("LF no-DOCTYPE exhausted (497a)", boundary_xml("\n", false, 497, "2026-12-02T15:04:05Z"), Verdict::Incomplete, false, true),
+        ("LF no-DOCTYPE within budget Pass (496a)", boundary_xml("\n", false, 496, "2026-12-02T15:04:05Z"), Verdict::Pass, true, false),
+        ("SP leading Pass", boundary_xml(" ", true, 514, "2026-12-02T15:04:05Z"), Verdict::Pass, true, false),
+        ("TAB leading exhausted", boundary_xml("\t", true, 515, "2026-12-02T15:04:05Z"), Verdict::Incomplete, false, true),
+        ("CR leading Fail", boundary_xml("\r", true, 506, "garbage"), Verdict::Fail, true, false),
+        ("mixed SP/TAB/CR/LF Pass", boundary_xml(" \t\r\n", false, 10, "2026-12-02T15:04:05Z"), Verdict::Pass, true, false),
+        ("mixed SP/TAB/CR/LF Fail", boundary_xml(" \t\r\n", false, 10, "garbage"), Verdict::Fail, true, false),
+    ];
+
+    for (label, xml, expect_verdict, expect_checked, expect_ns_note) in &cases {
+        let plain = make_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, *expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), *expect_checked, "{label} plain: {plain:?}");
+        assert_eq!(
+            plain.coverage_notes.iter().any(|n| n.contains("exceeded the XML namespace budget")),
+            *expect_ns_note,
+            "{label} plain notes: {:?}",
+            plain.coverage_notes
+        );
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(xml, bom_count) {
+                let rep = make_report(bytes);
+                let tag = format!("{label} ({enc}, bom={bom_count})");
+                assert_reports_grade_identically(&tag, &rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
+            }
+        }
+    }
+
+    // Leading LF before an XML declaration is misplaced markup (XML-MALFORMED without
+    // XML-INVALID-CHAR) identically across 0/1/2 BOMs in UTF-8, UTF-16LE, and UTF-16BE.
+    let misplaced_decl = format!("\n<?xml version=\"1.0\"?>{}", boundary_xml("", false, 0, "2026-12-02T15:04:05Z"));
+    let plain_decl = make_report(misplaced_decl.as_bytes().to_vec());
+    assert!(has(&plain_decl, "XML-MALFORMED"), "misplaced decl plain: {plain_decl:?}");
+    assert!(!has(&plain_decl, "XML-INVALID-CHAR"), "misplaced decl plain: {plain_decl:?}");
+    assert!(!plain_decl.checks_run.contains(&"COREPROP-TIMESTAMP"), "misplaced decl plain: {plain_decl:?}");
+    for bom_count in 0..=2 {
+        for (enc, bytes) in encode_variants(&misplaced_decl, bom_count) {
+            let rep = make_report(bytes);
+            let tag = format!("LF before XMLDecl ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &plain_decl);
+            assert_eq!(rep.checks_run, plain_decl.checks_run, "{tag} checks_run mismatch");
+        }
+    }
+
+    // Three BOMs before leading LF remain XML-MALFORMED with check withheld in all encodings.
+    for (enc, bytes) in encode_variants(&cases[0].1, 3) {
+        let rep = make_report(bytes);
+        assert!(has(&rep, "XML-MALFORMED"), "LF bom=3 ({enc}): {rep:?}");
+        assert!(!has(&rep, "XML-INVALID-CHAR"), "LF bom=3 ({enc}): {rep:?}");
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "LF bom=3 ({enc}): {rep:?}");
+    }
+
+    // Truncated BOM-less UTF-16LE/BE with leading LF + DOCTYPE still recovers the DOCTYPE via
+    // decoded_prefix identically to its 1-BOM and 2-BOM forms.
+    let trunc_xml = boundary_xml("\n", true, 0, "2026-12-02T15:04:05Z");
+    for bom_count in 0..=2 {
+        for (enc, mut bytes) in encode_variants(&trunc_xml, bom_count).into_iter().skip(1) {
+            bytes.push(0x00);
+            let rep = make_report(bytes);
+            assert!(has(&rep, "XML-MALFORMED"), "truncated LF {enc} bom={bom_count}: {rep:?}");
+            assert!(has(&rep, "XML-DOCTYPE"), "truncated LF {enc} bom={bom_count} should recover DOCTYPE: {rep:?}");
+            assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "truncated LF {enc} bom={bom_count}: {rep:?}");
+        }
+    }
+
+    // Control: UTF-8 containing a stray NUL after a leading space is NOT misclassified as UTF-16LE.
+    let stray_nul = format!(" \0{}", boundary_xml("", false, 0, "2026-12-02T15:04:05Z"));
+    let rep_nul = make_report(stray_nul.into_bytes());
+    assert!(has(&rep_nul, "XML-INVALID-CHAR"), "stray NUL control: {rep_nul:?}");
+    assert!(!rep_nul.checks_run.contains(&"COREPROP-TIMESTAMP"), "stray NUL control: {rep_nul:?}");
+}
+
+#[test]
 fn coreprop_timestamp_unprobed_values_emit_bounded_coverage_note() {
     let unprobed_created = r#"<dcterms:created xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:created>"#;
     let unprobed_modified = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:modified>"#;
