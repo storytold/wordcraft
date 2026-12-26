@@ -11,7 +11,7 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 
 use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
-use wordcraft_engine::cmd::objects::drawn_frame_size;
+use wordcraft_engine::cmd::objects::{bitmap_pixels, drawn_frame_size};
 
 use super::common::{menu_button, size_field};
 use super::shape::alt_text_group;
@@ -141,12 +141,16 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             }
             _ => (String::new(), 0.0, 0.0, [0.0; 4], String::new()),
         };
+        let pixels = bitmap_pixels(&app.session, &media);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
                 // `picture.size` locks the aspect ratio, so one side is enough and the other follows.
                 size_field(ui, app, "W:", "width", w0, true, 1.0..=4000.0);
                 size_field(ui, app, "H:", "height", h0, true, 1.0..=4000.0);
                 rotation_field(ui, app);
+                if pixels.is_some() {
+                    ToggleButton::new(tl!("Crop in pixels"), Bind::bound(&mut app.canvas.crop_pixels)).show(ui);
+                }
             });
             Row::new().show(ui, |ui, _| {
                 ToggleButton::command(CommandRef::new("ui.crop"))
@@ -154,25 +158,47 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .icon(IconId::new("wordcraft.crop"))
                     .selected(crate::crop::active(app).is_some())
                     .show(ui);
-                for (i, side) in ["L", "T", "R", "B"].into_iter().enumerate() {
+                let dimensions = pixels.filter(|_| app.canvas.crop_pixels);
+                for (i, (side, key)) in [("L", "left"), ("T", "top"), ("R", "right"), ("B", "bottom")].into_iter().enumerate() {
                     Text::new(tl!(side)).role(TypeRole::Caption).show(ui);
-                    let mut v = Some(f64::from(crop0[i]) * 100.0);
-                    let out = NumberField::new(tl!(side), Bind::bound(&mut v)).unit_kind(UnitKind::Percent).range(0.0..=95.0).show(ui);
+                    let other = crop0[if i < 2 { i + 2 } else { i - 2 }];
+                    let (unit, scale) = match dimensions {
+                        Some((w, h)) => (UnitKind::Pixels, f64::from(if i % 2 == 0 { w } else { h })),
+                        None => (UnitKind::Percent, 100.0),
+                    };
+                    let mut v = Some(f64::from(crop0[i]) * scale);
+                    let mut field = NumberField::new(tl!(side), Bind::bound(&mut v)).unit_kind(unit).id_salt((side, &media, dimensions.is_some()));
+                    if dimensions.is_some() {
+                        let limit = (scale * (0.95 - f64::from(other)).max(0.0)).floor();
+                        field = field.range(0.0..=limit).step(1.0);
+                    } else {
+                        field = field.range(0.0..=95.0);
+                    }
+                    let out = field.show(ui);
                     apply_edits(app, out.edit.events, |app, v: Option<f64>| {
                         let Some(v) = v else { return };
+                        if app.selected_picture_media().as_deref() != Some(media.as_str()) {
+                            return;
+                        }
+                        if dimensions.is_some() {
+                            let _ = app.run("picture.crop", json!({"pixels": true, (key): v.round() as u32}));
+                            return;
+                        }
                         let mut c = crop0;
                         c[i] = (v as f32 / 100.0).clamp(0.0, 0.95);
                         // The two sides of an axis keep 5% of the source between them.
-                        let other = c[if i < 2 { i + 2 } else { i - 2 }];
                         c[i] = c[i].min((0.95 - other).max(0.0));
                         let _ = app.run("picture.crop", json!({"left": c[0], "top": c[1], "right": c[2], "bottom": c[3]}));
                     });
                 }
                 // Reset Crop: every side back to zero.
-                Button::command(CommandRef::with_params("picture.crop", json!({"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0})))
-                    .label(tl!("Reset"))
-                    .tooltip(tl!("Reset Crop"))
-                    .show(ui);
+                Button::command(CommandRef::with_params(
+                    "picture.crop",
+                    json!({"pixels": dimensions.is_some(), "left": 0, "top": 0, "right": 0, "bottom": 0}),
+                ))
+                .label(tl!("Reset"))
+                .tooltip(tl!("Reset Crop"))
+                .show(ui);
             });
             Row::new().show(ui, |ui, _| {
                 Text::new(tl!("Alt:")).role(TypeRole::Caption).show(ui);

@@ -8,13 +8,65 @@ use wordcraft_doc::picfx::PicFx;
 /// trims (or restores) — for a flipped picture that's the source's right/bottom — so what stays
 /// visible keeps its place on the page: a crop handle drop is one command.
 pub(super) fn crop(s: &mut Session, v: &Value) -> CmdResult {
+    if let Some(pixels) = v.get("pixels")
+        && pixels.as_bool() != Some(false)
+    {
+        if pixels.as_bool() != Some(true) {
+            return Err(CmdError::Params("`pixels` must be a boolean".into()));
+        }
+        return crop_in_pixels(s, v);
+    }
     let mut c = [p::f32(v, "left"), p::f32(v, "top"), p::f32(v, "right"), p::f32(v, "bottom")].map(|x| x.unwrap_or(0.0).clamp(0.0, 0.95));
     // The two sides of an axis keep at least 5% of the source between them, as the renderer
     // draws it: the second side stops where the first one already left less than that.
     c[2] = c[2].min(0.95 - c[0]);
     c[3] = c[3].min(0.95 - c[1]);
     let size = |k: &str| p::f32(v, k).map(|x| x.clamp(1.0, 4000.0));
-    let (nw, nh) = (size("width"), size("height"));
+    apply_crop(s, c, size("width"), size("height"), false)
+}
+
+/// Dimensions of the bitmap actually being cropped, including after compression.
+pub fn bitmap_pixels(s: &Session, media: &str) -> Option<(u32, u32)> {
+    wordcraft_render::image_size(s.doc.media.get(media)?).filter(|&(w, h)| w > 0 && h > 0)
+}
+
+/// An edge in source pixels sets that edge's total trim. The display scale of the
+/// remaining pixels stays the same, including when a previous crop is undone (#1901).
+fn crop_in_pixels(s: &mut Session, v: &Value) -> CmdResult {
+    let Some((pos, InlineObject::Image { media, crop, w, h, float, .. })) = selected(s) else {
+        return Err(CmdError::Disabled("select a picture first".into()));
+    };
+    let (pw, ph) = bitmap_pixels(s, &media).ok_or_else(|| CmdError::Disabled("pixel cropping requires a bitmap picture".into()))?;
+    let sides = ["left", "top", "right", "bottom"];
+    if v.get("width").is_some() || v.get("height").is_some() || !sides.iter().any(|key| v.get(*key).is_some()) {
+        return Err(CmdError::Params("give at least one crop edge and no display size for a pixel crop".into()));
+    }
+    let mut next = crop;
+    for (i, key) in sides.iter().enumerate() {
+        let Some(value) = v.get(*key) else { continue };
+        let extent = f64::from(if i % 2 == 0 { pw } else { ph });
+        let pixels = value
+            .as_f64()
+            .filter(|n| *n >= 0.0 && *n <= extent && n.fract() == 0.0)
+            .ok_or_else(|| CmdError::Params(format!("`{key}` must be a non-negative whole number of source pixels")))?;
+        next[i] = (pixels / extent) as f32;
+    }
+    if next[0] + next[2] > 0.95 || next[1] + next[3] > 0.95 {
+        return Err(CmdError::Params("leave at least 5% of the picture on each axis".into()));
+    }
+    let (w, h) = drawn_frame_size(s, &pos, (w, h, &float));
+    let resize = |len: f32, i: usize| {
+        let visible = |c: [f32; 4]| (1.0 - c[i] - c[i + 2]).max(0.05);
+        (next[i] != crop[i] || next[i + 2] != crop[i + 2]).then(|| len * visible(next) / visible(crop))
+    };
+    let (nw, nh) = (resize(w, 0), resize(h, 1));
+    if [nw, nh].into_iter().flatten().any(|len| !(1.0..=4000.0).contains(&len)) {
+        return Err(CmdError::Params("the cropped picture must fit between 1 and 4000 points on each side".into()));
+    }
+    apply_crop(s, next, nw, nh, true)
+}
+
+fn apply_crop(s: &mut Session, c: [f32; 4], nw: Option<f32>, nh: Option<f32>, pixels: bool) -> CmdResult {
     with_obj(s, |o| {
         if let InlineObject::Image { crop, w, h, float, .. } = o {
             // The source's full size at the new display size (the visible part is 1-lo-hi of it).
@@ -22,12 +74,18 @@ pub(super) fn crop(s: &mut Session, v: &Value) -> CmdResult {
             // Flipped, the source's right (bottom) edge is the one on the page's left (top).
             let (left, top) = (if float.flip_h { 2 } else { 0 }, if float.flip_v { 3 } else { 1 });
             if let Some(nw) = nw {
+                if pixels {
+                    float.rel_w = None;
+                }
                 if float.wrap != Wrap::Inline && float.h_align.is_none() {
                     float.x += (c[left] - crop[left]) * full(nw, c[0], c[2]);
                 }
                 *w = nw;
             }
             if let Some(nh) = nh {
+                if pixels {
+                    float.rel_h = None;
+                }
                 if float.wrap != Wrap::Inline && float.v_align.is_none() {
                     float.y += (c[top] - crop[top]) * full(nh, c[1], c[3]);
                 }

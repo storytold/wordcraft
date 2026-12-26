@@ -237,6 +237,8 @@ pub struct CanvasState {
     pub mini_dismissed: Option<wordcraft_engine::Selection>,
     /// Crop mode (Picture Format › Crop) is on for the picture here (`crop`).
     pub(crate) crop: Option<wordcraft_doc::Pos>,
+    /// Show bitmap crop distances in source pixels instead of percentages.
+    pub(crate) crop_pixels: bool,
     /// An ink stroke being drawn with a pen (Draw tab).
     pub(crate) ink: Option<crate::ink::InkDrag>,
     /// The eraser is down: whether it has erased anything in this drag yet.
@@ -348,6 +350,7 @@ impl CanvasState {
             last_highlight: old.last_highlight,
             last_font_color: old.last_font_color,
             last_shading: old.last_shading,
+            crop_pixels: old.crop_pixels,
             tab_kind: old.tab_kind,
             // The window's page is the same widget, and keeps the keyboard it had: without its id the page would
             // count as unfocused for the pass that shows the new document, and report no editor to the input method.
@@ -533,6 +536,7 @@ impl Default for CanvasState {
             mini_anchor: None,
             mini_dismissed: None,
             crop: None,
+            crop_pixels: false,
             ink: None,
             erasing: None,
             ink_ui: Default::default(),

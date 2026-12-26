@@ -1456,6 +1456,37 @@ fn picture_size_keeps_the_side_it_leaves() {
     assert_eq!(size(&s), (200.0, 4000.0));
 }
 
+/// #1901: pixel trims use the bitmap's dimensions, even when the picture is scaled.
+#[test]
+fn pixel_crop_shrinks_the_frame_and_keeps_the_visible_pixels_in_place() {
+    let mut s = inline_picture_session();
+    s.run("arrange.wrap", &json!({"wrap": "inFrontOfText"})).unwrap();
+    s.run("arrange.bounds", &json!({"x": 120, "y": 120})).unwrap();
+    let before = object_area(&mut s).rect;
+    s.run("picture.crop", &json!({"pixels": true, "left": 4, "top": 2})).unwrap();
+    let trimmed = object_area(&mut s).rect;
+    assert!(near(
+        [trimmed.x, trimmed.y, trimmed.w, trimmed.h],
+        [before.x + before.w / 5.0, before.y + before.h / 5.0, before.w * 0.8, before.h * 0.8]
+    ));
+    // The second edit uses absolute source pixels, keeping the other three edges.
+    s.run("picture.crop", &json!({"pixels": true, "right": 6})).unwrap();
+    let moved = object_area(&mut s).rect;
+    assert!(near([moved.x, moved.y, moved.w, moved.h], [trimmed.x, trimmed.y, before.w / 2.0, trimmed.h]));
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let mut reopened = Session::new(back);
+    let saved = object_area(&mut reopened).rect;
+    assert!(near([saved.x, saved.y, saved.w, saved.h], [moved.x, moved.y, moved.w, moved.h]));
+    let (_, InlineObject::Image { crop, .. }) = selected(&s).unwrap() else { panic!("expected image") };
+    assert_eq!(crop, [0.2, 0.2, 0.3, 0.0]);
+    for bad in [json!({"pixels": true, "left": 21}), json!({"pixels": true, "right": -1}), json!({"pixels": true, "top": 0.5})] {
+        assert!(s.run("picture.crop", &bad).is_err());
+        assert_eq!(object_area(&mut s).rect, moved);
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(object_area(&mut s).rect, trimmed);
+}
+
 /// A crop handle drop: `picture.crop` with the new size is one edit, one undo step.
 #[test]
 fn picture_crop_with_size_is_one_undo_step() {

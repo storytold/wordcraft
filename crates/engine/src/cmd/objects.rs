@@ -26,7 +26,7 @@ pub(crate) use arrange::{anchor_paragraph, nearest_line, shifted_float_offset};
 pub use embedded::{EmbeddedFile, embedded_file};
 #[cfg(test)]
 use group::ungroup;
-pub use picture::{OriginalSize, PictureLook, cropped_original_size, drawn_frame_size, fit_size, original_size};
+pub use picture::{OriginalSize, PictureLook, bitmap_pixels, cropped_original_size, drawn_frame_size, fit_size, original_size};
 #[cfg(test)]
 use picture::{clear_background, grown, picture_style};
 #[cfg(test)]
