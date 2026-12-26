@@ -420,6 +420,8 @@ impl WordApp {
                 dirty_before,
                 after_failed: false,
                 written_rev: None,
+                overtaken: false,
+                path_superseded: false,
                 undo_stamp,
                 embedded_file: false,
             });

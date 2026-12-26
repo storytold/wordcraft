@@ -817,6 +817,8 @@ impl WordApp {
                 dirty_before: self.session.dirty,
                 after_failed: false,
                 written_rev: None,
+                overtaken: false,
+                path_superseded: false,
                 undo_stamp: None,
                 embedded_file: true,
             });

@@ -422,17 +422,60 @@ impl WordApp {
         }
     }
 
+    /// `save` was written: whether to the document's own file. The page now holds the document as the
+    /// file it wrote (a hosted Save As or first Save, S-L159), so the next Save goes back to it, but an
+    /// older Save As doesn't replace the file of a newer one (#11743). A download names nothing the app
+    /// could reopen: it leaves the document's file alone and counts as a save of it.
+    fn wrote_documents_file(&mut self, save: &crate::SaveInFlight, picked: &Picked) -> bool {
+        if !picked.records_file() {
+            return true;
+        }
+        let written = picked.first_path();
+        let mut own = true;
+        self.on_document(save.document, |s| {
+            if !save.path_superseded && written.is_some() {
+                s.path.clone_from(&written);
+            }
+            own = s.path == written;
+        });
+        own
+    }
+
+    /// `save` was written over what a later save wrote: the file is behind the document again,
+    /// until a save still unanswered (from `i` in the list on) writes it (#11743).
+    fn reopen_overtaken(&mut self, save: &crate::SaveInFlight, i: usize) {
+        let mut behind = false;
+        self.on_document(save.document, |s| {
+            if save_state(s) != save.rev {
+                s.dirty = true;
+                behind = true;
+            }
+        });
+        if behind {
+            for other in self.saves_in_flight.iter_mut().skip(i).filter(|s| s.marked_saved && s.document == save.document) {
+                other.dirty_before = true;
+                other.after_failed = true;
+            }
+        }
+    }
+
     /// Read how the saves that finished later ended (#1315). Called every frame.
     /// A save that didn't write the file leaves the document it was for unsaved again (only that
     /// document: one that has replaced it since is left alone). A close operation waiting on the
     /// save goes on once it is written and the document is unchanged since; a cancelled or failed
-    /// save brings the prompt back with the reason.
+    /// save brings the prompt back with the reason. A save that writes over the document's file after
+    /// a later save of it leaves it unsaved (#11743); saves answered in the same call count as written
+    /// newest first.
     pub(crate) fn settle_saves(&mut self) {
-        let tickets: Vec<PickId> = self.saves_in_flight.iter().map(|s| s.ticket).collect();
+        // Newest first: when several saves are answered in one pass, the order they were written in
+        // is not known (a picker's writes run on their own). Taking the newer ones first marks the
+        // older ones overtaken, so the document stays unsaved rather than losing the last edit (#11743).
+        let tickets: Vec<PickId> = self.saves_in_flight.iter().rev().map(|s| s.ticket).collect();
         for ticket in tickets {
             let Some(picked) = self.host.files().take_answer(ticket) else { continue };
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
-            let mut save = self.saves_in_flight.swap_remove(i);
+            // Kept in the order the saves started: those before `i` are older than this one.
+            let mut save = self.saves_in_flight.remove(i);
             if save.export_copy {
                 self.settle_browser_export(&save.name, picked);
                 continue;
@@ -466,10 +509,14 @@ impl WordApp {
             // A download the browser accepted is a finished save too: the page holds no file of it.
             if matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
                 log::info!("saved {} through the save picker", save.name);
-                // The text is in a file now: a later save of the same text that fails leaves it saved.
-                if save.marked_saved {
+                // A save that wrote another file than the document's says nothing about what that one
+                // holds: it changes neither the edited mark nor what the other saves put back (#11743).
+                if save.marked_saved && self.wrote_documents_file(&save, &picked) {
+                    // The text is in the file now: a later save of the same text that fails leaves it saved.
                     // An earlier save of other text that fails later finds this text written.
-                    for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document) {
+                    for (j, other) in self.saves_in_flight.iter_mut().enumerate().filter(|(_, s)| s.document == save.document) {
+                        other.overtaken |= j < i;
+                        other.path_superseded |= j < i && picked.records_file();
                         if other.rev == save.rev {
                             other.dirty_before = false;
                         } else {
@@ -485,17 +532,8 @@ impl WordApp {
                             }
                         });
                     }
-                }
-                // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
-                // the next Save goes back to it. A download names nothing the app could reopen.
-                if save.marked_saved
-                    && picked.records_file()
-                    && let Some(path) = picked.first_path()
-                {
-                    if save.document == current {
-                        self.session.path = Some(path);
-                    } else {
-                        let _ = self.session.with_document(save.document, |s| s.path = Some(path));
+                    if save.overtaken && !matches!(picked, Picked::Downloaded(_)) {
+                        self.reopen_overtaken(&save, i);
                     }
                 }
             } else if save.marked_saved {
