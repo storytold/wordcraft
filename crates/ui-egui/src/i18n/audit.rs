@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use craft::i18n::{DateFormat, DateStyle, DateTime, TimeZone};
 use serde_json::{Value, json};
 
 use crate::WordApp;
@@ -44,6 +45,22 @@ thread_local! {
     // Process-wide names (font families, the custom dictionary) seen at any point of the run:
     // tests running alongside add and remove them, so one may be drawn and gone by the check.
     static GLOBAL_NAMES: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Seconds since the epoch of a comment's ISO 8601 date, as `canvas::balloons::thread_of` reads it.
+fn unix_seconds(date: &str) -> i64 {
+    use chrono::{DateTime, NaiveDateTime};
+    DateTime::parse_from_rfc3339(date)
+        .map(|d| d.timestamp())
+        .or_else(|_| NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S").map(|d| d.and_utc().timestamp()))
+        .unwrap_or(0)
+}
+
+/// The timestamp the comment balloons draw for `comment`, with the same date parsing and local
+/// minute format as craft-review's `date_time_minutes_text`; `None` when it has no date.
+fn comment_timestamp_text(comment: &wordcraft_doc::Comment, dates: &DateFormat) -> Option<String> {
+    let created = comment.date_utc.as_deref().map(unix_seconds).filter(|t| *t > 0).unwrap_or_else(|| unix_seconds(&comment.date));
+    (created != 0).then(|| dates.format(DateTime::from_unix(created, TimeZone::Local), DateStyle::DATE_TIME))
 }
 
 /// Whether `text` is something the Date and Time preview list showed at any second since the audit began.
@@ -275,6 +292,10 @@ impl<'a> Exempt<'a> {
         if let Some(form) = &app.spelling_review {
             names.extend(form.content_text());
         }
+        // Comment balloon timestamps: localized date/time from comment data, not interface wording.
+        let dates =
+            app.host.i18n_shared().map(|i18n| i18n.dates()).unwrap_or_else(|| std::sync::Arc::new(DateFormat::new(&craft::i18n::Region::system())));
+        names.extend(app.session.doc.comments.values().filter_map(|comment| comment_timestamp_text(comment, &dates)));
         Exempt { body: app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), names, math: math_placeholders }
     }
 
@@ -373,6 +394,30 @@ fn egui_debug_warnings_are_not_interface_text() {
         texts(&s.shape, &mut drawn);
     }
     assert!(drawn.is_empty(), "the audit reads no egui debug text: {drawn:?}");
+}
+
+/// Comment balloon timestamps are exempt in the locales the formatter writes, while sentences
+/// that merely mention a date or time are still reported.
+#[test]
+fn comment_balloon_timestamps_are_exempt_in_english_portuguese_and_japanese() {
+    let ctx = crate::test_harness::context();
+    let mut app = fresh_app(&ctx);
+    let comment = wordcraft_doc::Comment { date_utc: Some("2026-12-18T12:49:33Z".into()), ..Default::default() };
+    app.session.doc.comments.insert(1, comment.clone());
+    let none = std::collections::HashSet::new();
+    let dates = app.host.i18n_shared().expect("the test host embeds catalogs").dates();
+    let current = comment_timestamp_text(&comment, &dates).expect("the comment has a timestamp");
+    let exempt = Exempt::new(&app, &none);
+    assert!(exempt.allows(&app, &current), "{current:?} is the comment balloon timestamp");
+
+    for tag in ["en-US", "pt-BR", "ja-JP"] {
+        let dates = DateFormat::from_tag(tag);
+        let stamp = comment_timestamp_text(&comment, &dates).expect("the comment has a timestamp");
+        let exempt = Exempt { body: String::new(), names: std::iter::once(stamp.clone()).collect(), math: &none };
+        assert!(exempt.allows(&app, &stamp), "{tag}: {stamp:?} is a comment timestamp");
+    }
+    assert!(!exempt.allows(&app, "3 items deleted at 12:00:00 today"), "a sentence mentioning a time is still reported");
+    assert!(!exempt.allows(&app, "2026 items deleted at 12:00"), "a sentence mentioning a year is still reported");
 }
 
 /// Runtime data is exempt (links, the clock's dates and times), wording is not (#7463), and
