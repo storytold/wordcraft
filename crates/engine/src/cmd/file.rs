@@ -237,6 +237,7 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
 /// Open a document, using the saved proofing default only for plain text and Markdown. A file
 /// that is already open becomes the active document instead (`"alreadyOpen": true`). The file
 /// replaces an untouched blank document; otherwise it opens beside the open documents.
+/// Applies the opening-zoom preference only to the newly opened document.
 fn open(s: &mut Session, v: &Value) -> CmdResult {
     let Some(path) = p::str(v, "path") else {
         s.push_ui_request(json!({"open": "openFile"}));
@@ -263,9 +264,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
             s.add_opened_document(doc);
         }
     }
-    if let Some(z) = s.doc.settings.zoom {
-        super::view::restore_zoom(s, z);
-    } else if s.view.fit.is_empty() {
+    if !s.apply_document_zoom() && s.view.fit.is_empty() {
         // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
         // active, open them at 100% regardless of the previous page layout.
         super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
