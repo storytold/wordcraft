@@ -4359,6 +4359,27 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
     }
 }
 
+#[test]
+fn compare_plain_text_separator_change_keeps_original_formatting() {
+    let mut original = Document::from_text("start old same end");
+    let Block::Para(para) = Arc::make_mut(&mut original.body[0]) else { panic!("expected a paragraph") };
+    para.format(0, para.len(), &|c| c.bold = Some(true)).unwrap();
+    for (command, expected) in [("review.rejectAll", "start old same end"), ("review.acceptAll", "start new same\t end")] {
+        let mut s = Session::new(original.clone());
+        s.run("review.compare", &json!({"text": "start new same\t end", "level": "word", "whiteSpace": false})).unwrap();
+        s.run(command, &json!({})).unwrap();
+        let p = s.doc.body[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), expected, "{command}");
+        // The word edit itself follows the plain text's formatting; the matched word and the
+        // separator keep the original bold.
+        let pieces: &[&str] = if command == "review.acceptAll" { &["same", "\t"] } else { &["same"] };
+        for piece in pieces {
+            let (_, props) = p.run_ranges().find(|(range, _)| p.text[range.clone()].contains(piece)).unwrap();
+            assert!(props.bold.unwrap_or(false), "{command}: {piece:?} keeps the original bold");
+        }
+    }
+}
+
 /// #5861: Leading whitespace keeps its formatting when `whiteSpace: false` normalizes runs.
 #[test]
 fn compare_preserves_leading_whitespace_formatting_when_whitespace_ignored() {
