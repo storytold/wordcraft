@@ -10,7 +10,9 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     let find = |ts: Vec<(String, Pos)>| ts.into_iter().find(|(t, _)| t == target || t.starts_with(target));
     let (text, pos) = find(targets).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
     let show = p::str(v, "show").unwrap_or("text");
-    let numbered = to == "equation" && crate::cmd::equation::numbered_target(&s.doc, &pos.path).is_some();
+    let numbered = to == "equation"
+        && s.doc.para_at(&pos).is_some_and(|p| !is_caption(&s.doc, p))
+        && crate::cmd::equation::numbered_target(&s.doc, &pos.path).is_some();
     let result = match show {
         // The page the target's text starts on (after its leading page breaks), as its footer
         // shows it.
@@ -39,7 +41,12 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
         let (_, pos) = find(ref_targets(s, to)).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
         ref_bookmark(s, &pos, show == "number" && !numbered, at)?
     };
-    let instr = format!("{} {name} \\h", if show == "page" { "PAGEREF" } else { "REF" });
+    let instr = match show {
+        "page" => format!("PAGEREF {name} \\h"),
+        // `\p`: a refresh leaves "above" or "below" and doesn't write the target's text over it.
+        "aboveBelow" => format!("REF {name} \\p \\h"),
+        _ => format!("REF {name} \\h"),
+    };
     let end = s.doc.insert_object(
         &at,
         InlineObject::Field { instr, result: result.clone(), locked: false, dirty: false, code: false, form: String::new() },

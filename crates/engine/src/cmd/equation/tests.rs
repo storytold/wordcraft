@@ -1431,3 +1431,98 @@ fn a_cross_reference_shows_a_whole_chapter_number() {
     s.run("references.updateFields", &json!({})).unwrap();
     assert_eq!(body_lines(&s).last().unwrap(), "(1:1)");
 }
+
+/// Numbering an equation keeps its bookmark, its linear form and its justification, and the
+/// reference to the bookmark what it shows.
+#[test]
+fn numbering_an_equation_keeps_what_it_has() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "a/b", "edit": false})).unwrap();
+    s.run("equation.justify", &json!({"jc": "left"})).unwrap();
+    s.run("equation.convert", &json!({"to": "linear"})).unwrap();
+    let len = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len) };
+    s.run("insert.bookmark", &json!({"name": "Mine"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "REF Mine", "result": "my equation"})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, OBJ.len_utf8()));
+    numbered(&mut s, json!({"edit": false})).unwrap();
+    assert_eq!(body_lines(&s), ["|a/b|(1)", "my equation"]);
+    let (_, at) = s.doc.bookmarks().into_iter().find(|(n, _)| n == "Mine").unwrap();
+    let p = s.doc.para_at(&at).unwrap();
+    assert!(p.objects.iter().any(|o| matches!(o, InlineObject::BookmarkEnd { name } if name == "Mine")));
+    let math = p.objects.iter().find_map(|o| match o {
+        InlineObject::Equation { math, display: true, .. } => Some(math),
+        _ => None,
+    });
+    assert!(math.is_some_and(|m| m.linear && m.jc == MathJc::Left), "{math:?}");
+}
+
+/// Inserting an equation changes no reference but those to equation numbers: "above" stays, and
+/// so does a stale reference to other text.
+#[test]
+fn a_new_equation_leaves_other_references_alone() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Kilns"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "a", "edit": false})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "heading", "target": "Kilns"})).unwrap();
+    for (to, target) in [("heading", "Kilns"), ("equation", "(1)")] {
+        s.run("insert.crossReference", &json!({"to": to, "target": target, "show": "aboveBelow"})).unwrap();
+    }
+    s.sel = Selection { anchor: Pos::body(0, OBJ.len_utf8()), focus: Pos::body(0, OBJ.len_utf8() + 5) };
+    s.run("text.insert", &json!({"text": "Ovens"})).unwrap();
+    let last = |s: &Session| body_lines(s).last().cloned().unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "b", "edit": false})).unwrap();
+    assert!(body_lines(&s).contains(&"Kilnsaboveabove".to_string()), "{:?}", body_lines(&s));
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert!(body_lines(&s).iter().any(|l| l.ends_with("aboveabove")), "{:?} {}", body_lines(&s), last(&s));
+}
+
+/// An unknown built-in is refused, also at an equation that could be numbered; so is a header,
+/// whose fields aren't counted.
+#[test]
+fn a_numbered_equation_is_refused_where_it_cannot_work() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "a", "edit": false})).unwrap();
+    let before = s.doc.clone();
+    assert!(numbered(&mut s, json!({"builtin": "nothing"})).is_err());
+    assert_eq!(s.doc, before);
+    s.run("insert.createHeader", &json!({})).unwrap();
+    assert!(s.sel.focus.story != StoryRef::Body);
+    assert!(numbered(&mut s, json!({"linear": "a"})).is_err());
+}
+
+/// With Track Changes on, rejecting the insertion takes the number out with the equation, so it
+/// no longer counts.
+#[test]
+fn a_rejected_numbered_equation_does_not_count() {
+    let mut s = session();
+    s.doc.settings.track_changes = true;
+    numbered(&mut s, json!({"linear": "a", "edit": false})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    s.doc.settings.track_changes = false;
+    s.run("caret.docEnd", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "b", "edit": false})).unwrap();
+    let lines = body_lines(&s);
+    assert!(lines.contains(&"|b|(1)".to_string()) && !lines.iter().any(|l| l.contains('a')), "{lines:?}");
+}
+
+/// In right-to-left text the cells run from the right: the number is at the left margin.
+#[test]
+fn a_numbered_equation_in_right_to_left_text_has_its_number_at_the_left() {
+    let mut s = session();
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.bidi = Some(true);
+    s.touch();
+    numbered(&mut s, json!({"linear": "a", "edit": false})).unwrap();
+    let l = s.layout();
+    let mut number = Pos { path: wordcraft_doc::Path(vec![0, 0, 2, 0]), ..Pos::body(0, 0) };
+    number.off = 0;
+    let x = l.caret(&number).unwrap().x;
+    assert!((x - s.doc.last_section.margin_left).abs() < 0.5, "{x}");
+}

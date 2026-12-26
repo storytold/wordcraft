@@ -57,7 +57,7 @@ fn caption_paragraph(v: &Value, text: &str) -> Result<Paragraph, CmdError> {
     if !p::bool(v, "excludeLabel").unwrap_or(false) {
         para.insert_text(0, &format!("{label} "), &CharProps::default())?;
     }
-    SeqNumber::from_params(&ident, v).append_to(&mut para)?;
+    SeqNumber::from_params(&ident, v).append_to(&mut para, &CharProps::default())?;
     if !text.is_empty() {
         para.insert_text(para.len(), &format!(": {text}"), &CharProps::default())?;
     }
@@ -84,17 +84,17 @@ impl<'a> SeqNumber<'a> {
         }
     }
 
-    /// Put the number's fields, not filled in yet, at the end of `para`.
-    pub(crate) fn append_to(&self, para: &mut Paragraph) -> Result<(), CmdError> {
+    /// Put the number's fields, not filled in yet, at the end of `para`, formatted as `props`.
+    pub(crate) fn append_to(&self, para: &mut Paragraph, props: &CharProps) -> Result<(), CmdError> {
         let field =
             |instr: String| InlineObject::Field { instr, result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
         let mut seq = format!("SEQ {} \\* {}", self.ident, self.format);
         if let Some((l, sep)) = self.chapter {
-            para.insert_object(para.len(), field(format!("STYLEREF {l} \\s")), &CharProps::default())?;
-            para.insert_text(para.len(), sep, &CharProps::default())?;
+            para.insert_object(para.len(), field(format!("STYLEREF {l} \\s")), props)?;
+            para.insert_text(para.len(), sep, props)?;
             seq.push_str(&format!(" \\s {l}"));
         }
-        para.insert_object(para.len(), field(seq), &CharProps::default())?;
+        para.insert_object(para.len(), field(seq), props)?;
         Ok(())
     }
 }
@@ -201,12 +201,29 @@ pub fn update_seq(s: &mut Session) -> Result<(), CmdError> {
     update_seq_in(&mut s.doc)
 }
 
-/// Renumber as [`update_seq`] does, and give the body's cross-references the new numbers, as output
-/// shows them: one to a missing bookmark keeps what it shows.
+/// Renumber as [`update_seq`] does, and give the body's cross-references to equation numbers the
+/// new ones. Every other reference keeps what it shows until its fields are updated.
 pub(crate) fn renumber(s: &mut Session) -> Result<(), CmdError> {
     update_seq(s)?;
-    let refs = changed(&s.doc, ref_results(&s.doc, &s.doc, None));
+    let doc = &s.doc;
+    let numbers: std::collections::HashSet<String> = doc
+        .bookmarks()
+        .into_iter()
+        .filter(|(_, pos)| crate::cmd::equation::numbered_target(doc, &pos.path).is_some())
+        .map(|(name, _)| name)
+        .collect();
+    let to_number = |(story, path, k, _): &FieldResult| {
+        let field = doc.para(*story, path).and_then(|p| p.objects.get(*k));
+        matches!(field, Some(InlineObject::Field { instr, .. }) if numbers.contains(ref_target(&FieldCode::parse(instr))))
+    };
+    let mut refs = changed(doc, ref_results(doc, doc, REFERENCE_NOT_FOUND));
+    refs.retain(to_number);
     apply_results(&mut s.doc, refs)
+}
+
+/// The bookmark a REF or PAGEREF field points at.
+fn ref_target(f: &FieldCode) -> &str {
+    f.args.first().map_or("", |s| s.split('\\').next().unwrap_or("").trim_matches('"'))
 }
 
 fn update_seq_in(doc: &mut wordcraft_doc::Document) -> Result<(), CmdError> {
@@ -332,8 +349,8 @@ pub const REFERENCE_NOT_FOUND: &str = "Error! Reference source not found.";
 /// own fields not yet refreshed, as Word's output does (measured in Word for Windows). The
 /// document's bookmarks are looked up once, and each bookmark's text read once, however many
 /// fields refer to it. `error` is what a REF to a missing bookmark shows ([`REFERENCE_NOT_FOUND`]
-/// in English), `None` to leave such a field out.
-fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, error: Option<&str>) -> Vec<FieldResult> {
+/// in English).
+fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, error: &str) -> Vec<FieldResult> {
     let mut out = Vec::new();
     let mut starts: std::collections::HashMap<String, Pos> = std::collections::HashMap::new();
     for (name, start) in doc.bookmarks().into_iter().chain(part_bookmarks(doc)) {
@@ -352,9 +369,9 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
                 continue;
             }
             let f = FieldCode::parse(instr);
-            let target = f.args.first().map(|s| s.split('\\').next().unwrap_or("").trim_matches('"')).unwrap_or("");
+            let target = ref_target(&f);
             let Some(start) = starts.get(target) else {
-                out.extend(error.map(|e| (StoryRef::Body, path.clone(), k, e.to_string())));
+                out.push((StoryRef::Body, path.clone(), k, error.to_string()));
                 continue;
             };
             let text = texts.entry(target.to_string()).or_insert_with(|| {
@@ -452,7 +469,7 @@ pub(crate) fn output_fields_with(doc: &wordcraft_doc::Document, ref_error: &str)
     if !styles.is_empty() {
         apply_results(out.get_or_insert_with(|| doc.clone()), styles).ok()?;
     }
-    let refs = changed(out.as_ref().unwrap_or(doc), ref_results(out.as_ref().unwrap_or(doc), doc, Some(ref_error)));
+    let refs = changed(out.as_ref().unwrap_or(doc), ref_results(out.as_ref().unwrap_or(doc), doc, ref_error));
     if !refs.is_empty() {
         apply_results(out.get_or_insert_with(|| doc.clone()), refs).ok()?;
     }
