@@ -74,7 +74,7 @@ impl Session {
     pub fn recovery_error(&self) -> Option<&str> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = &self.recovery {
-            return r.error.as_deref();
+            return r.warning();
         }
         None
     }
@@ -90,12 +90,12 @@ impl Session {
                 self.apply_recovery(&mut r, e);
             }
             self.open_held_restore(&mut r);
+            // Replacing a document can retire its slot even while its write is in flight.
+            r.failed_writes.retain(|id, _| self.recovery_slots().any(|(_, _, slot)| slot.id.as_ref() == Some(id)));
             if let Err(e) = r.tick(self.recovery_docs(), std::time::Instant::now()) {
                 r.error = Some(e);
             }
-            if let Some(e) = &r.error {
-                self.status = e.clone();
-            }
+            r.update_status(&mut self.status);
             self.recovery = Some(r);
         }
     }
@@ -168,7 +168,8 @@ impl Session {
                     Err(e) => r.error = Some(e),
                 }
             }
-            if let Some(e) = &r.error {
+            r.update_status(&mut self.status);
+            if let Some(e) = r.warning() {
                 log::warn!("recovery: {e}");
             }
             self.recovery = Some(r);
@@ -191,6 +192,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut r) = self.recovery.take() {
             let result = self.purge_recovery(&mut r);
+            r.update_status(&mut self.status);
             self.recovery = Some(r);
             result.map_err(CmdError::Failed)?;
         }

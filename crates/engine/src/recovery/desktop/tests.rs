@@ -328,6 +328,63 @@ fn snapshot_that_cannot_be_copied_is_not_retried_until_the_document_changes() {
 }
 
 #[test]
+fn recovery_warning_clears_only_after_the_failed_copy_succeeds() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "First draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    assert_eq!(s.status, warning);
+    let first = s.document_id();
+    s.run("file.new", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Other draft"})).unwrap();
+    save_now(&mut s);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+    s.activate(first).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    due_now(&mut s);
+    s.recovery_tick();
+    assert!(s.recovery_busy());
+    assert_eq!(s.status, warning);
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+    settle(&mut s);
+    assert_eq!(s.recovery_error(), None);
+    assert!(s.status.is_empty());
+}
+
+#[test]
+fn a_late_write_failure_does_not_follow_a_replaced_document() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Old draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    due_now(&mut s);
+    s.recovery_tick();
+    assert!(s.recovery_busy());
+    s.set_document(Document::from_text("Replacement"));
+    settle(&mut s);
+    assert_eq!(s.recovery_error(), None);
+}
+
+#[test]
+fn recovery_retry_preserves_a_newer_status() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    assert!(s.recovery_error().is_some());
+    s.run("edit.undo", &json!({})).unwrap();
+    s.status = "A newer message".into();
+    s.recovery_tick();
+    assert_eq!(s.status, "A newer message");
+    save_now(&mut s);
+    assert_eq!(s.recovery_error(), None);
+    assert_eq!(s.status, "A newer message");
+}
+
+#[test]
 fn failed_pruning_cannot_push_a_record_beyond_the_discovery_limit() {
     let t = Temp::new();
     let id = new_id().unwrap();
