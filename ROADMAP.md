@@ -138,9 +138,9 @@ Weights and evidence per area: [docs/target-app-parity.md](docs/target-app-parit
 | Korean | ko | partial (interface catalog; proofing unavailable) | 100% (2,463 entries) |
 | Vietnamese | vi | partial (#1434) | ~95% |
 
-Also shipped in `crates/ui-egui/src/i18n.rs` (`LANGUAGES`, 30 offered UI languages incl. English; 38 locales with `wordcraft.tsv` at `craft-i18n.rev` `02f5956`): Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian (`sr`, `sr-latn`, #250), Russian (`ru`), Polish (`pl`), Bulgarian (`bg`), Swedish (`sv`), Slovenian (`sl`), Estonian (`et`), Italian (`it`, #594), Czech (`cs`), Turkish (`tr`), Hungarian (`hu`), Croatian (`hr`, #1271), Dutch (`nl`), Danish (`da`), Romanian (`ro`), and Bosnian (`bs`).
+Also shipped in `crates/ui-egui/src/i18n.rs` (`LANGUAGES`, 31 offered UI languages incl. English; 38 locales with `wordcraft.tsv` at `craft-i18n.rev` `02f5956`): Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian (`sr`, `sr-latn`, #250), Russian (`ru`), Polish (`pl`), Bulgarian (`bg`), Swedish (`sv`), Slovenian (`sl`), Estonian (`et`), Italian (`it`, #594), Czech (`cs`), Turkish (`tr`), Hungarian (`hu`), Croatian (`hr`, #1271), Dutch (`nl`), Danish (`da`), Romanian (`ro`), Bosnian (`bs`) and Georgian (`ka`).
 Proofing: English, Polish, Portuguese, Italian, Croatian, Turkish, Russian, Czech, Indonesian and Spanish (built-in / installed system dictionaries, chosen per run from its language), plus Bulgarian and German hyphenation only, and downloadable Language packs for other languages. Word ships
-30 interface languages and proofing for ~50. Detail: [docs/localization-parity.md](docs/localization-parity.md).
+31 interface languages and proofing for ~50. Detail: [docs/localization-parity.md](docs/localization-parity.md).
 
 ## Upcoming
 
@@ -1038,6 +1038,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 | 2026-10-11 | Customize Keyboard: assign, remove and reset keyboard shortcuts; custom keys override built-ins and are kept between runs (#368) |
 | 2026-10-11 | Field codes like Word's field keys (#339): show codes (Alt+F9, Shift+F9), edit, unlink, lock and step through fields |
 | 2026-10-11 | Word's common keyboard shortcuts (#330): 101 → 125 of ~250 |
+| 2026-10-13 | Georgian (`ka`) interface: 3,160 entries in craft-i18n's `locales/ka/wordcraft.tsv` (every key of the other catalogs and everything the interface audit finds), `ka-GE` system locales and a saved language choice; locale tests; no Georgian proofing resources |
 | 2026-10-11 | Hungarian (`hu`) interface: all 2,419 catalog entries, built-in style names translated, `hu-HU` system locales and a saved language choice; locale, catalog and bundled-font tests; no Hungarian proofing resources |
 | 2026-10-11 | Turkish (`tr`) interface: all 1,307 catalog entries, `tr-TR`/`tr-CY` system locales and a saved language choice; command search keeps Turkish dotted and dotless I apart (`italik` finds İtalik); locale, catalog, search and bundled-font tests; no Turkish proofing resources |
 | 2026-10-11 | Italian (`it`) interface (#594): 2,399 entries, feature names as Italian Word users know them, locale and saved-preference tests, bundled-font checks; no Italian proofing resources |
@@ -1714,6 +1715,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-10-11 | trivial | Progress log: Customize Keyboard (#368) |
 | 2026-10-11 | trivial | Word's common keyboard shortcuts (#330): 125 of ~250 |
 | 2026-10-11 | trivial | Collapsed duplicate rows left by parallel merges |
+| 2026-10-13 | trivial | Georgian interface (`ka`): progress log and shipped languages |
 | 2026-10-11 | trivial | Hungarian interface (`hu`): progress log and shipped languages |
 | 2026-10-11 | trivial | Turkish interface (`tr`): progress log and shipped languages |
 | 2026-10-11 | minor | Progress log: contextual paragraph spacing in body paragraphs and headers |
