@@ -5,6 +5,8 @@ use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
+use wordcraft_geom::{Point, Rect};
+use wordcraft_layout::hit::{LineHit, page_lines};
 use wordcraft_layout::{Placed, ViewMode};
 
 use super::{parse_pos, sel_result};
@@ -216,13 +218,13 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool, sideways: bool) -> CmdRe
         Some(wordcraft_layout::VisualStep::Moved(p)) => p,
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
-            if is_left != rtl {
-                logical_step(s, &at(start), true, side)
-            } else if !last_line {
+            if is_left == rtl && !last_line {
                 at(stop)
             } else {
-                let len = s.doc.para_at(&from).map_or(stop, |p| p.len());
-                logical_step(s, &at(len), false, side)
+                let back = is_left != rtl;
+                let end = at(if back { start } else { s.doc.para_at(&from).map_or(stop, |p| p.len()) });
+                // The step goes from the end of the text. In mixed text the caret can be elsewhere, and stays there if there is no step.
+                Some(logical_step(s, &end, back, side)).filter(|to| *to != end).unwrap_or_else(|| from.clone())
             }
         }
         None => logical_step(s, &from, is_left, side),
@@ -328,35 +330,71 @@ fn visual_cell_neighbor(s: &mut Session, from: &Pos, cell: usize, left: bool, lo
     let caret = l.caret_on(from, s.page_hint)?;
     let items = |page: usize| l.pages.get(page).into_iter().flat_map(|p| p.items.iter().chain(&p.header).chain(&p.footer));
     let cells = |page: usize| {
-        items(page).filter_map(|it| match it {
+        let cell = |it: &Placed| match it {
             Placed::Cell { story, table: t, row: r, cell: c, rect, covered: false, .. } if *story == from.story && t.0 == table && *r == row => {
-                Some((*c, *rect, rect.x + rect.w / 2.0))
+                Some((*c, *rect))
             }
             _ => None,
-        })
+        };
+        items(page).filter_map(cell).collect::<Vec<_>>()
     };
-    let (_, _, here) = cells(caret.page).find(|(c, _, _)| *c == col)?;
-    let mut beside: Vec<_> = cells(caret.page).filter(|(c, _, mid)| *c != col && if left { *mid < here } else { *mid > here }).collect();
-    beside.sort_by(|a, b| (a.2 - here).abs().total_cmp(&(b.2 - here).abs()));
-    // Into the cell `next` on a page, at the edge that faces the old cell and the text nearest to height `y`.
-    let enter = |next: usize, page: usize, y: f32| {
-        let (_, rect, _) = cells(page).find(|(c, _, _)| *c == next)?;
+    // The parts of the row in the order of its text: it can go on in the next column of text and on the next page.
+    let first = (0..caret.page).rev().take_while(|page| !cells(*page).is_empty()).last().unwrap_or(caret.page);
+    let pages = (first..l.pages.len()).map(|page| (page, cells(page))).take_while(|(_, cells)| !cells.is_empty());
+    let parts: Vec<(usize, Vec<(usize, Rect)>)> =
+        pages.flat_map(|(page, cells)| cells.chunk_by(|a, b| a.0 < b.0).map(|part| (page, part.to_vec())).collect::<Vec<_>>()).collect();
+    let at = Point::new(caret.x, caret.top + caret.height / 2.0);
+    let part_with = |holds: &dyn Fn(&Rect) -> bool| {
+        parts.iter().position(|(page, part)| *page == caret.page && part.iter().any(|(c, rect)| *c == col && holds(rect)))
+    };
+    let here = part_with(&|rect| rect.contains(at)).or_else(|| part_with(&|_| true))?;
+    let (_, part) = parts.get(here)?;
+    let mid = |rect: &Rect| rect.x + rect.w / 2.0;
+    let own = part.iter().find(|(c, _)| *c == col).map(|(_, rect)| mid(rect))?;
+    let mut beside: Vec<_> = part.iter().filter(|(c, rect)| *c != col && if left { mid(rect) < own } else { mid(rect) > own }).collect();
+    beside.sort_by(|a, b| (mid(&a.1) - own).abs().total_cmp(&(mid(&b.1) - own).abs()));
+    // Into the cell `next` in a part of the row, at the edge that faces the old cell: the line nearest to height `y`.
+    let enter = |next: usize, (page, part): &(usize, Vec<(usize, Rect)>), y: f32| {
+        let (_, rect) = part.iter().find(|(c, _)| *c == next)?;
         // What begins with the cell's path is in it, also the text of a table in it.
         let target = [row_path, &[next as u32]].concat();
         let in_cell =
             |story: StoryRef, p: &Path| story == from.story && p.0.starts_with(&target) && (s.view.show_markup || !wholly_deleted(s, story, p));
-        let texts = items(page).filter(|it| matches!(it, Placed::Lines { story, path, .. } if in_cell(*story, path))).map(Placed::vertical_span);
-        let y = texts.map(|(top, bottom)| y.max(top + 1.0).min(bottom - 1.0)).min_by(|a, b| (a - y).abs().total_cmp(&(b - y).abs()))?;
         let inset = (rect.w / 2.0).min(1.0);
-        let x = if left { rect.right() - inset } else { rect.x + inset };
-        l.hit(page, x, y, from.story).filter(|p| in_cell(p.story, &p.path))
+        let away = |top: f32, bottom: f32| (top - y).max(y - bottom).max(0.0);
+        let lines = page_lines(l.pages.get(*page)?, from.story);
+        let own = |line: &&LineHit| in_cell(line.story, line.path) && line.left <= rect.right() && line.right >= rect.x;
+        // How far the column of a line is from the edge where the caret comes in: a table in the cell has columns of its own.
+        let aside = |line: &LineHit| {
+            let (table, cell) = line.path.0.split_last()?.1.split_last_chunk::<2>()?;
+            let mid = Point::new((line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0);
+            items(*page).find_map(|it| match it {
+                Placed::Cell { story, table: t, row, cell: c, rect: own, covered: false, .. }
+                    if *story == line.story && t.0 == table && [*row as u32, *c as u32] == *cell && own.contains(mid) =>
+                {
+                    Some(if left { rect.right() - own.right() } else { own.x - rect.x })
+                }
+                _ => None,
+            })
+        };
+        // Height counts more than the distance to the side, as for a click. The line's indents don't count.
+        let distance = |line: &LineHit| away(line.top, line.bottom) * 4.0 + aside(line).unwrap_or(0.0);
+        let (x, y) = match lines.iter().filter(own).min_by(|a, b| distance(a).total_cmp(&distance(b))) {
+            Some(line) => (if left { line.right } else { line.left }, (line.top + line.bottom) / 2.0),
+            None => {
+                let turned = |it: &&Placed| matches!(it, Placed::Lines { story, path, turn, .. } if turn.is_turned() && in_cell(*story, path));
+                let spans = items(*page).filter(turned).map(Placed::vertical_span);
+                let y = spans.map(|(top, bottom)| y.max(top + 1.0).min(bottom - 1.0)).min_by(|a, b| (a - y).abs().total_cmp(&(b - y).abs()))?;
+                (if left { rect.right() } else { rect.x }, y)
+            }
+        };
+        l.hit(*page, x.max(rect.x + inset).min(rect.right() - inset), y, from.story).filter(|p| in_cell(p.story, &p.path))
     };
-    let entered = beside.iter().find_map(|&(next, _, _)| {
-        // A row can go on over pages, with the text of this cell only on a page before or after.
-        let on = |page: &usize| cells(*page).any(|(c, _, _)| c == next);
-        let before = || (0..caret.page).rev().take_while(on).find_map(|page| enter(next, page, 1e5));
-        let after = || (caret.page + 1..l.pages.len()).take_while(on).find_map(|page| enter(next, page, 0.0));
-        enter(next, caret.page, caret.top + caret.height / 2.0).or_else(before).or_else(after)
+    let entered = beside.iter().find_map(|(next, _)| {
+        // The text of this cell can be in a part before or after only.
+        let before = || parts.iter().take(here).rev().find_map(|part| enter(*next, part, 1e5));
+        let after = || parts.iter().skip(here + 1).find_map(|part| enter(*next, part, 0.0));
+        enter(*next, parts.get(here)?, at.y).or_else(before).or_else(after)
     });
     // Don't bounce to the wrong side of the same row. A normal step across a row or out of the
     // table still follows document order, and at the start or end of the story there is no step.
