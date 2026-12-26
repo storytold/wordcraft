@@ -116,6 +116,18 @@ fn a_nested_table_raised_over_more_than_the_line_before_it_leaves_the_text_and_t
     assert!((lead - 2.0 * LINE - 5.0).abs() < 0.01 && (below - lead - LINE).abs() < 0.01, "the line goes below the table: {lead}, {below}");
 }
 
+/// The extra room 1.5 line spacing leaves below the earlier line isn't text either.
+#[test]
+fn a_nested_table_raised_into_the_line_spacing_above_a_line_still_sends_it_below() {
+    let raised = |y: f32| {
+        let l = cell(15, 0.0, vec![para("Early", Some(1.5)), para("Lead", Some(1.5)), float("In", 200.0, 0.0, (0.0, y), false), para("", None)]);
+        [at(&l, &[0, 0, 0, 0]), at(&l, &[0, 0, 0, 1]), at(&l, &inside(2))].map(|(_, top)| top)
+    };
+    let [early, lead, _] = raised(0.0);
+    let [_, lead, table] = raised(early - lead - 2.0);
+    assert!(lead >= table + LINE - 0.01, "the table at {table} covers the line at {lead}");
+}
+
 /// Kept inside the cell, a table that goes below one float doesn't end up on the next one.
 #[test]
 fn a_nested_table_kept_inside_its_cell_stays_clear_of_every_float() {
