@@ -3,6 +3,8 @@ mod common;
 
 mod alt_entity_expansion;
 mod ambiguous_sources;
+mod commentex_doctype_withdrawal;
+mod commentex_gate_identity;
 mod doctype_ownership;
 mod entry_point_profiles;
 mod owner_roles;

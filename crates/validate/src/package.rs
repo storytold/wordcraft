@@ -86,6 +86,9 @@ pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxml
 
 /// One zip entry, held once for every check.
 pub(crate) struct Entry {
+    /// Stable per-entry index assigned at package load, distinguishing concrete entries even
+    /// under case collisions or leading-slash duplicates.
+    pub index: usize,
     pub name: String,
     /// `None` when the part is a directory, too large, or could not be decompressed.
     pub bytes: Option<Vec<u8>>,
@@ -655,6 +658,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         }
     }
 
+    assign_entry_indices(&mut entries);
+
     let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
     unknown_unreadable |= directory_disagreement;
     if directory_disagreement {
@@ -906,10 +911,17 @@ pub(crate) fn glossary_part(
     Resolution::One(first.name.clone())
 }
 
+/// Assign stable per-entry indices so downstream scans bind observations to the exact ZIP entry.
+fn assign_entry_indices(entries: &mut [Entry]) {
+    for (index, entry) in entries.iter_mut().enumerate() {
+        entry.index = index;
+    }
+}
+
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
 /// unavailable (a directory has no content to be unavailable).
 fn blank_entry(name: String, is_dir: bool) -> Entry {
-    Entry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
+    Entry { index: 0, name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
 }
 
 /// A file entry whose bytes are held: text parts are decoded once, strictly. A decode failure means
@@ -933,7 +945,7 @@ fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
         (None, None)
     };
     let content_unavailable = decode_error.is_some();
-    Entry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
+    Entry { index: 0, name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).

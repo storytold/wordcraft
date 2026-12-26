@@ -450,6 +450,8 @@ pub(crate) struct PartScan {
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
     pub syntax_complete: bool,
+    /// A DOCTYPE declaration was encountered in the part's prolog during the XML scan.
+    pub has_doctype: bool,
 }
 
 struct ElemId<'a> {
@@ -1029,6 +1031,54 @@ fn reader_counted_bytes(text: &str) -> &[u8] {
     text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
 }
 
+/// XML 1.0 §2.8 requires the exact uppercase keyword `<!DOCTYPE` followed by XML whitespace.
+/// `quick_xml` accepts case-insensitive spellings and missing whitespace, so callers checking
+/// for a genuine DOCTYPE declaration must verify the raw bytes at the event's starting offset.
+fn starts_with_doctype_keyword(bytes: &[u8]) -> bool {
+    matches!(bytes.strip_prefix(b"<!DOCTYPE"), Some([b' ' | b'\t' | b'\r' | b'\n', ..]))
+}
+
+/// After the main scan stops as malformed before reaching any document element (and not on a
+/// reader error), continue on the same reader under the same event count and limit solely to
+/// observe whether a genuine prolog DOCTYPE appears before the first document element.
+/// Sets `has_doctype` only; emits no findings or notes and leaves entity/grading state untouched.
+fn scan_remaining_prolog_doctype(
+    should_continue: bool,
+    reader: &mut XmlReader<'_>,
+    buf: &mut Vec<u8>,
+    counted: &[u8],
+    events: &mut usize,
+    event_limit: usize,
+    has_doctype: &mut bool,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "observe presence of a genuine prolog DOCTYPE before the first document element under the remaining event budget; preserve existing value on error or limit";
+        package_loss: "independent";
+    }
+
+    if !should_continue {
+        return;
+    }
+    while !*has_doctype && *events < event_limit {
+        *events += 1;
+        buf.clear();
+        let event_offset = reader.buffer_position();
+        match reader.read_event_into(buf) {
+            Ok(Event::DocType(_)) => {
+                if counted.get(event_offset..).is_some_and(starts_with_doctype_keyword) {
+                    *has_doctype = true;
+                }
+            }
+            Ok(Event::Start(_) | Event::Empty(_) | Event::Eof) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 /// Look for a declaration at its XML prolog position and identify its form for grading.
 pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
     let counted = reader_counted_bytes(text);
@@ -1040,7 +1090,7 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
             Ok(Event::DocType(decl)) => {
                 // The reader accepts a case-insensitive keyword. XML requires the exact keyword
                 // followed by XML whitespace.
-                if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                if !counted.get(offset..).is_some_and(starts_with_doctype_keyword) {
                     return None;
                 }
                 let form = std::str::from_utf8(&decl).map_or(DoctypeForm::Other, doctype_form);
@@ -1302,6 +1352,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
 
     let mut reader = XmlReader::new(text);
+    let counted = reader_counted_bytes(text);
     let mut buf = Vec::new();
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
@@ -1328,11 +1379,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
+        has_doctype: false,
     };
     let mut root_count = 0usize;
     let mut events = 0usize;
     let mut budget_stopped = false;
+    let mut reader_error = false;
     let mut doctype_seen = false;
+    let mut has_doctype = false;
     let mut complete_entities = Observed::complete(HashSet::new()).into_complete_set();
     let mut entity_decls = BTreeMap::new();
     let mut plain_entities: Option<BTreeMap<String, String>> = None;
@@ -1350,6 +1404,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             break;
         }
         events += 1;
+        let event_offset = reader.buffer_position();
         match reader.read_event_into(&mut buf) {
             // The per-element declaration cap is our reader's limit, not a property of the document.
             Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(cap))) => {
@@ -1359,6 +1414,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 break;
             }
             Err(e) => {
+                reader_error = true;
                 out.malformed = Some(e.to_string());
                 break;
             }
@@ -1523,7 +1579,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 }
             }
             Ok(Event::DocType(e)) => {
-                if doctype_seen || !state.frames.is_empty() || root_count > 0 {
+                let before_root = state.frames.is_empty() && root_count == 0;
+                has_doctype |= before_root && counted.get(event_offset..).is_some_and(starts_with_doctype_keyword);
+                if doctype_seen || !before_root {
                     out.malformed = Some("unexpected DOCTYPE declaration".to_string());
                     break;
                 }
@@ -1563,6 +1621,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         }
         buf.clear();
     }
+    let continue_prolog = out.malformed.is_some() && !reader_error && root_count == 0;
+    scan_remaining_prolog_doctype(continue_prolog, &mut reader, &mut buf, counted, &mut events, acc.limits.events, &mut has_doctype);
     flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
     if out.malformed.is_none() && !budget_stopped {
         if !state.frames.is_empty() {
@@ -1587,6 +1647,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
     out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_refs.unchecked_replacement;
+    out.has_doctype = has_doctype;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {

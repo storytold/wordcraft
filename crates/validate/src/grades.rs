@@ -7,7 +7,7 @@
 //! `package.rs`, `scan.rs`, tests, or external callers) can construct a grade value, append a
 //! finding, or mutate finalized findings after [`Acc::finish`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
 
@@ -29,7 +29,8 @@ pub struct Report {
     pub verdict: Verdict,
     findings_view: ReportFindings,
     /// Informational notes about skipped checks and observations from completed checks,
-    /// such as unattached custom XML schemas.
+    /// such as unattached custom XML schemas. Withdrawal disclosures follow the ordinary notes
+    /// and are not subject to the ordinary-note limit.
     pub coverage_notes: Vec<String>,
     /// Every rule id that executed, in the documented order.
     pub checks_run: Vec<&'static str>,
@@ -816,6 +817,15 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
     doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalPublic),
 ];
 
+/// Concrete identity key for one owner-pair withdrawal disclosure: `(owner, E entry index,
+/// C entry index)`. Rendered notice text is output only and is never compared, hashed, or copied.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DisclosureKey {
+    pub(crate) owner: usize,
+    pub(crate) ext_entry: usize,
+    pub(crate) cid_entry: usize,
+}
+
 /// Sealed report accumulator. All mutable collections (`findings`, `coverage`, `checks`,
 /// `incomplete`, `rule_counts`, `unknown_unreadable`) are private to `grades`, and no accessor
 /// exposes `findings` outside this module. Findings can enter `findings` exclusively through
@@ -824,6 +834,11 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
 pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
+    /// Dedicated bounded storage for scope-withdrawal disclosures, independent of ordinary
+    /// `coverage` note slots (`limits.notes`) so ordinary note-budget exhaustion cannot erase
+    /// withdrawal disclosures and withdrawal disclosures cannot displace other checks' notes.
+    disclosures: Vec<String>,
+    disclosure_seen: HashSet<DisclosureKey>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
     /// Whether the reachability incomplete-source list summary has already been noted.
@@ -1078,6 +1093,31 @@ impl Acc {
         }
     }
 
+    /// Record a scope-withdrawal disclosure in dedicated bounded storage independent of ordinary
+    /// coverage-note slots (`limits.notes`), deduplicating by concrete `(owner, ext_entry,
+    /// cid_entry)` identity in O(1) while bounding total disclosures by the archive entry budget
+    /// (`limits.entries + 1`, covering every possible owner scope). Notice text is moved in
+    /// without comparison, hashing, or cloning.
+    pub(crate) fn withdraw_disclosure(&mut self, key: DisclosureKey, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.disclosure_seen*1,field.disclosures*2,field.entries*1,field.incomplete*1";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        let cap = self.limits.entries.saturating_add(1);
+        if self.disclosures.len() >= cap {
+            self.incomplete = true;
+            return;
+        }
+        if self.disclosure_seen.insert(key) {
+            self.disclosures.push(message);
+        }
+    }
+
     /// Mark the validation outcome as incomplete due to an unreadable part or resource exhaustion.
     pub(crate) fn set_incomplete(&mut self) {
         observation_contract! {
@@ -1096,7 +1136,7 @@ impl Acc {
     pub(crate) fn finish(mut self) -> Report {
         observation_contract! {
             rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.incomplete*1";
+            collections: "field.checks*1,field.coverage*2,field.disclosures*1,field.findings*3,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1108,6 +1148,7 @@ impl Acc {
             let kb = (b.part.as_deref().unwrap_or(""), b.rule, b.message.as_str());
             ka.cmp(&kb)
         });
+        self.coverage.extend(self.disclosures);
         let failed = self.findings.iter().any(|f| matches!(f.severity, Severity::Corrupt | Severity::Error));
         let verdict = if failed {
             Verdict::Fail
@@ -1282,5 +1323,125 @@ mod tests {
         assert_eq!((flipped_main.severity(), flipped_main.evidence()), (Severity::Warning, Evidence::ByConstruction));
         assert_eq!((flipped_layout.severity(), flipped_layout.evidence()), (Severity::Error, Evidence::ByConstruction));
         assert!(resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::Other).is_none());
+    }
+
+    fn build_commentex_pair_pkg(comments_count: usize, ext: &str, cids: &str) -> Vec<u8> {
+        let mut comments = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{}" xmlns:w14="{}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment>"#,
+            crate::NS_W,
+            crate::NS_W14
+        );
+        for id in 2..=comments_count {
+            comments.push_str(&format!(r#"<w:comment w:id="{id}"><w:p/></w:comment>"#));
+        }
+        comments.push_str("</w:comments>");
+        let rels_root = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{}/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            crate::NS_R
+        );
+        let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{}"><w:body><w:p/></w:body></w:document>"#, crate::NS_W);
+        let doc_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rC" Type="{}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/><Relationship Id="rCID" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/></Relationships>"#,
+            crate::NS_R
+        );
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/comments.xml" ContentType="{}"/><Override PartName="/word/commentsExtended.xml" ContentType="{}"/><Override PartName="/word/commentsIds.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::COMMENTS_CONTENT_TYPE,
+            package::display_content_type(package::COMMENTS_EXTENDED_CONTENT_TYPE),
+            package::display_content_type(package::COMMENTS_IDS_CONTENT_TYPE),
+        );
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            for (name, body) in [
+                ("_rels/.rels", rels_root.as_str()),
+                ("word/document.xml", doc.as_str()),
+                ("word/comments.xml", comments.as_str()),
+                ("word/commentsExtended.xml", ext),
+                ("word/commentsIds.xml", cids),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("[Content_Types].xml", ct.as_str()),
+            ] {
+                z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut z, body.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn disclosure_key_deduplicates_by_integer_triple_never_by_rendered_text() {
+        let mut acc = Acc::with_limits(Limits::default());
+        let same_text = "identical rendered notice".to_string();
+        let k1 = DisclosureKey { owner: 0, ext_entry: 3, cid_entry: 4 };
+        let k2 = DisclosureKey { owner: 1, ext_entry: 3, cid_entry: 4 };
+        let k3 = DisclosureKey { owner: 0, ext_entry: 3, cid_entry: 5 };
+        acc.withdraw_disclosure(k1, same_text.clone());
+        // Distinct keys with identical text MUST all be retained.
+        acc.withdraw_disclosure(k2, same_text.clone());
+        acc.withdraw_disclosure(k3, same_text);
+        // Same key submitted again MUST deduplicate even with different text.
+        acc.withdraw_disclosure(k1, "different text for same key".to_string());
+        let report = acc.finish();
+        assert_eq!(report.coverage_notes.len(), 3, "expected 3 entries keyed by triple: {report:?}");
+        assert!(report.coverage_notes.iter().all(|n| n == "identical rendered notice"));
+    }
+
+    #[test]
+    fn stopped_pair_sets_incomplete_independently_of_retained_error_and_note_truncation() {
+        let ext = format!(
+            r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#,
+            crate::NS_W15
+        );
+        let cids_malformed = format!(r#"<c:commentsIds xmlns:c="{}"><c:commentId c:paraId="00000002"/></c:commentsIds><x/>"#, crate::NS_W16CID);
+
+        // 1. Direct `check_commentex` on a fresh `Acc` whose note budget is NOT full:
+        // proves `Stopped` itself sets `acc.incomplete` even without budget truncation, and even
+        // when the full run's verdict is Fail due to `XML-MALFORMED`.
+        let pkg_bytes = build_commentex_pair_pkg(1, &ext, &cids_malformed);
+        let mut setup_acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&pkg_bytes, &mut setup_acc).unwrap();
+        let xml = crate::check_xml(&pkg, &mut setup_acc);
+        let mut ce_acc = Acc::with_limits(Limits::default());
+        assert!(!ce_acc.incomplete);
+        crate::check_commentex(&pkg, &xml, &mut ce_acc);
+        assert!(ce_acc.incomplete, "Stopped mode must set Acc::incomplete independently");
+        let ce_rep = ce_acc.finish();
+        assert_eq!(ce_rep.verdict, Verdict::Incomplete, "without the Error from check_xml, Stopped yields Incomplete: {ce_rep:?}");
+
+        // 2. Full M3-5 pipeline (10,000 comments + retained XML-MALFORMED Error + truncated skip note):
+        // verify `acc.incomplete` is true BEFORE `finish()` masks it with `Verdict::Fail`.
+        let m3_5_bytes = build_commentex_pair_pkg(10_000, &ext, &cids_malformed);
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&m3_5_bytes, &mut acc).unwrap();
+        crate::check_doctypes(&pkg, &mut acc);
+        crate::check_document(&pkg, &mut acc);
+        assert!(acc.incomplete, "M3-5 Stopped pair must keep Acc::incomplete true despite Error and truncation");
+        let rep = acc.finish();
+        assert_eq!(rep.verdict, Verdict::Fail, "retained XML-MALFORMED Error takes precedence in final verdict: {rep:?}");
+        assert_eq!(rep.coverage_notes.len(), 10_000);
+        assert!(rep.coverage_notes[9_999].contains("coverage-note budget exhausted"));
+        assert!(!rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("counterpart")));
+        assert!(!rep.coverage_notes.iter().any(|n| n.contains("DOCTYPE") && n.contains("COMMENTEX-LINK counterpart")));
+
+        // 3. Non-Error Stopped pair under note truncation (depth budget stop instead of XML-MALFORMED):
+        // no Error masks Incomplete, so final verdict is Verdict::Incomplete directly.
+        let mut deep_cids = format!(r#"<c:commentsIds xmlns:c="{}">"#, crate::NS_W16CID);
+        for _ in 0..512 {
+            deep_cids.push_str("<x>");
+        }
+        for _ in 0..512 {
+            deep_cids.push_str("</x>");
+        }
+        deep_cids.push_str("</c:commentsIds>");
+        let non_error_bytes = build_commentex_pair_pkg(10_000, &ext, &deep_cids);
+        let rep_non_err = crate::validate_bytes(&non_error_bytes);
+        assert_eq!(rep_non_err.verdict, Verdict::Incomplete, "non-Error Stopped pair must end Incomplete under truncation: {rep_non_err:?}");
+        assert_eq!(rep_non_err.coverage_notes.len(), 10_000);
+        assert!(rep_non_err.coverage_notes[9_999].contains("coverage-note budget exhausted"));
+        assert!(!rep_non_err.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("counterpart")));
+        assert!(!rep_non_err.coverage_notes.iter().any(|n| n.contains("DOCTYPE") && n.contains("COMMENTEX-LINK counterpart")));
     }
 }
