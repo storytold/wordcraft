@@ -2310,6 +2310,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "enclose",
         "phonetic",
         "asianTypography",
+        "paragraphSort",
         "tabs",
         "borders",
         "pageBorders",
