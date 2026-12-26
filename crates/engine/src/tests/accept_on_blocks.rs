@@ -283,7 +283,22 @@ fn refused(s: &mut Session, command: &str, tag: &str) {
     assert_eq!((s.undo_depth(), s.can_redo()), (undo, redo));
 }
 
-/// Wrapping abc gives both markers the revision of a, but bc is untracked. The last
+/// Model a field whose markers belong to the first letter's insertion, deletion or move.
+/// Wrapping the text alone need not put either marker in that revision.
+fn wrap_tracked_field(s: &mut Session, tag: &str) {
+    run(s, "developer.plainText", json!({"tag": tag}));
+    let field = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == tag).unwrap();
+    let start = field.content_start();
+    let first = s.doc.para_at(&start).unwrap().props_of_char(start.off);
+    let revision = (first.ins, first.del);
+    assert!(matches!(revision, (Some(_), None) | (None, Some(_))), "expected a single revision at the start of {tag}");
+    for marker in [field.start, field.end] {
+        let para = s.doc.para_mut(marker.story, &marker.path).unwrap();
+        para.format(marker.off, marker.off + wordcraft_doc::para::OBJ.len_utf8(), &|c| (c.ins, c.del) = revision).unwrap();
+    }
+}
+
+/// Both markers share the revision of a, but bc is untracked. The last
 /// cell has a change that the reverse pass would resolve before reaching the field.
 fn split_field(insertion: bool) -> Session {
     let mut s = table(&[&["1", "first"], &["2", if insertion { "bc" } else { "abc" }], &["3", "xyz"]]);
@@ -300,7 +315,7 @@ fn split_field(insertion: bool) -> Session {
     }
     run(&mut s, "review.trackChanges", json!({"value": false}));
     run(&mut s, "select.range", json!({"anchor": cell(1, 1), "focus": Pos { off: 3, ..cell(1, 1) }}));
-    run(&mut s, "developer.plainText", json!({"tag": "field"}));
+    wrap_tracked_field(&mut s, "field");
     run(&mut s, "developer.properties", json!({"control": "field", "lockDelete": true}));
     run(&mut s, "caret.set", json!({"pos": cell(0, 1)}));
     run(&mut s, "table.selectColumn", json!({}));
@@ -377,7 +392,7 @@ fn rejecting_a_move_cannot_strip_its_destination_field_outside_the_column() {
     assert_eq!(s.doc.revisions.iter().filter(|r| r.move_name.is_some()).count(), 2);
     let text = s.doc.para_at(&cell(1, 1)).unwrap().text.clone();
     run(&mut s, "select.range", json!({"anchor": cell(1, 1), "focus": Pos { off: text.len(), ..cell(1, 1) }}));
-    run(&mut s, "developer.plainText", json!({"tag": "to"}));
+    wrap_tracked_field(&mut s, "to");
     run(&mut s, "developer.properties", json!({"control": "to", "lockDelete": true}));
     run(&mut s, "caret.set", json!({"pos": cell(0, 0)}));
     run(&mut s, "table.selectColumn", json!({}));
@@ -492,9 +507,9 @@ fn rejecting_a_whole_inserted_control_checks_its_deletion_lock_across_runs() {
         run(&mut s, "review.trackChanges", json!({"value": true}));
         run(&mut s, "text.insert", json!({"text": "abc", "raw": true}));
         run(&mut s, "review.trackChanges", json!({"value": false}));
-        // Wrapping the insertion puts its revision on both markers. Bold splits the run.
+        // Bold splits the inserted field into several runs.
         run(&mut s, "select.text", json!({"text": "abc"}));
-        run(&mut s, "developer.plainText", json!({"tag": "field"}));
+        wrap_tracked_field(&mut s, "field");
         run(&mut s, "select.text", json!({"text": "b"}));
         run(&mut s, "format.bold", json!({}));
         run(&mut s, "developer.properties", json!({"control": "field", "lockEdit": !lock_delete, "lockDelete": lock_delete}));
