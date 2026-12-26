@@ -813,6 +813,7 @@ fn breaks(s: &mut Session, v: &Value) -> CmdResult {
     // new section (after) takes them too and starts as requested.
     s.sel = Selection::caret(at.clone());
     let cur = sect(s);
+    let mark_revs = s.doc.para_at(&at).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     let new = match s.doc.split_paragraph(&at) {
         Ok(p) => p,
         Err(e) => {
@@ -820,6 +821,7 @@ fn breaks(s: &mut Session, v: &Value) -> CmdResult {
             return Err(e.into());
         }
     };
+    super::track_split(s, &at, &new, mark_revs)?;
     let ended = at.path.clone();
     let para = s.doc.para_mut(at.story, &ended)?;
     let mut props = cur;

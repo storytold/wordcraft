@@ -213,6 +213,65 @@ fn page_setup_presets_are_recognised() {
     assert_eq!(columns_preset_at(&s), None);
 }
 
+/// #11824: a new section break adds a paragraph mark, even at the edge of a
+/// paragraph. Rejecting that mark restores the existing section's start.
+#[test]
+fn tracked_section_breaks_restore_the_previous_section_on_rejection() {
+    for (kind, start) in [("nextPage", SectionStart::NextPage), ("continuous", SectionStart::Continuous), ("oddPage", SectionStart::OddPage)] {
+        for offset in [0, 1, "two".len()] {
+            let mut s = doc();
+            s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::default());
+            s.doc.last_section.start = SectionStart::EvenPage;
+            s.doc.last_section.margin_left = 48.0;
+            let before = s.doc.plain_text(StoryRef::Body);
+            s.sel = Selection::caret(Pos::body(1, offset));
+            if kind == "oddPage" {
+                s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+            } else {
+                s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            }
+            s.run("layout.break", &json!({"kind": kind})).unwrap();
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            for doc in [s.doc, reopened] {
+                let mut review = Session::new(doc);
+                let changes = review.run("review.changes", &json!({})).unwrap();
+                assert!(changes.as_array().unwrap().iter().any(|c| c["kind"] == "insert"), "{kind}: {changes}");
+                if kind == "oddPage" {
+                    review.run("review.restrict", &json!({"stop": true})).unwrap();
+                }
+                let mut accepted = Session::new(review.doc.clone());
+                accepted.run("review.acceptAll", &json!({})).unwrap();
+                assert_eq!(accepted.doc.sections().len(), 3);
+                assert_eq!(accepted.doc.last_section.start, start);
+                review.run("review.rejectAll", &json!({})).unwrap();
+                assert_eq!(review.doc.sections().len(), 2);
+                assert_eq!(review.doc.last_section.start, SectionStart::EvenPage);
+                assert_eq!(review.doc.last_section.margin_left, 48.0);
+                assert_eq!(review.doc.plain_text(StoryRef::Body), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelling_a_tracked_section_break_restores_the_start_even_before_a_table() {
+    for table in [false, true] {
+        let mut s = doc();
+        s.doc.last_section.start = SectionStart::EvenPage;
+        s.sel = Selection::caret(Pos::body(1, 1));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+        if table {
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.run("review.rejectAll", &json!({})).unwrap();
+        } else {
+            s.run("text.backspace", &json!({})).unwrap();
+        }
+        assert_eq!(s.doc.sections().len(), 1);
+        assert_eq!(s.doc.last_section.start, SectionStart::EvenPage);
+    }
+}
+
 /// #852: a continuous section break with text selected goes before the selection and keeps
 /// it, as in Word; it used to delete the text, so the first section came out empty. Saved and
 /// opened again, both sections' text lays out on page 1, the second below the first.

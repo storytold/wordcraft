@@ -86,12 +86,23 @@ fn resolve_para(
     // carries a section break goes whole too: its section joins the following one, as when the
     // break is deleted (#5667). Joining instead gave the next paragraph its properties.
     if resolution.removes(ins.is_some(), del) {
-        let sectioned = story == StoryRef::Body
+        let empty = para.is_empty();
+        let section_start = para.section.as_ref().map(|section| section.start);
+        if story == StoryRef::Body
             && path.0.len() == 1
-            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
-        if sectioned {
-            s.doc.remove_section_break(path.last());
+            && let Some(start) = section_start
+            && s.doc.body.get(path.last() + 1).is_some()
+        {
+            // A rejected insertion restores the start of the section that was
+            // split. Accepting a deletion keeps the following start (#11824).
+            // A table cannot be joined to the paragraph. Remove only the break
+            // and keep the paragraph separating it from preceding content.
+            if empty || !crate::cmd::has_next_para(s, story, path) {
+                s.doc.remove_section_break(path.last());
+            }
+            if !accept {
+                s.doc.section_mut(path.last() + 1).start = start;
+            }
         }
         if crate::cmd::remove_empty_para(s, story, path)? {
             return Ok(Some(0));
