@@ -65,6 +65,66 @@ fn eq_array_rows_without_ampersand_are_centred() {
 }
 
 #[test]
+fn inline_linear_source_wraps_with_all_its_caret_positions() {
+    // #3461: a long literal source can have no operator at which to wrap.
+    for text in [
+        r"f\left(x\right)=a_0+\sum\limits^{\infty}_{n=1}{\left(a_n\cos{\frac{n\pi x}{L}}+b_n\sin{\frac{n\pi x}{L}}\right)}".to_string(),
+        "xy".repeat(90),
+    ] {
+        let literal = |text| MNode::Run(MRun { lit: true, text, ..Default::default() });
+        let math = Math { linear: true, nodes: vec![literal(text.clone()), literal(String::new())], ..Default::default() };
+        let props = MathProps::default();
+        let natural = lay_in(&math, &text, false, 1e4, &props);
+        let avail = natural.width / 3.5;
+        let wrapped = lay_in(&math, &text, false, avail, &props);
+        assert!(wrapped.width <= avail + 0.01, "{} pt overflows {} pt", wrapped.width, avail);
+        assert!(wrapped.descent > natural.descent);
+        let drawn = lines(&wrapped);
+        assert!(drawn.len() > 1);
+        let actual: String = drawn.iter().flat_map(|(_, row)| row.iter().map(|(_, text)| text.as_str())).collect();
+        // Literal spaces take room but have no glyphs.
+        assert_eq!(actual, text.replace(' ', ""));
+        let mut last_y = f32::INFINITY;
+        for start in wrapped.slots.iter().filter(|s| s.x == 0.0 && s.y < 0.0) {
+            let hit = wrapped.hit(start.x, start.y).unwrap();
+            let caret = wrapped.slot(&hit.path, hit.off).unwrap();
+            assert_eq!((caret.x, caret.y), (start.x, start.y));
+        }
+        for off in 0..=text.chars().count() {
+            let slot = wrapped.slot(&[], off).unwrap();
+            assert_eq!(slot.off, off);
+            assert!(slot.x >= 0.0 && slot.x <= avail + 0.01 && slot.y <= last_y);
+            // A ligature can give two source offsets the same visual position.
+            let hit = wrapped.hit(slot.x, slot.y).unwrap();
+            assert_eq!((hit.x, hit.y), (slot.x, slot.y), "offset {off}");
+            last_y = slot.y;
+        }
+    }
+}
+
+#[test]
+fn inline_latex_wraps_after_a_built_prefix() {
+    let tail = r"=a_0+\sum\limits^{\infty}_{n=1}{\left(a_n\cos{\frac{nπx}{L}}+b_n\sin{\frac{nπx}{L}}\right)}";
+    let nodes = vec![
+        MNode::Run(MRun::new("f")),
+        MNode::Delim { beg: Some('('), end: Some(')'), sep: None, grow: true, shp_match: false, elems: vec![vec![MNode::Run(MRun::new("x"))]] },
+        MNode::Run(MRun::new(tail)),
+    ];
+    let math = Math { nodes, ..Default::default() };
+    let props = MathProps::default();
+    let natural = lay_in(&math, "", false, 1e4, &props);
+    let avail = natural.width / 2.5;
+    let wrapped = lay_in(&math, "", false, avail, &props);
+    assert!(wrapped.width <= avail + 0.01 && wrapped.descent > natural.descent);
+    assert_eq!(wrapped.slot(&[(1, 0)], 0).unwrap().y, natural.slot(&[(1, 0)], 0).unwrap().y);
+    for off in 0..=tail.chars().count() + 2 {
+        let slot = wrapped.slot(&[], off).unwrap();
+        assert_eq!(slot.off, off);
+        assert!(slot.x <= avail + 0.01);
+    }
+}
+
+#[test]
 fn long_display_equations_wrap_before_operators_and_indent() {
     crate::test_fonts();
     let sum = "y=a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+r+s+t+u+v+w";

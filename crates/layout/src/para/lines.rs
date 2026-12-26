@@ -594,7 +594,7 @@ impl<'e> Breaker<'e> {
     /// tallest picture on it (which sits on the baseline).
     fn extents(&self, pl: &ParaLayout, (c0, c1): (usize, usize)) -> Extents {
         let rp = &self.rp;
-        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
+        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0, wrapped_descent: 0.0 };
         let mut any = false;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
@@ -608,7 +608,8 @@ impl<'e> Breaker<'e> {
             }
             let Some(st) = pl.styles.get(c.style as usize) else { continue };
             let object = if let ClKind::Object(o) = c.kind { Some(o) } else { None };
-            let math = object.is_some_and(|o| pl.maths.iter().any(|(k, _)| *k == o));
+            let equation = object.and_then(|o| pl.maths.iter().find(|(k, _)| *k == o));
+            let math = equation.is_some();
             let check_box = object.is_some_and(|o| pl.check_boxes.contains(&o));
             // A text box (or a shape with text in it) is no picture: Word keeps the font's
             // descent below a line of them, alone or beside pictures (#2454).
@@ -625,6 +626,13 @@ impl<'e> Breaker<'e> {
                 (ca, cd, ca + cd)
             } else if object.is_some() && c.obj_h + c.obj_d > 0.0 {
                 if math {
+                    if matches!(rp.line_spacing, LineSpacing::Exactly(_))
+                        && let Some((_, layout)) = equation
+                        && layout.slots.iter().any(|s| s.path.is_empty() && s.y < 0.0)
+                        && !pl.displays.iter().any(|(i, _)| *i == c0 + k)
+                    {
+                        ex.wrapped_descent = ex.wrapped_descent.max(c.obj_d);
+                    }
                     // Exact spacing keeps the run's baseline; tall math may overflow the
                     // fixed line box without moving adjacent text up by its denominator.
                     let (a, d) = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) };
@@ -669,7 +677,7 @@ impl<'e> Breaker<'e> {
     /// The line's height, baseline and text extent.
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
-        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
+        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single, wrapped_descent } = self.extents(pl, range);
         let mut text_natural = asc + desc;
         let font_desc = desc;
         desc = desc.max(obj_desc);
@@ -761,6 +769,9 @@ impl<'e> Breaker<'e> {
         } else {
             self.top + baseline_offset(rp.line_spacing, asc, height, below).max(obj_asc.min(height - below))
         };
+        // A wrapped inline source has more baselines below the run. Reserve
+        // them after choosing the fixed-pitch baseline for its first row.
+        let height = if wrapped_descent > 0.0 { height.max(baseline - self.top + wrapped_descent) } else { height };
         // A picture alone on its line ends at its own bottom, text at its descent.
         let leading = (self.top + height - baseline - below).max(0.0);
         Measure { height, baseline, text_asc, text_desc, leading }
@@ -925,6 +936,7 @@ impl<'e> Breaker<'e> {
 
 /// A line's ascent and descent over the baseline, and the tallest picture on it.
 struct Extents {
+    wrapped_descent: f32,
     asc: f32,
     desc: f32,
     obj_asc: f32,

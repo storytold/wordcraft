@@ -1,6 +1,66 @@
 use super::bx::{Bx, Cls, RunPart, St, classes, compose, finalize, gaps_between, hcat};
 use super::state::op_char;
-use super::{Arg, BrkBin, BrkBinSub, Ctx, MNode, MRun, MSty, MathProps, split_number};
+use super::{Arg, BrkBin, BrkBinSub, Ctx, MItem, MNode, MRun, MSty, MathProps, split_number};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Slice an already shaped run only where both the source and font allow a
+/// break. Keep glyph ranges local to each piece and caret offsets global.
+fn split_source_atom(atom: Bx, avail: f32) -> Vec<Bx> {
+    let [MItem::Glyphs { face, size, color, synth_bold, synth_italic, glyphs, text, ranges }] = atom.items.as_slice() else {
+        return vec![atom];
+    };
+    if atom.w <= avail
+        || atom.slots.len() != text.chars().count() + 1
+        || ranges.len() != glyphs.len()
+        || ranges.windows(2).any(|pair| pair[0].start > pair[1].start)
+    {
+        return vec![atom];
+    }
+    let mut pieces = Vec::new();
+    let mut start = (0, 0, 0);
+    let mut boundaries = vec![start];
+    let mut off = 0;
+    let mut glyph = 0;
+    for (byte, cluster) in text.grapheme_indices(true) {
+        while ranges.get(glyph).is_some_and(|r| r.start < byte) {
+            glyph += 1;
+        }
+        let boundary = (byte, off, glyph);
+        off += cluster.chars().count();
+        if byte > 0 && ranges.get(glyph).is_some_and(|r| r.start == byte) {
+            boundaries.push(boundary);
+        }
+    }
+    boundaries.push((text.len(), off, glyphs.len()));
+    let mut cuts = Vec::new();
+    for pair in boundaries.windows(2) {
+        if pair[0] != start && atom.slots[pair[1].1].x - atom.slots[start.1].x > avail {
+            cuts.push(pair[0]);
+            start = pair[0];
+        }
+    }
+    start = (0, 0, 0);
+    for cut in cuts.into_iter().chain(std::iter::once((text.len(), off, glyphs.len()))) {
+        let x = atom.slots[start.1].x;
+        let mut slots = atom.slots[start.1..=cut.1].to_vec();
+        for slot in &mut slots {
+            slot.x -= x;
+        }
+        let item = MItem::Glyphs {
+            face: *face,
+            size: *size,
+            color: *color,
+            synth_bold: *synth_bold,
+            synth_italic: *synth_italic,
+            glyphs: glyphs[start.2..cut.2].iter().map(|&(id, gx, y)| (id, gx - x, y)).collect(),
+            text: text[start.0..cut.0].to_owned(),
+            ranges: ranges[start.2..cut.2].iter().map(|r| r.start - start.0..r.end - start.0).collect(),
+        };
+        pieces.push(Bx { w: atom.slots[cut.1].x - x, a: atom.a, d: atom.d, items: vec![item], slots, ..Default::default() });
+        start = cut;
+    }
+    pieces
+}
 
 impl Ctx {
     /// Rows stacked and centred on the math axis; `gap`: least space between rows, `min_skip`:
@@ -168,6 +228,44 @@ impl Ctx {
             }
         }
         out
+    }
+
+    /// #3461: an inline source can contain both raw text and built-up nodes.
+    /// Keep structures together and wrap at atom boundaries, splitting only
+    /// individual text atoms that cannot fit on a line of their own.
+    pub(super) fn inline_source(&mut self, nodes: &[MNode], st: St, avail: f32) -> Bx {
+        let em = self.em(st);
+        let atoms: Vec<_> = self.row(nodes, st, 0, 0).into_iter().map(|(b, _)| b).collect();
+        let gaps = gaps_between(&atoms, st, em);
+        let total = atoms.iter().map(|b| b.w).sum::<f32>() + gaps.iter().sum::<f32>();
+        if avail <= 0.0 || total <= avail {
+            let mut b = compose(atoms, st, em);
+            finalize(&mut b, &self.path, em);
+            return b;
+        }
+        let mut placed = Vec::new();
+        let mut row = Bx::default();
+        for (atom, mut gap) in atoms.into_iter().zip(gaps) {
+            for piece in split_source_atom(atom, avail) {
+                if row.w > 0.0 && row.w + gap + piece.w > avail {
+                    // A boundary offset has no line affinity in the editor. Give it
+                    // to the continuation so clicking its start restores that caret.
+                    if let Some(first) = piece.slots.iter().find(|slot| slot.path == self.path) {
+                        row.slots.retain(|slot| slot.path != first.path || slot.off != first.off);
+                    }
+                    finalize(&mut row, &self.path, em);
+                    placed.push((std::mem::take(&mut row), 0.0));
+                    gap = 0.0;
+                }
+                let x = row.w + gap;
+                row.w = x + piece.w;
+                row.put(piece, x, 0.0);
+                gap = 0.0;
+            }
+        }
+        finalize(&mut row, &self.path, em);
+        placed.push((row, 0.0));
+        self.stack_lines(placed, st)
     }
 
     /// A display equation, broken into lines where it is wider than `avail` or a run asks for a
@@ -343,7 +441,14 @@ impl Ctx {
             };
             placed.push((b, x));
         }
-        // Stack the lines down from the first one's baseline.
+        let mut out = self.stack_lines(placed, st);
+        out.w = out.w.max(right);
+        out
+    }
+
+    /// Stack the lines down from the first one's baseline.
+    fn stack_lines(&self, placed: Vec<(Bx, f32)>, st: St) -> Bx {
+        let em = self.em(st);
         let (gap, skip) = (em * 0.2, em * 1.25);
         let mut out = Bx::default();
         let mut y = 0.0f32;
@@ -356,7 +461,6 @@ impl Ctx {
             out.w = out.w.max(x + b.w);
             out.put(b, x, y);
         }
-        out.w = out.w.max(right);
         out
     }
 }
