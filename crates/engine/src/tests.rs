@@ -10492,6 +10492,37 @@ fn column_selection_formats_each_row() {
 }
 
 #[test]
+fn empty_column_selection_at_line_ends_formats_only_the_next_typing() {
+    let mut s = column_doc();
+    let before = s.doc.clone();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
+    run(&mut s, "select.column", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    let rows = run(&mut s, "caret.down", json!({}));
+    assert_eq!(rows["rows"], json!(["", "", ""]));
+    run(&mut s, "format.bold", json!({}));
+    assert!(s.doc == before, "no text was selected for Bold");
+    run(&mut s, "text.insert", json!({"text": "X", "raw": true}));
+    assert_eq!(text(&s), "abcdefX\nabcdef\nabcdef");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(6).bold, Some(true));
+}
+
+#[test]
+fn empty_column_selection_inside_a_word_formats_only_the_word_at_the_first_corner() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("ab cd\nab cd\nab cd"));
+    let before = s.doc.clone();
+    run(&mut s, "select.column", json!({"anchor": Pos::body(2, 4), "focus": Pos::body(0, 4)}));
+    run(&mut s, "format.italic", json!({}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_ne!(p.props_of_char(1).italic, Some(true));
+    assert_eq!(p.props_of_char(3).italic, Some(true));
+    assert_eq!(p.props_of_char(4).italic, Some(true));
+    assert!(s.doc.body[1..] == before.body[1..], "later lines are outside the word");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc == before);
+}
+
+#[test]
 fn column_mode_extends_with_the_arrow_keys() {
     let mut s = column_doc();
     run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
