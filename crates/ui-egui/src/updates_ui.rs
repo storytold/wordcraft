@@ -17,7 +17,7 @@ pub(crate) struct Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     startup_check: bool,
     /// An installed update closed its progress dialog: the calls of [`tick`] left before the app
-    /// asks to quit.
+    /// asks to quit. Cancelling a quit meanwhile drops it ([`Runtime::drop_pending_quit`]).
     #[cfg(not(target_arch = "wasm32"))]
     quit_in: Option<u8>,
     /// How many times the test stub answered a check (see `stub_update_check`).
@@ -36,6 +36,17 @@ impl Default for Runtime {
             quit_in: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             stub_calls: Default::default(),
+        }
+    }
+}
+
+impl Runtime {
+    /// A cancelled quit also answers the one an installed update still waits to ask for, so the
+    /// same unsaved work is not asked about again.
+    pub(crate) fn drop_pending_quit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.quit_in = None;
         }
     }
 }
@@ -338,6 +349,28 @@ mod tests {
             frame(&ctx, &mut app);
             let text = app.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
             assert!(text.contains("Typed"), "check_dialog={check_dialog}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_quit_is_not_asked_again_by_the_update_restart() {
+        // The other quit is already asking when the install finishes, or starts while the update waits.
+        for asking_first in [true, false] {
+            let (mut app, ctx) = ready_prompt();
+            app.session.run("text.insert", &serde_json::json!({"text": "Unsaved"})).unwrap();
+            if asking_first {
+                app.run("ui.quit", serde_json::json!({})).unwrap();
+            }
+            super::handle_action(&mut app, super::Action::Close);
+            if !asking_first {
+                app.run("ui.quit", serde_json::json!({})).unwrap();
+            }
+            app.run("ui.saveChanges", serde_json::json!({"answer": "cancel"})).unwrap();
+            for _ in 0..3 {
+                frame(&ctx, &mut app);
+            }
+            assert!(app.closing.is_none() && !app.modal_open(), "asking_first={asking_first}: asked again");
+            assert!(!app.quit_requested);
         }
     }
 
