@@ -202,21 +202,83 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
     // Whole table cells selected copy as a table, even empty ones (their selection has no
     // length): the whole table, or a table of just the selected rows or cells (#1744).
     let table = match (whole, s.cell_range()) {
-        (Some(tp), _) => s.doc.copy_block(a.story, tp),
-        (None, Some(r)) => s.doc.copy_table_cells(r.story, &r.table, r.rows, r.cols),
+        (Some(tp), _) => s.doc.copy_block(a.story, tp).map(|f| (f, tp.0.first().copied().unwrap_or(0) as usize)),
+        (None, Some(r)) => s.doc.copy_table_cells(r.story, &r.table, r.rows, r.cols).map(|f| (f, r.table.0.first().copied().unwrap_or(0) as usize)),
         (None, None) => None,
     };
-    let f = match table {
-        Some(f) => f,
+    let (f, sources) = match table {
+        Some((f, root)) => {
+            let n = f.blocks.len();
+            (f, vec![root; n])
+        }
         None if a == b => return Ok(json!({"text": ""})),
-        None => s.doc.copy_range(&a, &b),
+        None => s.doc.copy_range_with_sources(&a, &b),
     };
+    let line_pitches = line_pitches_for(&s.doc, a.story, &sources);
     let text = f.clipboard_text();
-    let r = copy_result(s, f, text)?;
+    let r = copy_result_with_pitches(s, f, text, &line_pitches)?;
     if let Some(f) = &s.clipboard {
         s.clip_history.push(f, &s.clipboard_text);
     }
     Ok(r)
+}
+
+/// The source section's line-grid pitch (points) for each copied top-level block; non-body
+/// stories lay out without a line grid, so they keep the 12 pt fallback (`None`).
+fn line_pitches_for(doc: &wordcraft_doc::Document, story: StoryRef, sources: &[usize]) -> Vec<Option<f32>> {
+    if story != StoryRef::Body {
+        return vec![None; sources.len()];
+    }
+    let sections = doc.sections();
+    sources.iter().map(|&bi| sections.iter().find(|(end, _)| bi <= *end).and_then(|(_, sec)| sec.grid_line_pitch())).collect()
+}
+
+/// Resolve line-unit paragraph spacing (`space_before_lines`, `space_after_lines`) into points
+/// on the HTML export document using each block's source section line-grid pitch, keeping the
+/// 12 pt fallback ([`wordcraft_doc::resolve::LINE_UNIT`]) when the section has no line grid.
+/// Matches `crates/layout/src/para/paragraph.rs`.
+fn resolve_line_unit_spacing(d: &mut wordcraft_doc::Document, line_pitches: &[Option<f32>]) {
+    let styles = d.styles.clone();
+    for (i, b) in d.body.iter_mut().enumerate() {
+        let line = line_pitches.get(i).copied().flatten().unwrap_or(wordcraft_doc::resolve::LINE_UNIT);
+        resolve_block_line_units(std::sync::Arc::make_mut(b), &styles, None, line);
+    }
+}
+
+fn resolve_block_line_units(
+    block: &mut wordcraft_doc::Block,
+    styles: &wordcraft_doc::StyleSheet,
+    table_para: Option<&wordcraft_doc::props::ParaProps>,
+    line: f32,
+) {
+    match block {
+        wordcraft_doc::Block::Para(p) => {
+            let mut rp = styles.resolve_para_in(&p.props, table_para);
+            if rp.space_lines.iter().all(|&l| l == 0.0) {
+                return;
+            }
+            rp.set_line_unit(line);
+            let [before_lines, after_lines] = rp.space_lines;
+            if before_lines != 0.0 && !rp.before_auto {
+                p.props.space_before = Some(rp.space_before);
+                p.props.space_before_lines = Some(0.0);
+            }
+            if after_lines != 0.0 && !rp.after_auto {
+                p.props.space_after = Some(rp.space_after);
+                p.props.space_after_lines = Some(0.0);
+            }
+        }
+        wordcraft_doc::Block::Table(tbl) => {
+            let cell_para = tbl.props.style.as_deref().and_then(|id| styles.table_style(id)).map(|st| st.para);
+            for row in &mut tbl.rows {
+                for cell in &mut row.cells {
+                    for child in &mut cell.blocks {
+                        resolve_block_line_units(std::sync::Arc::make_mut(child), styles, cell_para.as_ref(), line);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What Copy and Cut return: the clipboard's text, and the copy as HTML (equations as MathML,
@@ -225,7 +287,11 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
+    copy_result_with_pitches(s, f, text, &[])
+}
+
+fn copy_result_with_pitches(s: &mut Session, mut f: Fragment, text: String, line_pitches: &[Option<f32>]) -> CmdResult {
     // Pasted back into this document, a cut text box keeps its link (#10051).
     f.source = Some(s.document_id());
     let mut d = f.to_document();
@@ -236,7 +302,13 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
     if d.media.is_empty() {
         d.media = s.doc.media.clone();
     }
-    let html = wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
+    let mut html_doc = d.clone();
+    // Resolve line-unit spacing on the HTML export copy with each copied block's source section
+    // line-grid pitch (keeping the 12 pt fallback without a grid); `s.clipboard` and RTF export
+    // keep the raw line units (#11226).
+    resolve_line_unit_spacing(&mut html_doc, line_pitches);
+    let html =
+        wordcraft_formats::html::export_fragment(&html_doc).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
     let rtf = wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
     let mut r = json!({"text": text});
     for (k, v) in [("html", &html), ("rtf", &rtf)] {

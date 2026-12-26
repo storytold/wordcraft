@@ -1622,12 +1622,18 @@ impl Document {
 
     /// Copy `a..b` into a fragment (with copies of the text boxes in it).
     pub fn copy_range(&self, a: &Pos, b: &Pos) -> Fragment {
-        let mut blocks = self.copy_blocks(a, b);
+        self.copy_range_with_sources(a, b).0
+    }
+
+    /// Copy `a..b` into a fragment, returning for each top-level block in the fragment the index
+    /// of its source top-level block in `a.story` (used to look up its source section).
+    pub fn copy_range_with_sources(&self, a: &Pos, b: &Pos) -> (Fragment, Vec<usize>) {
+        let (mut blocks, sources) = self.copy_blocks_with_sources(a, b);
         // Half a content control (one marker without the other) isn't copied.
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        self.with_link_marks(Fragment::new(blocks, parts, media))
+        (self.with_link_marks(Fragment::new(blocks, parts, media)), sources)
     }
 
     /// `f`, built from this document's stories, with its boxes and the boxes they link to marked,
@@ -2028,30 +2034,36 @@ impl Document {
         out
     }
 
-    /// Copy paragraphs in linear document order between `a` and `b` inclusive (#5906).
-    fn copy_para_range(&self, a: &Pos, b: &Pos) -> Vec<Block> {
+    /// Copy paragraphs in linear document order between `a` and `b` inclusive (#5906), along
+    /// with each paragraph's source top-level block index in `a.story`.
+    fn copy_para_range_with_sources(&self, a: &Pos, b: &Pos) -> (Vec<Block>, Vec<usize>) {
         let (a, b) = order(a, b);
         let mut out = Vec::new();
+        let mut sources = Vec::new();
         for p in self.paths_between(&a, &b) {
             if let Some(para) = self.para(a.story, &p) {
                 let from = if p == a.path { a.off } else { 0 };
                 let to = if p == b.path { b.off } else { para.len() };
                 let clear = p == b.path && b.off < para.len();
                 out.push(Block::Para(trim_para(para, from, to, clear)));
+                sources.push(p.0.first().copied().unwrap_or(0) as usize);
             }
         }
-        out
+        (out, sources)
     }
 
-    /// Copy blocks spanning `a..b`, preserving whole tables when covered across containers (#5906).
-    fn copy_blocks(&self, a: &Pos, b: &Pos) -> Vec<Block> {
+    /// Copy blocks spanning `a..b`, preserving whole tables when covered across containers (#5906),
+    /// along with each output block's source top-level block index in `a.story`.
+    fn copy_blocks_with_sources(&self, a: &Pos, b: &Pos) -> (Vec<Block>, Vec<usize>) {
         let (a, b) = order(a, b);
         let mut out = Vec::new();
+        let mut sources = Vec::new();
         if a.story != b.story {
-            return out;
+            return (out, sources);
         }
         if a.path.parent() == b.path.parent() {
-            let Some(bl) = self.container(a.story, &a.path) else { return out };
+            let Some(bl) = self.container(a.story, &a.path) else { return (out, sources) };
+            let root = (a.path.0.len() > 1).then(|| a.path.0.first().copied()).flatten().map(|r| r as usize);
             for i in a.path.last()..=b.path.last() {
                 let Some(blk) = bl.get(i) else { break };
                 match &**blk {
@@ -2060,19 +2072,22 @@ impl Document {
                         let from = if i == a.path.last() { a.off } else { 0 };
                         let clear = i == b.path.last() && to < p.len();
                         out.push(Block::Para(trim_para(p, from, to, clear)));
+                        sources.push(root.unwrap_or(i));
                     }
-                    Block::Table(_) => out.push((**blk).clone()),
+                    Block::Table(_) => {
+                        out.push((**blk).clone());
+                        sources.push(root.unwrap_or(i));
+                    }
                 }
             }
-            return out;
+            return (out, sources);
         }
 
         // Across the cells of a whole table: the table itself, not its cells' paragraphs (#1744).
         if let Some(tp) = self.whole_table(&a, &b)
             && let Some(blk) = self.block(a.story, &tp)
         {
-            out.push(blk.clone());
-            return out;
+            return (vec![blk.clone()], vec![tp.0.first().copied().unwrap_or(0) as usize]);
         }
 
         // Find the lowest common ancestor container.
@@ -2084,17 +2099,18 @@ impl Document {
             v.push(i as u32);
             Path(v)
         };
+        let src_of = |i: usize| prefix.first().copied().map_or(i, |root| root as usize);
 
         let (Some(&ia), Some(&ib)) = (a.path.0.get(level), b.path.0.get(level)) else {
-            return self.copy_para_range(&a, &b);
+            return self.copy_para_range_with_sources(&a, &b);
         };
         let (ia, ib) = (ia as usize, ib as usize);
         if ia >= ib {
-            return self.copy_para_range(&a, &b);
+            return self.copy_para_range_with_sources(&a, &b);
         }
 
         let Some(bl) = self.container(a.story, &block_path(ia)) else {
-            return self.copy_para_range(&a, &b);
+            return self.copy_para_range_with_sources(&a, &b);
         };
 
         let edge_para = |i: usize, last: bool| -> Option<Path> {
@@ -2124,22 +2140,27 @@ impl Document {
         if a_covers {
             if let Some(blk) = bl.get(ia) {
                 out.push((**blk).clone());
+                sources.push(src_of(ia));
             }
         } else if a.path.0.len() == level + 1 {
             if let Some(blk) = bl.get(ia)
                 && let Block::Para(p) = &**blk
             {
                 out.push(Block::Para(trim_para(p, a.off, p.len(), false)));
+                sources.push(src_of(ia));
             }
         } else if let Some(last_in_a) = edge_para(ia, true) {
             let end_pos = Pos { story: a.story, path: last_in_a.clone(), off: self.para(a.story, &last_in_a).map_or(0, Paragraph::len) };
-            out.extend(self.copy_para_range(&a, &end_pos));
+            let (part, part_sources) = self.copy_para_range_with_sources(&a, &end_pos);
+            out.extend(part);
+            sources.extend(part_sources);
         }
 
         // Blocks strictly between ia and ib: whole blocks
         for i in ia + 1..ib {
             if let Some(blk) = bl.get(i) {
                 out.push((**blk).clone());
+                sources.push(src_of(i));
             }
         }
 
@@ -2147,6 +2168,7 @@ impl Document {
         if b_covers {
             if let Some(blk) = bl.get(ib) {
                 out.push((**blk).clone());
+                sources.push(src_of(ib));
             }
         } else if b.path.0.len() == level + 1 {
             if let Some(blk) = bl.get(ib)
@@ -2154,13 +2176,16 @@ impl Document {
             {
                 let clear = b.off < p.len();
                 out.push(Block::Para(trim_para(p, 0, b.off, clear)));
+                sources.push(src_of(ib));
             }
         } else if let Some(first_in_b) = edge_para(ib, false) {
             let start_pos = Pos { story: b.story, path: first_in_b, off: 0 };
-            out.extend(self.copy_para_range(&start_pos, &b));
+            let (part, part_sources) = self.copy_para_range_with_sources(&start_pos, &b);
+            out.extend(part);
+            sources.extend(part_sources);
         }
 
-        out
+        (out, sources)
     }
 
     /// Give every text box in `blocks` a new story of its own, copied from `parts` (or, for a
