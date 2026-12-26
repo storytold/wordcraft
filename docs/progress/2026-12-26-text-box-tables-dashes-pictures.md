@@ -1,0 +1,1 @@
+- 2026-12-26 · A picture too big for its text box keeps its size and is cut off at the box's margins, a table at the end of a text box sits where Word puts it, and dashed outlines start their dashes where Word does.
