@@ -226,8 +226,10 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
             s.sel = Selection::caret(at);
             s.column = None;
+            let result = run(s, v)?;
+            // A rejected format restores the block, so the next arrow must still extend it.
             s.column_mode = false;
-            run(s, v)
+            Ok(result)
         }
         _ => run(s, v),
     }

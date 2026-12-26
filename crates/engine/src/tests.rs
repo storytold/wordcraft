@@ -10501,10 +10501,25 @@ fn empty_column_selection_at_line_ends_formats_only_the_next_typing() {
     let rows = run(&mut s, "caret.down", json!({}));
     assert_eq!(rows["rows"], json!(["", "", ""]));
     run(&mut s, "format.bold", json!({}));
+    assert!(!s.column_mode);
     assert!(s.doc == before, "no text was selected for Bold");
     run(&mut s, "text.insert", json!({"text": "X", "raw": true}));
     assert_eq!(text(&s), "abcdefX\nabcdef\nabcdef");
     assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(6).bold, Some(true));
+}
+
+#[test]
+fn rejected_formatting_keeps_an_empty_column_selection_extending() {
+    let mut s = column_doc();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
+    run(&mut s, "select.column", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    let before = s.sel.clone();
+    assert!(s.run("format.size", &json!({"size": 0})).is_err());
+    assert_eq!(s.sel, before);
+    let rows = run(&mut s, "caret.down", json!({}));
+    assert_eq!(rows["columnMode"], true);
+    assert_eq!(rows["rows"], json!(["", "", ""]));
 }
 
 #[test]
