@@ -749,12 +749,17 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
     }
     // Only a map holding more than one paragraph can take a selection that spans paragraphs, and
     // only that needs the document's paragraph list: a stroke over one paragraph (a live preview
-    // on every frame) does not walk the document.
+    // on every frame) does not walk the document. The list is the interval between the first and
+    // the last mapped paragraph, not every paragraph of the body.
     let first = text.rows.iter().map(|r| r.path.clone()).min();
-    let more = text.rows.iter().any(|r| Some(&r.path) != first.as_ref());
-    if more {
+    let last = text.rows.iter().map(|r| r.path.clone()).max();
+    if let (Some(from), Some(to)) = (first, last)
+        && from != to
+    {
+        let a = Pos { story: StoryRef::Body, path: from, off: 0 };
+        let b = Pos { story: StoryRef::Body, path: to, off: usize::MAX };
         text.paragraphs =
-            s.doc.para_paths(StoryRef::Body).into_iter().filter_map(|path| s.doc.para(StoryRef::Body, &path).map(|p| (path, p.text.len()))).collect();
+            s.doc.paths_between(&a, &b).into_iter().filter_map(|path| s.doc.para(StoryRef::Body, &path).map(|p| (path, p.text.len()))).collect();
     }
     text
 }
