@@ -872,7 +872,8 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
 /// Sealed report accumulator. All mutable collections (`findings`, `coverage`, `checks`,
 /// `incomplete`, `rule_counts`, `unknown_unreadable`) are private to `grades`, and no accessor
 /// exposes `findings` outside this module. Findings can enter `findings` exclusively through
-/// [`Acc::add`], [`Acc::add_graded`], [`Acc::add_proven`], and [`Acc::add_doctype_cell`].
+/// [`Acc::add`], [`Acc::add_graded`], [`Acc::add_proven`], [`Acc::add_doctype_cell`], and
+/// [`Acc::add_grammar`].
 #[derive(Default)]
 pub(crate) struct Acc {
     findings: Vec<Finding>,

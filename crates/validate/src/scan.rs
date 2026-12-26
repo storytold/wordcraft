@@ -1437,7 +1437,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     &attrs,
                     reader.resolver(),
                     b"ProcessContent",
-                    was_suppressed || grammar.is_attlist_tainted(),
+                    was_suppressed || !scope.is_active() || grammar.is_attlist_tainted(),
                     (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
                 );
                 let ev = ElementEvent {
@@ -1523,7 +1523,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     &attrs,
                     reader.resolver(),
                     b"ProcessContent",
-                    was_suppressed || grammar.is_attlist_tainted(),
+                    was_suppressed || !scope.is_active() || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
                 let ev = ElementEvent {
@@ -1697,7 +1697,7 @@ fn mc_attr(
         collections: "type.BTreeMap*1,type.Vec*1";
         scope: "one mc:ProcessContent attribute value and the declarations of a resolved internal subset";
         loss: "delivered value longer than 8192 UTF-8 bytes, unresolvable DOCTYPE subset, or nested/markup entity reference (ValueUnreadable); unresolved attribute namespace prefix on matching local name (IdentityUnresolved)";
-        fallback: "returns Missing in suppressed or ATTLIST-tainted content; distinguishes Missing, Present, ValueUnreadable, and IdentityUnresolved otherwise";
+        fallback: "returns Missing in suppressed or ATTLIST-tainted content and in parts without an active grammar scope; distinguishes Missing, Present, ValueUnreadable, and IdentityUnresolved otherwise";
         package_loss: "independent";
     }
 

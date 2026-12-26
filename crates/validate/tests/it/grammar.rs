@@ -1881,3 +1881,34 @@ fn grammar_classifies_standard_customxml_bibliography_parts_and_keeps_other_cust
     let r_conflict = validate(&conflict);
     assert!(grammar_findings(&r_conflict).is_empty(), "{:?}", r_conflict.findings);
 }
+
+#[test]
+fn ordinary_formatting_with_childless_variants_leaves_no_grammar_note() {
+    // `w:jc`, `w:spacing` and table `w:left`/`w:right` have several type variants, none of which
+    // takes children: failing to pick one loses no check, so no note may claim that it did.
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        r#"<w:p><w:pPr><w:spacing w:after="0"/><w:jc w:val="center"/></w:pPr></w:p>"#,
+        r#"<w:tbl><w:tblPr><w:jc w:val="center"/><w:tblBorders><w:left w:val="single"/><w:right w:val="single"/></w:tblBorders>"#,
+        r#"<w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
+        r#"<w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"#,
+    ));
+    let report = validate(&d);
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("grammar model for")), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn chart_reference_with_an_extension_formula_is_not_missing_its_formula() {
+    let series = |ext: &str| {
+        chart_doc(&format!(
+            r#"<c:barChart><c:barDir/><c:axId/><c:axId/><c:extLst><c:ext uri="{{02D57815-91ED-43cb-92C2-25804820EDAC}}" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c15:filteredBarSeries><c15:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:strRef><c:extLst><c:ext uri="{{02D57815-91ED-43cb-92C2-25804820EDAC}}">{ext}</c:ext></c:extLst></c:strRef></c:tx></c15:ser></c15:filteredBarSeries></c:ext></c:extLst></c:barChart>"#
+        ))
+    };
+    let filtered = validate(&series("<c15:formulaRef><c15:sqref>Sheet1!$C$1</c15:sqref></c15:formulaRef>"));
+    assert!(grammar_findings(&filtered).is_empty(), "{:?}", filtered.findings);
+    // Any other extension leaves the reference without a formula.
+    let other = validate(&series("<c15:other/>"));
+    let hits = rule_findings(&other, "GRAMMAR-REQUIRED-CHILD");
+    assert!(hits.len() == 1 && hits[0].message.contains("c:strRef") && hits[0].message.contains("c:f"), "{hits:?}");
+}

@@ -332,6 +332,10 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('ownership.rs', 'parts', 'owners'),
         # Traversal state of the TIFF directory graph, not an observed definition set.
         ('tiff_admission.rs', 'chain_path', 'self.followed'),
+        # Sibling names whose namespace stayed unresolved: a hit only weakens a claim to a lower
+        # bound, and past its cap the set promotes to "every name is uncertain".
+        ('grammar.rs', 'is_child_count_lower_bound', 'self.uncertain_locals'),
+        ('grammar.rs', 'mark_local_uncertain', 'self.uncertain_locals'),
         # Static generated ECMA-376 content-model slices, not observed definition sets.
         ('grammar.rs', 'variant_has_parent', 'v.contexts'),
         ('grammar.rs', 'judge_num_fmt', 'NUM_FMT_VALUES'),
