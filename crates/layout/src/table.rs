@@ -1185,7 +1185,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let BoxLayout { mut items, mut height, floats_bottom, last_top, mark_top, raised, table_areas, .. } = layout_box(
                     ctx,
                     BoxInput {
-                        context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], top: -margins[0], clamp: true },
+                        context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], top: -(margins[0] + band_t), clamp: true },
                         ..BoxInput::cell(story, &cell.blocks, &cpath, cw, text, depth)
                     },
                 );
