@@ -3439,18 +3439,33 @@ fn struct_tc_unresolved_namespace_candidate_keeps_namespace_withhold() {
     );
 }
 
-/// Grid cell 5: a cell with a direct-child entity ref after a known table (or unresolved table
-/// candidate) keeps `STRUCT-END-P` governed by `TcEnd`, unchanged.
+/// A direct-child entity after a known table could supply a final paragraph. A later
+/// known block settles the ending, and a nested reference cannot supply a sibling.
 #[test]
-fn struct_tc_entity_after_known_table_keeps_struct_end_p_unchanged() {
+fn struct_tc_entity_after_known_table_withholds_struct_end_p() {
     let doctypes = [r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#];
     for doctype in doctypes {
-        let d = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>&block;</w:tc></w:tr></w:tbl>");
-        let report = validate(&d);
-        assert!(has(&report, "STRUCT-END-P"), "{doctype}: {report:?}");
-        assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
-        assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype}: {report:?}");
-        assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P")), "{doctype}: {report:?}");
+        let table = "<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>";
+        let nested = "<w:tbl><w:tr><w:tc><w:p>&block;</w:p></w:tc></w:tr></w:tbl>";
+        for (content, error, withheld) in [
+            (format!("{table}&block;"), false, true),
+            (format!("&block;{table}"), true, false),
+            (format!("{table}&block;{table}"), true, false),
+            (format!("{table}&block;<w:p/>"), false, false),
+            (nested.to_string(), true, false),
+        ] {
+            let d = doc_with_doctype_body(doctype, &format!("<w:tbl><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl>"));
+            let report = validate(&d);
+            assert_eq!(has(&report, "STRUCT-END-P"), error, "{doctype} / {content}: {report:?}");
+            assert_eq!(report.verdict, if error { Verdict::Fail } else { Verdict::Incomplete }, "{doctype} / {content}: {report:?}");
+            assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype}: {report:?}");
+            let end_notes: Vec<_> = report.coverage_notes.iter().filter(|n| n.contains("STRUCT-END-P")).collect();
+            assert_eq!(end_notes.len(), usize::from(withheld), "{doctype} / {content}: {report:?}");
+            if withheld {
+                assert!(end_notes[0].contains("unexamined entity reference") && !end_notes[0].contains("unresolved namespace"), "{report:?}");
+            }
+        }
     }
 
     // With an unresolved table candidate after a known paragraph, TcEnd::PossibleTable still
