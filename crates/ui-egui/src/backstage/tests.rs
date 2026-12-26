@@ -629,7 +629,14 @@ fn info_fields_keep_typed_properties_through_a_web_save() {
         }
         assert_eq!(h.get_by_role_and_label(Role::TextInput, field).value().as_deref(), Some(text), "{field} shows what was typed");
     }
+    // The document's Comments property is multiline metadata, separate from review threads.
+    let comments = "For review\nCheck totals";
+    h.get_by_role_and_label(Role::MultilineTextInput, "Comments").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::MultilineTextInput, "Comments").type_text(comments);
+    h.run_steps(2);
     let core = h.state().session.doc.core.clone();
+    assert_eq!(core.description, comments);
     assert_eq!((core.title.as_str(), core.creator.as_str()), ("ALPHA", "BETA"));
     assert!(h.state().session.dirty, "the property edits are unsaved changes");
 
@@ -642,6 +649,8 @@ fn info_fields_keep_typed_properties_through_a_web_save() {
     let bytes = files.file(std::path::Path::new(&name)).expect("the save handed over its bytes");
     let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
     assert_eq!((back.core.title.as_str(), back.core.creator.as_str()), ("ALPHA", "BETA"));
+    assert_eq!(back.core.description, comments);
+    assert!(back.comments.is_empty());
     assert_eq!(back.core.last_modified_by, "GAMMA");
     assert_eq!(back.core.revision, core.revision + 2, "each save advances the revision");
     assert!(created.is_empty() && !back.core.created.is_empty(), "the first save sets the creation time");
@@ -649,6 +658,9 @@ fn info_fields_keep_typed_properties_through_a_web_save() {
     assert!(!a.session.dirty);
 
     // Each field's typing is one undo step.
+    a.session.run("edit.undo", &json!({})).unwrap();
+    assert!(a.session.doc.core.description.is_empty());
+    assert_eq!(a.session.doc.core.creator, "BETA");
     a.session.run("edit.undo", &json!({})).unwrap();
     assert_eq!((a.session.doc.core.title.as_str(), a.session.doc.core.creator.as_str()), ("ALPHA", ""));
     a.session.run("edit.undo", &json!({})).unwrap();
