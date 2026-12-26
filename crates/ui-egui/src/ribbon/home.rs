@@ -462,6 +462,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 ("a) b) c)", "lowerLetter"),
                                 ("a. b. c.", "lowerLetterDot"),
                                 ("i. ii. iii.", "lowerRoman"),
+                                ("أ. ب. ج.", "arabicAbjad"),
+                                ("أ. ب. ت.", "arabicAlpha"),
                             ] {
                                 MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
                             }

@@ -2616,6 +2616,32 @@ fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
     assert_eq!(label(&mut h).as_deref(), Some("A."), "another preset changes the list");
 }
 
+/// #5598: the two Arabic samples agree on the first two letters and differ on the third.
+#[test]
+fn numbering_menu_switches_between_arabic_letter_orders() {
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("واحد\nاثنان\nثلاثة")), crate::Services::default());
+    a.run("select.all", json!({})).unwrap();
+    a.run("para.rtl", json!({})).unwrap();
+    let mut h = app_harness(a, vec2(2560.0, 900.0));
+    for (sample, expected) in [("أ. ب. ج.", "ج."), ("أ. ب. ت.", "ت.")] {
+        h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+        crate::test_harness::frames(&mut h, 3);
+        h.get_by_label(sample).click();
+        crate::test_harness::frames(&mut h, 3);
+        let layout = h.state_mut().session.layout();
+        let labels: Vec<_> = layout
+            .pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter_map(|i| match i {
+                wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|lb| lb.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["أ.", "ب.", expected]);
+    }
+}
+
 /// #8921: a size typed in the Font Size box and committed with Enter formats the selection.
 #[test]
 fn a_size_typed_in_the_font_size_box_formats_the_selection() {

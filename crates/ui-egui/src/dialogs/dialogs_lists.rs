@@ -29,10 +29,12 @@ use crate::colors::{AutoFace, ColorFieldEmpty, Palette};
 use crate::options::lengths;
 
 /// Number styles a level can have: OOXML name and a sample.
-const STYLES: [(&str, &str); 10] = [
+const STYLES: [(&str, &str); 12] = [
     ("decimal", "1, 2, 3, …"),
     ("lowerLetter", "a, b, c, …"),
     ("upperLetter", "A, B, C, …"),
+    ("arabicAbjad", "أ, ب, ج, …"),
+    ("arabicAlpha", "أ, ب, ت, …"),
     ("lowerRoman", "i, ii, iii, …"),
     ("upperRoman", "I, II, III, …"),
     ("decimalZero", "01, 02, 03, …"),

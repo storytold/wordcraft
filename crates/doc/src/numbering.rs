@@ -184,6 +184,10 @@ pub enum ListKind {
     LowerLetterDot,
     /// i. ii. iii.
     LowerRoman,
+    /// أ. ب. ج. د.
+    ArabicAbjad,
+    /// أ. ب. ت. ث.
+    ArabicAlpha,
     /// 1. 1.1. 1.1.1.
     Legal,
 }
@@ -199,6 +203,8 @@ impl ListKind {
             "lowerLetter" => ListKind::LowerLetter,
             "lowerLetterDot" => ListKind::LowerLetterDot,
             "lowerRoman" => ListKind::LowerRoman,
+            "arabicAbjad" => ListKind::ArabicAbjad,
+            "arabicAlpha" => ListKind::ArabicAlpha,
             "legal" | "multilevel" => ListKind::Legal,
             s if s.chars().count() == 1 => ListKind::BulletChar(s.chars().next()?),
             _ => return None,
@@ -254,6 +260,8 @@ pub fn levels_for(kind: ListKind) -> Vec<Level> {
                 ListKind::LowerLetter => lvl(cyc(NumFormat::LowerLetter, NumFormat::LowerRoman, NumFormat::Decimal), format!("%{n})")),
                 ListKind::LowerLetterDot => lvl(cyc(NumFormat::LowerLetter, NumFormat::LowerRoman, NumFormat::Decimal), format!("%{n}.")),
                 ListKind::LowerRoman => lvl(cyc(NumFormat::LowerRoman, NumFormat::LowerLetter, NumFormat::Decimal), format!("%{n}.")),
+                ListKind::ArabicAbjad => lvl(NumFormat::ArabicAbjad, format!("%{n}.")),
+                ListKind::ArabicAlpha => lvl(NumFormat::ArabicAlpha, format!("%{n}.")),
                 ListKind::Outline => {
                     let f = [NumFormat::UpperRoman, NumFormat::UpperLetter, NumFormat::Decimal, NumFormat::LowerLetter, NumFormat::LowerRoman]
                         .get(i)

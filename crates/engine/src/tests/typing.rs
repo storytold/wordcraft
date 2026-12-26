@@ -5382,6 +5382,8 @@ fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
         ("lowerLetter", ["a)", "b)", "c)"]),
         ("lowerLetterDot", ["a.", "b.", "c."]),
         ("lowerRoman", ["i.", "ii.", "iii."]),
+        ("arabicAbjad", ["أ.", "ب.", "ج."]),
+        ("arabicAlpha", ["أ.", "ب.", "ت."]),
     ] {
         let mut s = s();
         typ(&mut s, "One\nTwo\nThree");
@@ -5403,11 +5405,27 @@ fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
     }
 }
 
+/// #5598: Arabic presets are real list formats, so the two orders still differ after reopening.
+#[test]
+fn arabic_letter_lists_keep_their_order_and_direction_in_docx() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("واحد\nاثنان\nثلاثة\nأربعة"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.rtl", json!({}));
+    for (kind, expected) in [("arabicAbjad", ["أ.", "ب.", "ج.", "د."]), ("arabicAlpha", ["أ.", "ب.", "ت.", "ث."])] {
+        run(&mut s, "para.numbering", json!({"kind": kind}));
+        let doc = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let mut reopened = Session::new(doc);
+        assert!(reopened.doc.body.iter().all(|b| b.as_para().is_some_and(|p| p.props.bidi == Some(true))));
+        let labels: Vec<_> = numbers(&mut reopened).into_iter().map(|(label, _)| label.unwrap()).collect();
+        assert_eq!(labels, expected, "{kind}");
+    }
+}
+
 /// #4281: whatever level a list item is on, picking a different Numbering preset changes the list
 /// and never turns it off; deeper levels of two presets can look alike.
 #[test]
 fn another_numbering_preset_never_switches_a_list_off_at_any_level() {
-    let kinds = ["numbered", "numberedParen", "outline", "upperLetter", "lowerLetter", "lowerLetterDot", "lowerRoman"];
+    let kinds = ["numbered", "numberedParen", "outline", "upperLetter", "lowerLetter", "lowerLetterDot", "lowerRoman", "arabicAbjad", "arabicAlpha"];
     for a in kinds {
         for b in kinds.into_iter().filter(|b| *b != a) {
             for level in 0..9 {
