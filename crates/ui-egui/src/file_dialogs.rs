@@ -35,6 +35,8 @@ pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'stati
         "font" => &[("Fonts", wordcraft_fonts::FONT_FILE_EXTS)],
         "sources" => &[("Word sources", &["xml"]), ("All files", &["*"])],
         "recipients" => &[("Recipient lists", wordcraft_engine::cmd::mailings::RECIPIENT_EXTENSIONS), ("All files", &["*"])],
+        // Insert › Text from File: a Word document first, any file second.
+        "textFromFile" => &[("Word document", &["docx"]), ("All files", &["*"])],
         _ => &[("Documents", DOCUMENTS), ("Word document", &["docx"]), ("All files", &["*"])],
     }
 }
@@ -114,6 +116,95 @@ fn embedded_download_name(name: &str, document: Option<&std::path::Path>) -> Str
     }
 }
 
+/// A Drawing Canvas member picked on its own when the Text from File picker
+/// opened, with the canvas's members as they then were. The pick itself is
+/// only an index (`CanvasMember`) and members carry no stable identity (a
+/// new shape's drawing id is 0, a picture is only its media key), so the
+/// captured sequence is the identity check: if an earlier member is removed
+/// while the picker waits, that index slides onto another member — even one
+/// of the same kind, which structural comparison alone cannot tell apart —
+/// and restoring it would aim Delete at that member instead. The captured
+/// pick comes back only while the sequence still proves the member at its
+/// index is the captured one; a property-only edit (a resize, a recolour)
+/// does not drop it (#8843 review).
+pub(crate) struct CapturedMember {
+    member: wordcraft_engine::cmd::canvas::CanvasMember,
+    obj: wordcraft_doc::para::InlineObject,
+    children: Vec<wordcraft_doc::para::GroupChild>,
+}
+
+/// Whether two canvas members have the same structural identity (what the
+/// member is), as opposed to its mutable properties (size, fill, outline):
+/// resizing or recolouring a member keeps this, while a member of another
+/// kind, another picture or another diagram does not. On its own this is
+/// not identity — two plain rectangles share it — so
+/// [`captured_member_intact`] also checks the captured sequence around the
+/// member.
+fn same_member(a: &wordcraft_doc::para::InlineObject, b: &wordcraft_doc::para::InlineObject) -> bool {
+    use wordcraft_doc::para::InlineObject as O;
+    match (a, b) {
+        (O::Image { media: x, .. }, O::Image { media: y, .. }) => x == y,
+        (O::Graphic { graphic: x, .. }, O::Graphic { graphic: y, .. }) => std::sync::Arc::ptr_eq(x, y) || x == y,
+        (O::Shape { kind: kx, story: sx, freeform: fx, extra: ex, .. }, O::Shape { kind: ky, story: sy, freeform: fy, extra: ey, .. }) => {
+            kx == ky
+                && sx == sy
+                && ex.id == ey.id
+                && match (fx, fy) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+                    _ => false,
+                }
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether the member at the captured index is still the captured member,
+/// judged by the canvas's member sequence as a whole. Members have no
+/// stable identity to compare, so the sequence has to prove it:
+///
+/// - every other member exactly as captured: only the captured member may
+///   have had a property-only edit (a resize, a recolour, a move);
+/// - the same members in the same order with the captured one untouched:
+///   other members may have had property-only edits;
+/// - members only added or removed after the captured one, with it and
+///   everything before it untouched: its index never shifted.
+///
+/// Anything else — an earlier member removed so the index slid onto a
+/// same-kind member, the captured member itself removed, a combination the
+/// sequence cannot tell from those — drops the pick, leaving the whole
+/// canvas selected rather than aiming Delete at the wrong member. Members
+/// that are identical in every property and position remain
+/// indistinguishable, which is behaviourally the same target.
+fn captured_member_intact(captured: &CapturedMember, children: &[wordcraft_doc::para::GroupChild]) -> bool {
+    let index = captured.member.index;
+    let (Some(before), Some(was), Some(after)) = (captured.children.get(..index), captured.children.get(index), captured.children.get(index + 1..))
+    else {
+        return false;
+    };
+    let Some(now) = children.get(index) else { return false };
+    if !same_member(&captured.obj, &now.obj) {
+        return false;
+    }
+    let before_exact = children.get(..index) == Some(before);
+    if before_exact && children.get(index + 1..) == Some(after) {
+        return true;
+    }
+    if now != was {
+        return false;
+    }
+    if children.len() == captured.children.len() {
+        return children.iter().zip(&captured.children).all(|(a, b)| same_member(&a.obj, &b.obj));
+    }
+    if !before_exact {
+        return false;
+    }
+    let Some(rest) = children.get(index + 1..) else { return false };
+    let (short, long) = if rest.len() < after.len() { (rest, after) } else { (after, rest) };
+    let mut long = long.iter();
+    short.iter().all(|child| long.any(|other| other == child))
+}
+
 /// What to do with the path picked in a dialog.
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
@@ -123,6 +214,35 @@ pub(crate) enum AfterPick {
     /// Insert the contents of the picked file at the caret.
     #[cfg(not(target_arch = "wasm32"))]
     Object { document: u64 },
+    /// Insert the picked document at the selection captured when the picker was asked
+    /// for (`sel`): the picker is asynchronous, so the caret may have moved meanwhile.
+    /// `document` is the document that asked (#4769): the pick is dropped if another
+    /// document replaced it while the picker was open. `column` is the column (block)
+    /// selection the picker opened with, if there was one: a caret move while it is
+    /// open drops the block, so the corners alone would read as a stream selection
+    /// and the insert would delete text outside the rectangle (#8843 review).
+    /// `column_mode` is captured with it: switching the mode on while the picker
+    /// waits must not make the restored stream selection extend on the next caret
+    /// move, and switching it off must not lose a mode the pick opened with.
+    /// `member` is the Drawing Canvas member picked on its own when the picker
+    /// opened, if there was one: picking a member does not move `sel`, so
+    /// without capturing it an interim pick would survive the restore and the
+    /// insert would fail on a member the user never had selected (#8843 review).
+    /// It carries the canvas's member sequence too, so a pick whose index
+    /// slid onto another member while the picker waited is dropped, not
+    /// restored.
+    /// `math` is the equation editing session open when the picker was asked
+    /// for, by its stable token: an equation inserted at the captured caret
+    /// while the picker waits sits at the same position, so position alone
+    /// cannot tell the pick's own session from an interim one (#8843 review).
+    TextFromFile {
+        document: u64,
+        sel: wordcraft_engine::Selection,
+        column: Option<Box<wordcraft_engine::ColumnBlock>>,
+        column_mode: bool,
+        member: Option<Box<CapturedMember>>,
+        math: Option<u64>,
+    },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -317,10 +437,15 @@ impl WordApp {
         export
     }
 
-    /// Whether the system picker is waiting for a file to insert with Insert Object.
+    /// Whether the system picker is waiting for a file to insert (Insert Object or
+    /// Text from File), as the `ui.fileBrowser` purpose that continues it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn object_pick_pending(&self) -> bool {
-        self.file_dialog.as_ref().is_some_and(|pending| matches!(pending.after, AfterPick::Object { .. }))
+    pub(crate) fn insert_pick_pending(&self) -> Option<&'static str> {
+        match self.file_dialog.as_ref()?.after {
+            AfterPick::Object { .. } => Some("object"),
+            AfterPick::TextFromFile { .. } => Some("textFromFile"),
+            _ => None,
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -336,17 +461,21 @@ impl WordApp {
     }
 
     /// Use the built-in chooser for the same insertion if the system picker is unavailable.
+    /// The pending follow-up is kept as it was — a Text from File pick keeps the selection
+    /// it captured — and the request keeps that pick's purpose and file types.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn recover_object_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
-        if !self.object_pick_pending() {
-            return None;
-        }
+    pub(crate) fn recover_insert_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
+        let (purpose, filters) = match self.file_dialog.as_ref()?.after {
+            AfterPick::Object { .. } => ("object", "document"),
+            AfterPick::TextFromFile { .. } => ("textFromFile", "textFromFile"),
+            _ => return None,
+        };
         let pending = self.file_dialog.take()?;
         self.forget_file_pick(pending.pick);
         self.ui.backstage = false;
         let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
         Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
-            let mut request = with_open_filters(PickRequest::open("object"), "document").fallback(true);
+            let mut request = with_open_filters(PickRequest::open(purpose), filters).fallback(true);
             if let Some(folder) = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok()) {
                 request = request.directory(folder);
             }
@@ -460,6 +589,22 @@ impl WordApp {
                     return Err(error);
                 }
                 self.run("insert.object", json!({"path": path}))
+            }
+            AfterPick::TextFromFile { document, sel, column, column_mode, member, math } => {
+                // The picker was asynchronous: only insert if the document that asked
+                // for it is still the one open (#4769), and put the caret back where it
+                // was when the user asked for a file, clamped to the document as it is
+                // now, before running the command — and on cancel too, so a cancelled
+                // pick leaves the selection exactly as it was. Focus returns to the
+                // page first, as the Object pick does, so typing after the picker
+                // closes reaches the document instead of the Object menu button.
+                self.canvas.focus_page_after_pass();
+                if !self.has_document() || self.session.document_id() != document {
+                    return Ok(json!({"cancelled": true}));
+                }
+                self.restore_captured_selection(&sel, &column, column_mode, &member, math);
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                self.run("insert.textFromFile", json!({"path": path}))
             }
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -866,7 +1011,92 @@ impl WordApp {
         }
     }
 
-    /// Pick one or more font files to add (Add Font…).
+    /// Put the selection back where it was when a file picker was asked for, clamped
+    /// to the document as it is now (the document may have changed while the picker
+    /// was open, so a stored path is never trusted blindly). A column (block)
+    /// selection comes back with it, but only when the captured selection had one
+    /// and its corners are still the restored selection: `column_segments` only
+    /// trusts a block whose corners are the selection, so a block from another
+    /// selection stays inert. A block made while the picker was open is dropped
+    /// here, so a stream or caret selection captured at the pick is not treated
+    /// as a block when the picker closes. If clamping moved a captured block's
+    /// corners, the block is gone but its stream range must not take its place:
+    /// inserting over that range would delete text outside the rectangle, so the
+    /// selection falls back to a caret at the block's top-left corner. Column mode
+    /// is restored with the block: it is separate state, and leaving an interim
+    /// mode on would make the next caret move extend the restored selection. A
+    /// mode whose block no longer matches the clamped selection is dropped with
+    /// the block. An equation editing session is kept only when it is the one
+    /// the picker opened with (`math`, by its stable token) and still belongs
+    /// to the restored caret: one started while the picker was open — even at
+    /// the captured caret itself — would otherwise take the next typed
+    /// character instead of the restored body caret. The
+    /// Drawing Canvas member target is restored outright, like the column
+    /// block: picking a member does not move the selection, so an interim pick
+    /// would otherwise survive and aim Delete (or block the insert) at one
+    /// member of a canvas captured whole. A captured member is kept only while
+    /// the canvas's member sequence still proves its index names the member
+    /// it was captured with, so a canvas that changed under the picker — an
+    /// earlier member removed, sliding the index onto another member, even
+    /// one of the same kind — does not resurrect a stale target; a
+    /// property-only edit (a resize, a recolour) keeps it.
+    pub(crate) fn restore_captured_selection(
+        &mut self,
+        sel: &wordcraft_engine::Selection,
+        column: &Option<Box<wordcraft_engine::ColumnBlock>>,
+        column_mode: bool,
+        member: &Option<Box<CapturedMember>>,
+        math: Option<u64>,
+    ) {
+        self.session.sel = wordcraft_engine::Selection { anchor: self.session.doc.clamp(&sel.anchor), focus: self.session.doc.clamp(&sel.focus) };
+        self.session.column = column.as_deref().filter(|c| c.sel == self.session.sel).cloned();
+        if self.session.column.is_none()
+            && let Some(block) = column.as_deref().filter(|c| c.sel == *sel)
+        {
+            let at = block.segments.first().map(|(start, _)| start.clone()).unwrap_or_else(|| sel.ordered().0);
+            self.session.sel = wordcraft_engine::Selection::caret(self.session.doc.clamp(&at));
+        }
+        self.session.column_mode = column_mode && self.session.column.is_some();
+        if self.session.math.as_ref().is_some_and(|m| Some(m.session) != math || !self.session.sel.is_collapsed() || m.at != self.session.sel.focus) {
+            self.session.math = None;
+        }
+        self.session.member = member.as_deref().map(|c| c.member.clone());
+        if let Some(c) = member.as_deref() {
+            let intact = wordcraft_engine::cmd::canvas::selected_member(&self.session).is_some()
+                && wordcraft_engine::cmd::canvas::selected_canvas(&self.session).is_some_and(
+                    |(_, canvas)| matches!(canvas, wordcraft_doc::para::InlineObject::Group { children, .. } if captured_member_intact(c, children)),
+                );
+            if !intact {
+                self.session.member = None;
+            }
+        }
+    }
+
+    /// Insert › Text › Object › Text from File: ask for a document and insert it at
+    /// the selection captured here. The host picker answers through the same
+    /// [`AfterPick::TextFromFile`] follow-up on desktop (a path) and on the web
+    /// (the file's bytes), so no pending flag is needed.
+    pub(crate) fn pick_text_from_file(&mut self) -> Asked {
+        let document = self.session.document_id();
+        let sel = self.session.sel.clone();
+        let column = self.session.column.clone().map(Box::new);
+        let column_mode = self.session.column_mode;
+        let member = match (
+            &self.session.member,
+            wordcraft_engine::cmd::canvas::selected_member(&self.session),
+            wordcraft_engine::cmd::canvas::selected_canvas(&self.session),
+        ) {
+            (Some(m), Some((_, _, obj)), Some((_, wordcraft_doc::para::InlineObject::Group { children, .. }))) => {
+                Some(Box::new(CapturedMember { member: m.clone(), obj: obj.clone(), children: children.clone() }))
+            }
+            _ => None,
+        };
+        let math = self.session.math.as_ref().map(|m| m.session);
+        let req = with_open_filters(PickRequest::open("textFromFile"), "textFromFile");
+        self.ask_file(req, AfterPick::TextFromFile { document, sel, column, column_mode, member, math })
+    }
+
+    /// Pick one or more font files to add (Add Font…; web: it arrives through the inbox).
     pub(crate) fn pick_font(&mut self) {
         let req = with_open_filters(PickRequest::open_many("font"), "font");
         let _ = self.ask_file(req, AfterPick::Font);

@@ -2,6 +2,9 @@ use super::arrange::group_menu_command;
 use super::language::{PROOFING_LANGUAGES, caret_language, language_checks, language_name};
 use super::tabs::contextual_tabs;
 use crate::WordApp;
+use std::sync::Arc;
+
+use craft::host::{AppInfo, Host, PickKind, ScriptedFiles};
 use egui::vec2;
 use egui_kittest::kittest::{By, NodeT, Queryable};
 use serde_json::{Value, json};
@@ -3086,4 +3089,26 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     crate::test_harness::frames(&mut h, 2);
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
+}
+
+/// Insert › Text › Object is a menu whose entry is Text from File: clicking it
+/// asks the host for a document to insert (the menu calls `insert.textFromFile`
+/// with no path, so the user launch opens the picker instead of running the
+/// engine command), and, with no host picker answer in this harness, leaves the
+/// document untouched.
+#[test]
+fn object_menu_offers_text_from_file() {
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Host::builder(AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files.clone()).build();
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello world")), crate::Services::default()).with_host(Arc::new(host));
+    let mut h = tab_harness(app, "Insert");
+    click_button(&mut h, "Object");
+    assert!(h.query_all(menu_row("Text from File")).next().is_some(), "Object's menu offers Text from File");
+    let before = h.state().session.sel.clone();
+    click_row(&mut h, "Text from File");
+    let asked = files.requests().pop().expect("clicking Text from File asks the host for a file");
+    assert_eq!((asked.kind, asked.purpose.as_str()), (PickKind::Open, "textFromFile"), "the picker asks for a document to insert");
+    assert!(h.state().file_dialog_open(), "the picker stays open until the host answers");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello world", "no picker answer, no insertion");
+    assert_eq!(h.state().session.sel, before, "no picker answer, the selection is untouched");
 }
