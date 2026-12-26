@@ -52,12 +52,12 @@ fn with_open_filters(mut request: PickRequest, purpose: &str) -> PickRequest {
     request
 }
 
-/// Apply the selected local folder to document Open and the save/export of an unsaved document.
+/// Apply the selected local folder to Open, Compare and the save/export of an unsaved document.
 /// The file service keeps explicit and previously used folders ahead of this fallback.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_default_folder(req: PickRequest, saved: Option<&str>, has_path: bool) -> PickRequest {
     let applies = match (req.kind, req.purpose.as_str()) {
-        (PickKind::Open, "document") => true,
+        (PickKind::Open, "document" | "compare") => true,
         (PickKind::Save, "document" | "export") => !has_path,
         _ => false,
     };

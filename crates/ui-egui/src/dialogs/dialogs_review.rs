@@ -130,7 +130,7 @@ impl CompareForm {
     /// The pick Browse asks for. The default folder is resolved here, when the user browses, so
     /// drawing the dialog never touches the filesystem.
     fn browse_request(&self) -> PickRequest {
-        let request = PickRequest::open("document");
+        let request = PickRequest::open("compare");
         #[cfg(not(target_arch = "wasm32"))]
         let request = crate::file_dialogs::with_default_folder(request, self.default_file_location.as_deref(), false);
         request
