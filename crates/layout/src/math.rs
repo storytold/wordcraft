@@ -241,6 +241,8 @@ pub fn layout_equation(
         [] => cx.hint(st),
         [MNode::EqArr { rows }] if display && rows.iter().any(|r| split_number(r).is_some()) => cx.numbered(rows, st, avail, counter),
         _ if display => cx.wrapped(nodes, st, avail, props),
+        // A LaTeX command can still be in the source after a prefix has built up.
+        _ if math.linear || nodes.iter().any(|n| matches!(n, MNode::Run(run) if run.text.contains('\\'))) => cx.inline_source(nodes, st, avail),
         _ => cx.arg(nodes, st, 0),
     };
     let mut slots = b.slots;
