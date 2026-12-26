@@ -6453,3 +6453,404 @@ fn coreprop_r10_f6_note_splits_and_identical_shapes() {
         }
     }
 }
+
+#[test]
+fn coreprop_r11_f1_profile_gate_prior_error_produces_fail() {
+    // Delta round 9 Finding 1 (Major, profile gate): an early-return profile gate withholds
+    // check_xml findings and COREPROP-TIMESTAMP and sets the incomplete flag, but Error/Corrupt
+    // findings produced earlier (package::load or check_doctypes) take precedence in Acc::finish
+    // and produce Verdict::Fail rather than Incomplete.
+    let strict_rels = coreprop_strict_two_rels_xml();
+    assert_eq!(strict_rels.len(), 375);
+
+    // 1. Prepend an adverse internal-entity DOCTYPE to the Strict `_rels/.rels` body: across all
+    //    9 variants on both plain `"a"` and leading-space clean cores, check_doctypes emits an
+    //    XML-DOCTYPE Error before check_document's Strict gate returns early -> Fail, 6 checks,
+    //    1 XML-DOCTYPE Error, 1 Strict-profile note, COREPROP-TIMESTAMP withheld.
+    let doctype_strict_rels = format!("<!DOCTYPE Relationships [<!ENTITY x 'a'>]>{strict_rels}");
+    let spaced_core = format!(" {}", coreprop_bare_body("2026-12-02T15:04:05Z"));
+    for (label, payload) in [("plain 'a' core", "a"), ("leading-space core", spaced_core.as_str())] {
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
+                let mut d = Doc::minimal();
+                d.add_with_override("docProps/core.xml", CT_CORE_PROPS, bytes);
+                d.set("_rels/.rels", doctype_strict_rels.as_bytes().to_vec());
+                let rep = validate(&d);
+                let tag = format!("R11-F1 doctype+strict {label} ({enc}, bom={bom_count})");
+                assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
+                assert_eq!(rep.checks_run.len(), 6, "{tag} checks: {:?}", rep.checks_run);
+                assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
+                assert_eq!(rep.findings.len(), 1, "{tag} findings: {:?}", rep.findings);
+                let f = assert_finding(&rep, "XML-DOCTYPE", Some("_rels/.rels"));
+                assert_eq!(f.severity, Severity::Error, "{tag}");
+                assert_eq!(rep.coverage_notes.len(), 1, "{tag} notes: {:?}", rep.coverage_notes);
+                assert!(rep.coverage_notes[0].contains("Strict OOXML profile is unsupported"), "{tag}");
+            }
+        }
+    }
+
+    // 2. Remove `word/document.xml` from the original Strict package: package::load emits
+    //    PKG-NO-MAIN Error before check_document's Strict gate -> Fail, 6 checks, 1 PKG-NO-MAIN
+    //    Error, 1 Strict-profile note, COREPROP-TIMESTAMP withheld.
+    let mut d = Doc::minimal();
+    d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("2026-12-02T15:04:05Z"));
+    d.set("_rels/.rels", strict_rels.as_bytes().to_vec());
+    d.remove("word/document.xml");
+    let rep = validate(&d);
+    assert_eq!(rep.verdict, Verdict::Fail, "R11-F1 missing-main strict: {rep:?}");
+    assert_eq!(rep.checks_run.len(), 6, "R11-F1 missing-main strict checks: {:?}", rep.checks_run);
+    assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(rep.findings.len(), 1, "R11-F1 missing-main strict findings: {:?}", rep.findings);
+    let f = assert_finding(&rep, "PKG-NO-MAIN", None);
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(rep.coverage_notes.len(), 1, "R11-F1 missing-main strict notes: {:?}", rep.coverage_notes);
+    assert!(rep.coverage_notes[0].contains("Strict OOXML profile is unsupported"));
+}
+
+#[test]
+fn coreprop_r11_f2_entry_prefix_excludes_part_past_20000() {
+    // Delta round 9 Finding 2 (Major, entry prefix): reaching check_xml does not mean check_xml
+    // examined a part sitting past the 20,000-entry loader prefix (`Limits::default().entries`).
+    let base_entries = {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("2026-12-02T15:04:05Z"));
+        d.entries.retain(|(name, _)| name != "_rels/.rels");
+        d.entries
+    };
+    assert_eq!(base_entries.len(), 4);
+
+    let build_prefix_zip = |extra_prefix_rels: Option<(&str, &[u8])>, target_rels: &[u8], put_at_20000: bool| -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, data) in &base_entries {
+            w.start_file(name.as_str(), opts).expect("start base file");
+            w.write_all(data).expect("write base file");
+        }
+        let mut dir_count = 19_996usize;
+        if let Some((name, data)) = extra_prefix_rels {
+            w.start_file(name, opts).expect("start extra rels");
+            w.write_all(data).expect("write extra rels");
+            dir_count -= 1;
+        }
+        let before = if put_at_20000 { dir_count - 1 } else { dir_count };
+        for i in 0..before {
+            w.add_directory(format!("d/{i:05}/"), opts).expect("add dir");
+        }
+        w.start_file("_rels/.rels", opts).expect("start target rels");
+        w.write_all(target_rels).expect("write target rels");
+        if put_at_20000 {
+            w.add_directory(format!("d/{before:05}/"), opts).expect("add trailing dir");
+        }
+        w.finish().expect("finish zip").into_inner()
+    };
+
+    let assert_unexamined_20001 = |tag: &str, zip_bytes: &[u8]| {
+        assert!(zip_bytes.len() < (2 << 20), "{tag} expected < 2 MiB, got {}", zip_bytes.len());
+        let rep = validate_bytes(zip_bytes);
+        assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
+        assert_eq!(rep.checks_run.len(), 49, "{tag} checks: {:?}", rep.checks_run);
+        assert!(rep.checks_run.contains(&"XML-MALFORMED"), "{tag}");
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
+        assert!(rep.findings.is_empty(), "{tag} findings: {:?}", rep.findings);
+    };
+
+    // 1. `_rels/.rels` at position 20,001: U+4141 across all 9 variants + 3-BOM controls, and
+    //    `20 00 61 00` (LE0 space + `a`).
+    for bom_count in 0..=3 {
+        for (enc, bytes) in coreprop_encode_variants("\u{4141}", bom_count) {
+            let zip_bytes = build_prefix_zip(None, &bytes, false);
+            assert_unexamined_20001(&format!("R11-F2 pos20001 U+4141 ({enc}, bom={bom_count})"), &zip_bytes);
+        }
+    }
+    let le0_space_a = [0x20u8, 0x00, 0x61, 0x00];
+    assert_unexamined_20001("R11-F2 pos20001 LE0 space+a", &build_prefix_zip(None, &le0_space_a, false));
+
+    // 2. Explicit Transitional profile via `_RELS/.RELS` in examined prefix + 19,995 dirs +
+    //    `_rels/.rels` at position 20,001: both payloads still Incomplete / 49 checks / 0 findings.
+    let valid_rels = coreprop_two_rels_xml();
+    for (label, payload) in [("U+4141 raw", &[0x41u8, 0x41][..]), ("LE0 space+a", &le0_space_a[..])] {
+        let zip_bytes = build_prefix_zip(Some(("_RELS/.RELS", valid_rels.as_bytes())), payload, false);
+        assert_unexamined_20001(&format!("R11-F2 explicit-profile pos20001 {label}"), &zip_bytes);
+    }
+
+    // 3. Moving just `_rels/.rels` to position 20,000 yields Fail with XML-MALFORMED (and
+    //    XML-INVALID-CHAR for the spaced LE0 case).
+    let rep_4141 = validate_bytes(&build_prefix_zip(None, &[0x41u8, 0x41], true));
+    assert_eq!(rep_4141.verdict, Verdict::Fail, "R11-F2 pos20000 41 41: {rep_4141:?}");
+    assert_finding(&rep_4141, "XML-MALFORMED", Some("_rels/.rels"));
+    assert!(!has(&rep_4141, "XML-INVALID-CHAR"));
+
+    let rep_space = validate_bytes(&build_prefix_zip(None, &le0_space_a, true));
+    assert_eq!(rep_space.verdict, Verdict::Fail, "R11-F2 pos20000 LE0 space+a: {rep_space:?}");
+    assert_finding(&rep_space, "XML-MALFORMED", Some("_rels/.rels"));
+    assert_finding(&rep_space, "XML-INVALID-CHAR", Some("_rels/.rels"));
+}
+
+#[test]
+fn coreprop_r11_f3_zip_order_changes_examined_inventory() {
+    // Delta round 9 Finding 3 (Major, ZIP order): ZIP-order independence holds only over a fixed
+    // examined inventory with the same entry availability and delivered relationships; archive
+    // order can move a case-variant `_rels/.rels` across the 20,000-entry prefix or the 512 MiB
+    // aggregate byte limit and change profile, competing-root, or PKG-NO-MAIN decisions.
+
+    // Part A: entry-prefix swap (position 20,001 vs 20,000).
+    let base_entries = {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("2026-12-02T15:04:05Z"));
+        d.set("_rels/.rels", coreprop_two_rels_xml().into_bytes());
+        d.entries
+    };
+    assert_eq!(base_entries.len(), 5);
+
+    let build_order_swap_zip = |second_rels: &[u8], inside_prefix: bool| -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, data) in &base_entries {
+            w.start_file(name.as_str(), opts).expect("start base file");
+            w.write_all(data).expect("write base file");
+        }
+        let dir_count = 19_995usize;
+        let before = if inside_prefix { dir_count - 1 } else { dir_count };
+        for i in 0..before {
+            w.add_directory(format!("d/{i:05}/"), opts).expect("add dir");
+        }
+        w.start_file("_RELS/.RELS", opts).expect("start _RELS/.RELS");
+        w.write_all(second_rels).expect("write _RELS/.RELS");
+        if inside_prefix {
+            w.add_directory(format!("d/{before:05}/"), opts).expect("add trailing dir");
+        }
+        w.finish().expect("finish zip").into_inner()
+    };
+
+    // A1: Strict `_RELS/.RELS` targeting `word/document.xml`.
+    let strict_rels = coreprop_strict_two_rels_xml();
+    let outside_strict = validate_bytes(&build_order_swap_zip(strict_rels.as_bytes(), false));
+    assert_eq!((outside_strict.verdict, outside_strict.checks_run.len()), (Verdict::Incomplete, 49), "{outside_strict:?}");
+    assert!(!outside_strict.coverage_notes.iter().any(|n| n.contains("mixed Transitional/Strict")));
+
+    let inside_strict = validate_bytes(&build_order_swap_zip(strict_rels.as_bytes(), true));
+    assert_eq!((inside_strict.verdict, inside_strict.checks_run.len()), (Verdict::Fail, 6), "{inside_strict:?}");
+    assert_finding(&inside_strict, "PKG-CASE-COLLISION", None);
+    assert!(inside_strict.coverage_notes.iter().any(|n| n.contains("mixed Transitional/Strict")));
+
+    // A2: Second Transitional target `word/other.xml`.
+    let competing_rels = rels_xml(
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/other.xml"/>"#,
+    );
+    let outside_competing = validate_bytes(&build_order_swap_zip(&competing_rels, false));
+    assert_eq!((outside_competing.verdict, outside_competing.checks_run.len()), (Verdict::Incomplete, 49), "{outside_competing:?}");
+    assert!(!outside_competing.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument")));
+
+    let inside_competing = validate_bytes(&build_order_swap_zip(&competing_rels, true));
+    assert_eq!((inside_competing.verdict, inside_competing.checks_run.len()), (Verdict::Fail, 25), "{inside_competing:?}");
+    assert_finding(&inside_competing, "PKG-CASE-COLLISION", None);
+    assert!(inside_competing.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument")));
+
+    // Part B: aggregate byte-limit swap (512 MiB `total_bytes`).
+    let empty_rels = rels_xml("");
+    let mut agg_doc = Doc::minimal();
+    agg_doc.set("[Content_Types].xml", crate::common::content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    agg_doc.set("_rels/.rels", empty_rels.clone());
+    assert_eq!(agg_doc.entries.len(), 4);
+    let combined_s: usize = agg_doc.entries.iter().map(|(_, b)| b.len()).sum();
+    let part_256_mib: usize = 256 << 20;
+    let b_bin_size = part_256_mib - combined_s;
+    let zero_chunk = vec![0u8; 65_536];
+
+    let write_zeros = |w: &mut zip::ZipWriter<Cursor<Vec<u8>>>, mut remaining: usize| {
+        while remaining > 0 {
+            let batch = remaining.min(zero_chunk.len());
+            w.write_all(&zero_chunk[..batch]).expect("write zeros");
+            remaining -= batch;
+        }
+    };
+    let build_agg_zip = |second_rels_first: bool| -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in &agg_doc.entries {
+            w.start_file(name.as_str(), opts).expect("start entry");
+            w.write_all(data).expect("write entry");
+        }
+        w.start_file("a.bin", opts).expect("start a.bin");
+        write_zeros(&mut w, part_256_mib);
+        if second_rels_first {
+            w.start_file("_RELS/.RELS", opts).expect("start _RELS/.RELS");
+            w.write_all(&empty_rels).expect("write _RELS/.RELS");
+            w.start_file("b.bin", opts).expect("start b.bin");
+            write_zeros(&mut w, b_bin_size);
+        } else {
+            w.start_file("b.bin", opts).expect("start b.bin");
+            write_zeros(&mut w, b_bin_size);
+            w.start_file("_RELS/.RELS", opts).expect("start _RELS/.RELS");
+            w.write_all(&empty_rels).expect("write _RELS/.RELS");
+        }
+        w.finish().expect("finish agg zip").into_inner()
+    };
+
+    let rels_skipped = validate_bytes(&build_agg_zip(false));
+    assert_eq!((rels_skipped.verdict, rels_skipped.checks_run.len()), (Verdict::Fail, 56), "{rels_skipped:?}");
+    assert_finding(&rels_skipped, "PKG-CASE-COLLISION", None);
+    assert!(!has(&rels_skipped, "PKG-NO-MAIN"), "R11-F3 agg rels-skipped must not emit PKG-NO-MAIN");
+
+    let bin_skipped = validate_bytes(&build_agg_zip(true));
+    assert_eq!((bin_skipped.verdict, bin_skipped.checks_run.len()), (Verdict::Fail, 58), "{bin_skipped:?}");
+    assert_finding(&bin_skipped, "PKG-CASE-COLLISION", None);
+    assert!(assert_finding(&bin_skipped, "PKG-NO-MAIN", None).message.contains("no officeDocument relationship"), "{:?}", bin_skipped.findings);
+}
+
+#[test]
+fn coreprop_r11_f4_finding_and_note_budgets_suppress_core_diagnostics() {
+    // Delta round 9 Finding 4 (Minor, budgets): finding and note budgets (`findings_per_rule` =
+    // 5,000, `notes` = 10,000) can suppress retention of a selected core part's diagnostic even
+    // when detected within outer byte limits.
+
+    // 1. 5,000 distinct unreferenced XML parts `<r>\0</r>` before a literal-NUL UTF-8 core:
+    //    core retains only XML-MALFORMED; all 5,000 XML-INVALID-CHAR belong to earlier parts,
+    //    and the cap notice is recorded.
+    let mut d_find = Doc::minimal();
+    d_find.set("_rels/.rels", coreprop_two_rels_xml().into_bytes());
+    for i in 0..5_000usize {
+        d_find.set(&format!("z/n{i:04}.xml"), b"<r>\0</r>".to_vec());
+    }
+    d_find.add_with_override("docProps/core.xml", CT_CORE_PROPS, b"\0".to_vec());
+    let rep_find = validate(&d_find);
+    assert_eq!((rep_find.verdict, rep_find.checks_run.len()), (Verdict::Fail, 58), "{rep_find:?}");
+    assert!(!rep_find.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    let core_rules: Vec<_> = rep_find.findings.iter().filter(|f| f.part.as_deref() == Some("docProps/core.xml")).map(|f| f.rule).collect();
+    assert_eq!(core_rules, vec!["XML-MALFORMED"], "core should retain only XML-MALFORMED");
+    assert_eq!(rep_find.findings.iter().filter(|f| f.rule == "XML-INVALID-CHAR").count(), 5_000);
+    assert!(rep_find.coverage_notes.iter().any(|n| n.contains("more than 5000 XML-INVALID-CHAR findings")));
+
+    // 2. 10,000 distinct XML parts declaring `windows-1252` before lone U+00A0 in LE0 or BE0
+    //    core: 10,000 notes ending with exhaustion marker, no core decode-loss note, while
+    //    XML-MALFORMED on core remains.
+    let unsup_part = br#"<?xml version="1.0" encoding="windows-1252"?><r/>"#;
+    for (label, raw_core) in [("LE0 U+00A0", vec![0xA0u8, 0x00]), ("BE0 U+00A0", vec![0x00u8, 0xA0])] {
+        let mut d_note = Doc::minimal();
+        d_note.set("_rels/.rels", coreprop_two_rels_xml().into_bytes());
+        for i in 0..10_000usize {
+            d_note.set(&format!("z/u{i:05}.xml"), unsup_part.to_vec());
+        }
+        d_note.add_with_override("docProps/core.xml", CT_CORE_PROPS, raw_core);
+        let rep_note = validate(&d_note);
+        assert_eq!((rep_note.verdict, rep_note.checks_run.len()), (Verdict::Fail, 58), "{label}: {rep_note:?}");
+        assert!(!rep_note.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
+        assert_finding(&rep_note, "XML-MALFORMED", Some("docProps/core.xml"));
+        assert_eq!(rep_note.coverage_notes.len(), 10_000, "{label} note count");
+        assert_eq!(
+            rep_note.coverage_notes.last().map(String::as_str),
+            Some("coverage-note budget exhausted; additional explanations omitted"),
+            "{label} exhaustion marker"
+        );
+        assert!(
+            !rep_note.coverage_notes.iter().any(|n| n.contains("docProps/core.xml")),
+            "{label} core decode-loss note should be suppressed by note budget"
+        );
+    }
+}
+
+#[test]
+fn coreprop_r11_f5_two_view_raw_control_differs_in_media_magic() {
+    // Delta round 9 Finding 5 (Major, two-view raw controls): overriding `docProps/core.xml` to
+    // `image/bmp` and linking it via a main-document `image` relationship makes `check_media`
+    // inspect the original wire bytes independently of XML decoding. Raw `42 4D` (`BM`, from
+    // U+4D42 LE0 or U+424D BE0 — no `<`/`&` in either view, no BOM signature, no at-0 claim)
+    // matches BMP magic, whereas +1/+2 UTF-8 BOMs + `42 4D` trigger MEDIA-MAGIC.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let run_bmp_core = |raw_core: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.set("_rels/.rels", coreprop_two_rels_xml().into_bytes());
+        d.add_with_override("docProps/core.xml", "image/bmp", raw_core);
+        d.link_main("image", "/docProps/core.xml");
+        validate(&d)
+    };
+
+    // Clean core still runs COREPROP-TIMESTAMP despite the `image/bmp` override.
+    let clean = run_bmp_core(core_xml_with_modified("2026-12-02T15:04:05Z").into_bytes());
+    assert!(clean.checks_run.contains(&"COREPROP-TIMESTAMP"), "clean bmp-overridden core: {clean:?}");
+
+    let raw_bm_le0: Vec<u8> = "\u{4D42}".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let raw_bm_be0: Vec<u8> = "\u{424D}".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    assert_eq!(raw_bm_le0, b"BM");
+    assert_eq!(raw_bm_be0, b"BM");
+
+    let rep_raw = run_bmp_core(raw_bm_le0);
+    assert_eq!(rep_raw.verdict, Verdict::Fail, "R11-F5 raw BM: {rep_raw:?}");
+    assert_eq!(rep_raw.checks_run.len(), 56, "R11-F5 raw BM checks: {:?}", rep_raw.checks_run);
+    assert!(!rep_raw.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(rep_raw.coverage_notes.len(), 1, "R11-F5 raw BM notes: {:?}", rep_raw.coverage_notes);
+    assert_eq!(sorted_finding_rules(&rep_raw), vec!["XML-MALFORMED"]);
+
+    for extra in 1..=2 {
+        let ctrl = run_bmp_core([UTF8_BOM.repeat(extra), raw_bm_be0.clone()].concat());
+        assert_eq!(ctrl.verdict, Verdict::Fail, "R11-F5 +{extra} BOM BM: {ctrl:?}");
+        assert_eq!(ctrl.checks_run, rep_raw.checks_run, "R11-F5 +{extra} BOM checks");
+        assert_eq!(ctrl.coverage_notes, rep_raw.coverage_notes, "R11-F5 +{extra} BOM notes");
+        assert_eq!(sorted_finding_rules(&ctrl), vec!["MEDIA-MAGIC", "XML-MALFORMED"]);
+    }
+}
+
+#[test]
+fn coreprop_r11_f6_unclosed_declaration_bound_split() {
+    // Delta round 9 Finding 6 (Minor, unclosed declaration): without a `?>` terminator,
+    // `declared_encoding` returns `Declared::None` at EOF within `DECLARATION_SCAN_BOUND`
+    // (1,048,576 counted bytes) -> Fail with XML-MALFORMED, and returns `Declared::Unterminated`
+    // (`DecodeError::IncompleteDeclaration`) only when exceeding the bound -> Incomplete, 0
+    // findings, 2 notes.
+    const BOUND: usize = 1 << 20; // 1,048,576
+    let eof_short = r#"<?xml version="1.0""#.to_string();
+    let at_bound = format!("<?xml{}", " ".repeat(BOUND - 5));
+    let over_bound = format!("<?xml{}", " ".repeat(BOUND - 4));
+    assert_eq!(at_bound.len(), BOUND);
+    assert_eq!(over_bound.len(), BOUND + 1);
+
+    for (label, payload, expect_incomplete) in
+        [("eof short", &eof_short, false), ("at 1,048,576 bound", &at_bound, false), ("at 1,048,577 over bound", &over_bound, true)]
+    {
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
+                let rep = coreprop_validate_raw_core(bytes);
+                let tag = format!("R11-F6 {label} ({enc}, bom={bom_count})");
+                assert_eq!(rep.checks_run.len(), 58, "{tag} checks: {:?}", rep.checks_run);
+                assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
+                if expect_incomplete {
+                    assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
+                    assert!(rep.findings.is_empty(), "{tag} findings: {:?}", rep.findings);
+                    assert_eq!(rep.coverage_notes.len(), 2, "{tag} notes: {:?}", rep.coverage_notes);
+                } else {
+                    assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
+                    assert_eq!(sorted_finding_rules(&rep), vec!["XML-MALFORMED"], "{tag} findings: {:?}", rep.findings);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_r11_f8_post_zero_markup_can_preserve_findings_and_joins() {
+    // Delta round 9 Finding 8 (Minor, post-0 markup): post-0 markup losses are modal ("can"
+    // occur, not categorical). `"x\0<foo"` has a post-0 truncated opener in both views and no
+    // leading whitespace, BOM signature, or at-0 claim, yet produces one identical complete
+    // report across all 9 variants on each part with no finding or join loss.
+    let payload = "x\0<foo";
+    let make_rels_bad = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+
+    for (part_label, expected_checks, expected_notes, run) in [
+        ("core", 58usize, 1usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
+        ("rels", 56usize, 3usize, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report),
+    ] {
+        let base = run(payload.as_bytes().to_vec());
+        assert_eq!(base.verdict, Verdict::Fail, "R11-F8 {part_label} base: {base:?}");
+        assert_eq!((base.checks_run.len(), base.coverage_notes.len()), (expected_checks, expected_notes), "R11-F8 {part_label} base");
+        assert!(!base.checks_run.contains(&"COREPROP-TIMESTAMP"), "R11-F8 {part_label} base");
+        assert_eq!(sorted_finding_rules(&base), vec!["XML-INVALID-CHAR", "XML-MALFORMED"], "R11-F8 {part_label} base");
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
+                let rep = run(bytes);
+                let tag = format!("R11-F8 {part_label} ({enc}, bom={bom_count})");
+                assert_eq!(rep, base, "{tag} must match complete report identically");
+            }
+        }
+    }
+}
